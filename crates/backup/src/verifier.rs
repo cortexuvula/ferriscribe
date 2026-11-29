@@ -4519,6 +4519,7 @@ mod verifier_tests {
     // clinical paths) with positive AND negative controls. This is an
     // inspected Cargo fixture-only harness: the native launcher /
     // verifier execution gate (J8) is NOT exercised here.
+    #[cfg(target_os = "macos")]
     #[test]
     fn j7_sandbox_self_init_probe() {
         // Vehicle test: acts only when re-invoked with the probe env.
@@ -4713,6 +4714,7 @@ mod verifier_tests {
         std::process::exit(failures as i32);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn j7_sandbox_narrow_policy_enforced_with_sentinels() {
         #[cfg(target_os = "macos")]
