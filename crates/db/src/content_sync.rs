@@ -29,7 +29,27 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::cleanup_intent::CleanupIntent;
+use crate::content_identity::{ContentField, ContentIdentityRepo};
 use crate::{DbError, DbResult};
+
+/// Read the row's CURRENT logical synopsis off its metadata column
+/// (Stage14 E1a). Absent row / absent key / empty string all read as
+/// `None` — the same normalization the product reader applies.
+fn current_synopsis(conn: &Connection, id_str: &str) -> DbResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT metadata FROM recordings WHERE id = ?1",
+            [id_str],
+            |row| {
+                let raw: Option<String> = row.get(0)?;
+                Ok(raw
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|md| crate::recordings::synopsis_of_metadata(&md)))
+            },
+        )
+        .unwrap_or(None))
+}
 
 /// RAII rollback guard for
 /// [`ContentSyncRepo::update_pending_file_removals`]: unless defused by a
@@ -159,6 +179,55 @@ pub struct SyncFieldValue {
     pub origin_device: Option<String>,
 }
 
+/// Optional versioned audio declaration on the sync envelope (Stage02
+/// B1a, selected-backup-contract.md wire rules).
+///
+/// Carries obligation and PRODUCER finalization ONLY — never local
+/// paths, local placement, generations, leases or capability
+/// credentials. Rules:
+///
+/// - OMITTED declaration (every legacy peer) means UNKNOWN — never
+///   NONE, never confirmed-remote.
+/// - An unsupported `version` is not applied (stays UNKNOWN) and is
+///   logged, not silently reinterpreted.
+/// - A malformed declaration fails envelope deserialization loudly —
+///   it can never degrade into NONE or a confirmed remote copy.
+/// - A recognized REQUIRED declaration arriving without a local blob
+///   may set intentional REMOTE_DEFERRED, which is a device-policy
+///   statement, NOT proof that a remote recoverable copy exists.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioDeclarationV1 {
+    /// Wire declaration version; only `1` is understood.
+    pub version: u8,
+    /// Producer-stated audio obligation.
+    pub obligation: AudioObligationWire,
+    /// Whether the PRODUCER finalized its own audio work. This is the
+    /// producer's statement about its side only.
+    pub producer_finalized: bool,
+}
+
+/// Obligation values allowed on the wire. Smaller than the persisted
+/// model on purpose: UNKNOWN is not a wire value (it is the omission).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AudioObligationWire {
+    #[serde(rename = "required")]
+    Required,
+    #[serde(rename = "explicit_none")]
+    ExplicitNone,
+}
+
+impl AudioObligationWire {
+    /// Map to the persisted local-only model.
+    pub fn to_persisted(self) -> crate::audio_artifacts::AudioObligation {
+        match self {
+            AudioObligationWire::Required => crate::audio_artifacts::AudioObligation::Required,
+            AudioObligationWire::ExplicitNone => {
+                crate::audio_artifacts::AudioObligation::ExplicitNone
+            }
+        }
+    }
+}
+
 /// Wire-format recording exchanged between machines during sync.
 ///
 /// `fields` is sparse — only fields that the remote side has a value for are
@@ -188,6 +257,10 @@ pub struct SyncRecording {
     pub ai_provider: Option<String>,
     /// Sparse field map (field name → value + timestamp).
     pub fields: HashMap<String, SyncFieldValue>,
+    /// Optional versioned audio declaration (see [`AudioDeclarationV1`]).
+    /// Omitted by legacy peers = UNKNOWN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioDeclarationV1>,
 }
 
 /// A field where the local and remote revisions disagree and local won.
@@ -494,7 +567,21 @@ impl ContentSyncRepo {
     /// created on demand. Paths are no more sensitive than the
     /// `recordings.audio_path` column in this same encrypted database;
     /// logs carry counts only, never paths.
-    pub fn get_pending_file_removals(conn: &Connection) -> DbResult<Vec<String>> {
+    /// The durable cleanup-intent queue under the `pending_file_removals`
+    /// sync-state key, STRICTLY decoded (Stage10 C2 / DB-02).
+    ///
+    /// - Missing key / SQL NULL → empty queue (no DB writes, no fresh ids).
+    /// - A valid LEGACY array of path strings decodes to UNBOUND intents
+    ///   with stable `legacy-sha256:` ids — the original bytes are the
+    ///   caller's business (readers never rewrite them); they upgrade to
+    ///   the v2 form only inside a real queue mutation.
+    /// - `{"version":2,"intents":[…]}` decodes to typed intents with full
+    ///   proof validation.
+    /// - Anything malformed/unsupported is a bounded PHI-safe error
+    ///   (static category + parser position only); the stored value is
+    ///   never reset. Fail closed: a corrupt queue may hold unfulfilled
+    ///   deletion intent for already-purged rows.
+    pub fn get_pending_file_removals(conn: &Connection) -> DbResult<Vec<CleanupIntent>> {
         let value: Option<String> = match conn.query_row(
             "SELECT value FROM sync_state WHERE key = 'pending_file_removals'",
             [],
@@ -504,33 +591,15 @@ impl ContentSyncRepo {
             Err(rusqlite::Error::QueryReturnedNoRows) => None,
             Err(e) => return Err(DbError::from(e)),
         };
-        let Some(json) = value else {
-            return Ok(Vec::new());
-        };
-        match serde_json::from_str(&json) {
-            Ok(paths) => Ok(paths),
-            // FAIL CLOSED (durable-cleanup contract): a corrupt queue may
-            // hold unfulfilled deletion intent for already-purged rows.
-            // Resetting it would silently orphan those files forever; the
-            // error propagates so callers abort (manual purge rolls back)
-            // or skip their tick without touching the stored value.
-            // PHI: only the parser POSITION travels — never the stored
-            // value or serde's Display (a root wrong-type JSON string
-            // would otherwise echo the data through "invalid type:
-            // string \"…\"" — probe-proven in the closing test).
-            Err(e) => Err(DbError::Migration(format!(
-                "pending file removal queue unreadable at line {} column {}",
-                e.line(),
-                e.column()
-            ))),
-        }
+        crate::cleanup_intent::decode_queue(value.as_deref())
     }
 
-    /// Persist the pending file-removal queue (see
-    /// [`get_pending_file_removals`]).
-    pub fn set_pending_file_removals(conn: &Connection, paths: &[String]) -> DbResult<()> {
-        let json = serde_json::to_string(paths)
-            .map_err(|e| DbError::Migration(format!("serialize file removal queue: {e}")))?;
+    /// Persist the cleanup-intent queue (see
+    /// [`ContentSyncRepo::get_pending_file_removals`]) in the canonical
+    /// v2 form. Writers must own the mutation (their own transaction or
+    /// the serialized RMW below); this method only serializes.
+    pub fn set_pending_file_removals(conn: &Connection, intents: &[CleanupIntent]) -> DbResult<()> {
+        let json = crate::cleanup_intent::encode_queue(intents)?;
         conn.execute(
             "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('pending_file_removals', ?1)",
             params![json],
@@ -538,13 +607,17 @@ impl ContentSyncRepo {
         Ok(())
     }
 
-    /// Serialize a pending-file-removal-queue read-modify-write. `BEGIN
+    /// Serialize a cleanup-intent-queue read-modify-write. `BEGIN
     /// IMMEDIATE` takes SQLite's single write lock BEFORE the read, so no
     /// concurrent writer can interleave an enqueue between our read and
     /// our write — a lost update would silently drop unfulfilled deletion
     /// intent. Callers that are ALREADY inside a transaction must not use
     /// this (SQLite cannot nest); they read/set on their own transaction
-    /// handle instead (the manual purge's outbox write does exactly that).
+    /// handle instead (the purge's outbox write does exactly that).
+    ///
+    /// The first successful mutation through here upgrades a legacy
+    /// path-array to the v2 typed form, preserving EVERY legacy
+    /// obligation as an unbound intent (never dropping entries).
     ///
     /// # Errors
     ///
@@ -553,7 +626,7 @@ impl ContentSyncRepo {
     /// caller may treat as best-effort (the intent stays queued).
     pub fn update_pending_file_removals<F>(conn: &Connection, mutate: F) -> DbResult<()>
     where
-        F: FnOnce(&mut Vec<String>) -> DbResult<()>,
+        F: FnOnce(&mut Vec<CleanupIntent>) -> DbResult<()>,
     {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         // RAII (Codie R-B): whatever happens between BEGIN and COMMIT —
@@ -714,7 +787,7 @@ impl ContentSyncRepo {
     /// The comparison is a plain string `>` on `purged_at`. That is safe
     /// here even though [`cmp_lww_timestamps`] exists, because every row in
     /// `purged_recordings` is written by the purge path in `recordings.rs`
-    /// (`purge_soft_deleted_with_ledger`) with a single-format
+    /// (`purge_soft_deleted_with_ledger` / `purge_soft_deleted_core`) with a single-format
     /// `to_rfc3339()` timestamp (T-format, `+00:00` offset), so the table
     /// compares consistently with itself. The cursor is *normally* the
     /// client's `advance_cursor` output (the same format), but a legacy
@@ -914,6 +987,7 @@ impl ContentSyncRepo {
                         "sync: stamp_synced_origin failed (non-fatal, badge will be missing)"
                     );
                 }
+                Self::apply_incoming_audio_declaration(conn, &id, remote)?;
                 changed.push(id_str.clone());
                 continue;
             }
@@ -968,6 +1042,14 @@ impl ContentSyncRepo {
 
             let mut row_changed = false;
             for (field, remote_value) in &remote.fields {
+                // Stage14 E1a: for the metadata column, the logical synopsis
+                // target's delta must be observed BEFORE the winning write
+                // replaces the whole column.
+                let synopsis_before: Option<String> = if field.as_str() == "metadata" {
+                    current_synopsis(conn, id_str)?
+                } else {
+                    None
+                };
                 match local_map.get(field.as_str()) {
                     None => {
                         // No local revision → remote wins by default.
@@ -978,6 +1060,12 @@ impl ContentSyncRepo {
                             field,
                             &remote_value.updated_at,
                             remote_value.origin_device.as_deref(),
+                        )?;
+                        Self::advance_identity_for_winning_field(
+                            conn,
+                            &id,
+                            field.as_str(),
+                            synopsis_before,
                         )?;
                         row_changed = true;
                     }
@@ -997,6 +1085,12 @@ impl ContentSyncRepo {
                                     &remote_value.updated_at,
                                     remote_value.origin_device.as_deref(),
                                 )?;
+                                Self::advance_identity_for_winning_field(
+                                    conn,
+                                    &id,
+                                    field.as_str(),
+                                    synopsis_before,
+                                )?;
                                 row_changed = true;
                             }
                             std::cmp::Ordering::Less => {
@@ -1014,6 +1108,7 @@ impl ContentSyncRepo {
                     }
                 }
             }
+            Self::apply_incoming_audio_declaration(conn, &id, remote)?;
             if row_changed {
                 // Bump the row's updated_at so the next delta pull sees it.
                 // `deleted_at IS NULL` keeps this an FTS-safe no-op on
@@ -1088,6 +1183,33 @@ impl ContentSyncRepo {
         )
         .unwrap_or(0)
             > 0
+    }
+
+    /// Stage14 E1a: advance LOCAL content identity for a remote field
+    /// write that WON the per-field LWW comparison, inside the same batch
+    /// transaction as the content write and revision stamp. Losing, equal
+    /// and rejected fields never reach this. A winning content column
+    /// always advances; the metadata column advances the logical synopsis
+    /// target only when the synopsis actually changed across the write
+    /// (overwrite or removal) — sibling metadata (stats/format/context)
+    /// never stamps a text identity.
+    fn advance_identity_for_winning_field(
+        conn: &Connection,
+        id: &uuid::Uuid,
+        field: &str,
+        synopsis_before: Option<String>,
+    ) -> DbResult<()> {
+        if let Some(content_field) =
+            ContentField::from_str_exact(field).filter(|f| f.column().is_some())
+        {
+            ContentIdentityRepo::advance_in_tx(conn, id, content_field)?;
+        } else if field == "metadata" {
+            let after = current_synopsis(conn, &id.to_string())?;
+            if after != synopsis_before {
+                ContentIdentityRepo::advance_in_tx(conn, id, ContentField::Synopsis)?;
+            }
+        }
+        Ok(())
     }
 
     /// Write a single field value to the `recordings` table.
@@ -1245,7 +1367,73 @@ impl ContentSyncRepo {
                 "insert_remote_recording: failed to de-index inserted tombstone row"
             );
         }
+
+        // Stage14 E1a: seed durable content identity for the newly inserted
+        // row (fresh incarnation, all seven fields at generation 0) in this
+        // same batch transaction. The remote fields applied by the caller
+        // right after the insert are the row's INITIAL materialization —
+        // they do not advance anything; identity generation 0 IS that
+        // state. A later same-UUID reinsert (after purge) gets a fresh
+        // incarnation by construction.
+        let id = uuid::Uuid::parse_str(&remote.id).map_err(|e| {
+            DbError::UuidParse(e.to_string(), format!("SyncRecording.id = {}", remote.id))
+        })?;
+        ContentIdentityRepo::initialize_recording_in_tx(conn, &id)?;
         Ok(())
+    }
+
+    /// Apply an incoming audio declaration to the local-only evidence
+    /// (Stage02 B1a wire rules). Called from BOTH sync insert and
+    /// existing-row merge paths. Semantics:
+    ///
+    /// - No declaration (legacy peer) → no state change (UNKNOWN).
+    /// - Unsupported declaration version → no state change (UNKNOWN),
+    ///   logged.
+    /// - Recognized REQUIRED without local audio → intentional
+    ///   REMOTE_DEFERRED (never proof of remote recoverability).
+    /// - A locally FINALIZED verified binding is preserved: remote
+    ///   metadata can never reset it (guard result logged, not an
+    ///   error — keeping local evidence IS the correct merge outcome).
+    /// - Any other evidence-write failure propagates so the merge
+    ///   transaction rolls back (no half-merged state).
+    fn apply_incoming_audio_declaration(
+        conn: &Connection,
+        id: &uuid::Uuid,
+        remote: &SyncRecording,
+    ) -> DbResult<()> {
+        let Some(declaration) = &remote.audio else {
+            // Legacy/omitted declaration: stays UNKNOWN. Never NONE,
+            // never confirmed-remote.
+            return Ok(());
+        };
+        if declaration.version != 1 {
+            tracing::warn!(
+                recording_id = %id,
+                version = declaration.version,
+                "sync: unsupported audio declaration version; obligation stays UNKNOWN"
+            );
+            return Ok(());
+        }
+        let obligation = declaration.obligation.to_persisted();
+        match crate::audio_artifacts::AudioArtifactsRepo::apply_remote_declaration(
+            conn,
+            id,
+            obligation,
+            remote.fields.values().find_map(|v| v.origin_device.clone()),
+        ) {
+            Ok(_) => Ok(()),
+            Err(DbError::Constraint(msg))
+                if msg.contains("cannot be downgraded by remote metadata") =>
+            {
+                // Local finalized evidence wins over remote metadata.
+                tracing::debug!(
+                    recording_id = %id,
+                    "sync: kept local finalized audio evidence over remote declaration"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Merge a `synced_from` key into the recording's metadata JSON after the
@@ -1464,6 +1652,19 @@ mod tests {
     use super::*;
     use crate::Database;
 
+    /// Typed-queue test helper: an unbound intent for a path.
+    fn q_intent(path: &str) -> CleanupIntent {
+        use crate::cleanup_intent::{CleanupIntent, CleanupTarget};
+        CleanupIntent {
+            intent_id: CleanupIntent::mint_intent_id(),
+            recording_id: None,
+            path: path.to_string(),
+            generation: None,
+            target: CleanupTarget::Unbound,
+            authorized_evidence: None,
+        }
+    }
+
     #[test]
     fn cursor_round_trips_through_sync_state() {
         let db = Database::open_in_memory().expect("db");
@@ -1547,16 +1748,29 @@ mod tests {
                 .is_empty()
         );
 
-        // Round-trip.
-        let paths = vec![
-            "/recordings/a.wav".to_string(),
-            "/recordings/b.enc".to_string(),
-        ];
-        ContentSyncRepo::set_pending_file_removals(&conn, &paths).expect("set");
+        // Round-trip (v2 typed form, Stage10 C2).
+        let intents = vec![q_intent("/recordings/a.wav"), q_intent("/recordings/b.enc")];
+        ContentSyncRepo::set_pending_file_removals(&conn, &intents).expect("set");
         assert_eq!(
             ContentSyncRepo::get_pending_file_removals(&conn).expect("get"),
-            paths
+            intents
         );
+
+        // A LEGACY path-array decodes strictly to unbound intents with
+        // stable legacy ids — bytes untouched by the read.
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('pending_file_removals', '[\"/recordings/legacy.enc\"]')",
+            [],
+        )
+        .expect("seed legacy");
+        let legacy = ContentSyncRepo::get_pending_file_removals(&conn).expect("legacy get");
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].path, "/recordings/legacy.enc");
+        assert_eq!(
+            legacy[0].target,
+            crate::cleanup_intent::CleanupTarget::Unbound
+        );
+        assert!(legacy[0].intent_id.starts_with("legacy-sha256:"));
 
         // A NULL row (the legacy shape the audio queue tolerates) reads empty.
         conn.execute(
@@ -2018,6 +2232,19 @@ mod lww_ts_tests {
 /// fixture filenames are synthetic.
 #[cfg(test)]
 mod sync_tombstone_tests {
+
+    /// Typed-queue test helper (Stage10 C2): unbound intent for a path.
+    fn q_intent(path: &str) -> crate::cleanup_intent::CleanupIntent {
+        crate::cleanup_intent::CleanupIntent {
+            intent_id: crate::cleanup_intent::CleanupIntent::mint_intent_id(),
+            recording_id: None,
+            path: path.to_string(),
+            generation: None,
+            target: crate::cleanup_intent::CleanupTarget::Unbound,
+            authorized_evidence: None,
+        }
+    }
+
     use super::*;
     use crate::Database;
     use crate::recordings::RecordingsRepo;
@@ -2350,7 +2577,7 @@ mod sync_tombstone_tests {
         {
             let db = Database::open(&path, None).expect("migrated file db");
             let conn = db.conn().expect("conn");
-            ContentSyncRepo::set_pending_file_removals(&conn, &["/seed/entry.enc".to_string()])
+            ContentSyncRepo::set_pending_file_removals(&conn, &[q_intent("/seed/entry.enc")])
                 .expect("seed queue");
         }
         let a = Connection::open(&path).expect("conn a");
@@ -2364,7 +2591,7 @@ mod sync_tombstone_tests {
         });
 
         let result = ContentSyncRepo::update_pending_file_removals(&a, |q| {
-            q.push("/innocuous/probe.enc".to_string());
+            q.push(q_intent("/innocuous/probe.enc"));
             Ok(())
         });
         assert!(
@@ -2378,21 +2605,24 @@ mod sync_tombstone_tests {
         // No ghost mutation visible on the same connection.
         let queue_now = ContentSyncRepo::get_pending_file_removals(&a).expect("read back");
         assert_eq!(
-            queue_now,
-            vec!["/seed/entry.enc".to_string()],
+            queue_now
+                .iter()
+                .map(|i| i.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/seed/entry.enc"],
             "uncommitted queue write must not be visible or durable"
         );
         // Release the reader: a second exclusive RMW on the SAME
         // connection must now succeed (pool not poisoned).
         b.execute_batch("ROLLBACK;").expect("release reader");
         ContentSyncRepo::update_pending_file_removals(&a, |q| {
-            q.push("/after/recovery.enc".to_string());
+            q.push(q_intent("/after/recovery.enc"));
             Ok(())
         })
         .expect("second RMW succeeds after rollback-on-commit-failure");
         let final_queue = ContentSyncRepo::get_pending_file_removals(&a).expect("final read");
-        assert!(final_queue.contains(&"/after/recovery.enc".to_string()));
-        assert!(final_queue.contains(&"/seed/entry.enc".to_string()));
+        assert!(final_queue.iter().any(|i| i.path == "/after/recovery.enc"));
+        assert!(final_queue.iter().any(|i| i.path == "/seed/entry.enc"));
     }
 
     /// R-B (panic leg): a PANICKING closure between BEGIN and COMMIT is
@@ -2402,7 +2632,7 @@ mod sync_tombstone_tests {
     fn update_pending_file_removals_closure_panic_rolls_back_connection() {
         let db = Database::open_in_memory().expect("db");
         let conn = db.conn().expect("conn");
-        ContentSyncRepo::set_pending_file_removals(&conn, &["/seed/entry.enc".to_string()])
+        ContentSyncRepo::set_pending_file_removals(&conn, &[q_intent("/seed/entry.enc")])
             .expect("seed queue");
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2419,13 +2649,13 @@ mod sync_tombstone_tests {
         );
         let queue = ContentSyncRepo::get_pending_file_removals(&conn).expect("queue");
         assert_eq!(
-            queue,
-            vec!["/seed/entry.enc".to_string()],
+            queue.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(),
+            vec!["/seed/entry.enc"],
             "stored queue unchanged by the panicked RMW"
         );
         // The connection is fully usable afterwards.
         ContentSyncRepo::update_pending_file_removals(&conn, |q| {
-            q.push("/after/panic.enc".to_string());
+            q.push(q_intent("/after/panic.enc"));
             Ok(())
         })
         .expect("connection usable after panic rollback");
@@ -2466,6 +2696,219 @@ mod sync_tombstone_tests {
         assert_eq!(
             raw, "\"PRIVATE_QUEUE_MARKER\"",
             "stored bytes preserved exactly"
+        );
+    }
+    // ── Stage02 B1a: typed audio declaration on the wire ──────────────
+
+    fn declared_rec(id: &str, audio: Option<AudioDeclarationV1>) -> SyncRecording {
+        SyncRecording {
+            id: id.to_string(),
+            filename: "x.wav".into(),
+            created_at: "2026-11-05T00:00:00Z".into(),
+            updated_at: "2026-11-05T00:00:00Z".into(),
+            deleted_at: None,
+            patient_name: None,
+            duration_seconds: None,
+            file_size_bytes: None,
+            stt_provider: None,
+            ai_provider: None,
+            fields: HashMap::new(),
+            audio,
+        }
+    }
+
+    #[test]
+    fn audio_declaration_omitted_for_legacy_peers_roundtrips_as_none() {
+        let json = serde_json::to_value(declared_rec("id-1", None)).unwrap();
+        assert!(
+            json.get("audio").is_none(),
+            "the declaration is not serialized when absent (legacy wire unchanged)"
+        );
+        let back: SyncRecording = serde_json::from_value(json).unwrap();
+        assert!(
+            back.audio.is_none(),
+            "omission deserializes as None = UNKNOWN"
+        );
+    }
+
+    #[test]
+    fn audio_declaration_v1_roundtrips() {
+        let rec = declared_rec(
+            "id-2",
+            Some(AudioDeclarationV1 {
+                version: 1,
+                obligation: AudioObligationWire::Required,
+                producer_finalized: true,
+            }),
+        );
+        let json = serde_json::to_value(&rec).unwrap();
+        assert_eq!(json["audio"]["version"], 1);
+        assert_eq!(json["audio"]["obligation"], "required");
+        assert_eq!(json["audio"]["producer_finalized"], true);
+        let back: SyncRecording = serde_json::from_value(json).unwrap();
+        assert_eq!(back.audio, rec.audio);
+    }
+
+    #[test]
+    fn malformed_audio_declaration_fails_deserialization_loudly() {
+        let json = serde_json::json!({
+            "id": "id-3",
+            "filename": "x.wav",
+            "created_at": "2026-11-05T00:00:00Z",
+            "updated_at": "2026-11-05T00:00:00Z",
+            "fields": {},
+            "audio": {"version": 1, "obligation": "garbage", "producer_finalized": false}
+        });
+        let result: Result<SyncRecording, _> = serde_json::from_value(json);
+        assert!(
+            result.is_err(),
+            "a malformed obligation must fail the envelope parse, never degrade to NONE"
+        );
+    }
+
+    #[test]
+    fn merge_with_required_declaration_sets_remote_deferred_not_none() {
+        let db = Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+        let rec = declared_rec(
+            "11111111-1111-1111-1111-111111111111",
+            Some(AudioDeclarationV1 {
+                version: 1,
+                obligation: AudioObligationWire::Required,
+                producer_finalized: true,
+            }),
+        );
+        ContentSyncRepo::merge_incoming(&conn, &[rec]).expect("merge");
+        let id = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let state = crate::audio_artifacts::AudioArtifactsRepo::state(&conn, &id)
+            .expect("state read")
+            .expect("declaration applied");
+        assert_eq!(
+            state.obligation,
+            crate::audio_artifacts::AudioObligation::Required
+        );
+        assert_eq!(
+            state.placement,
+            crate::audio_artifacts::AudioPlacement::RemoteDeferred
+        );
+        // Recognized remote deferral is counted separately from local
+        // finalized evidence.
+        assert_eq!(
+            state.lifecycle,
+            crate::audio_artifacts::AudioLifecycle::Pending
+        );
+        assert!(
+            state.ciphertext_sha256.is_none(),
+            "a deferral carries no local ciphertext evidence"
+        );
+    }
+
+    #[test]
+    fn merge_without_declaration_leaves_legacy_unknown() {
+        let db = Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+        let rec = declared_rec("22222222-2222-2222-2222-222222222222", None);
+        ContentSyncRepo::merge_incoming(&conn, &[rec]).expect("merge");
+        let id = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap();
+        assert!(
+            crate::audio_artifacts::AudioArtifactsRepo::state(&conn, &id)
+                .unwrap()
+                .is_none(),
+            "no declaration means UNKNOWN, never NONE"
+        );
+    }
+
+    #[test]
+    fn merge_with_unsupported_declaration_version_stays_unknown() {
+        let db = Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+        let rec = declared_rec(
+            "33333333-3333-3333-3333-333333333333",
+            Some(AudioDeclarationV1 {
+                version: 99,
+                obligation: AudioObligationWire::Required,
+                producer_finalized: true,
+            }),
+        );
+        ContentSyncRepo::merge_incoming(&conn, &[rec]).expect("merge");
+        let id = uuid::Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap();
+        assert!(
+            crate::audio_artifacts::AudioArtifactsRepo::state(&conn, &id)
+                .unwrap()
+                .is_none(),
+            "an unsupported declaration version stays UNKNOWN"
+        );
+    }
+
+    #[test]
+    fn remote_metadata_cannot_reset_locally_finalized_evidence_via_merge() {
+        let db = Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+        let id = uuid::Uuid::parse_str("44444444-4444-4444-4444-444444444444").unwrap();
+        // Insert the row via a plain merge first.
+        ContentSyncRepo::merge_incoming(&conn, &[declared_rec(&id.to_string(), None)])
+            .expect("seed merge");
+        // Build local finalized evidence.
+        let r = crate::audio_artifacts::AudioArtifactsRepo::reserve(
+            &conn,
+            &id,
+            crate::audio_artifacts::AudioObligation::Required,
+            crate::audio_artifacts::AudioPlacement::RequiredHere,
+            crate::audio_artifacts::EvidenceCategory::Download,
+            None,
+        )
+        .unwrap();
+        let generation = crate::audio_artifacts::AudioArtifactsRepo::publish_binding(
+            &conn,
+            &id,
+            std::path::Path::new("/audio/dl.enc"),
+            Some(32),
+            &r.generation,
+            crate::audio_artifacts::EvidenceCategory::Download,
+            None,
+        )
+        .unwrap();
+        let evidence =
+            crate::audio_artifacts::VerifiedAeadEvidence::from_fully_authenticated_ciphertext(
+                b"local-ciphertext",
+            );
+        crate::audio_artifacts::AudioArtifactsRepo::finalize(
+            &conn,
+            &id,
+            &generation,
+            &evidence,
+            crate::audio_artifacts::EvidenceCategory::Download,
+        )
+        .unwrap();
+        // A later remote REQUIRED declaration arrives (newer timestamp).
+        let mut stale = declared_rec(
+            &id.to_string(),
+            Some(AudioDeclarationV1 {
+                version: 1,
+                obligation: AudioObligationWire::Required,
+                producer_finalized: true,
+            }),
+        );
+        stale.updated_at = "2026-11-06T00:00:00Z".into();
+        ContentSyncRepo::merge_incoming(&conn, &[stale]).expect("merge must not fail");
+        let state = crate::audio_artifacts::AudioArtifactsRepo::state(&conn, &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.lifecycle,
+            crate::audio_artifacts::AudioLifecycle::Finalized
+        );
+        assert_eq!(state.generation, generation);
+        assert_eq!(
+            state.ciphertext_sha256.as_deref(),
+            Some(
+                evidence
+                    .ciphertext_sha256
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+                    .as_str()
+            )
         );
     }
 }

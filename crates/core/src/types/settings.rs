@@ -376,6 +376,136 @@ impl SecretString {
 // AppConfig
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Stage07 B2b2: source-side backup qualification expectations
+// ---------------------------------------------------------------------------
+
+/// Hard bounds shared with the backup crate's raw-JSON import path.
+pub const BACKUP_QUALIFICATION_JSON_MAX: usize = 64 * 1024;
+pub const BACKUP_TRUST_ROOT_PEM_MAX: usize = 32 * 1024;
+
+/// Stage07 B2b2: admin-provided NONSECRET source trust/expectations
+/// export, manually imported by the source operator (Settings → Backup).
+///
+/// This is NOT the verifier configuration and NEVER contains a
+/// verifier/admin token, target state key, wrapping key or secret path —
+/// only the public identity the source must hold the target to before it
+/// is allowed to upload, plus an optional public CA pin for the
+/// transport. Strict snake_case JSON v1, `deny_unknown_fields`;
+/// duplicates are rejected by the raw-text scanner in
+/// `medical_backup::source_remote::parse_qualification_json` (serde
+/// alone collapses repeated keys), which also enforces the size caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupSourceQualification {
+    pub version: u64,
+    /// HTTPS origin only (scheme https, no userinfo/query/fragment, path
+    /// empty or `/`). Normalized once at import; must equal the active
+    /// configured source target URL before any upload.
+    pub target_url: String,
+    pub target_id: String,
+    /// 64 lowercase hex chars — the wrapping key's recovery domain.
+    pub recovery_domain: String,
+    /// Positive.
+    pub key_epoch: u64,
+    /// Positive; the verifier epoch the source EXPECTS the target to
+    /// report (no trust-on-first-use from capabilities).
+    pub verifier_epoch: u64,
+    /// "DEVICE" (this stage's automatic source job) or "LIBRARY"
+    /// (existing library build/drill slots). "DB_ONLY" never qualifies.
+    pub scope: String,
+    /// Explicit admin-selected public CA (single PEM `CERTIFICATE`
+    /// block, ≤ [`BACKUP_TRUST_ROOT_PEM_MAX`] bytes) pinning the checked
+    /// transport to exactly that root. `None` = ordinary unconfined
+    /// production TLS against the platform verifier — never an
+    /// insecure/invalid-cert bypass.
+    #[serde(default)]
+    pub trust_root_pem: Option<String>,
+}
+
+impl BackupSourceQualification {
+    /// Bounded NONSECRET shape validation (no network, no secrets).
+    /// Identity/capability/transport validation against the live target
+    /// happens in `medical_backup::source_remote`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != 1 {
+            return Err(format!(
+                "qualification version {} not supported (expected 1)",
+                self.version
+            ));
+        }
+        // HTTPS origin: the same strict rule the verifier config applies.
+        let parsed =
+            reqwest::Url::parse(&self.target_url).map_err(|e| format!("target_url: {e}"))?;
+        if parsed.scheme() != "https" {
+            return Err("target_url must be an HTTPS origin".into());
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("target_url must not carry userinfo".into());
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err("target_url must not carry a query or fragment".into());
+        }
+        match parsed.path() {
+            "" | "/" => {}
+            other => {
+                return Err(format!(
+                    "target_url path must be empty or / (got {other:?})"
+                ));
+            }
+        }
+        if parsed.host_str().is_none() {
+            return Err("target_url must have a host".into());
+        }
+        if uuid::Uuid::parse_str(&self.target_id).is_err() {
+            return Err("target_id must be a UUID".into());
+        }
+        let domain_ok = self.recovery_domain.len() == 64
+            && self
+                .recovery_domain
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !domain_ok {
+            return Err("recovery_domain must be exactly 64 lowercase hex chars".into());
+        }
+        if self.key_epoch == 0 || self.verifier_epoch == 0 {
+            return Err("key_epoch and verifier_epoch must be positive".into());
+        }
+        if self.scope != "DEVICE" && self.scope != "LIBRARY" {
+            return Err(format!(
+                "unsupported scope {:?} (DEVICE or LIBRARY; DB_ONLY never qualifies)",
+                self.scope
+            ));
+        }
+        if let Some(pem) = &self.trust_root_pem {
+            if pem.len() > BACKUP_TRUST_ROOT_PEM_MAX {
+                return Err("trust_root_pem exceeds the 32 KiB cap".into());
+            }
+            // Exactly ONE CERTIFICATE block with a well-formed fence.
+            let begins = pem.matches("-----BEGIN CERTIFICATE-----").count();
+            let ends = pem.matches("-----END CERTIFICATE-----").count();
+            if begins != 1 || ends != 1 {
+                return Err("trust_root_pem must be exactly one PEM CERTIFICATE block".into());
+            }
+            if !pem.trim().starts_with("-----BEGIN CERTIFICATE-----")
+                || !pem.trim().ends_with("-----END CERTIFICATE-----")
+            {
+                return Err("trust_root_pem block fence is malformed".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Normalized origin comparison against the actively configured
+    /// target URL (trailing-slash tolerant; a CLI URL override that does
+    /// not match the saved expectations is a refusal, never a silent
+    /// reuse of mismatched expectations).
+    pub fn matches_target_url(&self, configured: &str) -> bool {
+        let norm = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
+        norm(&self.target_url) == norm(configured)
+    }
+}
+
 /// The full application configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -647,6 +777,12 @@ pub struct AppConfig {
     /// with it; configuring one clears the other. Absolute path.
     #[serde(default)]
     pub backup_dest_path: Option<String>,
+    /// Stage07 B2b2: imported NONSECRET source expectations for the agent
+    /// target (see [`BackupSourceQualification`]). Cleared whenever the
+    /// destination moves to a folder or a different target URL; a time-only
+    /// reinstall against the same target preserves it.
+    #[serde(default)]
+    pub backup_source_qualification: Option<BackupSourceQualification>,
 
     // Onboarding
     /// `true` once the user has completed (or skipped through) the first-run

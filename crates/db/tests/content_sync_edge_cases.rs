@@ -71,6 +71,7 @@ fn remote_for(id: Uuid, fields: HashMap<String, SyncFieldValue>) -> SyncRecordin
         file_size_bytes: None,
         stt_provider: None,
         ai_provider: None,
+        audio: None,
         fields,
     }
 }
@@ -456,6 +457,7 @@ fn merge_inserts_tombstone_for_unknown_deleted_recording() {
         file_size_bytes: None,
         stt_provider: None,
         ai_provider: None,
+        audio: None,
         fields: HashMap::new(),
     };
 

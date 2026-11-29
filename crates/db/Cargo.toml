@@ -5,10 +5,17 @@ edition.workspace = true
 
 [features]
 default = []
+# Native qualification only; no default lifecycle or locator override.
+synthetic-native = []
 
 [dependencies]
 medical-core = { path = "../core" }
-rusqlite = { workspace = true, features = ["vtab", "functions"] }
+# "hooks": Stage10 C2 N3 test mechanism ONLY — a one-shot SQLite commit
+# hook fails the REAL `tx.commit()` of the purge transaction (a pre-commit
+# statement abort does NOT substitute). Inert in production: no hook is
+# ever registered outside that test.
+rusqlite = { workspace = true, features = ["vtab", "functions", "hooks"] }
+sha2 = { workspace = true }
 r2d2 = "0.8"
 r2d2_sqlite = "0.25"
 serde = { workspace = true }
@@ -20,8 +27,18 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 bytemuck = { workspace = true }
 hex = { workspace = true }
+# Data-directory ownership leases (DB-07): process-death-released OS file
+# locks. Already a locked workspace dependency (0.4.3, used by src-tauri).
+fs2 = "0.4"
+# Stage10 C2: pinned-parent/no-follow file-object identity (openat/
+# fstatat/unlinkat) for the qualified cleanup drain. Already a locked
+# workspace dependency (0.2.191); narrow OS helper only.
+libc = "0.2"
 
 [dev-dependencies]
+# Test-only: pre_exec FD_CLOEXEC control in the inherited-description
+# release test (R1); production code releases via fs2 unlock.
+libc = "0.2"
 tempfile = { workspace = true }
 
 [lints]

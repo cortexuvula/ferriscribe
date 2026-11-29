@@ -18,12 +18,22 @@
 //! that checked it out. SQLite WAL mode allows concurrent readers with one
 //! writer; `busy_timeout=5000` mitigates transient write contention.
 
+pub mod audio_artifacts;
 pub mod audit;
+pub mod cleanup_intent;
 pub mod condition_chips;
+pub mod content_edit;
+pub mod content_identity;
 pub mod content_sync;
+pub mod diagnostics;
+pub mod durability;
 pub mod encryption;
+pub mod family_transition;
+pub mod file_identity;
+pub mod generated_drafts;
 pub mod letter_audiences;
 pub mod migrations;
+pub mod ownership;
 pub mod pool;
 pub mod processing_queue;
 pub mod recordings;
@@ -95,6 +105,11 @@ pub enum DbError {
     /// A string could not be parsed as a valid UUID.
     #[error("UUID parse error in {1}: {0}")]
     UuidParse(String, String),
+    /// Durable local content-identity failure (Stage14 E1a): missing,
+    /// malformed, mismatched or overflowing identity state. Always a hard
+    /// error — identity is authoritative and is never lazily repaired.
+    #[error("Content identity error: {0}")]
+    Identity(#[from] crate::content_identity::ContentIdentityError),
     /// An I/O error from the filesystem (file copy, migration write, backup).
     /// Added so these failures get a typed variant instead of being stringified
     /// into the opaque `Other(String)` catch-all.
@@ -182,17 +197,21 @@ impl From<DbError> for medical_core::error::AppError {
 /// SQLite and writes a fully consistent database image. The destination
 /// inherits the source's encryption (same key opens it).
 ///
-/// The database is opened with its own connection (key applied via
-/// [`encryption::apply_pragma_key`]); a wrong key fails on the pre-flight
-/// `sqlite_master` read rather than producing a garbage snapshot. Used by
-/// the off-machine backup tool (`medical-backup`), which may run while the
-/// Tauri app is open.
+/// The source is opened READ-ONLY WITHOUT create flags (Stage03 B1b1):
+/// capture must never conjure a clinical store, and a wrong key fails
+/// on the pre-flight `sqlite_master` read rather than producing a
+/// garbage snapshot. No schema migration or clinical writes happen on
+/// the source. Used by the off-machine backup tool (`medical-backup`),
+/// which may run while the Tauri app is open.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Sqlite`] on open, key, or VACUUM failure.
 pub fn snapshot_db_to(db_path: &Path, db_key: [u8; 32], dest: &Path) -> DbResult<()> {
-    let conn = rusqlite::Connection::open(db_path)?;
+    // READ_ONLY (implies no-create): the source must already exist as a
+    // database. VACUUM INTO is permitted on read-only connections.
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     // Match the app pool's busy_timeout: the backup runs while the app may
     // be writing, and VACUUM INTO against a busy DB should WAIT, not fail
     // the whole nightly job with an immediate SQLITE_BUSY.

@@ -6,6 +6,7 @@ use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::Connection;
 
+use crate::durability::DurabilityPolicy;
 use crate::{DbError, DbResult};
 
 /// Shared connection pool type.
@@ -20,13 +21,13 @@ pub type DbPool = Pool<SqliteConnectionManager>;
 /// checked it out.
 pub type PooledConnection = r2d2::PooledConnection<SqliteConnectionManager>;
 
-fn apply_pragmas(conn: &Connection) -> Result<(), rusqlite::Error> {
+fn apply_pragmas(conn: &Connection, policy: DurabilityPolicy) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
-         PRAGMA synchronous=NORMAL;
          PRAGMA foreign_keys=ON;
          PRAGMA busy_timeout=5000;",
-    )
+    )?;
+    conn.pragma_update(None, "synchronous", policy.synchronous())
 }
 
 /// Create a file-backed connection pool with WAL mode enabled.
@@ -45,8 +46,17 @@ fn apply_pragmas(conn: &Connection) -> Result<(), rusqlite::Error> {
 ///
 /// Returns [`DbError::Pool`] if the pool cannot be built.
 pub fn create_pool(db_path: &Path, db_key: Option<[u8; 32]>) -> DbResult<DbPool> {
-    let manager = SqliteConnectionManager::file(db_path)
-        .with_init(move |conn| apply_init(conn, db_key.as_ref()));
+    create_pool_with_durability(db_path, db_key, DurabilityPolicy::WalNormal)
+}
+
+/// Explicit writer policy, applied after the key on every new/replacement
+/// connection. This does not select a live preference or change the default.
+pub fn create_pool_with_durability(
+    db_path: &Path,
+    db_key: Option<[u8; 32]>,
+    policy: DurabilityPolicy,
+) -> DbResult<DbPool> {
+    let manager = file_manager(db_path, db_key, policy);
     let pool = Pool::builder()
         .max_size(8)
         .build(manager)
@@ -56,11 +66,24 @@ pub fn create_pool(db_path: &Path, db_key: Option<[u8; 32]>) -> DbResult<DbPool>
 
 /// Run on every fresh connection: apply the encryption key first (if any),
 /// then the standard pragmas.
-fn apply_init(conn: &Connection, db_key: Option<&[u8; 32]>) -> rusqlite::Result<()> {
+fn file_manager(
+    db_path: &Path,
+    db_key: Option<[u8; 32]>,
+    policy: DurabilityPolicy,
+) -> SqliteConnectionManager {
+    SqliteConnectionManager::file(db_path)
+        .with_init(move |conn| apply_init(conn, db_key.as_ref(), policy))
+}
+
+fn apply_init(
+    conn: &Connection,
+    db_key: Option<&[u8; 32]>,
+    policy: DurabilityPolicy,
+) -> rusqlite::Result<()> {
     if let Some(key) = db_key {
         crate::encryption::apply_pragma_key(conn, key)?;
     }
-    apply_pragmas(conn)
+    apply_pragmas(conn, policy)
 }
 
 /// Create an in-memory connection pool (useful for tests).
@@ -73,7 +96,8 @@ fn apply_init(conn: &Connection, db_key: Option<&[u8; 32]>) -> rusqlite::Result<
 ///
 /// Returns [`DbError::Pool`] if the pool cannot be built.
 pub fn create_memory_pool() -> DbResult<DbPool> {
-    let manager = SqliteConnectionManager::memory().with_init(|conn| apply_pragmas(conn));
+    let manager = SqliteConnectionManager::memory()
+        .with_init(|conn| apply_pragmas(conn, DurabilityPolicy::WalNormal));
     let pool = Pool::builder()
         .max_size(1)
         .build(manager)
@@ -85,6 +109,78 @@ pub fn create_memory_pool() -> DbResult<DbPool> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn e18_replacement_uses_same_production_manager_and_key_order() {
+        use r2d2::ManageConnection;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        struct RetiringManager {
+            real: SqliteConnectionManager,
+            retire: Arc<AtomicBool>,
+            opened: Arc<AtomicUsize>,
+        }
+        impl ManageConnection for RetiringManager {
+            type Connection = Connection;
+            type Error = rusqlite::Error;
+            fn connect(&self) -> Result<Connection, Self::Error> {
+                let conn = self.real.connect()?;
+                self.opened.fetch_add(1, Ordering::SeqCst);
+                Ok(conn)
+            }
+            fn is_valid(&self, conn: &mut Connection) -> Result<(), Self::Error> {
+                self.real.is_valid(conn)
+            }
+            fn has_broken(&self, _: &mut Connection) -> bool {
+                self.retire.swap(false, Ordering::SeqCst)
+            }
+        }
+        for policy in [DurabilityPolicy::WalNormal, DurabilityPolicy::WalFull] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("synthetic-replacement.db");
+            let retire = Arc::new(AtomicBool::new(false));
+            let opened = Arc::new(AtomicUsize::new(0));
+            let manager = RetiringManager {
+                real: file_manager(&path, Some([0x18; 32]), policy),
+                retire: Arc::clone(&retire),
+                opened: Arc::clone(&opened),
+            };
+            // Only test retirement differs; every physical open delegates to
+            // the EXACT manager factory used by create_pool_with_durability.
+            let pool = Pool::builder().max_size(1).build(manager).unwrap();
+            let conn = pool.get().unwrap();
+            conn.execute_batch("CREATE TABLE marker(value); INSERT INTO marker VALUES (18); CREATE TEMP TABLE connection_only(value);").unwrap();
+            retire.store(true, Ordering::SeqCst);
+            drop(conn);
+            let replacement = pool.get().unwrap();
+            assert_eq!(
+                opened.load(Ordering::SeqCst),
+                2,
+                "physical replacement, not checkout reuse"
+            );
+            let synchronous: i64 = replacement
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                synchronous,
+                policy.synchronous(),
+                "E18_REPLACEMENT_POLICY_REQUIRED"
+            );
+            assert_eq!(
+                replacement
+                    .query_row("SELECT value FROM marker", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                18
+            );
+            assert!(
+                replacement
+                    .prepare("SELECT * FROM connection_only")
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn memory_pool_creates_and_connects() {
