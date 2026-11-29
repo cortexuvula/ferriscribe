@@ -1,0 +1,103 @@
+# Changelog
+
+All notable changes to FerriScribe are documented here. The format follows
+Keep a Changelog. The application version is the one carried by
+`src-tauri/Cargo.toml`, `package.json`, `src-tauri/tauri.conf.json` and the
+`rust-medical-assistant` entry of `Cargo.lock` (kept in sync by
+`scripts/check-version-sync.mjs` and the CI lock check); the 13 `medical-*`
+library crates version independently and are not bumped with app releases.
+Releases before 0.86.0 were recorded only as `chore(release): vX.Y.Z`
+commits — see `git log --grep='chore(release)'`.
+
+## [0.86.0] — 2026-11-29 — DB-safety release (Stages 17–18 accepted; Stage 19 dormant)
+
+Cut from `feat/db-safety-stage17-18` (off `master` @ v0.85.1, `299f1288`) by the
+owner's release-split decision of 2026-11-29. Full notes, verification record
+and upgrade/rollback posture: [`docs/release-0.86.0.md`](docs/release-0.86.0.md).
+Per-path classification of every changed file against the dormant Stage-19
+feature: [`docs/release-0.86.0-split-audit.json`](docs/release-0.86.0-split-audit.json).
+
+### Added
+
+- **Database schema 21 → 25** (one-way migrations 22 `audio_artifacts`,
+  23 `content_identities`, 24 `recording_edit_receipts`,
+  25 `recording_generated_drafts`).
+- **Data-directory ownership leases (DB-07)** — process-death-released OS file
+  locks; a second FerriScribe process no longer initializes against a data
+  directory another process owns.
+- **Generated-draft conflict safety (Stage 17 E2)** — a generated output that
+  conflicts with a concurrent clinician edit, a dirty/uncertain editor
+  frontier, or changed input is kept as an *encrypted, unapplied draft*
+  (`recording_generated_drafts`) instead of being auto-applied. New banner with
+  Preview / Apply Draft / Dismiss / Retry Save Draft; truthful pipeline stages
+  (`draft_retained`, `preservation_failed`); close/quit/restart refuse to exit
+  while an output is still unpersisted (`RESTART_REFUSED_RETRY_DRAFTS_UNPERSISTED`);
+  capacity refusal before inference when the retry map is full.
+- **Durable content identity and edit receipts (Stage 14–15 E1a/E1b)** — every
+  content field carries identity generations; every editor commit and
+  generated publish goes through the edit coordinator / barrier and leaves an
+  immutable receipt. Authenticated mobile `PUT`s join the same field admission.
+- **Immutable cleanup intents and guarded drains (Stage 10 C2 / DB-02)** — every
+  purge caller commits individually identified cleanup intents inside the purge
+  transaction and drains them through one implementation
+  (`src-tauri/src/cleanup_drain.rs`) with object/generation identity checks;
+  no path-wide destructive loops. The Trash panel reports `cleanupBlocked`
+  honestly instead of promising automatic completion.
+- **Backup verification and restore (Stages 03–07)** — one-shot target-copy
+  verifier binary `ferriscribe-backup-verifier` and fail-closed launcher
+  `ferriscribe-verifier-launcher`; restore flow with `KeyInstall::Skip`;
+  remote retention and remote source jobs; coverage accounting and the v4
+  free-space capacity gate; Settings → Backup pane renders *verified recovery
+  point* vs *local-only* vs *DB_ONLY* truthfully (stale or invalid timestamps
+  are never painted green).
+- **Explicit durability policy API (Stage 18 F2)** —
+  `medical_db::pool::create_pool_with_durability(path, key, DurabilityPolicy::{WalNormal, WalFull})`.
+  Existing `create_pool` / `Database::open` stay WAL/NORMAL; there is no setting,
+  environment switch or UI preference yet (owner default selection pending).
+- **Bounded diagnostics (Stage 18 F2)** —
+  `medical_db::diagnostics::DiagnosticRecord { category (closed enum), count }`:
+  a machine payload that cannot carry text, identifiers, paths or keys.
+- **Coordinated DB file-family transitions (Stage 12 D2 / DB-05+DB-06)** — one
+  coordinator for plaintext → encrypted migration, snapshot placement, parking
+  and rollback; a deliberate private plaintext recovery copy is retained after
+  success and its separately qualified retirement is documented, not claimed.
+- **Audio artifact evidence (Stage 02 B1a)** — local-only audio evidence and
+  capture reservations persisted inside the encrypted DB, distinguishing
+  "audio on a synced partner" from "audio lost" from "audio-free by intent".
+
+### Changed
+
+- Keychain: per-account secret removal API (`delete_secret`) routed through the
+  same provider machinery as every other secret access (Stage 12 D2).
+- Trash and ConfirmDialog accessibility (Stage 13): 4.5:1 text/action contrast
+  on the actual tokens in both themes, viewport-constrained scrollable dialog,
+  complete headings at 320 px / 200 % zoom, wrapping toolbar and rows.
+- Backup progress-step log contrast ≥ 4.5:1 on the tertiary surface (Stage 11 P6).
+- Test fixtures in `medical-backup` pin the rustls `CryptoProvider` explicitly
+  (`install_test_crypto_provider`) so the TLS fixtures run under
+  `cargo test --workspace`, where workspace-wide feature unification enables
+  both `aws-lc-rs` and `ring` on rustls. Test-only; the production client goes
+  through reqwest, which selects its provider explicitly.
+
+### Dormant (shipped, not active)
+
+- **Stage 19 native interposition (`synthetic-native` feature)** — all sources
+  are on the branch but off by default in every manifest
+  (`default = []` in `src-tauri`, `crates/db`, `crates/security`,
+  `crates/backup`); the vendored `tauri-plugin-single-instance-stage19` is an
+  optional dependency enabled only by that feature. Default builds compile the
+  Stage 17/18 paths; see the split audit for per-file gating evidence.
+
+### Not in this release
+
+- Stage 19 acceptance/activation — separate lane (`t_2343695f`).
+- Cargo advisory clearance — `libsqlite3-sys` CVE-2026-119375 and `quinn-udp`
+  are release blockers tracked on their own card; they must land before the
+  install gate. The 11 open Dependabot PRs are triaged there too.
+- No tag, no install, no publication — install and release remain owner gates.
+
+## [0.85.1] and earlier
+
+See `git log --grep='chore(release)'` (0.85.1 · 2026-11-03 · trash purge repair;
+0.85.0 · Purge Now with durable cleanup recovery; 0.84.0 · two-day Trash
+recovery window).
