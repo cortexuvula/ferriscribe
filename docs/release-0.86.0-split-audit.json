@@ -1,6 +1,6 @@
 {
   "schema": "ferriscribe-release-split-audit/v1",
-  "generated_utc": "2026-11-29T20:42:16Z",
+  "generated_utc": "2026-11-29T20:44:36Z",
   "generator": "python3 scripts/release-split-audit.py --base master --out docs/release-0.86.0-split-audit.json --receipts /Users/cortexuvula/.hermes/profiles/turing/cache/scratch/t_896e316f-receipts/final",
   "branch": "feat/db-safety-stage17-18",
   "base": {
@@ -9,16 +9,16 @@
   },
   "version": "0.86.0",
   "counts": {
-    "git_status_entries": 192,
+    "git_status_entries": 1,
     "files": 230,
-    "modified": 97,
-    "added": 133,
-    "stage17-18": 178,
-    "stage19-dormant": 26,
-    "shared": 21,
+    "modified": 230,
+    "added": 0,
+    "stage17-18": 179,
+    "stage19-dormant": 23,
+    "shared": 23,
     "release-meta": 5
   },
-  "tree_digest_sha256": "57573812d151eee14d62bbf7a4c35d62b699ff929433954e451798fdcdc4eb12",
+  "tree_digest_sha256": "b2e45a7663b5afd673dbecde5f2ccc79e07c9a495bf08303619e58d182cb4c4f",
   "self": {
     "path": "docs/release-0.86.0-split-audit.json",
     "note": "this audit file is excluded from `files` (it cannot carry its own digest); it is a release-meta path"
@@ -211,9 +211,9 @@
   "files": [
     {
       "path": "CHANGELOG.md",
-      "status": "added",
-      "sha256": "c667b9dfda731f9c04fba116ad39d89bd6d46f82a0a1e6ee56c90efc9e75b87f",
-      "bytes": 6229,
+      "status": "modified",
+      "sha256": "efa739bddf983b555cea7ae4e730253fa08f75786d97d227766bd72b8d5d8969",
+      "bytes": 6327,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact",
@@ -255,7 +255,7 @@
     },
     {
       "path": "crates/backup/examples/stage18_f2.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "e5190024f1509252c90322d9e5614f272d47a605de024574230662aa66374cce",
       "bytes": 16588,
       "category": "stage17-18",
@@ -264,15 +264,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 393,
+          "added": 392,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 393,
+          "added_outside_gates": 392,
           "attribute_lines": 0,
           "substantive_default_path_changes": 387
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -299,7 +299,7 @@
     },
     {
       "path": "crates/backup/src/bin/verifier-launcher.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "c95d77051e01b4ed0aa5f6a6feaa350f1ced61b9f015869cdbbad0faacbae3c9",
       "bytes": 3515,
       "category": "stage17-18",
@@ -308,20 +308,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 91,
+          "added": 90,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 91,
+          "added_outside_gates": 90,
           "attribute_lines": 0,
           "substantive_default_path_changes": 58
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/backup/src/bin/verifier.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "3d7e41772c4fdd2f61cf9bde64c35e5b5986ac9a3e199d8ce79dd3da320d91d8",
       "bytes": 11452,
       "category": "stage17-18",
@@ -330,15 +330,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 278,
+          "added": 277,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 278,
+          "added_outside_gates": 277,
           "attribute_lines": 0,
           "substantive_default_path_changes": 208
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -365,7 +365,7 @@
     },
     {
       "path": "crates/backup/src/coverage.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "ed5050e0897736bfec0dee2f937e24e01f3e0a1d32613945192bb6aad48050bb",
       "bytes": 16779,
       "category": "stage17-18",
@@ -374,15 +374,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 431,
+          "added": 430,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 431,
+          "added_outside_gates": 430,
           "attribute_lines": 0,
           "substantive_default_path_changes": 297
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -463,7 +463,7 @@
     },
     {
       "path": "crates/backup/src/launcher.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "95ef76824bf5016bc4528bae24c01e5165985b7e6ac6c79df21da2542e9249c4",
       "bytes": 29363,
       "category": "stage17-18",
@@ -472,15 +472,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 653,
+          "added": 652,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 653,
+          "added_outside_gates": 652,
           "attribute_lines": 0,
           "substantive_default_path_changes": 453
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -601,7 +601,7 @@
     },
     {
       "path": "crates/backup/src/remote_retention.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "0ad1390543117d1d2f58b477c0a028690661f35cb3fa3f23f3700d646d88a0b5",
       "bytes": 123656,
       "category": "stage17-18",
@@ -610,20 +610,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 2928,
+          "added": 2927,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 2928,
+          "added_outside_gates": 2927,
           "attribute_lines": 0,
           "substantive_default_path_changes": 2350
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/backup/src/restore_flow.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "4bf2bc20c7e2ce65b5e938ad1cd6cf344491b0545283f2aa21504dbd40fac647",
       "bytes": 57820,
       "category": "stage17-18",
@@ -632,20 +632,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 1373,
+          "added": 1372,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 1373,
+          "added_outside_gates": 1372,
           "attribute_lines": 0,
           "substantive_default_path_changes": 1079
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/backup/src/retention.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "db4bead56b695560e2d5eb9bcf40233b57169d9f6d77d90ca68a67f598f55079",
       "bytes": 88436,
       "category": "stage17-18",
@@ -654,15 +654,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 2210,
+          "added": 2209,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 2210,
+          "added_outside_gates": 2209,
           "attribute_lines": 0,
           "substantive_default_path_changes": 1756
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -689,7 +689,7 @@
     },
     {
       "path": "crates/backup/src/source_remote.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "dcf23685c5df5b9fb84d7210c9413634301170fc4867e51ffe6e96caac05926c",
       "bytes": 32612,
       "category": "stage17-18",
@@ -698,15 +698,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 838,
+          "added": 837,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 838,
+          "added_outside_gates": 837,
           "attribute_lines": 0,
           "substantive_default_path_changes": 686
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -755,32 +755,44 @@
     },
     {
       "path": "crates/backup/src/synthetic_native.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "d863a5c45d55446f02d63809d1b15d44262e7b4779cb786e0e308ba8fda4d3e9",
       "bytes": 26545,
-      "category": "stage19-dormant",
+      "category": "shared",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 725,
+          "added": 724,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 725,
+          "added_outside_gates": 724,
           "attribute_lines": 0,
           "substantive_default_path_changes": 702
         },
-        "gating": "module-declaration",
-        "declared_at": "crates/backup/src/lib.rs:45",
-        "declaration": "pub mod synthetic_native;",
-        "guard": "crates/backup/src/lib.rs:44 #[cfg(all(unix, feature = \"synthetic-native\"))]"
+        "gating": "mixed \u2014 accepted-work changes on the default path plus synthetic-native-gated additions (statement-level probes / alternate data-dir / restart paths)",
+        "default_path_change_examples": [
+          "3: use medical_security::keychain::{KeychainError, KeychainResult, SecretProvider};",
+          "4: use serde::{Deserialize, Serialize};",
+          "5: use sha2::{Digest, Sha256};",
+          "6: use std::collections::BTreeMap;",
+          "7: use std::path::{Path, PathBuf};",
+          "8: use std::sync::{",
+          "9: Arc, Mutex, OnceLock,",
+          "10: atomic::{AtomicUsize, Ordering},",
+          "11: };",
+          "13: const STAGE: &str = \"/Users/cortexuvula/.hermes/ops/ferriscribe-db-safety-20261105/stage19\";",
+          "14: #[derive(Deserialize)]",
+          "15: #[serde(deny_unknown_fields)]"
+        ],
+        "review": null
       }
     },
     {
       "path": "crates/backup/src/verifier.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "7eb90146b938917584fcad4f26fd6cdb3a4178aab47627df349ea95940cb6c0d",
       "bytes": 214792,
       "category": "stage17-18",
@@ -789,20 +801,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 5001,
+          "added": 5000,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 5001,
+          "added_outside_gates": 5000,
           "attribute_lines": 0,
           "substantive_default_path_changes": 4155
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/backup/tests/a2993_draft_verifier.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "c4ba6dd6623a821b4ebcfc877b07a049c3ed974184cfff6a98067d39f6631833",
       "bytes": 7192,
       "category": "stage17-18",
@@ -811,15 +823,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 191,
+          "added": 190,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 191,
+          "added_outside_gates": 190,
           "attribute_lines": 0,
           "substantive_default_path_changes": 188
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -857,7 +869,7 @@
     },
     {
       "path": "crates/db/src/audio_artifacts.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "d8bc7cce930d4dd83bb3e2ebf7e12a92ff637f09af0c2a0164f89e37758a00b7",
       "bytes": 51167,
       "category": "stage17-18",
@@ -866,20 +878,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 1320,
+          "added": 1319,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 1320,
+          "added_outside_gates": 1319,
           "attribute_lines": 0,
           "substantive_default_path_changes": 1091
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/src/cleanup_intent.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "d898576dad84a847f3f59b62ef0a6096df433d906fd7e449ec5a935a7f902414",
       "bytes": 34874,
       "category": "stage17-18",
@@ -888,20 +900,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 880,
+          "added": 879,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 880,
+          "added_outside_gates": 879,
           "attribute_lines": 0,
           "substantive_default_path_changes": 664
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/src/content_edit.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "462777d993c4d05164aea64ac411a254b9dc4bee10c98638e8023655e35c7c94",
       "bytes": 25841,
       "category": "stage17-18",
@@ -910,20 +922,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 667,
+          "added": 666,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 667,
+          "added_outside_gates": 666,
           "attribute_lines": 0,
           "substantive_default_path_changes": 492
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/src/content_identity.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "cbc530009b29b755500f9b81f44fc8a47e52569ab2bfdd751f17479a46f1edb9",
       "bytes": 29882,
       "category": "stage17-18",
@@ -932,15 +944,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 729,
+          "added": 728,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 729,
+          "added_outside_gates": 728,
           "attribute_lines": 0,
           "substantive_default_path_changes": 545
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -967,7 +979,7 @@
     },
     {
       "path": "crates/db/src/diagnostics.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "6ea2397e91f973b3c947582b5ccee7c13075f678f837e3a19ce8081d54add501",
       "bytes": 6899,
       "category": "stage17-18",
@@ -976,20 +988,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 173,
+          "added": 172,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 173,
+          "added_outside_gates": 172,
           "attribute_lines": 0,
           "substantive_default_path_changes": 153
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/src/durability.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "894ffd9b891b28c786a0256c4fb37b6ed7f2de1b8a536eb744ec82f6dd3201fa",
       "bytes": 458,
       "category": "stage17-18",
@@ -998,15 +1010,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 19,
+          "added": 18,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 19,
+          "added_outside_gates": 18,
           "attribute_lines": 0,
           "substantive_default_path_changes": 15
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -1033,7 +1045,7 @@
     },
     {
       "path": "crates/db/src/family_transition.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "2ce9b9529d58fe88042abffff6615851d63306ec093d3d9127266aedcfca021b",
       "bytes": 146326,
       "category": "stage17-18",
@@ -1042,20 +1054,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 3462,
+          "added": 3461,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 3462,
+          "added_outside_gates": 3461,
           "attribute_lines": 0,
           "substantive_default_path_changes": 2810
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/src/file_identity.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "609b26c3ffd06b5e3bfb42104b9f0bde5cb70daeae4bf966078d62b8d9c9e7ba",
       "bytes": 18880,
       "category": "stage17-18",
@@ -1064,20 +1076,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 478,
+          "added": 477,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 478,
+          "added_outside_gates": 477,
           "attribute_lines": 0,
           "substantive_default_path_changes": 350
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/src/generated_drafts.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "b1a5c58b4843c03be9f210f806ed72852ae4f22dc394a0f04979f6e3d4bb6a42",
       "bytes": 61126,
       "category": "stage17-18",
@@ -1086,15 +1098,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 1527,
+          "added": 1526,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 1527,
+          "added_outside_gates": 1526,
           "attribute_lines": 0,
           "substantive_default_path_changes": 1315
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -1121,7 +1133,7 @@
     },
     {
       "path": "crates/db/src/migrations/m022_audio_artifacts.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "fa3958d7b0268953c85a013cad868f1bb98beef64b44d8471edacc44a1efff4e",
       "bytes": 2343,
       "category": "stage17-18",
@@ -1130,20 +1142,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 55,
+          "added": 54,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 55,
+          "added_outside_gates": 54,
           "attribute_lines": 0,
           "substantive_default_path_changes": 31
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/src/migrations/m023_content_identities.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "f87fce410caffc9a7d8c43b4a9e35e6f339c1057f4165a76a738421e079fce23",
       "bytes": 3259,
       "category": "stage17-18",
@@ -1152,20 +1164,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 75,
+          "added": 74,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 75,
+          "added_outside_gates": 74,
           "attribute_lines": 0,
           "substantive_default_path_changes": 46
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/src/migrations/m024_recording_edit_receipts.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "3f75cd9c3e083d1fa9801635f72cba965c025a5b28664a54bcf61a7bb1c82877",
       "bytes": 2485,
       "category": "stage17-18",
@@ -1174,20 +1186,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 52,
+          "added": 51,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 52,
+          "added_outside_gates": 51,
           "attribute_lines": 0,
           "substantive_default_path_changes": 29
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/src/migrations/m025_recording_generated_drafts.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "d68b88d1fc4d4a3e3cd446f274854f8c276ae3f1bd41674dbbcf4747f06eebe1",
       "bytes": 3161,
       "category": "stage17-18",
@@ -1196,15 +1208,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 60,
+          "added": 59,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 60,
+          "added_outside_gates": 59,
           "attribute_lines": 0,
           "substantive_default_path_changes": 39
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -1231,7 +1243,7 @@
     },
     {
       "path": "crates/db/src/ownership.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "e228f8461d053cdbdfda94f8bb5fb733b5b0dbe2792b6abe31402f387f39b6f8",
       "bytes": 31931,
       "category": "shared",
@@ -1249,15 +1261,15 @@
         ],
         "unknown_predicates": [],
         "metrics": {
-          "added": 733,
+          "added": 732,
           "removed": 0,
           "added_in_enabled_gates": 4,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 729,
+          "added_outside_gates": 728,
           "attribute_lines": 0,
           "substantive_default_path_changes": 449
         },
-        "gating": "mixed \u2014 accepted-work file that also carries synthetic-native-gated items",
+        "gating": "mixed \u2014 accepted-work changes on the default path plus synthetic-native-gated additions (statement-level probes / alternate data-dir / restart paths)",
         "default_path_change_examples": [
           "52: use std::fs::OpenOptions;",
           "53: use std::path::{Path, PathBuf};",
@@ -1343,7 +1355,7 @@
     },
     {
       "path": "crates/db/tests/a2993_draft_constraints.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "b62aab301886861ec1d9826defb7f2f0f6fc187a62576e52b44f58a1e7f1003f",
       "bytes": 5471,
       "category": "stage17-18",
@@ -1352,20 +1364,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 155,
+          "added": 154,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 155,
+          "added_outside_gates": 154,
           "attribute_lines": 0,
           "substantive_default_path_changes": 151
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/tests/content_edit_e1b.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "65de0eda2f1e05ba3c51af10be390ad75e557dfe3daade11d23fa6c07202a4a8",
       "bytes": 19529,
       "category": "stage17-18",
@@ -1374,20 +1386,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 485,
+          "added": 484,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 485,
+          "added_outside_gates": 484,
           "attribute_lines": 0,
           "substantive_default_path_changes": 398
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/tests/content_identity_e1a.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "30b7a5c172ffcc70aa59aed6a885d2bcaa7c070e2e4cfe003a0672aba2c5e41b",
       "bytes": 27565,
       "category": "stage17-18",
@@ -1396,15 +1408,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 716,
+          "added": 715,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 716,
+          "added_outside_gates": 715,
           "attribute_lines": 0,
           "substantive_default_path_changes": 567
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -1453,7 +1465,7 @@
     },
     {
       "path": "crates/db/tests/durability_f2.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "9a86759f97c74b2ec5972bd931b0492617a65bb19b3cd232f3cbe263e88ca554",
       "bytes": 3781,
       "category": "stage17-18",
@@ -1462,15 +1474,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 101,
+          "added": 100,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 101,
+          "added_outside_gates": 100,
           "attribute_lines": 0,
           "substantive_default_path_changes": 95
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -1497,7 +1509,7 @@
     },
     {
       "path": "crates/db/tests/generated_draft_purge_e17_7.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "2206291fd117994d826aee1de8afca887ead956f283d8c8c8fd8b2487e9a7b88",
       "bytes": 18637,
       "category": "stage17-18",
@@ -1506,20 +1518,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 508,
+          "added": 507,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 508,
+          "added_outside_gates": 507,
           "attribute_lines": 0,
           "substantive_default_path_changes": 472
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/tests/purge_db02_c1.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "90b0a1f1d729f8196a33379d984b54fe77fd9e4d05cebb0654b0d477a85cfe03",
       "bytes": 29111,
       "category": "stage17-18",
@@ -1528,20 +1540,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 753,
+          "added": 752,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 753,
+          "added_outside_gates": 752,
           "attribute_lines": 0,
           "substantive_default_path_changes": 585
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/tests/purge_db02_c1_outcome.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "abe00430521ea73eeea614980443238acbe631b1bb728ac8a20f604754643e92",
       "bytes": 6680,
       "category": "stage17-18",
@@ -1550,20 +1562,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 192,
+          "added": 191,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 192,
+          "added_outside_gates": 191,
           "attribute_lines": 0,
           "substantive_default_path_changes": 166
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "crates/db/tests/purge_db02_c2_stage10.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "8b5fb50106cb460c61c7797f8e28b24690524955598c8317e4d2622f4324c779",
       "bytes": 20131,
       "category": "stage17-18",
@@ -1572,15 +1584,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 497,
+          "added": 496,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 497,
+          "added_outside_gates": 496,
           "attribute_lines": 0,
           "substantive_default_path_changes": 394
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -1775,7 +1787,7 @@
     },
     {
       "path": "docs/purge-c1-c2-handoff.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "de94b81a64e6f51958fefc2ac55e34257ae259e9fb41f5ef905315e6a2669cd1",
       "bytes": 7899,
       "category": "stage17-18",
@@ -1786,7 +1798,7 @@
     },
     {
       "path": "docs/purge-c2-handoff.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "b2d3f02157e53a47b8d49bc2c56ead951f729e5e0deafd1e3f21a585b3ecf8b5",
       "bytes": 11451,
       "category": "stage17-18",
@@ -1797,7 +1809,7 @@
     },
     {
       "path": "docs/release-0.86.0.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "7b4a510cbb2d147073decc3a5958f02eeeaff6fa28a3bb4e6a44e8f8fa3960bd",
       "bytes": 15033,
       "category": "release-meta",
@@ -1808,7 +1820,7 @@
     },
     {
       "path": "docs/remote-retention-b2a-b2b-handoff.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "3cfbc2e2e5d95d335cd8ab12d01fa4de6ea71fd8fa94d5d391d57ff6ddb747ff",
       "bytes": 6818,
       "category": "stage17-18",
@@ -1819,7 +1831,7 @@
     },
     {
       "path": "docs/remote-source-b2b2-handoff.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "6cfb9b81000a31a5740c184751c98a928b82f12c9054a8d9009f43e1cc88ad61",
       "bytes": 6918,
       "category": "stage17-18",
@@ -1830,7 +1842,7 @@
     },
     {
       "path": "docs/remote-verifier-b2b1-b2b2-handoff.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "c3461218eb66f725b26db1fb41d23e01376fad9904a9a79a51603aaf8540add6",
       "bytes": 6302,
       "category": "stage17-18",
@@ -1841,7 +1853,7 @@
     },
     {
       "path": "docs/runbooks/backup-source-qualification.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "f1eb7598501f1460b0da1ce02129b0ab6ca5bd335396abea41b3140a97fadb39",
       "bytes": 3800,
       "category": "stage17-18",
@@ -1852,7 +1864,7 @@
     },
     {
       "path": "docs/runbooks/verifier-offline-provisioning.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "5439703869ca7cce056623b8c4c7ba1557ffe134f501aca111384bea852a27dd",
       "bytes": 7697,
       "category": "stage17-18",
@@ -1863,7 +1875,7 @@
     },
     {
       "path": "docs/stage16-e1c.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "8c4f0b0c2216a5a895d4dc4bdb4b8489345f82d93d839e9da89695754f21f6b3",
       "bytes": 11051,
       "category": "stage17-18",
@@ -1875,7 +1887,7 @@
     },
     {
       "path": "docs/stage17-e2-runbook.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "7e5b48b0b7232e8bdba29a748a02672741695bb00f4fb2d1547105623e573f13",
       "bytes": 12186,
       "category": "stage17-18",
@@ -1886,7 +1898,7 @@
     },
     {
       "path": "docs/stage18-f2-durability.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "78ce93dd3690b26fe1186cd18a4a28263127a75c5471a6827a8ad2365c50032c",
       "bytes": 7156,
       "category": "stage17-18",
@@ -1908,7 +1920,7 @@
     },
     {
       "path": "scripts/release-split-audit.py",
-      "status": "added",
+      "status": "modified",
       "sha256": "8ae9d9c491ef8df67fefa3a3c24100bb373915c583b723fe068374406f4f73c6",
       "bytes": 42752,
       "category": "release-meta",
@@ -1919,7 +1931,7 @@
     },
     {
       "path": "scripts/stage17/a2993-bridge.vitest.config.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "410101443d5ea700bb5008e67f68c9cf16233db401011cb95ffbd04a14b99431",
       "bytes": 211,
       "category": "stage17-18",
@@ -1930,7 +1942,7 @@
     },
     {
       "path": "scripts/stage17/a2993-unready-bridge.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "401c3288b3109df4bf23916b8d4af009d0ca386f4d4437fb1930d7d929c66efd",
       "bytes": 2839,
       "category": "stage17-18",
@@ -1941,7 +1953,7 @@
     },
     {
       "path": "scripts/stage17/bridge.vitest.config.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "81b4510c3ca5c44f54ee6ed9e8410b15144a1cad34295b0286a40a4de9eda894",
       "bytes": 206,
       "category": "stage17-18",
@@ -1952,7 +1964,7 @@
     },
     {
       "path": "scripts/stage17/frontend-bridge.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "4c8104e8ef9790723ac99a86e9a89dfe76decf2dd54f5b7385de7c399fdfe1b5",
       "bytes": 3023,
       "category": "stage17-18",
@@ -1974,7 +1986,7 @@
     },
     {
       "path": "src-tauri/examples/a2993_dispatch.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "49c65644ebf9d3ea69b21a1ebb848407fe04301ca5af34054ff0683392964fc4",
       "bytes": 2047,
       "category": "stage17-18",
@@ -1983,20 +1995,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 66,
+          "added": 65,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 66,
+          "added_outside_gates": 65,
           "attribute_lines": 0,
           "substantive_default_path_changes": 62
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/examples/a2993_dispatch_cases.rs.inc",
-      "status": "added",
+      "status": "modified",
       "sha256": "ac5c35bd2c3fe01d3d24fe8fd837c8c69e23608b2c15a3c0187c5c2a3e1bdfa3",
       "bytes": 16171,
       "category": "stage17-18",
@@ -2005,20 +2017,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 479,
+          "added": 478,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 479,
+          "added_outside_gates": 478,
           "attribute_lines": 0,
           "substantive_default_path_changes": 469
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/cleanup_drain.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "ef8a458e56285fe0993ecdf920a916d6c5cc9d2aad9e9dc7cd8cf8271cc6a6f4",
       "bytes": 72383,
       "category": "stage17-18",
@@ -2027,15 +2039,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 1644,
+          "added": 1643,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 1644,
+          "added_outside_gates": 1643,
           "attribute_lines": 0,
           "substantive_default_path_changes": 1283
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -2128,7 +2140,7 @@
     },
     {
       "path": "src-tauri/src/commands/edit_barrier.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "c4975a5d1cc0a46df5649f372f2181bde55b69d363bca92a5cbd39051f0a38cb",
       "bytes": 7306,
       "category": "shared",
@@ -2154,15 +2166,15 @@
         ],
         "unknown_predicates": [],
         "metrics": {
-          "added": 197,
+          "added": 196,
           "removed": 0,
           "added_in_enabled_gates": 12,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 185,
+          "added_outside_gates": 184,
           "attribute_lines": 0,
           "substantive_default_path_changes": 160
         },
-        "gating": "mixed \u2014 accepted-work file that also carries synthetic-native-gated items",
+        "gating": "mixed \u2014 accepted-work changes on the default path plus synthetic-native-gated additions (statement-level probes / alternate data-dir / restart paths)",
         "default_path_change_examples": [
           "4: use crate::{",
           "5: edit_coordinator::{EditCoordinator, FrontierPhase},",
@@ -2182,7 +2194,7 @@
     },
     {
       "path": "src-tauri/src/commands/edit_operations.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "58957422ca8991e0a450a27662ed7ef483d9006b8c84414a23caf05813bc81ce",
       "bytes": 16081,
       "category": "stage17-18",
@@ -2191,20 +2203,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 431,
+          "added": 430,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 431,
+          "added_outside_gates": 430,
           "attribute_lines": 0,
           "substantive_default_path_changes": 340
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/commands/generated_drafts.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "ed65b6a085c808d7acf1c76f24a686372af453107b86500f1197b62fa9067ecd",
       "bytes": 29713,
       "category": "stage17-18",
@@ -2213,20 +2225,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 731,
+          "added": 730,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 731,
+          "added_outside_gates": 730,
           "attribute_lines": 0,
           "substantive_default_path_changes": 570
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/commands/generation/e2_frontend_bridge_tests.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "2ca908e612ec5a7d528743d9b417507b8a5ff138290b126548fbf9444503b5e2",
       "bytes": 10809,
       "category": "stage17-18",
@@ -2235,20 +2247,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 305,
+          "added": 304,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 305,
+          "added_outside_gates": 304,
           "attribute_lines": 0,
           "substantive_default_path_changes": 299
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/commands/generation/e2_journey_tests.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "81cf4873fb2d242db0cb942fd99c3765ff11072fef48b09b16f4b9cd20813e04",
       "bytes": 28444,
       "category": "stage17-18",
@@ -2257,20 +2269,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 792,
+          "added": 791,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 792,
+          "added_outside_gates": 791,
           "attribute_lines": 0,
           "substantive_default_path_changes": 675
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/commands/generation/e2_ownership_tests.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "b9ef7015044d19c8720b14ef7170da5ed3828cfb17f4abf27c73933fc15b1cb1",
       "bytes": 9256,
       "category": "stage17-18",
@@ -2279,20 +2291,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 243,
+          "added": 242,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 243,
+          "added_outside_gates": 242,
           "attribute_lines": 0,
           "substantive_default_path_changes": 236
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/commands/generation/e2_publish.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "27bf98ab9583b7a48208824dc8b2c5ed65e8eb270b28dd782ee4852fa4e0d2f2",
       "bytes": 51736,
       "category": "stage17-18",
@@ -2301,20 +2313,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 1406,
+          "added": 1405,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 1406,
+          "added_outside_gates": 1405,
           "attribute_lines": 0,
           "substantive_default_path_changes": 1199
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/commands/generation/e2_stt_backup_tests.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "e3849150ced400c84de3a673548c24423bd5c943c76d03859622af5edaf8940a",
       "bytes": 8174,
       "category": "stage17-18",
@@ -2323,15 +2335,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 209,
+          "added": 208,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 209,
+          "added_outside_gates": 208,
           "attribute_lines": 0,
           "substantive_default_path_changes": 206
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -2536,27 +2548,24 @@
     },
     {
       "path": "src-tauri/src/commands/generation/stage19.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "748dcb581728708d598b932a1eb9a5deec3290672993823f7e6457f9b3037c72",
       "bytes": 3738,
-      "category": "stage19-dormant",
+      "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 109,
+          "added": 108,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 109,
+          "added_outside_gates": 108,
           "attribute_lines": 0,
           "substantive_default_path_changes": 107
         },
-        "gating": "module-declaration",
-        "declared_at": "src-tauri/src/commands/generation/mod.rs:32",
-        "declaration": "pub(crate) mod stage19;",
-        "guard": "src-tauri/src/commands/generation/mod.rs:31 #[cfg(feature = \"synthetic-native\")]"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -3017,7 +3026,7 @@
     },
     {
       "path": "src-tauri/src/edit_coordinator.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "1f088fa5ff881094343029e224117e59fba852eb4ef0f9dfa5a5df3fc38c3172",
       "bytes": 96737,
       "category": "shared",
@@ -3035,15 +3044,15 @@
         ],
         "unknown_predicates": [],
         "metrics": {
-          "added": 2339,
+          "added": 2338,
           "removed": 0,
           "added_in_enabled_gates": 22,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 2317,
+          "added_outside_gates": 2316,
           "attribute_lines": 0,
           "substantive_default_path_changes": 1662
         },
-        "gating": "mixed \u2014 accepted-work file that also carries synthetic-native-gated items",
+        "gating": "mixed \u2014 accepted-work changes on the default path plus synthetic-native-gated additions (statement-level probes / alternate data-dir / restart paths)",
         "default_path_change_examples": [
           "45: use std::collections::{HashMap, HashSet};",
           "47: #[path = \"edit_frontier.rs\"]",
@@ -3063,7 +3072,7 @@
     },
     {
       "path": "src-tauri/src/edit_coordinator_e1b_tests.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "62ba1f5a8fd8fb097978008b51c9c186e6e2f940bcf53b70fb4a7d40c9e02b42",
       "bytes": 74071,
       "category": "stage17-18",
@@ -3072,20 +3081,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 1983,
+          "added": 1982,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 1983,
+          "added_outside_gates": 1982,
           "attribute_lines": 0,
           "substantive_default_path_changes": 1563
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/edit_frontier.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "490cd7798295cefa0f122e685bc74a263a3b428c419269bf96beb0be57780c75",
       "bytes": 13362,
       "category": "stage17-18",
@@ -3094,20 +3103,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 352,
+          "added": 351,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 352,
+          "added_outside_gates": 351,
           "attribute_lines": 0,
           "substantive_default_path_changes": 307
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/edit_frontier_tests.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "3d1cbf3a683accf7e0804a9548ad1698a4f5aa8fb408c53f439cd18e6835dc1f",
       "bytes": 13511,
       "category": "stage17-18",
@@ -3116,15 +3125,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 404,
+          "added": 403,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 404,
+          "added_outside_gates": 403,
           "attribute_lines": 0,
           "substantive_default_path_changes": 392
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -3935,32 +3944,44 @@
     },
     {
       "path": "src-tauri/src/synthetic_native.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "13879e60cf9d4409544211159bba6b22b85ef28bbc825d3b7fdbfd6fd5ae4ab7",
       "bytes": 7829,
-      "category": "stage19-dormant",
+      "category": "shared",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 206,
+          "added": 205,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 206,
+          "added_outside_gates": 205,
           "attribute_lines": 0,
           "substantive_default_path_changes": 197
         },
-        "gating": "module-declaration",
-        "declared_at": "src-tauri/src/lib.rs:38",
-        "declaration": "pub mod synthetic_native;",
-        "guard": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]"
+        "gating": "mixed \u2014 accepted-work changes on the default path plus synthetic-native-gated additions (statement-level probes / alternate data-dir / restart paths)",
+        "default_path_change_examples": [
+          "2: use std::path::{Path, PathBuf};",
+          "3: pub mod backup;",
+          "4: pub(crate) mod descriptors;",
+          "5: pub(crate) mod edits;",
+          "6: pub(crate) mod failure;",
+          "7: pub mod fixtures;",
+          "8: pub(crate) mod journey;",
+          "9: pub mod launch;",
+          "10: pub mod mobile;",
+          "11: pub mod ownership;",
+          "12: pub mod probe;",
+          "13: pub(crate) mod readback;"
+        ],
+        "review": null
       }
     },
     {
       "path": "src-tauri/src/synthetic_native.sb",
-      "status": "added",
+      "status": "modified",
       "sha256": "1d351bf64f21bfb8f59a444bdb113274bfba076a3f02dcbb4dc9f105ae1287f5",
       "bytes": 2128,
       "category": "stage19-dormant",
@@ -3971,7 +3992,7 @@
     },
     {
       "path": "src-tauri/src/synthetic_native/backup.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "0c8c2a8441babed40528d017ff1a72bfb3657542150c6b64826d40bdd70c958f",
       "bytes": 26562,
       "category": "stage17-18",
@@ -3980,20 +4001,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 703,
+          "added": 702,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 703,
+          "added_outside_gates": 702,
           "attribute_lines": 0,
           "substantive_default_path_changes": 690
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/backup_qualification.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "0deff1cfa3f16f32eb9b949cf92f59433f1e54538722fed681ff081f41e17474",
       "bytes": 10915,
       "category": "stage17-18",
@@ -4002,20 +4023,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 318,
+          "added": 317,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 318,
+          "added_outside_gates": 317,
           "attribute_lines": 0,
           "substantive_default_path_changes": 316
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/descriptors.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "760ad134f536458333ad1aa13309b6e63195a39a2217e7d6df226fbf76477ff8",
       "bytes": 6034,
       "category": "stage17-18",
@@ -4024,20 +4045,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 153,
+          "added": 152,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 153,
+          "added_outside_gates": 152,
           "attribute_lines": 0,
           "substantive_default_path_changes": 143
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/edits.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "52eb70c7906a61c5c6222acf04b0813ffd8dc314626a2a99430aa89a8265478c",
       "bytes": 7950,
       "category": "stage17-18",
@@ -4046,20 +4067,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 234,
+          "added": 233,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 234,
+          "added_outside_gates": 233,
           "attribute_lines": 0,
           "substantive_default_path_changes": 225
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/failure.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "509917d961934cd1f3b47bbb72e5279b0831d5a97199326ce6977ac57ae1b5e9",
       "bytes": 1535,
       "category": "stage17-18",
@@ -4068,20 +4089,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 36,
+          "added": 35,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 36,
+          "added_outside_gates": 35,
           "attribute_lines": 0,
           "substantive_default_path_changes": 34
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/fixtures.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "1c0c23d63958fe47e1f51938a7b4b82a5c06eef86cc08c9660237e607551c3a6",
       "bytes": 6333,
       "category": "stage17-18",
@@ -4090,20 +4111,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 165,
+          "added": 164,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 165,
+          "added_outside_gates": 164,
           "attribute_lines": 0,
           "substantive_default_path_changes": 162
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/journey.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "cb9c1f5fd1396a6cad6769e23ed527ea1ce92d710c9e613a6e3edae94309499c",
       "bytes": 5052,
       "category": "stage17-18",
@@ -4112,20 +4133,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 124,
+          "added": 123,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 124,
+          "added_outside_gates": 123,
           "attribute_lines": 0,
           "substantive_default_path_changes": 118
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/launch.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "d112ef6cb4ca88d95d831e86d6ca109e7dc4881ba7aa859835ba3af7f8fc7fdf",
       "bytes": 19097,
       "category": "stage17-18",
@@ -4134,20 +4155,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 501,
+          "added": 500,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 501,
+          "added_outside_gates": 500,
           "attribute_lines": 0,
           "substantive_default_path_changes": 487
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/mobile.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "d63d94c7f3869a1aaeae37bec5dcd93f8f8d6e931857997fcfaba551b8986f9d",
       "bytes": 5465,
       "category": "stage17-18",
@@ -4156,20 +4177,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 158,
+          "added": 157,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 158,
+          "added_outside_gates": 157,
           "attribute_lines": 0,
           "substantive_default_path_changes": 155
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/ownership.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "49be7f776dab6e1954ea3e32dea0d251b258102330304911ce4c6b616548b8ab",
       "bytes": 6682,
       "category": "stage17-18",
@@ -4178,20 +4199,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 182,
+          "added": 181,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 182,
+          "added_outside_gates": 181,
           "attribute_lines": 0,
           "substantive_default_path_changes": 169
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/probe.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "2dfda9fa6298ff89bf758c0bac3635f8cad5297c3682c71616a266b26b66464f",
       "bytes": 16936,
       "category": "stage17-18",
@@ -4200,20 +4221,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 452,
+          "added": 451,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 452,
+          "added_outside_gates": 451,
           "attribute_lines": 0,
           "substantive_default_path_changes": 426
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/readback.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "bf16ee81039de72ff29ac7a3457d929b3420277e928885ca9f197cbea6c45fc5",
       "bytes": 6501,
       "category": "stage17-18",
@@ -4222,20 +4243,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 165,
+          "added": 164,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 165,
+          "added_outside_gates": 164,
           "attribute_lines": 0,
           "substantive_default_path_changes": 155
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/recovery.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "7aa7a987ab4eeac15834090cef091126870f75a707e7e5712aaedb49a58063f9",
       "bytes": 13460,
       "category": "stage17-18",
@@ -4244,20 +4265,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 342,
+          "added": 341,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 342,
+          "added_outside_gates": 341,
           "attribute_lines": 0,
           "substantive_default_path_changes": 338
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/runtime.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "21eaf953e6ba2462d323193dbee7b25537aae47830653a6faa5694c169bd4edc",
       "bytes": 8306,
       "category": "stage17-18",
@@ -4266,20 +4287,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 220,
+          "added": 219,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 220,
+          "added_outside_gates": 219,
           "attribute_lines": 0,
           "substantive_default_path_changes": 211
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/src/synthetic_native/shutdown.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "b3d7c661a69d3cf8f3bef478a05cce9aa03ed9de1688c7c75bcbc2ab242be1a0",
       "bytes": 15846,
       "category": "stage17-18",
@@ -4288,15 +4309,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 420,
+          "added": 419,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 420,
+          "added_outside_gates": 419,
           "attribute_lines": 0,
           "substantive_default_path_changes": 409
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -4323,7 +4344,7 @@
     },
     {
       "path": "src-tauri/synthetic/tauri.conf.json",
-      "status": "added",
+      "status": "modified",
       "sha256": "48f92d98ef4d589b7dc9c4b3294d0f15687cf4d5f919fe2a05c4a638b19f40d5",
       "bytes": 974,
       "category": "stage19-dormant",
@@ -4345,7 +4366,7 @@
     },
     {
       "path": "src-tauri/tauri.synthetic.conf.json",
-      "status": "added",
+      "status": "modified",
       "sha256": "fc4d9ee539dc326519a74c70cce3014076c1a1865a63b78679d966aef8b7033c",
       "bytes": 665,
       "category": "stage19-dormant",
@@ -4356,7 +4377,7 @@
     },
     {
       "path": "src-tauri/tests/a2993_aba.rs.inc",
-      "status": "added",
+      "status": "modified",
       "sha256": "b9cb9b4d60e5e84330d9cf4ef89de9fd75c696c8ad863f58ae5bc25bdc2b748c",
       "bytes": 7526,
       "category": "stage17-18",
@@ -4365,20 +4386,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 205,
+          "added": 204,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 205,
+          "added_outside_gates": 204,
           "attribute_lines": 0,
           "substantive_default_path_changes": 200
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/tests/a2993_author_proof.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "d485142b9d135454d1e05f10b480ccccae2d307037db29651087ab386333813b",
       "bytes": 12512,
       "category": "stage17-18",
@@ -4387,20 +4408,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 359,
+          "added": 358,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 359,
+          "added_outside_gates": 358,
           "attribute_lines": 0,
           "substantive_default_path_changes": 349
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/tests/a2993_bridge.rs.inc",
-      "status": "added",
+      "status": "modified",
       "sha256": "b55f6008e0ef708cda5942c0372af952873c3a12a07c6426ad46faf1772c1a2b",
       "bytes": 9828,
       "category": "stage17-18",
@@ -4409,20 +4430,20 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 259,
+          "added": 258,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 259,
+          "added_outside_gates": 258,
           "attribute_lines": 0,
           "substantive_default_path_changes": 258
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
       "path": "src-tauri/tests/diagnostic_output_f2.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "a62893a591f67b81c9e581c48304ed6a1a88d2eca70cfefa79f88b21b05599f5",
       "bytes": 5664,
       "category": "stage17-18",
@@ -4431,15 +4452,15 @@
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 168,
+          "added": 167,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 168,
+          "added_outside_gates": 167,
           "attribute_lines": 0,
           "substantive_default_path_changes": 151
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
       }
     },
     {
@@ -4499,7 +4520,7 @@
     },
     {
       "path": "src/lib/api/editOperations.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "45d215309a5c1e2ba6c9389f1acedd359f0ffeb38cd2c63692a0deb658e8d7ea",
       "bytes": 7826,
       "category": "stage17-18",
@@ -4510,7 +4531,7 @@
     },
     {
       "path": "src/lib/api/editOperations.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "b2d10e9b35f1b022a7b0add29c3dcf3703f37f5e62b80b00153b9a99fa6e8feb",
       "bytes": 9687,
       "category": "stage17-18",
@@ -4521,7 +4542,7 @@
     },
     {
       "path": "src/lib/api/generatedDrafts.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "9d8357284eee2b1a9f85e65552760397e9b2f9785962ce0255b4e6498beec865",
       "bytes": 3729,
       "category": "stage17-18",
@@ -4598,7 +4619,7 @@
     },
     {
       "path": "src/lib/components/GeneratedDraftsBanner.svelte",
-      "status": "added",
+      "status": "modified",
       "sha256": "3f44437bba54af049b4506b1cfc871e63338362ea579965a951fc60137db0b8f",
       "bytes": 15758,
       "category": "stage17-18",
@@ -4609,7 +4630,7 @@
     },
     {
       "path": "src/lib/components/GeneratedDraftsBanner.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "67d4e0bc75b85abac59482fbea92fe6b229fb6af717d18af40bde987b39beeb1",
       "bytes": 20120,
       "category": "stage17-18",
@@ -4620,7 +4641,7 @@
     },
     {
       "path": "src/lib/components/GeneratedDraftsInspection.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "c1973005ef628de530ed649d220149e773f6a41c6f60e93c0cbac4bb42b1d910",
       "bytes": 5018,
       "category": "stage17-18",
@@ -4642,7 +4663,7 @@
     },
     {
       "path": "src/lib/components/RichEditor.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "aadb6eb6fe12fa4686acc07b9f2a741f74187c2a1677d6c664e912921d3fe7ff",
       "bytes": 4498,
       "category": "stage17-18",
@@ -4730,7 +4751,7 @@
     },
     {
       "path": "src/lib/components/settings/Backup.svelte.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "6754d1f445f6ee7e976f3bd5aeed44e29d6a3a8a4dc49f303c25e2a511aa6da4",
       "bytes": 34721,
       "category": "stage17-18",
@@ -4741,7 +4762,7 @@
     },
     {
       "path": "src/lib/components/settings/BackupJobStepContrast.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "920e12b59ae6aacb2a3b8f08ef3afea2ed745eca8c715deaccdb2fa34fcfbde4",
       "bytes": 5653,
       "category": "stage17-18",
@@ -4763,7 +4784,7 @@
     },
     {
       "path": "src/lib/components/settings/BackupWizard.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "f3ebe31f8acc40a32628e554720365f2db41b57b5e54a6b3fb791bca23b5962c",
       "bytes": 24792,
       "category": "stage17-18",
@@ -4774,7 +4795,7 @@
     },
     {
       "path": "src/lib/components/trashAccessibility.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "2127d8111b3ba9aa9ba3de88487953951cbea7cb050662c2a1e34702760131f5",
       "bytes": 14276,
       "category": "stage17-18",
@@ -4840,7 +4861,7 @@
     },
     {
       "path": "src/lib/pages/RecordTabRetrySave.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "7ea2f9daf025e2060598eba3bbf193abc73ca0ae724d2f319400eaf1196eb225",
       "bytes": 4348,
       "category": "stage17-18",
@@ -4873,7 +4894,7 @@
     },
     {
       "path": "src/lib/stores/editLedger.svelte.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "c4cda6dfcb3bdac38608065200e0246c9b65cc107cc317a0dd3e47debccbc7cf",
       "bytes": 26390,
       "category": "stage17-18",
@@ -4884,7 +4905,7 @@
     },
     {
       "path": "src/lib/stores/editLedger.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "bda6febaf19a11158312d36de2096e81f828b99fa2a24d1f24609fd1b6b77638",
       "bytes": 31469,
       "category": "stage17-18",
@@ -4895,7 +4916,7 @@
     },
     {
       "path": "src/lib/stores/editParticipant.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "8fb6975f010c9a22441bb812337ada8cd7fda19a3d7131eb4deea1ccf508f0bd",
       "bytes": 6723,
       "category": "stage17-18",
@@ -4906,7 +4927,7 @@
     },
     {
       "path": "src/lib/stores/editParticipantRendezvous.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "744221cd191e39b9574d9bcaa6b75bee9a5dca5524e064062805bdea2b8b45d6",
       "bytes": 5344,
       "category": "stage17-18",
@@ -4917,7 +4938,7 @@
     },
     {
       "path": "src/lib/stores/editorFrontier.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "6c38ad5aeb6c24c3efc2c841b05de6b19d38facfb54f2f57a40fa429ef931a27",
       "bytes": 8417,
       "category": "stage17-18",
@@ -4928,7 +4949,7 @@
     },
     {
       "path": "src/lib/stores/editorWiring.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "ced356f74aeb8386f4e56e99897384042329af87c0fe8066f552a1b181e25beb",
       "bytes": 21644,
       "category": "stage17-18",
@@ -4939,7 +4960,7 @@
     },
     {
       "path": "src/lib/stores/generatedDrafts.svelte.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "e70eeea1f93dc3d6ec31aa328a67dc50563af6d83d2e446589bd0e8fe940e08a",
       "bytes": 10269,
       "category": "stage17-18",
@@ -4950,7 +4971,7 @@
     },
     {
       "path": "src/lib/stores/generatedDrafts.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "4d5d0ae6cb73c9611e1b91d17d4fe11b34552966acd5d344536c870aef0b5659",
       "bytes": 14429,
       "category": "stage17-18",
@@ -4961,7 +4982,7 @@
     },
     {
       "path": "src/lib/stores/generatedDraftsInspection.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "1aa9736590cce7c212f4c68b89f0c6bc95a4c0aa7d35ab6565a050dd9f9834d8",
       "bytes": 3634,
       "category": "stage17-18",
@@ -4972,7 +4993,7 @@
     },
     {
       "path": "src/lib/stores/generatedDraftsTransport.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "2019e68879c76af08a092f1385bd499b555782de816baba0528b5ab8e295d237",
       "bytes": 4249,
       "category": "stage17-18",
@@ -5005,7 +5026,7 @@
     },
     {
       "path": "src/lib/stores/publicationFence.test.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "61edfdddf197af7872a634542b740c544166ed34e28ac83116f53828be53e12b",
       "bytes": 3364,
       "category": "stage17-18",
@@ -5027,7 +5048,7 @@
     },
     {
       "path": "src/lib/testFixtures/editTransport.ts",
-      "status": "added",
+      "status": "modified",
       "sha256": "81f3b71df3a096902439a9f87d0298bb342616299c3a7194a00133e27a1e71a6",
       "bytes": 4164,
       "category": "stage17-18",
@@ -5038,7 +5059,7 @@
     },
     {
       "path": "src/test/EmptyPeripheral.svelte",
-      "status": "added",
+      "status": "modified",
       "sha256": "070ac7eccd262e2730caca5b0320db838f1e6555eee9d174f68ac6c3b50d039c",
       "bytes": 85,
       "category": "stage17-18",
@@ -5049,7 +5070,7 @@
     },
     {
       "path": "src/test/ProcessRecordingPeripheral.svelte",
-      "status": "added",
+      "status": "modified",
       "sha256": "e9313847b1b2d0fc90129e668b9ee03a0942cc5106923fa6d29048980d08c45e",
       "bytes": 185,
       "category": "stage17-18",
@@ -5060,7 +5081,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/.cargo_vcs_info.json",
-      "status": "added",
+      "status": "modified",
       "sha256": "05e72d628f351ba582485f522a72763aa4b70b53d6a84738227f97e44082cd3d",
       "bytes": 117,
       "category": "stage19-dormant",
@@ -5074,7 +5095,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/CHANGELOG.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "475cc0021dd23224710ff2b9f9edc0da61f56494226c69bb43f213c6401bb5b3",
       "bytes": 16992,
       "category": "stage19-dormant",
@@ -5088,7 +5109,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/Cargo.lock",
-      "status": "added",
+      "status": "modified",
       "sha256": "a8d6b602b42fdf4b56eaf011f29f895de5b6be5835235e91b48187a401e22d92",
       "bytes": 113176,
       "category": "stage19-dormant",
@@ -5102,7 +5123,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/Cargo.toml",
-      "status": "added",
+      "status": "modified",
       "sha256": "0b222a78bee016f29ab969dfd3ca5ef14e93f5b433356b496efa4aafc0453eea",
       "bytes": 2437,
       "category": "stage19-dormant",
@@ -5116,7 +5137,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/Cargo.toml.orig",
-      "status": "added",
+      "status": "modified",
       "sha256": "3dcea83a5bc842cb27da367069ca5aaa6783ab41c7d845b590fd0b9882a2d7ef",
       "bytes": 1441,
       "category": "stage19-dormant",
@@ -5130,7 +5151,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/LICENSE.spdx",
-      "status": "added",
+      "status": "modified",
       "sha256": "eb8a6c84630461b352badcab1dbe5d0168c56d377358b2b8c86b51003272d5ef",
       "bytes": 888,
       "category": "stage19-dormant",
@@ -5144,7 +5165,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/LICENSE_APACHE-2.0",
-      "status": "added",
+      "status": "modified",
       "sha256": "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9",
       "bytes": 10173,
       "category": "stage19-dormant",
@@ -5158,7 +5179,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/LICENSE_MIT",
-      "status": "added",
+      "status": "modified",
       "sha256": "b7f455413bfe5f9d7da501a4468d4c5f866a432c325947e98cc9535e8b26cd6d",
       "bytes": 1112,
       "category": "stage19-dormant",
@@ -5172,7 +5193,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/README.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "4f42b3fd691c18b73c2c9327fd4e865467e63da1e51efbb49e66d558c5c838a5",
       "bytes": 2794,
       "category": "stage19-dormant",
@@ -5186,7 +5207,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/SECURITY.md",
-      "status": "added",
+      "status": "modified",
       "sha256": "400507bc36e47e71f99199e78b4f9eb11aedc32f2bd8a0269247d693359a7078",
       "bytes": 1253,
       "category": "stage19-dormant",
@@ -5200,7 +5221,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/src/lib.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "fe503cbe2c0c7d83f40a367028a04d028e38630cf8a5d22f8b3bce5a128f4ffd",
       "bytes": 5708,
       "category": "stage19-dormant",
@@ -5214,7 +5235,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/src/platform_impl/linux.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "ab80353c94914066dd627565439adc07d1f941b1378f5a00d56bf0f898d10ea9",
       "bytes": 4653,
       "category": "stage19-dormant",
@@ -5228,7 +5249,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/src/platform_impl/macos.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "0d2ae99598c1ca7ad17fabed2596d6ffdb400853645290e3e02e6ae1c5da4c64",
       "bytes": 4854,
       "category": "stage19-dormant",
@@ -5242,7 +5263,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/src/platform_impl/windows.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "3859d8ecebf8a4a88cb56221de4da188d0f29198142d2edd2f8a0c25cc6cf6c5",
       "bytes": 11579,
       "category": "stage19-dormant",
@@ -5256,7 +5277,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/src/semver_compat.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "47db3f6de465b7a43faa1e92f90413feb6eb43dc6c227ef5b9b86c342392d600",
       "bytes": 736,
       "category": "stage19-dormant",
@@ -5270,7 +5291,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/src/synthetic_locator.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "f433d7a3d4850e939c40892f9369a943f1b3c311473f7898549d88e44667ce3f",
       "bytes": 7625,
       "category": "stage19-dormant",
@@ -5284,7 +5305,7 @@
     },
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/tests/dbus_errors.rs",
-      "status": "added",
+      "status": "modified",
       "sha256": "e7bf4fe7ae2c4e94766e2fc74e85dd2e436e9220bac6a0d429f8dd228c95e912",
       "bytes": 6535,
       "category": "stage19-dormant",

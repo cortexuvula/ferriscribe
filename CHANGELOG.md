@@ -6,8 +6,8 @@ Keep a Changelog. The application version is the one carried by
 `rust-medical-assistant` entry of `Cargo.lock` (kept in sync by
 `scripts/check-version-sync.mjs` and the CI lock check); the 13 `medical-*`
 library crates version independently and are not bumped with app releases.
-Releases before 0.86.0 were recorded only as `chore(release): vX.Y.Z`
-commits — see `git log --grep='chore(release)'`.
+Releases before 0.86.0 were recorded only as version-bump commits (e.g.
+`chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
 ## [0.86.0] — 2026-11-29 — DB-safety release (Stages 17–18 accepted; Stage 19 dormant)
 
@@ -98,6 +98,6 @@ feature: [`docs/release-0.86.0-split-audit.json`](docs/release-0.86.0-split-audi
 
 ## [0.85.1] and earlier
 
-See `git log --grep='chore(release)'` (0.85.1 · 2026-11-03 · trash purge repair;
-0.85.0 · Purge Now with durable cleanup recovery; 0.84.0 · two-day Trash
-recovery window).
+See the version-bump commits in `git log --oneline --grep='release' --grep='bump version'`
+(0.85.1 · 2026-11-03 · trash purge repair; 0.85.0 · Purge Now with durable
+cleanup recovery; 0.84.0 · two-day Trash recovery window).
