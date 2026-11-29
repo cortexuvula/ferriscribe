@@ -42,6 +42,21 @@
 //! scoped_mock();
 //! ```
 
+#[cfg(feature = "synthetic-native")]
+static SYNTHETIC_OS_ATTEMPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "synthetic-native")]
+pub fn synthetic_os_attempts() -> usize {
+    SYNTHETIC_OS_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "synthetic-native")]
+fn refuse_synthetic_os_access() {
+    SYNTHETIC_OS_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    panic!("synthetic-native OS credential access refused before OS lookup");
+}
+
 use keyring::Entry;
 use rand::RngCore;
 use std::collections::HashMap;
@@ -200,7 +215,7 @@ where
 
     if let Some(provider) = provider_arc {
         f(provider.as_ref())
-    } else if cfg!(test) || running_under_test_harness() {
+    } else if cfg!(test) || cfg!(feature = "synthetic-native") || running_under_test_harness() {
         f(&TestSentinel)
     } else {
         f(&OsKeychain)
@@ -475,6 +490,8 @@ struct OsKeychain;
 
 impl SecretProvider for OsKeychain {
     fn get_secret(&self, account: &str) -> KeychainResult<Option<[u8; 32]>> {
+        #[cfg(feature = "synthetic-native")]
+        refuse_synthetic_os_access();
         let entry = Entry::new(KEYCHAIN_SERVICE, account)
             .map_err(|e| KeychainError::Access(e.to_string()))?;
         match entry.get_secret() {
@@ -495,6 +512,8 @@ impl SecretProvider for OsKeychain {
     }
 
     fn set_secret(&self, account: &str, key: [u8; 32]) -> KeychainResult<()> {
+        #[cfg(feature = "synthetic-native")]
+        refuse_synthetic_os_access();
         let entry = Entry::new(KEYCHAIN_SERVICE, account)
             .map_err(|e| KeychainError::Access(e.to_string()))?;
         entry
@@ -503,6 +522,8 @@ impl SecretProvider for OsKeychain {
     }
 
     fn delete_secret(&self, account: &str) -> KeychainResult<()> {
+        #[cfg(feature = "synthetic-native")]
+        refuse_synthetic_os_access();
         let entry = Entry::new(KEYCHAIN_SERVICE, account)
             .map_err(|e| KeychainError::Access(e.to_string()))?;
         match entry.delete_credential() {
@@ -657,6 +678,8 @@ struct OsStringSecretKeychain;
 
 impl StringSecretProvider for OsStringSecretKeychain {
     fn get_string(&self, account: &str) -> KeychainResult<Option<String>> {
+        #[cfg(feature = "synthetic-native")]
+        refuse_synthetic_os_access();
         let entry = Entry::new(KEYCHAIN_SERVICE, account)
             .map_err(|e| KeychainError::Access(e.to_string()))?;
         match entry.get_password() {
@@ -667,6 +690,8 @@ impl StringSecretProvider for OsStringSecretKeychain {
     }
 
     fn set_string(&self, account: &str, secret: &str) -> KeychainResult<()> {
+        #[cfg(feature = "synthetic-native")]
+        refuse_synthetic_os_access();
         let entry = Entry::new(KEYCHAIN_SERVICE, account)
             .map_err(|e| KeychainError::Access(e.to_string()))?;
         entry
@@ -675,6 +700,8 @@ impl StringSecretProvider for OsStringSecretKeychain {
     }
 
     fn delete_string(&self, account: &str) -> KeychainResult<()> {
+        #[cfg(feature = "synthetic-native")]
+        refuse_synthetic_os_access();
         let entry = Entry::new(KEYCHAIN_SERVICE, account)
             .map_err(|e| KeychainError::Access(e.to_string()))?;
         match entry.delete_credential() {
@@ -700,7 +727,7 @@ where
     };
     if let Some(provider) = provider_arc {
         f(provider.as_ref())
-    } else if cfg!(test) || running_under_test_harness() {
+    } else if cfg!(test) || cfg!(feature = "synthetic-native") || running_under_test_harness() {
         f(&TestStringSentinel)
     } else {
         f(&OsStringSecretKeychain)
@@ -731,7 +758,11 @@ pub fn get_string_secret(account: &str) -> KeychainResult<Option<String>> {
     match provider_arc {
         Some(provider) => provider.get_string(account),
         // Lenient read: absent bearer reads as "not paired" (see doc).
+        // Preserve this existing harness contract even when the additive
+        // native feature is compiled into ordinary library tests. A real
+        // synthetic app is not a harness and still requires its mock.
         None if cfg!(test) || running_under_test_harness() => Ok(None),
+        None if cfg!(feature = "synthetic-native") => TestStringSentinel.get_string(account),
         None => OsStringSecretKeychain.get_string(account),
     }
 }
@@ -789,6 +820,16 @@ pub fn get_secret(account: &str) -> KeychainResult<Option<[u8; 32]>> {
 /// Store a 32-byte secret under `account`, creating or replacing the entry.
 pub fn set_secret(account: &str, key: [u8; 32]) -> KeychainResult<()> {
     with_provider(|p| p.set_secret(account, key))
+}
+
+/// Remove the 32-byte secret under `account` (idempotent: removing an
+/// absent entry is success).
+///
+/// Stage12 D2: per-account removal for transition protected accounts.
+/// Routes through the same provider machinery as every other secret
+/// access, so the test-context refusal/sentinel discipline is retained.
+pub fn delete_secret(account: &str) -> KeychainResult<()> {
+    with_provider(|p| p.delete_secret(account))
 }
 
 /// Get the existing database key from the keychain, or generate and store
