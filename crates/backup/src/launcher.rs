@@ -162,13 +162,13 @@ impl LauncherPolicy {
                 ));
             }
         }
-        if let Ok(home) = std::env::var("HOME") {
-            if self.synthetic_root == home {
-                return Err(refuse(
-                    "synthetic_root must be a dedicated fixture root — the ambient home \
-                     directory itself is never a synthetic root",
-                ));
-            }
+        if let Ok(home) = std::env::var("HOME")
+            && self.synthetic_root == home
+        {
+            return Err(refuse(
+                "synthetic_root must be a dedicated fixture root — the ambient home \
+                 directory itself is never a synthetic root",
+            ));
         }
         if self.allowed_endpoints.is_empty()
             || !self

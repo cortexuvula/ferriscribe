@@ -983,14 +983,14 @@ async fn process_candidate(
     let fail =
         |stage: Stage, status: CandidateStatus, detail: String| (status, Some(stage), detail);
     let jpath = journal_path(&cfg.state_dir, cfg, &item.snapshot_id);
-    if let Some(parent) = jpath.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            return fail(
-                Stage::Journal,
-                CandidateStatus::Failed,
-                format!("journal dir: {e}"),
-            );
-        }
+    if let Some(parent) = jpath.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        return fail(
+            Stage::Journal,
+            CandidateStatus::Failed,
+            format!("journal dir: {e}"),
+        );
     }
 
     // ── resume semantics ────────────────────────────────────────────

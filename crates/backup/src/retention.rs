@@ -1138,29 +1138,29 @@ pub fn promote_anchor(guard: &StoreGuard, args: &PromoteArgs) -> RetentionResult
     )
     .map_err(|e| RetentionError::State(format!("stored envelope: {e}")))?;
 
-    if let Some(existing) = state.anchor_for(scope_wire) {
-        if existing.snapshot_id == args.snapshot_id {
-            if existing.envelope_sha256 == envelope {
-                return Ok(PromoteOutcome::Idempotent(PromotionFacts {
-                    snapshot_id: existing.snapshot_id.clone(),
-                    envelope_sha256: existing.envelope_sha256.clone(),
-                    commit_sequence: existing.commit_sequence,
-                    generation: existing.generation,
-                    verified_at: existing.verified_at,
-                    scope: existing.scope.clone(),
-                    coverage: existing.coverage.clone(),
-                    root_id: state.root_id.clone(),
-                }));
-            }
-            return Err(RetentionError::Refused(
-                "same snapshot id already anchored with a DIFFERENT envelope — refusing".into(),
-            ));
+    if let Some(existing) = state.anchor_for(scope_wire)
+        && existing.snapshot_id == args.snapshot_id
+    {
+        if existing.envelope_sha256 == envelope {
+            return Ok(PromoteOutcome::Idempotent(PromotionFacts {
+                snapshot_id: existing.snapshot_id.clone(),
+                envelope_sha256: existing.envelope_sha256.clone(),
+                commit_sequence: existing.commit_sequence,
+                generation: existing.generation,
+                verified_at: existing.verified_at,
+                scope: existing.scope.clone(),
+                coverage: existing.coverage.clone(),
+                root_id: state.root_id.clone(),
+            }));
         }
-        // Different snapshot: expected-generation compare — the new
-        // generation must exceed the state's current anchor generation.
-        // (A stale writer replaying old state computes a generation that
-        // does not and refuses.)
+        return Err(RetentionError::Refused(
+            "same snapshot id already anchored with a DIFFERENT envelope — refusing".into(),
+        ));
     }
+    // Different snapshot: expected-generation compare — the new
+    // generation must exceed the state's current anchor generation.
+    // (A stale writer replaying old state computes a generation that
+    // does not and refuses.)
     let new_generation = state
         .anchor_generation
         .checked_add(1)

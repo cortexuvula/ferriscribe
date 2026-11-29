@@ -214,10 +214,10 @@ pub fn reject_duplicate_keys(raw: &str) -> Result<(), String> {
                     j += 1;
                 }
                 if j < bytes.len() && bytes[j] == b':' {
-                    if let Some(obj) = stack.last_mut() {
-                        if !obj.insert(s.clone()) {
-                            return Err(format!("duplicate object key {s:?}"));
-                        }
+                    if let Some(obj) = stack.last_mut()
+                        && !obj.insert(s.clone())
+                    {
+                        return Err(format!("duplicate object key {s:?}"));
                     }
                     i = j + 1;
                 }
@@ -1068,16 +1068,16 @@ fn write_state_durably(
         let mut g = STATE_WRITE_FAIL_NEXT
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(idx) = g.iter().position(|(r, _)| r == canonical_root) {
-            if g[idx].1 > 0 {
-                g[idx].1 -= 1;
-                if g[idx].1 == 0 {
-                    g.remove(idx);
-                }
-                return Err(RemoteError::State(
-                    "injected durable-state-write failure (test seam)".into(),
-                ));
+        if let Some(idx) = g.iter().position(|(r, _)| r == canonical_root)
+            && g[idx].1 > 0
+        {
+            g[idx].1 -= 1;
+            if g[idx].1 == 0 {
+                g.remove(idx);
             }
+            return Err(RemoteError::State(
+                "injected durable-state-write failure (test seam)".into(),
+            ));
         }
     }
     let payload =
@@ -2068,13 +2068,13 @@ impl RemoteEngine {
         }
         // Lower/equal commitseq cannot regress the existing slot; DEVICE
         // never replaces LIBRARY (slots are keyed by scope).
-        if let Some(existing) = state.anchor_for(&req.scope) {
-            if req.commit_sequence <= existing.commit_sequence {
-                return Err(RouteError::Conflict(format!(
-                    "commit_sequence {} cannot regress anchor slot at {}",
-                    req.commit_sequence, existing.commit_sequence
-                )));
-            }
+        if let Some(existing) = state.anchor_for(&req.scope)
+            && req.commit_sequence <= existing.commit_sequence
+        {
+            return Err(RouteError::Conflict(format!(
+                "commit_sequence {} cannot regress anchor slot at {}",
+                req.commit_sequence, existing.commit_sequence
+            )));
         }
         let generation = state
             .bump_generation(&req.scope)

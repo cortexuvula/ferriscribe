@@ -2568,21 +2568,20 @@ mod tests {
                                             Some(K1Fault::DropUploadBody) => {
                                                 if let Some(pos) =
                                                     find_sub(&b1[..n], b"/file?")
+                                                    && armed.swap(false, std::sync::atomic::Ordering::SeqCst)
                                                 {
-                                                    if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                                                        // Truncate THIS request 64 bytes
-                                                        // past its header block, then kill
-                                                        // both directions.
-                                                        if let Some(hdr_end) =
-                                                            find_sub(&b1[pos..n], b"\r\n\r\n")
-                                                        {
-                                                            let cut = pos + hdr_end + 4 + 64;
-                                                            let cut = cut.min(n);
-                                                            let _ = bw.write_all(&b1[..cut]).await;
+                                                    // Truncate THIS request 64 bytes
+                                                    // past its header block, then kill
+                                                    // both directions.
+                                                    if let Some(hdr_end) =
+                                                        find_sub(&b1[pos..n], b"\r\n\r\n")
+                                                    {
+                                                        let cut = pos + hdr_end + 4 + 64;
+                                                        let cut = cut.min(n);
+                                                        let _ = bw.write_all(&b1[..cut]).await;
                             let _ = tw.shutdown().await;
                             let _ = bw.shutdown().await;
                             break;
-                                                        }
                                                     }
                                                 }
                                                 if bw.write_all(&b1[..n]).await.is_err() {
