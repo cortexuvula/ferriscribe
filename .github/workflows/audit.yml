@@ -36,6 +36,8 @@ jobs:
         # here) — see docs/security/RUSTSEC-2026-0429-exception.md.
         # scripts/audit-0429-guard.mjs fail-closes the advisory-ID-wide
         # RUSTSEC-2026-0429 ignore to exactly that residual and fails after
-        # its 2026-12-02 review date. Do not add ignores here that ci.yml
-        # does not carry.
-        run: node scripts/audit-0429-guard.mjs && cargo audit --ignore RUSTSEC-2026-0187 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429
+        # its 2026-12-02 review date. RUSTSEC-2026-0545/0546/0547/0548 (added
+        # 2026-11-29) are four more advisories on the same zip 8.6.0 copy and
+        # sit under the same guard and review date. Do not add ignores here
+        # that ci.yml does not carry.
+        run: node scripts/audit-0429-guard.mjs && cargo audit --ignore RUSTSEC-2026-0187 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429 --ignore RUSTSEC-2026-0545 --ignore RUSTSEC-2026-0546 --ignore RUSTSEC-2026-0547 --ignore RUSTSEC-2026-0548

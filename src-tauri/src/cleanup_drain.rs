@@ -1528,7 +1528,8 @@ mod stage10_tests {
         let audio = tmp.path().join("ackcommit.wav");
         std::fs::write(&audio, b"RIFF ackcommit").unwrap();
         let (db, _id) = db_with_row(&audio);
-        let conn = db.conn().unwrap();
+        // rusqlite 0.42: commit_hook takes &mut self and reports failure.
+        let mut conn = db.conn().unwrap();
         conn.execute("DELETE FROM recordings", []).unwrap();
         let i = file_intent(&audio, Some("g1"));
         enqueue(&conn, std::slice::from_ref(&i));
@@ -1536,9 +1537,11 @@ mod stage10_tests {
         let armed = flag.clone();
         conn.commit_hook(Some(Box::new(move || {
             armed.swap(false, std::sync::atomic::Ordering::SeqCst)
-        })));
+        })))
+        .expect("install commit hook");
         let s = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
-        conn.commit_hook(None::<fn() -> bool>);
+        conn.commit_hook(None::<fn() -> bool>)
+            .expect("remove commit hook");
         assert!(
             !audio.exists(),
             "unlink completed before the ack commit failed"

@@ -188,9 +188,11 @@ impl OneShotCommitFault {
     fn install(conn: &mut rusqlite::Connection) -> Self {
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let flag = armed.clone();
+        // rusqlite 0.42: commit_hook takes &mut self and reports failure.
         conn.commit_hook(Some(Box::new(move || {
             flag.swap(false, std::sync::atomic::Ordering::SeqCst)
-        })));
+        })))
+        .expect("install one-shot commit hook");
         Self { armed }
     }
 

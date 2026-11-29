@@ -2,7 +2,8 @@
 name = "medical-backup"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+# Matches the workspace floor (rusqlite 0.42 declares 1.89; see Cargo.toml).
+rust-version = "1.89"
 description = "Encrypted off-machine backup tooling for FerriScribe: snapshots, key escrow, restore drills, append-only target agent"
 
 [lib]

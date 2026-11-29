@@ -1408,7 +1408,8 @@ mod tests {
         unsafe {
             rusqlite::ffi::sqlite3_trace_v2(
                 c.handle(),
-                rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                // c_uint since libsqlite3-sys 0.40 (was i32 in 0.30).
+                rusqlite::ffi::SQLITE_TRACE_STMT,
                 Some(trace),
                 &hook as *const Hook as *mut std::ffi::c_void,
             );

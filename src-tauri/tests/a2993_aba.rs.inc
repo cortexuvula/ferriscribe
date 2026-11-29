@@ -181,10 +181,14 @@ fn aba_content_rows(
 ) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
     let mut tables = database_rows(conn);
     if field == ContentField::Transcript {
+        // rusqlite 0.42 gates `FromSql for usize` behind `fallible_uint`;
+        // table_info's cid is a non-negative column index.
         let status_index: usize = conn
             .prepare("PRAGMA table_info(recordings)")
             .unwrap()
-            .query_map([], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?)))
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)? as usize, r.get::<_, String>(1)?))
+            })
             .unwrap()
             .map(Result::unwrap)
             .find(|(_, name)| name == "processing_status")

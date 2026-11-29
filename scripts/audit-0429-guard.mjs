@@ -1,19 +1,24 @@
 #!/usr/bin/env node
-// Guard for the temporary cargo-audit ignore of RUSTSEC-2026-0429
+// Guard for the temporary cargo-audit ignores of the pre-9 zip residual
+// (RUSTSEC-2026-0429, and since 2026-11-29 also RUSTSEC-2026-0545, 0546,
+// 0547, 0548 — four later advisories on the same zip 8.6.0 copy, all in
+// APIs docx-rs never calls).
 // (zip <9.0.0: `ZipArchive::extract` aborts on a symlink entry with a huge
-// declared ZIP64 size — DoS only, no memory unsafety).
+// declared ZIP64 size — DoS only, no memory unsafety.)
 //
-// `--ignore RUSTSEC-2026-0429` is advisory-ID-wide: it would also mask any
-// NEW pre-9 zip copy that later enters the graph. This script constrains the
-// ignore to the one owner-approved residual by inspecting the ACTUAL resolved
-// workspace graph (cargo metadata --locked, which includes target-specific
-// deps for every platform):
+// `--ignore RUSTSEC-2026-0429` (and each of the 0545-0548 ignores) is
+// advisory-ID-wide: it would also mask any NEW pre-9 zip copy that later
+// enters the graph. This script constrains those ignores to the one
+// owner-approved residual by inspecting the ACTUAL resolved workspace graph
+// (cargo metadata --locked, which includes target-specific deps for every
+// platform):
 //
 //   The only zip <9.0.0 in the graph, on any target, may be exactly
 //   zip 8.6.0, and its only consumer may be exactly docx-rs 0.4.22.
-//   (docx-rs never calls ZipArchive::extract anywhere in its source; this
-//   app uses it writer-only. A docx-rs release with zip >=9 removes the
-//   residual entirely.)
+//   (docx-rs never calls ZipArchive::extract, ZipStreamReader, the legacy
+//   decoders or the AES entry reader anywhere in its source; this app uses
+//   it writer-only. A docx-rs release with zip >=9 removes the residual
+//   entirely.)
 //
 // Owner approval: Andre, 2026-11-02 ("update the dependencies and allow a
 // temporary, documented exception for the unused vulnerable code; review and
@@ -26,8 +31,9 @@
 //   0  accepted residual: graph matches the documented exception exactly
 //   1  NOT covered: pre-9 zip copy/version/consumer outside the exception,
 //      or malformed evidence (metadata unparseable / structure missing)
-//   2  residual ELIMINATED: no zip <9.0.0 left — remove the 0429 ignore
-//      from ci.yml/audit.yml and this guard (removal trigger fired)
+//   2  residual ELIMINATED: no zip <9.0.0 left — remove the pre-9 zip ignores
+//      (RUSTSEC-2026-0367/0368/0369/0429/0545/0546/0547/0548) from
+//      ci.yml/audit.yml and this guard (removal trigger fired)
 //   3  review window expired (REVIEW_BY below) — reauthorize or remove
 
 import { spawnSync } from 'node:child_process';
@@ -69,7 +75,7 @@ export function assessResidual(metadata, now) {
       code: 2,
       message:
         'RUSTSEC-2026-0429 residual eliminated (no zip <9.0.0 in graph): ' +
-        'remove the --ignore RUSTSEC-2026-0429 exception and this guard',
+        'remove the pre-9 zip ignores (RUSTSEC-2026-0367/0368/0369/0429/0545/0546/0547/0548) and this guard',
     };
   }
 

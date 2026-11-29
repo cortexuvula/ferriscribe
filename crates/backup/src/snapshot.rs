@@ -5455,11 +5455,15 @@ mod stage03_tests {
         // Open with the fixture's known DB key.
         let conn = rusqlite::Connection::open(&db_path).expect("open restored DB");
         medical_db::encryption::apply_pragma_key(&conn, &[0x5Au8; 32]).expect("apply key");
-        let count: u64 = conn
-            .query_row("SELECT COUNT(*) FROM recordings", [], |r| {
-                r.get::<_, u64>(0)
+        // rusqlite 0.42 gates `FromSql for u64` behind its `fallible_uint`
+        // feature; COUNT(*) is an i64 that is never negative.
+        let count: u64 = u64::try_from(
+            conn.query_row("SELECT COUNT(*) FROM recordings", [], |r| {
+                r.get::<_, i64>(0)
             })
-            .expect("count recordings");
+            .expect("count recordings"),
+        )
+        .expect("COUNT(*) fits in u64");
         // Verify at least the minimum expected recordings exist.
         // The actual count depends on fixture setup; we assert >= the
         // required finalized/pending captures and that content is readable.
