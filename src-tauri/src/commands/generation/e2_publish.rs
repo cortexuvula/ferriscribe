@@ -1000,7 +1000,7 @@ mod tests {
         let rc = unsafe {
             rusqlite::ffi::sqlite3_trace_v2(
                 conn.handle(),
-                rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                rusqlite::ffi::SQLITE_TRACE_STMT,
                 Some(trace),
                 &hook as *const Hook as *mut std::ffi::c_void,
             )
