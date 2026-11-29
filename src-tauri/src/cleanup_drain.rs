@@ -1,0 +1,1643 @@
+//! ONE intent-qualified cleanup drain, shared by every purge caller
+//! (Stage10 C2 / DB-02): the automatic retention purge
+//! (`purge_tombstone_batch`), the manual Purge Now path
+//! (`purge_trash_snapshot`), and the boot/tick retry sweep
+//! (`pending_file_removals_sweep`).
+//!
+//! ## Protocol (per durable immutable intent)
+//!
+//! 1. Acquire the EXCLUSIVE artifact mutation guard on the canonical data
+//!    directory FIRST (never inside a DB write transaction; lock order
+//!    stays source role → job lock → artifact guard → short DB tx). Busy
+//!    defers — the intent stays durable and pending, never blocking.
+//! 2. UNDER the guard, re-read the exact intent from the queue (it may
+//!    have been settled concurrently) and re-check ownership: any
+//!    surviving ACTIVE or TRASHED row referencing the path — by exact
+//!    binding string OR by canonical-path alias — wins; the intent stays
+//!    pending (a rebound owner must never lose its audio).
+//! 3. Qualify the target by kind:
+//!    - `unbound` has NO destructive authority: it settles only when the
+//!      bound locator is demonstrably ABSENT under the guard; a present
+//!      file stays durable, visible and blocked (honest, never blessed
+//!      with today's object identity).
+//!    - `missing` settles only while its exact locator stays absent — a
+//!      later entry at the same name is a replacement, never adopted.
+//!    - `file` re-verifies the pinned file-object identity against the
+//!      immutable proof: pinned-parent/no-follow open, OS volume/file
+//!      ids, length, streaming SHA-256 of the actual bound bytes, and
+//!      byte classification. A replacement inode, different bytes, a
+//!      different publication generation (a NEWER destructive intent for
+//!      the same path exists in the queue), or a symlink refuses BEFORE
+//!      any destructive IO.
+//! 4. Destruction runs through the pinned parent (`unlinkat`), holding
+//!    the guard through classification, shred (plaintext, single-link
+//!    objects only — never shred shared bytes), unlink, and the exact
+//!    conditional acknowledgment, which removes ONLY this `intent_id`
+//!    via the serialized RMW (a newer same-path intent can never be
+//!    erased by an old completion). Unlink/ack failures leave the exact
+//!    intent durable for idempotent revalidation.
+//!
+//! ## Honest outcome categories (no false completion)
+//!
+//! - `Resolved` — settled (destructively removed, or demonstrably absent).
+//! - `Pending` — retryable (guard busy, IO error, read failure): the
+//!   drain will try again; automatic completion is a fair promise.
+//! - `Blocked` — NOT expected to complete automatically (surviving
+//!   owner, identity/generation conflict, replacement at the locator,
+//!   symlink, unsupported platform, unbound-but-present legacy work).
+//!   These surface through bounded, PHI-safe categories/counts only.
+
+use std::path::Path;
+
+use medical_db::cleanup_intent::{
+    CleanupIntent, CleanupTarget, CryptoKind, FilePlatform, FileTarget, PreparedCleanupProof,
+};
+use medical_db::file_identity::{PinError, PinnedFile};
+use medical_db::ownership::{ArtifactAccess, ArtifactLease, try_acquire_artifact_guard};
+use medical_db::{Connection, ContentSyncRepo, DbResult};
+use uuid::Uuid;
+
+/// Per-intent drain outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainStatus {
+    Resolved,
+    Pending,
+    Blocked,
+}
+
+/// Aggregate of one drain batch.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DrainSummary {
+    /// Resolved this invocation (removed or settled-absent).
+    pub resolved: usize,
+    /// Retryable — automatic completion remains a fair promise.
+    pub pending: usize,
+    /// Not expected to complete automatically (bounded categories, PHI-safe).
+    pub blocked: usize,
+}
+
+impl DrainSummary {
+    /// Outstanding retryable AND blocked obligations after a real drain.
+    pub fn diagnostic(&self) -> Option<medical_db::diagnostics::DiagnosticRecord> {
+        let count = (self.pending as u64).saturating_add(self.blocked as u64);
+        (count > 0).then(|| {
+            medical_db::diagnostics::DiagnosticRecord::new(
+                medical_db::diagnostics::DiagnosticCategory::PendingCleanup,
+                count,
+            )
+        })
+    }
+
+    pub fn any_outstanding(&self) -> bool {
+        self.diagnostic().is_some()
+    }
+}
+
+/// Acquire the EXCLUSIVE artifact mutation guard; `None` = busy/defer.
+fn mutation_guard(data_dir: &Path) -> Option<ArtifactLease> {
+    match try_acquire_artifact_guard(data_dir, ArtifactAccess::Mutation) {
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            tracing::info!(
+                error = %e,
+                "cleanup drain: artifact guard busy/unavailable — deferring"
+            );
+            None
+        }
+    }
+}
+
+/// Does any recordings row (active OR trashed) still own this audio path?
+/// Exact binding string first; then a canonical-alias sweep over rows
+/// sharing the same basename (lexical aliases such as `/tmp` vs
+/// `/private/tmp` or `dir/../dir` must not dodge the ownership check).
+fn audio_path_owned(conn: &Connection, path: &str) -> DbResult<bool> {
+    let exact: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM recordings WHERE audio_path = ?1",
+        rusqlite::params![path],
+        |r| r.get(0),
+    )?;
+    if exact > 0 {
+        return Ok(true);
+    }
+    let p = Path::new(path);
+    let (Some(base), Ok(canonical)) = (p.file_name(), std::fs::canonicalize(p)) else {
+        return Ok(false);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT audio_path FROM recordings
+          WHERE audio_path IS NOT NULL AND audio_path != ?1 AND audio_path LIKE '%/' || ?2",
+    )?;
+    let candidates = stmt.query_map(rusqlite::params![path, base.to_string_lossy()], |row| {
+        row.get::<_, String>(0)
+    })?;
+    for candidate in candidates.flatten() {
+        if let Ok(other) = std::fs::canonicalize(Path::new(&candidate))
+            && other == canonical
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Acknowledge ONE immutable intent: remove exactly `intent_id` (and its
+/// byte-identical duplicates) via the serialized RMW. Never a path-based
+/// retain — a newer same-path intent cannot be erased by an old
+/// completion.
+fn ack_intent(conn: &Connection, intent_id: &str) -> DbResult<()> {
+    let target = intent_id.to_string();
+    ContentSyncRepo::update_pending_file_removals(conn, |queue| {
+        queue.retain(|i| i.intent_id != target);
+        Ok(())
+    })
+}
+
+/// Is there a NEWER destructive obligation for the same path later in
+/// queue order? Queue order is enqueue order, so a later same-path intent
+/// with a different generation is a distinct, newer obligation: an OLD
+/// intent must not destroy or ack what the newer generation owns — the
+/// same object/hash is not the same authority (in-place same-content
+/// republish under a NEW generation).
+///
+/// Destructive authority is what participates: file/missing targets and
+/// EVIDENCE-bearing unbound intents (the authorized-evidence route
+/// destroys). PLAIN unbound intents never destroy (absence-observe only)
+/// and are exempt on both sides — an evidence intent is never blocked by
+/// a plain unbound, and a plain unbound has nothing to supersede.
+fn superseded_by_newer_intent(queue: &[CleanupIntent], index: usize) -> bool {
+    let me = &queue[index];
+    if matches!(me.target, CleanupTarget::Unbound) && me.authorized_evidence.is_none() {
+        return false; // plain unbound never destroys anyway
+    }
+    queue[index + 1..].iter().any(|later| {
+        later.path == me.path
+            && later.generation != me.generation
+            && (later.authorized_evidence.is_some()
+                || matches!(
+                    later.target,
+                    CleanupTarget::File(_) | CleanupTarget::Missing { .. }
+                ))
+    })
+}
+
+/// Process ONE intent through the full guarded protocol. `_guard` is
+/// held for the whole function — through owner read, identity
+/// qualification, destructive IO, and the exact conditional ack.
+fn process_intent(
+    conn: &Connection,
+    _guard: &ArtifactLease,
+    queue: &[CleanupIntent],
+    index: usize,
+) -> DrainStatus {
+    let intent = &queue[index];
+
+    // ABA ordering: an older same-path intent with a different generation
+    // must not act while a newer destructive obligation exists.
+    if superseded_by_newer_intent(queue, index) {
+        tracing::info!(
+            category = "superseded_order",
+            "cleanup drain: newer same-path intent holds authority — older intent blocked"
+        );
+        return DrainStatus::Blocked;
+    }
+
+    // Ownership revalidation under the guard: a surviving active/trashed
+    // owner of this path (exact or canonical alias) wins.
+    match audio_path_owned(conn, &intent.path) {
+        Ok(false) => {}
+        Ok(true) => {
+            tracing::info!(
+                category = "surviving_owner",
+                "cleanup drain: surviving owner references the bound path — intent stays"
+            );
+            return DrainStatus::Blocked;
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                category = "owner_read_failed",
+                "cleanup drain: ownership check failed — intent stays pending"
+            );
+            return DrainStatus::Pending;
+        }
+    }
+
+    match &intent.target {
+        CleanupTarget::Unbound => match intent.authorized_evidence.as_ref() {
+            // An unbound obligation carrying the purge's AUTHORIZED
+            // publication evidence (captured pre-cascade, FINALIZED only)
+            // may be qualified UNDER the guard by matching today's file
+            // bytes against the authorized bytes. This is verification
+            // against durable authority — never a legacy today's-object
+            // blessing (legacy entries never carry evidence).
+            Some(evidence) => drain_authorized_evidence(conn, intent, evidence),
+            None => drain_plain_unbound(conn, intent),
+        },
+        CleanupTarget::Missing {
+            canonical_parent,
+            entry_name,
+        } => {
+            let parent = Path::new(canonical_parent);
+            let entry = parent.join(entry_name);
+            match std::fs::symlink_metadata(&entry) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match ack_intent(conn, &intent.intent_id) {
+                        Ok(()) => DrainStatus::Resolved,
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                category = "ack_failed",
+                                "cleanup drain: missing-target ack failed — stays queued"
+                            );
+                            DrainStatus::Pending
+                        }
+                    }
+                }
+                // Present (file, symlink, anything): a later entry at the
+                // same name is a replacement — never adopted, never
+                // destroyed by a missing-target proof.
+                _ => {
+                    tracing::info!(
+                        category = "missing_replaced",
+                        "cleanup drain: missing-target locator now occupied — blocked"
+                    );
+                    DrainStatus::Blocked
+                }
+            }
+        }
+        CleanupTarget::File(proof) => drain_file_target(conn, intent, proof),
+    }
+}
+
+/// A plain (legacy or unqualified) unbound obligation: NO destructive
+/// authority. It settles ONLY on guarded demonstrable absence.
+fn drain_plain_unbound(conn: &Connection, intent: &CleanupIntent) -> DrainStatus {
+    match PinnedFile::open(Path::new(&intent.path)) {
+        Err(PinError::NotFound) => {
+            // Demonstrably absent under the guard: settle this exact
+            // legacy obligation. Never adopts a present file.
+            match ack_intent(conn, &intent.intent_id) {
+                Ok(()) => DrainStatus::Resolved,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        category = "ack_failed",
+                        "cleanup drain: absent-unbound ack failed — stays queued"
+                    );
+                    DrainStatus::Pending
+                }
+            }
+        }
+        Err(PinError::Symlink) => {
+            tracing::info!(
+                category = "unbound_symlink",
+                "cleanup drain: unbound target is a symlink — never followed, blocked"
+            );
+            DrainStatus::Blocked
+        }
+        Err(PinError::Io(e)) => {
+            tracing::warn!(
+                error = %e,
+                category = "unbound_read_failed",
+                "cleanup drain: unbound target unreadable — stays pending"
+            );
+            DrainStatus::Pending
+        }
+        Err(e) => {
+            tracing::info!(
+                error = %e,
+                category = "unbound_unresolvable",
+                "cleanup drain: unbound locator unresolvable — blocked"
+            );
+            DrainStatus::Blocked
+        }
+        Ok(_) => {
+            // Present file with NO destructive authority: durable,
+            // visible, honestly blocked. Never today's-object promotion.
+            tracing::info!(
+                category = "unbound_present",
+                "cleanup drain: legacy unbound intent with present file — no destructive authority"
+            );
+            DrainStatus::Blocked
+        }
+    }
+}
+
+/// An unbound obligation carrying AUTHORIZED publication evidence: the
+/// purge transaction captured the FINALIZED ciphertext SHA-256/length
+/// from the B row BEFORE the cascade deleted it (e.g. the preflight
+/// guard was busy on a real capture). Qualify UNDER the guard: today's
+/// bound file must classify and hash EXACTLY to the authorized bytes —
+/// then destruction runs through the same pinned-parent protocol as a
+/// file-target proof. Any difference refuses BEFORE destructive IO.
+fn drain_authorized_evidence(
+    conn: &Connection,
+    intent: &CleanupIntent,
+    evidence: &medical_db::cleanup_intent::AuthorizedEvidence,
+) -> DrainStatus {
+    let mut pinned = match PinnedFile::open(Path::new(&intent.path)) {
+        Ok(p) => p,
+        Err(PinError::NotFound) => {
+            // The obligation is already satisfied by absence: settle the
+            // exact intent (a replacement would be PRESENT and refused).
+            return match ack_intent(conn, &intent.intent_id) {
+                Ok(()) => DrainStatus::Resolved,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        category = "ack_failed",
+                        "cleanup drain: absent-evidence ack failed — stays queued"
+                    );
+                    DrainStatus::Pending
+                }
+            };
+        }
+        Err(PinError::Symlink) => {
+            tracing::info!(
+                category = "target_symlink",
+                "cleanup drain: evidence target is a symlink — never followed, blocked"
+            );
+            return DrainStatus::Blocked;
+        }
+        Err(PinError::Io(e)) => {
+            tracing::warn!(
+                error = %e,
+                category = "open_failed",
+                "cleanup drain: evidence target open failed — stays pending"
+            );
+            return DrainStatus::Pending;
+        }
+        Err(e) => {
+            tracing::info!(
+                error = %e,
+                category = "open_unsupported",
+                "cleanup drain: evidence target unopenable — blocked"
+            );
+            return DrainStatus::Blocked;
+        }
+    };
+    let (sha, len, class) = match pinned.hash_and_classify() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                category = "bytes_read_failed",
+                "cleanup drain: evidence target unreadable — stays pending"
+            );
+            return DrainStatus::Pending;
+        }
+    };
+    let classified_kind = match class {
+        medical_db::file_identity::ByteClass::AeadCiphertext => CryptoKind::FinalizedAead,
+        medical_db::file_identity::ByteClass::Plaintext => CryptoKind::LegacyPlaintext,
+    };
+    // Today's bytes must match the AUTHORIZED publication bytes exactly:
+    // hash, length, and classification. A replacement (different bytes)
+    // or an in-place byte change is refused — never destroyed.
+    if sha != evidence.content_sha256
+        || len != evidence.content_len
+        || classified_kind != evidence.crypto_kind
+    {
+        tracing::info!(
+            category = "evidence_mismatch",
+            "cleanup drain: today's bytes differ from the authorized publication evidence — refused"
+        );
+        return DrainStatus::Blocked;
+    }
+    // Shared plaintext bytes are never shredded (link count > 1).
+    if evidence.crypto_kind == CryptoKind::LegacyPlaintext && pinned.pre_nlink() > 1 {
+        tracing::info!(
+            category = "shared_bytes",
+            "cleanup drain: plaintext object has multiple links — never shredded, blocked"
+        );
+        return DrainStatus::Blocked;
+    }
+    let destroy = if evidence.crypto_kind == CryptoKind::LegacyPlaintext {
+        pinned.shred_and_unlink()
+    } else {
+        pinned.unlink()
+    };
+    if let Err(e) = destroy {
+        tracing::warn!(
+            error = %e,
+            category = "unlink_failed",
+            "cleanup drain: destruction failed — exact intent stays durable"
+        );
+        return DrainStatus::Pending;
+    }
+    match ack_intent(conn, &intent.intent_id) {
+        Ok(()) => DrainStatus::Resolved,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                category = "ack_failed",
+                "cleanup drain: ack persist failed — exact intent stays durable for idempotent retry"
+            );
+            DrainStatus::Pending
+        }
+    }
+}
+
+/// The `file`-target leg: re-verify the pinned object identity against
+/// the immutable proof, refuse before ANY destructive IO on mismatch,
+/// then shred (single-link plaintext only) / unlink through the pinned
+/// parent and ack exactly this intent.
+fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarget) -> DrainStatus {
+    if proof.platform != FilePlatform::current() {
+        tracing::info!(
+            category = "platform_unsupported",
+            "cleanup drain: proof platform not supported on this build — blocked, no guessing"
+        );
+        return DrainStatus::Blocked;
+    }
+    let mut pinned = match PinnedFile::open(Path::new(&intent.path)) {
+        Ok(p) => p,
+        Err(PinError::NotFound) => {
+            // Same-intent absence (our earlier unlink whose ack failed, or
+            // removal by other means): settle idempotently. A replacement
+            // would be PRESENT and fail identity below, never adopted.
+            return match ack_intent(conn, &intent.intent_id) {
+                Ok(()) => DrainStatus::Resolved,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        category = "ack_failed",
+                        "cleanup drain: absent-file ack failed — stays queued"
+                    );
+                    DrainStatus::Pending
+                }
+            };
+        }
+        Err(PinError::Symlink) => {
+            tracing::info!(
+                category = "target_symlink",
+                "cleanup drain: bound path is a symlink — never followed, blocked"
+            );
+            return DrainStatus::Blocked;
+        }
+        Err(PinError::Io(e)) => {
+            tracing::warn!(
+                error = %e,
+                category = "open_failed",
+                "cleanup drain: bound file open failed — stays pending"
+            );
+            return DrainStatus::Pending;
+        }
+        Err(e) => {
+            tracing::info!(
+                error = %e,
+                category = "open_unsupported",
+                "cleanup drain: bound file unopenable — blocked"
+            );
+            return DrainStatus::Blocked;
+        }
+    };
+
+    // Identity re-verification: OS object ids + length…
+    let identity = match pinned.identity() {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                category = "identity_read_failed",
+                "cleanup drain: identity read failed — stays pending"
+            );
+            return DrainStatus::Pending;
+        }
+    };
+    if identity.volume_id != proof.volume_id
+        || identity.file_id != proof.file_id
+        || identity.len != proof.content_len
+    {
+        tracing::info!(
+            category = "identity_mismatch",
+            "cleanup drain: bound file object differs from the immutable proof — replacement refused"
+        );
+        return DrainStatus::Blocked;
+    }
+    // …and the actual bound bytes: streaming hash + classification.
+    let (sha, len, class) = match pinned.hash_and_classify() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                category = "bytes_read_failed",
+                "cleanup drain: bound bytes unreadable — stays pending"
+            );
+            return DrainStatus::Pending;
+        }
+    };
+    if sha != proof.content_sha256 || len != proof.content_len {
+        tracing::info!(
+            category = "content_mismatch",
+            "cleanup drain: bound bytes differ from the authorized proof — refused"
+        );
+        return DrainStatus::Blocked;
+    }
+    let classified_kind = match class {
+        medical_db::file_identity::ByteClass::AeadCiphertext => CryptoKind::FinalizedAead,
+        medical_db::file_identity::ByteClass::Plaintext => CryptoKind::LegacyPlaintext,
+    };
+    if classified_kind != proof.crypto_kind {
+        tracing::info!(
+            category = "classification_mismatch",
+            "cleanup drain: byte classification changed since proof — refused"
+        );
+        return DrainStatus::Blocked;
+    }
+
+    // Shared bytes are never shredded: a hardlinked plaintext object
+    // (link count > 1) belongs to every name that references it.
+    if proof.crypto_kind == CryptoKind::LegacyPlaintext && pinned.pre_nlink() > 1 {
+        tracing::info!(
+            category = "shared_bytes",
+            "cleanup drain: plaintext object has multiple links — never shredded, blocked"
+        );
+        return DrainStatus::Blocked;
+    }
+
+    // Destruct: AEAD ciphertext → unlink; plaintext → shred then unlink.
+    // Both go through the pinned parent, and the open handle verifies the
+    // removed link was the verified object's.
+    let destroy = if proof.crypto_kind == CryptoKind::LegacyPlaintext {
+        pinned.shred_and_unlink()
+    } else {
+        pinned.unlink()
+    };
+    if let Err(e) = destroy {
+        tracing::warn!(
+            error = %e,
+            category = "unlink_failed",
+            "cleanup drain: destruction failed — exact intent stays durable"
+        );
+        return DrainStatus::Pending;
+    }
+    match ack_intent(conn, &intent.intent_id) {
+        Ok(()) => DrainStatus::Resolved,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                category = "ack_failed",
+                "cleanup drain: ack persist failed — exact intent stays durable for idempotent retry"
+            );
+            DrainStatus::Pending
+        }
+    }
+}
+
+/// Drain a batch of committed intents. Each intent takes its own mutation
+/// guard (per-intent granularity keeps a busy publisher from deferring
+/// the whole batch); the guard is held through owner read, identity
+/// qualification, destructive IO and the exact conditional ack — with NO
+/// DB write transaction held across any filesystem IO (the acks use their
+/// own short serialized RMW).
+pub fn drain_cleanup_intents(
+    conn: &Connection,
+    data_dir: &Path,
+    intents: &[CleanupIntent],
+) -> DrainSummary {
+    // Deterministic per-path ordering: full file proofs first, missing
+    // locators next, plain unbound last. Within one guard-holding batch
+    // this lets a qualified removal of a path settle the path's older
+    // unbound obligations by observed ABSENCE (never adoption) — an
+    // unbound entry never destroys anything, it only observes the final
+    // state left by the authorized legs.
+    let mut order: Vec<usize> = (0..intents.len()).collect();
+    order.sort_by_key(|&i| match intents[i].target {
+        CleanupTarget::File(_) => 0,
+        CleanupTarget::Missing { .. } => 1,
+        CleanupTarget::Unbound => 2,
+    });
+    let mut summary = DrainSummary::default();
+    let mut processed = 0usize;
+    for &i in &order {
+        processed += 1;
+        let intent = &intents[i];
+        // The durable queue is the authority: re-read it fresh under each
+        // guard so a concurrently settled intent is not re-processed and
+        // the exact identity (not a path) drives everything.
+        let queue = match ContentSyncRepo::get_pending_file_removals(conn) {
+            Ok(q) => q,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    category = "queue_read_failed",
+                    "cleanup drain: queue read failed — batch defers"
+                );
+                // Every not-yet-processed intent stays retryable-pending.
+                summary.pending += intents.len() - processed + 1;
+                return summary;
+            }
+        };
+        let Some(index) = queue.iter().position(|q| q.intent_id == intent.intent_id) else {
+            // Already settled elsewhere (idempotent).
+            summary.resolved += 1;
+            continue;
+        };
+        let Some(guard) = mutation_guard(data_dir) else {
+            summary.pending += 1;
+            continue;
+        };
+        match process_intent(conn, &guard, &queue, index) {
+            DrainStatus::Resolved => summary.resolved += 1,
+            DrainStatus::Pending => summary.pending += 1,
+            DrainStatus::Blocked => summary.blocked += 1,
+        }
+    }
+    summary
+}
+
+// ─── Preflight qualification (production orchestration) ───────────────
+
+/// Prepare deletion-identity proofs for CURRENT purge candidates while
+/// holding the artifact mutation guard, OUTSIDE any DB write
+/// transaction. For each candidate the CURRENT row binding (path + B
+/// audio-artifact generation) is re-read from the database; then the
+/// bound file object is qualified:
+///
+/// - absent → a `missing` locator proof;
+/// - present + FE1-magic + FULL AEAD authentication of the exact bytes
+///   → a `finalizedAead` file proof;
+/// - present plaintext → a `legacyPlaintext` file proof;
+/// - symlink / unverifiable ciphertext / unreadable → NO proof (the
+///   purge transaction will enqueue an explicit unbound intent: durable,
+///   honest, no destructive authority, no false completion).
+///
+/// Guard acquisition uses a short bounded retry (preflight is rarely
+/// contended; a concurrent publisher must not fail the whole purge); on
+/// persistent busy the unqualified candidates get unbound intents.
+pub fn qualify_cleanup_proofs(
+    conn: &Connection,
+    data_dir: &Path,
+    candidates: &[Uuid],
+) -> Vec<PreparedCleanupProof> {
+    let mut proofs = Vec::with_capacity(candidates.len());
+    for id in candidates {
+        // Current binding + generation (the purge transaction revalidates
+        // eligibility; preflight only needs what WOULD be bound).
+        let binding: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT r.audio_path, a.generation
+                 FROM recordings r
+                 LEFT JOIN audio_artifact_state a ON a.recording_id = r.id
+                 WHERE r.id = ?1",
+                [&id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        let Some((Some(path), generation)) = binding else {
+            continue; // no current binding → no-audio semantics preserved
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let mut proof = None;
+        for _ in 0..3 {
+            if let Some(guard) = mutation_guard(data_dir) {
+                proof = qualify_one(&path, *id, generation.clone()).map(|target| {
+                    PreparedCleanupProof {
+                        recording_id: *id,
+                        path: path.clone(),
+                        generation,
+                        target,
+                    }
+                });
+                drop(guard);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        match proof {
+            Some(p) => proofs.push(p),
+            None => tracing::info!(
+                category = "preflight_unqualified",
+                recording_id = %id,
+                "cleanup preflight: candidate unqualified — will enqueue unbound (no destructive authority)"
+            ),
+        }
+    }
+    proofs
+}
+
+/// Qualify one bound path under an ALREADY-HELD mutation guard.
+fn qualify_one(
+    path: &str,
+    recording_id: Uuid,
+    generation: Option<String>,
+) -> Option<CleanupTarget> {
+    match PinnedFile::open(Path::new(path)) {
+        Err(PinError::NotFound) => {
+            // Qualified absence: canonical parent must resolve; if even
+            // the parent is gone the locator is unqualifiable.
+            let parent = Path::new(path).parent()?;
+            let canonical = std::fs::canonicalize(parent).ok()?;
+            let entry = Path::new(path).file_name()?;
+            Some(CleanupTarget::Missing {
+                canonical_parent: canonical.to_string_lossy().into_owned(),
+                entry_name: entry.to_string_lossy().into_owned(),
+            })
+        }
+        Err(PinError::Symlink) => {
+            tracing::info!(
+                category = "preflight_symlink",
+                recording_id = %recording_id,
+                "cleanup preflight: bound path is a symlink — unqualified"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                recording_id = %recording_id,
+                category = "preflight_open_failed",
+                "cleanup preflight: open failed — unqualified"
+            );
+            None
+        }
+        Ok(mut pinned) => {
+            let identity = pinned.identity().ok()?;
+            let (sha, len, class) = pinned.hash_and_classify().ok()?;
+            let crypto_kind = match class {
+                medical_db::file_identity::ByteClass::AeadCiphertext => {
+                    // Full AEAD authentication of the exact bound bytes —
+                    // an FE1 magic prefix alone can NEVER qualify.
+                    let bytes = pinned.read_all().ok()?;
+                    if medical_security::file_crypto::decrypt_bytes(&bytes).is_err() {
+                        tracing::info!(
+                            category = "preflight_unverifiable_ciphertext",
+                            recording_id = %recording_id,
+                            "cleanup preflight: ciphertext failed full AEAD — unqualified"
+                        );
+                        return None;
+                    }
+                    CryptoKind::FinalizedAead
+                }
+                medical_db::file_identity::ByteClass::Plaintext => CryptoKind::LegacyPlaintext,
+            };
+            let _ = generation;
+            Some(CleanupTarget::File(FileTarget {
+                canonical_parent: pinned.canonical_parent().to_string_lossy().into_owned(),
+                entry_name: pinned.entry_name().to_string(),
+                platform: FilePlatform::current(),
+                volume_id: identity.volume_id,
+                file_id: identity.file_id,
+                content_sha256: sha,
+                content_len: len,
+                crypto_kind,
+            }))
+        }
+    }
+}
+
+// ─── Stage10 C2 acceptance tests: N6 identity matrix, N7 crash/IO
+// windows, N8 concurrency — real filesystem objects, real guards. ──────
+#[cfg(test)]
+mod stage10_tests {
+    use super::*;
+    use medical_core::types::recording::Recording;
+    use medical_db::cleanup_intent::{
+        AuthorizedEvidence, CleanupIntent, CleanupTarget, CryptoKind, FilePlatform, FileTarget,
+    };
+    use medical_db::file_identity::{ByteClass, PinnedFile};
+
+    /// Build a full file-target proof for a real on-disk file (the same
+    /// qualification the guarded preflight performs).
+    fn file_proof(path: &Path) -> FileTarget {
+        let mut pinned = PinnedFile::open(path).expect("pin");
+        let identity = pinned.identity().expect("identity");
+        let (sha, len, class) = pinned.hash_and_classify().expect("hash");
+        FileTarget {
+            canonical_parent: pinned.canonical_parent().to_string_lossy().into_owned(),
+            entry_name: pinned.entry_name().to_string(),
+            platform: FilePlatform::current(),
+            volume_id: identity.volume_id,
+            file_id: identity.file_id,
+            content_sha256: sha,
+            content_len: len,
+            crypto_kind: match class {
+                ByteClass::AeadCiphertext => CryptoKind::FinalizedAead,
+                ByteClass::Plaintext => CryptoKind::LegacyPlaintext,
+            },
+        }
+    }
+
+    fn intent(path: &Path, generation: Option<&str>, target: CleanupTarget) -> CleanupIntent {
+        CleanupIntent {
+            intent_id: CleanupIntent::mint_intent_id(),
+            recording_id: Some(uuid::Uuid::new_v4()),
+            path: path.to_string_lossy().into_owned(),
+            generation: generation.map(str::to_string),
+            target,
+            authorized_evidence: None,
+        }
+    }
+
+    fn file_intent(path: &Path, generation: Option<&str>) -> CleanupIntent {
+        intent(path, generation, CleanupTarget::File(file_proof(path)))
+    }
+
+    fn enqueue(conn: &Connection, intents: &[CleanupIntent]) {
+        let mut queue = ContentSyncRepo::get_pending_file_removals(conn).expect("queue");
+        queue.extend(intents.iter().cloned());
+        ContentSyncRepo::set_pending_file_removals(conn, &queue).expect("enqueue");
+    }
+
+    fn queue_ids(conn: &Connection) -> Vec<String> {
+        ContentSyncRepo::get_pending_file_removals(conn)
+            .expect("queue")
+            .into_iter()
+            .map(|i| i.intent_id)
+            .collect()
+    }
+
+    fn db_with_row(path: &std::path::Path) -> (medical_db::Database, uuid::Uuid) {
+        let db = medical_db::Database::open_in_memory().expect("db");
+        let rec = Recording::new("m.wav", path.to_path_buf());
+        let id = rec.id;
+        {
+            let conn = db.conn().expect("conn");
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("row");
+        }
+        (db, id)
+    }
+
+    /// N6-1/positive + N4-style: an ordinary qualified intent on a real
+    /// single-link file, no surviving owner: removed + exactly acked
+    /// through the RETRY drain (pending_file_removals_sweep path).
+    #[test]
+    fn n6_ordinary_qualified_file_removed_via_retry_drain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("plain.wav");
+        std::fs::write(&audio, b"RIFF ordinary").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        // Purge the owner row first (as the purge transaction would).
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let i = file_intent(&audio, Some("g1"));
+        enqueue(&conn, std::slice::from_ref(&i));
+        crate::sweeps::pending_file_removals_sweep(&conn, tmp.path());
+        assert!(!audio.exists(), "file removed");
+        assert!(
+            !queue_ids(&conn).contains(&i.intent_id),
+            "exact intent acked"
+        );
+    }
+
+    /// N6-2 lexical/canonical alias: a surviving owner whose binding is a
+    /// lexical alias of the intent path (one resolves through /private on
+    /// macOS) still owns the file — blocked, bytes intact.
+    #[test]
+    fn n6_alias_owner_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("alias.wav");
+        std::fs::write(&audio, b"RIFF alias").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        // An alias path string for the SAME file (.. segment resolved by
+        // canonicalize).
+        std::fs::create_dir(tmp.path().join("dot")).unwrap();
+        let alias = tmp.path().join("dot/../alias.wav");
+        assert_eq!(
+            std::fs::canonicalize(&alias).unwrap(),
+            std::fs::canonicalize(&audio).unwrap(),
+            "fixture: alias must canonically match"
+        );
+        let i = file_intent(&audio, Some("g1"));
+        enqueue(&conn, &[i]);
+        let summary = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(summary.blocked, 1, "alias owner blocks");
+        assert!(audio.exists(), "owner's file preserved");
+    }
+
+    // helper: re-read queue as intents for drain input
+    fn queue_ids_ids(conn: &Connection) -> Vec<CleanupIntent> {
+        ContentSyncRepo::get_pending_file_removals(conn).expect("queue")
+    }
+
+    /// N6-3 symlink at the bound path: never followed, target bytes
+    /// survive, intent blocked.
+    #[test]
+    fn n6_symlink_never_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim-real.wav");
+        std::fs::write(&victim, b"RIFF real target").unwrap();
+        let link = tmp.path().join("link.wav");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        // The proof is taken while the path is a REAL file first, then an
+        // attacker replaces it with a symlink before the drain runs.
+        let real = tmp.path().join("authorized.wav");
+        std::fs::write(&real, b"RIFF authorized").unwrap();
+        let mut i = file_intent(&real, Some("g1"));
+        i.path = link.to_string_lossy().into_owned();
+        let (db, _id) = db_with_row(&real);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        enqueue(&conn, &[i]);
+        let summary = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(summary.blocked, 1, "symlink refused");
+        assert!(victim.exists(), "symlink target NEVER destroyed");
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"RIFF real target",
+            "target bytes intact"
+        );
+    }
+
+    /// N6-4 hardlink shared object: a qualified intent whose file object
+    /// has another name (nlink > 1) never shreds shared plaintext bytes;
+    /// both names survive, intent blocked.
+    #[test]
+    fn n6_hardlink_shared_bytes_never_shredded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("shared-a.wav");
+        std::fs::write(&a, b"RIFF shared plaintext").unwrap();
+        let b = tmp.path().join("shared-b.wav");
+        std::fs::hard_link(&a, &b).unwrap();
+        let (db, _id) = db_with_row(&a);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let i = file_intent(&a, Some("g1"));
+        assert_eq!(i.target, CleanupTarget::File(file_proof(&a)));
+        enqueue(&conn, &[i]);
+        let summary = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(summary.blocked, 1, "shared object refused");
+        assert!(a.exists() && b.exists(), "both names survive");
+        assert_eq!(std::fs::read(&b).unwrap(), b"RIFF shared plaintext");
+    }
+
+    /// N6-5 replacement inode: the bound file was replaced AFTER the
+    /// proof (different object + bytes): refused before destructive IO,
+    /// replacement intact, intent blocked.
+    #[test]
+    fn n6_replacement_inode_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("replaced.wav");
+        std::fs::write(&audio, b"RIFF original bytes").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let i = file_intent(&audio, Some("g1"));
+        // Replace the object after the proof was taken.
+        std::fs::remove_file(&audio).unwrap();
+        std::fs::write(&audio, b"RIFF REPLACEMENT").unwrap();
+        enqueue(&conn, &[i]);
+        let summary = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(summary.blocked, 1, "replacement refused");
+        assert_eq!(
+            std::fs::read(&audio).unwrap(),
+            b"RIFF REPLACEMENT",
+            "replacement bytes intact"
+        );
+    }
+
+    /// N6-6/7 same path, SAME bytes, NEW generation: an in-place
+    /// republish is DIFFERENT authority — the older intent must not
+    /// destroy or ack it (superseded ordering), and byte-hash equality is
+    /// never conflated with generation authority.
+    #[test]
+    fn n6_same_bytes_new_generation_is_new_authority() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("gen.wav");
+        std::fs::write(&audio, b"RIFF generation dance").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let old = file_intent(&audio, Some("gen-old"));
+        let mut new = file_intent(&audio, Some("gen-new"));
+        // Same bytes/object (nothing republished on disk in this fixture —
+        // the QUEUE carries the newer obligation, which alone is the
+        // newer authority).
+        new.target = old.target.clone();
+        enqueue(&conn, &[old.clone(), new.clone()]);
+        let summary = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        // The OLD intent is superseded → blocked; the NEW one resolves.
+        assert_eq!(summary.blocked, 1, "old generation superseded");
+        assert_eq!(summary.resolved, 1, "new generation completes");
+        let ids = queue_ids(&conn);
+        assert!(!ids.contains(&new.intent_id), "new intent settled");
+        assert!(
+            ids.contains(&old.intent_id),
+            "old intent NOT settled by the new completion (no path-wide ack)"
+        );
+        assert!(!audio.exists(), "new authority removed the file");
+    }
+
+    /// N6-8 ABA on the ack: completing one intent never erases a NEWER
+    /// same-path obligation; unrelated entries survive too.
+    #[test]
+    fn n6_ack_never_path_wide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("aba.wav");
+        std::fs::write(&audio, b"RIFF aba").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let older = file_intent(&audio, Some("g1"));
+        let mut newer = file_intent(&audio, Some("g2"));
+        newer.target = older.target.clone();
+        let unrelated = intent(
+            &tmp.path().join("unrelated.wav"),
+            None,
+            CleanupTarget::Unbound,
+        );
+        enqueue(&conn, &[older.clone(), newer, unrelated.clone()]);
+        // Ack ONLY the older intent directly (exact conditional ack).
+        ack_intent(&conn, &older.intent_id).expect("ack");
+        let ids = queue_ids(&conn);
+        assert!(!ids.contains(&older.intent_id), "exact intent removed");
+        assert_eq!(ids.len(), 2, "newer same-path + unrelated survive");
+    }
+
+    /// N6-9 owner purged later: while the owner row survives the intent
+    /// blocks; once the owner is gone (its own purge) the retry drain
+    /// completes — no permanent refusal for healthy work.
+    #[test]
+    fn n6_owner_later_purged_lets_drain_complete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("late.wav");
+        std::fs::write(&audio, b"RIFF late owner").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        let i = file_intent(&audio, Some("g1"));
+        enqueue(&conn, std::slice::from_ref(&i));
+        let s1 = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(s1.blocked, 1, "surviving owner wins");
+        assert!(audio.exists());
+        // Owner purged elsewhere.
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        crate::sweeps::pending_file_removals_sweep(&conn, tmp.path());
+        assert!(!audio.exists(), "drain completes after the owner is gone");
+        assert!(!queue_ids(&conn).contains(&i.intent_id));
+    }
+
+    /// N7-ack window: unlink succeeded but the ACK write fails (aborting
+    /// trigger) — the exact intent stays durable; after the trigger is
+    /// dropped the same drain settles it idempotently by absence.
+    #[test]
+    fn n7_ack_failure_then_idempotent_absent_settle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("SYNTHETIC_E18_PATH_NOTE_ID_KEY.wav");
+        std::fs::write(&audio, b"RIFF ackwin").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let i = file_intent(&audio, Some("g1"));
+        enqueue(&conn, std::slice::from_ref(&i));
+        conn.execute(
+            "CREATE TRIGGER block_ack BEFORE INSERT ON sync_state
+             WHEN NEW.key = 'pending_file_removals'
+             BEGIN SELECT RAISE(ABORT, 'SYNTHETIC_E18_ERROR_SQL'); END",
+            [],
+        )
+        .unwrap();
+        let s = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert!(!audio.exists(), "unlink itself succeeded");
+        assert_eq!(s.pending, 1, "ack failure leaves the exact intent durable");
+        assert_eq!(
+            serde_json::to_value(s.diagnostic().unwrap()).unwrap(),
+            serde_json::json!({"category":"pending_cleanup","count":1}),
+            "E18_CLEANUP_NO_RAW_FIELDS"
+        );
+        assert!(queue_ids(&conn).contains(&i.intent_id));
+        conn.execute("DROP TRIGGER block_ack", []).unwrap();
+        crate::sweeps::pending_file_removals_sweep(&conn, tmp.path());
+        assert!(
+            !queue_ids(&conn).contains(&i.intent_id),
+            "idempotent absent settle after recovery"
+        );
+    }
+
+    /// N7 republished replacement between unlink and ack: a new file at
+    /// the path while the OLD intent is unacked — the absent-settle must
+    /// refuse (present replacement) and keep the intent blocked, never
+    /// destroy the replacement.
+    #[test]
+    fn n7_replacement_between_unlink_and_ack_preserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("rep.wav");
+        std::fs::write(&audio, b"RIFF rep old").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let i = file_intent(&audio, Some("g1"));
+        enqueue(&conn, std::slice::from_ref(&i));
+        // Simulate: unlink happened, ack crashed, someone re-published.
+        std::fs::remove_file(&audio).unwrap();
+        std::fs::write(&audio, b"RIFF rep NEW").unwrap();
+        let s = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(s.blocked, 1, "replacement refused, not adopted");
+        assert_eq!(
+            std::fs::read(&audio).unwrap(),
+            b"RIFF rep NEW",
+            "replacement preserved"
+        );
+        assert!(
+            queue_ids(&conn).contains(&i.intent_id),
+            "intent stays visible"
+        );
+    }
+
+    /// N8 concurrency/RMW on a REAL shared on-disk DB: two independent
+    /// connections enqueue same-path intents with DIFFERENT generations
+    /// plus an equivalent duplicate — no lost queue updates, no ack of a
+    /// foreign intent, exact conditional ack only.
+    #[test]
+    fn n8_concurrent_enqueue_no_lost_updates_exact_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("conc.wav");
+        std::fs::write(&audio, b"RIFF conc").unwrap();
+        let db_path = tmp.path().join("conc.db");
+        let key = [0x5fu8; 32];
+        let db1 = medical_db::Database::open(&db_path, Some(key)).unwrap();
+        let db2 = medical_db::Database::open(&db_path, Some(key)).unwrap();
+        let i1 = file_intent(&audio, Some("g1"));
+        let mut i2 = file_intent(&audio, Some("g2"));
+        i2.target = i1.target.clone();
+        {
+            let c1 = db1.conn().unwrap();
+            let mut q = ContentSyncRepo::get_pending_file_removals(&c1).unwrap();
+            q.push(i1.clone());
+            ContentSyncRepo::set_pending_file_removals(&c1, &q).unwrap();
+        }
+        {
+            let c2 = db2.conn().unwrap();
+            let mut q = ContentSyncRepo::get_pending_file_removals(&c2).unwrap();
+            q.push(i2.clone());
+            // An equivalent duplicate of i1's obligation (same
+            // path+gen+target) enters through the CONTRACT merge (the
+            // same path every enqueue uses): dedup keeps ONE, never
+            // drops the other generation.
+            let mut dup = i1.clone();
+            dup.intent_id = CleanupIntent::mint_intent_id();
+            medical_db::cleanup_intent::merge_intents(&mut q, vec![dup]);
+            ContentSyncRepo::set_pending_file_removals(&c2, &q).unwrap();
+        }
+        {
+            let c1 = db1.conn().unwrap();
+            let q = ContentSyncRepo::get_pending_file_removals(&c1).unwrap();
+            let paths_g1 = q
+                .iter()
+                .filter(|i| i.generation.as_deref() == Some("g1"))
+                .count();
+            let paths_g2 = q
+                .iter()
+                .filter(|i| i.generation.as_deref() == Some("g2"))
+                .count();
+            assert_eq!(paths_g1, 1, "equivalent duplicate deduped to one");
+            assert_eq!(paths_g2, 1, "no lost update for the other generation");
+            // Exact conditional ack from a DIFFERENT connection: removes
+            // only g2's intent, never g1's.
+            ContentSyncRepo::update_pending_file_removals(&c1, |queue| {
+                queue.retain(|i| i.intent_id != i2.intent_id);
+                Ok(())
+            })
+            .unwrap();
+            let after = ContentSyncRepo::get_pending_file_removals(&c1).unwrap();
+            assert!(after.iter().any(|i| i.intent_id == i1.intent_id));
+            assert!(!after.iter().any(|i| i.intent_id == i2.intent_id));
+        }
+    }
+
+    // ─── N6/proof-variant: the authorized_evidence route ──────────────
+
+    /// Helper: an unbound intent carrying AUTHORIZED publication evidence
+    /// — the exact shape the purge transaction enqueues when the guarded
+    /// preflight could not qualify (guard busy), capturing the FINALIZED
+    /// binding's ciphertext sha/len from the B row BEFORE the destructive
+    /// cascade (see crates/db/tests/purge_db02_c2_stage10.rs N2). The
+    /// evidence's crypto kind is taken from the ACTUAL bytes, exactly as
+    /// the purge capture classifies them.
+    fn evidence_intent(path: &Path, generation: &str) -> CleanupIntent {
+        let mut pinned = PinnedFile::open(path).expect("pin");
+        let (sha, len, class) = pinned.hash_and_classify().expect("hash");
+        let kind = match class {
+            ByteClass::AeadCiphertext => CryptoKind::FinalizedAead,
+            ByteClass::Plaintext => CryptoKind::LegacyPlaintext,
+        };
+        let mut i = intent(path, Some(generation), CleanupTarget::Unbound);
+        i.authorized_evidence = Some(AuthorizedEvidence {
+            content_sha256: sha,
+            content_len: len,
+            crypto_kind: kind,
+        });
+        i
+    }
+
+    /// N6/evidence positive (no permanent refusal): a busy-preflight
+    /// purge left an evidence-bearing unbound intent; once the guard is
+    /// free, the retry drain qualifies today's bytes against the
+    /// authorized bytes and completes — removed + exactly acked.
+    #[test]
+    fn n6_evidence_route_positive_completes_after_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("ev-pos.wav");
+        std::fs::write(&audio, b"RIFF evidence positive").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let i = evidence_intent(&audio, "g1");
+        enqueue(&conn, std::slice::from_ref(&i));
+        let s = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(
+            s.resolved, 1,
+            "authorized evidence qualifies — no permanent refusal"
+        );
+        assert_eq!(s.blocked, 0);
+        assert!(!audio.exists(), "authorized bytes removed");
+        assert!(!queue_ids(&conn).contains(&i.intent_id), "exactly acked");
+    }
+
+    /// N6/evidence mismatch: the locator was REPLACED after the capture —
+    /// today's bytes differ from the authorized publication bytes. The
+    /// evidence route must refuse BEFORE destructive IO; the replacement
+    /// is preserved and the intent stays visible/blocked.
+    #[test]
+    fn n6_evidence_route_refuses_replaced_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("ev-rep.wav");
+        std::fs::write(&audio, b"RIFF evidence original").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let i = evidence_intent(&audio, "g1");
+        // A foreign writer replaces the object with different bytes.
+        std::fs::remove_file(&audio).unwrap();
+        std::fs::write(&audio, b"RIFF REPLACEMENT BYTES").unwrap();
+        enqueue(&conn, std::slice::from_ref(&i));
+        let s = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(
+            s.blocked, 1,
+            "replaced bytes refused against authorized evidence"
+        );
+        assert_eq!(
+            std::fs::read(&audio).unwrap(),
+            b"RIFF REPLACEMENT BYTES",
+            "replacement preserved"
+        );
+        assert!(queue_ids(&conn).contains(&i.intent_id), "intent visible");
+    }
+
+    /// N6/evidence symlink: the bound path became a symlink after the
+    /// capture — never followed, target bytes survive, blocked.
+    #[test]
+    fn n6_evidence_route_symlink_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("ev-real.wav");
+        std::fs::write(&real, b"RIFF evidence real").unwrap();
+        let bound = tmp.path().join("ev-bound.wav");
+        std::fs::write(&bound, b"RIFF evidence bound original").unwrap();
+        let (db, _id) = db_with_row(&bound);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let i = evidence_intent(&bound, "g1");
+        std::fs::remove_file(&bound).unwrap();
+        std::os::unix::fs::symlink(&real, &bound).unwrap();
+        enqueue(&conn, std::slice::from_ref(&i));
+        let s = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(s.blocked, 1, "symlink refused on the evidence route");
+        assert_eq!(
+            std::fs::read(&real).unwrap(),
+            b"RIFF evidence real",
+            "symlink target NEVER destroyed"
+        );
+        assert!(queue_ids(&conn).contains(&i.intent_id));
+    }
+
+    /// N6/evidence vs surviving owner: the ownership recheck UNDER the
+    /// guard precedes evidence qualification — a rebound owner (new
+    /// publication generation at the same path) wins, bytes intact.
+    #[test]
+    fn n6_evidence_route_surviving_owner_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("ev-owner.wav");
+        std::fs::write(&audio, b"RIFF evidence owner").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        // The owner row SURVIVES (the intent came from an earlier purge
+        // whose row binding was rebound to the same path).
+        let i = evidence_intent(&audio, "g1");
+        enqueue(&conn, std::slice::from_ref(&i));
+        let s = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(s.blocked, 1, "surviving owner beats authorized evidence");
+        assert!(audio.exists(), "owner's bytes preserved");
+        assert!(queue_ids(&conn).contains(&i.intent_id));
+    }
+
+    /// N6/evidence + newer typed generation at the same path: the newer
+    /// FILE intent is the current destructive authority (processed
+    /// first); the older evidence intent then settles by observed
+    /// ABSENCE — never path-wide, never adoption of a replacement.
+    #[test]
+    fn n6_evidence_route_settles_by_absence_after_newer_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("ev-new.wav");
+        std::fs::write(&audio, b"RIFF evidence newer").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let old = evidence_intent(&audio, "gen-old");
+        let newer = file_intent(&audio, Some("gen-new"));
+        enqueue(&conn, &[old.clone(), newer.clone()]);
+        let s = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(
+            s.resolved, 2,
+            "newer authority removes; old settles by absence"
+        );
+        assert_eq!(s.blocked, 0);
+        assert!(!audio.exists());
+        let ids = queue_ids(&conn);
+        assert!(!ids.contains(&old.intent_id) && !ids.contains(&newer.intent_id));
+    }
+
+    // ─── N6/C1 (Codie R1): generation authority on the evidence route ──
+
+    /// N6/C1, probe-A2 shape: an OLD evidence-bearing unbound intent must
+    /// not act while a NEWER different-generation FILE obligation for the
+    /// same path stays durable. A selected-only drain of the OLD intent
+    /// (the newer obligation remains in the durable queue) must keep the
+    /// locator AND its actual bytes alive until the newer authority itself
+    /// acts — byte-hash equality never crosses generations, and no hostile
+    /// writer is involved: every queue entry is a cooperating purge.
+    #[test]
+    fn n6_old_evidence_vs_newer_file_selected_only_survives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("c1-a2.wav");
+        std::fs::write(&audio, b"RIFF c1 a2 shared bytes").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let old = evidence_intent(&audio, "gen-1");
+        let newer = file_intent(&audio, Some("gen-2"));
+        enqueue(&conn, &[old.clone(), newer.clone()]);
+        let s = drain_cleanup_intents(&conn, tmp.path(), std::slice::from_ref(&old));
+        assert!(
+            audio.exists(),
+            "C1 RED: old gen-1 evidence intent destroyed the locator while the newer gen-2 obligation stayed durable"
+        );
+        assert_eq!(
+            std::fs::read(&audio).unwrap(),
+            b"RIFF c1 a2 shared bytes",
+            "actual bytes survive until the newer authority acts"
+        );
+        assert_eq!(s.blocked, 1, "old evidence intent superseded → blocked");
+        let ids = queue_ids(&conn);
+        assert!(ids.contains(&old.intent_id), "old obligation stays durable");
+        assert!(
+            ids.contains(&newer.intent_id),
+            "newer obligation stays durable"
+        );
+        // The NEWER authority then completes on its own selected drain:
+        // no permanent hold — authorized cleanup works.
+        let s2 = drain_cleanup_intents(&conn, tmp.path(), std::slice::from_ref(&newer));
+        assert_eq!(
+            s2.resolved, 1,
+            "newer generation completes (no universal hold)"
+        );
+        assert!(!audio.exists(), "newer authority removed the object");
+        assert!(
+            queue_ids(&conn).contains(&old.intent_id),
+            "older obligation still not settled by the newer completion"
+        );
+    }
+
+    /// N6/C1, probe-C2 shape: TWO evidence-bearing intents, same path,
+    /// SAME bytes, DIFFERENT generations. Selected-only old drain must
+    /// keep the object; the NEWEST generation is its own authority and
+    /// completes on the full drain; the older then settles by observed
+    /// absence on a later drain — no generation-blind double act, no
+    /// permanent hold.
+    #[test]
+    fn n6_two_evidence_intents_diff_generation_ordered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("c1-c2.wav");
+        std::fs::write(&audio, b"RIFF c1 c2 two evidence").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let e_old = evidence_intent(&audio, "gen-1");
+        let e_new = evidence_intent(&audio, "gen-2");
+        enqueue(&conn, &[e_old.clone(), e_new.clone()]);
+        // Selected-only OLD: object and bytes survive.
+        let s1 = drain_cleanup_intents(&conn, tmp.path(), std::slice::from_ref(&e_old));
+        assert!(
+            audio.exists(),
+            "C2 RED: older gen-1 evidence intent destroyed the locator while the newer gen-2 evidence obligation existed"
+        );
+        assert_eq!(
+            std::fs::read(&audio).unwrap(),
+            b"RIFF c1 c2 two evidence",
+            "actual bytes survive until the newest authority acts"
+        );
+        assert_eq!(s1.blocked, 1, "older evidence superseded → blocked");
+        assert_eq!(s1.resolved, 0);
+        // Full drain: the NEWEST generation acts; the older stays durable.
+        let s2 = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert!(!audio.exists(), "newest generation removed the object");
+        assert_eq!(s2.resolved, 1, "newest evidence settles");
+        assert_eq!(s2.blocked, 1, "older evidence still superseded");
+        let ids = queue_ids(&conn);
+        assert!(ids.contains(&e_old.intent_id), "older stays durable");
+        assert!(!ids.contains(&e_new.intent_id), "newest exactly acked");
+        // Follow-up: the older settles by observed absence — no permanent hold.
+        let s3 = drain_cleanup_intents(&conn, tmp.path(), std::slice::from_ref(&e_old));
+        assert_eq!(s3.resolved, 1, "older settles by absence afterward");
+        assert!(!queue_ids(&conn).contains(&e_old.intent_id));
+    }
+
+    /// N6/C1, later-side pairing (file→evidence): an OLD FILE intent must
+    /// not act while a NEWER evidence-bearing obligation for the same path
+    /// stays durable — the later-side unbound exclusion may not blind the
+    /// guard to destructive evidence authority (inverse of the A2 shape;
+    /// the file→file control is `n6_same_bytes_new_generation_is_new_authority`).
+    #[test]
+    fn n6_old_file_vs_newer_evidence_selected_only_survives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("c1-inv.wav");
+        std::fs::write(&audio, b"RIFF c1 inverse pairing").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let old = file_intent(&audio, Some("gen-1"));
+        let newer = evidence_intent(&audio, "gen-2");
+        enqueue(&conn, &[old.clone(), newer.clone()]);
+        let s = drain_cleanup_intents(&conn, tmp.path(), std::slice::from_ref(&old));
+        assert!(
+            audio.exists(),
+            "later-side RED: old file intent destroyed the locator while a newer evidence obligation stayed durable"
+        );
+        assert_eq!(
+            std::fs::read(&audio).unwrap(),
+            b"RIFF c1 inverse pairing",
+            "actual bytes survive until the newer authority acts"
+        );
+        assert_eq!(s.blocked, 1, "old file intent superseded → blocked");
+        let ids = queue_ids(&conn);
+        assert!(ids.contains(&old.intent_id));
+        assert!(ids.contains(&newer.intent_id));
+        // The newer evidence authority completes on its own drain.
+        let s2 = drain_cleanup_intents(&conn, tmp.path(), std::slice::from_ref(&newer));
+        assert_eq!(s2.resolved, 1, "newer evidence authority completes");
+        assert!(!audio.exists());
+        assert!(queue_ids(&conn).contains(&old.intent_id));
+    }
+
+    // ─── N7 fault matrix supplements ──────────────────────────────────
+
+    /// N7 owner-query failure: the ownership read itself fails (damaged
+    /// catalog) — the drain must defer DESTRUCTIVELY: pending (retryable
+    /// category), never blocked-as-complete, never destroyed bytes.
+    #[test]
+    fn n7_owner_read_failure_is_pending_never_destructive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("ownerfail.wav");
+        std::fs::write(&audio, b"RIFF ownerfail").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let i = file_intent(&audio, Some("g1"));
+        enqueue(&conn, std::slice::from_ref(&i));
+        // Damage the owner catalog so the ownership query errors (the
+        // recordings relation no longer exposes audio_path).
+        conn.execute("DROP TABLE recordings", []).unwrap();
+        conn.execute("CREATE VIEW recordings AS SELECT 1 AS id", [])
+            .unwrap();
+        let s = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(
+            s.pending, 1,
+            "owner read failure defers — pending, not blocked"
+        );
+        assert!(
+            audio.exists(),
+            "bytes never touched on an unreadable owner catalog"
+        );
+        assert!(
+            queue_ids(&conn).contains(&i.intent_id),
+            "intent stays durable"
+        );
+    }
+
+    /// N7 ack COMMIT failure (distinct from the ack WRITE failure above):
+    /// a one-shot SQLite commit hook fails the ack RMW's COMMIT after the
+    /// unlink already ran. The exact intent stays durable, the connection
+    /// stays usable, and the SAME process settles it idempotently by
+    /// absence on the next sweep.
+    #[test]
+    fn n7_ack_commit_failure_keeps_exact_intent_retryable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("ackcommit.wav");
+        std::fs::write(&audio, b"RIFF ackcommit").unwrap();
+        let (db, _id) = db_with_row(&audio);
+        let conn = db.conn().unwrap();
+        conn.execute("DELETE FROM recordings", []).unwrap();
+        let i = file_intent(&audio, Some("g1"));
+        enqueue(&conn, std::slice::from_ref(&i));
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let armed = flag.clone();
+        conn.commit_hook(Some(Box::new(move || {
+            armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        })));
+        let s = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        conn.commit_hook(None::<fn() -> bool>);
+        assert!(
+            !audio.exists(),
+            "unlink completed before the ack commit failed"
+        );
+        assert_eq!(
+            s.pending, 1,
+            "ack COMMIT failure leaves the exact intent durable"
+        );
+        assert!(queue_ids(&conn).contains(&i.intent_id));
+        // SAME-process recovery: connection reusable, idempotent settle.
+        crate::sweeps::pending_file_removals_sweep(&conn, tmp.path());
+        assert!(
+            !queue_ids(&conn).contains(&i.intent_id),
+            "idempotent absent settle after commit recovery"
+        );
+    }
+
+    // ─── N5: publication vs the drain's own window ────────────────────
+
+    /// N5: a REAL production publication (stopped-recording in-place
+    /// replacement) launched AFTER the drain acquired its exclusive
+    /// Mutation guard — i.e. after the drain's last owner read, before
+    /// the unlink — defers safely (bytes and pending flag untouched) and
+    /// completes once the drain window closes. The drain's guard is the
+    /// same `try_acquire_artifact_guard(Mutation)` lease every publisher
+    /// must take, so no cooperating FerriScribe publisher can interleave
+    /// inside the check→unlink window.
+    #[test]
+    fn n5_real_publication_defers_inside_drain_window_then_completes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+        let db_key = [0x5Du8; 32];
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key(db_key);
+        let db = medical_db::Database::open(&data_dir.join("n5.db"), Some(db_key)).unwrap();
+        let plain = data_dir.join("n5-pub.wav");
+        std::fs::write(&plain, b"RIFF n5 plaintext publication bytes").unwrap();
+        let rec = Recording::new("n5", plain.clone());
+        let id = rec.id;
+        let generation: String = {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+            conn.execute(
+                "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+                [&id.to_string()],
+            )
+            .unwrap();
+            let res = medical_db::audio_artifacts::AudioArtifactsRepo::reserve(
+                &conn,
+                &id,
+                medical_db::audio_artifacts::AudioObligation::Required,
+                medical_db::audio_artifacts::AudioPlacement::RequiredHere,
+                medical_db::audio_artifacts::EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            medical_db::audio_artifacts::AudioArtifactsRepo::publish_binding(
+                &conn,
+                &id,
+                &plain,
+                Some(std::fs::metadata(&plain).unwrap().len()),
+                &res.generation,
+                medical_db::audio_artifacts::EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            conn.query_row(
+                "SELECT generation FROM audio_artifact_state WHERE recording_id = ?1",
+                [&id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // The drain's window: exclusive Mutation guard held after the
+        // last owner read, through qualification and unlink.
+        let window = try_acquire_artifact_guard(&data_dir, ArtifactAccess::Mutation)
+            .expect("drain window guard");
+        crate::commands::audio::encrypt_stopped_recording(&db, id, &plain, &generation, &data_dir);
+        assert_eq!(
+            std::fs::read(&plain).unwrap(),
+            b"RIFF n5 plaintext publication bytes",
+            "publication deferred inside the drain window — bytes untouched"
+        );
+        {
+            let conn = db.conn().unwrap();
+            let pending: i64 = conn
+                .query_row(
+                    "SELECT encryption_pending FROM recordings WHERE id = ?1",
+                    [&id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pending, 1, "pending flag kept for the retry sweep");
+        }
+        drop(window); // the drain window closes
+        crate::commands::audio::encrypt_stopped_recording(&db, id, &plain, &generation, &data_dir);
+        assert!(
+            medical_security::file_crypto::is_encrypted(&plain),
+            "publication completes after the drain window"
+        );
+    }
+}

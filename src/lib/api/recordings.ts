@@ -190,12 +190,16 @@ export interface TrashPurgePreview {
  *  `cleanupPending` means some audio removals did not complete in this
  *  call but have DURABLE COMMITTED cleanup intent — the background drain
  *  will finish them (crash, unlink failure, and ack failure all
- *  recover). */
+ *  recover). `cleanupBlocked` (present since the Stage10 C2 drain) means
+ *  some cleanup intents are NOT expected to complete automatically — a
+ *  surviving owner, an identity/generation conflict, a replacement at
+ *  the locator, or legacy-unbound work. Bounded flag only. */
 export interface TrashPurgeResult {
   purged: number;
   protected: number;
   changed: number;
   cleanupPending: boolean;
+  cleanupBlocked?: boolean;
 }
 
 /** Preview the exact-set "Purge Now" candidate set from the backend. MUST

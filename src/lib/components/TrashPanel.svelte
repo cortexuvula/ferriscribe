@@ -169,12 +169,21 @@
         // these (unlink failures, ack failures, crashes all recover).
         parts.push('Some audio cleanup continues in the background.');
       }
+      if (result.cleanupBlocked) {
+        // Stage10 C2 honest category: these intents are NOT expected to
+        // complete automatically (surviving owner / identity conflict /
+        // legacy unbound work) — never promise automatic completion.
+        parts.push('Some audio cleanup could not continue automatically and needs attention.');
+      }
       // Remaining-count (Codie S1): only from the store's POST-purge
       // refresh, and only when that refresh succeeded — a failed reload
       // must not invent a count (trashedError is set in that case).
       if (recordings.trashedError === null && recordings.trashedTotal > 0) {
+        // T3: conjugate the verb with the count ("1 recording remains",
+        // "2 recordings remain"). The total itself still derives ONLY from
+        // the successful post-purge list read.
         parts.push(
-          `${recordings.trashedTotal} ${noun(recordings.trashedTotal)} remain in Trash.`,
+          `${recordings.trashedTotal} ${noun(recordings.trashedTotal)} ${recordings.trashedTotal === 1 ? 'remains' : 'remain'} in Trash.`,
         );
       }
       // ONE polite announcement (D9) — never also a toast.
@@ -376,6 +385,9 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    /* T4: let the panel shrink inside its flex column parent instead of
+       forcing the parent's min-content width at 320px/200%. */
+    min-width: 0;
   }
 
   .trash-heading {
@@ -391,7 +403,9 @@
 
   .trash-explain {
     font-size: 12px;
-    color: var(--text-muted);
+    /* T2: the retention explanation is meaningful text (measured 3.321:1
+       light / 2.693:1 dark as --text-muted). */
+    color: var(--text-primary);
     padding: 4px 12px 8px;
     margin: 0;
     line-height: 1.5;
@@ -399,15 +413,18 @@
 
   .trash-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
+    gap: 4px 8px;
     padding: 6px 12px;
     border-bottom: 1px solid var(--border);
   }
 
   .trash-count {
     font-size: 12px;
-    color: var(--text-muted);
+    /* T2: meaningful count (was --text-muted, 3.321:1 light / 2.693:1 dark). */
+    color: var(--text-primary);
   }
 
   .btn-restore-all,
@@ -435,7 +452,20 @@
 
   .trash-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 6px;
+    /* T4: the three toolbar actions stacked off-viewport at 320px/200%
+       because their combined min-content width forced the row wider than
+       the panel. Wrap + min-width:0 keeps every action on screen. */
+    min-width: 0;
+  }
+
+  .trash-actions button {
+    max-width: 100%;
+    /* T4: labels wrap inside the button instead of stretching it past the
+       available inline size. */
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .btn-restore-all:hover:not(:disabled),
@@ -465,7 +495,8 @@
 
   .match-line {
     font-size: 12px;
-    color: var(--text-muted);
+    /* T2: the filtered match/total line is meaningful (was --text-muted). */
+    color: var(--text-primary);
     padding: 6px 12px;
     margin: 0;
     border-bottom: 1px solid var(--border);
@@ -484,7 +515,10 @@
     gap: 6px;
     padding: 40px 20px;
     text-align: center;
-    color: var(--text-muted);
+    /* T2: "Trash is empty." / "Couldn't load Trash." and the eligibility
+       hint are meaningful state text, not decoration (was --text-muted,
+       measured 3.321:1 light / 2.693:1 dark). */
+    color: var(--text-primary);
   }
 
   .state-icon {
@@ -506,11 +540,15 @@
     padding: 6px 16px;
     font-size: 13px;
     font-weight: 500;
-    color: var(--accent);
+    /* T2: Retry is an enabled actionable label — --accent measured 4.324:1
+       on the light surface. Border (and its hover accent) still signal the
+       affordance; the label itself uses --text-primary. */
+    color: var(--text-primary);
     background-color: transparent;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     cursor: pointer;
+    max-width: 100%;
   }
 
   .btn-retry:hover {

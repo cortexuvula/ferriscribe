@@ -45,14 +45,15 @@
 <style>
   .trash-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
+    gap: 6px 12px;
     padding: 10px 12px;
     border-bottom: 1px solid var(--border);
   }
 
   .row-main {
-    flex: 1;
+    flex: 1 1 auto;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -85,12 +86,18 @@
     padding: 6px 14px;
     font-size: 12px;
     font-weight: 500;
-    color: var(--accent);
+    /* T2: Restore is the row's only action — its label measured 4.324:1 in
+       the light theme as --accent. The label uses --text-primary; the
+       accent border/hover keeps the affordance. */
+    color: var(--text-primary);
     background-color: transparent;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     cursor: pointer;
     flex-shrink: 0;
+    /* T4: on very narrow (320px/200%) widths the button wraps below the
+       row text instead of being pushed off-viewport. */
+    max-width: 100%;
     transition: background-color 0.15s ease, border-color 0.15s ease;
   }
 

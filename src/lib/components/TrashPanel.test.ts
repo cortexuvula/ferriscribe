@@ -553,6 +553,24 @@ describe('TrashPanel — Purge Now', () => {
     );
   });
 
+  it('cleanupBlocked (not expected to complete automatically) is announced honestly — no automatic-completion promise', async () => {
+    fakeStore.trashedTotal = 2;
+    mockPreviewTrashPurge.mockResolvedValueOnce({ candidates: purgeCandidates, protectedCount: 0 });
+    mockPurgeTrashNow.mockImplementationOnce(async () => {
+      fakeStore.trashedList = [];
+      fakeStore.trashedTotal = 0;
+      return { purged: 2, protected: 0, changed: 0, cleanupPending: true, cleanupBlocked: true };
+    });
+    render(TrashPanel);
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge 2 recordings now' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status').textContent).toBe(
+        '2 recordings permanently deleted. Some audio cleanup continues in the background. Some audio cleanup could not continue automatically and needs attention.',
+      ),
+    );
+  });
+
   it('completion states the refreshed remaining Trash count; nothing invented when the refresh failed (S1)', async () => {
     // Preview saw 1 protected; 1 more flipped mid-window; after the purge
     // refresh, 2 remain in Trash.
@@ -624,5 +642,62 @@ describe('TrashPanel — Purge Now', () => {
     purgeGate.resolve({ purged: 2, protected: 0, changed: 0, cleanupPending: false });
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Purge Now' })).toBeTruthy(),
+    );
+  });
+
+  it('one remaining recording reads "1 recording remains in Trash." (Stage13 T3)', async () => {
+    fakeStore.trashedTotal = 3;
+    mockPreviewTrashPurge.mockResolvedValueOnce({ candidates: purgeCandidates, protectedCount: 0 });
+    mockPurgeTrashNow.mockImplementationOnce(async () => {
+      fakeStore.trashedList = [];
+      fakeStore.trashedTotal = 1;
+      return { purged: 2, protected: 0, changed: 0, cleanupPending: false };
+    });
+    render(TrashPanel);
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge 2 recordings now' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status').textContent).toBe(
+        '2 recordings permanently deleted. 1 recording remains in Trash.',
+      ),
+    );
+  });
+
+  it('two or more remaining recordings keep the plural verb (Stage13 T3)', async () => {
+    fakeStore.trashedTotal = 3;
+    mockPreviewTrashPurge.mockResolvedValueOnce({
+      candidates: [purgeCandidates[0]],
+      protectedCount: 0,
+    });
+    mockPurgeTrashNow.mockImplementationOnce(async () => {
+      fakeStore.trashedList = [];
+      fakeStore.trashedTotal = 2;
+      return { purged: 1, protected: 0, changed: 0, cleanupPending: false };
+    });
+    render(TrashPanel);
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge 1 recording now' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status').textContent).toBe(
+        '1 recording permanently deleted. 2 recordings remain in Trash.',
+      ),
+    );
+  });
+
+  it('zero purged keeps "0 recordings permanently deleted." and the honest kept/changed parts (Stage13 T3)', async () => {
+    fakeStore.trashedTotal = 3;
+    mockPreviewTrashPurge.mockResolvedValueOnce({ candidates: purgeCandidates, protectedCount: 1 });
+    mockPurgeTrashNow.mockImplementationOnce(async () => {
+      fakeStore.trashedList = [];
+      fakeStore.trashedTotal = 3; // nothing removed: 1 protected, 1 changed
+      return { purged: 0, protected: 1, changed: 1, cleanupPending: false };
+    });
+    render(TrashPanel);
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge 2 recordings now' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status').textContent).toBe(
+        '0 recordings permanently deleted. 1 recording still encrypting was kept — try again later. 1 recording changed in Trash was left alone. 3 recordings remain in Trash.',
+      ),
     );
   });
