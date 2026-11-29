@@ -1,0 +1,30 @@
+(version 1)
+(deny default)
+; All writable and application-readable user resources are in one admitted root.
+(allow file-read* file-write* (subpath "@@ROOT@@"))
+; Darwin's pre-exec runtime opens the root directory itself. This literal
+; grants no read access to descendants (in particular, not /Users or /tmp).
+(allow file-read-data (literal "/"))
+; realpath/lstat in the unchanged admission checks need these eight ancestors.
+; Metadata only, exact literals: no directory listing, content, writes or siblings.
+(allow file-read-metadata
+  (literal "/")
+  (literal "/Users")
+  (literal "/Users/cortexuvula")
+  (literal "/Users/cortexuvula/.hermes")
+  (literal "/Users/cortexuvula/.hermes/ops")
+  (literal "/Users/cortexuvula/.hermes/ops/ferriscribe-db-safety-20261105")
+  (literal "/Users/cortexuvula/.hermes/ops/ferriscribe-db-safety-20261105/stage19")
+  (literal "/Users/cortexuvula/.hermes/ops/ferriscribe-db-safety-20261105/stage19/n"))
+(allow file-read* (subpath "/System/Library") (subpath "/usr/lib") (subpath "/Library/Apple/System/Library") (subpath "/usr/share/zoneinfo"))
+(allow file-read* (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/null") (literal "/private/etc/localtime"))
+(allow file-write* (literal "/dev/null"))
+(allow sysctl-read)
+(allow process-exec (literal "@@ROOT@@/native") (literal "@@ROOT@@/sidecar"))
+(allow process-fork)
+(allow mach-lookup (global-name "@@MACH@@") (global-name "com.apple.windowserver.active") (global-name "com.apple.FontObjectsServer") (global-name "com.apple.fonts") (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.WebKit.WebContent") (global-name "com.apple.WebKit.Networking") (global-name "com.apple.WebKit.GPU") (global-name "com.apple.nsurlsessiond"))
+; No securityd, cfprefsd, credential, generic home, Internet or generic listen rule.
+(allow network-bind network-inbound network-outbound (local unix-socket (path "@@ROOT@@/s")))
+(allow network-outbound (remote unix-socket (path "@@ROOT@@/s")))
+(allow network-bind network-inbound (local tcp "localhost:@@PORT@@"))
+(allow network-outbound (remote tcp "localhost:@@PORT@@"))
