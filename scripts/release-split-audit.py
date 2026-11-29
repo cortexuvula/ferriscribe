@@ -54,10 +54,17 @@ def git(root: Path, *args: str) -> str:
 
 
 def changed_files(root: Path, base: str) -> list[tuple[str, str]]:
-    """[(path, 'modified' | 'added'), ...] for every file that differs from base."""
+    """[(path, 'modified' | 'added'), ...] for every file that differs from base.
+
+    `status` is relative to <base>, not to the index: a path absent from the
+    base tree is 'added' whether it is still untracked or already committed."""
+    in_base = set(git(root, "ls-tree", "-r", "--name-only", base).splitlines())
     modified = [p for p in git(root, "diff", "--name-only", base).splitlines() if p]
     untracked = [p for p in git(root, "ls-files", "--others", "--exclude-standard").splitlines() if p]
-    return [(p, "modified") for p in modified] + [(p, "added") for p in untracked]
+    seen: dict[str, str] = {}
+    for p in modified + untracked:
+        seen[p] = "added" if p not in in_base else "modified"
+    return sorted(seen.items())
 
 
 def sha256_file(path: Path) -> str:
