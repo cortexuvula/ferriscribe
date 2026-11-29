@@ -2,6 +2,16 @@
 
 This is the archived c644d42 review's isolated production-component harness, reduced to the absence and blocked-copy layout contracts and made repository-relative. It imports the current `EditorTab`, `TranscriptView`, recording store, copy helper and `src/app.css`; it never copies production markup/CSS into fixtures. All content is synthetic. Native imports are aliased to failing stubs; permitted save/edit bookkeeping and clipboard writes are captured in memory. Non-loopback requests fail the test.
 
+The draft-list IPC returns a fresh empty array, matching the backend's successful `Vec<DraftSummaryResponse>` response. The real generated-drafts store and banner remain mounted: no drafts means no visible banner or additional controls. This does not initialize the app-owned edit participant: that separate startup fixture is required before the isolated harness can exercise Edit on the Stage-16+ editor. `frontend_log` deliberately remains unknown, so an unexpected warning still fails the audit rather than masking a broken fixture. Every other unlisted command still throws; the verifier's unknown-command assertion is unchanged.
+
+The bridge contract has a standalone Node 24+ regression check (separate from the `src/` Vitest suite):
+
+```
+node --test scripts/transcript-layout/tauri.test.mjs
+```
+
+It covers the empty array response, audited save/edit bookkeeping, and strict rejection of both `frontend_log` and unlisted native commands.
+
 ## Run
 
 After `npm ci`, either:

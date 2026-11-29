@@ -7,7 +7,10 @@ export const audit = {
 Object.assign(window, { audit });
 export async function invoke(command: string, args: Record<string, unknown> = {}) {
   audit.calls.push({ command, args });
+  // The real draft-list command returns an array; no drafts means no banner.
+  if (command === 'list_generated_drafts') return [];
   if (['save_recording_field', 'register_pending_edit', 'clear_pending_edit'].includes(command)) return null;
+  // Keep frontend_log unknown: an unexpected warning must still fail the gate.
   audit.unknown.push(command);
   throw new Error('BLOCKED synthetic harness IPC: ' + command);
 }
