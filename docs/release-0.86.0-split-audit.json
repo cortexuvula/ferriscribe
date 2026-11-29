@@ -1,7 +1,7 @@
 {
   "schema": "ferriscribe-release-split-audit/v1",
-  "generated_utc": "2026-11-29T21:11:29Z",
-  "generator": "python3 scripts/release-split-audit.py --base master --out docs/release-0.86.0-split-audit.json --receipts /Users/cortexuvula/.hermes/profiles/turing/cache/scratch/t_896e316f-r5/receipts",
+  "generated_utc": "2026-11-29T21:30:05Z",
+  "generator": "python3 scripts/release-split-audit.py --base master --out docs/release-0.86.0-split-audit.json --receipts /Users/cortexuvula/.hermes/profiles/turing/cache/scratch/t_896e316f-r6/receipts",
   "branch": "feat/db-safety-stage17-18",
   "base": {
     "ref": "master",
@@ -9,7 +9,7 @@
   },
   "version": "0.86.0",
   "counts": {
-    "git_status_entries": 6,
+    "git_status_entries": 3,
     "files": 231,
     "modified": 97,
     "added": 134,
@@ -18,7 +18,7 @@
     "shared": 21,
     "release-meta": 6
   },
-  "tree_digest_sha256": "2858ba07acd710c064d1cfb30ad8e264a30f93e5e8f5b07081305b407541f793",
+  "tree_digest_sha256": "9de851cbe02169e0b9d24415526d1ce78b9101505aad28fe63e2484948642aab",
   "self": {
     "path": "docs/release-0.86.0-split-audit.json",
     "note": "this audit file is excluded from `files` (it cannot carry its own digest); it is a release-meta path"
@@ -60,6 +60,18 @@
   },
   "verification": {
     "env": [
+      "# round r6 (rework after Codie round-2 review \u2014 R1 follow-up: audio coverage; docs only: docs/release-0.86.0.md + CHANGELOG.md \u2014 NO generator/test/Rust/frontend change, Rust/frontend receipts not re-run):",
+      "date_utc=2026-11-29T21:28:38Z",
+      "host=Andres-Mac-Studio-4180.local",
+      "python3=Python 3.9.6",
+      "python314=Python 3.14.10",
+      "node=v26.8.1 (PATH node: /Users/cortexuvula/.local/bin/node)",
+      "git_branch=feat/db-safety-stage17-18",
+      "git_head_before_commits=b8dbb17871cfd8995d652b09698fc5909218c84b",
+      "base_master=299f12889ce288b7ddfbc27b26da6fea732af832",
+      "free_kib=101179012",
+      "changed_paths_vs_b8dbb178=CHANGELOG.md docs/release-0.86.0.md ",
+      "",
       "# round r5 (rework after Codie review R1-R3; docs + audit generator + generator tests only \u2014 NO Rust/frontend change, Rust receipts not re-run):",
       "date_utc=2026-11-29T21:10:34Z",
       "host=Andres-Mac-Studio-4180.local",
@@ -232,6 +244,41 @@
         "log_bytes": 279
       },
       {
+        "step": "24-split-audit-final-generation",
+        "command": "PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 scripts/release-split-audit.py --base master --out docs/release-0.86.0-split-audit.json --receipts /Users/cortexuvula/.hermes/profiles/turing/cache/scratch/t_896e316f-r6/receipts",
+        "exit_code": 0,
+        "log_sha256": "3c0f9993bdf5d7b5b91a6247c755799c99cf8c5bfc45230b6ef312129ed2844e",
+        "log_bytes": 3447
+      },
+      {
+        "step": "30-py-unittest-py314",
+        "command": "/opt/homebrew/bin/python3.14 -m unittest scripts/test_release_split_audit.py -v  (python3.14 = Python 3.14.10; PYTHONDONTWRITEBYTECODE=1)",
+        "exit_code": 0,
+        "log_sha256": "eccb3012e4e9344fcf8f8157315c6354e0599b9312d1dfa3ccb51d84b7e02266",
+        "log_bytes": 2875
+      },
+      {
+        "step": "31-version-sync",
+        "command": "node scripts/check-version-sync.mjs  (node v26.8.1 at /Users/cortexuvula/.local/bin/node)",
+        "exit_code": 0,
+        "log_sha256": "44988b35b22bf8e69aabc1fafe9aae9238152ce2421a4c78fad3953b6964bc2b",
+        "log_bytes": 47
+      },
+      {
+        "step": "32-product-sources-unchanged-since-b8dbb178",
+        "command": "git diff --stat b8dbb178 -- . ':(exclude)docs' ':(exclude)CHANGELOG.md'",
+        "exit_code": 0,
+        "log_sha256": "8e11c862b90236e5916200bb9ae37c9406cf4f5e43aa25c01d369b7293ec6dc7",
+        "log_bytes": 78
+      },
+      {
+        "step": "33-notes-citations-vs-pinned-base",
+        "command": "/usr/bin/python3 /Users/cortexuvula/.hermes/profiles/turing/cache/scratch/t_896e316f-r6/check_notes_citations.py  (python3 = Python 3.9.6; PYTHONDONTWRITEBYTECODE=1; every source-line reference quoted in docs/release-0.86.0.md \u00a73 re-read from the object store (master = pinned 0.85.1 base 299f1288, HEAD = branch) and the quoted token asserted on that exact line; read-only)",
+        "exit_code": 0,
+        "log_sha256": "3533316f060e99d3e32cce7c2dd9437e1652ebae2637fc5aa955431e7f11f663",
+        "log_bytes": 5982
+      },
+      {
         "step": "r1-03-cargo-test-workspace",
         "command": "cargo test --workspace",
         "exit_code": 101,
@@ -251,8 +298,8 @@
     {
       "path": "CHANGELOG.md",
       "status": "added",
-      "sha256": "b984a3c33c21a9fa12d0c12ea3f9ed2193277686a7c58aa7c97858deac26351b",
-      "bytes": 6411,
+      "sha256": "fbf57d29440a21ab4fc8b9f41ac5d841a0f44a20095d2ba2063a2629edf8cb0f",
+      "bytes": 7026,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact",
@@ -1847,8 +1894,8 @@
     {
       "path": "docs/release-0.86.0.md",
       "status": "added",
-      "sha256": "cc48d262890f552764302c629aae59e760aa366d9523a7c618765bd6d8e0e89f",
-      "bytes": 27861,
+      "sha256": "de5e108755ecd8e8e7706a3d4f885f9968604d1c8ed109c475e32124314fbd0e",
+      "bytes": 34959,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact",

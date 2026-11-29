@@ -89,6 +89,17 @@ feature: [`docs/release-0.86.0-split-audit.json`](docs/release-0.86.0-split-audi
   optional dependency enabled only by that feature. Default builds compile the
   Stage 17/18 paths; see the split audit for per-file gating evidence.
 
+### Upgrade / rollback
+
+- Schema 21 → 25 is one-way for the data directory. Rollback to 0.85.1 is a
+  matched-version **sidecar** restore of a pre-upgrade snapshot — never the GUI
+  Recovery dialog, never relabelling the upgraded directory
+  (`docs/release-0.86.0.md` §3). The 0.85.1 sidecar stages **one** storage folder and
+  its `verify`/`drill` do not check per-row audio coverage, so that procedure is
+  admissible only for single-location libraries that pass the §3.1 precondition;
+  mixed, historical or unknown storage layouts need a separately reviewed procedure
+  that is not part of this release.
+
 ### Not in this release
 
 - Stage 19 acceptance/activation — separate lane (`t_2343695f`).

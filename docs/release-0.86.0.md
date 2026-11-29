@@ -115,13 +115,16 @@ off-by-default `synthetic-native` feature because it is needed later anyway.
 
 All 0.85.1 behaviour cited below is read from the pinned base `299f1288`
 (`crates/backup/src/{main,snapshot,job,store,drill,keys}.rs`,
-`src-tauri/src/commands/{backup,recovery}.rs`, `src-tauri/src/{state,sweeps}.rs`,
-`crates/db/src/migrations/mod.rs`). The procedure in §3.4 is a **frozen-source
-trace of those command contracts, not a live rollback**: nothing here was executed
-against a real installation, keychain or clinical store (no PHI, no keychain, no
-install — owner gates). Dry-run it on a synthetic library before relying on it.
+`src-tauri/src/commands/{backup,recovery,settings,mod}.rs`,
+`src-tauri/src/commands/transcription/inner.rs`, `src-tauri/src/commands/content_sync.rs`,
+`src-tauri/src/{state,sweeps}.rs`, `crates/db/src/{settings.rs,migrations/mod.rs}`,
+`src/lib/components/settings/sections/RecordingStorage.svelte`). The procedure in
+§3.4 is a **frozen-source trace of those command contracts, not a live rollback**:
+nothing here was executed against a real installation, keychain or clinical store
+(no PHI, no keychain, no install — owner gates). Dry-run it on a synthetic library
+before relying on it.
 
-### 3.1 Before upgrading (from the installed 0.85.1)
+### 3.1 Before upgrading (from the installed 0.85.1) — and the coverage precondition
 
 Build a **self-contained** pre-upgrade snapshot with the sidecar's `backup`
 subcommand — not only with the scheduled job (§3.3 explains why) — and prove it
@@ -130,20 +133,80 @@ with `drill`:
 ```sh
 SIDECAR="/Applications/FerriScribe.app/Contents/MacOS/ferriscribe-backup"   # 0.85.1
 DATA="$HOME/Library/Application Support/rust-medical-assistant"           # dirs::data_dir()/rust-medical-assistant
-"$SIDECAR" backup                                       # → "snapshot <id> built at $DATA/backups/<id>"
+"$SIDECAR" backup                                       # → "snapshot <id> built at $DATA/backups/<id>" + "  files: N, recordings rows: R, bytes: B"
 "$SIDECAR" verify --snapshot-dir "$DATA/backups/<id>"   # → "snapshot <id> verified: N files, B bytes, R recording rows"
 "$SIDECAR" drill  --snapshot-dir "$DATA/backups/<id>"   # → "DRILL PASSED for <id>"
 ```
 
-Record the snapshot id. `backup` resolves the recordings directory from the app's
-configured storage path (`main.rs::resolve_recordings_dir`) and stages every
-recording into the snapshot (`StagingMode::Hardlink` in `main.rs::build_options_from`;
-the scheduled job uses Hardlink only when it has no target, `job.rs:197`), so the snapshot
-holds the `VACUUM INTO` DB copy, every recording, `config/keys.json` and the wrapped
-DB key. The drill line `sample recording decrypts OK (…)` confirms audio is present;
-`sample decrypt: skipped (no recording files in snapshot)` means it is not — do not
-upgrade on such a snapshot if the library has audio. If the daily schedule is
-installed (`~/Library/LaunchAgents/com.cortexuvula.ferriscribe.backup.plist`) and
+Record the snapshot id and the `R` figure.
+
+**Self-contained describes the payload tree, not the library.** `backup` resolves
+**one** directory — the storage path configured *at backup time*
+(`main.rs::resolve_recordings_dir`, 247–275; the same resolution the app uses,
+`src-tauri/src/commands/mod.rs:182–198`) — and stages the regular files directly
+inside it, non-recursively (`StagingMode::Hardlink` in `main.rs::build_options_from`,
+277–304; `snapshot.rs:337–364`). With the `VACUUM INTO` DB copy, `config/keys.json`
+and the wrapped DB key that makes a tree in which every listed file is present and
+nothing unlisted is smuggled in — nothing more. (0.86.0's own `backup` builds a v4
+coverage-qualified snapshot with a per-row coverage line instead —
+`StagingMode::PrivateCopy`, `crates/backup/src/main.rs:506–509` on this branch; that
+accounting does not exist in 0.85.1 and cannot be applied to a snapshot 0.85.1 built.)
+
+**What `verify` and `drill` do not check.** `verify_snapshot`
+(`snapshot.rs:448–507`) proves that the receipt, the decrypted manifest and the
+payload files agree. `drill` restores into a scratch directory, compares the restored
+DB's `recordings` row count with the receipt's `recording_count` — both derived from
+the same DB copy (`snapshot.rs:397`; `count_recordings`, 753–758, is
+`SELECT count(*) FROM recordings`; `drill.rs:91–117`) — and decrypts **one** audio
+file (`drill.rs:119–137`). Neither command ever compares a row with its audio file,
+so `R recording rows` is a DB row count, not a count of the audio in the snapshot.
+`verify` + `DRILL PASSED` therefore cannot certify that every recording row has its
+audio in the snapshot.
+
+**Why that matters for this install.** Settings → Storage can be changed or reset at
+any time — the pane's own hint says *"New recordings will use this folder."*
+(`RecordingStorage.svelte:4–17,32`). The 0.85.1 app saves that setting without moving
+any existing audio (`commands/settings.rs:186–194` → `crates/db/src/settings.rs:87–100`),
+and every row keeps the absolute `audio_path` it was saved with
+(`resolve_recordings_dir(…)` + `{id}.enc` at save time, `content_sync.rs:1382–1384`);
+transcription resolves the row's path first and then only the *current* folder by
+file name (`transcription/inner.rs:101–146`). Source-traced consequence (not
+executed): recording A saved under the default location → Storage changed → recording
+B saved under the custom location → `backup` holds both rows but only B's audio, and
+`verify`/`drill` pass. After §3.4, A is listed but its audio resolves nowhere — it
+still exists in the preserved `$DATA.upgraded-0.86.0.<stamp>/recordings/`, so nothing
+is destroyed, but the restored library is incomplete.
+
+**Admission precondition — all of P1–P3, or STOP.**
+
+- **P1 · single, proven location.** Every recording still in the library (Trash
+  included) was saved in the folder Settings → Storage shows *now*, and that is the
+  only folder audio was ever written to for those rows. The owner must be able to
+  assert this from the storage history: if the folder was ever changed or reset while
+  retained recordings existed, if audio was ever moved by hand, or if the history is
+  unknown → **STOP**.
+- **P2 · count screen (necessary, not sufficient).** The number of `*.enc` files
+  directly in that folder equals `R`:
+  `find "<storage folder>" -maxdepth 1 -type f -name '*.enc' | wc -l`.
+  A mismatch → **STOP** — it cannot tell a real gap from a stray file or from a row
+  that holds no local audio by design (e.g. a synced partner's row with an empty
+  `audio_path`, `content_sync.rs:381`); resolving that is the separate procedure
+  below. A match is only a screen — a stray file can mask a missing one; P1 is the
+  proof.
+- **P3 · the drill's sample line.** `sample recording decrypts OK (…)` must be
+  present. `sample decrypt: skipped (no recording files in snapshot)` on a library
+  that has audio → **STOP**.
+
+**On STOP:** the snapshot does not qualify for §3.4 and the procedure is not
+admitted. Do not upgrade on the strength of it. Mixed, historical or unknown storage
+layouts, or coverage that cannot be proven, need a separately reviewed
+preservation/restoration procedure (every location that ever held audio preserved,
+each row's `audio_path` checked against the snapshot DB, audio restored per row) —
+that procedure is **not part of this release** and is an owner decision before such
+a library is upgraded.
+
+If the daily schedule is installed
+(`~/Library/LaunchAgents/com.cortexuvula.ferriscribe.backup.plist`) and
 Settings → Storage points outside the data directory, write that path down: §3.4
 step 4 needs it.
 
@@ -194,7 +257,10 @@ directory. (Review finding R2.)
 
 `restore --store-dir` cannot select an older snapshot: if a 0.86.0 job has run since
 the upgrade, the newest entry is a schema-25 snapshot and the wrong rollback source.
-That is why §3.1 insists on an explicit, recorded, self-contained snapshot.
+That is why §3.1 insists on an explicit, recorded, self-contained snapshot — and
+*self-contained* in that table describes the payload tree only (every manifest file
+present); whether the tree also carries every recording's audio is the separate §3.1
+precondition, which `verify`/`drill` cannot establish.
 
 ### 3.4 Rollback procedure — operator-run, 0.85.1 binaries
 
@@ -254,9 +320,20 @@ DATA="$HOME/Library/Application Support/rust-medical-assistant"
    keychain key differs from the snapshot's before touching anything. The restored
    `medical.db` is a `VACUUM INTO` copy with no WAL/SHM beside it — nothing from the
    upgraded store can be replayed into it.
-7. **Put the audio where the app expects it.** Default storage path: nothing to do
-   (`$DATA/recordings/` *is* the restored library). Custom path:
-   `mkdir -p "<storage_path>" && mv "$DATA"/recordings/* "<storage_path>/"`.
+7. **Put the audio where the app expects it — only under the §3.1 precondition.**
+   Step 7 is admissible only if P1–P3 held for `$SNAP`: the restored
+   `$DATA/recordings/` then holds exactly the audio of the folder Settings → Storage
+   showed at backup time, and nothing can be moved into place that the snapshot never
+   held. If P1–P3 did not all hold, stop here — the library needs the separate
+   procedure (§3.1, *On STOP*), and the preserved directories from steps 3–4 stay
+   untouched until then. Under the precondition:
+   - Default storage path: nothing to do — `$DATA/recordings/` *is* the restored
+     library and every row's `audio_path` points into it.
+   - Custom path:
+     `mkdir -p "<storage_path>" && mv "$DATA"/recordings/* "<storage_path>/"` — every
+     row's `audio_path` is `<storage_path>/<uuid>.enc`, which exists again.
+   Confirm the placed set: the number of `.enc` files in that folder equals the
+   snapshot's `R`, and step 8 shows the oldest recording's audio.
 8. **Start the old binary.** Launch `/Applications/FerriScribe.app`: it opens the
    restored schema-21 store with the keychain key. Check that it boots, that recent
    recordings and transcripts are visible and that Settings shows the storage path.
@@ -282,6 +359,10 @@ touched by §3.4.
   §3.4 never writes into either.
 - The restore replaces `config/keys.json` with the snapshot's copy: provider keys
   added or rotated after the upgrade live only in the preserved directory.
+- The restored library is complete only under the §3.1 precondition. Audio saved
+  under any other storage location is in no snapshot the 0.85.1 sidecar builds and is
+  therefore not restored; it remains in the preserved directories (steps 3–4) and
+  needs the separate procedure.
 - Logs, `backups/`, `bin/` and `.ferriscribe-transitions/` are not part of any
   snapshot and exist only in the preserved directory.
 
@@ -371,6 +452,31 @@ suite run against the *pre-fix* generator from `bea11619` exits 1 with 15 failur
 manifest, lockfile or frontend file changed in this pass, so the Rust and frontend
 receipts above (steps `00-`…`15-`, run on the content of `bea11619`) still bind to this
 content. The Rust build/test commands were **not re-run** for this pass.
+
+### Round-3 rework after Codie's round-2 review (R1 follow-up: audio coverage) — docs only
+
+Review verdict at `b8dbb178`: §3.1 promised "every recording" from a snapshot that
+the 0.85.1 sidecar builds from **one** storage directory, certified by `verify` and a
+one-sample `drill`. Fixes on the branch (release notes and `CHANGELOG.md` only — no
+generator, test, Rust or frontend change):
+
+- §3.1 separates the *self-contained payload tree* from *complete library coverage*,
+  states what `verify`/`drill` do and do not check (with the pinned line references),
+  traces the two-location counterexample, and makes the procedure admissible only
+  under **P1** (single, proven storage location for every retained recording),
+  **P2** (an `*.enc` count screen that can only STOP) and **P3** (the drill's sample
+  line). Mixed, historical or unknown layouts, or coverage that cannot be proven →
+  **STOP**, pending a separately reviewed procedure that is not part of this release.
+- §3.4 step 7 carries the same precondition; §3.3 and §3.6 no longer let
+  "self-contained" read as "complete".
+
+Proofs for this pass (receipts `30-`…`33-` in the audit): the generator's own suite
+still exits 0 (18 tests); `node scripts/check-version-sync.mjs` exits 0;
+`git diff --stat b8dbb178 -- . ':(exclude)docs' ':(exclude)CHANGELOG.md'` is empty,
+so the Rust/frontend receipts above still bind and were not re-run; and `33-`
+re-reads every pinned-base line reference quoted in §3 from `git show master:<path>`
+(and the two 0.86.0 references from `git show HEAD:<path>`) and asserts the quoted
+token is on that exact line. No live rollback, no PHI, no keychain, no install.
 
 ## 5. Release-split audit
 
