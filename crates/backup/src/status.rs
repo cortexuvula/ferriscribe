@@ -15,6 +15,56 @@ pub const STATUS_FILE: &str = "backup-status.json";
 /// A run older than this (or absent) shows as stale/red in the UI.
 pub const STALE_AFTER: chrono::Duration = chrono::Duration::hours(48);
 
+/// The LAST VERIFIED RECOVERY POINT — deliberately separate from the
+/// per-run attempt facts above: a failed attempt RETAINS these facts
+/// without falsely claiming the failed attempt passed (Stage04 B1b2).
+/// Fields serialize snake_case on disk, consistent with the rest of the
+/// status. Never contains PHI or key material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedRecoveryPoint {
+    pub snapshot_id: String,
+    pub verified_at: DateTime<Utc>,
+    /// "DEVICE" | "LIBRARY" (qualified scopes only — DB_ONLY/legacy never
+    /// anchor and can never appear here).
+    pub scope: String,
+    /// The exact public aggregate coverage verified for this point.
+    pub coverage: crate::coverage::CoverageSummary,
+    /// Envelope digest binding the anchor to the exact stored bytes.
+    pub envelope_sha256: String,
+    pub anchor_generation: u64,
+    /// "local" | "folder".
+    pub destination_kind: String,
+    /// Opaque recovery-root identity the anchor lives under.
+    pub root_id: String,
+    /// True only when the anchor state authenticated AND the exact stored
+    /// envelope matched at verification time.
+    pub retention_qualified: bool,
+    /// Stage07 B2b2: remote anchors carry the target's monotonic commit
+    /// sequence and drill evidence digest; optional so existing
+    /// local/folder points stay wire-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_sha256: Option<String>,
+}
+
+/// Stage07 B2b2: durable PENDING remote candidate facts — recorded when
+/// a qualified upload was ACCEPTED by the target
+/// (`TRANSPORT_COMMITTED_UNQUALIFIED`) and independent verification has
+/// not yet been observed. Backwards-readable: absent on every legacy
+/// status (absent = unqualified, never synthesized healthy). Nonsecret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCandidateFacts {
+    pub target_id: String,
+    pub recovery_domain: String,
+    pub key_epoch: u64,
+    pub verifier_epoch: u64,
+    pub scope: String,
+    pub snapshot_id: String,
+    pub envelope_sha256: String,
+    pub commit_sequence: u64,
+}
+
 /// Result of one backup job run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupRunStatus {
@@ -32,6 +82,35 @@ pub struct BackupRunStatus {
     /// keeps older status files (pre-folder era) readable.
     #[serde(default)]
     pub destination_missing: bool,
+    /// v4 (Stage03 B1b1): the run's public aggregate coverage summary.
+    /// `None` on legacy/absent status — a raw `drill_passed` boolean
+    /// alone is NEVER sufficient for a protected badge (the frontend's
+    /// protected predicate requires a qualifying coverage scope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<crate::coverage::CoverageSummary>,
+    /// v4: qualification label ("DEVICE"/"LIBRARY" qualified,
+    /// "DB_ONLY_LIMITED", "LEGACY_UNQUALIFIED", "UNQUALIFIED(<scope>)").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_qualification: Option<String>,
+    /// Stage04 B1b2: the LAST VERIFIED RECOVERY POINT (durable anchor
+    /// facts). Absent (`None`) on legacy statuses and until the first
+    /// qualified promotion — absence is UNQUALIFIED, never success.
+    /// A failed attempt carries the PREVIOUS point forward untouched;
+    /// a Busy/missing-drive run never refreshes `verified_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_recovery_point: Option<VerifiedRecoveryPoint>,
+    /// Stage07 B2b2: the LAST ATTEMPT's structured outcome —
+    /// "verified" | "awaitingVerification" | "failed" | "skipped".
+    /// Distinct from the verified point: an `awaitingVerification`
+    /// attempt is a QUEUED upload, never backup-verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_outcome: Option<String>,
+    /// Stage07 B2b2: durable PENDING remote candidate facts (agent
+    /// target). Carried forward untouched by later failed/awaiting
+    /// runs until promotion or supersession is observed by an actual
+    /// source job or a status readback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_candidate: Option<RemoteCandidateFacts>,
 }
 
 impl BackupRunStatus {
@@ -84,6 +163,11 @@ mod tests {
             pushed_to: Some("http://t".into()),
             failure: None,
             destination_missing: false,
+            coverage: None,
+            coverage_qualification: None,
+            verified_recovery_point: None,
+            last_attempt_outcome: None,
+            remote_candidate: None,
         };
         write_status(dir.path(), &fresh).unwrap();
         let back = read_status(dir.path()).unwrap();
@@ -98,6 +182,11 @@ mod tests {
             pushed_to: None,
             failure: Some("verification failed: HMAC mismatch".into()),
             destination_missing: true,
+            coverage: None,
+            coverage_qualification: None,
+            verified_recovery_point: None,
+            last_attempt_outcome: Some("failed".into()),
+            remote_candidate: None,
         };
         write_status(dir.path(), &old).unwrap();
         let back = read_status(dir.path()).unwrap();

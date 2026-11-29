@@ -13,6 +13,27 @@ path = "src/lib.rs"
 name = "ferriscribe-backup"
 path = "src/main.rs"
 
+# Stage06 B2b1: dedicated one-shot verifier binary. Production build
+# has no non-HTTPS path; the `synthetic-verifier` feature adds EXPLICIT
+# loopback/fixture-CA adapters for synthetic qualification builds only.
+[[bin]]
+name = "ferriscribe-backup-verifier"
+path = "src/bin/verifier.rs"
+
+# Stage06 B2b1: fail-closed native launcher (compiled, executed only
+# after independent exact-byte qualification).
+[[bin]]
+name = "ferriscribe-verifier-launcher"
+path = "src/bin/verifier-launcher.rs"
+
+[features]
+# Synthetic-only IO-trust adapters (loopback endpoint override +
+# fixture-CA trust root). NEVER changes the discovery/pull/envelope/
+# drill/journal/qualify logic — only the trust boundary.
+synthetic-verifier = []
+# Isolated Stage19 sidecar only; default CLI remains unchanged.
+synthetic-native = ["medical-security/synthetic-native", "medical-db/synthetic-native"]
+
 [dependencies]
 medical-core = { path = "../core" }
 medical-db = { path = "../db" }
@@ -37,7 +58,14 @@ dirs = { workspace = true }
 # O_NOFOLLOW for creating escrow/schedule artifacts without following
 # pre-planted symlinks (Unix only).
 libc = { workspace = true }
+# Free-space observation for the v4 capacity gate (Stage03 B1b1).
+fs2 = "0.4"
 
 [dev-dependencies]
 tempfile = { workspace = true }
 keyring = { workspace = true }
+# Stage06 B2b1 J6: REAL TLS positive — synthetic CA/cert generation and
+# a rustls TLS terminator in front of the real agent router (test-only).
+rcgen = "0.13"
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
