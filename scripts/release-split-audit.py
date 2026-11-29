@@ -7,12 +7,14 @@ untracked, non-ignored files) into one of:
   stage17-18       accepted DB-safety work; no Stage-19 gating involved
   stage19-dormant  every changed line sits behind the off-by-default
                    `synthetic-native` feature (attribute-gated, a `cfg!`
-                   macro branch, a module declared under such a gate, an
+                   macro branch, a module declared — directly or through
+                   any number of ancestors — under such a gate, an
                    optional dependency, a data/alternate config file only the
                    synthetic harness reads, or a move-only cfg(not(...)) re-wrap)
   shared           accepted-work file that ALSO carries synthetic-native-gated
                    additions, or a build manifest both graphs depend on
-  release-meta     version bump, release notes, this audit (not product code)
+  release-meta     version bump, release notes, this audit, its generator
+                   and the generator's regression tests (not product code)
 
 Each entry carries per-file gating evidence and a sha256 of the working-tree
 bytes, so a reviewer can bind the audit to the exact content under review.
@@ -541,55 +543,215 @@ def is_comment_only(s: str) -> bool:
 
 
 # --------------------------------------------------------------------------
-# module-declaration lookup for added Rust files
+# module-declaration lookup for Rust files
+#
+# A source file is compiled only if some ancestor declares it as a module,
+# so the gate that makes a file dormant may sit any number of levels up.
+# Rust 2018 module rules:
+#   * `foo.rs` + `foo/` directory: `foo/child.rs` is declared by `mod child;`
+#     in `foo.rs` (NOT in `foo/mod.rs` — the two layouts are exclusive);
+#     `foo/mod.rs` is declared by `mod foo;` in the directory above.
+#   * `#[path = "X"] mod name;` binds module `name` to file X. At the top
+#     level of the declaring file, X resolves relative to that file's own
+#     directory; the file name then has nothing to do with the module name,
+#     so aliases are looked up by RESOLVED PATH, not by stem. (Attributes
+#     inside an inline `mod x { … }` block follow a different rule and are
+#     ignored — this codebase has none.)
 # --------------------------------------------------------------------------
+
+MOD_DECL = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+PATH_ATTR_CLEAN = re.compile(r"#\[\s*path\s*=\s*\]")  # string literal is blanked in `clean`
+PATH_ATTR_SRC = re.compile(r'#\[\s*path\s*=\s*"([^"]*)"\s*\]')
+
+
+def _module_roots(root: Path, path: str) -> list[Path]:
+    """Files that may declare `path` as a module BY NAME (Rust 2018 rules)."""
+    p = Path(path)
+    here = root / p.parent
+    if p.name == "mod.rs":
+        # `X/sub/mod.rs` is module `sub`, declared in `sub`'s PARENT module
+        # root: `X/mod.rs` or `X.rs` (sitting next to `X/`), or the crate
+        # root when `X` is the crate directory.
+        above = here.parent
+        return [above / "mod.rs", above.parent / f"{above.name}.rs", above / "lib.rs", above / "main.rs"]
+    roots = [here / "mod.rs"]
+    if p.parent.name:  # `foo/child.rs` -> `foo.rs` sitting next to the `foo/` directory
+        roots.append(here.parent / f"{p.parent.name}.rs")
+    roots += [here / "lib.rs", here / "main.rs"]
+    return roots
+
+
+def _existing(cands: list[Path], *exclude: Path) -> list[Path]:
+    out: list[Path] = []
+    for c in cands:
+        if c in exclude or c in out or not c.is_file():
+            continue
+        out.append(c)
+    return out
+
+
+def _read(pp: Path) -> str | None:
+    try:
+        return pp.read_text(errors="replace")
+    except OSError:
+        return None
+
+
+def _package_root(root: Path, path: str) -> Path:
+    """Nearest ancestor directory of `path` (never above `root`) holding a Cargo.toml."""
+    d = (root / Path(path)).parent
+    while True:
+        if (d / "Cargo.toml").is_file():
+            return d
+        if d == root or root not in d.parents:
+            return root
+        d = d.parent
+
+
+def path_attr_declarations(text: str) -> list[tuple[int, int, str, str]]:
+    """(attr_line, mod_line, path_literal, module_name) for every top-level
+    `#[path = "…"] mod name;` in `text`."""
+    clean = blank_non_code(text)
+    lines = Lines(text)
+    found: list[tuple[int, int, str, str]] = []
+    for m in PATH_ATTR_CLEAN.finditer(clean):
+        depth = clean.count("{", 0, m.start()) - clean.count("}", 0, m.start())
+        if depth != 0:
+            continue  # inside an inline module block: different resolution rule
+        src = PATH_ATTR_SRC.match(text, m.start())
+        if not src:
+            continue
+        attr_close = match_bracket(clean, text.index("[", m.start()))
+        if attr_close is None:
+            continue
+        item = skip_trivia(clean, attr_close + 1)
+        dm = MOD_DECL.match(clean[item:])
+        if not dm:
+            continue
+        found.append((lines.of(m.start()), lines.of(item), src.group(1), dm.group(1)))
+    return found
+
+
+_SKIP_DIRS = {"target", "node_modules", ".git"}
+_PATH_ATTR_HINT = re.compile(r"#\[\s*path\b")
+_PATH_INDEX: dict[str, dict[str, list[tuple[str, int, str]]]] = {}
+
+
+def path_alias_index(root: Path, path: str) -> dict[str, list[tuple[str, int, str]]]:
+    """resolved file -> [(declaring file, mod line, shown text)] for every
+    top-level `#[path = "…"] mod …;` in the package containing `path`.
+
+    A `#[path]` alias may be written in ANY file of the package and point at
+    any file (the literal resolves relative to the declaring file), so alias
+    lookup cannot be restricted to the target's own directory."""
+    pkg = _package_root(root, path)
+    key = str(pkg)
+    cached = _PATH_INDEX.get(key)
+    if cached is not None:
+        return cached
+    index: dict[str, list[tuple[str, int, str]]] = {}
+    for rs in sorted(pkg.rglob("*.rs")):
+        if any(part in _SKIP_DIRS for part in rs.relative_to(pkg).parts[:-1]):
+            continue
+        text = _read(rs)
+        if text is None or not _PATH_ATTR_HINT.search(text):
+            continue
+        lines = Lines(text)
+        rel = str(rs.relative_to(root))
+        for attr_line, mod_line, literal, _name in path_attr_declarations(text):
+            target = os.path.normpath(os.path.join(str(rs.parent), literal))
+            shown = f'{lines.line(mod_line).strip()}  (#[path = "{literal}"] at line {attr_line})'
+            index.setdefault(target, []).append((rel, mod_line, shown))
+    _PATH_INDEX[key] = index
+    return index
+
+
+def module_declaration_sites(root: Path, path: str) -> list[tuple[str, int, str]]:
+    """Every `mod X;` that declares `path`: (declaring_file, line, line_text).
+
+    Name-based matches come from the module roots of `path`; `#[path]`
+    aliases come from the package-wide alias index, matched by resolved
+    path (the module name then has nothing to do with the file stem)."""
+    p = Path(path)
+    full = root / p
+    roots = _existing(_module_roots(root, path), full)
+    sites: list[tuple[str, int, str]] = []
+    if p.name not in ("lib.rs", "main.rs"):
+        name = p.parent.name if p.name == "mod.rs" else p.stem
+        pat = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+" + re.escape(name) + r"\s*;", re.M)
+        for pp in roots:
+            text = _read(pp)
+            if text is None:
+                continue
+            m = pat.search(text)
+            if m:
+                sites.append((str(pp.relative_to(root)), text.count("\n", 0, m.start()) + 1, m.group(0).strip()))
+    for site in path_alias_index(root, path).get(os.path.normpath(str(full)), []):
+        if site not in sites:
+            sites.append(site)
+    return sites
 
 
 def module_declaration_site(root: Path, path: str) -> tuple[str, int, str] | None:
-    """(parent_file, line, line_text) of the `mod X;` that declares `path`, if any."""
-    p = Path(path)
-    if p.name == "mod.rs":
-        name = p.parent.name
-        parent = root / p.parent.parent
-        candidates = [parent / "mod.rs", parent / (name + ".rs"), parent / "lib.rs", parent / "main.rs"]
-    else:
-        name = p.stem
-        parent = root / p.parent
-        candidates = [parent / "mod.rs", parent / (name + ".rs"), parent / "lib.rs", parent / "main.rs"]
-    for pp in candidates:
-        if not pp.exists():
-            continue
-        try:
-            text = pp.read_text(errors="replace")
-        except OSError:
-            continue
-        pat = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+" + re.escape(name) + r"\s*;", re.M)
-        for m in pat.finditer(text):
-            ln = text.count("\n", 0, m.start()) + 1
-            return str(pp.relative_to(root)), ln, m.group(0).strip()
-    return None
+    """First `mod X;` that declares `path`, or None (crate root / orphan)."""
+    sites = module_declaration_sites(root, path)
+    return sites[0] if sites else None
 
 
 def gated_declaration_guard(root: Path, path: str, _seen: set[str] | None = None) -> dict | None:
-    """If `path` is a module declared (directly or transitively) under a synthetic-native gate, say where."""
+    """If `path` is a module declared (directly or transitively) under a
+    synthetic-native gate, say where.
+
+    Walks path -> declaring file -> its declaring file -> … and reports the
+    gate only when EVERY declaration chain of `path` ends in an attribute
+    region that compiles neither under default features nor under `cfg(test)`
+    (a module plain `cargo test` compiles is test infrastructure, not
+    dormant code). A file reachable through any ungated chain is not dormant.
+    """
     seen = _seen if _seen is not None else set()
     if path in seen:
-        return None
+        return None  # declaration cycle: treat as unguarded (conservative)
+    seen = set(seen)
     seen.add(path)
-    site = module_declaration_site(root, path)
-    if not site:
+    sites = module_declaration_sites(root, path)
+    if not sites:
         return None
-    parent, ln, text = site
-    pregions = gated_regions((root / parent).read_text(errors="replace"))
-    guard = next((r for r in pregions if r["start_line"] <= ln <= r["end_line"] and r.get("compiles_default") is False), None)
-    if guard:
-        return {"declared_at": f"{parent}:{ln}", "declaration": text, "guard": f"{parent}:{guard['start_line']} #[cfg({guard['predicate']})]"}
-    # the declaring file may itself be a gated module (Rust 2018 `foo.rs` + `foo/` layout)
-    if parent.endswith(".rs") and not parent.endswith(("lib.rs", "main.rs")):
+    resolved: list[dict] = []
+    for parent, ln, text in sites:
+        step = {"module": path, "declared_at": f"{parent}:{ln}", "declaration": text}
+        pregions = gated_regions((root / parent).read_text(errors="replace"))
+        guard = next(
+            (
+                r
+                for r in pregions
+                if r["kind"] == "attribute"
+                and r["start_line"] <= ln <= r["end_line"]
+                and r.get("compiles_default") is False
+                and r.get("compiles_test") is False
+            ),
+            None,
+        )
+        if guard:
+            gate = f"{parent}:{guard['start_line']} #[cfg({guard['predicate']})]"
+            resolved.append({"gate": gate, "chain": [step], "gate_predicate": guard["predicate"]})
+            continue
         upstream = gated_declaration_guard(root, parent, seen)
-        if upstream:
-            return {"declared_at": f"{parent}:{ln}", "declaration": text, "guard": f"transitive: {parent} is declared at {upstream['declared_at']} under {upstream['guard']}"}
-    return None
+        if upstream is None:
+            return None  # an ungated declaration chain reaches this file
+        resolved.append({"gate": upstream["gate"], "chain": [step, *upstream["chain"]], "gate_predicate": upstream.get("gate_predicate")})
+    first = resolved[0]
+    out = {
+        "declared_at": first["chain"][0]["declared_at"],
+        "declaration": first["chain"][0]["declaration"],
+        "guard": first["gate"] if len(first["chain"]) == 1 else f"transitive: {first['gate']}",
+        "gate": first["gate"],
+        "gate_predicate": first.get("gate_predicate"),
+        "chain": first["chain"],
+    }
+    if len(resolved) > 1:
+        out["alternate_declaration_chains"] = len(resolved) - 1
+        out["alternate_gates"] = [r["gate"] for r in resolved[1:]]
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -651,8 +813,9 @@ def static_rule_for(path: str) -> tuple[str, dict] | None:
                 "detail": "vendored crates.io package (tauri-plugin-single-instance 2.5.4 with the Stage-19 synthetic-native feature); compiled only when the tauri crate is built with --features synthetic-native",
             },
         )
-    if path.startswith("docs/release-0.86.0") or path in ("CHANGELOG.md", "scripts/release-split-audit.py"):
-        return ("release-meta", {"kind": "release-artefact", "detail": "release split artefact (notes / audit / generator)"})
+    if path.startswith("docs/release-0.86.0") or path in ("CHANGELOG.md", "scripts/release-split-audit.py", "scripts/test_release_split_audit.py"):
+        kind = "release-artefact-test" if path.endswith("test_release_split_audit.py") else "release-artefact"
+        return ("release-meta", {"kind": kind, "detail": "release split artefact (notes / audit / generator / generator regression tests)"})
     return None
 
 
@@ -710,20 +873,22 @@ def classify_rust(root: Path, base: str, path: str, status: str) -> dict:
                 substantive.append(f"{ln}: {text.strip()[:110]}")
     evidence: dict = {"kind": "rust-source", "synthetic_native_regions": regions_summary, "unknown_predicates": unknown, "metrics": m}
     has_token = FEATURE in src
+    # Module ancestry applies to every Rust file, token or not, added or
+    # modified: a file declared (transitively) under a synthetic-native gate
+    # is absent from default AND test builds whatever it contains.
+    guard = gated_declaration_guard(root, path)
     if not has_token:
-        if status == "modified":
-            return {"category": "stage17-18", "evidence": {**evidence, "gating": "none — file does not mention synthetic-native; every change is accepted work"}}
-        guard = gated_declaration_guard(root, path)
         if guard:
-            return {"category": "stage19-dormant", "evidence": {**evidence, "gating": "module-declaration", **guard}}
+            return {"category": "stage19-dormant", "evidence": {**evidence, "gating": "module-declaration", **guard, "review": DORMANT_DESCENDANT_REVIEW}}
+        if status == "modified":
+            return {"category": "stage17-18", "evidence": {**evidence, "gating": "none — file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"}}
         return {"category": "stage17-18", "evidence": {**evidence, "gating": "none — added file does not mention synthetic-native and is not declared under a gated module"}}
     inner = [r for r in regions if r.get("inner_attribute")]
     if inner:
         return {"category": "stage19-dormant", "evidence": {**evidence, "gating": "inner-attribute", "guard": f"{inner[0]['start_line']}: #![cfg({inner[0]['predicate']})]"}}
+    if guard:
+        return {"category": "stage19-dormant", "evidence": {**evidence, "gating": "module-declaration", **guard, "review": DORMANT_DESCENDANT_REVIEW}}
     if status == "added":
-        guard = gated_declaration_guard(root, path)
-        if guard:
-            return {"category": "stage19-dormant", "evidence": {**evidence, "gating": "module-declaration", **guard}}
         if m["substantive_default_path_changes"] == 0:
             return {"category": "stage19-dormant", "evidence": {**evidence, "gating": "every line of the added file sits inside a synthetic-native gate or a cfg! macro site"}}
         return {"category": "shared", "evidence": {**evidence, "gating": "mixed — accepted-work file that also carries synthetic-native-gated items", "default_path_change_examples": substantive, "review": SHARED_REVIEWS.get(path)}}
@@ -733,6 +898,13 @@ def classify_rust(root: Path, base: str, path: str, status: str) -> dict:
             gating = "pure re-gating: the added attribute/comment lines plus gated additions; every added line outside a gate is a re-indentation of a removed line (default-build content unchanged)"
         return {"category": "stage19-dormant", "evidence": {**evidence, "gating": gating, "review": DORMANT_REVIEWS.get(path)}}
     return {"category": "shared", "evidence": {**evidence, "gating": "mixed — accepted-work changes on the default path plus synthetic-native-gated additions (statement-level probes / alternate data-dir / restart paths)", "default_path_change_examples": substantive, "review": SHARED_REVIEWS.get(path)}}
+
+
+DORMANT_DESCENDANT_REVIEW = (
+    "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own "
+    "because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). "
+    "Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
+)
 
 
 # Line-by-line reading of every synthetic-native hunk in the shared and re-gated
@@ -874,9 +1046,9 @@ def main() -> int:
         "feature_gates": feature_gate_evidence(root),
         "categories": {
             "stage17-18": "accepted DB-safety work with no Stage-19 gating",
-            "stage19-dormant": "every changed line is inert in default builds: behind #[cfg(feature = \"synthetic-native\")], a cfg! macro branch that is constant-false, a module declared under such a gate, an optional dependency, an alternate config only the synthetic harness loads, or a move-only #[cfg(not(feature = \"synthetic-native\"))] re-wrap of the original code",
+            "stage19-dormant": "every changed line is inert in default builds: behind #[cfg(feature = \"synthetic-native\")], a cfg! macro branch that is constant-false, a module declared (directly or through any number of ancestors) under such a gate, an optional dependency, an alternate config only the synthetic harness loads, or a move-only #[cfg(not(feature = \"synthetic-native\"))] re-wrap of the original code",
             "shared": "accepted-work file that also carries synthetic-native-gated statement-level probes/alternate paths, or a cargo manifest/lockfile both graphs depend on",
-            "release-meta": "version carriers, release notes, CHANGELOG, this audit and its generator (not product code)",
+            "release-meta": "version carriers, release notes, CHANGELOG, this audit, its generator and the generator's regression tests (not product code)",
         },
         "verification": {"env": verification_env, "steps": verification},
         "files": entries,
