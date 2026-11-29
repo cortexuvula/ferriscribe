@@ -83,8 +83,9 @@ feature: [`docs/release-0.86.0-split-audit.json`](docs/release-0.86.0-split-audi
 
 - **Stage 19 native interposition (`synthetic-native` feature)** — all sources
   are on the branch but off by default in every manifest
-  (`default = []` in `src-tauri`, `crates/db`, `crates/security`,
-  `crates/backup`); the vendored `tauri-plugin-single-instance-stage19` is an
+  (`default = []` in `src-tauri`, `crates/db`, `crates/security`; `crates/backup`
+  declares no `default` key, so cargo's implicit default feature set is empty there);
+  the vendored `tauri-plugin-single-instance-stage19` is an
   optional dependency enabled only by that feature. Default builds compile the
   Stage 17/18 paths; see the split audit for per-file gating evidence.
 

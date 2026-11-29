@@ -97,10 +97,12 @@ off-by-default `synthetic-native` feature because it is needed later anyway.
 ## 2. What is deliberately NOT in it
 
 - **Stage 19 — native interposition (`synthetic-native`).** Every Stage-19 artefact is on the
-  branch but inert: `default = []` in `src-tauri`, `crates/db`, `crates/security` and
-  `crates/backup`; `stage19-single-instance` is an optional dependency enabled only by that
-  feature; `synthetic_native` modules are declared under `#[cfg(feature = "synthetic-native")]`;
-  the `.sb` profile and the two alternate Tauri configs are read only by the synthetic harness.
+  branch but inert: `default = []` in `src-tauri`, `crates/db` and `crates/security`;
+  `crates/backup` declares no `default` key at all, so cargo's implicit default feature
+  set is empty there; `stage19-single-instance` is an optional dependency enabled only by
+  that feature; `synthetic_native` modules are declared under
+  `#[cfg(feature = "synthetic-native")]`; the `.sb` profile and the two alternate Tauri
+  configs are read only by the synthetic harness.
   In the shared Rust files the default branches are master's/accepted code (the split audit
   records the line-by-line reading of every `synthetic-native` hunk). Nothing in Stage 19 is
   accepted or activated by this release; its flags (`t06c_authorized`, `stage19_accepted`,
@@ -111,24 +113,184 @@ off-by-default `synthetic-native` feature because it is needed later anyway.
 
 ## 3. Upgrade and rollback posture
 
-1. **Before upgrading**, take a verified encrypted backup from the installed 0.85.1 (DEVICE
-   scope, including audio). It is the only rollback path.
-2. The first launch of 0.86.0 migrates the store to **schema 25**. From then on **v0.85.1 cannot
-   open it**: the old binary does not know `recording_generated_drafts` and its strict
-   migration-history validation rejects forward histories.
-3. **Rollback** = reinstall the matching binary *and* sidecar (0.85.1) and restore the
-   matched-version verified backup — complete DB family plus required audio. Database-only
-   replacement cannot recover audio that was already removed; never open a schema-25 store with
-   an older binary or an external tool. (`docs/stage17-e2-runbook.md` §3, `docs/stage18-f2-durability.md`)
-4. **Rollback trigger** (decided before the release, per the release-cut rule): *any* of —
-   the upgraded app fails to boot, a migration/schema refusal appears in the log, or the
-   ownership-lease check misfires on the target machine — within the first session after
-   install. **Command**: the owner reinstalls the 0.85.1 installer and restores the pre-upgrade
-   verified backup through Recovery. The owner runs it; nothing is automated here.
-5. Legacy plaintext stores are converted at startup through the family-transition coordinator.
-   The **original plaintext copy is retained** under `.ferriscribe-transitions/<operation id>/`
-   after success and is *not* retired by this release — "fully encrypted at rest" is therefore
-   not claimed while it exists. Its retirement is a separate, documented owner step.
+All 0.85.1 behaviour cited below is read from the pinned base `299f1288`
+(`crates/backup/src/{main,snapshot,job,store,drill,keys}.rs`,
+`src-tauri/src/commands/{backup,recovery}.rs`, `src-tauri/src/{state,sweeps}.rs`,
+`crates/db/src/migrations/mod.rs`). The procedure in §3.4 is a **frozen-source
+trace of those command contracts, not a live rollback**: nothing here was executed
+against a real installation, keychain or clinical store (no PHI, no keychain, no
+install — owner gates). Dry-run it on a synthetic library before relying on it.
+
+### 3.1 Before upgrading (from the installed 0.85.1)
+
+Build a **self-contained** pre-upgrade snapshot with the sidecar's `backup`
+subcommand — not only with the scheduled job (§3.3 explains why) — and prove it
+with `drill`:
+
+```sh
+SIDECAR="/Applications/FerriScribe.app/Contents/MacOS/ferriscribe-backup"   # 0.85.1
+DATA="$HOME/Library/Application Support/rust-medical-assistant"           # dirs::data_dir()/rust-medical-assistant
+"$SIDECAR" backup                                       # → "snapshot <id> built at $DATA/backups/<id>"
+"$SIDECAR" verify --snapshot-dir "$DATA/backups/<id>"   # → "snapshot <id> verified: N files, B bytes, R recording rows"
+"$SIDECAR" drill  --snapshot-dir "$DATA/backups/<id>"   # → "DRILL PASSED for <id>"
+```
+
+Record the snapshot id. `backup` resolves the recordings directory from the app's
+configured storage path (`main.rs::resolve_recordings_dir`) and stages every
+recording into the snapshot (`StagingMode::Hardlink` in `main.rs::build_options_from`;
+the scheduled job uses Hardlink only when it has no target, `job.rs:197`), so the snapshot
+holds the `VACUUM INTO` DB copy, every recording, `config/keys.json` and the wrapped
+DB key. The drill line `sample recording decrypts OK (…)` confirms audio is present;
+`sample decrypt: skipped (no recording files in snapshot)` means it is not — do not
+upgrade on such a snapshot if the library has audio. If the daily schedule is
+installed (`~/Library/LaunchAgents/com.cortexuvula.ferriscribe.backup.plist`) and
+Settings → Storage points outside the data directory, write that path down: §3.4
+step 4 needs it.
+
+The keychain entries are untouched by the upgrade: 0.86.0 opens the same
+`medical.db` with the same `rustMedicalAssistant` / `db-key` secret.
+
+### 3.2 After the first 0.86.0 launch: schema 25, one-way for this install
+
+The first launch applies migrations 22–25 **inside the same encrypted `medical.db`**.
+The plaintext → encrypted family transition (§3.5) runs only for legacy plaintext
+stores.
+
+**Prohibition:** never launch v0.85.1 — or any external tool — against the schema-25
+store, and never "roll back" by pointing 0.85.1 at the upgraded data directory.
+0.85.1 does not know `audio_artifacts`, `content_identities`,
+`recording_edit_receipts` or `recording_generated_drafts`; writes it makes are outside
+the 0.86.0 integrity model, and its **startup orphan-audio sweep deletes
+`{uuid}.enc` files that have no row** in the database it can see
+(`src-tauri/src/sweeps.rs:690` `orphaned_enc_sweep`, run from `state.rs:913–915`
+on every boot) — audio created after the upgrade has rows only in the schema-25
+store.
+
+**This is an operator rule, not something the old binary enforces.** 0.85.1 does
+*not* refuse a newer schema: `MigrationEngine::migrate`
+(`crates/db/src/migrations/mod.rs:180–224` at v0.85.1) reads
+`MAX(version)` from `schema_version` (line 246), applies only migrations
+`> current` (line 193), and returns success with nothing applied when the store is
+newer than its registry (which ends at 21). The strict check that refuses a newer
+recorded version — `validate_applied_history`, *"database schema version N … is newer
+than this binary supports"* (`crates/db/src/migrations/mod.rs:220,336,389` on this
+branch) — is **introduced by 0.86.0** and protects 0.86.0-and-later binaries. A
+downgrade to 0.85.1 against the migrated store would therefore *appear to work* and
+silently diverge; that is exactly why rollback means §3.4, not relabelling the
+directory. (Review finding R2.)
+
+### 3.3 Which snapshot restores
+
+0.85.1's job picks the staging mode from its target (`job.rs:193–198`):
+`Stream` for any target, `Hardlink` for local-only. A `Stream`-staged local copy has
+**no recording payload files** and fails `verify` with *payload file missing*
+(`snapshot.rs:469`).
+
+| How the snapshot was made | Local copy under `<data dir>/backups/<id>/` | Restore with |
+|---|---|---|
+| `ferriscribe-backup backup` (§3.1), or a local-only scheduled job | self-contained | `restore --snapshot-dir <dir>` |
+| scheduled job / *Back up now* with a **folder** target | `Stream` — incomplete | `restore --store-dir <folder>` (re-assembles the **newest** committed snapshot: `main.rs:455`, `id = None`) |
+| scheduled job / *Back up now* with an **agent** target | `Stream` — incomplete | `pull --url URL --token T --id <id> --out DIR`, then `restore --snapshot-dir DIR/<id>` |
+
+`restore --store-dir` cannot select an older snapshot: if a 0.86.0 job has run since
+the upgrade, the newest entry is a schema-25 snapshot and the wrong rollback source.
+That is why §3.1 insists on an explicit, recorded, self-contained snapshot.
+
+### 3.4 Rollback procedure — operator-run, 0.85.1 binaries
+
+The 0.85.1 **GUI Recovery dialog is not the rollback path.** It admits only a
+plaintext SQLite file and rejects an encrypted snapshot with *"Selected file is not a
+plaintext SQLite database. Encrypted backups cannot be restored without the original
+keychain entry."* (`src-tauri/src/commands/recovery.rs:78–89` at v0.85.1), replaces
+only `medical.db`, **wipes and re-mints the keychain DB key** (lines 121–123), and
+restores no audio. The rollback path is the 0.85.1 **sidecar**:
+`main.rs::cmd_restore` (443–496) → `snapshot::restore_snapshot` (540–630), which
+re-verifies the snapshot (548), refuses a non-empty destination (551), reconstructs
+`medical.db` + `recordings/*` + `config/keys.json`, and installs the recovered DB
+key with `KeyInstall::IfAbsentOrEqual` (466, 597–605).
+
+```sh
+SIDECAR="/Applications/FerriScribe.app/Contents/MacOS/ferriscribe-backup"   # the REINSTALLED 0.85.1 bundle's sidecar
+DATA="$HOME/Library/Application Support/rust-medical-assistant"
+```
+
+1. **Reinstall 0.85.1** with the owner's installer (the app and its bundled sidecar).
+   Confirm the bundle, do not launch it yet:
+   `defaults read /Applications/FerriScribe.app/Contents/Info.plist CFBundleShortVersionString`
+   → `0.85.1`.
+2. **Stop every writer.** Quit FerriScribe; `pgrep -fl FerriScribe` must be empty. If
+   the daily schedule is installed, remove it for the duration
+   (`"$SIDECAR" uninstall-schedule` → *"removed launchd agent
+   (com.cortexuvula.ferriscribe.backup)"*); `pgrep -fl ferriscribe-backup` must be
+   empty.
+3. **Preserve the upgraded state — rename, never delete:**
+   `mv "$DATA" "$DATA.upgraded-0.86.0.$(date +%Y%m%d-%H%M%S)"`
+   The schema-25 `medical.db` (+`-wal`/`-shm`), `bin/`, `logs/`, `backups/`,
+   `config/` and any `.ferriscribe-transitions/` copy stay exactly as 0.86.0 left
+   them. From here on
+   `SNAP="$DATA.upgraded-0.86.0.<stamp>/backups/<pre-upgrade snapshot id>"`.
+   Keep that directory until the owner decides (§3.6).
+4. **Preserve a custom audio location too.** If Settings → Storage pointed at a
+   directory outside the data directory, rename it the same way
+   (`mv "<storage_path>" "<storage_path>.upgraded-0.86.0.<stamp>"`) — otherwise the
+   old app's startup `orphaned_enc_sweep` (§3.2) deletes every post-upgrade
+   recording in it on first launch.
+5. **Verify the snapshot with the 0.85.1 sidecar** (fail-closed):
+   `"$SIDECAR" verify --snapshot-dir "$SNAP"` and `"$SIDECAR" drill --snapshot-dir "$SNAP"`
+   → `DRILL PASSED`. The wrapping key comes from the keychain
+   (`rustMedicalAssistant` / `backup-wrapping-key`); if the keychain was lost, add
+   `--escrow-file <recovery sheet | USB escrow file>` to every sidecar command.
+6. **Restore into a fresh, empty data directory — never into the upgraded one, never
+   with `--force`** (`--force` also switches the key install to *Overwrite*, 464):
+   ```sh
+   mkdir -p "$DATA"
+   "$SIDECAR" restore --snapshot-dir "$SNAP" --dest "$DATA"
+   ```
+   Expected: `restored <id> → <DATA> (N files, db key recovered: true)` and
+   `db key: AlreadyPresent — the restored database will open on this machine`
+   (same machine, same keychain `db-key`). `Installed` is also correct (the keychain
+   held no key; it was recovered from the snapshot). **`REFUSED: … DIFFERENT
+   database key` (478, exit 1) → stop.** Do not add `--force`; find out why the
+   keychain key differs from the snapshot's before touching anything. The restored
+   `medical.db` is a `VACUUM INTO` copy with no WAL/SHM beside it — nothing from the
+   upgraded store can be replayed into it.
+7. **Put the audio where the app expects it.** Default storage path: nothing to do
+   (`$DATA/recordings/` *is* the restored library). Custom path:
+   `mkdir -p "<storage_path>" && mv "$DATA"/recordings/* "<storage_path>/"`.
+8. **Start the old binary.** Launch `/Applications/FerriScribe.app`: it opens the
+   restored schema-21 store with the keychain key. Check that it boots, that recent
+   recordings and transcripts are visible and that Settings shows the storage path.
+   Re-install the daily schedule from Settings → Backup if step 2 removed it (that
+   also re-stages the 0.85.1 sidecar into `$DATA/bin/`).
+
+### 3.5 Legacy plaintext stores
+
+Legacy plaintext stores are converted at startup through the family-transition
+coordinator. The **original plaintext copy is retained** under
+`.ferriscribe-transitions/<operation id>/` after success and is *not* retired by
+this release — "fully encrypted at rest" is therefore not claimed while it exists.
+Its retirement is a separate, documented owner step. After a rollback that copy
+sits inside the preserved `$DATA.upgraded-0.86.0.<stamp>` directory and is not
+touched by §3.4.
+
+### 3.6 What a rollback does not bring back, and what it leaves behind
+
+- Recordings and edits made **after** the upgrade exist only in the preserved
+  `$DATA.upgraded-0.86.0.<stamp>` store (schema 25) and in any 0.86.0 backups. 0.85.1
+  cannot show them. Returning to 0.86.0 means renaming the preserved directory back
+  (the inverse of step 3) and, if applicable, the audio directory back (step 4) —
+  §3.4 never writes into either.
+- The restore replaces `config/keys.json` with the snapshot's copy: provider keys
+  added or rotated after the upgrade live only in the preserved directory.
+- Logs, `backups/`, `bin/` and `.ferriscribe-transitions/` are not part of any
+  snapshot and exist only in the preserved directory.
+
+### 3.7 Rollback trigger (decided before the release)
+
+Run §3.4 on *any* of the following within the first session after install: the
+upgraded app fails to boot; a migration/schema refusal appears in the log; the
+ownership-lease check misfires on the target machine. The owner runs the procedure;
+nothing is automated.
 
 ## 4. Verification record (local, 2026-11-29, host `Andres-Mac-Studio-4180.local`)
 
