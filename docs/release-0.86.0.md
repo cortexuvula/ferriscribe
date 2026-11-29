@@ -340,20 +340,61 @@ Not run here: the Linux-only CI jobs (`local-tts` clippy leg, Linux/Windows test
    Fix: drop the assignment and make the first binding `const`, matching the pattern already
    used at line 136 of the same file. Re-run: 0 errors; the file's 15 tests pass.
 
+### Round-2 rework after Codie's review (R1–R3, run 3408) — docs, audit generator, tests only
+
+Review verdict at `bea11619`: R1 the documented rollback was not executable with the
+prescribed backup; R2 a false "old binary refuses" claim; R3 fifteen dormant Stage-19
+files audited as accepted. Fixes on the branch:
+
+- **R1** — §3 rewritten as an operator-run, matched-version procedure traced against the
+  *0.85.1* command contracts (sidecar `backup`/`verify`/`drill`/`restore`, snapshot
+  kinds, keychain key install, audio placement, the startup orphan-audio sweep). The
+  GUI Recovery dialog is explicitly excluded as a rollback path.
+- **R2** — §3.2 and `docs/stage17-e2-runbook.md` §3 now state that 0.85.1 does *not*
+  refuse a newer schema (its engine reads `MAX(version)` and applies nothing); the
+  prohibition stands as an operator rule, and `validate_applied_history` is identified
+  as a 0.86.0 addition.
+- **R3** — `scripts/release-split-audit.py` resolves module ancestry per Rust 2018:
+  sibling `foo.rs` roots, `mod.rs` roots one directory up, `#[path = "…"]` aliases by
+  resolved path through a package-wide alias index, a full declaration-chain walk, and
+  "dormant only if *every* declaration chain ends in a gate that compiles neither by
+  default nor under `cfg(test)`". `scripts/test_release_split_audit.py` (18 unittest
+  cases, stdlib only) pins those rules. Audit regenerated: exactly the 15
+  `src-tauri/src/synthetic_native/*.rs` descendants move `stage17-18 → stage19-dormant`
+  (163 / 41 / 21 / 6, §5); no other classification changed.
+
+Proofs for this pass (receipts embedded in the audit as steps `20-`…`23-`): the
+unittest suite exits **0** on Python 3.9.6 and 3.14.10 (`18 tests … OK`); the same
+suite run against the *pre-fix* generator from `bea11619` exits 1 with 15 failures and
+4 errors, i.e. the tests do catch R3; and `git diff --stat bea11619 -- '*.rs'
+'**/Cargo.toml' Cargo.toml Cargo.lock package.json …` is **empty** — no Rust source,
+manifest, lockfile or frontend file changed in this pass, so the Rust and frontend
+receipts above (steps `00-`…`15-`, run on the content of `bea11619`) still bind to this
+content. The Rust build/test commands were **not re-run** for this pass.
+
 ## 5. Release-split audit
 
 `docs/release-0.86.0-split-audit.json` (generator `scripts/release-split-audit.py`, base
 `master` = `299f1288`) covers **every** path that differs from master — the 186 original
-`git status` entries plus the version carriers and release artefacts expand to **230 files**
-(97 modified, 133 added; the audit file itself is excluded from its own list because it cannot
+`git status` entries plus the version carriers and release artefacts expand to **231 files**
+(97 modified, 134 added; the audit file itself is excluded from its own list because it cannot
 carry its own digest):
 
 | Category | Files | Meaning |
 |---|---|---|
-| `stage17-18` | 178 | accepted work, no Stage-19 gating |
-| `stage19-dormant` | 26 | every changed line behind the feature: `#[cfg(feature = "synthetic-native")]` items, `cfg!` branches that are constant-false, modules declared under such a gate, the optional vendored dependency, the `.sb` profile and the two alternate Tauri configs |
+| `stage17-18` | 163 | accepted work, no Stage-19 gating |
+| `stage19-dormant` | 41 | every changed line behind the feature: `#[cfg(feature = "synthetic-native")]` items, `cfg!` branches that are constant-false, modules declared under such a gate — directly or through any number of ancestors (the 15 `src-tauri/src/synthetic_native/*.rs` descendants: `lib.rs:37–38` → `synthetic_native.rs:3–16`, with `backup_qualification.rs` reached through the `#[path]` alias at `synthetic_native/backup.rs:3–4`) — the optional vendored dependency, the `.sb` profile and the two alternate Tauri configs |
 | `shared` | 21 | accepted-work files that also carry gated statement-level probes/alternates (e.g. `src-tauri/src/lib.rs`, `state.rs`, `quit.rs`, `restart.rs`, `crates/backup/src/main.rs`) plus the five cargo manifests/lockfile |
-| `release-meta` | 5 | version carriers (`package.json`, `tauri.conf.json`), `CHANGELOG.md`, this document, the audit generator |
+| `release-meta` | 6 | version carriers (`package.json`, `tauri.conf.json`), `CHANGELOG.md`, this document, the audit generator and its regression tests (`scripts/test_release_split_audit.py`) |
+
+Corrected after review (R3): the first audit at `bea11619` reported 178 / 26 / 21 / 5
+because the generator looked for `mod X;` only in `mod.rs`/`lib.rs`/`main.rs` and only by
+file stem, so every `.rs` descendant of the `synthetic_native.rs` + `synthetic_native/`
+layout was labelled "not declared under a gated module". With ancestry resolved, those
+15 files are `stage19-dormant` with their declaration chain as evidence; the totals are
+exactly the reviewer's 163 accepted / 41 dormant / 21 shared, plus one `release-meta`
+path for the added regression tests. Each dormant entry now carries `gate`, `chain`
+(`module → declared_at → declaration` up to the `lib.rs` attribute) and a review note.
 
 No path is unclassified (the generator aborts on an unknown path); no file was found that
 cannot stay dormant. `src-tauri/src/synthetic_native.sb` is committed byte-for-byte

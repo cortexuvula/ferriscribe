@@ -1,7 +1,7 @@
 {
   "schema": "ferriscribe-release-split-audit/v1",
-  "generated_utc": "2026-11-29T20:44:58Z",
-  "generator": "python3 scripts/release-split-audit.py --base master --out docs/release-0.86.0-split-audit.json --receipts /Users/cortexuvula/.hermes/profiles/turing/cache/scratch/t_896e316f-receipts/final",
+  "generated_utc": "2026-11-29T21:11:29Z",
+  "generator": "python3 scripts/release-split-audit.py --base master --out docs/release-0.86.0-split-audit.json --receipts /Users/cortexuvula/.hermes/profiles/turing/cache/scratch/t_896e316f-r5/receipts",
   "branch": "feat/db-safety-stage17-18",
   "base": {
     "ref": "master",
@@ -9,16 +9,16 @@
   },
   "version": "0.86.0",
   "counts": {
-    "git_status_entries": 1,
-    "files": 230,
+    "git_status_entries": 6,
+    "files": 231,
     "modified": 97,
-    "added": 133,
-    "stage17-18": 178,
-    "stage19-dormant": 26,
+    "added": 134,
+    "stage17-18": 163,
+    "stage19-dormant": 41,
     "shared": 21,
-    "release-meta": 5
+    "release-meta": 6
   },
-  "tree_digest_sha256": "8a212b7dace8c6b625e10afdc472bf6ccfebbe582f8dbf868dca17f7f62d95f9",
+  "tree_digest_sha256": "2858ba07acd710c064d1cfb30ad8e264a30f93e5e8f5b07081305b407541f793",
   "self": {
     "path": "docs/release-0.86.0-split-audit.json",
     "note": "this audit file is excluded from `files` (it cannot carry its own digest); it is a release-meta path"
@@ -54,12 +54,23 @@
   ],
   "categories": {
     "stage17-18": "accepted DB-safety work with no Stage-19 gating",
-    "stage19-dormant": "every changed line is inert in default builds: behind #[cfg(feature = \"synthetic-native\")], a cfg! macro branch that is constant-false, a module declared under such a gate, an optional dependency, an alternate config only the synthetic harness loads, or a move-only #[cfg(not(feature = \"synthetic-native\"))] re-wrap of the original code",
+    "stage19-dormant": "every changed line is inert in default builds: behind #[cfg(feature = \"synthetic-native\")], a cfg! macro branch that is constant-false, a module declared (directly or through any number of ancestors) under such a gate, an optional dependency, an alternate config only the synthetic harness loads, or a move-only #[cfg(not(feature = \"synthetic-native\"))] re-wrap of the original code",
     "shared": "accepted-work file that also carries synthetic-native-gated statement-level probes/alternate paths, or a cargo manifest/lockfile both graphs depend on",
-    "release-meta": "version carriers, release notes, CHANGELOG, this audit and its generator (not product code)"
+    "release-meta": "version carriers, release notes, CHANGELOG, this audit, its generator and the generator's regression tests (not product code)"
   },
   "verification": {
     "env": [
+      "# round r5 (rework after Codie review R1-R3; docs + audit generator + generator tests only \u2014 NO Rust/frontend change, Rust receipts not re-run):",
+      "date_utc=2026-11-29T21:10:34Z",
+      "host=Andres-Mac-Studio-4180.local",
+      "python39=Python 3.9.6",
+      "python314=Python 3.14.10",
+      "git_branch=feat/db-safety-stage17-18",
+      "git_head_before_commits=bea1161927b22641c40342602c2be1a530e3584a",
+      "base_master=299f12889ce288b7ddfbc27b26da6fea732af832",
+      "changed_paths_vs_bea11619=CHANGELOG.md docs/release-0.86.0.md docs/stage17-e2-runbook.md scripts/release-split-audit.py  scripts/test_release_split_audit.py(untracked,new)",
+      "free_kib=101215220",
+      "",
       "# round r2 (cargo proofs):",
       "host=Andres-Mac-Studio-4180.local",
       "date_utc=2026-11-29T20:24:26Z",
@@ -193,6 +204,34 @@
         "log_bytes": 17733
       },
       {
+        "step": "20-py-unittest-py39",
+        "command": "PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest scripts/test_release_split_audit.py -v  (python3 = Python 3.9.6)",
+        "exit_code": 0,
+        "log_sha256": "b897a5a98aa08f9f1c4edce56b2a14a86cc610b4e5eaae0094edb9a33a67d8ef",
+        "log_bytes": 2000
+      },
+      {
+        "step": "21-py-unittest-py314",
+        "command": "PYTHONDONTWRITEBYTECODE=1 /opt/homebrew/bin/python3.14 -m unittest scripts/test_release_split_audit.py -v  (python3 = Python 3.14.10)",
+        "exit_code": 0,
+        "log_sha256": "d5a0227526d5381f0fb25b1b8420eb97c424c96e1fb8f16a0ee9daf945af0f5d",
+        "log_bytes": 2875
+      },
+      {
+        "step": "22-py-unittest-vs-old-generator",
+        "command": "(cd /Users/cortexuvula/.hermes/profiles/turing/cache/scratch/t_896e316f-r5/old-generator && PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest scripts/test_release_split_audit.py)",
+        "exit_code": 1,
+        "log_sha256": "b6a6da07f918565c36276035547db64843d27f2087cd366e1e1f903214f8bdc2",
+        "log_bytes": 13173
+      },
+      {
+        "step": "23-rust-sources-unchanged-since-bea11619",
+        "command": "git -C /Users/cortexuvula/.hermes/worktrees/ferriscribe-db-safety-20261105 diff --stat bea11619 -- . ':(exclude)docs' ':(exclude)scripts' ':(exclude)CHANGELOG.md'",
+        "exit_code": 0,
+        "log_sha256": "51f80de86697e194378eefce6c175250e552d2e3099ded7f47f6e390b1bf32ce",
+        "log_bytes": 279
+      },
+      {
         "step": "r1-03-cargo-test-workspace",
         "command": "cargo test --workspace",
         "exit_code": 101,
@@ -212,12 +251,12 @@
     {
       "path": "CHANGELOG.md",
       "status": "added",
-      "sha256": "efa739bddf983b555cea7ae4e730253fa08f75786d97d227766bd72b8d5d8969",
-      "bytes": 6327,
+      "sha256": "b984a3c33c21a9fa12d0c12ea3f9ed2193277686a7c58aa7c97858deac26351b",
+      "bytes": 6411,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact",
-        "detail": "release split artefact (notes / audit / generator)"
+        "detail": "release split artefact (notes / audit / generator / generator regression tests)"
       }
     },
     {
@@ -294,7 +333,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 485
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -360,7 +399,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 473
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -404,7 +443,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 223
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -684,7 +723,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 2937
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -728,7 +767,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 47
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -750,7 +789,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 34
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -775,7 +814,17 @@
         "gating": "module-declaration",
         "declared_at": "crates/backup/src/lib.rs:45",
         "declaration": "pub mod synthetic_native;",
-        "guard": "crates/backup/src/lib.rs:44 #[cfg(all(unix, feature = \"synthetic-native\"))]"
+        "guard": "crates/backup/src/lib.rs:44 #[cfg(all(unix, feature = \"synthetic-native\"))]",
+        "gate": "crates/backup/src/lib.rs:44 #[cfg(all(unix, feature = \"synthetic-native\"))]",
+        "gate_predicate": "all(unix, feature = \"synthetic-native\")",
+        "chain": [
+          {
+            "module": "crates/backup/src/synthetic_native.rs",
+            "declared_at": "crates/backup/src/lib.rs:45",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -841,7 +890,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 89
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -962,7 +1011,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 344
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1028,7 +1077,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 622
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1116,7 +1165,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 14
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1226,7 +1275,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 235
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1294,7 +1343,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 97
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1316,7 +1365,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 415
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1338,7 +1387,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 0
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1426,7 +1475,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 2
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1448,7 +1497,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 1
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1492,7 +1541,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 68
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1602,7 +1651,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 3
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -1798,12 +1847,12 @@
     {
       "path": "docs/release-0.86.0.md",
       "status": "added",
-      "sha256": "7b4a510cbb2d147073decc3a5958f02eeeaff6fa28a3bb4e6a44e8f8fa3960bd",
-      "bytes": 15033,
+      "sha256": "cc48d262890f552764302c629aae59e760aa366d9523a7c618765bd6d8e0e89f",
+      "bytes": 27861,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact",
-        "detail": "release split artefact (notes / audit / generator)"
+        "detail": "release split artefact (notes / audit / generator / generator regression tests)"
       }
     },
     {
@@ -1876,8 +1925,8 @@
     {
       "path": "docs/stage17-e2-runbook.md",
       "status": "added",
-      "sha256": "7e5b48b0b7232e8bdba29a748a02672741695bb00f4fb2d1547105623e573f13",
-      "bytes": 12186,
+      "sha256": "5ae32e8c2577d0e573bcd909f2b59b91a0b84412f3aea8e097b801b24c5fabbd",
+      "bytes": 12939,
       "category": "stage17-18",
       "evidence": {
         "kind": "frontend-or-doc",
@@ -1909,12 +1958,12 @@
     {
       "path": "scripts/release-split-audit.py",
       "status": "added",
-      "sha256": "78cfcfb4fd86c1ca3a445f27378a544cbc6cbaf71fdbe6ffc9865a4863712c4a",
-      "bytes": 43063,
+      "sha256": "07927fe9de2ec05c0dd48d9ca88d39207781a79ea3f9532815bd8e7b597b2d94",
+      "bytes": 50817,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact",
-        "detail": "release split artefact (notes / audit / generator)"
+        "detail": "release split artefact (notes / audit / generator / generator regression tests)"
       }
     },
     {
@@ -1959,6 +2008,17 @@
       "evidence": {
         "kind": "frontend-or-doc",
         "gating": "n/a \u2014 frontend/UI/test fixture or documentation from the accepted stages; never compiled into the Rust default graph"
+      }
+    },
+    {
+      "path": "scripts/test_release_split_audit.py",
+      "status": "added",
+      "sha256": "1446d3692d532f81be9bc613fece2ebbe0c124540b7f11e544fead6aead02b2b",
+      "bytes": 16311,
+      "category": "release-meta",
+      "evidence": {
+        "kind": "release-artefact-test",
+        "detail": "release split artefact (notes / audit / generator / generator regression tests)"
       }
     },
     {
@@ -2057,7 +2117,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 181
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2079,7 +2139,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 1539
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2101,7 +2161,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 4
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2123,7 +2183,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 594
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2353,7 +2413,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 0
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2375,7 +2435,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 17
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2397,7 +2457,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 136
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2419,7 +2479,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 59
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2487,7 +2547,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 65
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2509,7 +2569,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 63
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2531,7 +2591,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 133
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2556,7 +2616,17 @@
         "gating": "module-declaration",
         "declared_at": "src-tauri/src/commands/generation/mod.rs:32",
         "declaration": "pub(crate) mod stage19;",
-        "guard": "src-tauri/src/commands/generation/mod.rs:31 #[cfg(feature = \"synthetic-native\")]"
+        "guard": "src-tauri/src/commands/generation/mod.rs:31 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/commands/generation/mod.rs:31 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/commands/generation/stage19.rs",
+            "declared_at": "src-tauri/src/commands/generation/mod.rs:32",
+            "declaration": "pub(crate) mod stage19;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -2578,7 +2648,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 70
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2600,7 +2670,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 5
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2622,7 +2692,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 3
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2644,7 +2714,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 70
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2736,7 +2806,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 130
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2758,7 +2828,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 275
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2780,7 +2850,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 288
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2968,7 +3038,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 1
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -2990,7 +3060,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 266
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -3012,7 +3082,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 29
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -3146,7 +3216,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 12
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -3694,7 +3764,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 80
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -3716,7 +3786,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 6
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -3830,7 +3900,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 385
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
@@ -3955,7 +4025,17 @@
         "gating": "module-declaration",
         "declared_at": "src-tauri/src/lib.rs:38",
         "declaration": "pub mod synthetic_native;",
-        "guard": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]"
+        "guard": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -3974,7 +4054,7 @@
       "status": "added",
       "sha256": "0c8c2a8441babed40528d017ff1a72bfb3657542150c6b64826d40bdd70c958f",
       "bytes": 26562,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -3988,7 +4068,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 690
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:3",
+        "declaration": "pub mod backup;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/backup.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:3",
+            "declaration": "pub mod backup;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -3996,7 +4094,7 @@
       "status": "added",
       "sha256": "0deff1cfa3f16f32eb9b949cf92f59433f1e54538722fed681ff081f41e17474",
       "bytes": 10915,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4010,7 +4108,30 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 316
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native/backup.rs:4",
+        "declaration": "pub(crate) mod qualification;  (#[path = \"backup_qualification.rs\"] at line 3)",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/backup_qualification.rs",
+            "declared_at": "src-tauri/src/synthetic_native/backup.rs:4",
+            "declaration": "pub(crate) mod qualification;  (#[path = \"backup_qualification.rs\"] at line 3)"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native/backup.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:3",
+            "declaration": "pub mod backup;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4018,7 +4139,7 @@
       "status": "added",
       "sha256": "760ad134f536458333ad1aa13309b6e63195a39a2217e7d6df226fbf76477ff8",
       "bytes": 6034,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4032,7 +4153,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 143
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:4",
+        "declaration": "pub(crate) mod descriptors;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/descriptors.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:4",
+            "declaration": "pub(crate) mod descriptors;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4040,7 +4179,7 @@
       "status": "added",
       "sha256": "52eb70c7906a61c5c6222acf04b0813ffd8dc314626a2a99430aa89a8265478c",
       "bytes": 7950,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4054,7 +4193,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 225
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:5",
+        "declaration": "pub(crate) mod edits;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/edits.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:5",
+            "declaration": "pub(crate) mod edits;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4062,7 +4219,7 @@
       "status": "added",
       "sha256": "509917d961934cd1f3b47bbb72e5279b0831d5a97199326ce6977ac57ae1b5e9",
       "bytes": 1535,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4076,7 +4233,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 34
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:6",
+        "declaration": "pub(crate) mod failure;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/failure.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:6",
+            "declaration": "pub(crate) mod failure;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4084,7 +4259,7 @@
       "status": "added",
       "sha256": "1c0c23d63958fe47e1f51938a7b4b82a5c06eef86cc08c9660237e607551c3a6",
       "bytes": 6333,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4098,7 +4273,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 162
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:7",
+        "declaration": "pub mod fixtures;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/fixtures.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:7",
+            "declaration": "pub mod fixtures;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4106,7 +4299,7 @@
       "status": "added",
       "sha256": "cb9c1f5fd1396a6cad6769e23ed527ea1ce92d710c9e613a6e3edae94309499c",
       "bytes": 5052,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4120,7 +4313,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 118
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:8",
+        "declaration": "pub(crate) mod journey;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/journey.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:8",
+            "declaration": "pub(crate) mod journey;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4128,7 +4339,7 @@
       "status": "added",
       "sha256": "d112ef6cb4ca88d95d831e86d6ca109e7dc4881ba7aa859835ba3af7f8fc7fdf",
       "bytes": 19097,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4142,7 +4353,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 487
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:9",
+        "declaration": "pub mod launch;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/launch.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:9",
+            "declaration": "pub mod launch;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4150,7 +4379,7 @@
       "status": "added",
       "sha256": "d63d94c7f3869a1aaeae37bec5dcd93f8f8d6e931857997fcfaba551b8986f9d",
       "bytes": 5465,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4164,7 +4393,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 155
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:10",
+        "declaration": "pub mod mobile;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/mobile.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:10",
+            "declaration": "pub mod mobile;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4172,7 +4419,7 @@
       "status": "added",
       "sha256": "49be7f776dab6e1954ea3e32dea0d251b258102330304911ce4c6b616548b8ab",
       "bytes": 6682,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4186,7 +4433,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 169
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:11",
+        "declaration": "pub mod ownership;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/ownership.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:11",
+            "declaration": "pub mod ownership;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4194,7 +4459,7 @@
       "status": "added",
       "sha256": "2dfda9fa6298ff89bf758c0bac3635f8cad5297c3682c71616a266b26b66464f",
       "bytes": 16936,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4208,7 +4473,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 426
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:12",
+        "declaration": "pub mod probe;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/probe.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:12",
+            "declaration": "pub mod probe;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4216,7 +4499,7 @@
       "status": "added",
       "sha256": "bf16ee81039de72ff29ac7a3457d929b3420277e928885ca9f197cbea6c45fc5",
       "bytes": 6501,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4230,7 +4513,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 155
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:13",
+        "declaration": "pub(crate) mod readback;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/readback.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:13",
+            "declaration": "pub(crate) mod readback;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4238,7 +4539,7 @@
       "status": "added",
       "sha256": "7aa7a987ab4eeac15834090cef091126870f75a707e7e5712aaedb49a58063f9",
       "bytes": 13460,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4252,7 +4553,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 338
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:14",
+        "declaration": "pub(crate) mod recovery;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/recovery.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:14",
+            "declaration": "pub(crate) mod recovery;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4260,7 +4579,7 @@
       "status": "added",
       "sha256": "21eaf953e6ba2462d323193dbee7b25537aae47830653a6faa5694c169bd4edc",
       "bytes": 8306,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4274,7 +4593,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 211
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:15",
+        "declaration": "pub mod runtime;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/runtime.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:15",
+            "declaration": "pub mod runtime;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4282,7 +4619,7 @@
       "status": "added",
       "sha256": "b3d7c661a69d3cf8f3bef478a05cce9aa03ed9de1688c7c75bcbc2ab242be1a0",
       "bytes": 15846,
-      "category": "stage17-18",
+      "category": "stage19-dormant",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
@@ -4296,7 +4633,25 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 409
         },
-        "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
+        "gating": "module-declaration",
+        "declared_at": "src-tauri/src/synthetic_native.rs:16",
+        "declaration": "pub mod shutdown;",
+        "guard": "transitive: src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate": "src-tauri/src/lib.rs:37 #[cfg(feature = \"synthetic-native\")]",
+        "gate_predicate": "feature = \"synthetic-native\"",
+        "chain": [
+          {
+            "module": "src-tauri/src/synthetic_native/shutdown.rs",
+            "declared_at": "src-tauri/src/synthetic_native.rs:16",
+            "declaration": "pub mod shutdown;"
+          },
+          {
+            "module": "src-tauri/src/synthetic_native.rs",
+            "declared_at": "src-tauri/src/lib.rs:38",
+            "declaration": "pub mod synthetic_native;"
+          }
+        ],
+        "review": "Stage-19 source that exists only as a descendant of the `synthetic_native` module: it carries no cfg attribute of its own because the whole module is declared under #[cfg(feature = \"synthetic-native\")] in src-tauri/src/lib.rs (see `chain`). Absent from default builds and from plain `cargo test`; compiled only with --features synthetic-native."
       }
     },
     {
@@ -4318,7 +4673,7 @@
           "attribute_lines": 0,
           "substantive_default_path_changes": 6
         },
-        "gating": "none \u2014 file does not mention synthetic-native; every change is accepted work"
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
     },
     {
