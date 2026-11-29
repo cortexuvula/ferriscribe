@@ -103,3 +103,61 @@ describe('pipeline auto-select on completion', () => {
     );
   });
 });
+
+describe('pipeline Stage17 non-applied outcomes (W1)', () => {
+  let handler: (event: { payload: { recording_id: string; stage: string; error?: string } }) => void;
+
+  beforeAll(async () => {
+    await pipeline.init();
+    if (!capturedHandler) throw new Error('pipeline-progress handler was not captured');
+    handler = capturedHandler;
+  });
+
+  beforeEach(() => {
+    selectRecordingMock.mockReset();
+    selectRecordingMock.mockResolvedValue(undefined);
+    recordingsLoadMock.mockReset();
+    recordingsLoadMock.mockResolvedValue(undefined);
+    logInfo.mockReset();
+    logError.mockReset();
+    pipeline.reset();
+  });
+
+  it('draft_retained is terminal, never auto-selects, and never claims completion', () => {
+    pipeline.launch('rec-1');
+    handler({ payload: { recording_id: 'rec-1', stage: 'draft_retained' } });
+    const entry = pipeline.state.active['rec-1'];
+    expect(entry.stage).toBe('draft_retained');
+    expect(entry.finishedAt).not.toBeNull();
+    expect(selectRecordingMock).not.toHaveBeenCalled();
+    expect(logInfo).not.toHaveBeenCalledWith('Pipeline completed', expect.anything());
+  });
+
+  it('preservation_failed is terminal, never auto-selects, and logs the truthful stop', () => {
+    pipeline.launch('rec-1');
+    handler({ payload: { recording_id: 'rec-1', stage: 'preservation_failed' } });
+    const entry = pipeline.state.active['rec-1'];
+    expect(entry.stage).toBe('preservation_failed');
+    expect(entry.finishedAt).not.toBeNull();
+    expect(selectRecordingMock).not.toHaveBeenCalled();
+    expect(logError).toHaveBeenCalledWith(
+      'Pipeline stopped: output could not be preserved',
+      expect.objectContaining({ recording_id: 'rec-1' }),
+    );
+  });
+
+  it('draft_retained logs the retained-draft stop line', () => {
+    pipeline.launch('rec-1');
+    handler({ payload: { recording_id: 'rec-1', stage: 'draft_retained' } });
+    expect(logInfo).toHaveBeenCalledWith(
+      'Pipeline stopped: output kept as a conflict draft',
+      expect.objectContaining({ recording_id: 'rec-1' }),
+    );
+  });
+
+  it('a completed pipeline still auto-selects (control)', () => {
+    pipeline.launch('rec-1');
+    handler({ payload: { recording_id: 'rec-1', stage: 'completed' } });
+    expect(selectRecordingMock).toHaveBeenCalledWith('rec-1');
+  });
+});

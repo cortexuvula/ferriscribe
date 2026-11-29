@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
-  import { listen } from '@tauri-apps/api/event';
+  import { onDestroy, untrack } from 'svelte';
+  import { editLedger } from '../stores/editLedger.svelte';
+  import { editorFrontier } from '../stores/editorFrontier';
+  import { editParticipant } from '../stores/editParticipant';
+  import type { ContentField } from '../api/editOperations';
   import type { Recording } from '../types';
   import { recordings, selectRecording } from '../stores/recordings.svelte';
   import { copyToClipboard } from '../utils/clipboard';
@@ -8,7 +11,6 @@
   import TranscriptView from '../components/TranscriptView.svelte';
   import { rsvp } from '../stores/rsvp.svelte';
   import type { DocKind } from '../stores/rsvp.svelte';
-  import { invoke } from '@tauri-apps/api/core';
   import { resolveIcdCodes, billingCodesLabel } from '../icd';
   import { icd9 as icd9Store } from '../stores/icd9.svelte';
   import { settings } from '../stores/settings.svelte';
@@ -24,6 +26,8 @@
   import { toasts } from '../stores/toasts.svelte';
   import { settingsNav } from '../stores/settingsNav.svelte';
   import { sanitizedErr } from '../utils/sanitizedErr';
+  import GeneratedDraftsBanner from '../components/GeneratedDraftsBanner.svelte';
+  import { generatedDrafts } from '../stores/generatedDrafts.svelte';
 
   const { tabId }: { tabId: 'transcript' | 'soap' | 'referral' | 'letter' | 'peer_discussion' } = $props();
 
@@ -38,11 +42,23 @@
   };
 
   const config = $derived(tabConfigs[tabId]);
-  const content = $derived(
+  const durableContent = $derived(
     recordings.selectedRecording
       ? (recordings.selectedRecording[config.field] as string | null) ?? ''
       : null
   );
+
+  const target = $derived.by(() => {
+    $editorFrontier;
+    return recordings.selectedRecording
+      ? editorFrontier.target(recordings.selectedRecording.id, config.field as ContentField) : null;
+  });
+  const readonly = $derived(!$editParticipant.ready || !target || $editLedger.isFrozen());
+  const content = $derived.by(() => {
+    $editLedger;
+    return target && durableContent !== null ? editorFrontier.value(target, durableContent) : durableContent;
+  });
+  const draftValue = $derived(target && $editLedger.needsAttention(target) ? $editLedger.getLatest(target) : null);
 
   // Billing codes for the soap tab. New-format recordings carry them in
   // `metadata.icd_codes` (the note body is code-free); legacy recordings
@@ -161,265 +177,77 @@
   }
 
   let copyStatus = $state<'idle' | 'copying' | 'copied' | 'copy-blocked'>('idle');
-  let saveStatus = $state<'idle' | 'saving' | 'saved' | 'error'>('idle');
   let saveError: string | null = $state(null);
-  // Current block message parts (from copyLogic's CopyAction), rendered
-  // inline beside the button so the remedy is visible without hovering.
   let blockReason: string | null = $state(null);
   let blockRemedy: string | null = $state(null);
-
-  // Debounce timer
-  let saveTimer: ReturnType<typeof setTimeout> | null = null;
-  let clearBadgeTimer: ReturnType<typeof setTimeout> | null = null;
   let copyBadgeTimer: ReturnType<typeof setTimeout> | null = null;
-  let pendingValue: string | null = null;
-
-  // Current unsaved draft from TranscriptView's editText, notified on every
-  // keystroke via onDraftChange (not debounced, not save-triggered). Copy
-  // exports this when set so the clipboard matches what is on screen.
-  // Cleared on key change (recording/tab switch) and when the edit is saved.
-  let draftValue: string | null = null;
-
-  // Keep the recordings store's edit-protection in sync with this tab's
-  // dirty state: while there is unsaved/in-flight/failed-save state for the
-  // open recording, `handleRemoteUpdate` (the App-level listener) must not
-  // re-select it — that wholesale-replaces `selectedRecording` and would
-  // visually revert these edits, bypassing the dirty-checked listener below.
-  $effect(() => {
-    const recId = recordings.selectedRecording?.id ?? null;
-    const dirty = pendingValue !== null || saveStatus === 'saving' || saveStatus === 'error';
-    if (!recId) return;
-    if (dirty) {
-      recordings.protectFromRemoteUpdate(recId);
-    } else {
-      recordings.unprotectFromRemoteUpdate(recId);
-    }
-  });
-
-  onDestroy(() => {
-    // Destroy fires whenever the user switches tabs (App renders exactly one
-    // EditorTab at a time) — flush the debounced edit so it is not silently
-    // dropped. The optimistic store update already made it look saved, so
-    // skipping this is invisible data loss.
-    flushPendingEdit();
-    const recId = recordings.selectedRecording?.id;
-    if (recId) recordings.unprotectFromRemoteUpdate(recId);
-    disposed = true;
-    if (saveTimer) clearTimeout(saveTimer);
-    if (clearBadgeTimer) clearTimeout(clearBadgeTimer);
-    if (copyBadgeTimer) clearTimeout(copyBadgeTimer);
-    if (unlistenUpdate) unlistenUpdate();
-  });
-
-  // Listener for remote `recording-updated` events (content sync merge). When
-  // the currently-open recording is updated on the server and the user is NOT
-  // actively editing it (no pending debounced save / save in flight / failed
-  // save still showing), reload it so the editor reflects the merged content
-  // and surface a subtle toast. Actively-edited recordings are left alone to
-  // avoid clobbering the user's in-progress edits — the next manual save
-  // round-trips their version. A FAILED save also counts as dirty: the store
-  // still holds the optimistic value, so a remote reload would silently
-  // discard an edit that never persisted.
-  let unlistenUpdate: (() => void) | null = null;
-
-  // Race guard: tab switches unmount this component constantly; a listen()
-  // resolving after unmount must unregister itself instead of leaking.
   let disposed = false;
-
-  onMount(async () => {
-    try {
-      const un = await listen('recording-updated', (e) => {
-        const payload = e.payload as { id: string };
-        // Read the underlying $state fields live inside the callback rather
-        // than capturing the $derived values (isDirty / currentRecordingId),
-        // which are evaluated once at mount time and never update. Reading
-        // the $state fields here gives the current values each invocation
-        // (Bug C5).
-        const recId = recordings.selectedRecording?.id ?? null;
-        const dirty =
-          pendingValue !== null || saveStatus === 'saving' || saveStatus === 'error';
-        if (payload.id === recId && !dirty) {
-          // Reload the recording to show the updated content. Voided — we
-          // don't await here to avoid blocking the event loop.
-          void selectRecording(payload.id);
-          toasts.add({
-            message: 'Recording updated from another machine',
-            type: 'success',
-            autoDismiss: true,
-          });
-        }
-      });
-      if (disposed) un();
-      else unlistenUpdate = un;
-    } catch (err) {
-      console.error('Failed to listen for recording-updated events:', err);
-    }
+  let identityError = $state('');
+  const saveStatus = $derived.by(() => {
+    if (!target) return 'idle';
+    const receipt = $editLedger.savedReceipt(target);
+    const generation = editorFrontier.identity(target.recordingId)?.generations[target.field];
+    if ($editLedger.isSaved(target) && content === $editLedger.getLatest(target) && receipt && generation && BigInt(generation) <= BigInt(receipt.resultGeneration)) return 'saved';
+    const states = $editLedger.opStates(target);
+    if (states.some((s) => s === 'registering' || s === 'registered' || s === 'saving')) return 'saving';
+    if ($editLedger.needsAttention(target)) return 'error';
+    return 'idle';
   });
-
-  // Track which (recordingId, field) the current content belongs to.
-  // When the user switches recordings or tabs we MUST NOT save the
-  // previous tab's content under the new tab's key.
-  let lastSeenKey: string | null = null;
-  const currentKey = $derived(
-    recordings.selectedRecording ? `${recordings.selectedRecording.id}::${String(config.field)}` : null
-  );
-
-  // Flush a pending (debounced) edit as a fire-and-forget save, keyed to the
-  // (recording, field) it belongs to. Called when the key changes and from
-  // onDestroy — a failure is surfaced as a toast because the optimistic local
-  // update makes the edit look saved, so a silently dropped flush would be
-  // invisible data loss.
-  function flushPendingEdit() {
-    if (pendingValue === null || saveTimer === null) return;
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    const value = pendingValue;
-    const prevKey = lastSeenKey;
-    pendingValue = null;
-    if (!prevKey) return;
-    const sep = prevKey.indexOf('::');
-    if (sep <= 0) return;
-    const recordingId = prevKey.slice(0, sep);
-    const field = prevKey.slice(sep + 2);
-    invoke('save_recording_field', { recordingId, field, value }).catch((e) => {
-      console.error('Failed to flush pending edit:', e);
-      toasts.error(
-        `Save failed — pending ${config.label} edit may be lost (${sanitizedErr(e)})`,
-      );
-    });
-  }
-
   $effect(() => {
-    // Whenever the key changes (different recording or different tab),
-    // reset debounce state to prevent cross-contamination.
-    if (currentKey !== lastSeenKey) {
-      // Flush any pending edit before switching so it isn't lost.
-      flushPendingEdit();
-      if (saveTimer !== null) {
-        clearTimeout(saveTimer);
-        saveTimer = null;
-      }
-      pendingValue = null;
-      lastSeenKey = currentKey;
-      saveStatus = 'idle';
-      saveError = null;
-      // The draft belonged to the previous recording/tab — never carry it
-      // across a key change (Copy would export the wrong recording's text).
-      draftValue = null;
-      blockReason = null;
-      blockRemedy = null;
-    }
+    const id = recordings.selectedRecording?.id;
+    const ready = $editParticipant.ready;
+    let cancelled = false;
+    // Stage17 E2 (W1): reload the conflict-draft review list whenever the
+    // selected recording changes (untracked: the load result itself is not
+    // a dependency of this effect).
+    if (id) untrack(() => { void generatedDrafts.load(); });
+    if (id && ready) untrack(() => {
+      void editorFrontier.prepare(id, () => !cancelled && !disposed && recordings.selectedRecording?.id === id)
+        .then(() => { if (!cancelled) identityError = ''; })
+        .catch(() => { if (!cancelled) identityError = 'Could not read authenticated edit identities. Retry identity refresh; editing is disabled until ready.'; });
+    });
+    return () => { cancelled = true; };
   });
-
-  // TranscriptView calls this on every keystroke while editing. Tracking the
-  // draft lets Copy export the on-screen text without waiting for Done/save.
-  // This does NOT trigger saves — only doneEdit (via onChange) does that.
-  function onDraftChange(newValue: string) {
-    draftValue = newValue;
+  onDestroy(() => {
+    disposed = true;
+    if (copyBadgeTimer) clearTimeout(copyBadgeTimer);
+    // No unmount flush/clear: accepted text, timers and operations belong
+    // to document-lifetime services, not this selected view.
+  });
+  function onDraftChange(value: string): boolean {
+    if (!target || !editorFrontier.admit(target, value)) return false;
+    return true;
   }
-
-  function onEditorChange(newValue: string) {
-    if (!recordings.selectedRecording) return;
-    // Avoid triggering saves on programmatic value binding (no actual edit).
-    if (newValue === content) return;
-
-    pendingValue = newValue;
-
-    // Optimistic local update so the UI doesn't flicker.
-    recordings.selectedRecording = {
-      ...recordings.selectedRecording,
-      [config.field]: newValue,
-    };
-
-    if (saveTimer !== null) clearTimeout(saveTimer);
-    // Capture the identity of the edit at schedule time. Resolving
-    // `recordings.selectedRecording`/`config.field` at fire time instead
-    // could (if the timer ever beats the key-change $effect's flush) save
-    // recording A's pending edit under recording B's id — cross-patient
-    // contamination.
-    const editRecordingId = recordings.selectedRecording.id;
-    const editField = String(config.field);
-    const editKey = currentKey;
-    // Register the edit with the backend immediately: `restart_app`'s
-    // coordinated shutdown (U1) flushes the LATEST registered edit before
-    // an update relaunch, so a restart during the debounce window can no
-    // longer discard clinical edits. Cleared once the save completes.
-    // Errors are non-fatal — restart protection degrades to the old
-    // behavior (debounce-only), never blocks editing.
-    void invoke('register_pending_edit', {
-      recordingId: editRecordingId,
-      field: editField,
-      value: newValue,
-    }).catch(() => {});
-    saveTimer = setTimeout(async () => {
-      saveTimer = null;
-      const value = pendingValue;
-      pendingValue = null;
-      if (value === null) return;
-      saveStatus = 'saving';
-      saveError = null;
-      try {
-        await invoke('save_recording_field', {
-          recordingId: editRecordingId,
-          field: editField,
-          value,
-        });
-        // Persisted — drop the backend's restart-protection copy of this
-        // edit. Fire-and-forget with catch: worst case it lingers and a
-        // later restart re-saves the same value (idempotent upsert).
-        void invoke('clear_pending_edit', {
-          recordingId: editRecordingId,
-          field: editField,
-        }).catch(() => {});
-        // Scope the completion writes to the edit's context: if the user
-        // switched recording/tab mid-save, the new context already reset
-        // these and a stale "Saved"/error badge would mislead.
-        if (editKey === currentKey) {
-          saveStatus = 'saved';
-          // Clear the "Saved" badge after 1.5 s.
-          clearBadgeTimer = setTimeout(() => {
-            clearBadgeTimer = null;
-            if (saveStatus === 'saved') saveStatus = 'idle';
-          }, 1500);
-        }
-      } catch (e) {
-        if (editKey === currentKey) {
-          saveStatus = 'error';
-          saveError = sanitizedErr(e);
-        } else {
-          // The failed edit's context is gone; surface it as a toast so
-          // the (silently optimistic) edit isn't invisible data loss.
-          toasts.error(`Save failed — ${config.label} edit may be lost (${sanitizedErr(e)})`);
-        }
-      }
-    }, 1000); // 1 s debounce
+  function onEditorChange(value: string): boolean {
+    const t = target;
+    if (!t || readonly) return false;
+    // Done uses the already-admitted transcript draft. Every other input
+    // admits synchronously before optimistic display or debounce.
+    if (editLedger.getLatest(t) !== value && !editorFrontier.admit(t, value)) return false;
+    const rec = recordings.selectedRecording;
+    if (!rec || rec.id !== t.recordingId || editorFrontier.identity(rec.id)?.incarnation !== t.incarnation) return false;
+    recordings.selectedRecording = { ...rec, [t.field]: value };
+    editorFrontier.schedule(t, value);
+    return true;
   }
-
-  // Retry a failed save. The optimistic store still holds the value (the
-  // backend never received it), so re-send the current editor content —
-  // without this there was no path back from saveStatus === 'error' short
-  // of editing again.
   async function retrySave() {
-    if (!recordings.selectedRecording) return;
-    const value = content;
-    if (value === null) return;
-    saveStatus = 'saving';
+    const t = target;
+    if (!t || readonly) return;
     saveError = null;
+    try { await editorFrontier.retry(t); }
+    catch { if (!disposed && target === t) saveError = 'Retained edits are unsaved. Refresh current identity, review your retained text, then retry. If closing, wait for backend resume.'; }
+  }
+  async function refreshIdentity() {
+    const t = target;
+    const id = recordings.selectedRecording?.id;
+    if (!id || !$editParticipant.ready || editLedger.isFrozen()) return;
     try {
-      await invoke('save_recording_field', {
-        recordingId: recordings.selectedRecording.id,
-        field: String(config.field),
-        value,
-      });
-      saveStatus = 'saved';
-      clearBadgeTimer = setTimeout(() => {
-        clearBadgeTimer = null;
-        if (saveStatus === 'saved') saveStatus = 'idle';
-      }, 1500);
-    } catch (e) {
-      saveStatus = 'error';
-      saveError = sanitizedErr(e);
-    }
+      if (t) {
+        const refreshed = await editorFrontier.refresh(t, () => !disposed && recordings.selectedRecording?.id === id && target?.incarnation === t.incarnation);
+        if (!refreshed) return;
+      } else await editorFrontier.prepare(id, () => !disposed && recordings.selectedRecording?.id === id);
+      if (!disposed && recordings.selectedRecording?.id === id) { identityError = ''; saveError = 'Current identity refreshed. Your retained text is unchanged; review it, then Retry save creates a new operation.'; }
+    } catch { if (!disposed && recordings.selectedRecording?.id === id) identityError = 'Identity refresh failed. Retained text is unchanged. Retry refresh before saving.'; }
   }
 
   async function handleCopy() {
@@ -511,7 +339,9 @@
     fetchingAudio = true;
     try {
       await fetchAudioFromServer(rec.id);
-      // Reload the recording so the UI picks up the newly available audio.
+      // Recheck selection at delivery of the audio producer, then the
+      // shared read path checks identity/frontier again at content delivery.
+      if (disposed || recordings.selectedRecording?.id !== rec.id) return;
       await selectRecording(rec.id);
       toasts.success('Audio fetched from server');
     } catch (e) {
@@ -553,7 +383,7 @@
         <span class="save-status saved">Saved</span>
       {:else if saveStatus === 'error'}
         <span class="save-status error" title={saveError ?? undefined}>Save failed</span>
-        <button class="btn-copy" onclick={() => void retrySave()}>Retry save</button>
+        <button class="btn-copy" disabled={readonly} onclick={() => void retrySave()}>Retry save</button>
       {/if}
       {#if content}
         <button class="btn-copy" onclick={handleSpeedRead} title="Speed Read (Cmd/Ctrl+Shift+R)">
@@ -616,6 +446,14 @@
     {/if}
   </div>
 
+  {#if $editParticipant.message}<p role="status">{$editParticipant.message}</p>{/if}
+  {#if identityError}<p role="alert">{identityError}</p>{/if}
+  {#if saveStatus === 'error'}<p role="status">Unsaved edits retained. {saveError ?? 'Save/reconcile before closing; registration or durability is not yet acknowledged.'}</p>{/if}
+  {#if recordings.selectedRecording}
+    <button class="btn-copy" disabled={!$editParticipant.ready || $editLedger.isFrozen()} onclick={() => void refreshIdentity()}>Refresh current identity</button>
+  {/if}
+  <GeneratedDraftsBanner />
+
   {#if icdCodes.length > 0}
     <div class="icd-strip">
       <IcdCodeList codes={icdCodes} label={billingCodesLabel(settings.state.icd_version)} />
@@ -628,27 +466,39 @@
       <h3>No recording selected</h3>
       <p>Select a recording from the <strong>Recordings</strong> tab to view its {config.label.toLowerCase()}.</p>
     </div>
-  {:else if content === ''}
+  {:else if content === '' && (!target || $editLedger.getLatest(target) === null)}
     <div class="empty-state">
       <div class="empty-icon">✏</div>
       <h3>No {config.label} yet</h3>
       <p>Go to the <strong>Generate</strong> tab to create this document.</p>
     </div>
   {:else}
+    {#key `${recordings.selectedRecording?.id}|${target?.incarnation ?? 'identity-pending'}|${config.field}`}
     {#if tabId === 'transcript'}
-      <TranscriptView value={content} segments={transcriptSegments} diarizationOutcome={diarizationOutcome} skipReason={diarizationSkipReason} failReason={diarizationFailReason} onOpenAudioSettings={openAudioSettings} placeholder="No content…" onChange={onEditorChange} onDraftChange={onDraftChange} />
+      <TranscriptView {readonly} value={content} segments={transcriptSegments} diarizationOutcome={diarizationOutcome} skipReason={diarizationSkipReason} failReason={diarizationFailReason} onOpenAudioSettings={openAudioSettings} placeholder="No content…" onChange={onEditorChange} onDraftChange={onDraftChange} />
     {:else}
-      <RichEditor value={content} placeholder="No content…" onChange={onEditorChange} />
+      <RichEditor {readonly} value={content} placeholder="No content…" onChange={onEditorChange} />
     {/if}
+    {/key}
   {/if}
 </div>
 
 <style>
   .editor-tab {
     flex: 1;
+    min-height: 0;
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .editor-tab > :global(.rich-editor-wrapper),
+  .editor-tab > :global(.transcript-view) {
+    flex: 1 0 11rem;
+    max-height: 100%;
+    min-width: 0;
   }
 
   .editor-header {
@@ -717,7 +567,7 @@
     padding: 5px 12px;
     font-size: 12px;
     font-weight: 500;
-    color: var(--text-secondary);
+    color: var(--text-primary);
     background-color: var(--bg-tertiary, #374151);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);

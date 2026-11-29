@@ -50,6 +50,9 @@ use futures_util::Stream;
 use medical_core::error::AppError;
 use medical_core::types::PatientContext;
 use medical_core::types::recording::Recording;
+use medical_db::audio_artifacts::{
+    AudioArtifactsRepo, AudioObligation, AudioPlacement, EvidenceCategory,
+};
 use medical_db::recordings::RecordingsRepo;
 use serde::Deserialize;
 use serde::Serialize;
@@ -410,6 +413,8 @@ fn map_generation_event(
     match wire.status.as_str() {
         stage::STATUS_STARTED => Some((stage::generating(&wire.doc_type), None)),
         stage::COMPLETED => Some((stage::COMPLETED.to_string(), None)),
+        stage::DRAFT_RETAINED => Some((stage::DRAFT_RETAINED.to_string(), None)),
+        stage::PRESERVATION_FAILED => Some((stage::PRESERVATION_FAILED.to_string(), None)),
         s if s.starts_with(stage::FAILED) => {
             let prefix = format!("{}:", stage::FAILED);
             let msg = s.strip_prefix(&prefix).unwrap_or(s).trim();
@@ -735,9 +740,42 @@ pub(super) async fn create_recording_handler<R: tauri::Runtime>(
         rec.id = id;
         rec.duration_seconds = duration_seconds;
         rec.patient_name = patient_name;
-        RecordingsRepo::insert(&conn, &rec).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let _ = db; // insert needs only the connection
-        Ok(rec)
+        // Stage02 B1a (MobileReceive): the created row is PARTIAL work —
+        // audio is still to arrive via PUT /v1/content/audio/{id}. The
+        // durable `mobile_receive` reservation is committed ATOMICALLY
+        // with the row insert, so a sidecar can enumerate the obligation
+        // (row exists, audio not yet landed / never landed) at a coherent
+        // boundary. It is drained when a binding publication finalizes
+        // verified local audio for this recording (see the audio PUT
+        // handler); a mobile client that never uploads leaves it honestly
+        // pending forever.
+        conn.execute_batch("BEGIN")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let result: Result<Recording, StatusCode> = (|| {
+            RecordingsRepo::insert(&conn, &rec).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            AudioArtifactsRepo::reserve(
+                &conn,
+                &id,
+                AudioObligation::Required,
+                AudioPlacement::RequiredHere,
+                EvidenceCategory::MobileReceive,
+                None,
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok(rec.clone())
+        })();
+        match result {
+            Ok(rec) => {
+                conn.execute_batch("COMMIT")
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let _ = db; // insert needs only the connection
+                Ok(rec)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     })
     .await?;
 
@@ -908,8 +946,36 @@ pub(super) async fn document_put_handler<R: tauri::Runtime>(
     let field = doc.field_name().to_string();
     let value = req.content;
     let rid = recording_id.clone();
+    let incarnation = with_conn(&state, move |_, conn| {
+        require_active_recording(&conn, &uuid, "mobile: document put identity")?;
+        medical_db::content_identity::ContentIdentityRepo::snapshot(&conn, &uuid)
+            .map(|snapshot| snapshot.incarnation)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await?;
+    let content_field = if doc == DocType::Synopsis {
+        medical_db::content_identity::ContentField::Synopsis
+    } else {
+        medical_db::content_identity::ContentField::from_str_exact(&field)
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?
+    };
+    // An authenticated mobile PUT is still an unconditional user edit, not an
+    // E1 replay receipt or an E2 generated result. It must nevertheless join
+    // the SAME field admission as editor commits and producer publication.
+    #[cfg(feature = "synthetic-native")]
+    rust_medical_assistant_lib::synthetic_native::mobile::handler_entered(uuid);
+    let admission = state
+        .edit_coordinator
+        .acquire_producer_admission(uuid, incarnation, content_field)
+        .await;
     with_conn(&state, move |db, conn| -> Result<(), StatusCode> {
+        // The blocking writer owns the guard. Dropping a disconnected HTTP
+        // future must not release admission while its SQL transaction runs.
+        let _admission = admission;
         require_active_recording(&conn, &uuid, "mobile: document put")?;
+        let current = medical_db::content_identity::ContentIdentityRepo::snapshot(&conn, &uuid)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if current.incarnation != incarnation { return Err(StatusCode::CONFLICT); }
         let result = if doc == DocType::Synopsis {
             persist_synopsis(&db, &conn, &rid, &value)
         } else {
@@ -1212,49 +1278,45 @@ async fn generate_handler(
         // State borrowed from the owned handle keeps the future 'static.
         let st = app.state::<crate::state::AppState>();
         let result = match doc {
-            DocType::Soap => {
-                crate::commands::pipeline::process_recording(
-                    app.clone(),
-                    st,
-                    rid.clone(),
-                    req.context.clone(),
-                    req.template.clone(),
-                    req.patient_context.clone(),
-                )
-                .await
-            }
-            DocType::Referral => {
-                crate::commands::generation::referral::generate_referral(
-                    app.clone(),
-                    st,
-                    rid.clone(),
-                    req.recipient_type.clone(),
-                    req.urgency.clone(),
-                    req.context.clone(),
-                    req.patient_context.clone(),
-                )
-                .await
-            }
-            DocType::Letter => {
-                crate::commands::generation::letter::generate_letter(
-                    app.clone(),
-                    st,
-                    rid.clone(),
-                    req.letter_type.clone(),
-                    req.audience_id,
-                    req.context.clone(),
-                    req.patient_context.clone(),
-                )
-                .await
-            }
-            DocType::Synopsis => {
-                crate::commands::generation::synopsis::generate_synopsis(
-                    app.clone(),
-                    st,
-                    rid.clone(),
-                )
-                .await
-            }
+            DocType::Soap => crate::commands::pipeline::process_recording(
+                app.clone(),
+                st,
+                rid.clone(),
+                req.context.clone(),
+                req.template.clone(),
+                req.patient_context.clone(),
+            )
+            .await
+            .map(|r| r.outcome),
+            DocType::Referral => crate::commands::generation::referral::generate_referral(
+                app.clone(),
+                st,
+                rid.clone(),
+                req.recipient_type.clone(),
+                req.urgency.clone(),
+                req.context.clone(),
+                req.patient_context.clone(),
+            )
+            .await
+            .map(|r| r.outcome),
+            DocType::Letter => crate::commands::generation::letter::generate_letter(
+                app.clone(),
+                st,
+                rid.clone(),
+                req.letter_type.clone(),
+                req.audience_id,
+                req.context.clone(),
+                req.patient_context.clone(),
+            )
+            .await
+            .map(|r| r.outcome),
+            DocType::Synopsis => crate::commands::generation::synopsis::generate_synopsis(
+                app.clone(),
+                st,
+                rid.clone(),
+            )
+            .await
+            .map(|r| r.outcome),
             DocType::PeerDiscussion => {
                 let physician = req.physician_name.clone().unwrap_or_default();
                 let specialty = req.specialty.clone().unwrap_or_default();
@@ -1270,14 +1332,25 @@ async fn generate_handler(
                     req.patient_context.clone(),
                 )
                 .await
+                .map(|r| r.outcome)
             }
         };
         // Safety net: the in-command events normally set the terminal stage
         // (advancing the sequence, which suppresses this). This only lands
         // when no event fired since queue time — e.g. the generation lock
         // was already held and the command bailed before its first emit.
+        // W1: the safety net reports the TYPED outcome truthfully — a
+        // retained draft or a preservation failure is never marked as an
+        // ordinary completed overwrite.
         match result {
-            Ok(_) => jobs.mark_if_current(&rid, seq, crate::job_stages::COMPLETED, None),
+            Ok(outcome) => {
+                let stage = match outcome.as_str() {
+                    "applied" => crate::job_stages::COMPLETED,
+                    "draft_retained" => crate::job_stages::DRAFT_RETAINED,
+                    _ => crate::job_stages::PRESERVATION_FAILED,
+                };
+                jobs.mark_if_current(&rid, seq, stage, None)
+            }
             Err(e) => {
                 jobs.mark_if_current(&rid, seq, crate::job_stages::FAILED, Some(e.to_string()))
             }

@@ -278,4 +278,35 @@
     color: #34d399;
     line-height: 1;
   }
+
+  @media (max-width: 700px) {
+    .sidebar {
+      width: 100% !important;
+      max-width: 100%;
+      border-left: none;
+      border-top: 1px solid var(--border);
+      overflow: visible;
+    }
+
+    .tab-content,
+    .sidebar-ocr {
+      max-height: none;
+      overflow-y: visible;
+    }
+
+    .rail {
+      flex: 0 0 auto;
+      width: 100%;
+      flex-direction: row;
+      justify-content: center;
+      border-left: none;
+      border-top: 1px solid var(--border);
+      padding: 8px 12px;
+    }
+
+    .rail-label {
+      writing-mode: horizontal-tb;
+      transform: none;
+    }
+  }
 </style>

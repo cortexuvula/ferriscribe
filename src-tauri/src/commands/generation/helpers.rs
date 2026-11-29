@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use chrono;
+
 use medical_core::error::{AppError, AppResult};
 use medical_core::traits::AiProvider;
 use medical_core::types::recording::{Recording, record_completion_stat};
@@ -11,8 +13,10 @@ use medical_db::recordings::RecordingsRepo;
 use tauri::Emitter;
 use uuid::Uuid;
 
+use crate::edit_coordinator::RetryReservation;
 use crate::state::AppState;
 
+use super::e2_publish::{ProducerPublishOutcome, ProducerStartSnapshot, publish_or_create_draft};
 use super::{
     GenerationProgress, MAX_CONTEXT_CHARS, MAX_SOAP_NOTE_CHARS, MAX_TRANSCRIPT_CHARS,
     PATIENT_CTX_MAX_ITEM_CHARS, PATIENT_CTX_MAX_ITEMS_PER_LIST, format_progress_error,
@@ -106,62 +110,198 @@ pub async fn resolve_provider(
         })
 }
 
-/// Persist a recording update on a blocking thread.
-/// Column-scoped producer persist (see
-/// [`RecordingsRepo::persist_producer_update`]) for the document
-/// generators. These hold their recording snapshot across a long LLM
-/// call — a whole-row update would silently revert any column another
-/// writer changed in the window (the editor's autosave, a concurrent
-/// generator). Runs the DB write on a blocking worker.
-pub(super) async fn persist_producer_patch(
-    state: &AppState,
-    recording_id: Uuid,
-    update: medical_db::recordings::ProducerPersist,
-) -> AppResult<()> {
-    let db = Arc::clone(&state.db);
-    tokio::task::spawn_blocking(move || -> AppResult<()> {
-        let conn = db.conn()?;
-        RecordingsRepo::persist_producer_update(&conn, &recording_id, &update)
-            .map_err(AppError::from)
-    })
-    .await
-    .map_err(crate::commands::join_err)?
+/// The input fields recorded in a start snapshot's `captured_inputs_json`.
+pub(super) fn captured_input_fields(
+    start: &ProducerStartSnapshot,
+) -> Vec<medical_db::content_identity::ContentField> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(&start.captured_inputs_json).unwrap_or_default();
+    parsed
+        .as_object()
+        .map(|map| {
+            map.keys()
+                .filter_map(|k| medical_db::content_identity::ContentField::from_str_exact(k))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-/// Record freshness provenance for one generated output (blocking worker,
-/// best-effort — see [`crate::commands::generation::freshness::record_provenance`]).
-/// Called by the generation commands AFTER their output persist, inside
-/// the generation lock.
-#[allow(clippy::too_many_arguments)] // flat args mirror the generation call sites
-pub(super) async fn persist_provenance(
+/// Stage17 R3 (C1/C2): the COMPLETE publish sequence in a backend-owned
+/// task — bounded live-editor rendezvous (outside every DB lock) → shared
+/// cross-writer target admission → `IMMEDIATE` CAS publish → on
+/// PreservationFailed, conversion into bounded process-owned retry memory.
+///
+/// The task is `tokio::spawn`ed (backend-owned, like the coordinator's save
+/// workers): dropping the producer future — e.g. a pipeline cancellation —
+/// never aborts the publish or orphans an unpersisted output. The caller
+/// merely awaits the JoinHandle for its own reporting.
+///
+/// The bounded live-editor frontier check is run HERE (not passed in as a
+/// hardcoded `true`): a dirty, debounced, pre-Done, unregistered, failed
+/// or unresponsive frontend participant state classifies
+/// `frontier_dirty_or_uncertain`, and the publish retains a draft instead
+/// of overwriting clinician text.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_producer_publish(
     state: &AppState,
-    recording_id: Uuid,
-    doc_type: &'static str,
-    provider_name: String,
-    model_name: String,
-    input_digest: String,
-    output_text: String,
-    source_digest: Option<String>,
-) {
+    app: Option<&tauri::AppHandle>,
+    start: ProducerStartSnapshot,
+    body: String,
+    bound_metadata_json: String,
+    metadata_patch: Vec<(String, serde_json::Value)>,
+    metadata_remove: Vec<String>,
+    reservation: RetryReservation,
+) -> ProducerPublishOutcome {
+    let coordinator = state.edit_coordinator.clone();
     let db = Arc::clone(&state.db);
-    if let Err(e) = tokio::task::spawn_blocking(move || {
-        let conn = db.conn()?;
-        super::freshness::record_provenance(
-            &conn,
+    let app_handle = app.cloned();
+    let input_fields = captured_input_fields(&start);
+    let start_for_error = start.clone();
+
+    let handle = tokio::spawn(async move {
+        // C2a (R5): the uniquely owned pre-inference capacity reservation is
+        // MOVED into this backend-owned publish/preservation task. Cancelling
+        // the caller above (pipeline cancellation) drops the caller's future
+        // but NOT this reservation — it is released only when the task
+        // finishes publishing or preserving the full output, so the exit
+        // barrier can never certify "nothing outstanding" while the output is
+        // still in flight.
+        #[cfg(test)]
+        let _completion = coordinator.publication_pause_for_test().await;
+        let _reservation = reservation;
+        // 1. Bounded live-editor publication rendezvous — OUTSIDE any DB
+        //    lock, BEFORE the admission (contract §3.2).
+        let rendezvous_clean = coordinator
+            .producer_frontier_check(
+                app_handle.as_ref(),
+                start.recording_id,
+                start.incarnation,
+                start.target_field,
+                &input_fields,
+            )
+            .await;
+
+        // 2. Shared cross-writer target admission.
+        let admission = coordinator
+            .acquire_producer_admission(start.recording_id, start.incarnation, start.target_field)
+            .await;
+
+        // C1b (R4): authoritative frontier recheck UNDER the held shared
+        // admission, immediately before the transaction. The rendezvous
+        // answer can go stale (a session may register a pending edit after
+        // answering); this recheck is serialized against registration by the
+        // same admission and closes that window.
+        let frontier_clean = rendezvous_clean.is_clean()
+            && coordinator
+                .producer_frontier_recheck(
+                    start.recording_id,
+                    start.incarnation,
+                    start.target_field,
+                    &input_fields,
+                )
+                .await;
+
+        // 3. The IMMEDIATE CAS publish while holding the admission.
+        let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+        let outcome = {
+            let db = Arc::clone(&db);
+            let start_c = start.clone();
+            let body_c = body.clone();
+            let meta_c = bound_metadata_json.clone();
+            let patch_c = metadata_patch.clone();
+            let remove_c = metadata_remove.clone();
+            let now_c = now_rfc3339.clone();
+            match tokio::task::spawn_blocking(move || {
+                let _admission = admission; // moved in: held for the tx
+                publish_or_create_draft(
+                    &db,
+                    &start_c,
+                    &body_c,
+                    &meta_c,
+                    patch_c,
+                    remove_c,
+                    frontier_clean,
+                    &now_c,
+                )
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(e) => ProducerPublishOutcome::PreservationFailed {
+                    job_id: start.job_id,
+                    recording_id: start.recording_id,
+                    incarnation: start.incarnation,
+                    field: start.target_field,
+                    conflict_reason: "task_panic".into(),
+                    error: format!("{e}"),
+                },
+            }
+        };
+
+        // 4. PreservationFailed → bounded process-owned retry memory. The
+        //    result is NEVER ignored: a capacity refusal is a loud error
+        //    (the reservation held by the producer should have prevented
+        //    it; if it nevertheless fires, operators must see it).
+        if let ProducerPublishOutcome::PreservationFailed {
+            job_id,
             recording_id,
-            doc_type,
-            &provider_name,
-            &model_name,
-            input_digest,
-            &output_text,
-            source_digest,
-        );
-        Ok::<(), AppError>(())
-    })
-    .await
-    {
-        tracing::warn!(error = %e, doc_type, "provenance persist task failed");
+            incarnation,
+            field,
+            conflict_reason,
+            error,
+        } = &outcome
+        {
+            match coordinator.store_retry_draft(
+                *job_id,
+                *recording_id,
+                *incarnation,
+                *field,
+                &start.doc_type,
+                &body,
+                &bound_metadata_json,
+                start.captured_target_generation,
+                &start.captured_inputs_json,
+                &start.provider_name,
+                &start.model_name,
+                conflict_reason,
+                error,
+            ) {
+                Ok(()) => {
+                    tracing::warn!(
+                        recording_id = %recording_id,
+                        job_id = %job_id,
+                        "producer output preserved in process retry memory"
+                    );
+                }
+                Err(capacity_err) => {
+                    tracing::error!(
+                        recording_id = %recording_id,
+                        job_id = %job_id,
+                        error = %capacity_err,
+                        "producer output could not be preserved: retry memory at capacity —                          resolve existing drafts and regenerate"
+                    );
+                }
+            }
+        }
+
+        outcome
+    });
+
+    let outcome = match handle.await {
+        Ok(outcome) => outcome,
+        Err(join_err) => ProducerPublishOutcome::PreservationFailed {
+            job_id: start_for_error.job_id,
+            recording_id: start_for_error.recording_id,
+            incarnation: start_for_error.incarnation,
+            field: start_for_error.target_field,
+            conflict_reason: "publish_task_panic".into(),
+            error: format!("publish task panicked: {join_err}"),
+        },
+    };
+    if let Some(diagnostic) = outcome.diagnostic() {
+        diagnostic.report();
     }
+    outcome
 }
 
 /// Build the metadata patch carrying just this doc-type's FRESH
@@ -197,8 +337,8 @@ pub(super) async fn run_generation_command(
     recording_id: &str,
     doc_type: &str,
     context: Option<&str>,
-    inner: impl std::future::Future<Output = AppResult<String>>,
-) -> AppResult<String> {
+    inner: impl std::future::Future<Output = AppResult<super::GenerationOutcome>>,
+) -> AppResult<super::GenerationOutcome> {
     // Validate context size before emitting started (fail fast, consistent with SOAP).
     if let Some(ctx) = context
         && ctx.len() > MAX_CONTEXT_CHARS
@@ -222,17 +362,13 @@ pub(super) async fn run_generation_command(
 
     let result = inner.await;
 
+    // W1: the terminal progress event tells the TRUTH — `completed` only
+    // for an applied outcome; `draft_retained` / `preservation_failed`
+    // get their distinct statuses (never a success event for non-applied
+    // output, which would trigger the frontend's success toast and chime).
     match &result {
-        Ok(_) => {
-            let _ = app.emit(
-                "generation-progress",
-                GenerationProgress {
-                    doc_type: doc_type.into(),
-                    status: crate::job_stages::COMPLETED.into(),
-                    recording_id: recording_id.to_string(),
-                    progress: None,
-                },
-            );
+        Ok(outcome) => {
+            super::emit_outcome_progress(app, doc_type, recording_id, outcome);
         }
         Err(err) => {
             let _ = app.emit(

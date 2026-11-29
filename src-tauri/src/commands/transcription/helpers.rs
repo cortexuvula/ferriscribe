@@ -221,6 +221,7 @@ pub(super) fn filter_cross_segment_repetitions(
 /// plaintext never sits on disk. If encryption fails (keychain unavailable),
 /// falls back to plaintext rather than losing the transcript entirely — the
 /// caller logs the path either way.
+#[allow(dead_code)]
 pub(super) fn persist_orphaned_transcript(
     app_data_dir: &std::path::Path,
     recording_id: &uuid::Uuid,

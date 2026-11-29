@@ -303,7 +303,7 @@ pub fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu
 }
 
 /// Why a quit was refused (step 3/4 of the settle). The dialog text is
-/// static, user-facing, and PHI-free.
+/// user-facing and PHI-free; `RetryDraftsUnpersisted` includes a count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuitRefusal {
     /// A recording or translation capture is in flight.
@@ -312,28 +312,39 @@ pub(crate) enum QuitRefusal {
     ExportInFlight,
     /// The pending editor edit could not be flushed.
     SaveFailed,
+    /// Generated retry drafts could not be persisted before quit.
+    RetryDraftsUnpersisted { count: usize },
 }
 
 impl QuitRefusal {
-    fn dialog_title(&self) -> &'static str {
+    fn dialog_title(&self) -> String {
         match self {
-            QuitRefusal::RecordingActive => "Recording in progress",
-            QuitRefusal::ExportInFlight => "Export in progress",
-            QuitRefusal::SaveFailed => "Could not save your last edit",
+            QuitRefusal::RecordingActive => "Recording in progress".into(),
+            QuitRefusal::ExportInFlight => "Export in progress".into(),
+            QuitRefusal::SaveFailed => "Could not save your last edit".into(),
+            QuitRefusal::RetryDraftsUnpersisted { .. } => "Generated draft(s) not saved".into(),
         }
     }
 
-    fn dialog_body(&self) -> &'static str {
+    fn dialog_body(&self) -> String {
         match self {
             QuitRefusal::RecordingActive => {
-                "A recording is in progress. Stop it first, then quit FerriScribe."
+                "A recording is in progress. Stop it first, then quit FerriScribe.".into()
             }
             QuitRefusal::ExportInFlight => {
-                "A file export is still writing. Try quitting again in a moment."
+                "A file export is still writing. Try quitting again in a moment.".into()
             }
             QuitRefusal::SaveFailed => {
                 "Your latest edit could not be saved and is still open in the editor. \
                  Check the editor and try quitting again."
+                    .into()
+            }
+            QuitRefusal::RetryDraftsUnpersisted { count } => {
+                format!(
+                    "Generated draft(s) for {} recording(s) could not be persisted \
+                     to the database. Resolve them in the editor and try quitting again.",
+                    count,
+                )
             }
         }
     }
@@ -349,11 +360,19 @@ pub fn on_quit_requested(app: &tauri::AppHandle) {
     }
     // Flag BEFORE spawning (step 2): from this instant `start_recording`
     // refuses, so no new take can open inside the settle window.
-    restart::mark_quitting();
+    if !restart::try_mark_quitting() {
+        return;
+    }
+    let gate = super::edit_barrier::ExitGate;
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        quit_sequence(handle).await;
+    let _shutdown_task = tauri::async_runtime::spawn(async move {
+        quit_sequence(handle, gate).await;
     });
+    #[cfg(feature = "synthetic-native")]
+    rust_medical_assistant_lib::synthetic_native::shutdown::track(
+        rust_medical_assistant_lib::synthetic_native::shutdown::Surface::Menu,
+        _shutdown_task.inner().abort_handle(),
+    );
 }
 
 /// Coordinated window-CLOSE: the close-button / Close Window / Cmd+W
@@ -386,28 +405,74 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
     // from this instant `start_recording` refuses, so no new take can
     // open between the settle checks and the destroy. Withdrawn below
     // on refusal.
-    restart::mark_quitting();
+    if !restart::try_mark_quitting() {
+        return;
+    }
+    let gate = super::edit_barrier::ExitGate;
 
     // Step 1 — try_state, never state(): recovery/fatal boots manage
     // no AppState and have nothing to settle (the main-window close
     // handler is only registered on the full app, but the check is
     // free and mirrors quit_sequence).
+    let mut frontier = None;
     let refusal = match app.try_state::<AppState>() {
         None => {
             tracing::info!("window close with no app state (recovery/fatal boot) — closing");
             None
         }
         Some(state) => {
-            match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_for_quit(&state)).await {
-                Ok(Ok(())) => None,
-                Ok(Err(reason)) => Some(reason),
-                Err(_) => {
-                    // Kinds/counts only (PHI); recovery mirrors quit.
-                    tracing::warn!(
-                        timeout_secs = QUIT_SETTLE_TIMEOUT.as_secs(),
-                        "window-close settle timed out — proceeding to close"
-                    );
-                    None
+            match prepare_quit_frontier(app, &state).await {
+                Ok(lease) => frontier = Some(lease),
+                Err(reason) => {
+                    show_refusal_dialog(app, reason);
+                    return;
+                }
+            }
+
+            // C2: retry-draft barrier (mirrors quit_sequence).
+            let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+            if remaining > 0 {
+                tracing::info!(
+                    retry_draft_count = remaining,
+                    "close refused: {remaining} retry draft(s) unpersisted"
+                );
+                show_refusal_dialog(
+                    app,
+                    QuitRefusal::RetryDraftsUnpersisted { count: remaining },
+                );
+                return;
+            }
+
+            let settle_refusal =
+                match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_recoverable(&state)).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(reason)) => Some(reason),
+                    Err(_) => {
+                        // Kinds/counts only (PHI); recovery mirrors quit.
+                        tracing::warn!(
+                            timeout_secs = QUIT_SETTLE_TIMEOUT.as_secs(),
+                            "window-close settle timed out — proceeding to close"
+                        );
+                        None
+                    }
+                };
+            // C2 (Stage17 R3): FINAL live retry-draft check AFTER the
+            // pipeline/sharing settle — a producer that failed during the
+            // settle window enqueued a new unpersisted draft after the
+            // earlier barrier; the close must refuse, not lose it.
+            match settle_refusal {
+                Some(reason) => Some(reason),
+                None => {
+                    let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+                    if remaining > 0 {
+                        tracing::info!(
+                            retry_draft_count = remaining,
+                            "close refused after settle: {remaining} retry draft(s) unpersisted"
+                        );
+                        Some(QuitRefusal::RetryDraftsUnpersisted { count: remaining })
+                    } else {
+                        None
+                    }
                 }
             }
         }
@@ -419,11 +484,15 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
             "window close refused — window stays open (flag withdrawn)"
         );
         show_refusal_dialog(app, reason);
-        restart::clear_quitting();
         return;
     }
 
-    close_through_guard(window).await;
+    if close_through_guard(window).await {
+        if let Some(lease) = frontier {
+            std::mem::forget(lease);
+        }
+        std::mem::forget(gate);
+    }
 }
 
 /// Terminal step of a successful window close: final log line, THEN
@@ -433,32 +502,66 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
 /// guard loses the LIFO walk to the lazily-registered ORT/knf
 /// destructors; v0.77.12). `destroy()` (not `close()`) closes without
 /// re-firing CloseRequested, so this cannot re-enter.
-async fn close_through_guard(window: &tauri::WebviewWindow) {
+async fn close_through_guard(window: &tauri::WebviewWindow) -> bool {
+    #[cfg(feature = "synthetic-native")]
+    rust_medical_assistant_lib::synthetic_native::shutdown::terminal(
+        window.app_handle(),
+        rust_medical_assistant_lib::synthetic_native::shutdown::Surface::Close,
+    )
+    .unwrap_or_else(|_| std::process::exit(4));
     tracing::info!(
         exit_kind = ?restart::ExitKind::NormalQuit,
         "FerriScribe exiting (window close)"
     );
     restart::flush_log_buffer();
     restart::rearm_exit_guard();
-    let _ = window.destroy();
+    window.destroy().is_ok()
 }
 
 /// The full quit sequence (module docs, steps 1–7). Never blocks the
 /// main thread: menu events fire on the run loop, so the body is
 /// spawned by [`on_quit_requested`] and only fast, send-safe calls
 /// happen there.
-async fn quit_sequence(app: tauri::AppHandle) {
+async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGate) {
     // Step 1 — try_state, never state(): recovery/fatal boots manage
     // RecoveryState/FatalErrorState instead and have nothing to settle.
     let Some(state) = app.try_state::<AppState>() else {
         tracing::info!("quit requested with no app state (recovery/fatal boot) — exiting");
+        std::mem::forget(gate);
         exit_through_guard(&app).await;
         return;
     };
 
-    // Steps 3–5 under the hard bound (step 7). The timeout COVERS the
-    // settle, not the exit: on expiry we log and fall through.
-    let refusal = match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_for_quit(&state)).await {
+    // Edits have their OWN refusal-on-timeout barrier; only recoverable
+    // pipeline/sharing work runs under the historical proceed-on-timeout.
+    let frontier = match prepare_quit_frontier(&app, &state).await {
+        Ok(lease) => lease,
+        Err(reason) => {
+            show_refusal_dialog(&app, reason);
+            return;
+        }
+    };
+
+    // C2: retry-draft barrier — try to persist any in-memory generated
+    // drafts; if any remain, refuse the quit with count info, keeping
+    // the app alive until the drafts are resolved. This runs BEFORE
+    // the proceed-on-timeout settle, because retry drafts are durable
+    // writes that cannot be safely recovered on next boot.
+    let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+    if remaining > 0 {
+        tracing::info!(
+            retry_draft_count = remaining,
+            "quit refused: {remaining} retry draft(s) unpersisted"
+        );
+        show_refusal_dialog(
+            &app,
+            QuitRefusal::RetryDraftsUnpersisted { count: remaining },
+        );
+        return;
+    }
+
+    let refusal = match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_recoverable(&state)).await
+    {
         Ok(Ok(())) => None,
         Ok(Err(reason)) => Some(reason),
         Err(_) => {
@@ -472,6 +575,24 @@ async fn quit_sequence(app: tauri::AppHandle) {
             None
         }
     };
+    // C2 (Stage17 R3): FINAL live retry-draft check AFTER the settle — a
+    // producer failing during the settle window must block the exit, not
+    // lose its unpersisted output.
+    let refusal = match refusal {
+        Some(reason) => Some(reason),
+        None => {
+            let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+            if remaining > 0 {
+                tracing::info!(
+                    retry_draft_count = remaining,
+                    "quit refused after settle: {remaining} retry draft(s) unpersisted"
+                );
+                Some(QuitRefusal::RetryDraftsUnpersisted { count: remaining })
+            } else {
+                None
+            }
+        }
+    };
 
     if let Some(reason) = refusal {
         tracing::info!(
@@ -479,10 +600,11 @@ async fn quit_sequence(app: tauri::AppHandle) {
             "quit refused — app keeps running (flag withdrawn)"
         );
         show_refusal_dialog(&app, reason);
-        restart::clear_quitting();
         return;
     }
 
+    std::mem::forget(frontier); // Keep admission sealed until terminal exit.
+    std::mem::forget(gate);
     exit_through_guard(&app).await;
 }
 
@@ -490,7 +612,36 @@ async fn quit_sequence(app: tauri::AppHandle) {
 /// pending edit, stop sharing (awaited). Factored out so the timeout
 /// wiring in [`quit_sequence`] is exercised by tests against the same
 /// function production runs.
+#[cfg(test)]
 async fn settle_for_quit(state: &AppState) -> Result<(), QuitRefusal> {
+    preflight_for_quit(state).await?;
+    restart::ensure_safe_to_restart(state)
+        .await
+        .map_err(|_| QuitRefusal::SaveFailed)?;
+    settle_recoverable(state).await
+}
+
+async fn prepare_quit_frontier(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<super::edit_barrier::ClosingLease, QuitRefusal> {
+    preflight_for_quit(state).await?;
+    super::edit_barrier::prepare_exit(app, state)
+        .await
+        .map_err(|_| QuitRefusal::SaveFailed)
+}
+
+pub(crate) async fn preflight_for_quit(state: &AppState) -> Result<(), QuitRefusal> {
+    if *state.recording_active.lock().await {
+        return Err(QuitRefusal::RecordingActive);
+    }
+    if file_export_in_flight() > 0 {
+        return Err(QuitRefusal::ExportInFlight);
+    }
+    Ok(())
+}
+
+pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefusal> {
     // Step 3a — REFUSE over live capture. Medical recordings and
     // translation captures share `recording_active`; finalization lives
     // in the stop path's task, not under our control.
@@ -518,17 +669,8 @@ async fn settle_for_quit(state: &AppState) -> Result<(), QuitRefusal> {
         );
     }
 
-    // Step 4 — flush the pending debounced editor edit. On failure the
-    // edit was put back (restart.rs contract) and we refuse: never exit
-    // with the only copy in a dying webview. Error kind only — the
-    // formatted error can embed a DB message.
-    if let Err(e) = restart::ensure_safe_to_restart(state).await {
-        tracing::warn!(
-            error_kind = e.kind_str(),
-            "pending edit flush failed — quit refused"
-        );
-        return Err(QuitRefusal::SaveFailed);
-    }
+    // Edit durability already proved before entering this independently
+    // bounded recoverable pipeline/sharing phase.
 
     // Step 5 — stop office sharing, AWAITED (kills the whisper child).
     // A failure here must not block the quit: the alternative (keeping
@@ -596,6 +738,12 @@ async fn cancel_active_chat_stream(state: &AppState) -> bool {
 /// LIFO walk to the ORT/knf destructors that register lazily at first
 /// diarization inference, which is exactly how v0.77.12 still crashed.
 async fn exit_through_guard(app: &tauri::AppHandle) {
+    #[cfg(feature = "synthetic-native")]
+    rust_medical_assistant_lib::synthetic_native::shutdown::terminal(
+        app,
+        rust_medical_assistant_lib::synthetic_native::shutdown::Surface::Menu,
+    )
+    .unwrap_or_else(|_| std::process::exit(4));
     // The exit kind on the final line mirrors restart_app's — log
     // forensics for "which deliberate exit fired" (what the 2026-09-23
     // investigation had to reconstruct from a crash report).
@@ -610,6 +758,12 @@ async fn exit_through_guard(app: &tauri::AppHandle) {
 /// Surface a refusal natively — the webview is dying, so the dialog
 /// plugin (registered for every boot) is the correct surface.
 fn show_refusal_dialog(app: &tauri::AppHandle, reason: QuitRefusal) {
+    #[cfg(feature = "synthetic-native")]
+    rust_medical_assistant_lib::synthetic_native::shutdown::event(
+        None,
+        rust_medical_assistant_lib::synthetic_native::shutdown::Phase::Refused,
+        None,
+    );
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     app.dialog()
         .message(reason.dialog_body())
@@ -661,13 +815,16 @@ mod tests {
         );
     }
 
-    /// The refusal dialog texts are static and never interpolate state.
+    /// The refusal dialog texts must be non-empty for all variants
+    /// (static literals or formatted; `RetryDraftsUnpersisted` includes
+    /// a count, so its message is dynamic but non-empty).
     #[test]
-    fn refusal_dialogs_are_static() {
+    fn refusal_dialogs_are_nonempty() {
         for reason in [
             QuitRefusal::RecordingActive,
             QuitRefusal::ExportInFlight,
             QuitRefusal::SaveFailed,
+            QuitRefusal::RetryDraftsUnpersisted { count: 1 },
         ] {
             assert!(!reason.dialog_title().is_empty());
             assert!(!reason.dialog_body().is_empty());
@@ -741,6 +898,10 @@ mod tests {
             .expect("keys");
         std::mem::forget(tmp);
         AppState {
+            _data_dir_ownership: crate::state::AppState::test_data_dir_lease(),
+            edit_coordinator: std::sync::Arc::new(crate::edit_coordinator::EditCoordinator::new(
+                std::sync::Arc::clone(&db),
+            )),
             db,
             keys: std::sync::Arc::new(keys),
             data_dir: std::path::PathBuf::from("/tmp/quit-test-data"),
@@ -894,10 +1055,10 @@ mod tests {
             .find("restart::exit_committed()")
             .expect("close must honor the shared exit gate");
         let mark = body
-            .find("restart::mark_quitting();")
+            .find("restart::try_mark_quitting()")
             .expect("close must mark the quit flag (TOCTOU gate)");
         let settle = body
-            .find("settle_for_quit(&state)")
+            .find("prepare_quit_frontier(app, &state)")
             .expect("close must run the shared settle");
         assert!(
             gate < mark && mark < settle,
@@ -914,10 +1075,11 @@ mod tests {
             "a refused close must surface the native dialog"
         );
         assert!(
-            refusal.contains("restart::clear_quitting();"),
-            "a refused close must withdraw the quit flag"
+            body.contains("let gate = super::edit_barrier::ExitGate;")
+                && refusal.contains("return;"),
+            "a refused close must drop its RAII exit gate (also on cancellation)"
         );
-        let destroy_pat = ["dest", "roy();"].concat();
+        let destroy_pat = ["dest", "roy()"].concat();
         assert!(
             !refusal.contains(&destroy_pat),
             "a refused close must NOT destroy the window"

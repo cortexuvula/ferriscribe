@@ -19,7 +19,7 @@
 //! Nothing here touches recording content, key material, or real user data.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::MutexGuard;
 
 /// Serialises tests that mutate the global keychain provider. Cargo runs
 /// lib tests in parallel by default; two tests swapping the global
@@ -28,17 +28,17 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// `into_inner()` recovers from poisoning when a previous test panicked
 /// while holding the lock — the provider is still cleared by the guard's
 /// Drop, so a poisoned lock must not wedge every subsequent test.
-/// NOTE: this is a SECOND provider lock, separate from medical-security's
-/// `serial_test_lock()` (crates/security/src/keychain.rs) — harmless today
-/// because the two never share a binary, but silently non-serializing if
-/// they ever do; medical-security's is the canonical cross-crate lock.
-static PROVIDER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
+/// NOTE (updated 2026-11-05, DB-safety stage01): this now delegates to
+/// medical-security's canonical `serial_test_lock()`. It previously kept
+/// a SECOND, separate provider lock — harmless while the two lock
+/// populations never shared a binary, but state.rs's DB-safety tests
+/// (which use medical-security's lock directly) and KeychainMockGuard
+/// tests then swapped the ONE global provider without serializing
+/// against each other, and the sentinel fired on a live handler thread
+/// (observed: content_audio_put_get_roundtrip_via_mock_keychain).
+/// One binary, one lock.
 fn provider_lock() -> MutexGuard<'static, ()> {
-    PROVIDER_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    medical_security::keychain::serial_test_lock()
 }
 
 /// RAII guard: installs `provider` globally for the lifetime of the guard,
@@ -169,12 +169,19 @@ pub(crate) fn assert_temp_db_path(db_path: &Path) {
         "test DB path must be absolute, got relative path (refusing to guess what it touches)"
     );
     let s = db_path.to_string_lossy();
+    // The environment temp root counts as a known temp location too — a
+    // managed TMPDIR (required by the Stage02 test discipline) is exactly
+    // as safe as the platform defaults above. A root of "/" would match
+    // everything and is refused.
+    let env_temp = std::env::temp_dir();
+    let env_temp_str = env_temp.to_string_lossy();
+    let under_env_temp = env_temp_str.as_ref() != "/" && s.starts_with(env_temp_str.as_ref());
     let in_temp = s.starts_with("/tmp/")
         || s.starts_with("/var/folders/") // macOS tempdirs
         || s.starts_with("/private/tmp/")
         || s.starts_with("/private/var/folders/")
         || s.starts_with("/dev/shm/")
-        || std::env::temp_dir().eq(db_path.parent().unwrap_or(db_path));
+        || under_env_temp;
     assert!(
         in_temp,
         "test DB path must live in a tempdir (got a path outside known temp locations — \

@@ -41,7 +41,10 @@ struct TestApp {
 }
 
 async fn test_app() -> TestApp {
-    let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
+    test_app_with_db(Arc::new(Database::open_in_memory().expect("in-memory db"))).await
+}
+
+async fn test_app_with_db(db: Arc<Database>) -> TestApp {
     let db_for_app = Arc::clone(&db);
     let tmp = tempfile::tempdir().expect("tempdir");
     let tokens =
@@ -55,6 +58,9 @@ async fn test_app() -> TestApp {
     // (Never detached here: the mock app dies with the test.)
     let _ = super::mobile::attach_event_forwarders(app.handle(), &jobs);
     let state = ApiState {
+        edit_coordinator: Arc::new(crate::edit_coordinator::EditCoordinator::new(Arc::clone(
+            &db,
+        ))),
         db,
         tokens: tokens_for_state,
         chips_changed_tx: tokio::sync::broadcast::channel(16).0,
@@ -569,6 +575,26 @@ mod mobile_api_tests {
         let id = body["id"].as_str().expect("id").to_string();
         assert!(uuid::Uuid::parse_str(&id).is_ok(), "server-minted uuid");
 
+        // Stage02 B1a (MobileReceive): creation must leave exactly one
+        // durable pending `mobile_receive` reservation for this row — the
+        // enumerable "audio still owed" marker.
+        {
+            use medical_db::audio_artifacts::EvidenceCategory;
+            let conn = app.db.conn().expect("conn");
+            let rec = uuid::Uuid::parse_str(&id).expect("id uuid");
+            let pending: Vec<_> =
+                medical_db::audio_artifacts::AudioArtifactsRepo::pending_reservations(&conn)
+                    .expect("pending reservations")
+                    .into_iter()
+                    .filter(|r| r.recording_id == rec)
+                    .collect();
+            assert_eq!(pending.len(), 1, "one mobile_receive marker per create");
+            assert_eq!(
+                pending[0].evidence_category,
+                EvidenceCategory::MobileReceive
+            );
+        }
+
         // Duplicate id → 409.
         let (status, _) = req(
             &app,
@@ -764,6 +790,278 @@ mod mobile_api_tests {
             status,
             StatusCode::PAYLOAD_TOO_LARGE,
             "synopsis 500001: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn e19_mobile_put_contends_on_actual_shared_target_admission() {
+        use medical_db::content_identity::{ContentField, ContentIdentityRepo};
+        use std::time::Duration;
+        let app = test_app().await;
+        let rid = seed_recording(&app, Some("SYNTHETIC_E19_SOURCE"));
+        let uuid = uuid::Uuid::parse_str(&rid).unwrap();
+        for (doc, field) in [
+            ("soap", ContentField::SoapNote),
+            ("synopsis", ContentField::Synopsis),
+        ] {
+            let before = ContentIdentityRepo::snapshot(&app.db.conn().unwrap(), &uuid).unwrap();
+            let admission = app
+                .state
+                .edit_coordinator
+                .acquire_producer_admission(uuid, before.incarnation, field)
+                .await;
+            let uri = format!("/v1/recordings/{rid}/documents/{doc}");
+            let blocked = tokio::time::timeout(
+                Duration::from_millis(250),
+                req(
+                    &app,
+                    "PUT",
+                    &uri,
+                    authed(&app),
+                    Some(json!({"content":"SYNTHETIC_E19_MOBILE"})),
+                ),
+            )
+            .await;
+            assert!(
+                blocked.is_err(),
+                "E19_MOBILE_MUST_CONTEND_BEFORE_SQL_MUTATION"
+            );
+            assert_eq!(
+                ContentIdentityRepo::snapshot(&app.db.conn().unwrap(), &uuid).unwrap(),
+                before,
+                "E19_BLOCKED_MOBILE_CANNOT_ADVANCE_IDENTITY"
+            );
+            drop(admission);
+            let (status, _) = tokio::time::timeout(
+                Duration::from_secs(3),
+                req(
+                    &app,
+                    "PUT",
+                    &uri,
+                    authed(&app),
+                    Some(json!({"content":"SYNTHETIC_E19_MOBILE"})),
+                ),
+            )
+            .await
+            .expect("released request must complete");
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let after = ContentIdentityRepo::snapshot(&app.db.conn().unwrap(), &uuid).unwrap();
+            let old = before.fields.iter().find(|f| f.field == field).unwrap();
+            let new = after.fields.iter().find(|f| f.field == field).unwrap();
+            assert_eq!(
+                new.generation,
+                old.generation + 1,
+                "E19_MOBILE_SINGLE_DURABLE_MUTATION_AFTER_RELEASE"
+            );
+        }
+    }
+
+    // Real TCP + encrypted persistence/core evidence. MockRuntime supplies
+    // event delivery only: this is NOT a WRY/dirty-frontend/native verdict.
+    #[tokio::test]
+    async fn e19_real_http_put_serializes_and_preserves_receipt_pending_edit_and_generated_draft() {
+        use crate::commands::generation::e2_publish::{
+            ProducerPublishOutcome, capture_start_snapshot, publish_or_create_draft,
+        };
+        use crate::edit_coordinator::{
+            OperationStatus, RegisterRequest, SaveOutcome, TrustedContext,
+        };
+        use medical_db::content_identity::{ContentField, ContentIdentityRepo};
+        use std::time::Duration;
+        struct Server(tokio::task::JoinHandle<()>);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let files = tempfile::tempdir().unwrap();
+        let db_path = files.path().join("synthetic-encrypted.db");
+        let db = Arc::new(Database::open(&db_path, Some([39; 32])).unwrap());
+        let app = test_app_with_db(Arc::clone(&db)).await;
+        let rid = seed_recording(&app, Some("SYNTHETIC_E19_HTTP_SOURCE"));
+        let uuid = uuid::Uuid::parse_str(&rid).unwrap();
+        let ctx = TrustedContext {
+            webview_label: "main".into(),
+        };
+        let coordinator = &app.state.edit_coordinator;
+        let session = coordinator.begin_session(&ctx).await.unwrap().session_id;
+        let identity = ContentIdentityRepo::snapshot(&db.conn().unwrap(), &uuid).unwrap();
+        let request = |sequence: &str, generation: &str, value: &str| RegisterRequest {
+            operation_id: uuid::Uuid::new_v4(),
+            app_epoch: coordinator.app_epoch(),
+            session_id: session,
+            recording_id: uuid,
+            incarnation: identity.incarnation,
+            field: ContentField::SoapNote,
+            sequence: sequence.into(),
+            expected_generation: generation.into(),
+            value: value.into(),
+        };
+        let (a, _) = coordinator
+            .register_operation(&ctx, request("1", "0", "SYNTHETIC_DESKTOP_A"))
+            .await
+            .unwrap();
+        let receipt_a = match coordinator
+            .save_operation(&ctx, &a.operation_id)
+            .await
+            .unwrap()
+        {
+            SaveOutcome::Applied(receipt) => receipt,
+            _ => panic!("E19_DESKTOP_A_MUST_APPLY"),
+        };
+        let (b, _) = coordinator
+            .register_operation(&ctx, request("2", "1", "SYNTHETIC_PENDING_B"))
+            .await
+            .unwrap();
+        let start = capture_start_snapshot(
+            &db,
+            &uuid,
+            ContentField::SoapNote,
+            &[ContentField::Transcript],
+            "synthetic",
+            "fixed",
+            "soap",
+        )
+        .unwrap();
+        assert!(
+            !coordinator
+                .producer_frontier_recheck(
+                    uuid,
+                    identity.incarnation,
+                    ContentField::SoapNote,
+                    &[ContentField::Transcript]
+                )
+                .await
+        );
+        let admission = coordinator
+            .acquire_producer_admission(uuid, identity.incarnation, ContentField::SoapNote)
+            .await;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = app.router.clone();
+        let _server = Server(tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        }));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mut put = Box::pin(
+            client
+                .put(format!(
+                    "http://{address}/v1/recordings/{rid}/documents/soap"
+                ))
+                .bearer_auth(&app.token)
+                .json(&json!({"content":"SYNTHETIC_HTTP_MOBILE"}))
+                .send(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), &mut put)
+                .await
+                .is_err(),
+            "E19_REAL_HTTP_MUST_WAIT_FOR_ACTUAL_FIELD_ADMISSION"
+        );
+        assert_eq!(
+            ContentIdentityRepo::snapshot(&db.conn().unwrap(), &uuid)
+                .unwrap()
+                .fields
+                .iter()
+                .find(|f| f.field == ContentField::SoapNote)
+                .unwrap()
+                .generation,
+            1
+        );
+        drop(admission);
+        assert_eq!(put.await.unwrap().status(), reqwest::StatusCode::NO_CONTENT);
+        let frontier_clean = coordinator
+            .producer_frontier_recheck(
+                uuid,
+                identity.incarnation,
+                ContentField::SoapNote,
+                &[ContentField::Transcript],
+            )
+            .await;
+        let draft = publish_or_create_draft(
+            &db,
+            &start,
+            "SYNTHETIC_COMPLETE_GENERATED_BODY",
+            "{}",
+            vec![],
+            vec![],
+            frontier_clean,
+            "2030-01-01T00:00:00Z",
+        );
+        assert!(
+            matches!(draft, ProducerPublishOutcome::DraftRetained { .. }),
+            "E19_HTTP_EDIT_MUST_RETAIN_COMPLETE_GENERATED_DRAFT"
+        );
+        assert!(
+            matches!(
+                coordinator
+                    .save_operation(&ctx, &b.operation_id)
+                    .await
+                    .unwrap(),
+                SaveOutcome::Conflict {
+                    current_generation: 2
+                }
+            ),
+            "E19_PENDING_DESKTOP_B_MUST_NOT_OVERWRITE_MOBILE"
+        );
+        let replay = match coordinator
+            .save_operation(&ctx, &a.operation_id)
+            .await
+            .unwrap()
+        {
+            SaveOutcome::Replayed(receipt) => receipt,
+            _ => panic!("E19_A_REPLAY_MUST_RETURN_ORIGINAL_RECEIPT"),
+        };
+        assert_eq!(replay.result_generation, receipt_a.result_generation);
+        assert_eq!(replay.value_digest, receipt_a.value_digest);
+        coordinator.acknowledge_operation(&ctx, &a).await.unwrap();
+        assert!(
+            matches!(
+                coordinator
+                    .operation_status(&ctx, &session, &b.operation_id)
+                    .await
+                    .unwrap(),
+                OperationStatus::Conflict {
+                    current_generation: 2
+                }
+            ),
+            "E19_ACK_A_CANNOT_ERASE_PENDING_B"
+        );
+        let conn = db.conn().unwrap();
+        let durable: (String,i64) = conn.query_row("SELECT soap_note,(SELECT generation FROM recording_field_mutations WHERE recording_id=recordings.id AND field='soap_note') FROM recordings WHERE id=?1", [rid.clone()], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(durable, ("SYNTHETIC_HTTP_MOBILE".into(), 2));
+        let body: String = conn
+            .query_row(
+                "SELECT body FROM recording_generated_drafts WHERE recording_id=?1",
+                [&rid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(body, "SYNTHETIC_COMPLETE_GENERATED_BODY");
+        let receipts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM recording_edit_receipts WHERE recording_id=?1",
+                [&rid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipts, 1, "E19_REPLAY_MUST_NOT_DUPLICATE_DURABLE_RECEIPT");
+        let cipher: String = conn
+            .query_row("PRAGMA cipher_version", [], |r| r.get(0))
+            .unwrap();
+        assert!(!cipher.is_empty());
+        drop(conn);
+        assert_ne!(
+            &std::fs::read(db_path).unwrap()[..16],
+            b"SQLite format 3\0",
+            "E19_HTTP_STORE_MUST_REMAIN_ENCRYPTED"
         );
     }
 
@@ -1779,6 +2077,119 @@ mod audio_roundtrip_tests {
             "stored audio must be encrypted at rest"
         );
         assert_ne!(on_disk, plaintext, "ciphertext must differ from plaintext");
+
+        // Phase D (Stage02 B1a ServerPut): the durable evidence state must
+        // exist and be FINALIZED with full-AEAD evidence recorded against
+        // the uploaded bytes — the row binding and the evidence landed
+        // atomically through the same guarded publication. Also: the 409
+        // retry in Phase B must NOT have leaked a pending reservation.
+        {
+            use medical_db::audio_artifacts::{
+                AudioArtifactsRepo, AudioLifecycle, AudioObligation, AudioPlacement,
+                EvidenceCategory, VerifiedAeadEvidence,
+            };
+            let conn = app.db.conn().expect("conn");
+            let rec = Uuid::parse_str(&id).expect("seed id is a uuid");
+            let state = AudioArtifactsRepo::state(&conn, &rec)
+                .expect("artifact state query")
+                .expect("server PUT must leave finalized evidence state");
+            assert_eq!(state.obligation, AudioObligation::Required);
+            assert_eq!(state.placement, AudioPlacement::RequiredHere);
+            assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+            assert_eq!(state.evidence_category, EvidenceCategory::ServerPut);
+            let sha = state
+                .ciphertext_sha256
+                .as_ref()
+                .expect("finalized state carries ciphertext sha256");
+            let expected = VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&on_disk)
+                .ciphertext_sha256;
+            let expected_hex = expected
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            assert_eq!(
+                sha, &expected_hex,
+                "recorded evidence must hash the actual on-disk ciphertext"
+            );
+            assert_eq!(
+                state.ciphertext_len,
+                Some(on_disk.len() as u64),
+                "recorded length must match the on-disk ciphertext"
+            );
+            assert!(
+                AudioArtifactsRepo::pending_reservations(&conn)
+                    .expect("pending reservations query")
+                    .is_empty(),
+                "no pending reservation may survive the PUT/409 sequence"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mobile_create_then_audio_put_finalizes_and_drains_reservation() {
+        // Stage02 B1a end-to-end: mobile POST /v1/recordings leaves a
+        // pending `mobile_receive` reservation; uploading the audio via
+        // the shared content PUT must FINALIZE verified evidence AND drain
+        // that marker — while OTHER recordings' pending markers survive.
+        let app = test_app().await;
+
+        // Our row via the real mobile create handler.
+        let (status, body) = req(
+            &app,
+            "POST",
+            "/v1/recordings",
+            authed(&app),
+            Some(json!({"filename": "mobile-consult.wav", "duration_seconds": 12.0})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "create: {body}");
+        let id = body["id"].as_str().expect("id").to_string();
+
+        // A second row that never uploads — its marker must SURVIVE the PUT.
+        let (status, body) = req(
+            &app,
+            "POST",
+            "/v1/recordings",
+            authed(&app),
+            Some(json!({"filename": "never-uploads.wav"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "second create: {body}");
+        let other_id = body["id"].as_str().expect("id").to_string();
+
+        {
+            let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xCFu8; 32]);
+            let (status, _) = req_raw(
+                &app,
+                "PUT",
+                &format!("/v1/content/audio/{id}"),
+                &app.token,
+                b"RIFF....WAVEfmt mobile-bytes".to_vec(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "audio PUT must create");
+        }
+
+        use medical_db::audio_artifacts::{AudioArtifactsRepo, AudioLifecycle, EvidenceCategory};
+        let conn = app.db.conn().expect("conn");
+        let rec = uuid::Uuid::parse_str(&id).expect("id uuid");
+        let state = AudioArtifactsRepo::state(&conn, &rec)
+            .expect("state query")
+            .expect("PUT must leave evidence state");
+        assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+        assert_eq!(state.evidence_category, EvidenceCategory::ServerPut);
+
+        let pending = AudioArtifactsRepo::pending_reservations(&conn).expect("pending");
+        assert!(
+            !pending.iter().any(|r| r.recording_id == rec),
+            "the uploaded recording's mobile_receive marker must be drained"
+        );
+        assert!(
+            pending
+                .iter()
+                .any(|r| r.recording_id == uuid::Uuid::parse_str(&other_id).unwrap()),
+            "the never-uploaded recording's marker must survive"
+        );
     }
 
     #[tokio::test]

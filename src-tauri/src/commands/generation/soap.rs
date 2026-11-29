@@ -4,26 +4,33 @@ use std::sync::Arc;
 
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::PatientContext;
+use medical_db::content_identity::ContentField;
 use medical_processing::soap_generator::{self, SoapPromptConfig};
 use tracing::{debug, error, info, instrument};
 use uuid::Uuid;
 
+use crate::edit_coordinator::RetryReservation;
 use crate::state::AppState;
 
 use super::super::specialty::resolve_specialty_prompt;
+use super::e2_publish::{ProducerPublishOutcome, capture_start_snapshot};
 use super::helpers::{
-    acquire_generation_lock, build_completion_request, ensure_nonempty_output,
+    GenerationSettings, acquire_generation_lock, build_completion_request, ensure_nonempty_output,
     ensure_prompt_within_cap, load_recording_and_settings, patient_context_is_empty,
-    require_transcript, resolve_provider, resolve_soap_template, run_generation_command,
-    stream_with_events, validate_patient_context,
+    require_transcript, resolve_provider, resolve_soap_template, stream_with_events,
+    validate_patient_context,
 };
+use super::{GenerationProgress, MAX_CONTEXT_CHARS};
 
 use medical_processing::specialty::DocType as PackDocType;
 
 /// Generate a SOAP note from a recording's transcript.
 ///
 /// Emits `generation-progress` events with `type: "soap"` and statuses
-/// `"started"` / `"completed"` / `"failed"`.
+/// `"started"` / `"completed"` / `"failed"` / `"draft_retained"` /
+/// `"preservation_failed"`. Returns the TYPED outcome (W1): no caller
+/// receives a bare `Ok(String)` for a non-applied result, and the
+/// frontend must not show a success toast/chime for non-applied output.
 #[tauri::command]
 pub async fn generate_soap(
     app: tauri::AppHandle,
@@ -32,38 +39,62 @@ pub async fn generate_soap(
     template: Option<String>,
     context: Option<String>,
     patient_context: Option<PatientContext>,
-) -> AppResult<String> {
+) -> AppResult<super::GenerationOutcome> {
     // One generation per recording at a time — the pipeline and the
     // Generate/Record tabs go through different UI stores, so the backend
     // enforces it. RAII guard releases on every exit path.
     let _generation_lock = acquire_generation_lock(&state, &recording_id)?;
 
-    // Reject a malformed structured context up front (the freeform-context
-    // size cap runs inside run_generation_command, before "started").
+    // Reject a malformed structured context up front.
     if let Some(ref pc) = patient_context {
         validate_patient_context(pc)?;
     }
 
-    let inner = generate_soap_inner(
+    // Context size check (moved from run_generation_command — the inner
+    // function handles all progress events now).
+    if let Some(ref ctx) = context
+        && ctx.len() > MAX_CONTEXT_CHARS
+    {
+        return Err(AppError::InvalidInput(format!(
+            "Context too large: {} chars, limit is {}",
+            ctx.len(),
+            MAX_CONTEXT_CHARS
+        )));
+    }
+
+    // Stage17 E2: the inner function emits ALL progress events (started,
+    // completed, draft_retained, preservation_failed, failed) so it can
+    // emit the truthful status for DraftRetained/PreservationFailed without
+    // the outer wrapper emitting a misleading "completed".
+    generate_soap_inner(
         &state,
         Some(&app),
         &recording_id,
         template.as_deref(),
         context.as_deref(),
         patient_context.as_ref(),
-    );
-    run_generation_command(&app, &recording_id, "soap", context.as_deref(), inner).await
+    )
+    .await
 }
 
 #[instrument(skip(state, app, context, patient_context), fields(recording_id = %recording_id))]
-async fn generate_soap_inner(
+pub(crate) async fn generate_soap_inner(
     state: &AppState,
     app: Option<&tauri::AppHandle>,
     recording_id: &str,
     template: Option<&str>,
     context: Option<&str>,
     patient_context: Option<&PatientContext>,
-) -> AppResult<String> {
+) -> AppResult<super::GenerationOutcome> {
+    // C2: reserve a bounded retry-capacity slot BEFORE any inference. A
+    // full pool refuses the new producer start cleanly here — never an
+    // eviction of an unpersisted draft later. The reservation is MOVED into
+    // the backend publish task so caller cancellation cannot release it.
+    let retry_reservation = state
+        .edit_coordinator
+        .reserve_retry_capacity()
+        .map_err(AppError::Other)?;
+
     let (recording, settings, config) =
         load_recording_and_settings(&state.db, recording_id).await?;
 
@@ -74,24 +105,105 @@ async fn generate_soap_inner(
     // that arrived via sync).
     ensure_prompt_within_cap(settings.custom_soap_prompt.as_deref(), "SOAP")?;
 
+    // ── Stage17 E2: emit started progress event ────────────────────
+    if let Some(handle) = app {
+        use tauri::Emitter;
+        let _ = handle.emit(
+            "generation-progress",
+            GenerationProgress {
+                doc_type: "soap".into(),
+                status: crate::job_stages::STATUS_STARTED.into(),
+                recording_id: recording_id.to_string(),
+                progress: None,
+            },
+        );
+    }
+
+    // W3: every error path AFTER `started` emits a truthful `failed`
+    // progress event so the frontend job lifecycle is never left hanging.
+    let result = generate_soap_after_started(
+        state,
+        app,
+        &recording,
+        settings,
+        &config,
+        recording_id,
+        template,
+        context,
+        patient_context,
+        retry_reservation,
+    )
+    .await;
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            if let Some(handle) = app {
+                use tauri::Emitter;
+                let _ = handle.emit(
+                    "generation-progress",
+                    GenerationProgress {
+                        doc_type: "soap".into(),
+                        status: crate::commands::generation::format_progress_error(&err),
+                        recording_id: recording_id.to_string(),
+                        progress: None,
+                    },
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
+/// The SOAP generation body, run after the `started` event: preflight,
+/// coherent capture, inference, post-processing, CAS publish.
+#[allow(clippy::too_many_arguments)]
+async fn generate_soap_after_started(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
+    recording: &medical_core::types::recording::Recording,
+    settings: GenerationSettings,
+    config: &medical_core::types::settings::AppConfig,
+    recording_id: &str,
+    template: Option<&str>,
+    context: Option<&str>,
+    patient_context: Option<&PatientContext>,
+    reservation: RetryReservation,
+) -> AppResult<super::GenerationOutcome> {
     // Pre-flight: probe the remote AI endpoint before doing any work.
     // Skipped for loopback hosts; returns EndpointOffline on failure
     // without ever invoking the provider.
     medical_core::preflight::preflight_for_command(
         medical_core::preflight::CommandKind::GenerateSoap,
-        &config,
+        config,
     )
     .await?;
 
     let provider = resolve_provider(state, &settings.ai_provider).await?;
 
-    let transcript = require_transcript(&recording)?;
+    // ── Stage17 R3 (C1): COHERENT start capture at real execution start.
+    // One read returns the Active Recording contents AND all identity
+    // generations together; prompts are built strictly from THIS snapshot
+    // so a clinician edit during the awaited preflight/provider work can
+    // never feed stale text to inference while newer identities certify it.
+    let model_name = settings.model.clone();
+    let soap_start = capture_start_snapshot(
+        &state.db,
+        &recording.id,
+        ContentField::SoapNote,
+        &[ContentField::Transcript],
+        provider.name(),
+        &model_name,
+        "soap",
+    )?;
+    // C1: the transcript that feeds inference comes from the coherent
+    // capture — never the earlier load.
+    let transcript = require_transcript(&soap_start.recording_snapshot)?;
 
     // Explicit template wins; otherwise the stored preference from
     // AppConfig. Resolved here so every caller path (pipeline, Generate
     // tab, Regenerate) honors the stored setting — previously a call with
     // no template silently used FollowUp.
-    let soap_template = resolve_soap_template(template, &config);
+    let soap_template = resolve_soap_template(template, config);
 
     info!(
         provider = %provider.name(),
@@ -102,9 +214,6 @@ async fn generate_soap_inner(
         patient_context_present = patient_context.is_some(),
         "Generating SOAP note"
     );
-
-    // Build prompts with full config
-    let model_name = settings.model.clone();
 
     // Select BC MSP ICD-9 candidates relevant to this visit. Only
     // computed for ICD-9 / both modes; empty for ICD-10-only. The
@@ -130,7 +239,7 @@ async fn generate_soap_inner(
         template: soap_template,
         icd_version: settings.icd_version,
         custom_prompt: settings.custom_soap_prompt,
-        specialty_prompt: resolve_specialty_prompt(state, &config, PackDocType::Soap).await?,
+        specialty_prompt: resolve_specialty_prompt(state, config, PackDocType::Soap).await?,
         icd9_candidates,
     };
 
@@ -147,7 +256,7 @@ async fn generate_soap_inner(
     let request = build_completion_request(
         system_prompt,
         user_prompt,
-        settings.model,
+        settings.model.clone(),
         settings.temperature,
         None,
     );
@@ -268,59 +377,92 @@ async fn generate_soap_inner(
         metadata_patch.push(("generation_stats".to_string(), stats.clone()));
     }
 
-    // Targeted producer persist (blocking thread): the recording snapshot
-    // is stale by however long the LLM ran — a whole-row update would
-    // revert any column the editor saved meanwhile. Only soap_note plus
-    // the metadata patch are written; updated_at still bumps.
-    {
-        let db = Arc::clone(&state.db);
-        let persist_id = recording.id;
-        let persist_soap = soap_text.clone();
-        tokio::task::spawn_blocking(move || -> AppResult<()> {
-            let conn = db.conn()?;
-            medical_db::recordings::RecordingsRepo::persist_producer_update(
-                &conn,
-                &persist_id,
-                &medical_db::recordings::ProducerPersist {
-                    soap_note: Some(persist_soap),
-                    metadata_patch,
-                    ..Default::default()
-                },
-            )?;
-            Ok(())
-        })
-        .await
-        .map_err(crate::commands::join_err)??;
+    // ── Stage17 R3 (C5): CAS publish with the unified bound payload ────
+    // The bound payload carries the patch AND the freshness digests so the
+    // in-transaction provenance row is written atomically on Applied (and
+    // on a later explicit draft apply).
+    let input_digest = super::freshness::soap_input_digest(
+        &soap_start.recording_snapshot,
+        config,
+        template,
+        context,
+        patient_context,
+    );
+    let output_digest = super::freshness::digest_str(soap_text.trim());
+    let bound_metadata_json = serde_json::to_string(&serde_json::json!({
+        "metadata_patch": serde_json::to_value(&metadata_patch).unwrap_or(serde_json::json!([])),
+        "input_digest": input_digest,
+        "output_digest": output_digest,
+    }))
+    .unwrap_or_else(|_| "{}".into());
+
+    // C1/C2: coordinator-owned publish task (rendezvous → admission →
+    // CAS → retry-memory conversion). Dropping this future (pipeline
+    // cancellation) never orphans the output.
+    let outcome = super::helpers::run_producer_publish(
+        state,
+        app,
+        soap_start.clone(),
+        soap_text.clone(),
+        bound_metadata_json.clone(),
+        metadata_patch,
+        Vec::new(), // metadata_remove — none for SOAP
+        reservation,
+    )
+    .await;
+
+    match outcome {
+        ProducerPublishOutcome::Applied { .. } => {
+            finalize_training_generation(
+                &state.db,
+                capture_generation_id,
+                recording_uuid,
+                &soap_text,
+            )
+            .await;
+
+            if let Some(handle) = app {
+                super::emit_outcome_progress(
+                    handle,
+                    "soap",
+                    recording_id,
+                    &super::GenerationOutcome::applied(soap_text.clone()),
+                );
+            }
+
+            Ok(super::GenerationOutcome::applied(soap_text))
+        }
+
+        ProducerPublishOutcome::DraftRetained {
+            draft_id,
+            conflict_reason,
+            ..
+        } => {
+            // Output was not applied — conflict with clinician edits.
+            // Do NOT finalize training or write provenance.
+            let outcome =
+                super::GenerationOutcome::draft_retained(soap_text, draft_id, conflict_reason);
+            if let Some(handle) = app {
+                super::emit_outcome_progress(handle, "soap", recording_id, &outcome);
+            }
+            Ok(outcome)
+        }
+
+        ProducerPublishOutcome::PreservationFailed {
+            job_id,
+            conflict_reason,
+            ..
+        } => {
+            // The coordinator-owned task already stored the draft in
+            // bounded retry memory (result surfaced, never ignored).
+            let outcome =
+                super::GenerationOutcome::preservation_failed(soap_text, job_id, conflict_reason);
+            if let Some(handle) = app {
+                super::emit_outcome_progress(handle, "soap", recording_id, &outcome);
+            }
+            Ok(outcome)
+        }
     }
-
-    finalize_training_generation(&state.db, capture_generation_id, recording_uuid, &soap_text)
-        .await;
-
-    // Freshness provenance: Rust-owned effective-input digest, persisted
-    // atomically with this output (inside the generation lock). Best-effort
-    // — a failure leaves soap freshness `unknown`, never breaks generation.
-    {
-        let input_digest = super::freshness::soap_input_digest(
-            &recording,
-            &config,
-            template,
-            context,
-            patient_context,
-        );
-        super::helpers::persist_provenance(
-            state,
-            recording.id,
-            "soap",
-            provider.name().to_string(),
-            model_name,
-            input_digest,
-            soap_text.clone(),
-            None, // transcript-based: no SOAP source binding
-        )
-        .await;
-    }
-
-    Ok(soap_text)
 }
 
 /// Record the draft generation into the `generations` table (training
@@ -499,6 +641,9 @@ pub(crate) async fn generate_soap_inner_for_test_with(
     recording_id: &str,
     inputs: &super::freshness::CurrentDocInputs,
 ) -> AppResult<String> {
+    // The freshness suites exercise the write path and consume the text;
+    // map the typed outcome back to the generated text (an applied or
+    // retained draft both produced that text).
     generate_soap_inner(
         state,
         None,
@@ -508,6 +653,7 @@ pub(crate) async fn generate_soap_inner_for_test_with(
         inputs.patient_context.as_ref(),
     )
     .await
+    .map(|outcome| outcome.text)
 }
 
 #[cfg(test)]
@@ -572,7 +718,8 @@ mod stats_tests {
 
         let soap = generate_soap_inner(&state, None, &recording_id, None, None, None)
             .await
-            .expect("generation with mock provider succeeds");
+            .expect("generation with mock provider succeeds")
+            .text;
         assert!(!soap.is_empty());
 
         let uuid = Uuid::parse_str(&recording_id).expect("valid uuid");
@@ -619,7 +766,8 @@ mod stats_tests {
 
         let soap = generate_soap_inner(&state, None, &recording_id, None, None, None)
             .await
-            .expect("generation with mock provider succeeds");
+            .expect("generation with mock provider succeeds")
+            .text;
 
         // Returned text: no code lines, clinical content intact, and the
         // hyphen-separated description is not stranded as an orphan bullet.
@@ -684,7 +832,8 @@ mod stats_tests {
 
         let soap = generate_soap_inner(&state, None, &recording_id, None, None, None)
             .await
-            .expect("generation with mock provider succeeds");
+            .expect("generation with mock provider succeeds")
+            .text;
         assert!(soap.contains("Headache for 3 days."));
 
         let uuid = Uuid::parse_str(&recording_id).expect("valid uuid");
@@ -829,7 +978,7 @@ mod postprocess_rejection_tests {
         };
 
         // First generation WITH context — metadata records both inputs.
-        generate_soap_inner(
+        let _first = generate_soap_inner(
             &state,
             None,
             &recording_id,
@@ -851,7 +1000,7 @@ mod postprocess_rejection_tests {
 
         // Regeneration WITHOUT them — the stale values must be cleared to
         // null, not silently retained.
-        generate_soap_inner(&state, None, &recording_id, None, None, None)
+        let _second = generate_soap_inner(&state, None, &recording_id, None, None, None)
             .await
             .expect("second generation succeeds");
         let rec = loaded_recording(&state, &recording_id).await;
@@ -967,7 +1116,7 @@ mod specialty_flow_tests {
         )
         .await;
 
-        generate_soap_inner(&state, None, &recording_id, None, None, None)
+        let _out = generate_soap_inner(&state, None, &recording_id, None, None, None)
             .await
             .expect("generation with mock provider succeeds");
 
@@ -1005,7 +1154,7 @@ mod specialty_flow_tests {
         )
         .await;
 
-        generate_soap_inner(&state, None, &recording_id, None, None, None)
+        let _out = generate_soap_inner(&state, None, &recording_id, None, None, None)
             .await
             .expect("generation with mock provider succeeds");
 
@@ -1036,7 +1185,7 @@ mod specialty_flow_tests {
             build_test_state_with_provider(config, "Patient reports low mood.", provider.clone())
                 .await;
 
-        generate_soap_inner(&state, None, &recording_id, None, None, None)
+        let _out = generate_soap_inner(&state, None, &recording_id, None, None, None)
             .await
             .expect("generation with mock provider succeeds");
 

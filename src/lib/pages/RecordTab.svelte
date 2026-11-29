@@ -3,6 +3,7 @@
   import { settings } from '../stores/settings.svelte';
   import { pipeline } from '../stores/pipeline.svelte';
   import { recordings } from '../stores/recordings.svelte';
+  import { generatedDrafts } from '../stores/generatedDrafts.svelte';
   import { importAudioFile, getRecording } from '../api/recordings';
   import type { Recording } from '../types';
   import { checkRecordingAudioLevels } from '../api/audio';
@@ -429,6 +430,19 @@
     pipeline.retry(pipelineRecordingId, buildPipelineContext(), undefined, buildPatientContext(medicationsText, allergiesText, conditionsText));
   }
 
+  // W1 (R6): a preservation_failed "Retry Save Draft" persists the held
+  // output WITHOUT re-running inference/full pipeline. It routes to the same
+  // retry-preserve command the drafts banner uses, for the draft matching the
+  // pipeline's recording.
+  async function handleRetrySave() {
+    const rid = pipelineRecordingId;
+    if (!rid) {
+      toasts.error('No unsaved pipeline recording is available. Nothing was saved.');
+      return;
+    }
+    await generatedDrafts.retrySaveRecording(rid);
+  }
+
   // Regenerate the SOAP note using the current Patient Context, without
   // re-running transcription. Reuses the stored transcript; overwrites the
   // existing SOAP note. Lets the clinician update patient context after the
@@ -442,17 +456,29 @@
     try {
       const ctx = buildPipelineContext();
       const pc = buildPatientContext(medicationsText, allergiesText, conditionsText);
-      await generateSoap(rid, undefined, ctx, pc);
-      // Re-fetch so soapNoteText (and the editor) reflect the new note.
-      const rec = await getRecording(rid);
-      soapNoteText = rec?.soap_note ?? null;
-      pipelineMetadata = rec?.metadata ?? null;
-      pipelineTokensPerSecond = rec ? latestTokensPerSecond(rec.metadata) : null;
+      const outcome = await generateSoap(rid, undefined, ctx, pc);
       await recordings.load();
       generation.finish();
-      toasts.success('SOAP note generated');
-      if (settings.state.soap_notification_sound) {
-        playSoapCompleteChime();
+      // W1 (R4): truthful outcome — success toast and chime ONLY for an
+      // applied note. A retained draft / preservation failure must never
+      // claim success or fire the completion chime.
+      if (outcome.outcome === 'applied') {
+        const rec = await getRecording(rid);
+        soapNoteText = rec?.soap_note ?? null;
+        pipelineMetadata = rec?.metadata ?? null;
+        pipelineTokensPerSecond = rec ? latestTokensPerSecond(rec.metadata) : null;
+        toasts.success('SOAP note generated');
+        if (settings.state.soap_notification_sound) {
+          playSoapCompleteChime();
+        }
+      } else if (outcome.outcome === 'draft_retained') {
+        toasts.error(
+          'Your edits were kept — the generated note was not applied and was saved as an encrypted draft for review.',
+        );
+      } else {
+        toasts.error(
+          'The generated note could not be saved and is held in this session — use Retry Save Draft to keep it.',
+        );
       }
     } catch (e) {
       if (e instanceof OfflineCancelled) {
@@ -629,6 +655,7 @@
           {regenerating}
           onCancel={handleCancelPipeline}
           onRetry={handleRetry}
+          onRetrySave={handleRetrySave}
           onCopySoap={handleCopySoap}
           onSpeedRead={handleSpeedRead}
           onRegenerate={handleRegenerateSoap}
@@ -734,5 +761,25 @@
     justify-content: center;
     padding: 32px;
     overflow: auto;
+  }
+
+  @media (max-width: 700px) {
+    .record-body {
+      flex-direction: column;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+
+    .record-main {
+      min-width: 0;
+      width: 100%;
+      flex: 1 0 auto;
+      padding: 16px;
+      overflow: visible;
+    }
+
+    .record-body > :global(.resize-handle) {
+      display: none;
+    }
   }
 </style>

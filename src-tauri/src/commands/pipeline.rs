@@ -12,6 +12,7 @@ use medical_core::error::{AppError, AppResult};
 use medical_core::types::PatientContext;
 use medical_db::recordings::RecordingsRepo;
 
+use crate::commands::transcription::TranscriptionOutcomeKind;
 use crate::job_stages;
 use crate::state::AppState;
 
@@ -24,6 +25,24 @@ pub(crate) struct PipelineProgress {
     pub(crate) recording_id: String,
     pub(crate) stage: String,
     pub(crate) error: Option<String>,
+}
+
+/// Typed pipeline result crossing Rust → IPC → TypeScript (W1): the
+/// outcome is `applied` only when the final stage auto-applied cleanly.
+/// `draft_retained` / `preservation_failed` carry the draft/job ids so
+/// the UI can offer review/retry — never a bare text "success".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PipelineResult {
+    pub outcome: String,
+    pub stage: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_reason: Option<String>,
 }
 
 /// Run the full transcribe → SOAP pipeline for a recording.
@@ -40,7 +59,7 @@ pub async fn process_recording(
     context: Option<String>,
     template: Option<String>,
     patient_context: Option<PatientContext>,
-) -> AppResult<String> {
+) -> AppResult<PipelineResult> {
     info!(
         has_context = context.is_some(),
         has_patient_context = patient_context.is_some(),
@@ -117,13 +136,49 @@ pub async fn process_recording(
     )
     .await;
 
-    if let Err(e) = transcript_result {
-        let msg = e.to_string();
-        error!(error = %msg, "Pipeline failed at transcription stage");
-        emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
-        // Return the original typed error so the frontend receives a
-        // structured {kind, message} payload instead of a plain string.
-        return Err(e);
+    match transcript_result {
+        Err(e) => {
+            let msg = e.to_string();
+            error!(error = %msg, "Pipeline failed at transcription stage");
+            emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
+            // Return the original typed error so the frontend receives a
+            // structured {kind, message} payload instead of a plain string.
+            return Err(e);
+        }
+        Ok(result) => {
+            match result.outcome_kind {
+                TranscriptionOutcomeKind::DraftRetained => {
+                    info!("Pipeline stage 1: draft retained (conflict during transcription)");
+                    emit_progress(&app, &rid, job_stages::DRAFT_RETAINED, None);
+                    // Truthful typed outcome — do NOT proceed to Stage 2
+                    // against ambiguous/unapplied transcript state.
+                    return Ok(PipelineResult {
+                        outcome: "draft_retained".into(),
+                        stage: job_stages::TRANSCRIBING.into(),
+                        text: result.text,
+                        draft_id: result.draft_id.map(|id| id.to_string()),
+                        job_id: None,
+                        conflict_reason: result.conflict_reason,
+                    });
+                }
+                TranscriptionOutcomeKind::PreservationFailed => {
+                    info!("Pipeline stage 1: preservation failed (draft not persisted)");
+                    emit_progress(&app, &rid, job_stages::PRESERVATION_FAILED, None);
+                    // Truthful typed outcome — do NOT proceed to Stage 2.
+                    return Ok(PipelineResult {
+                        outcome: "preservation_failed".into(),
+                        stage: job_stages::TRANSCRIBING.into(),
+                        text: result.text,
+                        draft_id: None,
+                        job_id: result.job_id.map(|id| id.to_string()),
+                        conflict_reason: result.conflict_reason,
+                    });
+                }
+                TranscriptionOutcomeKind::Applied => {
+                    // Proceed to Stage 2 below.
+                }
+            }
+        }
     }
 
     info!("Pipeline stage 1 complete: transcription succeeded");
@@ -163,26 +218,52 @@ pub async fn process_recording(
     };
 
     match soap_result {
-        Ok(soap_text) => {
+        Ok(outcome) => {
             // Fetch the recording name for the notification
             let display_name = get_recording_display_name(&state, &recording_id).await;
-            emit_progress(&app, &rid, job_stages::COMPLETED, None);
+            let final_result = PipelineResult {
+                outcome: outcome.outcome.clone(),
+                stage: job_stages::GENERATING_SOAP.into(),
+                text: outcome.text.clone(),
+                draft_id: outcome.draft_id.clone(),
+                job_id: outcome.job_id.clone(),
+                conflict_reason: outcome.conflict_reason.clone(),
+            };
+            if outcome.is_applied() {
+                emit_progress(&app, &rid, job_stages::COMPLETED, None);
 
-            info!(
-                soap_len = soap_text.len(),
-                "Pipeline complete: transcription + SOAP generation succeeded"
-            );
+                info!(
+                    soap_len = outcome.text.len(),
+                    "Pipeline complete: transcription + SOAP generation succeeded"
+                );
 
-            // Emit a dedicated notification event for the toast
-            let _ = app.emit(
-                "pipeline-complete",
-                serde_json::json!({
-                    "recording_id": rid,
-                    "display_name": display_name,
-                }),
-            );
+                // Emit a dedicated notification event for the toast — ONLY
+                // for an applied outcome (W1: a retained draft or a
+                // preservation failure must never fire the success toast
+                // or the completion chime).
+                let _ = app.emit(
+                    "pipeline-complete",
+                    serde_json::json!({
+                        "recording_id": rid,
+                        "display_name": display_name,
+                    }),
+                );
+            } else {
+                // W1: truthful terminal stage for non-applied outcomes —
+                // no COMPLETED, no pipeline-complete event.
+                let stage = if outcome.outcome == "draft_retained" {
+                    job_stages::DRAFT_RETAINED
+                } else {
+                    job_stages::PRESERVATION_FAILED
+                };
+                info!(
+                    outcome = %outcome.outcome,
+                    "Pipeline stopped: SOAP output was not applied (conflict draft retained                      or preservation failure — surfaced for review/retry)"
+                );
+                emit_progress(&app, &rid, stage, None);
+            }
 
-            Ok(soap_text)
+            Ok(final_result)
         }
         Err(e) => {
             let msg = e.to_string();

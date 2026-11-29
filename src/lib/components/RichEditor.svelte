@@ -14,12 +14,14 @@
     value?: string;
     placeholder?: string;
     readonly?: boolean;
-    onChange?: (v: string) => void;
+    onChange?: (v: string) => boolean | void;
   }
 
   const { value = '', placeholder = '', readonly = false, onChange = () => {} }: Props = $props();
 
   let editorEl: HTMLDivElement;
+  // Last synchronously admitted markdown, independent of prop/render timing.
+  let acceptedValue = '';
   // `editor` is $state so the reassignment in onMount flows to child components
   // (Toolbar) that consume it as a reactive prop.
   let editor = $state<Editor | null>(null);
@@ -38,6 +40,7 @@
   };
 
   onMount(() => {
+    acceptedValue = value;
     editor = new Editor({
       element: editorEl,
       extensions: [
@@ -73,7 +76,10 @@
         const raw = (editor.storage as { markdown?: { getMarkdown: () => string } })
           .markdown?.getMarkdown() ?? editor.getText();
         const md = raw.replace(/(?<=\S)\\\n/g, '\n');
-        onChange(md);
+        // Restore synchronously on explicit refusal (including programmatic
+        // toolbar/find/spelling transactions that raced the readonly effect).
+        if (readonly || onChange(md) === false) editor.commands.setContent(acceptedValue, false);
+        else acceptedValue = md;
       },
     });
     editorEl.addEventListener('keydown', onKeyDown);
@@ -99,6 +105,7 @@
     // into setContent — resetting the cursor mid-typing.
     const current = raw.replace(/(?<=\S)\\\n/g, '\n');
     if (value !== current) {
+      acceptedValue = value;
       editor.commands.setContent(value, false);
     }
   });
@@ -106,7 +113,11 @@
   // React to readonly toggle.
   $effect(() => {
     if (!editor) return;
-    editor.setEditable(!readonly);
+    // Tiptap 2 emits a synthetic update by default, even without a document
+    // change. Editability is not user input: do not re-enter onChange (or
+    // capture its parent-store reads in this effect). Content transactions,
+    // including toolbar/find/spelling edits, still use the normal onUpdate.
+    editor.setEditable(!readonly, false);
   });
 </script>
 

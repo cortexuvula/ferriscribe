@@ -1,17 +1,18 @@
 //! `generate_synopsis` Tauri command — produces a brief synopsis from a recording's SOAP note.
 
-use medical_core::error::AppResult;
+use medical_core::error::{AppError, AppResult};
+use medical_db::content_identity::ContentField;
 use medical_processing::document_generator;
 use tracing::debug;
 
 use crate::state::AppState;
 
 use super::super::specialty::resolve_specialty_prompt;
+use super::e2_publish::{ProducerPublishOutcome, capture_start_snapshot};
 use super::helpers::{
     acquire_generation_lock, build_completion_request, ensure_nonempty_output,
-    ensure_prompt_within_cap, fresh_stats_patch, load_recording_and_settings,
-    persist_producer_patch, require_soap_note, resolve_provider, run_generation_command,
-    stream_with_events,
+    ensure_prompt_within_cap, fresh_stats_patch, load_recording_and_settings, require_soap_note,
+    resolve_provider, run_generation_command, stream_with_events,
 };
 
 use medical_processing::specialty::DocType as PackDocType;
@@ -25,7 +26,7 @@ pub async fn generate_synopsis(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     recording_id: String,
-) -> AppResult<String> {
+) -> AppResult<super::GenerationOutcome> {
     // One generation per recording at a time (see acquire_generation_lock).
     let _generation_lock = acquire_generation_lock(&state, &recording_id)?;
 
@@ -42,12 +43,20 @@ pub async fn generate_synopsis(
     .await
 }
 
-async fn generate_synopsis_inner(
+pub(crate) async fn generate_synopsis_inner(
     state: &AppState,
     app: Option<&tauri::AppHandle>,
     recording_id: &str,
-) -> AppResult<String> {
-    let (mut recording, settings, config) =
+) -> AppResult<super::GenerationOutcome> {
+    // C2: reserve a bounded retry-capacity slot BEFORE any inference. A
+    // full pool refuses the new producer start cleanly here — never an
+    // eviction of an unpersisted draft later.
+    let retry_reservation = state
+        .edit_coordinator
+        .reserve_retry_capacity()
+        .map_err(AppError::Other)?;
+
+    let (recording, settings, config) =
         load_recording_and_settings(&state.db, recording_id).await?;
 
     // Same generation-time cap every custom prompt gets — covers configs
@@ -65,7 +74,23 @@ async fn generate_synopsis_inner(
 
     let provider = resolve_provider(state, &settings.ai_provider).await?;
 
-    let soap_note = require_soap_note(&recording)?;
+    // ── Stage17 E2: capture pre-inference identity snapshot ────────
+    let model_name = settings.model.clone();
+    let synopsis_start = capture_start_snapshot(
+        &state.db,
+        &recording.id,
+        ContentField::Synopsis,
+        &[ContentField::SoapNote],
+        &settings.ai_provider,
+        &model_name,
+        "synopsis",
+    )?;
+
+    // C1: prompts/stats read the COHERENT captured snapshot — never the
+    // earlier load.
+    let mut captured = synopsis_start.recording_snapshot.clone();
+
+    let soap_note = require_soap_note(&synopsis_start.recording_snapshot)?;
 
     let (system_prompt, user_prompt) = document_generator::build_synopsis_prompt(
         soap_note,
@@ -82,7 +107,6 @@ async fn generate_synopsis_inner(
         recording_id,
     );
 
-    let model_name = settings.model.clone();
     let request = build_completion_request(
         system_prompt,
         user_prompt,
@@ -104,7 +128,7 @@ async fn generate_synopsis_inner(
     // stats. A whole-row update on the stale snapshot would revert
     // concurrent column writes (editor saves, another generator's output).
     medical_core::types::recording::record_completion_stat(
-        &mut recording.metadata,
+        &mut captured.metadata,
         "synopsis",
         provider.name(),
         &model_name,
@@ -115,19 +139,62 @@ async fn generate_synopsis_inner(
         "synopsis".to_string(),
         serde_json::Value::String(synopsis_text.clone()),
     )];
-    metadata_patch.extend(fresh_stats_patch(&recording, "synopsis"));
+    metadata_patch.extend(fresh_stats_patch(&captured, "synopsis"));
 
-    persist_producer_patch(
+    // ── Stage17 E2: CAS publish-or-create-draft ────────────────────
+    // C5: freshness digests ride the bound payload for the in-transaction
+    // provenance write. Synopsis's effective input is the SOAP note it
+    // summarizes (captured coherently above).
+    let soap_digest = super::freshness::text_digest(Some(soap_note)).unwrap_or_default();
+    let output_digest = super::freshness::digest_str(synopsis_text.trim());
+    let bound_metadata_json = serde_json::to_string(&serde_json::json!({
+        "metadata_patch": serde_json::to_value(&metadata_patch).unwrap_or(serde_json::json!([])),
+        "input_digest": soap_digest,
+        "output_digest": output_digest,
+        "source_digest": soap_digest,
+    }))
+    .unwrap_or_else(|_| "{}".into());
+
+    // C1/C2: coordinator-owned publish (rendezvous → shared admission →
+    // CAS → retry-memory conversion); dropping this future never orphans
+    // the output.
+    let cas_outcome = super::helpers::run_producer_publish(
         state,
-        recording.id,
-        medical_db::recordings::ProducerPersist {
-            metadata_patch,
-            ..Default::default()
-        },
+        app,
+        synopsis_start.clone(),
+        synopsis_text.clone(),
+        bound_metadata_json.clone(),
+        metadata_patch,
+        Vec::new(), // metadata_remove
+        retry_reservation,
     )
-    .await?;
+    .await;
 
-    Ok(synopsis_text)
+    match cas_outcome {
+        ProducerPublishOutcome::Applied { .. } => {
+            Ok(super::GenerationOutcome::applied(synopsis_text))
+        }
+
+        ProducerPublishOutcome::DraftRetained {
+            draft_id,
+            conflict_reason,
+            ..
+        } => Ok(super::GenerationOutcome::draft_retained(
+            synopsis_text,
+            draft_id,
+            conflict_reason,
+        )),
+
+        ProducerPublishOutcome::PreservationFailed {
+            job_id,
+            conflict_reason,
+            ..
+        } => Ok(super::GenerationOutcome::preservation_failed(
+            synopsis_text,
+            job_id,
+            conflict_reason,
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -193,7 +260,8 @@ mod stats_tests {
 
         let synopsis = generate_synopsis_inner(&state, None, &recording_id)
             .await
-            .expect("synopsis generation succeeds");
+            .expect("synopsis generation succeeds")
+            .text;
         assert!(!synopsis.is_empty());
 
         let uuid = uuid::Uuid::parse_str(&recording_id).expect("uuid");
@@ -246,7 +314,8 @@ mod stats_tests {
 
         let synopsis = generate_synopsis_inner(&state, None, &recording_id)
             .await
-            .expect("synopsis generation succeeds");
+            .expect("synopsis generation succeeds")
+            .text;
         assert!(
             !synopsis.contains("##"),
             "headings uppercased, not kept: {synopsis}"

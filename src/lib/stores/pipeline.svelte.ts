@@ -1,6 +1,7 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { processRecording, cancelPipeline } from '../api/pipeline';
 import { recordings, selectRecording } from './recordings.svelte';
+import { generatedDrafts } from './generatedDrafts.svelte';
 import { settings } from './settings.svelte';
 import { playSoapCompleteChime } from '../utils/notificationSound';
 import { log } from '../api/logging';
@@ -8,7 +9,15 @@ import { formatError } from '../types/errors';
 import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
 import type { PatientContext } from '../types';
 
-export type PipelineStage = 'idle' | 'transcribing' | 'generating_soap' | 'completed' | 'failed';
+export type PipelineStage =
+  | 'idle'
+  | 'transcribing'
+  | 'generating_soap'
+  | 'completed'
+  | 'failed'
+  /** Stage17 E2 (W1): truthful non-applied terminals — never a success. */
+  | 'draft_retained'
+  | 'preservation_failed';
 
 export interface PipelineEntry {
   recordingId: string;
@@ -59,7 +68,13 @@ class PipelineStore {
       // re-launched pipeline for the same recording ID should not be
       // cleaned up by a stale timer from the previous run.
       const existingEntry = this.state.active[id];
-      if (!existingEntry || existingEntry.stage === 'completed' || existingEntry.stage === 'failed') {
+      if (
+        !existingEntry ||
+        existingEntry.stage === 'completed' ||
+        existingEntry.stage === 'failed' ||
+        existingEntry.stage === 'draft_retained' ||
+        existingEntry.stage === 'preservation_failed'
+      ) {
         const { [id]: _, ...rest } = this.state.active;
         this.state = { ...this.state, active: rest };
       }
@@ -74,7 +89,13 @@ class PipelineStore {
       'pipeline-progress',
       (event) => {
         const { recording_id, stage, error } = event.payload;
-        const isTerminal = stage === 'completed' || stage === 'failed';
+        // Stage17 E2 (W1): the non-applied Stage17 outcomes are terminal
+        // too — the pipeline stops there and never claims completion.
+        const isTerminal =
+          stage === 'completed' ||
+          stage === 'failed' ||
+          stage === 'draft_retained' ||
+          stage === 'preservation_failed';
         const prior = this.state.active[recording_id];
         const isCurrent = this.state.current?.recordingId === recording_id;
         const entry: PipelineEntry = {
@@ -98,11 +119,15 @@ class PipelineStore {
           active: { ...this.state.active, [recording_id]: entry },
         };
 
-        // Clean up completed/failed entries from active map after a delay
-        if (stage === 'completed' || stage === 'failed') {
+        // Clean up terminal entries from active map after a delay.
+        // Stage17 E2 (W1): the success chime, the "completed" log line and
+        // the auto-select fire ONLY for a genuinely applied completion —
+        // a retained draft or a preservation failure shows its truthful
+        // terminal stage, never a success toast or the completion chime.
+        if (isTerminal) {
           if (stage === 'failed') {
             log.error('Pipeline failed', { recording_id, error: error ?? 'unknown' });
-          } else {
+          } else if (stage === 'completed') {
             log.info('Pipeline completed', { recording_id });
             // The pipeline's final stage is SOAP generation — this is the
             // "stepped away while it processed" moment the chime exists for
@@ -110,13 +135,27 @@ class PipelineStore {
             if (settings.state.soap_notification_sound) {
               playSoapCompleteChime();
             }
+          } else if (stage === 'draft_retained') {
+            log.info('Pipeline stopped: output kept as a conflict draft', { recording_id });
+          } else {
+            log.error('Pipeline stopped: output could not be preserved', { recording_id });
           }
-          recordings.load(); // Refresh recordings list
-          // When the most-recently launched pipeline finishes, switch the UI
-          // to that recording so the Generate / Editor tabs reflect the
-          // freshly-completed result without an extra click. Only fires for
-          // the current pipeline — a background pipeline finishing must not
-          // hijack the view from a recording the user is actively reading.
+          recordings.load(); // Refresh recordings list (drafts banner reloads with it)
+          // W1 (R4): non-applied terminals must ALSO refresh the draft store
+          // (not just the recordings list summaries) so a retained draft or a
+          // preservation-failure entry surfaces immediately while the view
+          // stays mounted. Never auto-selects / never claims completion.
+          if (stage === 'draft_retained' || stage === 'preservation_failed') {
+            generatedDrafts
+              .load()
+              .catch((err) => log.error('Draft-store refresh failed', { recording_id, error: formatError(err) }));
+          }
+          // When the most-recently launched pipeline APPLIES cleanly, switch
+          // the UI to that recording so the Generate / Editor tabs reflect
+          // the freshly-completed result without an extra click. Only fires
+          // for the current pipeline — a background pipeline finishing must
+          // not hijack the view from a recording the user is actively
+          // reading, and a non-applied outcome never auto-selects.
           if (stage === 'completed' && isCurrent) {
             selectRecording(recording_id).catch((err) =>
               log.error('Auto-select after pipeline completion failed', {

@@ -99,7 +99,27 @@ async fn a9_migration_legacy_rows_read_unknown_after_upgrade() {
         rec.referral = Some("Legacy synthetic referral".into());
         rec.letter = Some("Legacy synthetic letter".into());
         rec.peer_discussion = Some("Legacy synthetic discussion".into());
-        medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert legacy row");
+        // Raw SQL seed: this fixture freezes the store at schema m019,
+        // before the Stage14 content-identity tables — RecordingsRepo::insert
+        // now (correctly) refuses to insert a row it cannot give an
+        // identity. The payload under test is the field content.
+        conn.execute(
+            "INSERT INTO recordings (id, filename, audio_path, duration_seconds,
+                tags, processing_status, created_at, metadata,
+                transcript, soap_note, referral, letter, peer_discussion)
+             VALUES (?1, 'legacy.wav', '/synthetic/legacy.wav', 0, '[]',
+                '{\"status\":\"pending\"}', ?2, '{}', ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                rec.id.to_string(),
+                rec.created_at.to_rfc3339(),
+                rec.transcript,
+                rec.soap_note,
+                rec.referral,
+                rec.letter,
+                rec.peer_discussion,
+            ],
+        )
+        .expect("insert legacy row");
         medical_db::settings::SettingsRepo::save_config(&conn, &base_config())
             .expect("save config");
         rec.id

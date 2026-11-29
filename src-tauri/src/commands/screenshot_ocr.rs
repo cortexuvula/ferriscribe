@@ -434,17 +434,28 @@ pub fn sync_hotkey_registration(app: &tauri::AppHandle, config: &AppConfig) {
 /// cold-start path, where there is no app UI to toast in — stdout is
 /// invisible under `windows_subsystem = "windows"`, so a notification is the
 /// only user-visible surface. Best-effort: failures are ignored.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    not(feature = "synthetic-native"),
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 pub fn notify_desktop(title: &str, body: &str) {
     if let Err(e) = spawn_notification(title, body) {
         tracing::debug!(error = %e, "desktop notification spawn failed");
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+// Native qualification covers the real cold-delegation exit, not OS desktop
+// notification delivery. Do not spawn an out-of-root notification executable.
+#[cfg(feature = "synthetic-native")]
 pub fn notify_desktop(_title: &str, _body: &str) {}
 
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    not(feature = "synthetic-native"),
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+))]
+pub fn notify_desktop(_title: &str, _body: &str) {}
+
+#[cfg(all(not(feature = "synthetic-native"), target_os = "macos"))]
 fn spawn_notification(title: &str, body: &str) -> std::io::Result<std::process::Child> {
     std::process::Command::new("osascript")
         .arg("-e")
@@ -459,7 +470,7 @@ fn spawn_notification(title: &str, body: &str) -> std::io::Result<std::process::
         .spawn()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(not(feature = "synthetic-native"), target_os = "linux"))]
 fn spawn_notification(title: &str, body: &str) -> std::io::Result<std::process::Child> {
     std::process::Command::new("notify-send")
         .arg(title)
@@ -470,7 +481,7 @@ fn spawn_notification(title: &str, body: &str) -> std::io::Result<std::process::
         .spawn()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(not(feature = "synthetic-native"), target_os = "windows"))]
 fn spawn_notification(title: &str, body: &str) -> std::io::Result<std::process::Child> {
     std::process::Command::new("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command"])
@@ -487,7 +498,7 @@ fn spawn_notification(title: &str, body: &str) -> std::io::Result<std::process::
         .spawn()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(not(feature = "synthetic-native"), test)))]
 fn applescript_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
