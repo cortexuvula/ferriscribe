@@ -43,6 +43,12 @@ this opt-in against a clinical desktop. No screenshots are saved.
 The Windows job compiles the Windows backend and executes only pure capture
 geometry/format tests, avoiding the known headless audio-device issue. It is
 **not** evidence of native Windows pixel capture or multi-monitor/DPI behavior.
+Sidecar staging also exposed two inherited `Refused(String)` ownership errors;
+the separately reviewed repair preserves the platform-limit refusal messages.
+The Windows job executes the standalone `non_unix_verifier_refusal` test target
+and must report its named refusal test as passed, not merely compile it. The
+backup crate's unrelated Unix-only lib-test cfg errors remain tracked in
+`t_d2bf1d7a`; this selector does not claim to fix or execute that full target.
 Local macOS workspace tests alone cannot verify xcap, since it is target-gated
 out there. Require the synthetic Linux capture job to pass before merge.
 

@@ -217,6 +217,10 @@ jobs:
       - uses: swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
       - name: Stage backup sidecar (debug)
         run: node scripts/build-sidecar.mjs --debug
+      - name: Verify non-Unix file-backed verifier refuses before IO
+        # Standalone normal-library target: the inherited backup lib-test
+        # Unix-only cfg errors remain tracked separately in t_d2bf1d7a.
+        run: cargo test -p medical-backup --test non_unix_verifier_refusal --locked
       - name: Compile Windows capture backend and test geometry only
         run: cargo test -p rust-medical-assistant --lib screen_capture::tests --locked
 
