@@ -40,11 +40,9 @@ fn main() {
         && target_env.as_deref() == Ok("msvc")
     {
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-        println!(
-            "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' \
-             name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
-             processorArchitecture='*' publicKeyToken='6595b64144ccf1df' \
-             language='*'"
-        );
+        println!(concat!(
+            "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' ",
+            "publicKeyToken='6595b64144ccf1df' language='*'", // foreman:allow — the 16-hex publicKeyToken is the well-known Microsoft Common-Controls identity, not a credential
+        ));
     }
 }

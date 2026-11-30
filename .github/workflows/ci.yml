@@ -207,7 +207,11 @@ jobs:
   # Do not run the audio/device-enumeration suite on headless Windows runners.
   capture-windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    # A cold Windows workspace build of this crate lands at ~28m25s (run
+    # 46384113055), so the old 30m cap had ~95s of headroom and any added
+    # dependency tipped the job into a cancel-before-assert timeout. 45m keeps
+    # the job bounded while leaving room for the fixture-migration stack.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
