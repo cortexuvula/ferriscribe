@@ -15,16 +15,15 @@ use rand::RngCore;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
-async fn fake_ollama(port: u16) {
+async fn fake_ollama(listener: TcpListener) {
     let app = Router::new().route(
         "/api/chat",
         post(|body: String| async move { format!("ollama:{body}") }),
     );
-    let l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    axum::serve(l, app).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
 }
 
-async fn fake_whisper(port: u16, expected_api_key: String) {
+async fn fake_whisper(listener: TcpListener, expected_api_key: String) {
     let app = Router::new().route(
         "/v1/audio/transcriptions",
         post(move |headers: axum::http::HeaderMap, body: String| {
@@ -41,18 +40,14 @@ async fn fake_whisper(port: u16, expected_api_key: String) {
             }
         }),
     );
-    let l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    axum::serve(l, app).await.unwrap();
-}
-
-async fn next_free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    l.local_addr().unwrap().port()
+    axum::serve(listener, app).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pair_and_proxy_round_trip() {
-    use medical_sharing::auth_proxy::{ProxyConfig, spawn_auth_proxy};
+    use medical_sharing::auth_proxy::{
+        ProxyConfig, bind_proxy_listener, spawn_auth_proxy_on_listener,
+    };
     use medical_sharing::pairing::PairingState;
     use medical_sharing::token_store::TokenStore;
 
@@ -72,17 +67,26 @@ async fn pair_and_proxy_round_trip() {
         .expect("enroll succeeds");
     assert!(!token.is_empty(), "enroll returned a token");
 
-    // 3. Stand up fake Ollama + Whisper backends.
-    let ollama_port = next_free_port().await;
-    tokio::spawn(fake_ollama(ollama_port));
+    // 3. Stand up fake Ollama + Whisper backends on owned listeners: each
+    //    binds once and hands the listener to its serve task, so the port
+    //    is never released for a parallel test to steal.
+    let ollama_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ollama_port = ollama_listener.local_addr().unwrap().port();
+    tokio::spawn(fake_ollama(ollama_listener));
 
-    let whisper_port = next_free_port().await;
+    let whisper_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let whisper_port = whisper_listener.local_addr().unwrap().port();
     let whisper_api_key = "internal-shared-key".to_string();
-    tokio::spawn(fake_whisper(whisper_port, whisper_api_key.clone()));
+    tokio::spawn(fake_whisper(whisper_listener, whisper_api_key.clone()));
 
-    // 4. Stand up the auth proxies in front of them.
-    let ollama_proxy_port = next_free_port().await;
-    let _h1 = spawn_auth_proxy(
+    // 4. Stand up the auth proxies in front of them on pre-bound wildcard
+    //    listeners — the production readiness-gate seam, so each proxy
+    //    port is owned from kernel assignment until serve with no
+    //    re-bind window.
+    let ollama_proxy_listener = bind_proxy_listener(0).await.expect("ollama proxy listener");
+    let ollama_proxy_port = ollama_proxy_listener.local_addr().unwrap().port();
+    let _h1 = spawn_auth_proxy_on_listener(
+        ollama_proxy_listener,
         ProxyConfig {
             listen_port: ollama_proxy_port,
             backend_url: format!("http://127.0.0.1:{ollama_port}"),
@@ -92,10 +96,14 @@ async fn pair_and_proxy_round_trip() {
         store.clone(),
     )
     .await
-    .expect("ollama proxy binds");
+    .expect("ollama proxy spawns on owned listener");
 
-    let whisper_proxy_port = next_free_port().await;
-    let _h2 = spawn_auth_proxy(
+    let whisper_proxy_listener = bind_proxy_listener(0)
+        .await
+        .expect("whisper proxy listener");
+    let whisper_proxy_port = whisper_proxy_listener.local_addr().unwrap().port();
+    let _h2 = spawn_auth_proxy_on_listener(
+        whisper_proxy_listener,
         ProxyConfig {
             listen_port: whisper_proxy_port,
             backend_url: format!("http://127.0.0.1:{whisper_port}"),
@@ -105,7 +113,7 @@ async fn pair_and_proxy_round_trip() {
         store.clone(),
     )
     .await
-    .expect("whisper proxy binds");
+    .expect("whisper proxy spawns on owned listener");
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
