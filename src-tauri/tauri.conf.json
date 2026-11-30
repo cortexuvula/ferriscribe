@@ -32,6 +32,14 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "linux": {
+      "deb": {
+        "depends": ["libpipewire-0.3-0"]
+      },
+      "rpm": {
+        "depends": ["pipewire-libs"]
+      }
+    },
     "macOS": {
       "entitlements": "./Entitlements.plist"
     },
