@@ -616,9 +616,10 @@ mod tests {
 
     /// Two REAL processes sharing one canonical data dir: the child
     /// (this same test binary, invoked with the marker env) acquires the
-    /// mutation guard and parks; the parent must observe Busy, then
-    /// succeed after the child actually EXITS — process death, not a
-    /// dropped thread handle (the Stage01 erratum).
+    /// mutation guard, signals readiness through a side-channel file, and
+    /// parks; the parent must observe Busy, then succeed after the child
+    /// actually EXITS — process death, not a dropped thread handle (the
+    /// Stage01 erratum).
     #[test]
     fn artifact_guard_child_parks_on_mutation() {
         // Parent-process invocation (no marker): nothing to assert here;
@@ -627,9 +628,38 @@ mod tests {
         let Ok(dir) = std::env::var("FERRISCRIBE_ARTIFACT_GUARD_TEST_DIR") else {
             return;
         };
-        let _guard =
-            try_acquire_artifact_guard(std::path::Path::new(&dir), ArtifactAccess::Mutation)
-                .expect("child acquires mutation guard");
+        let dir = std::path::PathBuf::from(dir);
+        // Bounded retry instead of a one-shot attempt (t_49a08a7f): the
+        // original one-shot non-blocking acquire could collide with a
+        // parent-held transient shared probe and panic invisibly. In this
+        // test's fresh private tempdir, a Busy can only be a transient
+        // foreign window, so retrying until it clears is the correct
+        // test-boundary semantics; a guard that stays busy past the
+        // deadline still fails LOUDLY (the parent captures this panic as
+        // raw evidence), never silently passes.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let _guard = loop {
+            match try_acquire_artifact_guard(&dir, ArtifactAccess::Mutation) {
+                Ok(guard) => break guard,
+                Err(ArtifactGuardError::Busy) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "child could not acquire the mutation guard within 10s: \
+                         the artifact lock stayed busy (unexpected holder)"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(other) => panic!("unexpected artifact guard error: {other:?}"),
+            }
+        };
+        // Readiness handshake: signal ONLY after the guard is held, so
+        // the parent never has to probe the lock (and race this acquire)
+        // to learn the child is ready.
+        std::fs::write(
+            dir.join(GUARD_CHILD_READY_MARKER),
+            format!("pid={} holds the mutation guard\n", std::process::id()),
+        )
+        .expect("guard child writes its readiness marker");
         // Park until the parent kills us.
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -639,38 +669,28 @@ mod tests {
     #[test]
     fn artifact_guard_process_death_releases_for_next_process() {
         let dir = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "ownership::tests::artifact_guard_child_parks_on_mutation",
-                "--nocapture",
-            ])
-            .env("FERRISCRIBE_ARTIFACT_GUARD_TEST_DIR", dir.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn child");
-        // Wait for the child to take the guard (poll with a deadline).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            match try_acquire_artifact_guard(dir.path(), ArtifactAccess::Capture) {
-                Err(ArtifactGuardError::Busy) => break, // child holds it
-                Ok(g) => {
-                    // Not yet acquired — release our probe and retry.
-                    drop(g);
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "child never acquired the artifact guard"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(other) => panic!("unexpected artifact guard error: {other:?}"),
-            }
-        }
+        let mut child = SupervisedChild::spawn_guard_child(dir.path());
+        // Readiness: wait for the child's explicit marker. NEVER probe
+        // the lock while waiting — the original blind Capture polling
+        // held transient shared locks that the child's one-shot Mutation
+        // acquire could collide with (the run3490 initial failure; the
+        // regression test above pins that collision deterministically).
+        wait_for_guard_child_readiness(&mut child, dir.path(), std::time::Duration::from_secs(15));
+        // A live child holding the mutation guard excludes every other
+        // actor, shared and exclusive alike.
+        assert_live_child_excludes_every_actor(dir.path());
         // Kill the child (simulated process death) and verify the OS
-        // releases the guard for the next process.
-        child.kill().expect("kill child");
-        child.wait().ok();
+        // releases the guard for the next process. kill_and_reap reaps
+        // and retains the raw status/stdout/stderr; the Drop guard
+        // covers every other exit path, including panic unwind.
+        let outcome = child.kill_and_reap();
+        assert_child_died_by_kill(outcome);
+        eprintln!(
+            "[artifact_guard_process_death] raw child exit evidence: {:?} (stdout {} bytes, stderr {} bytes)",
+            outcome.status,
+            outcome.stdout.len(),
+            outcome.stderr.len()
+        );
         try_acquire_artifact_guard(dir.path(), ArtifactAccess::Mutation)
             .expect("guard must be free after process death");
     }
@@ -914,7 +934,7 @@ mod tests {
         {
             use std::os::unix::process::ExitStatusExt;
             assert!(
-                outcome.status.signal() == Some(libc::SIGKILL as i32),
+                outcome.status.signal() == Some(libc::SIGKILL),
                 "child must have died by SIGKILL (actual process death), got {:?}",
                 outcome.status
             );
