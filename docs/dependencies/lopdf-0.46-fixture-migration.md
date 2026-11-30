@@ -1,5 +1,11 @@
 # lopdf 0.46 fixture-builder migration (not a runtime parser fix)
 
+> **Superseded on this branch** by `docs/dependencies/pdf-extract-fork-lopdf-047.md`:
+> the runtime parser now runs lopdf 0.47 via the pdf-extract fork pin, and the
+> dev-dependency below was realigned to 0.47. The interim-risk paragraph no
+> longer describes this tree; it is kept verbatim for the historical record of
+> the fixture-only migration as merged in the parent lane.
+
 The direct `lopdf` entry in `crates/processing/Cargo.toml` is a **dev dependency**.
 It builds synthetic PDF inputs for tests. Upgrading this entry from 0.42 to 0.46
 replaces closed Dependabot PR #141's actual manifest change; it does not move
