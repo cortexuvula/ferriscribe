@@ -2,19 +2,21 @@ name: loader-fix-verify (t_c34d0c71)
 
 # Owned fix-verification workflow for kanban card t_c34d0c71 (assignee: turing).
 # Verifies the repair on branch fix/windows-comctl32-test-manifest-t_c34d0c71
-# (give cargo's lib unit-test binary the Common-Controls v6 SxS manifest
-# dependency) against the exact ci.yml capture-windows command, plus the app
-# binary build to prove the res-embedded tauri manifest and the linker
-# manifest flags coexist.
+# against the exact ci.yml capture-windows command, plus the two risk cases
+# the repair explicitly guards:
+#   1. the app binary built normally (feature off -> tauri-build's res
+#      manifest, byte-identical to before the repair),
+#   2. `cargo test --no-run` (feature ON via the self dev-dependency; links
+#      BOTH the test executables and the app bin with the linker manifest as
+#      the single manifest source - no CVT1100 duplicate).
 #
-# RED (pre-fix) is already proven on the frozen refs: hosted runs
-# 46356528385/job 141641806873 (PR154 1487d49e) and 46356532719/job
-# 141641821690 (PR155 63431242), plus diagnostic run 46361822557 whose loader
-# probe named the missing entry point: comctl32.dll!TaskDialogIndirect, with
-# no embedded manifest in the test executable. Iteration note: run
-# 46367641933 stayed RED because cargo:rustc-link-arg-tests never reaches the
-# lib unit-test link; the repair now uses the plain cargo:rustc-link-arg
-# directive (verified against cargo 1.100 locally).
+# RED (pre-fix) is proven on the frozen refs: hosted runs 46356528385/job
+# 141641806873 (PR154 1487d49e) and 46356532719/job 141641821690 (PR155
+# 63431242), plus diagnostic run 46361822557 (loader probe named
+# comctl32.dll!TaskDialogIndirect, no embedded manifest). Iterations:
+# 46366721410 (workflow path bug), 46367641933 (tests-scoped link arg never
+# reaches the lib unit test -> stayed RED), 46371081383 (plain link arg: lib
+# test GREEN with manifest, app bin CVT1100 duplicate manifest).
 #
 # Read-only against frozen refs; this branch is owned by the card.
 
@@ -32,8 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: fix21f7985e-on-63431242
-            ref: 21f7985e07264c88ab073fd610c9ba972e328a63
+          - label: fix685e0a65-on-63431242
+            ref: 685e0a65357b8d414de0dd2ee57893860f88dd3f
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -58,6 +60,7 @@ jobs:
           $o.Add("HEAD=$(git rev-parse HEAD)")
           $o.Add("TREE=$(git rev-parse 'HEAD^{tree}')")
           $o.Add("build.rs_sha256=$((Get-FileHash src-tauri/build.rs -Algorithm SHA256).Hash.ToLower())")
+          $o.Add("Cargo.toml_sha256=$((Get-FileHash src-tauri/Cargo.toml -Algorithm SHA256).Hash.ToLower())")
           $o.Add("Cargo.lock_sha256=$((Get-FileHash Cargo.lock -Algorithm SHA256).Hash.ToLower())")
           $o.Add("runner_image=$env:ImageOS/$env:ImageVersion")
           $o.Add("runner_name=$env:RUNNER_NAME")
@@ -82,7 +85,7 @@ jobs:
         id: exact_command
         run: cargo test -p rust-medical-assistant --lib screen_capture::tests --locked
 
-      - name: Build the app binary (bin target) - res manifest + linker flags coexistence check
+      - name: App binary built normally (feature off) - res manifest path unchanged
         continue-on-error: true
         if: always()
         run: |
@@ -94,6 +97,15 @@ jobs:
             (Get-FileHash $appexe -Algorithm SHA256).Hash.ToLower() | Out-File diag\05-appbin-sha256.txt -Encoding utf8
             Add-Content $env:GITHUB_ENV "APPBIN_PATH=$(Resolve-Path $appexe).Path"
           } else { 'APPBIN_NOT_FOUND' | Out-File diag\05-appbin-build-exit.txt -Encoding utf8 -Append }
+          exit 0
+
+      - name: Full test invocation links (feature on, incl. the app bin) - no CVT1100 duplicate
+        continue-on-error: true
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cmd /c "cargo test -p rust-medical-assistant --no-run --locked > diag\06-testnoRun-build.log 2>&1"
+          "EXIT=$LASTEXITCODE" | Out-File diag\06-testnoRun-build-exit.txt -Encoding utf8
           exit 0
 
       - name: Loader evidence - manifests, comctl32 resolution, executable run
@@ -114,7 +126,6 @@ jobs:
             Add-Content $env:GITHUB_ENV "EXE_PATH=$exe"
             Write-Host "EXE=$exe"
             (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() | Out-File diag\03-exe-sha256.txt -Encoding utf8
-            # Direct --list from the package dir (cargo's cwd) - expect 0 now.
             Push-Location src-tauri
             cmd /c "`"$exe`" --list > `"$repo\diag\03b-direct-list.log`" 2>&1"
             "EXIT=0x{0:X8}" -f $LASTEXITCODE | Out-File "$repo\diag\03b-direct-list-exit.txt" -Encoding utf8
