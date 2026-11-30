@@ -617,8 +617,11 @@ class StaticMappings(unittest.TestCase):
             (263, 185, 41, 22, 15),
             "the 0.86.0 audit is the regenerated snapshot of this head over base 82ddba78 "
             "(244 carried categories + every path landed since, none lost); the four paths over the "
-            "259 of the pre-merge snapshot are the sharing-test files from PR #179/#180 that the "
-            "pulled-forward master brought in, all stage17-18. A counts change here is an explicit "
+            "259 of the pre-merge snapshot are two sharing source modules (src/auth_proxy.rs, "
+            "src/orchestrator.rs) and two integration tests (tests/auth_proxy.rs, "
+            "tests/orchestrator_e2e.rs) that the pulled-forward master brought in via PR "
+            "#179/#180 (auth_proxy.rs and both test files) and PR #183 (orchestrator.rs), all "
+            "stage17-18. A counts change here is an explicit "
             "release decision that must regenerate the audit",
         )
 

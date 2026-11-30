@@ -1,6 +1,6 @@
 {
   "schema": "ferriscribe-release-split-audit/v1",
-  "generated_utc": "2026-11-30T20:43:53Z",
+  "generated_utc": "2026-11-30T21:42:59Z",
   "generator": "python3 scripts/release-split-audit.py --base 82ddba7887d442fb0facd041e0b307f85c5f9d1c --out docs/release-0.86.0-split-audit.json",
   "branch": "",
   "base": {
@@ -18,7 +18,7 @@
     "shared": 22,
     "release-meta": 15
   },
-  "tree_digest_sha256": "f447a1d9c1ddf33d609b70ee8a2da707f2cf6fc4f701147ecd88ee59202bb061",
+  "tree_digest_sha256": "c63ea2618b7e4fcf2876a0a1b43f16eef161593d0c1a4371f6e8d931693b9e23",
   "self": {
     "path": "docs/release-0.86.0-split-audit.json",
     "note": "this audit file is excluded from `files` (it cannot carry its own digest); it is a release-meta path"
@@ -2136,8 +2136,8 @@
     {
       "path": "scripts/test_release_split_audit.py",
       "status": "added",
-      "sha256": "23e497f1ae8a3f7efa13e3fa3dbd9f153a18daee88dc27b7d08b798b567fd414",
-      "bytes": 40766,
+      "sha256": "1966ae8f0aa4b22f4ca23b9b40a966630d0c7cb83ce544f8504d424a8300f12e",
+      "bytes": 40996,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact-test",
