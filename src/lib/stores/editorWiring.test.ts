@@ -288,12 +288,12 @@ describe('Stage16 App participant and actual editor integration', () => {
       const element = document.querySelector('.ProseMirror') as HTMLElement & { editor: import('@tiptap/core').Editor };
       expect(element).toBeTruthy();
       const editor = element.editor;
-      editor.commands.setContent(`Accepted ${tabId}.`, true);
+      editor.commands.setContent(`Accepted ${tabId}.`, { emitUpdate: true });
       const field = tabId === 'soap' ? 'soap_note' : tabId;
       const target = editorFrontier.target(RECORDING_ID, field)!;
       expect(editLedger.getLatest(target)).toBe(`Accepted ${tabId}.`);
       editLedger.freeze('rich-freeze');
-      editor.commands.setContent('REFUSED rich text', true);
+      editor.commands.setContent('REFUSED rich text', { emitUpdate: true });
       expect(element.textContent).not.toContain('REFUSED');
       expect(editLedger.getLatest(target)).toBe(`Accepted ${tabId}.`);
       editLedger.resume('rich-freeze');

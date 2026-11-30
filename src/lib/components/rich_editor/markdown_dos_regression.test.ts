@@ -40,7 +40,7 @@ function realEditor(): Editor {
 }
 
 function realMarkdownIt(): MarkdownParser['md'] {
-  return (realEditor().storage as { markdown: { parser: MarkdownParser } }).markdown.parser.md;
+  return (realEditor().storage as unknown as { markdown: { parser: MarkdownParser } }).markdown.parser.md;
 }
 
 function elapsed(fn: () => void): number {
@@ -111,11 +111,11 @@ describe('GHSA-gfr2-rv44-r23c: unclosed multi-line link reference definition thr
     render(RichEditor, { value: 'Synthetic draft.' });
     await tick();
     const editor = realEditor();
-    // Same call as RichEditor.svelte's external-value effect: setContent(value, false).
-    editor.commands.setContent(unclosedReferenceTitle(2_000), false);
+    // Same call as RichEditor.svelte's external-value effect: setContent(value, { emitUpdate: false }).
+    editor.commands.setContent(unclosedReferenceTitle(2_000), { emitUpdate: false });
     // An unclosed definition is NOT a link reference definition: it stays literal text.
     expect(editor.getText().startsWith('[x]: y "za')).toBe(true);
-    editor.commands.setContent('After the pathological input.', false);
+    editor.commands.setContent('After the pathological input.', { emitUpdate: false });
     expect(editor.getText()).toBe('After the pathological input.');
   });
 
