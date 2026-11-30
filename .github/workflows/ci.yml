@@ -219,6 +219,18 @@ jobs:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
       - uses: swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - name: Type-check medical-backup on Windows (all targets)
+        # Fail-fast metadata-only pass BEFORE the expensive sidecar
+        # staging build: an E0308-class break in #[cfg(not(unix))] code
+        # (the v0.86.0 sidecar class, release run 46448324432) surfaces
+        # here in minutes instead of after a full cold codegen.
+        # --all-targets is also the only step that compiles
+        # tests/a2993_draft_verifier.rs and examples/stage18_f2.rs for a
+        # non-unix host — the staging build and the integration-test
+        # step below already compile the lib and all three bins, but
+        # nothing else touches the crate's other test and example
+        # targets.
+        run: cargo check -p medical-backup --all-targets --locked
       - name: Stage backup sidecar (debug)
         run: node scripts/build-sidecar.mjs --debug
       - name: Verify non-Unix file-backed verifier refuses before IO
