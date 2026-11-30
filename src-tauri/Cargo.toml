@@ -95,7 +95,7 @@ medical-tts-providers = { path = "../crates/tts-providers", features = ["local-t
 # bundled Linux packages also declare the PipeWire runtime dependency.
 # capture_image still returns image-0.25 RgbaImage; keep image aligned.
 image = { version = "0.25", default-features = false, features = ["png"] }
-xcap = "=0.9.8"
+xcap = "=0.9.10"
 
 [dev-dependencies]
 tempfile = { workspace = true }
