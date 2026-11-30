@@ -160,6 +160,57 @@ jobs:
         # way condition_chips_sync did after the increment_use signature change.
         run: cargo test -p medical-db
 
+  # Windows compile gate for medical-backup — the backup sidecar crate.
+  # No unix job compiles #[cfg(not(unix))] code, and before this job the
+  # only Windows build of the sidecar ran in release.yml at tag-push:
+  # v0.86.0 was tagged on a tree whose Windows sidecar could not compile
+  # (release run 46448324432, job 141951713064 — E0308 expected `String`,
+  # found `&str` at verifier.rs:422/:430) while every required PR check
+  # was green. Keep the non-unix side compiling in ordinary PR CI so that
+  # class of rot fails a check, not a release.
+  backup-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - uses: swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - name: Type-check medical-backup on Windows (all targets)
+        # check, not build/test: the gate's target is that non-unix code
+        # type-checks. --all-targets covers the lib, all three bins
+        # (including the ferriscribe-backup sidecar binary release.yml
+        # builds via build-sidecar.mjs with the same default features),
+        # both integration tests and the example — `--lib` alone never
+        # compiles the bins, which is exactly where the sidecar would
+        # rot. No sidecar staging needed: this job never compiles
+        # src-tauri, the only consumer of tauri-build's externalBin
+        # validation.
+        run: cargo check -p medical-backup --all-targets --locked
+      - name: Verify non-Unix file-backed verifier refuses before IO
+        # Public-API refusal contract from
+        # tests/non_unix_verifier_refusal.rs (landed via #159): a
+        # standalone normal-library target, so it stays buildable on
+        # Windows without the crate's #[cfg(test)] internals.
+        run: cargo test -p medical-backup --test non_unix_verifier_refusal --locked
+      - name: Run the 3 named non-Unix medical-backup lib refusals
+        # Composed from open #161 (t_bc0804e6), whose base branch is a
+        # stale stack; the lib-test repair it needed is already on master
+        # (byte-identical files, landed via #159). Fail-closed selection:
+        # `cargo test` exits 0 when a filter selects zero tests (a rename
+        # or cfg regression), so each exact name and the 3-pass/0-fail
+        # summary line are asserted explicitly.
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p medical-backup --lib non_unix --locked 2>&1 | tee non-unix-lib-tests.log
+          for t in \
+            'verifier::verifier_tests::non_unix_open_protected_file_refuses_without_io' \
+            'verifier::verifier_tests::non_unix_check_protected_state_dir_refuses_without_io' \
+            'remote_retention::tests::r9_non_unix_remote_state_write_refuses'; do
+            grep -F "test $t ... ok" non-unix-lib-tests.log
+          done
+          grep -E '^test result: ok\. 3 passed; 0 failed; 0 ignored' non-unix-lib-tests.log
+
   # Security advisory scan — catches RustSec advisories on the dependency
   # tree. For a HIPAA-adjacent app this is important: known CVEs in crypto,
   # network, or archive crates must not ship silently.
