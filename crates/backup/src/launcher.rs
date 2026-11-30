@@ -586,6 +586,7 @@ mod tests {
         assert!(policy.validate_binding(&pol).is_err());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn sandbox_profile_denies_by_default_and_pins_paths() {
         let dir = tmp();
