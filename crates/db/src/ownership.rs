@@ -411,13 +411,31 @@ mod tests {
     /// `close_only_worker_held` guarantee
     /// (src-tauri/src/synthetic_native/descriptors.rs). The suite bounds
     /// the transient instead: retry while the window is open, then
-    /// surface the real error. A genuinely stuck lease still fails at
-    /// the deadline.
+    /// surface the real error. The bounds themselves are pinned by tests:
+    /// a genuinely stuck lease still fails at the deadline
+    /// (`reacquire_helper_exhausts_its_deadline_on_persistent_contention`)
+    /// and non-contention errors are never retried
+    /// (`reacquire_helper_passes_non_contention_errors_through_without_retry`).
     fn reacquire_after_release(
         dir: &Path,
         acquire: impl Fn(&Path) -> Result<DataDirLease, OwnershipError>,
     ) -> Result<DataDirLease, OwnershipError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        reacquire_until(dir, acquire, Duration::from_secs(5))
+    }
+
+    /// Deadline-parameterized core of [`reacquire_after_release`]
+    /// (review3502 finding 1): retries only `AlreadyHeld`, at a 10 ms
+    /// cadence, until `deadline`. Every other outcome — success, a
+    /// non-contention error, or the deadline passing — returns
+    /// immediately with that outcome. The suite-facing wrapper above
+    /// fixes the 5 s deadline; the helper-coverage tests exercise short
+    /// deadlines here, so exhaustion is observable without a 5 s test.
+    fn reacquire_until(
+        dir: &Path,
+        acquire: impl Fn(&Path) -> Result<DataDirLease, OwnershipError>,
+        deadline: Duration,
+    ) -> Result<DataDirLease, OwnershipError> {
+        let deadline = Instant::now() + deadline;
         loop {
             match acquire(dir) {
                 Err(OwnershipError::AlreadyHeld) if Instant::now() < deadline => {
@@ -1497,19 +1515,37 @@ mod tests {
     /// execs, FD_CLOEXEC keeps that reference alive, so a close-only
     /// drop followed by an IMMEDIATE reacquire is refused with
     /// `AlreadyHeld` — the transient `lease after release: AlreadyHeld`
-    /// from run3482 / review3490 run4. Deterministic shape: the child
-    /// signals from inside `pre_exec` (provably pre-exec) and parks on a
-    /// pipe read until released, so the inherited description is
-    /// guaranteed alive across the parent's drop.
+    /// from run3482 / review3490 run4.
     ///
-    /// This test pins BOTH sides: the immediate reacquire MUST be refused
+    /// Causal shape (review3502 finding 1): the child stays PARKED
+    /// pre-exec while the parent drops the lease and enters
+    /// `reacquire_after_release`. The acquisition closure releases the
+    /// child only upon its FIRST observed `AlreadyHeld`, then returns
+    /// that error to the helper, which must retry and succeed. The first
+    /// attempt therefore provably meets a held description regardless of
+    /// parent/child scheduling — no schedule can let the child exec
+    /// before the helper observes contention — so a helper with its
+    /// retry loop removed fails this test deterministically, and the
+    /// tolerance is bounded: the retry succeeds only after the child
+    /// execs, and a lease that never frees still fails at the deadline
+    /// (see the helper-coverage tests below).
+    ///
+    /// The test pins BOTH sides: the immediate reacquire MUST be refused
     /// while the forked child holds the description (an explicit unlock
     /// in `DataDirLease::drop` would make it succeed and regress the
     /// synthetic-native worker-descriptor guarantee), and the bounded
     /// reacquire must succeed once the child is released to exec.
+    ///
+    /// Fixture ownership (review3502 finding 3): every parent pipe
+    /// endpoint is closed exactly once by RAII on every path, and a reap
+    /// guard releases, joins and reaps the spawner thread and its child
+    /// on both success and unwind — a stranded parked child would hold
+    /// every description it inherited, including OTHER tests' leases,
+    /// hostage for its whole life.
     #[cfg(unix)]
     #[test]
     fn exclusive_reacquire_tolerates_concurrent_fork_window() {
+        use std::cell::Cell;
         use std::os::unix::process::CommandExt;
 
         let (_g, dir) = owned_dir();
@@ -1517,32 +1553,54 @@ mod tests {
 
         // `go`: the child signals "forked, pre-exec" with one byte.
         // `park`: the child blocks in read() (async-signal-safe) until
-        // the parent releases it.
-        let mut go = [0i32; 2];
-        let mut park = [0i32; 2];
+        // the parent releases it with one byte.
+        let mut fds = [0i32; 4]; // go_rd, go_wr, park_rd, park_wr
         unsafe {
-            assert_eq!(libc::pipe(go.as_mut_ptr()), 0, "go pipe");
-            assert_eq!(libc::pipe(park.as_mut_ptr()), 0, "park pipe");
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0, "go pipe");
+            assert_eq!(libc::pipe(fds.as_mut_ptr().add(2)), 0, "park pipe");
         }
-        let (go_rd, go_wr) = (go[0], go[1]);
-        let (park_rd, park_wr) = (park[0], park[1]);
+        let (go_rd, go_wr, park_rd, park_wr) = (fds[0], fds[1], fds[2], fds[3]);
 
-        // Panic-safe release. If this test unwinds anywhere between the
-        // fork and the controlled release below, the guard still writes
-        // the park byte: a child parked forever would hold every
-        // description it inherited — including OTHER tests' leases —
-        // hostage, which is exactly the poison a fixture must never
-        // inject into a concurrent suite.
-        struct ParkRelease(i32);
-        impl Drop for ParkRelease {
-            fn drop(&mut self) {
+        // Owns ALL parent pipe endpoints plus the spawner/child handles.
+        // `release_child` is idempotent (the child reads exactly one
+        // byte). Drop releases BEFORE closing, so no exit path can strand
+        // a parked child, then joins and reaps the spawner and its child.
+        struct ForkWindow {
+            go_rd: i32,
+            go_wr: i32,
+            park_rd: i32,
+            park_wr: i32,
+            spawner: Option<std::thread::JoinHandle<std::process::Child>>,
+            child: Option<std::process::Child>,
+        }
+        impl ForkWindow {
+            fn release_child(&self) {
                 unsafe {
-                    let _ = libc::write(self.0, b"x".as_ptr().cast(), 1);
-                    let _ = libc::close(self.0);
+                    let _ = libc::write(self.park_wr, b"x".as_ptr().cast(), 1);
                 }
             }
         }
-        let release = ParkRelease(park_wr);
+        impl Drop for ForkWindow {
+            fn drop(&mut self) {
+                self.release_child();
+                if let Some(spawner) = self.spawner.take()
+                    && let Ok(mut child) = spawner.join()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                unsafe {
+                    libc::close(self.go_rd);
+                    libc::close(self.go_wr);
+                    libc::close(self.park_rd);
+                    libc::close(self.park_wr);
+                }
+            }
+        }
 
         // Command::spawn (fork path) blocks its own thread until the child
         // execs, so the spawn runs on a helper thread; the parked child
@@ -1555,14 +1613,15 @@ mod tests {
             let mut cmd = std::process::Command::new("/usr/bin/true");
             unsafe {
                 cmd.pre_exec(move || {
+                    // Async-signal-safe: write, close, read only.
                     if libc::write(go_wr, b"f".as_ptr().cast(), 1) != 1 {
                         return Err(std::io::Error::last_os_error());
                     }
                     if libc::close(park_wr) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    let mut b = [0u8; 1];
-                    if libc::read(park_rd, b.as_mut_ptr().cast(), 1) != 1 {
+                    let mut byte = [0u8; 1];
+                    if libc::read(park_rd, byte.as_mut_ptr().cast(), 1) != 1 {
                         return Err(std::io::Error::last_os_error());
                     }
                     Ok(())
@@ -1570,6 +1629,14 @@ mod tests {
             }
             cmd.spawn().expect("spawn fork-parked child")
         });
+        let mut fixture = ForkWindow {
+            go_rd,
+            go_wr,
+            park_rd,
+            park_wr,
+            spawner: Some(spawner),
+            child: None,
+        };
 
         // Fork provably happened and the child is parked pre-exec. Bounded
         // wait (poll, not a bare read): a failed spawn cannot hang the
@@ -1594,7 +1661,8 @@ mod tests {
         // Close-only pin: while the forked child holds the inherited
         // description, the immediate reacquire is refused. If this ever
         // succeeds, an explicit unlock crept into the data-dir lease drop
-        // and the worker-descriptor guarantee regressed.
+        // and the worker-descriptor guarantee regressed. (The refused
+        // attempt's own descriptor closes again when the Err returns.)
         let immediate = try_acquire_exclusive(&dir, LeaseMode::AppOwner);
         assert!(
             matches!(immediate, Err(OwnershipError::AlreadyHeld)),
@@ -1602,20 +1670,123 @@ mod tests {
              pre-exec child holds the description: {immediate:?}"
         );
 
-        // Release the child: it execs, FD_CLOEXEC closes the inherited
-        // reference, the last description reference closes, and the lock
-        // frees. The bounded reacquire starts while that window may still
-        // be open — that is the tolerance being tested — then joins the
-        // child and asserts success.
-        drop(release);
-        let reacquired =
-            reacquire_after_release(&dir, |d| try_acquire_exclusive(d, LeaseMode::AppOwner));
-        let mut child = spawner.join().expect("spawner thread");
-        child.wait().expect("child exit");
+        // Causal retry: the child is STILL parked — the only park byte is
+        // the one this closure writes on its FIRST observed `AlreadyHeld`.
+        // The first attempt therefore provably meets a held description;
+        // the error returns to the helper, which retries while the child
+        // execs and FD_CLOEXEC closes the inherited reference.
+        let child_released = Cell::new(false);
+        let attempts = Cell::new(0u32);
+        let reacquired = reacquire_after_release(&dir, |d| {
+            attempts.set(attempts.get() + 1);
+            let attempt = try_acquire_exclusive(d, LeaseMode::AppOwner);
+            if !child_released.get() && matches!(attempt, Err(OwnershipError::AlreadyHeld)) {
+                // First acknowledged contention: release the child NOW.
+                child_released.set(true);
+                unsafe {
+                    let _ = libc::write(park_wr, b"x".as_ptr().cast(), 1);
+                }
+            }
+            attempt
+        });
+        assert!(
+            child_released.get(),
+            "the retry helper must observe a first AlreadyHeld inside the \
+             fork window (attempts: {})",
+            attempts.get()
+        );
+        assert!(
+            attempts.get() >= 2,
+            "the retry helper must retry after the acknowledged AlreadyHeld \
+             (attempts: {})",
+            attempts.get()
+        );
         reacquired.expect("lease after release (bounded for the fork window)");
-        unsafe {
-            libc::close(go_rd);
-            libc::close(go_wr);
-        }
+
+        // The window is closed: join the spawner, reap the child, and
+        // assert it exec'd and exited cleanly. `fixture` then drops:
+        // release (idempotent) and close every parent pipe endpoint.
+        let mut child = fixture
+            .spawner
+            .take()
+            .expect("spawner thread")
+            .join()
+            .expect("spawner must not panic");
+        let status = child.wait().expect("fork-window child exit");
+        assert!(
+            status.success(),
+            "the released child must exec and exit cleanly: {status:?}"
+        );
+    }
+
+    /// review3502 finding 1 coverage: the tolerance is BOUNDED. A lease
+    /// that never frees must fail at the helper deadline (not succeed,
+    /// not hang), and the helper must have actually retried the
+    /// contention before giving up.
+    #[test]
+    fn reacquire_helper_exhausts_its_deadline_on_persistent_contention() {
+        let (_g, dir) = owned_dir();
+        // A real in-process holder: every attempt maps WouldBlock →
+        // AlreadyHeld, deterministically.
+        let _stuck = try_acquire_exclusive(&dir, LeaseMode::AppOwner).expect("stuck holder");
+        let attempts = std::cell::Cell::new(0u32);
+        let deadline = Duration::from_millis(300);
+        let start = Instant::now();
+        let result = reacquire_until(
+            &dir,
+            |d| {
+                attempts.set(attempts.get() + 1);
+                try_acquire_exclusive(d, LeaseMode::AppOwner)
+            },
+            deadline,
+        );
+        assert!(
+            matches!(result, Err(OwnershipError::AlreadyHeld)),
+            "persistent contention must surface AlreadyHeld, not success: {result:?}"
+        );
+        assert!(
+            attempts.get() >= 2,
+            "the helper must retry contention before the deadline ({} attempts)",
+            attempts.get()
+        );
+        assert!(
+            start.elapsed() >= deadline,
+            "the deadline must be honored (waited {:?})",
+            start.elapsed()
+        );
+        assert!(
+            start.elapsed() < deadline + Duration::from_secs(2),
+            "deadline exhaustion must be bounded, not a hang (waited {:?})",
+            start.elapsed()
+        );
+    }
+
+    /// review3502 finding 1 coverage: only `AlreadyHeld` is retryable. A
+    /// non-contention error must pass through on the FIRST attempt,
+    /// unchanged — the helper must never mask or retry real failures.
+    #[test]
+    fn reacquire_helper_passes_non_contention_errors_through_without_retry() {
+        let (_g, dir) = owned_dir();
+        let attempts = std::cell::Cell::new(0u32);
+        let result = reacquire_until(
+            &dir,
+            |_| {
+                attempts.set(attempts.get() + 1);
+                Err(OwnershipError::Canonicalize(
+                    PathBuf::from("/synthetic-passthrough-probe"),
+                    std::io::Error::from_raw_os_error(1),
+                ))
+            },
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            attempts.get(),
+            1,
+            "non-AlreadyHeld errors must not be retried"
+        );
+        assert!(
+            matches!(result, Err(OwnershipError::Canonicalize(_, _))),
+            "the original error must be returned unchanged: {result:?}"
+        );
     }
 }
