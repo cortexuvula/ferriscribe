@@ -13,8 +13,8 @@ untracked, non-ignored files) into one of:
                    synthetic harness reads, or a move-only cfg(not(...)) re-wrap)
   shared           accepted-work file that ALSO carries synthetic-native-gated
                    additions, or a build manifest both graphs depend on
-  release-meta     version bump, release notes, this audit, its generator
-                   and the generator's regression tests (not product code)
+  release-meta     version bump, release notes, this audit, its generator,
+                   regression tests and CI/security maintenance (not product code)
 
 Each entry carries per-file gating evidence and a sha256 of the working-tree
 bytes, so a reviewer can bind the audit to the exact content under review.
@@ -759,12 +759,12 @@ def gated_declaration_guard(root: Path, path: str, _seen: set[str] | None = None
 # --------------------------------------------------------------------------
 
 MANIFEST_NOTE = {
-    "Cargo.toml": "workspace manifest: adds `exclude = [\"vendor/tauri-plugin-single-instance-stage19\"]` (the optional Stage-19 dependency is not a workspace member); every other line is unchanged",
-    "crates/db/Cargo.toml": "manifest: declares `[features] synthetic-native = []` (default = []) next to the accepted custody/pool dependency additions (sha2, fs2, libc, rusqlite `hooks` for the Stage10 C2 test mechanism)",
+    "Cargo.toml": "workspace manifest: adds `exclude = [\"vendor/tauri-plugin-single-instance-stage19\"]` (the optional Stage-19 dependency is not a workspace member); accepted advisory clearance also raises rust-version to 1.89 and rusqlite to 0.42 (SQLCipher 4.20.0 / SQLite 3.54.1)",
+    "crates/db/Cargo.toml": "manifest: declares `[features] synthetic-native = []` (default = []) next to the accepted custody/pool dependency additions (sha2, fs2, libc, rusqlite `hooks` for the Stage10 C2 test mechanism); advisory clearance aligns r2d2_sqlite 0.37 with rusqlite 0.42",
     "crates/security/Cargo.toml": "manifest: adds `[features] default = []` / `synthetic-native = []` only",
-    "crates/backup/Cargo.toml": "manifest: adds `synthetic-verifier = []` and `synthetic-native = [medical-security/synthetic-native, medical-db/synthetic-native]` (both off by default) next to the accepted verifier binaries and dependencies (fs2, rcgen, tokio-rustls, rustls-pemfile)",
+    "crates/backup/Cargo.toml": "manifest: adds `synthetic-verifier = []` and `synthetic-native = [medical-security/synthetic-native, medical-db/synthetic-native]` (both off by default) next to the accepted verifier binaries and dependencies (fs2, rcgen, tokio-rustls, rustls-pemfile); advisory clearance raises rust-version to 1.89",
     "src-tauri/Cargo.toml": "manifest: `[features] default = []`; `synthetic-native = [custom-protocol, medical-*/synthetic-native, dep:stage19-single-instance]`; line 75 declares the optional path dependency `stage19-single-instance` -> vendor/tauri-plugin-single-instance-stage19; version carrier 0.85.1 -> 0.86.0",
-    "Cargo.lock": "lockfile: new accepted dependencies, the optional stage19-single-instance path package, and the rust-medical-assistant 0.86.0 version bump",
+    "Cargo.lock": "lockfile: new accepted dependencies, the optional stage19-single-instance path package, the rust-medical-assistant 0.86.0 version bump, and reviewed dependency/advisory updates including rusqlite 0.42 / libsqlite3-sys 0.40 / quinn-udp 0.5.16",
 }
 
 STATIC_RULES: dict[str, tuple[str, dict]] = {
@@ -795,6 +795,28 @@ STATIC_RULES: dict[str, tuple[str, dict]] = {
 def static_rule_for(path: str) -> tuple[str, dict] | None:
     if path in STATIC_RULES:
         return STATIC_RULES[path]
+    if path in (
+        ".github/workflows/audit.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "README.md",
+        "docs/security/RUSTSEC-2026-0429-exception.md",
+        "scripts/audit-0429-guard.mjs",
+    ):
+        return (
+            "release-meta",
+            {"kind": "release-maintenance", "detail": "reviewed CI, release documentation or advisory-clearance maintenance; no Stage-19 product code"},
+        )
+    if path == "package-lock.json":
+        return (
+            "release-meta",
+            {"kind": "npm-lockfile", "detail": "npm-managed dependency updates and root version alignment to 0.86.0; not a check-version-sync carrier; never hand-edited"},
+        )
+    if path == "scripts/transcript-layout/verify.py":
+        return (
+            "stage17-18",
+            {"kind": "frontend-test-harness", "detail": "synthetic rendered-UI acceptance harness for the accepted stages; no Stage-19 gating or Rust product code"},
+        )
     if path in ("package.json", "src-tauri/tauri.conf.json"):
         return (
             "release-meta",
@@ -1048,7 +1070,7 @@ def main() -> int:
             "stage17-18": "accepted DB-safety work with no Stage-19 gating",
             "stage19-dormant": "every changed line is inert in default builds: behind #[cfg(feature = \"synthetic-native\")], a cfg! macro branch that is constant-false, a module declared (directly or through any number of ancestors) under such a gate, an optional dependency, an alternate config only the synthetic harness loads, or a move-only #[cfg(not(feature = \"synthetic-native\"))] re-wrap of the original code",
             "shared": "accepted-work file that also carries synthetic-native-gated statement-level probes/alternate paths, or a cargo manifest/lockfile both graphs depend on",
-            "release-meta": "version carriers, release notes, CHANGELOG, this audit, its generator and the generator's regression tests (not product code)",
+            "release-meta": "version carriers, release notes, CHANGELOG, this audit, its generator, regression tests, npm lockfile and CI/security maintenance (not product code)",
         },
         "verification": {"env": verification_env, "steps": verification},
         "files": entries,
