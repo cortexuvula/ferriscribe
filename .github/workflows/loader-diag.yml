@@ -1,0 +1,337 @@
+name: loader-diag (t_c34d0c71)
+
+# Owned diagnostic workflow for kanban card t_c34d0c71 (assignee: turing).
+#
+# Purpose: capture the Windows loader diagnostics for the
+# rust-medical-assistant lib-test executable that exits 0xC0000139
+# (STATUS_ENTRYPOINT_NOT_FOUND) at process start on hosted Windows runners,
+# before the test harness prints anything (observed on runs 46356532719 and
+# 46356528385). The diagnosis must name the exact DLL and the exact missing
+# entry point, not a dependency guess.
+#
+# Scope guarantees:
+# - Every matrix job checks out an EXACT frozen commit (detached, read-only)
+#   and never pushes, merges or edits producer refs (PR154 1487d49e and
+#   PR155 63431242 are frozen by the parent card).
+# - Staging replicates ci.yml's capture-windows job where it matters: same
+#   action pins (checkout v7, setup-node v6, dtolnay stable, rust-cache v2),
+#   same `node scripts/build-sidecar.mjs --debug`, same backup-refusal test,
+#   same cargo command byte-for-byte, same default pwsh 7 shell.
+# - Diagnostics contain paths, versions, hashes, error codes, import and
+#   export tables only. No environment dumps, no tokens, no build logs.
+# - ldprobe (diag/ldprobe.rs) is a standalone rustc-compiled probe with no
+#   crates; its PE parser was cross-validated off-Windows against
+#   llvm-objdump on an MSVC DLL and a cross-compiled Windows exe (14/14
+#   matching DLL names, delay-load directories included).
+
+on:
+  push:
+    branches: [diag/windows-loader-entrypoint-t_c34d0c71]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  loader-diag:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # PR154 head: xcap 0.9.8 migration + cfg'd symlink fixtures.
+          # Control — hosted run 46356528385 / job 141641806873 failed
+          # 0xC0000139 on this exact SHA (Codie-verified).
+          - label: r154-1487d49e
+            ref: 1487d49efe5ad4b285bace18d8bf83436373ebc4
+          # PR155 head: lopdf 0.46 fixture builder on top of PR154 (lock
+          # delta is pure-Rust crates only). Hosted run 46356532719 /
+          # job 141641821690 failed 0xC0000139 on this exact SHA.
+          - label: r155-63431242
+            ref: 634312421dd5f252030ddd0ca671456c8e85f8d4
+          # Earlier baseline: 5e2b14fd (PR154's base — xcap 0.4.1) with ONLY
+          # the Codie-approved cfg unit 8375b737 cherry-picked so the
+          # Windows lib test links (verified: same cleanup_drain.rs blob
+          # acb6ca8d as 1487d49e). Distinguishes "inherited from the
+          # pre-xcap-0.9 dependency graph" from "introduced by xcap 0.9.8".
+          - label: base5e2b14fd-cfg-221b69b2
+            ref: 221b69b258572201d07227711de83a0ab46d9c51
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact frozen ref (detached, read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.ref }}
+      - name: Checkout this diagnostic branch (ldprobe + this workflow only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: diag-src
+          sparse-checkout: |
+            diag
+            .github/workflows/loader-diag.yml
+
+      - name: Record identity - checkout SHA/tree, workflow bytes, runner, toolchain
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force diag | Out-Null
+          $o = [System.Collections.Generic.List[string]]::new()
+          $o.Add("matrix_label=${{ matrix.label }}")
+          $o.Add("matrix_ref=${{ matrix.ref }}")
+          $o.Add("HEAD=$(git rev-parse HEAD)")
+          $o.Add("TREE=$(git rev-parse 'HEAD^{tree}')")
+          $o.Add("loader-diag.yml_sha256=$((Get-FileHash diag-src/.github/workflows/loader-diag.yml -Algorithm SHA256).Hash.ToLower())")
+          $o.Add("ci.yml_sha256=$((Get-FileHash .github/workflows/ci.yml -Algorithm SHA256).Hash.ToLower())")
+          $o.Add("build-sidecar.mjs_sha256=$((Get-FileHash scripts/build-sidecar.mjs -Algorithm SHA256).Hash.ToLower())")
+          $o.Add("Cargo.lock_sha256=$((Get-FileHash Cargo.lock -Algorithm SHA256).Hash.ToLower())")
+          $o.Add("ldprobe.rs_sha256=$((Get-FileHash diag-src/diag/ldprobe.rs -Algorithm SHA256).Hash.ToLower())")
+          $o.Add("runner_image=$env:ImageOS/$env:ImageVersion")
+          $o.Add("runner_name=$env:RUNNER_NAME")
+          $o.Add("os=$([System.Environment]::OSVersion.VersionString)")
+          $o.Add("pwsh=$($PSVersionTable.PSVersion)")
+          $o | Out-File diag/00-identity.txt -Encoding utf8
+          $o | ForEach-Object { Write-Host $_ }
+          git log -1 --format='commit %H%ntree %T%nparents %P%nsubject %s' | Out-File diag/00-git-log.txt -Encoding utf8
+          rustc -vV | Out-File diag/00-rustc-vV.txt -Encoding utf8
+          cargo -V    | Out-File diag/00-cargo-V.txt -Encoding utf8
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - uses: swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+
+      - name: Stage backup sidecar (debug) - identical to ci.yml
+        run: node scripts/build-sidecar.mjs --debug
+
+      - name: Verify non-Unix file-backed verifier refuses before Io - identical to ci.yml
+        run: cargo test -p medical-backup --test non_unix_verifier_refusal --locked
+
+      - name: Compile Windows capture backend and test geometry only - byte-identical ci.yml command (expected RED)
+        id: exact_command
+        continue-on-error: true
+        run: cargo test -p rust-medical-assistant --lib screen_capture::tests --locked
+
+      - name: Build via --no-run, locate the test executable, rerun it raw, capture exit codes
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $repo = (Get-Location).Path
+          cmd /c "cargo test -p rust-medical-assistant --lib screen_capture::tests --locked --no-run > diag\01-build-no-run.log 2>&1"
+          "EXIT=$LASTEXITCODE" | Out-File diag/01-build-no-run-exit.txt -Encoding utf8
+          $log = ''
+          if (Test-Path diag\01-build-no-run.log) { $log = (Get-Content diag\01-build-no-run.log -Raw) -replace "`e\[[0-9;]*m", '' }
+          $m = [regex]::Matches($log, '(?:Executable|Running)\s+unittests\s+.*?\((.+?)\)')
+          $exe = $null
+          if ($m.Count -gt 0) { $exe = (Resolve-Path $m[$m.Count-1].Groups[1].Value.Trim()).Path }
+          if ($exe) {
+            $exe | Out-File diag\exe-path.txt -Encoding utf8
+            Add-Content $env:GITHUB_ENV "EXE_PATH=$exe"
+            Write-Host "EXE=$exe"
+          } else {
+            'EXE_NOT_FOUND' | Out-File diag\exe-path.txt -Encoding utf8
+            Write-Host 'no unittests executable found in --no-run log'
+          }
+          if ($exe) {
+            # Raw rerun of the same executable with the same filter from the
+            # package dir (cargo runs test binaries with cwd = package root).
+            Push-Location src-tauri
+            cmd /c "`"$exe`" screen_capture::tests > `"$repo\diag\03-direct-run-cwd-srctauri.log`" 2>&1"
+            "EXIT=0x{0:X8}" -f $LASTEXITCODE | Out-File "$repo\diag\03-direct-run-exit.txt" -Encoding utf8
+            cmd /c "`"$exe`" --list > `"$repo\diag\03b-direct-list.log`" 2>&1"
+            "EXIT=0x{0:X8}" -f $LASTEXITCODE | Out-File "$repo\diag\03b-direct-list-exit.txt" -Encoding utf8
+            Pop-Location
+            # Differential experiment (diagnostic only): PATH restricted to
+            # the Windows system directories. If the loader failure persists,
+            # PATH shadowing is ruled out; if it clears, a PATH entry was
+            # supplying a DLL that fails to satisfy the import table.
+            Push-Location src-tauri
+            $oldPath = $env:PATH
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem"
+            cmd /c "`"$exe`" screen_capture::tests > `"$repo\diag\03c-direct-run-minimal-path.log`" 2>&1"
+            "EXIT=0x{0:X8}" -f $LASTEXITCODE | Out-File "$repo\diag\03c-direct-run-minimal-path-exit.txt" -Encoding utf8
+            $env:PATH = $oldPath
+            Pop-Location
+            (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() | Out-File diag\03-exe-sha256.txt -Encoding utf8
+            Get-Item $exe | Select-Object FullName,Length,LastWriteTimeUtc | Format-List | Out-File diag\03-exe-fileinfo.txt -Encoding utf8
+            (Get-Item $exe).VersionInfo | Format-List FileVersion,ProductVersion,CompanyName,FileDescription,OriginalFilename | Out-File diag\03-exe-versioninfo.txt -Encoding utf8
+          }
+          exit 0
+
+      - name: Capture loader-related Windows event log entries
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $since = (Get-Date).AddMinutes(-180)
+          foreach ($log in @('System','Application')) {
+            $out = "diag\07-events-$log.txt"
+            try {
+              $ev = Get-WinEvent -FilterHashtable @{LogName=$log; StartTime=$since} -ErrorAction Stop |
+                Where-Object { $_.ProviderName -match 'Application Popup|Application Error|Windows Error Reporting|SideBySide' -or $_.Id -in 26,33,59,1000,1001 }
+              if ($ev) { $ev | Select-Object TimeCreated,LogName,ProviderName,Id,LevelDisplayName,Message | Format-List | Out-File $out -Encoding utf8 }
+              else { "no matching events since $since" | Out-File $out -Encoding utf8 }
+            } catch { "error reading ${log}: $($_.Exception.Message)" | Out-File $out -Encoding utf8 }
+          }
+          exit 0
+
+      - name: Locate dumpbin (VS) and dump import tables of the executable
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = $null
+          if (Test-Path $vswhere) {
+            $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' 2>$null | Select-Object -First 1
+          }
+          if (-not $dumpbin) {
+            $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          }
+          Write-Host "DUMPBIN=$dumpbin"
+          if ($dumpbin) {
+            "DUMPBIN=$dumpbin" | Out-File diag\05-dumpbin-path.txt -Encoding utf8
+            Add-Content $env:GITHUB_ENV "DUMPBIN_PATH=$dumpbin"
+          }
+          if ($dumpbin -and $env:EXE_PATH -and (Test-Path $env:EXE_PATH)) {
+            & $dumpbin /nologo /dependents $env:EXE_PATH > diag\05-dumpbin-dependents.txt 2>&1
+            & $dumpbin /nologo /imports $env:EXE_PATH     > diag\05-dumpbin-imports.txt 2>&1
+            & $dumpbin /nologo /headers $env:EXE_PATH     > diag\05-dumpbin-headers.txt 2>&1
+            & $dumpbin /nologo /loadconfig $env:EXE_PATH  > diag\05-dumpbin-loadconfig.txt 2>&1
+          }
+          exit 0
+
+      - name: Compile ldprobe and probe the loader from the executable's own directory
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $repo = (Get-Location).Path
+          $env:LDPROBE_RUSTC_VERSION = (rustc -vV | Select-String '^rustc ' | Select-Object -First 1).Line.Trim()
+          cmd /c "rustc -O --edition 2021 diag-src\diag\ldprobe.rs -o diag\ldprobe.exe > diag\04-probe-build.log 2>&1"
+          "EXIT=$LASTEXITCODE" | Out-File diag\04-probe-build-exit.txt -Encoding utf8
+          $exe = $env:EXE_PATH
+          if (-not $exe) { $exe = Get-Content diag\exe-path.txt -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'EXE_NOT' } | Select-Object -First 1 }
+          if ($exe -and (Test-Path $exe) -and (Test-Path diag\ldprobe.exe)) {
+            $dir = Split-Path $exe
+            Copy-Item diag\ldprobe.exe (Join-Path $dir 'ldprobe.exe') -Force
+            # Run 1: cwd = the executable's own directory. The probe's
+            # application directory IS the target's directory, so every
+            # LoadLibraryExW by name replays the loader's search exactly.
+            Push-Location $dir
+            cmd /c "ldprobe.exe `"$exe`" --json `"$repo\diag\probe-report-cwd-exedir.json`" > `"$repo\diag\04-probe-cwd-exedir.txt`" 2>&1"
+            "EXIT=$LASTEXITCODE" | Out-File "$repo\diag\04-probe-cwd-exedir-exit.txt" -Encoding utf8
+            Pop-Location
+            # Run 2: cwd = src-tauri (the cwd cargo test uses). Application
+            # directory is still the target's; only the cwd leg differs.
+            Push-Location src-tauri
+            cmd /c "`"$dir\ldprobe.exe`" `"$exe`" --json `"$repo\diag\probe-report-cwd-srctauri.json`" > `"$repo\diag\04-probe-cwd-srctauri.txt`" 2>&1"
+            "EXIT=$LASTEXITCODE" | Out-File "$repo\diag\04-probe-cwd-srctauri-exit.txt" -Encoding utf8
+            Pop-Location
+            # Contents of the executable's own directory: DLL search step 1.
+            Get-ChildItem -Force $dir | Select-Object Mode,Length,LastWriteTimeUtc,Name | Format-Table -AutoSize | Out-File diag\08b-exe-dir-listing.txt -Encoding utf8
+          } else {
+            'probe not run: executable or ldprobe.exe missing' | Out-File diag\04-probe-cwd-exedir.txt -Encoding utf8
+          }
+          exit 0
+
+      - name: Resolve every imported DLL through the loader search order - versions, hashes, exports
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $exe = $env:EXE_PATH
+          $dumpbin = $env:DUMPBIN_PATH
+          New-Item -ItemType Directory -Force diag\exports | Out-Null
+          $sys32 = [Environment]::SystemDirectory
+          $win = $env:SystemRoot
+          $exeDir = if ($exe) { Split-Path $exe } else { $null }
+          $pathDirs = $env:PATH -split ';' | Where-Object { $_ }
+          $hdr = "PATH ($($pathDirs.Count) entries):"
+          ($hdr + $pathDirs) | Out-File diag\09-path.txt -Encoding utf8
+          $knownSet = @{}
+          try {
+            $kd = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs'
+            $kd.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object { $knownSet[$_.Value.ToString().ToLowerInvariant()] = $true }
+          } catch { Write-Host "KnownDLLs read failed: $($_.Exception.Message)" }
+          $names = @()
+          foreach ($f in 'diag\probe-report-cwd-exedir.json','diag\probe-report-cwd-srctauri.json') {
+            if (Test-Path $f) {
+              try {
+                $j = Get-Content $f -Raw | ConvertFrom-Json
+                $names += $j.entries | ForEach-Object { $_.dll }
+                $names += $j.entries | ForEach-Object { $_.children | ForEach-Object { $_.dll } } | Where-Object { $_ }
+              } catch { Write-Host "parse $f failed: $($_.Exception.Message)" }
+            }
+          }
+          $names = $names | Where-Object { $_ } | Sort-Object -Unique
+          Write-Host "resolving $($names.Count) distinct DLL names"
+          $lines = @()
+          foreach ($n in $names) {
+            $isKnown = $knownSet.ContainsKey($n.ToLowerInvariant())
+            $cands = @()
+            foreach ($d in (@($exeDir) + @($sys32) + @($win) + @((Get-Location).Path) + $pathDirs)) {
+              if ($d) {
+                $p = Join-Path $d $n
+                if (Test-Path -LiteralPath $p) { $cands += (Resolve-Path -LiteralPath $p).Path }
+              }
+            }
+            $resolved = if ($isKnown) { Join-Path $sys32 $n } elseif ($cands.Count) { $cands[0] } else { $null }
+            $lines += "=== $n  KnownDLL=$isKnown  resolved=$(if ($resolved) { $resolved } else { '<NOT FOUND>' })"
+            foreach ($c in $cands) {
+              $fi = Get-Item -LiteralPath $c
+              $h = (Get-FileHash -LiteralPath $c -Algorithm SHA256).Hash.ToLowerInvariant()
+              $v = $fi.VersionInfo
+              $lines += "    candidate: $c  size=$($fi.Length)  filever='$($v.FileVersion)'  prodver='$($v.ProductVersion)'  company='$($v.CompanyName)'  sha256=$h"
+            }
+            if ($resolved -and $dumpbin -and (Test-Path -LiteralPath $resolved)) {
+              $safe = ($n -replace '[^A-Za-z0-9._-]', '_')
+              & $dumpbin /nologo /exports $resolved > "diag\exports\$safe.txt" 2>&1
+              if ($resolved -notlike "$win\*") {
+                & $dumpbin /nologo /imports $resolved > "diag\imports-$safe.txt" 2>&1
+              }
+            }
+          }
+          $lines | Out-File diag\06-dll-resolution.txt -Encoding utf8
+          # Runtime DLL names the import tables might reference, via where.exe.
+          foreach ($w in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','concrt140.dll','ucrtbase.dll','onnxruntime.dll','WebView2Loader.dll','libcrypto-3-x64.dll','libssl-3-x64.dll','pdfium.dll','d3d11.dll','dxgi.dll','mfplat.dll') {
+            $r = cmd /c "where.exe $w 2>&1"
+            "where.exe $w -> $($r -join ' | ')" | Out-File diag\09b-where-dlls.txt -Encoding utf8 -Append
+          }
+          # All DLLs under target\ and src-tauri\ (build-staged runtime files).
+          Get-ChildItem -Path target,src-tauri -Recurse -Filter *.dll -ErrorAction SilentlyContinue |
+            Select-Object FullName,Length,LastWriteTimeUtc | Format-Table -AutoSize | Out-File diag\08-dlls-under-target.txt -Encoding utf8
+          # Which PATH directories contain DLLs (names and counts) - shadowing sources.
+          $pathDirs | ForEach-Object {
+            $dlls = @(Get-ChildItem -LiteralPath $_ -Filter *.dll -ErrorAction SilentlyContinue)
+            if ($dlls.Count) { "[$_] $($dlls.Count) dlls: " + (($dlls.Name | Sort-Object) -join ', ') }
+          } | Out-File diag\09c-path-dlls.txt -Encoding utf8
+          exit 0
+
+      - name: Independent import-table cross-check with llvm-readobj
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cmd /c "rustup component add llvm-tools-preview > diag\10-llvm-tools-install.log 2>&1"
+          $sysroot = (rustc --print sysroot).Trim()
+          $readobj = Get-ChildItem "$sysroot\lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-readobj.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $readobj) { $readobj = Get-Command llvm-readobj -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source }
+          if ($readobj -and $env:EXE_PATH -and (Test-Path $env:EXE_PATH)) {
+            & $readobj --file-headers --coff-imports --coff-loadconfig $env:EXE_PATH > diag\10-llvm-readobj.txt 2>&1
+          } else {
+            "llvm-readobj not located (sysroot=$sysroot)" | Out-File diag\10-llvm-readobj.txt -Encoding utf8
+          }
+          exit 0
+
+      - name: Final workspace state and diagnostics manifest
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          git status --porcelain | Out-File diag\11-git-status.txt -Encoding utf8
+          Get-ChildItem -Recurse diag -File | Select-Object Length,FullName | Sort-Object FullName | Format-Table -AutoSize | Out-File diag\11-manifest.txt -Encoding utf8
+          exit 0
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: loader-diag-${{ matrix.label }}
+          path: diag
+          retention-days: 14
+          if-no-files-found: warn
