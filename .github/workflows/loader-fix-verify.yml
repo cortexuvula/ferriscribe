@@ -41,6 +41,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: diag/windows-loader-entrypoint-t_c34d0c71
+          path: diag-src
           sparse-checkout: diag
 
       - name: Record identity
@@ -100,7 +101,7 @@ jobs:
             "EXIT=0x{0:X8}" -f $LASTEXITCODE | Out-File "$repo\diag\03b-direct-list-exit.txt" -Encoding utf8
             Pop-Location
             $env:LDPROBE_RUSTC_VERSION = (rustc -vV | Select-String '^rustc ' | Select-Object -First 1).Line.Trim()
-            cmd /c "rustc -O --edition 2021 diag\ldprobe.rs -o diag\ldprobe.exe > diag\04-probe-build.log 2>&1"
+            cmd /c "rustc -O --edition 2021 diag-src\diag\ldprobe.rs -o diag\ldprobe.exe > diag\04-probe-build.log 2>&1"
             if (Test-Path diag\ldprobe.exe) {
               $dir = Split-Path $exe
               Copy-Item diag\ldprobe.exe (Join-Path $dir 'ldprobe.exe') -Force
