@@ -1418,6 +1418,543 @@ mod tests {
         assert_eq!(results[1].page_count, 1);
     }
 
+    /// Builds a PDF whose object 6 is a compressed object inside object
+    /// stream 8, while object stream 8's `/Length` is an indirect reference
+    /// to object 6: resolving the stream length requires decompressing the
+    /// very stream whose length is being resolved — a reference cycle
+    /// through an object stream.
+    ///
+    /// lopdf 0.42's `get_compressed_object` drops the caller's
+    /// `already_seen` set, so this recursed without bound and overflowed the
+    /// stack (`catch_unwind` cannot catch a stack overflow — the process
+    /// aborts). lopdf 0.46+ threads the set through, resolves the cycle to a
+    /// `ReferenceCycle` error, and the page text layer still extracts.
+    fn build_object_stream_reference_cycle_pdf() -> Vec<u8> {
+        let content_stream: &[u8] = b"BT /F1 24 Tf 72 700 Td (Hello PDF) Tj ET";
+        // Object 6 has no direct body: it lives compressed inside object
+        // stream 8. Object 7 is the xref stream, appended last so its offset
+        // is known before the entry table is built.
+        let objs: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                4,
+                [
+                    b"<< /Length ".to_vec(),
+                    content_stream.len().to_string().into_bytes(),
+                    b" >>\nstream\n".to_vec(),
+                    content_stream.to_vec(),
+                    b"\nendstream".to_vec(),
+                ]
+                .concat(),
+            ),
+            (
+                5,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ),
+            (
+                8,
+                // /Length 6 0 R is the cycle: object 6 lives in this stream.
+                b"<< /Type /ObjStm /N 1 /First 4 /Length 6 0 R >>\nstream\n\
+6 0 << /Self 6 0 R >>\nendstream"
+                    .to_vec(),
+            ),
+        ];
+
+        let mut out: Vec<u8> = b"%PDF-1.5\n".to_vec();
+        let mut offsets: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+        for (num, body) in &objs {
+            offsets.insert(*num, out.len());
+            out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+
+        // Xref stream (object 7). W = [1 4 1]: one type byte, a 4-byte field,
+        // a 1-byte field; entries cover object numbers 0..=8.
+        offsets.insert(7, out.len());
+        let mut entries: Vec<u8> = Vec::new();
+        for num in 0u32..=8 {
+            let (etype, field2, field3): (u8, u32, u8) = match num {
+                0 => (0, 0, 0xFF), // free head
+                6 => (2, 8, 0),    // compressed in ObjStm 8, index 0
+                7 => (1, 0, 0),    // patched below with the stream's offset
+                n => (1, *offsets.get(&n).unwrap() as u32, 0),
+            };
+            entries.push(etype);
+            entries.extend_from_slice(&field2.to_be_bytes());
+            entries.push(field3);
+        }
+        let off7 = *offsets.get(&7).unwrap() as u32;
+        entries[7 * 6 + 1..7 * 6 + 5].copy_from_slice(&off7.to_be_bytes());
+
+        out.extend_from_slice(
+            format!(
+                "7 0 obj\n<< /Type /XRef /Size 9 /Root 1 0 R /W [1 4 1] /Length {} >>\nstream\n",
+                entries.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&entries);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        out.extend_from_slice(format!("startxref\n{off7}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn object_stream_reference_cycle_pdf_does_not_hang_or_crash_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cycle = dir.path().join("cycle.pdf");
+        std::fs::write(&cycle, build_object_stream_reference_cycle_pdf()).unwrap();
+        let next = dir.path().join("next.txt");
+        std::fs::write(&next, "synthetic next document").unwrap();
+
+        // On the pre-fork runtime (pdf-extract 0.12.1 over lopdf 0.42) this
+        // call stack-overflows and the whole test binary aborts — the exact
+        // production hazard: MAX_OCR_FILE_BYTES bounds input size and
+        // catch_unwind covers panics, but neither covers a stack overflow.
+        // On lopdf 0.46+ the cycle resolves to an error, the cycle object is
+        // inert, and the page text layer still extracts.
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+        let results = extract_text(
+            &[
+                cycle.to_string_lossy().to_string(),
+                next.to_string_lossy().to_string(),
+            ],
+            "unused",
+            provider,
+        )
+        .await
+        .expect("a crafted cycle PDF must not hang or abort the import batch");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].filename, "cycle.pdf");
+        assert_eq!(results[0].page_count, 1);
+        assert!(
+            results[0].text.contains("Hello PDF"),
+            "cycle PDF text layer should extract, got {:?}",
+            results[0].text
+        );
+        assert_eq!(results[1].text, "synthetic next document");
+        assert_eq!(results[1].page_count, 1);
+    }
+
+    /// Writes a one-page "Hello PDF" PDF encrypted V2/RC4-128 with an EMPTY
+    /// owner password and user password `USERPW` — readable by pdftotext, but
+    /// pdf-extract 0.12.1 over lopdf 0.42 returned Ok("") for it (a clean
+    /// text layer silently misread as a scanned PDF). Shared by the async
+    /// unit test and the release-profile subprocess probe.
+    fn write_encrypted_hello_pdf(path: &std::path::Path) {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{
+            Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
+            dictionary,
+        };
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![100.into(), 700.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Hello PDF")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        let pages = Dictionary::from_iter([
+            ("Type", Object::Name(b"Pages".to_vec())),
+            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+            ("Count", Object::Integer(1)),
+            ("Resources", Object::Reference(resources_id)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            ),
+        ]);
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        // The trailer /ID is part of the encryption key derivation.
+        doc.trailer.set(
+            "ID",
+            vec![
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+            ],
+        );
+
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &doc,
+            owner_password: "",
+            user_password: "USERPW",
+            key_length: 128,
+            permissions: Permissions::PRINTABLE | Permissions::COPYABLE,
+        })
+        .expect("build encryption state");
+        doc.encrypt(&state).expect("encrypt fixture");
+        doc.save(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_pdf_with_empty_owner_password_yields_its_text_layer() {
+        // lopdf 0.46+ recovers the text with the empty (owner) password,
+        // extending the "Ok(\"\") is not success" contract from the plain
+        // fixture to the encrypted-with-text-layer class.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("encrypted.pdf");
+        write_encrypted_hello_pdf(&path);
+
+        // Sync helper first: an encrypted PDF whose text layer decrypts with
+        // the empty owner password must not silently yield "".
+        let text = extract_pdf_text(&path).expect("parse the encrypted text PDF");
+        assert!(
+            text.contains("Hello PDF"),
+            "encrypted fixture text was not extracted, got {text:?}"
+        );
+
+        // Async production path: a recovered text layer must not fall through
+        // to the scanned-PDF branch (NullProvider errors on any vision call).
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+        let results = extract_text(&[path.to_string_lossy().to_string()], "unused", provider)
+            .await
+            .expect("import the encrypted PDF");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].filename, "encrypted.pdf");
+        assert_eq!(results[0].page_count, 1);
+        assert!(results[0].text.contains("Hello PDF"));
+    }
+
+    /// Writes a one-page PDF with a real "Hello PDF" text layer plus a `Do`
+    /// referencing an /Image XObject whose stream is the 20 poison bytes that
+    /// lopdf 0.46+ decodes into a zero-arity `c` operator (lopdf 0.42 decoded
+    /// them to zero operators). Before the fork's /Subtype /Form guard the
+    /// poison bytes reached `process_stream` and its operand indexing
+    /// panicked. Shared by the async unit test and the release-profile
+    /// subprocess probe.
+    fn write_garbage_xobject_pdf(path: &std::path::Path) {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+
+        let poison: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x63, 0xff, 0x9d, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x63, 0xff, 0x9d, 0x00,
+        ];
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            poison,
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "XObject" => dictionary! { "Im1" => image_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![100.into(), 700.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Hello PDF")]),
+                Operation::new("ET", vec![]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        let pages = Dictionary::from_iter([
+            ("Type", Object::Name(b"Pages".to_vec())),
+            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+            ("Count", Object::Integer(1)),
+            ("Resources", Object::Reference(resources_id)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            ),
+        ]);
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.compress();
+        doc.save(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn crafted_xobject_garbage_pdf_extracts_text_layer_and_preserves_the_next_file() {
+        // The fork's `Do` handler now skips XObjects whose /Subtype is not
+        // /Form (and `process_stream` skips under-arity operators), so the
+        // poison bytes below never reach operator dispatch: the file's real
+        // text layer extracts and the batch continues — the same outcome the
+        // pre-bump runtime (lopdf 0.42) produced. On the pre-guard fork this
+        // panicked per file in debug; in release (panic = "abort") it
+        // SIGABRT-ed the whole process — the release-profile subprocess
+        // probe below pins that it no longer does.
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = dir.path().join("garbage-xobject.pdf");
+        write_garbage_xobject_pdf(&garbage);
+        let next = dir.path().join("next.txt");
+        std::fs::write(&next, "synthetic next document").unwrap();
+
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+        let results = extract_text(
+            &[
+                garbage.to_string_lossy().to_string(),
+                next.to_string_lossy().to_string(),
+            ],
+            "unused",
+            provider,
+        )
+        .await
+        .expect("a crafted XObject PDF must not abort the import batch");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].filename, "garbage-xobject.pdf");
+        assert_eq!(results[0].page_count, 1);
+        assert!(
+            results[0].text.contains("Hello PDF"),
+            "text layer should extract with the image XObject skipped, got {:?}",
+            results[0].text
+        );
+        assert_eq!(results[1].text, "synthetic next document");
+        assert_eq!(results[1].page_count, 1);
+    }
+
+    /// Release-profile subprocess regression for the user-PDF parser (Codie
+    /// review run3496): the workspace `[profile.release]` sets
+    /// `panic = "abort"`, which defeats the per-file `catch_unwind` inside
+    /// `extract_text` — a parser panic aborts the whole process and takes the
+    /// rest of the import batch with it. `cargo test` cannot cover this
+    /// (cargo forces `panic = "unwind"` for test targets, so a caught panic
+    /// passes even under `--release`), so this test builds
+    /// `examples/ocr_release_batch.rs` with the REAL release profile and runs
+    /// it as a subprocess over the same fixtures as the unit tests above,
+    /// plus the public corpus PDF when `FERRISCRIBE_OCR_RELEASE_CORPUS_DIR`
+    /// points at a directory holding `alternate-color-space.pdf`
+    /// (sha256 bb11084997baf86b060491b40945eb1fd141fe0e5e3b897a4ecbc8c8db81268f).
+    ///
+    /// Asserts: exit code 0 (a parser panic would be SIGABRT), the probe
+    /// binary really was built with panic=abort, every fixture yields its
+    /// expected outcome, and the `BATCH-COMPLETE` sentinel is reached — i.e.
+    /// a bad file fails per-file and the following file still runs.
+    ///
+    /// Env-gated (`FERRISCRIBE_OCR_RELEASE_PROBE=1`) because it shells out
+    /// to cargo for a full release-profile build of the example (LTO +
+    /// vendored SQLCipher; minutes) — it is a lane/pre-release verification,
+    /// not part of the ordinary debug-profile suite.
+    #[test]
+    #[ignore = "env-gated: FERRISCRIBE_OCR_RELEASE_PROBE=1 (builds the release example via cargo)"]
+    fn release_profile_parser_batch_does_not_abort() {
+        if std::env::var("FERRISCRIBE_OCR_RELEASE_PROBE")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
+            return;
+        }
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("resolve workspace root");
+        let build = std::process::Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--release",
+                "--example",
+                "ocr_release_batch",
+                "-p",
+                "medical-processing",
+                "--locked",
+            ])
+            .current_dir(&workspace_root)
+            .status()
+            .expect("spawn cargo build for the release example");
+        assert!(
+            build.success(),
+            "cargo build --release --example ocr_release_batch failed"
+        );
+
+        let target_dir = std::env::var("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| workspace_root.join("target"));
+        let bin = target_dir
+            .join("release")
+            .join("examples")
+            .join("ocr_release_batch");
+        assert!(
+            bin.exists(),
+            "release example binary not found at {}",
+            bin.display()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = dir.path().join("garbage-xobject.pdf");
+        write_garbage_xobject_pdf(&garbage);
+        let encrypted = dir.path().join("encrypted.pdf");
+        write_encrypted_hello_pdf(&encrypted);
+        let cycle = dir.path().join("cycle.pdf");
+        std::fs::write(&cycle, build_object_stream_reference_cycle_pdf()).unwrap();
+        let broken = dir.path().join("broken.pdf");
+        std::fs::write(&broken, b"%PDF-1.5\nnot a valid PDF object tree\n").unwrap();
+        let next = dir.path().join("next.txt");
+        std::fs::write(&next, "synthetic next document").unwrap();
+
+        let corpus = std::env::var("FERRISCRIBE_OCR_RELEASE_CORPUS_DIR")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .map(|d| d.join("alternate-color-space.pdf"))
+            .filter(|p| p.exists());
+
+        let mut batch: Vec<std::path::PathBuf> = vec![garbage, encrypted, cycle, broken, next];
+        let has_corpus = corpus.is_some();
+        if let Some(corpus) = corpus {
+            batch.insert(1, corpus);
+        }
+
+        let mut child = std::process::Command::new(&bin)
+            .arg("--show-text")
+            .args(&batch)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the release batch probe");
+        // A regression could hang instead of aborting (e.g. an object-stream
+        // cycle looping without overflowing), so bound the run: the test must
+        // fail loudly on a hang too, not just on a signal.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if std::time::Instant::now() > deadline {
+                        let _ = child.kill();
+                        panic!("release batch probe exceeded the 600s deadline (hung)");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                Err(e) => panic!("failed to poll the probe process: {e}"),
+            }
+        };
+        let output = child.wait_with_output().expect("collect probe output");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "release probe exited with a signal (parser panic under panic=abort); stderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("panic_abort=true"),
+            "probe binary was not built with panic=abort; stdout:\n{stdout}"
+        );
+        let sentinel = format!("BATCH-COMPLETE files={}", batch.len());
+        assert!(
+            stdout.contains(&sentinel),
+            "batch sentinel {sentinel:?} missing (abort or dropped result); stdout:\n{stdout}"
+        );
+
+        let line_for = |name: &str| {
+            stdout
+                .lines()
+                .find(|l| l.starts_with(&format!("file={name} ")))
+                .unwrap_or_else(|| panic!("no result line for {name}; stdout:\n{stdout}"))
+                .to_string()
+        };
+        let field = |line: &str, key: &str| {
+            line.split_whitespace()
+                .find(|t| t.starts_with(key) && t.contains('='))
+                .unwrap_or_else(|| panic!("no {key} field in {line:?}"))
+                .split_once('=')
+                .map(|(_, value)| value.to_string())
+                .expect("split the field")
+        };
+
+        let garbage_line = line_for("garbage-xobject.pdf");
+        assert_eq!(field(&garbage_line, "page_count"), "1", "{garbage_line}");
+        assert!(garbage_line.contains("Hello PDF"), "{garbage_line}");
+
+        if has_corpus {
+            let corpus_line = line_for("alternate-color-space.pdf");
+            assert_eq!(field(&corpus_line, "page_count"), "1", "{corpus_line}");
+            let bytes: u64 = field(&corpus_line, "bytes")
+                .parse()
+                .expect("parse corpus bytes");
+            assert!(bytes > 1_000_000, "corpus text layer lost: {corpus_line}");
+        }
+
+        let encrypted_line = line_for("encrypted.pdf");
+        assert_eq!(
+            field(&encrypted_line, "page_count"),
+            "1",
+            "{encrypted_line}"
+        );
+        assert!(encrypted_line.contains("Hello PDF"), "{encrypted_line}");
+
+        let cycle_line = line_for("cycle.pdf");
+        assert_eq!(field(&cycle_line, "page_count"), "1", "{cycle_line}");
+        assert!(cycle_line.contains("Hello PDF"), "{cycle_line}");
+
+        let broken_line = line_for("broken.pdf");
+        assert_eq!(field(&broken_line, "page_count"), "0", "{broken_line}");
+        assert!(
+            broken_line.contains("[PDF could not be parsed:"),
+            "{broken_line}"
+        );
+
+        let next_line = line_for("next.txt");
+        assert_eq!(field(&next_line, "page_count"), "1", "{next_line}");
+        assert!(next_line.contains("synthetic next document"), "{next_line}");
+    }
+
     #[test]
     fn extract_pdf_text_returns_error_for_nonexistent_file() {
         let result = extract_pdf_text(Path::new("/nonexistent/path/test.pdf"));
