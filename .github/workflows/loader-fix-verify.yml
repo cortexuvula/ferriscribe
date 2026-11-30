@@ -1,0 +1,124 @@
+name: loader-fix-verify (t_c34d0c71)
+
+# Owned fix-verification workflow for kanban card t_c34d0c71 (assignee: turing).
+# Verifies repair 45d3e4a8 ("give cargo test targets the Common-Controls v6
+# SxS manifest dependency") against the exact ci.yml capture-windows command.
+#
+# RED (pre-fix) is already proven on the frozen refs: hosted runs
+# 46356528385/job 141641806873 (PR154 1487d49e) and 46356532719/job
+# 141641821690 (PR155 63431242), plus diagnostic run 46361822557 whose loader
+# probe named the missing entry point: comctl32.dll!TaskDialogIndirect, with
+# no embedded manifest in the test executable. This workflow proves GREEN on
+# the repair commit: same staging, same command, then loader evidence
+# (embedded manifest, comctl32 v6 resolution, all imports resolving).
+#
+# Read-only against frozen refs; this branch is owned by the card.
+
+on:
+  push:
+    branches: [diag/windows-loader-fix-verify-t_c34d0c71]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fix-verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: fix45d3e4a8-on-63431242
+            ref: 45d3e4a800cbee703a7774914d62a4a3d6c0386f
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact repair commit (detached, read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.ref }}
+      - name: Checkout ldprobe from the diagnostic branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: diag/windows-loader-entrypoint-t_c34d0c71
+          sparse-checkout: diag
+
+      - name: Record identity
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force diag | Out-Null
+          $o = [System.Collections.Generic.List[string]]::new()
+          $o.Add("matrix_label=${{ matrix.label }}")
+          $o.Add("matrix_ref=${{ matrix.ref }}")
+          $o.Add("HEAD=$(git rev-parse HEAD)")
+          $o.Add("TREE=$(git rev-parse 'HEAD^{tree}')")
+          $o.Add("build.rs_sha256=$((Get-FileHash src-tauri/build.rs -Algorithm SHA256).Hash.ToLower())")
+          $o.Add("Cargo.lock_sha256=$((Get-FileHash Cargo.lock -Algorithm SHA256).Hash.ToLower())")
+          $o.Add("runner_image=$env:ImageOS/$env:ImageVersion")
+          $o.Add("runner_name=$env:RUNNER_NAME")
+          $o.Add("os=$([System.Environment]::OSVersion.VersionString)")
+          $o | Out-File diag/00-identity.txt -Encoding utf8
+          $o | ForEach-Object { Write-Host $_ }
+          rustc -vV | Out-File diag/00-rustc-vV.txt -Encoding utf8
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - uses: swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+
+      - name: Stage backup sidecar (debug) - identical to ci.yml
+        run: node scripts/build-sidecar.mjs --debug
+
+      - name: Verify non-Unix file-backed verifier refuses before Io - identical to ci.yml
+        run: cargo test -p medical-backup --test non_unix_verifier_refusal --locked
+
+      - name: Compile Windows capture backend and test geometry only - byte-identical ci.yml command (expected GREEN)
+        id: exact_command
+        run: cargo test -p rust-medical-assistant --lib screen_capture::tests --locked
+
+      - name: Loader evidence - manifest, comctl32 resolution, executable run
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $repo = (Get-Location).Path
+          cmd /c "cargo test -p rust-medical-assistant --lib screen_capture::tests --locked --no-run > diag\01-build-no-run.log 2>&1"
+          "EXIT=$LASTEXITCODE" | Out-File diag/01-build-no-run-exit.txt -Encoding utf8
+          $log = ''
+          if (Test-Path diag\01-build-no-run.log) { $log = (Get-Content diag\01-build-no-run.log -Raw) -replace "`e\[[0-9;]*m", '' }
+          $m = [regex]::Matches($log, '(?:Executable|Running)\s+unittests\s+.*?\((.+?)\)')
+          $exe = $null
+          if ($m.Count -gt 0) { $exe = (Resolve-Path $m[$m.Count-1].Groups[1].Value.Trim()).Path }
+          if ($exe) {
+            $exe | Out-File diag\exe-path.txt -Encoding utf8
+            Add-Content $env:GITHUB_ENV "EXE_PATH=$exe"
+            Write-Host "EXE=$exe"
+            (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() | Out-File diag\03-exe-sha256.txt -Encoding utf8
+            # Direct run + --list from the package dir (cargo's cwd) - expect 0.
+            Push-Location src-tauri
+            cmd /c "`"$exe`" --list > `"$repo\diag\03b-direct-list.log`" 2>&1"
+            "EXIT=0x{0:X8}" -f $LASTEXITCODE | Out-File "$repo\diag\03b-direct-list-exit.txt" -Encoding utf8
+            Pop-Location
+            $env:LDPROBE_RUSTC_VERSION = (rustc -vV | Select-String '^rustc ' | Select-Object -First 1).Line.Trim()
+            cmd /c "rustc -O --edition 2021 diag\ldprobe.rs -o diag\ldprobe.exe > diag\04-probe-build.log 2>&1"
+            if (Test-Path diag\ldprobe.exe) {
+              $dir = Split-Path $exe
+              Copy-Item diag\ldprobe.exe (Join-Path $dir 'ldprobe.exe') -Force
+              Push-Location $dir
+              cmd /c "ldprobe.exe `"$exe`" --json `"$repo\diag\probe-report.json`" > `"$repo\diag\04-probe.txt`" 2>&1"
+              "EXIT=$LASTEXITCODE" | Out-File "$repo\diag\04-probe-exit.txt" -Encoding utf8
+              Pop-Location
+            } else { 'ldprobe build failed' | Out-File diag\04-probe.txt -Encoding utf8 }
+          } else {
+            'EXE_NOT_FOUND' | Out-File diag\exe-path.txt -Encoding utf8
+          }
+          exit 0
+
+      - name: Upload fix-verification diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: loader-fix-verify-${{ matrix.label }}
+          path: diag
+          retention-days: 14
+          if-no-files-found: warn
