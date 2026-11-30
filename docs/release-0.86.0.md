@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Branch | `feat/db-safety-stage17-18` off `master` @ v0.85.1 (`299f1288`) |
+| Branch | PR #151 merged into `master` at `42337124`; post-merge documentation based on `0d936860` (release audit base: `82ddba78`) |
 | Version carriers | `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `Cargo.lock` (`rust-medical-assistant`) → **0.86.0** |
 | Split audit | [`docs/release-0.86.0-split-audit.json`](release-0.86.0-split-audit.json) — every changed path classified, per-file sha256 and gating evidence |
 | Changelog | [`CHANGELOG.md`](../CHANGELOG.md) |
@@ -442,7 +442,7 @@ files audited as accepted. Fixes on the branch:
   default nor under `cfg(test)`". `scripts/test_release_split_audit.py` (18 unittest
   cases, stdlib only) pins those rules. Audit regenerated: exactly the 15
   `src-tauri/src/synthetic_native/*.rs` descendants move `stage17-18 → stage19-dormant`
-  (163 / 41 / 21 / 6, §5); no other classification changed.
+  (163 / 41 / 21 / 6 at that round; refreshed totals in §5); no other classification changed.
 
 Proofs for this pass (receipts embedded in the audit as steps `20-`…`23-`): the
 unittest suite exits **0** on Python 3.9.6 and 3.14.10 (`18 tests … OK`); the same
@@ -480,26 +480,26 @@ token is on that exact line. No live rollback, no PHI, no keychain, no install.
 
 ## 5. Release-split audit
 
-`docs/release-0.86.0-split-audit.json` (generator `scripts/release-split-audit.py`, base
-`master` = `299f1288`) covers **every** path that differs from master — the 186 original
-`git status` entries plus the version carriers and release artefacts expand to **231 files**
-(97 modified, 134 added; the audit file itself is excluded from its own list because it cannot
-carry its own digest):
+`docs/release-0.86.0-split-audit.json` (generator `scripts/release-split-audit.py`) uses
+`master` pinned to the release merge-parent **`82ddba7887d442fb0facd041e0b307f85c5f9d1c`**,
+covers **244 files** differing from that base (108 modified, 136 added), and excludes itself
+from its own digest list. Regenerated after PR #151 on `0d936860`; §4 receipts are retained
+as historical observations of their original rounds, not fresh post-merge execution:
 
 | Category | Files | Meaning |
 |---|---|---|
-| `stage17-18` | 163 | accepted work, no Stage-19 gating |
+| `stage17-18` | 170 | accepted work, no Stage-19 gating; includes the transcript-layout harness and markdown-it regression test |
 | `stage19-dormant` | 41 | every changed line behind the feature: `#[cfg(feature = "synthetic-native")]` items, `cfg!` branches that are constant-false, modules declared under such a gate — directly or through any number of ancestors (the 15 `src-tauri/src/synthetic_native/*.rs` descendants: `lib.rs:37–38` → `synthetic_native.rs:3–16`, with `backup_qualification.rs` reached through the `#[path]` alias at `synthetic_native/backup.rs:3–4`) — the optional vendored dependency, the `.sb` profile and the two alternate Tauri configs |
 | `shared` | 21 | accepted-work files that also carry gated statement-level probes/alternates (e.g. `src-tauri/src/lib.rs`, `state.rs`, `quit.rs`, `restart.rs`, `crates/backup/src/main.rs`) plus the five cargo manifests/lockfile |
-| `release-meta` | 6 | version carriers (`package.json`, `tauri.conf.json`), `CHANGELOG.md`, this document, the audit generator and its regression tests (`scripts/test_release_split_audit.py`) |
+| `release-meta` | 12 | version carriers (`package.json`, `tauri.conf.json`), `CHANGELOG.md`, this document, the audit generator and its regression tests, npm-managed `package-lock.json`, two changed CI/audit workflows, `README.md`, the security exception and its guard script |
 
 Corrected after review (R3): the first audit at `bea11619` reported 178 / 26 / 21 / 5
 because the generator looked for `mod X;` only in `mod.rs`/`lib.rs`/`main.rs` and only by
 file stem, so every `.rs` descendant of the `synthetic_native.rs` + `synthetic_native/`
 layout was labelled "not declared under a gated module". With ancestry resolved, those
-15 files are `stage19-dormant` with their declaration chain as evidence; the totals are
-exactly the reviewer's 163 accepted / 41 dormant / 21 shared, plus one `release-meta`
-path for the added regression tests. Each dormant entry now carries `gate`, `chain`
+15 files remain `stage19-dormant` with their declaration chain as evidence; the original
+review totals were 163 accepted / 41 dormant / 21 shared / 6 release-meta. The post-merge
+refresh adds no dormant files. Each dormant entry carries `gate`, `chain`
 (`module → declared_at → declaration` up to the `lib.rs` attribute) and a review note.
 
 No path is unclassified (the generator aborts on an unknown path); no file was found that
@@ -514,9 +514,9 @@ version.
   "INCOMPLETE — do not approve or ship this source"; it describes the state of the Stage-16
   wiring round on 2026-11-12, before the later Stage 17/18 repairs and the sealed rendered-UI
   acceptance. It is kept verbatim as campaign evidence and does not describe the shipped state.
-- `package-lock.json`'s root version is `0.81.0` — pre-existing drift, not a version carrier
-  per `scripts/check-version-sync.mjs` / CI; left untouched exactly as the previous four
-  release commits did.
+- `package-lock.json`'s root and root-package versions are **`0.86.0`**, aligned by npm
+  in `b4b2dfd6`; accepted as generated, never hand-edited. It is not a version carrier
+  per `scripts/check-version-sync.mjs` / CI.
 - The 13 `medical-*` library crates (`version.workspace`, 0.1.x) are deliberately **not**
   bumped: they version independently of the app (root `Cargo.toml` comment).
 

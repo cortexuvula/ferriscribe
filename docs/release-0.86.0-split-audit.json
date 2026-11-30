@@ -1,24 +1,24 @@
 {
   "schema": "ferriscribe-release-split-audit/v1",
-  "generated_utc": "2026-11-29T21:30:05Z",
-  "generator": "python3 scripts/release-split-audit.py --base master --out docs/release-0.86.0-split-audit.json --receipts /Users/cortexuvula/.hermes/profiles/turing/cache/scratch/t_896e316f-r6/receipts",
-  "branch": "feat/db-safety-stage17-18",
+  "generated_utc": "2026-11-30T02:58:28Z",
+  "generator": "python3 scripts/release-split-audit.py --base master --out docs/release-0.86.0-split-audit.json --receipts ../receipts",
+  "branch": "docs/086-postmerge-split-audit",
   "base": {
     "ref": "master",
-    "commit": "299f12889ce288b7ddfbc27b26da6fea732af832"
+    "commit": "82ddba7887d442fb0facd041e0b307f85c5f9d1c"
   },
   "version": "0.86.0",
   "counts": {
     "git_status_entries": 3,
-    "files": 231,
-    "modified": 97,
-    "added": 134,
-    "stage17-18": 163,
+    "files": 244,
+    "modified": 108,
+    "added": 136,
+    "stage17-18": 170,
     "stage19-dormant": 41,
     "shared": 21,
-    "release-meta": 6
+    "release-meta": 12
   },
-  "tree_digest_sha256": "9de851cbe02169e0b9d24415526d1ce78b9101505aad28fe63e2484948642aab",
+  "tree_digest_sha256": "ac445c6c53c00e7bb53ded82b9730e3015348249cab05cc0f523ae9adfd5d85d",
   "self": {
     "path": "docs/release-0.86.0-split-audit.json",
     "note": "this audit file is excluded from `files` (it cannot carry its own digest); it is a release-meta path"
@@ -42,7 +42,7 @@
     {
       "manifest": "crates/backup/Cargo.toml",
       "default": null,
-      "feature": "crates/backup/Cargo.toml:35 synthetic-native = [\"medical-security/synthetic-native\", \"medical-db/synthetic-native\"]",
+      "feature": "crates/backup/Cargo.toml:36 synthetic-native = [\"medical-security/synthetic-native\", \"medical-db/synthetic-native\"]",
       "default_note": "no `default` key in [features]: cargo's implicit default feature set is empty, so the feature is off unless requested with --features"
     },
     {
@@ -56,7 +56,7 @@
     "stage17-18": "accepted DB-safety work with no Stage-19 gating",
     "stage19-dormant": "every changed line is inert in default builds: behind #[cfg(feature = \"synthetic-native\")], a cfg! macro branch that is constant-false, a module declared (directly or through any number of ancestors) under such a gate, an optional dependency, an alternate config only the synthetic harness loads, or a move-only #[cfg(not(feature = \"synthetic-native\"))] re-wrap of the original code",
     "shared": "accepted-work file that also carries synthetic-native-gated statement-level probes/alternate paths, or a cargo manifest/lockfile both graphs depend on",
-    "release-meta": "version carriers, release notes, CHANGELOG, this audit, its generator and the generator's regression tests (not product code)"
+    "release-meta": "version carriers, release notes, CHANGELOG, this audit, its generator, regression tests, npm lockfile and CI/security maintenance (not product code)"
   },
   "verification": {
     "env": [
@@ -114,7 +114,13 @@
       "# round r4 (frontend gates re-run after the editorWiring lint fix):",
       "date_utc=2026-11-29T20:41:22Z",
       "node=v26.8.1 npm=11.19.0",
-      "git_status_entries=191"
+      "git_status_entries=191",
+      "",
+      "# post-merge docs audit (earlier entries remain historical, not rerun):",
+      "date_utc=2026-11-30T02:57:28.258014+00:00",
+      "base_master=82ddba7887d442fb0facd041e0b307f85c5f9d1c",
+      "postmerge_source=0d936860ea4f60832cfc7c5a28666c522b156f17",
+      "Rust/frontend builds not rerun: docs and static audit rules only."
     ],
     "steps": [
       {
@@ -279,6 +285,41 @@
         "log_bytes": 5982
       },
       {
+        "step": "40-postmerge-audit-unittest",
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_release_split_audit.py",
+        "exit_code": 0,
+        "log_sha256": "a70d7339b49b3665b0bbc1405ca4b5056dc6d8c943864ad4715517ec51fa4349",
+        "log_bytes": 117
+      },
+      {
+        "step": "41-postmerge-version-sync",
+        "command": "node scripts/check-version-sync.mjs",
+        "exit_code": 0,
+        "log_sha256": "44988b35b22bf8e69aabc1fafe9aae9238152ce2421a4c78fad3953b6964bc2b",
+        "log_bytes": 47
+      },
+      {
+        "step": "42-postmerge-working-audit-check",
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 ../verify_audit.py",
+        "exit_code": 0,
+        "log_sha256": "e41ce6578377a4877e1f78bf869a16718345c376498251d9a4b9c198801741e0",
+        "log_bytes": 584
+      },
+      {
+        "step": "43-postmerge-diff-check",
+        "command": "git diff --check",
+        "exit_code": 0,
+        "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "log_bytes": 0
+      },
+      {
+        "step": "44-postmerge-unknown-path-refusal",
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 scripts/release-split-audit.py --base master --out ../unknown-probe-audit.json",
+        "exit_code": 2,
+        "log_sha256": "77a9c489b4536f6184b1ac923787f29a9050fba5d10f46682a0c02e356489b9f",
+        "log_bytes": 46
+      },
+      {
         "step": "r1-03-cargo-test-workspace",
         "command": "cargo test --workspace",
         "exit_code": 101,
@@ -296,6 +337,28 @@
   },
   "files": [
     {
+      "path": ".github/workflows/audit.yml",
+      "status": "modified",
+      "sha256": "691f0e716075d4de94dea6fc10342abb40a1ab19239d5567d4b99d9afa2e28db",
+      "bytes": 2142,
+      "category": "release-meta",
+      "evidence": {
+        "kind": "release-maintenance",
+        "detail": "reviewed CI, release documentation or advisory-clearance maintenance; no Stage-19 product code"
+      }
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "status": "modified",
+      "sha256": "99d4b99e8e939f34d1d0374e97313ab825dd0a9e8527f6cc82ea886fa22c08a7",
+      "bytes": 14698,
+      "category": "release-meta",
+      "evidence": {
+        "kind": "release-maintenance",
+        "detail": "reviewed CI, release documentation or advisory-clearance maintenance; no Stage-19 product code"
+      }
+    },
+    {
       "path": "CHANGELOG.md",
       "status": "added",
       "sha256": "fbf57d29440a21ab4fc8b9f41ac5d841a0f44a20095d2ba2063a2629edf8cb0f",
@@ -309,34 +372,45 @@
     {
       "path": "Cargo.lock",
       "status": "modified",
-      "sha256": "44ef687f37309325433849a7220b7808755410bc669f0982d596157b6e9a1ead",
-      "bytes": 229085,
+      "sha256": "5004042393a0676fb52bda5a55bdf3408b4d3b0f590472b034481fe9f0de5b12",
+      "bytes": 229335,
       "category": "shared",
       "evidence": {
         "kind": "cargo-manifest",
-        "detail": "lockfile: new accepted dependencies, the optional stage19-single-instance path package, and the rust-medical-assistant 0.86.0 version bump"
+        "detail": "lockfile: new accepted dependencies, the optional stage19-single-instance path package, the rust-medical-assistant 0.86.0 version bump, and reviewed dependency/advisory updates including rusqlite 0.42 / libsqlite3-sys 0.40 / quinn-udp 0.5.16"
       }
     },
     {
       "path": "Cargo.toml",
       "status": "modified",
-      "sha256": "65b1943bce9e8865bd92dd5445d406f03d3d570f498a14b3ed0393653f4a02ce",
-      "bytes": 3100,
+      "sha256": "6b306baf8c1dafd9bafd293ed993764e19296fd993349c2c216f455391424727",
+      "bytes": 3928,
       "category": "shared",
       "evidence": {
         "kind": "cargo-manifest",
-        "detail": "workspace manifest: adds `exclude = [\"vendor/tauri-plugin-single-instance-stage19\"]` (the optional Stage-19 dependency is not a workspace member); every other line is unchanged"
+        "detail": "workspace manifest: adds `exclude = [\"vendor/tauri-plugin-single-instance-stage19\"]` (the optional Stage-19 dependency is not a workspace member); accepted advisory clearance also raises rust-version to 1.89 and rusqlite to 0.42 (SQLCipher 4.20.0 / SQLite 3.54.1)"
+      }
+    },
+    {
+      "path": "README.md",
+      "status": "modified",
+      "sha256": "0c2f4e4695756eea9a7c798a39af8c8e437a8e3e56871ffd8e6aa5c2b6882130",
+      "bytes": 34399,
+      "category": "release-meta",
+      "evidence": {
+        "kind": "release-maintenance",
+        "detail": "reviewed CI, release documentation or advisory-clearance maintenance; no Stage-19 product code"
       }
     },
     {
       "path": "crates/backup/Cargo.toml",
       "status": "modified",
-      "sha256": "42ff5e6e7c8eda04bcbe99dcabebeb6fdcf44107f1cccd7c3d86c35e4e3cab76",
-      "bytes": 2366,
+      "sha256": "85c949ffae80e44557cec3eb2e34a9d85ac0d3c917e162a45b38e47d5f983d5b",
+      "bytes": 2443,
       "category": "shared",
       "evidence": {
         "kind": "cargo-manifest",
-        "detail": "manifest: adds `synthetic-verifier = []` and `synthetic-native = [medical-security/synthetic-native, medical-db/synthetic-native]` (both off by default) next to the accepted verifier binaries and dependencies (fs2, rcgen, tokio-rustls, rustls-pemfile)"
+        "detail": "manifest: adds `synthetic-verifier = []` and `synthetic-native = [medical-security/synthetic-native, medical-db/synthetic-native]` (both off by default) next to the accepted verifier binaries and dependencies (fs2, rcgen, tokio-rustls, rustls-pemfile); advisory clearance raises rust-version to 1.89"
       }
     },
     {
@@ -496,8 +570,8 @@
     {
       "path": "crates/backup/src/job.rs",
       "status": "modified",
-      "sha256": "c5fd44f41df74f64a79d142857e393ee8fc33579cf406f20398716473c708340",
-      "bytes": 193580,
+      "sha256": "0fa10d2b39ca4031c23f8233a5a57381303126e44e2447afc5b58b3176d04fec",
+      "bytes": 193544,
       "category": "shared",
       "evidence": {
         "kind": "rust-source",
@@ -521,11 +595,11 @@
         ],
         "unknown_predicates": [],
         "metrics": {
-          "added": 3946,
+          "added": 3945,
           "removed": 317,
           "added_in_enabled_gates": 11,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 3935,
+          "added_outside_gates": 3934,
           "attribute_lines": 0,
           "substantive_default_path_changes": 2447
         },
@@ -550,21 +624,21 @@
     {
       "path": "crates/backup/src/launcher.rs",
       "status": "added",
-      "sha256": "95ef76824bf5016bc4528bae24c01e5165985b7e6ac6c79df21da2542e9249c4",
-      "bytes": 29363,
+      "sha256": "17a4947e2d7cc742f5a98252bea214435d235e6e0d55b53f0ec5b2a9a52d44b4",
+      "bytes": 29371,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 653,
+          "added": 654,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 653,
+          "added_outside_gates": 654,
           "attribute_lines": 0,
-          "substantive_default_path_changes": 453
+          "substantive_default_path_changes": 454
         },
         "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
       }
@@ -688,8 +762,8 @@
     {
       "path": "crates/backup/src/remote_retention.rs",
       "status": "added",
-      "sha256": "0ad1390543117d1d2f58b477c0a028690661f35cb3fa3f23f3700d646d88a0b5",
-      "bytes": 123656,
+      "sha256": "c875466c876f9dbcb40faf2c1a45463fb8148775ddfe914878daa5baf671ca6f",
+      "bytes": 123713,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
@@ -732,8 +806,8 @@
     {
       "path": "crates/backup/src/retention.rs",
       "status": "added",
-      "sha256": "db4bead56b695560e2d5eb9bcf40233b57169d9f6d77d90ca68a67f598f55079",
-      "bytes": 88436,
+      "sha256": "fd43211c768f4fa329d3079c541a2cec20a5315b814a683264ef881d2ab5191c",
+      "bytes": 88352,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
@@ -754,21 +828,21 @@
     {
       "path": "crates/backup/src/snapshot.rs",
       "status": "modified",
-      "sha256": "40cf6f59aa465f07d74489192afa17b417b8269de10c5a18223f755190647882",
-      "bytes": 273705,
+      "sha256": "4ce22cfabacdfb6ee8d0a30a6a15792071dd4beb948edd64e7c4018c89f81bf5",
+      "bytes": 273909,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 5758,
-          "removed": 945,
+          "added": 5757,
+          "removed": 940,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 5758,
+          "added_outside_gates": 5757,
           "attribute_lines": 0,
-          "substantive_default_path_changes": 2937
+          "substantive_default_path_changes": 2938
         },
         "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
       }
@@ -877,21 +951,21 @@
     {
       "path": "crates/backup/src/verifier.rs",
       "status": "added",
-      "sha256": "7eb90146b938917584fcad4f26fd6cdb3a4178aab47627df349ea95940cb6c0d",
-      "bytes": 214792,
+      "sha256": "77f24e5c50c0d75041ac6dd349a2f9b5e983dbd9c2650b6bae9c0525c948d153",
+      "bytes": 214890,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 5001,
+          "added": 5003,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 5001,
+          "added_outside_gates": 5003,
           "attribute_lines": 0,
-          "substantive_default_path_changes": 4155
+          "substantive_default_path_changes": 4157
         },
         "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
       }
@@ -943,12 +1017,12 @@
     {
       "path": "crates/db/Cargo.toml",
       "status": "modified",
-      "sha256": "4b6fcac335a546221c7d3560477c727e277b147183380ad053f03607fcb5bb1f",
-      "bytes": 1510,
+      "sha256": "f5e86b43eaf565e4252683d3d58be63cb84713fc395ab390846818c92c229d17",
+      "bytes": 1669,
       "category": "shared",
       "evidence": {
         "kind": "cargo-manifest",
-        "detail": "manifest: declares `[features] synthetic-native = []` (default = []) next to the accepted custody/pool dependency additions (sha2, fs2, libc, rusqlite `hooks` for the Stage10 C2 test mechanism)"
+        "detail": "manifest: declares `[features] synthetic-native = []` (default = []) next to the accepted custody/pool dependency additions (sha2, fs2, libc, rusqlite `hooks` for the Stage10 C2 test mechanism); advisory clearance aligns r2d2_sqlite 0.37 with rusqlite 0.42"
       }
     },
     {
@@ -1130,21 +1204,21 @@
     {
       "path": "crates/db/src/family_transition.rs",
       "status": "added",
-      "sha256": "2ce9b9529d58fe88042abffff6615851d63306ec093d3d9127266aedcfca021b",
-      "bytes": 146326,
+      "sha256": "96e04c40e1d320bc21ce5ce535485e28a46d23dc284722c8ea0ba312f33aa6bd",
+      "bytes": 148137,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 3462,
+          "added": 3505,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 3462,
+          "added_outside_gates": 3505,
           "attribute_lines": 0,
-          "substantive_default_path_changes": 2810
+          "substantive_default_path_changes": 2848
         },
         "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
       }
@@ -1174,19 +1248,19 @@
     {
       "path": "crates/db/src/generated_drafts.rs",
       "status": "added",
-      "sha256": "b1a5c58b4843c03be9f210f806ed72852ae4f22dc394a0f04979f6e3d4bb6a42",
-      "bytes": 61126,
+      "sha256": "cb956ee9fa8fa9039903bf66755a66e1373c7cd696855a3d6f4200c608ddaa8e",
+      "bytes": 61190,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 1527,
+          "added": 1528,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 1527,
+          "added_outside_gates": 1528,
           "attribute_lines": 0,
           "substantive_default_path_changes": 1315
         },
@@ -1660,21 +1734,21 @@
     {
       "path": "crates/db/tests/purge_db02_c2_stage10.rs",
       "status": "added",
-      "sha256": "8b5fb50106cb460c61c7797f8e28b24690524955598c8317e4d2622f4324c779",
-      "bytes": 20131,
+      "sha256": "909774cec9a02e8a1b9114c79af7ace6543c54977ab0ac1c9fcfb089f2cb5bf7",
+      "bytes": 20254,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 497,
+          "added": 499,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 497,
+          "added_outside_gates": 499,
           "attribute_lines": 0,
-          "substantive_default_path_changes": 394
+          "substantive_default_path_changes": 395
         },
         "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
       }
@@ -1894,8 +1968,8 @@
     {
       "path": "docs/release-0.86.0.md",
       "status": "added",
-      "sha256": "de5e108755ecd8e8e7706a3d4f885f9968604d1c8ed109c475e32124314fbd0e",
-      "bytes": 34959,
+      "sha256": "08579f0e872271d60fa28734b561e37b09c00bfd73e71362716fae68f5a7d116",
+      "bytes": 35276,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact",
@@ -1958,6 +2032,17 @@
       }
     },
     {
+      "path": "docs/security/RUSTSEC-2026-0429-exception.md",
+      "status": "modified",
+      "sha256": "5a701530e093aa4fdb425d30f01fdc9ae176ebe29efff782543be2f7fe7d67b7",
+      "bytes": 4782,
+      "category": "release-meta",
+      "evidence": {
+        "kind": "release-maintenance",
+        "detail": "reviewed CI, release documentation or advisory-clearance maintenance; no Stage-19 product code"
+      }
+    },
+    {
       "path": "docs/stage16-e1c.md",
       "status": "added",
       "sha256": "8c4f0b0c2216a5a895d4dc4bdb4b8489345f82d93d839e9da89695754f21f6b3",
@@ -1992,9 +2077,20 @@
       }
     },
     {
+      "path": "package-lock.json",
+      "status": "modified",
+      "sha256": "4778dac67a8318b3dd4d12e049dcade8460c44b283b39ce3bb58c82f27902881",
+      "bytes": 200306,
+      "category": "release-meta",
+      "evidence": {
+        "kind": "npm-lockfile",
+        "detail": "npm-managed dependency updates and root version alignment to 0.86.0; not a check-version-sync carrier; never hand-edited"
+      }
+    },
+    {
       "path": "package.json",
       "status": "modified",
-      "sha256": "98676845dd2316ce06deea1baa5e38f34cf5dd101c5ed43419a7b04c16c7e03e",
+      "sha256": "ad2a3d38f8dbd970f92e36e61cca26e868fd259808893e655c29830f853bf3a6",
       "bytes": 2082,
       "category": "release-meta",
       "evidence": {
@@ -2003,10 +2099,21 @@
       }
     },
     {
+      "path": "scripts/audit-0429-guard.mjs",
+      "status": "modified",
+      "sha256": "58a7bf3a2170a8fe7cd9dd0817692cda64190d33f6c0ff042d8a8bc42e9b1d6c",
+      "bytes": 7172,
+      "category": "release-meta",
+      "evidence": {
+        "kind": "release-maintenance",
+        "detail": "reviewed CI, release documentation or advisory-clearance maintenance; no Stage-19 product code"
+      }
+    },
+    {
       "path": "scripts/release-split-audit.py",
       "status": "added",
-      "sha256": "07927fe9de2ec05c0dd48d9ca88d39207781a79ea3f9532815bd8e7b597b2d94",
-      "bytes": 50817,
+      "sha256": "a5737360e3afed2eb94de2d25b8d892724a57104278717467f6dd2f76be9fa20",
+      "bytes": 52151,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact",
@@ -2060,12 +2167,78 @@
     {
       "path": "scripts/test_release_split_audit.py",
       "status": "added",
-      "sha256": "1446d3692d532f81be9bc613fece2ebbe0c124540b7f11e544fead6aead02b2b",
-      "bytes": 16311,
+      "sha256": "9b1d679b3570a8961d6a32d8cbd85fcc03c960c3e8dbc60cc58c02a62f91b769",
+      "bytes": 16387,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact-test",
         "detail": "release split artefact (notes / audit / generator / generator regression tests)"
+      }
+    },
+    {
+      "path": "scripts/transcript-layout/Harness.svelte",
+      "status": "modified",
+      "sha256": "ddc31c04a25e048475bbfa2265b15d6d22f3d1c74197861fab924f638ea0066f",
+      "bytes": 2101,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "frontend-or-doc",
+        "gating": "n/a \u2014 frontend/UI/test fixture or documentation from the accepted stages; never compiled into the Rust default graph"
+      }
+    },
+    {
+      "path": "scripts/transcript-layout/README.md",
+      "status": "modified",
+      "sha256": "85ec76af0e7a7592167b2f9a9d18da3f9b138d16698b210f040219e9e5488f8b",
+      "bytes": 5419,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "frontend-or-doc",
+        "gating": "n/a \u2014 frontend/UI/test fixture or documentation from the accepted stages; never compiled into the Rust default graph"
+      }
+    },
+    {
+      "path": "scripts/transcript-layout/entry.ts",
+      "status": "modified",
+      "sha256": "4fd84437915eae108c57873079085dd6e889649fb4b752d69ce70bc59a5c8d6c",
+      "bytes": 592,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "frontend-or-doc",
+        "gating": "n/a \u2014 frontend/UI/test fixture or documentation from the accepted stages; never compiled into the Rust default graph"
+      }
+    },
+    {
+      "path": "scripts/transcript-layout/tauri.test.mjs",
+      "status": "added",
+      "sha256": "418b96ad040bc7e91b2988fa24b79051f38c8951db88728df374b184030c74ab",
+      "bytes": 4482,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "frontend-or-doc",
+        "gating": "n/a \u2014 frontend/UI/test fixture or documentation from the accepted stages; never compiled into the Rust default graph"
+      }
+    },
+    {
+      "path": "scripts/transcript-layout/tauri.ts",
+      "status": "modified",
+      "sha256": "fd997e9d718b7721bc056bee7cbbad55a3912eca5edee3bfa44e1a2c442d8ef8",
+      "bytes": 3054,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "frontend-or-doc",
+        "gating": "n/a \u2014 frontend/UI/test fixture or documentation from the accepted stages; never compiled into the Rust default graph"
+      }
+    },
+    {
+      "path": "scripts/transcript-layout/verify.py",
+      "status": "modified",
+      "sha256": "a19dd7aa40e0bd41b4c4ff297f423ff49c5772ecd628c2f640a8e366f844233d",
+      "bytes": 14037,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "frontend-test-harness",
+        "detail": "synthetic rendered-UI acceptance harness for the accepted stages; no Stage-19 gating or Rust product code"
       }
     },
     {
@@ -2126,21 +2299,21 @@
     {
       "path": "src-tauri/src/cleanup_drain.rs",
       "status": "added",
-      "sha256": "ef8a458e56285fe0993ecdf920a916d6c5cc9d2aad9e9dc7cd8cf8271cc6a6f4",
-      "bytes": 72383,
+      "sha256": "2ed3f51aa6477c59b1fbd95fffe439e1cb1beca345607c172d7ad6611bc2d3eb",
+      "bytes": 72543,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 1644,
+          "added": 1647,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 1644,
+          "added_outside_gates": 1647,
           "attribute_lines": 0,
-          "substantive_default_path_changes": 1283
+          "substantive_default_path_changes": 1285
         },
         "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
       }
@@ -2334,21 +2507,21 @@
     {
       "path": "src-tauri/src/commands/generation/e2_frontend_bridge_tests.rs",
       "status": "added",
-      "sha256": "2ca908e612ec5a7d528743d9b417507b8a5ff138290b126548fbf9444503b5e2",
-      "bytes": 10809,
+      "sha256": "867f2add780b1a1e16a4d65a4af69b0dc90d4a7ebb85383236d74a815f1c0f70",
+      "bytes": 16251,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 305,
+          "added": 466,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 305,
+          "added_outside_gates": 466,
           "attribute_lines": 0,
-          "substantive_default_path_changes": 299
+          "substantive_default_path_changes": 448
         },
         "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
       }
@@ -2400,8 +2573,8 @@
     {
       "path": "src-tauri/src/commands/generation/e2_publish.rs",
       "status": "added",
-      "sha256": "27bf98ab9583b7a48208824dc8b2c5ed65e8eb270b28dd782ee4852fa4e0d2f2",
-      "bytes": 51736,
+      "sha256": "c5ac695d210bd7e073abfde76ba22de029fd8b07389adaa5e8602d22b0e65025",
+      "bytes": 51729,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
@@ -4759,21 +4932,21 @@
     {
       "path": "src-tauri/tests/a2993_aba.rs.inc",
       "status": "added",
-      "sha256": "b9cb9b4d60e5e84330d9cf4ef89de9fd75c696c8ad863f58ae5bc25bdc2b748c",
-      "bytes": 7526,
+      "sha256": "89b5f386dd4925b2cf1f9ebfe040f635002b7746b45fd253c57109b1beb2ed9c",
+      "bytes": 7700,
       "category": "stage17-18",
       "evidence": {
         "kind": "rust-source",
         "synthetic_native_regions": [],
         "unknown_predicates": [],
         "metrics": {
-          "added": 205,
+          "added": 209,
           "removed": 0,
           "added_in_enabled_gates": 0,
           "added_in_cfg_not_regions": 0,
-          "added_outside_gates": 205,
+          "added_outside_gates": 209,
           "attribute_lines": 0,
-          "substantive_default_path_changes": 200
+          "substantive_default_path_changes": 202
         },
         "gating": "none \u2014 added file does not mention synthetic-native and is not declared under a gated module"
       }
@@ -5113,6 +5286,17 @@
       "status": "modified",
       "sha256": "f7b55e9120a47c8babeec07a4ca3b9acc3e1e68e82322bd00b8369c94f08e877",
       "bytes": 4052,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "frontend-or-doc",
+        "gating": "n/a \u2014 frontend/UI/test fixture or documentation from the accepted stages; never compiled into the Rust default graph"
+      }
+    },
+    {
+      "path": "src/lib/components/rich_editor/markdown_dos_regression.test.ts",
+      "status": "added",
+      "sha256": "958ac4b680360f1d457b92af46106934b8f6e20cff062c785745b8197ce5c3ea",
+      "bytes": 8059,
       "category": "stage17-18",
       "evidence": {
         "kind": "frontend-or-doc",
@@ -5687,8 +5871,8 @@
     {
       "path": "vendor/tauri-plugin-single-instance-stage19/tests/dbus_errors.rs",
       "status": "added",
-      "sha256": "e7bf4fe7ae2c4e94766e2fc74e85dd2e436e9220bac6a0d429f8dd228c95e912",
-      "bytes": 6535,
+      "sha256": "8ab9801a3f940d78127880c2267863a684e9c75d4cc6e6113db971decaf18f63",
+      "bytes": 6591,
       "category": "stage19-dormant",
       "evidence": {
         "kind": "optional-dependency",
