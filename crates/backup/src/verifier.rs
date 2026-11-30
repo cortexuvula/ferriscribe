@@ -420,14 +420,16 @@ fn open_protected_file(_path: &Path, kind: &str) -> Result<std::fs::File, Verifi
     let _ = kind;
     Err(VerifierError::Refused(
         "file-backed verifier configuration is refused on this platform: no supported \
-         equivalent of Unix owner/mode/no-symlink protection (honest platform limit)",
+         equivalent of Unix owner/mode/no-symlink protection (honest platform limit)"
+            .into(),
     ))
 }
 
 #[cfg(not(unix))]
 fn check_protected_state_dir(_dir: &Path) -> Result<(), VerifierError> {
     Err(VerifierError::Refused(
-        "file-backed verifier configuration is refused on this platform (honest platform limit)",
+        "file-backed verifier configuration is refused on this platform (honest platform limit)"
+            .into(),
     ))
 }
 
@@ -2477,6 +2479,55 @@ mod verifier_tests {
         }
         #[cfg(not(unix))]
         std::fs::write(path, bytes).unwrap();
+    }
+
+    // ── non-Unix honest refusal (IO-free) ─────────────────────────────
+
+    /// Synthetic path that is never created: a uuid-suffixed component
+    /// under the temp dir. No fixture IO — existence is not checked.
+    #[cfg(not(unix))]
+    fn missing_synthetic_path(leaf: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "ferriscribe-verifier-synthetic-{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .join(leaf)
+    }
+
+    // Platform gate: compiles and runs only on non-Unix hosts. The two
+    // `#[cfg(not(unix))]` protected-open helpers must refuse BEFORE any
+    // filesystem access; the path never exists, so any IO attempt would
+    // surface as `VerifierError::Io` (NotFound) — never as `Refused`.
+    // Both names carry `non_unix` so a hosted Windows job selects this
+    // family with `cargo test -p medical-backup --lib non_unix --locked`.
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_open_protected_file_refuses_without_io() {
+        let path = missing_synthetic_path("verifier-config.json");
+        let err = open_protected_file(&path, "verifier config").unwrap_err();
+        match err {
+            VerifierError::Refused(msg) => assert_eq!(
+                msg,
+                "file-backed verifier configuration is refused on this platform: no supported \
+                 equivalent of Unix owner/mode/no-symlink protection (honest platform limit)"
+            ),
+            other => panic!("expected honest platform refusal, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_check_protected_state_dir_refuses_without_io() {
+        let dir = missing_synthetic_path("state");
+        let err = check_protected_state_dir(&dir).unwrap_err();
+        match err {
+            VerifierError::Refused(msg) => assert_eq!(
+                msg,
+                "file-backed verifier configuration is refused on this platform (honest platform limit)"
+            ),
+            other => panic!("expected honest platform refusal, got {other:?}"),
+        }
     }
 
     fn verifier_config_json(

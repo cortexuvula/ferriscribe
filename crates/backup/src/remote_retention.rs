@@ -2769,15 +2769,19 @@ mod tests {
             "expected Busy, got {:?}",
             r.err().map(|e| e.to_string())
         );
-        // canonical alias (symlinked parent) shares the canonical root
-        let alias_dir = tmp.path().join("alias");
-        std::os::unix::fs::symlink(root, &alias_dir).unwrap();
-        let r = acquire_lifetime_owner(&alias_dir);
-        assert!(
-            matches!(r, Err(RemoteError::Busy(_))),
-            "expected Busy via alias, got {:?}",
-            r.err().map(|e| e.to_string())
-        );
+        // Unix symlink aliases share the canonical root; same-root Busy
+        // and unlock checks above/below remain platform-independent.
+        #[cfg(unix)]
+        {
+            let alias_dir = tmp.path().join("alias");
+            std::os::unix::fs::symlink(root, &alias_dir).unwrap();
+            let r = acquire_lifetime_owner(&alias_dir);
+            assert!(
+                matches!(r, Err(RemoteError::Busy(_))),
+                "expected Busy via alias, got {:?}",
+                r.err().map(|e| e.to_string())
+            );
+        }
         // explicit unlock, then a new owner succeeds
         let canonical = a.canonical_root().to_path_buf();
         a.unlock();
