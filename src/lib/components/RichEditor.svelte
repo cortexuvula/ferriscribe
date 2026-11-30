@@ -44,8 +44,9 @@
     editor = new Editor({
       element: editorEl,
       extensions: [
-        // History is enabled by default in StarterKit; no explicit config needed.
-        StarterKit,
+        // Keep the v2 feature set: Underline remains explicit; the new v3 link,
+        // list-keymap and trailing-paragraph behaviors are not part of this migration.
+        StarterKit.configure({ underline: false, link: false, listKeymap: false, trailingNode: false }),
         Underline,
         Markdown.configure({ html: false, breaks: true }),
         SearchAndReplace.configure({
@@ -78,7 +79,7 @@
         const md = raw.replace(/(?<=\S)\\\n/g, '\n');
         // Restore synchronously on explicit refusal (including programmatic
         // toolbar/find/spelling transactions that raced the readonly effect).
-        if (readonly || onChange(md) === false) editor.commands.setContent(acceptedValue, false);
+        if (readonly || onChange(md) === false) editor.commands.setContent(acceptedValue, { emitUpdate: false });
         else acceptedValue = md;
       },
     });
@@ -106,14 +107,14 @@
     const current = raw.replace(/(?<=\S)\\\n/g, '\n');
     if (value !== current) {
       acceptedValue = value;
-      editor.commands.setContent(value, false);
+      editor.commands.setContent(value, { emitUpdate: false });
     }
   });
 
   // React to readonly toggle.
   $effect(() => {
     if (!editor) return;
-    // Tiptap 2 emits a synthetic update by default, even without a document
+    // Tiptap emits a synthetic update by default, even without a document
     // change. Editability is not user input: do not re-enter onChange (or
     // capture its parent-store reads in this effect). Content transactions,
     // including toolbar/find/spelling edits, still use the normal onUpdate.

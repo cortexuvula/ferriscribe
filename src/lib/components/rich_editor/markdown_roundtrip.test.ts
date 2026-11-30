@@ -12,10 +12,8 @@ import { Markdown } from 'tiptap-markdown';
 function makeEditor(initial = ''): Editor {
   return new Editor({
     extensions: [
-      // History is enabled by default in StarterKit; mirror RichEditor.svelte's
-      // bare usage (StarterKit.configure({ history: true }) is rejected by the
-      // current @tiptap/starter-kit types).
-      StarterKit,
+      // Mirror RichEditor: retain the v2 feature set with explicit Underline.
+      StarterKit.configure({ underline: false, link: false, listKeymap: false, trailingNode: false }),
       Underline,
       Markdown.configure({ html: false, breaks: true }),
     ],
@@ -24,7 +22,7 @@ function makeEditor(initial = ''): Editor {
 }
 
 function md(ed: Editor): string {
-  return (ed.storage as { markdown: { getMarkdown: () => string } }).markdown.getMarkdown();
+  return (ed.storage as unknown as { markdown: { getMarkdown: () => string } }).markdown.getMarkdown();
 }
 
 describe('Markdown round-trip', () => {
