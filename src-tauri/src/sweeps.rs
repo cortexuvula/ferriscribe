@@ -1295,7 +1295,12 @@ mod tests {
         std::fs::write(&path, b"RIFF fake plaintext wav bytes").expect("write wav");
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         let ft = filetime::FileTime::from_system_time(past);
-        filetime::set_file_mtime(&path, ft).expect("backdate mtime");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("backdate mtime");
+        let times = std::fs::FileTimes::new().set_modified(ft.into());
+        file.set_times(times).expect("backdate mtime");
         path
     }
 
@@ -1427,7 +1432,12 @@ mod tests {
     fn backdate(path: &Path) {
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         let ft = filetime::FileTime::from_system_time(past);
-        filetime::set_file_mtime(path, ft).expect("backdate mtime");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("backdate mtime");
+        let times = std::fs::FileTimes::new().set_modified(ft.into());
+        file.set_times(times).expect("backdate mtime");
     }
 
     /// A purge whose audio removal FAILS (here: the path is a directory, so
