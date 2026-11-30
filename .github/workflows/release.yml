@@ -142,6 +142,11 @@ jobs:
 
       # Linux: install system deps required by Tauri and cpal (ALSA).
       # xvfb: the boot smoke test launches the app headless.
+      # gnome-keyring + dbus-x11: since 0.86.0 a fresh install REFUSES to
+      # create an unencrypted clinical database, so the app needs a Secret
+      # Service on the session bus to store its DB key. Headless runners
+      # ship neither, and the boot smoke then fails with "keychain
+      # unavailable -> refusing" before it ever reaches init-complete.
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -159,7 +164,9 @@ jobs:
             clang \
             cmake \
             libfuse2t64 \
-            xvfb
+            xvfb \
+            dbus-x11 \
+            gnome-keyring
           # libfuse2t64 (= libfuse2 on 24.04's t64 naming): linuxdeploy needs
           # FUSE on the build host to assemble the AppImage.
 
@@ -234,6 +241,15 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then RUNNER="xvfb-run -a"; fi
 
           set +e
+          # An unlocked login keyring on a private session bus. Without it the
+          # app refuses to create the encrypted DB on a fresh machine and the
+          # readiness grep below can never pass (see the dep comment above).
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            eval "$(dbus-launch --sh-syntax)"
+            export DBUS_SESSION_BUS_ADDRESS
+            eval "$(printf '\n' | gnome-keyring-daemon --unlock --components=secrets)"
+            export GNOME_KEYRING_CONTROL
+          fi
           $RUNNER "$BIN" > boot_smoke.log 2>&1 &
           APP_PID=$!
           # Long enough for a cold first-run init (keychain, DB creation).
