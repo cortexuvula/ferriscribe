@@ -1157,7 +1157,9 @@ mod cleanup_old_logs_tests {
         fs::write(path, b"x").unwrap();
         let mtime = SystemTime::now() - age;
         let ft = filetime::FileTime::from_system_time(mtime);
-        filetime::set_file_mtime(path, ft).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let times = fs::FileTimes::new().set_modified(ft.into());
+        file.set_times(times).unwrap();
     }
 
     #[test]
