@@ -32,7 +32,8 @@ tar = "0.4"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
 tempfile = "3"
-lopdf = "0.42"
+# Synthetic PDF fixture builder only. Runtime pdf-extract still requires lopdf 0.42.
+lopdf = "0.46"
 futures-core = { workspace = true }
 
 [lints]
