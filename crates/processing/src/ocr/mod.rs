@@ -1314,8 +1314,8 @@ mod tests {
         assert!(url.starts_with("data:image/png;base64,"));
     }
 
-    #[test]
-    fn extract_pdf_text_from_real_pdf() {
+    #[tokio::test]
+    async fn extract_pdf_text_from_real_pdf() {
         // Build a structurally valid PDF with lopdf containing the text
         // "Hello PDF". Hand-crafted minimal PDFs (incorrect xref offsets)
         // are rejected by pdf-extract, so we use a proper builder.
@@ -1374,14 +1374,48 @@ mod tests {
         let path = dir.path().join("test.pdf");
         doc.save(&path).unwrap();
 
-        let text = extract_pdf_text(&path);
-        // pdf-extract should at least not crash. If it returns empty for this
-        // minimal fixture, that's acceptable — assert is_ok() only.
+        let text = extract_pdf_text(&path).expect("parse the synthetic text PDF");
         assert!(
-            text.is_ok(),
-            "PDF extraction should not error: {:?}",
-            text.err()
+            text.contains("Hello PDF"),
+            "expected fixture text was not extracted"
         );
+
+        // Exercise the actual async PDF-import path too, not just its test helper.
+        // A nonempty text layer must not call the vision provider or pdfium.
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+        let results = extract_text(&[path.to_string_lossy().to_string()], "unused", provider)
+            .await
+            .expect("import the synthetic PDF");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].filename, "test.pdf");
+        assert_eq!(results[0].page_count, 1);
+        assert!(results[0].text.contains("Hello PDF"));
+    }
+
+    #[tokio::test]
+    async fn malformed_pdf_reports_failure_and_preserves_the_next_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken.pdf");
+        let next = dir.path().join("next.txt");
+        std::fs::write(&broken, b"%PDF-1.5\nnot a valid PDF object tree\n").unwrap();
+        std::fs::write(&next, "synthetic next document").unwrap();
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+        let results = extract_text(
+            &[
+                broken.to_string_lossy().to_string(),
+                next.to_string_lossy().to_string(),
+            ],
+            "unused",
+            provider,
+        )
+        .await
+        .expect("one malformed input must not abort the import batch");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].filename, "broken.pdf");
+        assert_eq!(results[0].page_count, 0);
+        assert!(results[0].text.starts_with("[PDF could not be parsed:"));
+        assert_eq!(results[1].text, "synthetic next document");
+        assert_eq!(results[1].page_count, 1);
     }
 
     #[test]
