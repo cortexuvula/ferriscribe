@@ -331,10 +331,14 @@ class RealRepository(unittest.TestCase):
 
 # ---------------------------------------------------------------------------
 # Static mapping rules and the fail-closed unknown-path refusal (plan
-# t_3bdce427). The 0.86.0 split audit is frozen and bound to tag v0.86.0:
-# editing this file changes its hash relative to
-# docs/release-0.86.0-split-audit.json on purpose, and the audit is
-# intentionally NOT regenerated (Option A decision).
+# t_3bdce427). The 0.86.0 split audit is a historical snapshot bound to
+# commit c90ebac7 — the audited post-merge master of PR #153, where all
+# 244 entries match — and is intentionally NOT regenerated for this
+# test-only change (Option A). Editing this file changes its hash
+# relative to docs/release-0.86.0-split-audit.json on purpose. Tag
+# v0.86.0 (9ba056c8) diverges from the audit by 20 pre-existing
+# owner-side entries; that discrepancy is tracked separately on root
+# task t_dbe541d2 and is not repaired here.
 # ---------------------------------------------------------------------------
 
 # (path, category, evidence kind) for the three mapping families under test.
@@ -505,9 +509,13 @@ class StaticMappings(unittest.TestCase):
     def test_committed_release_audit_matches_the_static_rules(self) -> None:
         # G1: the permanent tie between the rules and the reviewed
         # artefact — any future rule edit forces an explicit audit
-        # decision. The 0.86.0 audit is frozen and bound to tag v0.86.0;
-        # this test file's own hash divergence from the audit is the
-        # recorded Option A decision, not an accident to repair here.
+        # decision. The 0.86.0 audit is frozen and bound to c90ebac7
+        # (audited post-merge master of PR #153: 244/244 entries match
+        # there, 224/244 at tag v0.86.0, which diverges by 20
+        # pre-existing owner-side entries tracked separately on root
+        # task t_dbe541d2); it is intentionally NOT regenerated (Option
+        # A). This test file's own hash divergence from the audit is
+        # that recorded decision, not an accident to repair here.
         audit_json = REPO / "docs/release-0.86.0-split-audit.json"
         if not audit_json.is_file():
             self.skipTest("docs/release-0.86.0-split-audit.json not present on this checkout")  # foreman:allow — conditional skip only when the checkout lacks the audit artefact
@@ -533,7 +541,7 @@ class StaticMappings(unittest.TestCase):
         self.assertEqual(
             (counts["files"], counts["stage17-18"], counts["stage19-dormant"], counts["shared"], counts["release-meta"]),
             (244, 170, 41, 21, 12),
-            "the 0.86.0 audit is frozen and tag-bound; a counts change here is an explicit release decision",
+            "the 0.86.0 audit is frozen and bound to c90ebac7 (not regenerated; the v0.86.0 tag diverges by 20 pre-existing owner-side entries, tracked separately); a counts change here is an explicit release decision",
         )
 
 
