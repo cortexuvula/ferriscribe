@@ -43,6 +43,19 @@ fn main() -> ExitCode {
     run_cli(&args)
 }
 
+// t_ca16766e gate proof: a BIN-ONLY #[cfg(not(unix))] type error in the
+// sidecar binary target. Left in place as a permanent canary — the lib
+// test step compiles neither this file nor any bin target, so only the
+// cargo-check --all-targets step (placed before the sidecar staging
+// build) can see it. It caught this one on run 46470466973.
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn t_ca16766e_bin_only_canary() {
+    // Deliberately explicit: an inferred `&str` here is what slipped
+    // through the test-only gate and broke the Windows sidecar build.
+    let _refusal: String = String::from("deliberate &str into String");
+}
+
 fn run_cli(args: &[String]) -> ExitCode {
     let (cmd, rest) = match args.split_first() {
         Some((cmd, rest)) => (cmd.as_str(), rest),
