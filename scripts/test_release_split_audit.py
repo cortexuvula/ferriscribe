@@ -26,13 +26,18 @@ generator now implements:
 
 StaticMappings and UnknownPathFailClosed (plan t_3bdce427, implementation
 t_92fafbae) pin the exact-string static mapping rules at
-release-split-audit.py:798-819 and the fail-closed unknown-path refusal
-in main() (:1025-1031): exit 2, every unknown path listed exactly once on
+release-split-audit.py:802-850 and the fail-closed unknown-path refusal
+in main() (:1038-1040): exit 2, every unknown path listed exactly once on
 stderr, stdout empty, nothing written to --out, and an existing --out
 left byte-for-byte untouched. README.md, the RUSTSEC exception note and
 scripts/audit-0429-guard.mjs would be SILENTLY reclassified as
 stage17-18 / frontend-or-doc through the extension fallback if their rule
 were deleted, so every positive assertion pins category AND evidence.kind.
+
+CfgLiteralDecoys (PR #182, review t_add41b23) pins the two guards at
+release-split-audit.py:392-395 (#[cfg attribute) and :426-427 (cfg!
+macro): cfg-looking text that occurs only inside a string or a comment
+has no bracket to balance, and the pre-fix matcher crashed on it.
 """
 from __future__ import annotations
 
@@ -288,6 +293,59 @@ class Classification(unittest.TestCase):
         self.assertEqual(res["category"], "stage17-18")
 
 
+class CfgLiteralDecoys(unittest.TestCase):
+    """Guards at release-split-audit.py:392-395 and :426-427 (PR #182).
+
+    `#[cfg(` and `cfg!(` found by the ATTR/MACRO regexes can occur only
+    inside a string literal or a comment. blank_non_code() blanks those
+    bytes in `clean` while keeping every offset, so there is no bracket
+    at that offset to balance. Without the `clean[open_idx] != "("`
+    guard, match_bracket() is called on a blanked offset, where
+    `pairs[stack[-1]]` raises KeyError(' ') at the first closing bracket
+    of the ENCLOSING function — the pre-fix crash on real fixture code.
+    Every decoy below sits inside `fn fixture_builder() { ... }` with its
+    real closing brace, so removing the guard reproduces that crash, and
+    a genuine synthetic-native gate on the following line must still be
+    reported: exactly one region, of the right kind, at the right line,
+    with the right predicate.
+    """
+
+    MARKER = '#[cfg(feature = "synthetic-native")]'
+    MACRO_MARKER = 'cfg!(feature = "synthetic-native")'
+
+    def decoy_literals(self, marker: str) -> tuple[tuple[str, str], ...]:
+        return (
+            ("normal-string", '"' + marker.replace('"', '\\"') + '"'),
+            ("raw-string", 'r###"' + marker + '"###'),
+            ("byte-string", 'b"' + marker.replace('"', '\\"') + '"'),
+            ("raw-byte-string", 'br###"' + marker + '"###'),
+            # The line-comment literal keeps its trailing newline, so the
+            # enclosing `}` stays on a later line and remains code.
+            ("line-comment", '0; // ' + marker + '\n'),
+            ("nested-block-comment", '0; /* outer /* ' + marker + ' */ end */'),
+        )
+
+    def check_decoys(self, kind: str, marker: str, gate: str) -> None:
+        for label, literal in self.decoy_literals(marker):
+            with self.subTest(decoy=label):
+                prefix = 'fn fixture_builder() { let _fixture = ' + literal + '; }\n'
+                regions = audit.gated_regions(prefix + gate)
+                self.assertEqual(len(regions), 1, "exactly the genuine following gate may be reported")
+                self.assertEqual(regions[0]["kind"], kind)
+                self.assertEqual(regions[0]["start_line"], prefix.count("\n") + 1)
+                self.assertEqual(regions[0]["predicate"], 'feature = "synthetic-native"')
+
+    def test_cfg_attribute_decoys_do_not_crash_or_hide_the_real_gate(self) -> None:
+        self.check_decoys("attribute", self.MARKER, self.MARKER + "\nfn genuine() {}\n")
+
+    def test_cfg_macro_decoys_do_not_crash_or_hide_the_real_gate(self) -> None:
+        self.check_decoys(
+            "cfg!-macro",
+            self.MACRO_MARKER,
+            'fn genuine() { if cfg!(feature = "synthetic-native") { synthetic(); } }\n',
+        )
+
+
 class RealRepository(unittest.TestCase):
     """Golden check against this branch's actual Stage-19 layout."""
 
@@ -331,24 +389,34 @@ class RealRepository(unittest.TestCase):
 
 # ---------------------------------------------------------------------------
 # Static mapping rules and the fail-closed unknown-path refusal (plan
-# t_3bdce427). The 0.86.0 split audit is a historical snapshot bound to
-# commit c90ebac7 — the audited post-merge master of PR #153, where all
-# 244 entries match — and is intentionally NOT regenerated for this
-# test-only change (Option A). Editing this file changes its hash
-# relative to docs/release-0.86.0-split-audit.json on purpose. Tag
-# v0.86.0 (9ba056c8) diverges from the audit by 20 pre-existing
-# owner-side entries; that discrepancy is tracked separately on root
-# task t_dbe541d2 and is not repaired here.
+# t_3bdce427). The 0.86.0 split audit is a GENERATED artefact, not a
+# frozen one: `python3 scripts/release-split-audit.py --base 82ddba78
+# --out docs/release-0.86.0-split-audit.json`, run LAST, on a clean tree,
+# after every change to the rules, the generator, this file, or any other
+# audited path. PR #182 regenerated it at this branch's head (classifier
+# fix 0a753331): the 244 entries of the previous snapshot — bound to
+# c90ebac7, the audited post-merge master of PR #153, where all 244
+# matched — carry over with unchanged categories, and the 20 paths on
+# which tag v0.86.0 (9ba056c8) diverged from that snapshot now match this
+# source head instead. The tag itself is untouched; a future release
+# re-cut must regenerate the audit again before any owner-authorized tag
+# operation.
 # ---------------------------------------------------------------------------
 
 # (path, category, evidence kind) for the three mapping families under test.
+# Every release-maintenance path below is in the base-to-head diff, so the
+# regenerated docs/release-0.86.0-split-audit.json carries an entry for it
+# and StaticMappings ties the committed audit to these rules exactly.
 EXACT_RULED_PATHS = (
     (".github/workflows/audit.yml", "release-meta", "release-maintenance"),
     (".github/workflows/ci.yml", "release-meta", "release-maintenance"),
-    # Dormant mapping: release.yml is unchanged versus the pinned base
-    # 82ddba78, so it has no entry in docs/release-0.86.0-split-audit.json
-    # and only a unit test can exercise the rule.
+    # Newly covered by the PR #182 regeneration: release.yml changed on
+    # master after base 82ddba78, and probe-keyring.yml is a new workflow.
     (".github/workflows/release.yml", "release-meta", "release-maintenance"),
+    (".github/workflows/probe-keyring.yml", "release-meta", "release-maintenance"),
+    # No-emit typechecking of the root Node/Vite/Vitest configs — gate
+    # maintenance, not product code.
+    ("tsconfig.node.json", "release-meta", "release-maintenance"),
     # Silent-drift paths: without the rule, the extension fallback would
     # reclassify these as stage17-18 / frontend-or-doc with no error.
     ("README.md", "release-meta", "release-maintenance"),
@@ -382,12 +450,14 @@ NEIGHBOURING_RULED_PATHS = (
 # fails closed; that is correct behaviour, pinned here, not "fixed".
 ADJACENT_UNKNOWN_PATHS = (
     ".github/workflows/audit.yaml",  # .yaml spelling
+    ".github/workflows/probe-keyring.yaml",  # .yaml spelling of a newly ruled path
     ".github/workflows/nightly.yml",  # new workflow in the same directory
     ".github/workflows/CI.yml",  # case variant
     ".github/dependabot.yml",  # parent directory
     "src-tauri/package-lock.json",  # nested lockfile
     "npm-shrinkwrap.json",  # sibling npm lock format
     "package-lock.json.bak",  # suffix trap
+    "tsconfig.node.json.bak",  # suffix trap on the newly ruled path
     "scripts/transcript-layout/verify_helpers.py",  # new .py beside verify.py
     "scripts/verify.py",  # same name, wrong directory
     "scripts/transcript-layout/index.html",  # tracked file, no rule by design
@@ -419,7 +489,9 @@ FALLBACK_NEIGHBOUR_FILE_PATHS = tuple(
 # family, including the __pycache__ by-product.
 REFUSAL_PROBE_PATHS = (
     ".github/workflows/audit.yaml",
+    ".github/workflows/probe-keyring.yaml",
     "src-tauri/package-lock.json",
+    "tsconfig.node.json.bak",
     "scripts/transcript-layout/verify_helpers.py",
     "scripts/transcript-layout/index.html",
     "scripts/__pycache__/release-split-audit.cpython-39.pyc",
@@ -507,15 +579,16 @@ class StaticMappings(unittest.TestCase):
                 )
 
     def test_committed_release_audit_matches_the_static_rules(self) -> None:
-        # G1: the permanent tie between the rules and the reviewed
+        # G1: the permanent tie between the rules and the generated
         # artefact — any future rule edit forces an explicit audit
-        # decision. The 0.86.0 audit is frozen and bound to c90ebac7
-        # (audited post-merge master of PR #153: 244/244 entries match
-        # there, 224/244 at tag v0.86.0, which diverges by 20
-        # pre-existing owner-side entries tracked separately on root
-        # task t_dbe541d2); it is intentionally NOT regenerated (Option
-        # A). This test file's own hash divergence from the audit is
-        # that recorded decision, not an accident to repair here.
+        # regeneration decision. The 0.86.0 audit is regenerated at this
+        # branch's head (PR #182, classifier fix 0a753331) over base
+        # 82ddba78: the 244 categories of the previous c90ebac7-bound
+        # snapshot carry over unchanged, and the 20 paths on which tag
+        # v0.86.0 diverged from that snapshot now match this source head.
+        # Regeneration is the LAST step, after every change to the rules,
+        # the generator, this file, or any audited path is committed on a
+        # clean tree; never hand-edit the JSON.
         audit_json = REPO / "docs/release-0.86.0-split-audit.json"
         if not audit_json.is_file():
             self.skipTest("docs/release-0.86.0-split-audit.json not present on this checkout")  # foreman:allow — conditional skip only when the checkout lacks the audit artefact
@@ -528,20 +601,21 @@ class StaticMappings(unittest.TestCase):
             with self.subTest(path=entry["path"]):
                 self.assertEqual((entry["category"], entry["evidence"]), rule)
             by_kind.setdefault(rule[1]["kind"], set()).add(entry["path"])
-        # release.yml is the dormant sixth path: unchanged versus base
-        # 82ddba78, so the committed audit has no entry for it.
+        # Every release-maintenance rule has an audited entry: the
+        # base-to-head diff covers all eight paths, including release.yml
+        # (changed on master after the base) and the PR #182 additions
+        # probe-keyring.yml and tsconfig.node.json.
         self.assertEqual(
             by_kind.get("release-maintenance"),
-            {p for p, _c, k in EXACT_RULED_PATHS if k == "release-maintenance"}
-            - {".github/workflows/release.yml"},
+            {p for p, _c, k in EXACT_RULED_PATHS if k == "release-maintenance"},
         )
         self.assertEqual(by_kind.get("npm-lockfile"), {"package-lock.json"})
         self.assertEqual(by_kind.get("frontend-test-harness"), {"scripts/transcript-layout/verify.py"})
         counts = doc["counts"]
         self.assertEqual(
             (counts["files"], counts["stage17-18"], counts["stage19-dormant"], counts["shared"], counts["release-meta"]),
-            (244, 170, 41, 21, 12),
-            "the 0.86.0 audit is frozen and bound to c90ebac7 (not regenerated; the v0.86.0 tag diverges by 20 pre-existing owner-side entries, tracked separately); a counts change here is an explicit release decision",
+            (259, 181, 41, 22, 15),
+            "the 0.86.0 audit is the regenerated snapshot of this head over base 82ddba78 (244 carried categories + 15 newly covered paths, none lost); a counts change here is an explicit release decision that must regenerate the audit",
         )
 
 
@@ -581,11 +655,11 @@ def build_split_audit_repo(root: pathlib.Path) -> None:
 class UnknownPathFailClosed(unittest.TestCase):
     """End-to-end: unknown paths abort generation, fail closed.
 
-    Pins the refusal at release-split-audit.py:1025-1031 (receipt
+    Pins the refusal at release-split-audit.py:1038-1040 (receipt
     44-postmerge-unknown-path-refusal): exit code 2, `UNCLASSIFIED paths:`
     on stderr with every unknown path exactly once on a two-space-indented
     line, stdout empty, no --out created (the refusal precedes the write
-    at :1078), and a pre-existing repo-relative --out left byte-for-byte
+    at :1087-1089), and a pre-existing repo-relative --out left byte-for-byte
     untouched. main() excludes os.path.normpath(--out) from the scan while
     writing to root / args.out, so the fixture must pass a REPO-RELATIVE
     --out, exactly like the real invocation.
