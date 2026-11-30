@@ -380,6 +380,7 @@ pub fn try_acquire_artifact_guard(
 mod tests {
     use super::*;
     use std::io::Read as _;
+    use std::io::Write as _;
     use tempfile::TempDir;
 
     fn owned_dir() -> (TempDir, std::path::PathBuf) {
@@ -629,29 +630,93 @@ mod tests {
             return;
         };
         let dir = std::path::PathBuf::from(dir);
-        // Bounded retry instead of a one-shot attempt (t_49a08a7f): the
-        // original one-shot non-blocking acquire could collide with a
-        // parent-held transient shared probe and panic invisibly. In this
-        // test's fresh private tempdir, a Busy can only be a transient
-        // foreign window, so retrying until it clears is the correct
-        // test-boundary semantics; a guard that stays busy past the
-        // deadline still fails LOUDLY (the parent captures this panic as
-        // raw evidence), never silently passes.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let _guard = loop {
-            match try_acquire_artifact_guard(&dir, ArtifactAccess::Mutation) {
-                Ok(guard) => break guard,
-                Err(ArtifactGuardError::Busy) => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "child could not acquire the mutation guard within 10s: \
-                         the artifact lock stayed busy (unexpected holder)"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+        // Test-harness fault injection (t_49a08a7f / run3495 controls):
+        // the parent-side controls can restore the HISTORICAL one-shot
+        // acquire, add a scheduler-fault startup delay, or suppress the
+        // readiness signal — deterministically, without changing the
+        // shipping default path below.
+        let fault = std::env::var("FERRISCRIBE_GUARD_CHILD_FAULT").unwrap_or_default();
+        let one_shot = fault.contains("one-shot");
+        let delayed = fault.contains("delay");
+        let never_ready = fault.contains("never-ready");
+        if delayed {
+            // Scheduler fault (run3495 W1 control): the child is not
+            // scheduled until well after spawn. Under the
+            // acknowledgment-synchronized fixture this cannot dodge the
+            // contention window — the parent's shared probe stays held
+            // until this child's first attempt is acknowledged,
+            // whenever that happens.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        // First attempt + ACKNOWLEDGMENT: publish what the FIRST real
+        // non-blocking Mutation attempt returned, before any retry. The
+        // contention-fixture parent holds its shared Capture probe
+        // until this marker appears, so the first attempt provably
+        // meets the held probe no matter when the child was scheduled,
+        // and the parent observes the actual outcome before releasing
+        // the probe — the event-driven replacement for the old fixed
+        // 2s contention window.
+        let first = match try_acquire_artifact_guard(&dir, ArtifactAccess::Mutation) {
+            Ok(guard) => Some(guard),
+            Err(ArtifactGuardError::Busy) => None,
+            Err(other) => panic!("unexpected artifact guard error: {other:?}"),
+        };
+        let first_outcome = if first.is_some() { "acquired" } else { "busy" };
+        if never_ready {
+            // Timeout-path probe (run3495 W2): hold the guard but never
+            // signal readiness. The sentinel is printed BEFORE the
+            // acknowledgment marker below (stderr is unbuffered), so a
+            // parent synchronized on that marker is guaranteed the
+            // sentinel is already in the pipe — the timeout path's
+            // retained evidence is checkable deterministically.
+            eprintln!(
+                "{GUARD_CHILD_NEVER_READY_SENTINEL}: holding the mutation guard, \
+                 never signaling readiness (pid {})",
+                std::process::id()
+            );
+        }
+        std::fs::write(
+            dir.join(GUARD_CHILD_ATTEMPT_MARKER),
+            format!("pid={} first={first_outcome}\n", std::process::id()),
+        )
+        .expect("guard child writes its first-attempt acknowledgment");
+        let _guard = match first {
+            Some(guard) => guard,
+            None if one_shot => panic!("child acquires mutation guard: Busy"),
+            None => {
+                // Bounded retry (t_49a08a7f repair) instead of the
+                // historical one-shot attempt: in this test's fresh
+                // private tempdir a Busy can only be a transient
+                // foreign window, so retrying until it clears is the
+                // correct test-boundary semantics; a guard that stays
+                // busy past the deadline still fails LOUDLY (the parent
+                // captures this panic as raw evidence), never silently
+                // passes.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    match try_acquire_artifact_guard(&dir, ArtifactAccess::Mutation) {
+                        Ok(guard) => break guard,
+                        Err(ArtifactGuardError::Busy) => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "child could not acquire the mutation guard within 10s: \
+                                 the artifact lock stayed busy (unexpected holder)"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        Err(other) => panic!("unexpected artifact guard error: {other:?}"),
+                    }
                 }
-                Err(other) => panic!("unexpected artifact guard error: {other:?}"),
             }
         };
+        if never_ready {
+            // Park WITHOUT the readiness marker: the parent's readiness
+            // wait must time out, terminate, reap, and RETAIN this
+            // child's raw evidence (run3495 W2).
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
         // Readiness handshake: signal ONLY after the guard is held, so
         // the parent never has to probe the lock (and race this acquire)
         // to learn the child is ready.
@@ -779,8 +844,56 @@ mod tests {
     /// Distinct from [`ARTIFACT_LOCK_FILE_NAME`].
     const GUARD_CHILD_READY_MARKER: &str = ".ferriscribe-guard-test-ready";
 
+    /// Marker file the guard child writes right after its FIRST real
+    /// non-blocking Mutation attempt, recording that attempt's outcome
+    /// (`first=acquired` / `first=busy`). The contention-fixture parent
+    /// holds its shared probe until this acknowledgment appears, making
+    /// the parent/child collision window event-driven instead of a
+    /// fixed sleep (run3495 W1): a late-scheduled child still meets the
+    /// held probe, and the parent observes the actual Busy outcome
+    /// before releasing the probe.
+    const GUARD_CHILD_ATTEMPT_MARKER: &str = ".ferriscribe-guard-test-attempted";
+
+    /// Identifiable line the never-ready fault child prints to stderr
+    /// (unbuffered, before its attempt marker), so the
+    /// readiness-timeout path can be proven to RETAIN the raw child
+    /// evidence instead of discarding it (run3495 W2).
+    const GUARD_CHILD_NEVER_READY_SENTINEL: &str = "guard-child-never-ready-sentinel";
+
+    /// Test-harness fault injection for the guard child (t_49a08a7f /
+    /// run3495 controls). The shipping default is `Shipping`; the other
+    /// variants restore, deterministically, the historical failure
+    /// shapes the parent-side controls must keep catching.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GuardChildFault {
+        /// Shipping path: first-attempt acknowledgment + bounded retry.
+        Shipping,
+        /// The historical defect (frozen 6b43bb86): ONE non-blocking
+        /// Mutation attempt; a Busy collision panics and exits 101.
+        OneShot,
+        /// Scheduler fault: the child is not scheduled until 3s in —
+        /// then one-shot. Under the acknowledgment-synchronized fixture
+        /// this must still collide (the run3495 W1 false-GREEN control).
+        OneShotDelayed,
+        /// Holds the guard but never signals readiness — drives the
+        /// readiness-timeout path (the run3495 W2 diagnostics probe).
+        NeverReady,
+    }
+
+    impl GuardChildFault {
+        fn env_value(self) -> Option<&'static str> {
+            match self {
+                Self::Shipping => None,
+                Self::OneShot => Some("one-shot"),
+                Self::OneShotDelayed => Some("one-shot-delayed"),
+                Self::NeverReady => Some("never-ready"),
+            }
+        }
+    }
+
     /// Raw exit evidence for a supervised guard child: the reaped exit
     /// status plus everything the child wrote to its piped stdio.
+    #[derive(Clone)]
     struct GuardChildOutcome {
         status: std::process::ExitStatus,
         stdout: String,
@@ -789,10 +902,12 @@ mod tests {
 
     /// Test-boundary supervision for the real guard-child process: piped
     /// stdio (raw evidence instead of `Stdio::null()`), non-blocking
-    /// exit detection that reaps and drains, and a `Drop` that ALWAYS
-    /// kills and reaps, so a panicking parent can never leak a parked
-    /// child holding the guard.
+    /// exit detection that reaps and drains, a timeout path that
+    /// terminates and RETAINS the raw evidence (run3495 W2), and a `Drop`
+    /// that ALWAYS kills and reaps, so a panicking parent can never leak
+    /// a parked child holding the guard.
     struct SupervisedChild {
+        pid: u32,
         child: Option<std::process::Child>,
         outcome: Option<GuardChildOutcome>,
     }
@@ -801,21 +916,38 @@ mod tests {
         /// Spawn the real test binary as the guard child (the same
         /// command shape the process-death test has always used).
         fn spawn_guard_child(dir: &std::path::Path) -> Self {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
+            Self::spawn_guard_child_with_fault(dir, GuardChildFault::Shipping)
+        }
+
+        /// Spawn the guard child with optional deterministic fault
+        /// injection (see [`GuardChildFault`]).
+        fn spawn_guard_child_with_fault(dir: &std::path::Path, fault: GuardChildFault) -> Self {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
                 .args([
                     "--exact",
                     "ownership::tests::artifact_guard_child_parks_on_mutation",
                     "--nocapture",
                 ])
-                .env("FERRISCRIBE_ARTIFACT_GUARD_TEST_DIR", dir)
+                .env("FERRISCRIBE_ARTIFACT_GUARD_TEST_DIR", dir);
+            if let Some(value) = fault.env_value() {
+                command.env("FERRISCRIBE_GUARD_CHILD_FAULT", value);
+            }
+            let child = command
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .expect("spawn guard child");
             Self {
+                pid: child.id(),
                 child: Some(child),
                 outcome: None,
             }
+        }
+
+        /// The child's PID, stable whether or not it has been reaped.
+        fn pid(&self) -> u32 {
+            self.pid
         }
 
         /// Drain the exited child's piped stdio into retained evidence.
@@ -826,19 +958,36 @@ mod tests {
             mut child: std::process::Child,
             status: std::process::ExitStatus,
         ) -> &GuardChildOutcome {
-            let mut stdout = String::new();
-            if let Some(mut pipe) = child.stdout.take() {
-                let _ = pipe.read_to_string(&mut stdout);
-            }
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_string(&mut stderr);
-            }
+            let (stdout, stderr) = drain_child_stdio(&mut child);
             self.outcome.insert(GuardChildOutcome {
                 status,
                 stdout,
                 stderr,
             })
+        }
+
+        /// Terminate (kill), reap, and RETAIN the raw
+        /// status/stdout/stderr. The readiness-TIMEOUT path uses this so
+        /// its failure panic carries the child's raw evidence instead of
+        /// killing via `Drop` and discarding it (run3495 W2: the old
+        /// timeout path reaped correctly but lost every diagnostic).
+        /// Idempotent: returns the already-retained outcome if any.
+        fn terminate_and_collect(&mut self) -> &GuardChildOutcome {
+            if self.outcome.is_none() {
+                let mut child = self
+                    .child
+                    .take()
+                    .expect("guard child present or already collected");
+                // The child may already have exited unreaped; kill(2) on
+                // a zombie succeeds, and wait() then reaps its true
+                // status.
+                let _ = child.kill();
+                let status = child.wait().expect("reap terminated guard child");
+                self.finish(child, status);
+            }
+            self.outcome
+                .as_ref()
+                .expect("guard child outcome retained after termination")
         }
 
         /// Non-blocking: if the child has exited, reap it and retain its
@@ -876,17 +1025,51 @@ mod tests {
         fn drop(&mut self) {
             // ALWAYS kill and reap on any exit path — including panic
             // unwind — so a failing parent can never leak a parked child
-            // that holds the guard (and its tempdir) forever.
+            // that holds the guard (and its tempdir) forever. This is
+            // the last-resort path: the timeout and early-exit paths
+            // retain their own evidence, so here we EMIT whatever raw
+            // evidence can still be collected. The destructor never
+            // panics (run3495 W2): all fallible steps are ignored and
+            // the report write is checked explicitly.
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill();
-                let _ = child.wait();
+                let status = match child.wait() {
+                    Ok(status) => format!("{status:?}"),
+                    Err(error) => format!("<wait failed: {error}>"),
+                };
+                let (stdout, stderr) = drain_child_stdio(&mut child);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[supervised-guard-child] abnormal-exit cleanup (pid {}): \
+                     status={status}, stdout:\n{stdout}\nstderr:\n{stderr}",
+                    self.pid
+                );
             }
         }
     }
 
+    /// Drain a terminated (and preferably reaped) child's piped stdio.
+    /// Reading to EOF is safe once the writer process is dead.
+    fn drain_child_stdio(child: &mut std::process::Child) -> (String, String) {
+        let mut stdout = String::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            let _ = pipe.read_to_string(&mut stdout);
+        }
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        (stdout, stderr)
+    }
+
     /// Wait for the child's readiness marker WITHOUT touching the
     /// artifact lock. If the child exits first, fail immediately with
-    /// its raw status and piped output.
+    /// its raw status and piped output. On timeout, terminate, reap,
+    /// and RETAIN the raw child evidence in the panic message (run3495
+    /// W2: the old path killed via Drop and reaped correctly but
+    /// discarded status/stdout/stderr, leaving the central timeout
+    /// branch opaque); the non-panicking `Drop` remains the last-resort
+    /// reaper only.
     fn wait_for_guard_child_readiness(
         child: &mut SupervisedChild,
         dir: &std::path::Path,
@@ -902,16 +1085,115 @@ mod tests {
                     outcome.status, outcome.stdout, outcome.stderr
                 );
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "guard child never signaled readiness within {timeout:?} \
-                 (marker {} absent, child still running)",
-                marker.display()
-            );
+            if std::time::Instant::now() >= deadline {
+                let outcome = child.terminate_and_collect();
+                panic!(
+                    "guard child never signaled readiness within {timeout:?} \
+                     (marker {} absent) — raw child evidence: status={:?}, \
+                     stdout:\n{}\nstderr:\n{}",
+                    marker.display(),
+                    outcome.status,
+                    outcome.stdout,
+                    outcome.stderr
+                );
+            }
             // Poll pacing only: the synchronization is the marker
             // handshake, not this sleep.
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// Wait for the child's first-acquire ACKNOWLEDGMENT marker: proof
+    /// that a real Mutation acquisition attempt happened and what it
+    /// returned. The contention-fixture parent holds its shared probe
+    /// until this returns — the event-driven replacement for the old
+    /// fixed 2s contention window (run3495 W1: a late-scheduled child
+    /// could dodge a timed window and false-GREEN; under this
+    /// handshake it cannot, because the probe is only released after
+    /// the attempt's outcome has been observed).
+    fn wait_for_guard_child_first_attempt(
+        child: &mut SupervisedChild,
+        dir: &std::path::Path,
+        timeout: std::time::Duration,
+    ) -> String {
+        let marker = dir.join(GUARD_CHILD_ATTEMPT_MARKER);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            // A complete marker carries "first="; an empty or partial
+            // read means the write has not landed yet, so keep waiting.
+            match std::fs::read_to_string(&marker) {
+                Ok(content) if content.contains("first=") => return content,
+                _ => {}
+            }
+            if let Some(outcome) = child.try_exit() {
+                panic!(
+                    "guard child exited before acknowledging its first \
+                     acquisition attempt — raw child evidence: status={:?}, \
+                     stdout:\n{}\nstderr:\n{}",
+                    outcome.status, outcome.stdout, outcome.stderr
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "guard child never acknowledged a first acquisition attempt \
+                 within {timeout:?} (marker {} absent, child still running)",
+                marker.display()
+            );
+            // Poll pacing only, as above.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Wait (bounded, event-driven) for the child to EXIT on its own and
+    /// retain its raw evidence. The one-shot fault controls EXPECT the
+    /// historical defect to kill the child (exit 101 with a Busy panic)
+    /// and assert on exactly that evidence.
+    fn wait_for_guard_child_exit(
+        child: &mut SupervisedChild,
+        timeout: std::time::Duration,
+    ) -> GuardChildOutcome {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(outcome) = child.try_exit() {
+                return outcome.clone();
+            }
+            if std::time::Instant::now() >= deadline {
+                let outcome = child.terminate_and_collect();
+                panic!(
+                    "guard child did not exit within {timeout:?} — raw child \
+                     evidence: status={:?}, stdout:\n{}\nstderr:\n{}",
+                    outcome.status, outcome.stdout, outcome.stderr
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Extract the message from a caught panic payload (String or &str),
+    /// for asserting that a failure path's diagnostics survived.
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(message) = payload.downcast_ref::<String>() {
+            return message.clone();
+        }
+        if let Some(message) = payload.downcast_ref::<&str>() {
+            return (*message).to_string();
+        }
+        "<non-string panic payload>".to_string()
+    }
+
+    /// Independent proof that no guard-child process remains after the
+    /// harness reaped it: the PID must be GONE (ESRCH), not merely
+    /// un-waited. Unix-only; other platforms rely on the reaped
+    /// `ExitStatus`.
+    #[cfg(unix)]
+    fn assert_child_process_gone(pid: u32) {
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        assert!(
+            rc == -1 && errno == Some(libc::ESRCH),
+            "no guard-child process may remain after cleanup: \
+             kill(pid {pid}, 0) => rc={rc}, errno={errno:?}"
+        );
     }
 
     /// The preserved production assertion: a live child holding the
@@ -952,23 +1234,42 @@ mod tests {
     }
 
     /// Regression (t_49a08a7f): deterministic witness for the run3490
-    /// harness defect. The parent HOLDS a shared Capture probe across
-    /// the child's startup — taken BEFORE the child exists, so the
-    /// child's first Mutation attempt must meet it — exactly the
-    /// collision the original readiness polling could produce by
-    /// accident. A one-shot child dies here (its panic and exit status
-    /// are now captured as raw evidence); only a child that retries
-    /// until the transient probe drops AND signals readiness through
-    /// the side-channel marker can pass.
+    /// harness defect. The parent HOLDS a shared Capture probe until the
+    /// child's first Mutation attempt is ACKNOWLEDGED (a marker carrying
+    /// the attempt's actual outcome) — the event-driven replacement for
+    /// the original fixed 2s contention window (run3495 W1: a
+    /// late-scheduled child could dodge a timed window and false-GREEN;
+    /// under this handshake it cannot, because the probe is released
+    /// only after the Busy outcome has been observed). The child's first
+    /// attempt therefore provably meets the held probe: a one-shot child
+    /// dies here (pinned by the one-shot controls below, with the
+    /// collision witnessed by the child's own acknowledgment, never by a
+    /// bare marker timeout); only a child that retries until the probe
+    /// is released AND signals readiness through the side-channel marker
+    /// can pass.
     #[test]
     fn artifact_guard_child_readiness_survives_parent_transient_shared_probe() {
         let dir = tempfile::tempdir().unwrap();
         // Contention fixture (fault injection, not synchronization): a
-        // parent-held transient shared probe covering child startup.
+        // parent-held transient shared probe.
         let probe = try_acquire_artifact_guard(dir.path(), ArtifactAccess::Capture)
             .expect("parent transient shared probe");
         let mut child = SupervisedChild::spawn_guard_child(dir.path());
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        // Hold the probe until the child's first attempt is ACKNOWLEDGED
+        // and its outcome observed: the collision window is defined by
+        // the child's real attempt, not by a fixed sleep.
+        let first_attempt = wait_for_guard_child_first_attempt(
+            &mut child,
+            dir.path(),
+            std::time::Duration::from_secs(15),
+        );
+        eprintln!("[contention-fixture] child first-attempt acknowledgment: {first_attempt}");
+        assert!(
+            first_attempt.contains("first=busy"),
+            "the child's first Mutation attempt must collide with the held \
+             shared probe (this is the regression's contention witness): \
+             {first_attempt}"
+        );
         // The "transient" probe goes away, as each real poll iteration
         // did; the child must acquire after — never inside — it.
         drop(probe);
@@ -981,5 +1282,167 @@ mod tests {
         assert_child_died_by_kill(outcome);
         try_acquire_artifact_guard(dir.path(), ArtifactAccess::Mutation)
             .expect("guard must be free after the child's process death");
+    }
+
+    /// run3495 W1 control, in-suite: the HISTORICAL one-shot child
+    /// (injected fault — the exact acquire semantics of frozen
+    /// 6b43bb86) meeting the held shared probe must die loudly with exit
+    /// 101 and a Busy panic, with the collision witnessed by the child's
+    /// own first-attempt acknowledgment (first=busy) — never by a bare
+    /// readiness-marker timeout — and with full cleanup: no orphaned
+    /// process, guard free for the next actor.
+    #[test]
+    fn artifact_guard_one_shot_child_fails_loudly_under_held_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = try_acquire_artifact_guard(dir.path(), ArtifactAccess::Capture)
+            .expect("parent transient shared probe");
+        let mut child =
+            SupervisedChild::spawn_guard_child_with_fault(dir.path(), GuardChildFault::OneShot);
+        let first_attempt = wait_for_guard_child_first_attempt(
+            &mut child,
+            dir.path(),
+            std::time::Duration::from_secs(15),
+        );
+        assert!(
+            first_attempt.contains("first=busy"),
+            "the collision witness must be the child's acknowledged Busy \
+             attempt against the held probe, got: {first_attempt}"
+        );
+        // Only now — the Busy attempt observed — may the probe go away.
+        drop(probe);
+        let outcome = wait_for_guard_child_exit(&mut child, std::time::Duration::from_secs(15));
+        assert_eq!(
+            outcome.status.code(),
+            Some(101),
+            "the one-shot child must die with the test panic exit code: {:?}",
+            outcome.status
+        );
+        assert!(
+            outcome
+                .stderr
+                .contains("child acquires mutation guard: Busy"),
+            "raw child stderr must be retained for the failure path:\n{}",
+            outcome.stderr
+        );
+        #[cfg(unix)]
+        assert_child_process_gone(child.pid());
+        try_acquire_artifact_guard(dir.path(), ArtifactAccess::Mutation)
+            .expect("guard must be free after the one-shot child's death");
+    }
+
+    /// run3495 W1 delayed-start control, in-suite: the same one-shot
+    /// child, but not scheduled until 3s after spawn. Under the OLD
+    /// fixed 2s contention window this evaded the probe entirely (the
+    /// reviewer's false-GREEN at 62b5cfd7); under the
+    /// acknowledgment-synchronized fixture the probe is STILL held when
+    /// the late child finally attempts, so the collision is still
+    /// witnessed and the child still fails loudly with full cleanup.
+    #[test]
+    fn artifact_guard_delayed_one_shot_child_still_meets_the_held_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = try_acquire_artifact_guard(dir.path(), ArtifactAccess::Capture)
+            .expect("parent transient shared probe");
+        let mut child = SupervisedChild::spawn_guard_child_with_fault(
+            dir.path(),
+            GuardChildFault::OneShotDelayed,
+        );
+        let first_attempt = wait_for_guard_child_first_attempt(
+            &mut child,
+            dir.path(),
+            std::time::Duration::from_secs(15),
+        );
+        assert!(
+            first_attempt.contains("first=busy"),
+            "a delayed child must still meet the held probe (the window is \
+             acknowledgment-synchronized, not timed): {first_attempt}"
+        );
+        drop(probe);
+        let outcome = wait_for_guard_child_exit(&mut child, std::time::Duration::from_secs(15));
+        assert_eq!(
+            outcome.status.code(),
+            Some(101),
+            "the delayed one-shot child must still fail: {:?}",
+            outcome.status
+        );
+        assert!(
+            outcome
+                .stderr
+                .contains("child acquires mutation guard: Busy"),
+            "raw child stderr must be retained for the failure path:\n{}",
+            outcome.stderr
+        );
+        #[cfg(unix)]
+        assert_child_process_gone(child.pid());
+        try_acquire_artifact_guard(dir.path(), ArtifactAccess::Mutation)
+            .expect("guard must be free after the delayed child's death");
+    }
+
+    /// run3495 W2: the readiness-TIMEOUT path must terminate and reap
+    /// the child AND retain/emit its raw exit evidence. The never-ready
+    /// fault child holds the real mutation guard, prints a sentinel to
+    /// stderr (before its attempt marker, so the synchronized parent is
+    /// guaranteed it is already in the pipe), and never signals
+    /// readiness; the timeout panic must carry the sentinel (raw child
+    /// stderr) plus the reaped status, and the cleanup must leave no
+    /// process and free the guard the child was holding.
+    #[test]
+    fn artifact_guard_readiness_timeout_preserves_raw_child_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child =
+            SupervisedChild::spawn_guard_child_with_fault(dir.path(), GuardChildFault::NeverReady);
+        let pid = child.pid();
+        // Synchronize on the child's first attempt: in this
+        // uncontended fixture it ACQUIRES the guard, so from here on
+        // the child holds Mutation, is alive, and its stderr sentinel
+        // is already in the pipe.
+        let first_attempt = wait_for_guard_child_first_attempt(
+            &mut child,
+            dir.path(),
+            std::time::Duration::from_secs(15),
+        );
+        assert!(
+            first_attempt.contains("first=acquired"),
+            "the never-ready child must be holding the guard: {first_attempt}"
+        );
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_for_guard_child_readiness(
+                &mut child,
+                dir.path(),
+                std::time::Duration::from_millis(300),
+            );
+        }))
+        .expect_err("a never-ready child must trip the readiness timeout");
+        let message = panic_message(panic);
+        assert!(
+            message.contains("never signaled readiness"),
+            "the timeout panic must identify the timeout: {message}"
+        );
+        assert!(
+            message.contains(GUARD_CHILD_NEVER_READY_SENTINEL),
+            "the timeout panic must RETAIN the child's raw stderr \
+             diagnostics: {message}"
+        );
+        // The timeout path itself reaped the child and retained the
+        // outcome (not just the last-resort Drop).
+        assert!(
+            child.child.is_none(),
+            "the timeout path must have reaped the child itself"
+        );
+        let outcome = child
+            .outcome
+            .as_ref()
+            .expect("the timeout path must retain the child outcome");
+        assert_child_died_by_kill(outcome);
+        assert!(
+            outcome.stderr.contains(GUARD_CHILD_NEVER_READY_SENTINEL),
+            "the retained outcome must carry the raw child stderr:\n{}",
+            outcome.stderr
+        );
+        #[cfg(unix)]
+        assert_child_process_gone(pid);
+        // The never-ready child HELD the mutation guard; the timeout
+        // kill must have released it for the next actor.
+        try_acquire_artifact_guard(dir.path(), ArtifactAccess::Mutation)
+            .expect("the timeout kill must release the never-ready child's guard");
     }
 }
