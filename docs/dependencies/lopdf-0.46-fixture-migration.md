@@ -15,9 +15,15 @@ The dependency graph after this migration is deliberately explicit:
 Published pdf-extract 0.12.1 requires lopdf `^0.42`. Cargo cannot unify a 0.46
 fixture dependency with that semver-incompatible runtime requirement. Do not
 advertise this change as delivering newer parser security fixes to user input.
-Moving that exposure requires upstream pdf-extract compatibility or an explicitly
-approved maintained fork/patch, with its own parser review and adversarial tests.
-That decision is not hidden inside this dev-dependency PR.
+Runtime parser ownership is now **t_4c894cb4 (Turing)**: Default authorized a
+separately reviewed exact-revision pdf-extract fork pin targeting lopdf 0.47.
+This PR remains the accepted dev-only scope; no silent lock coercion is used.
+
+**Interim accepted risk:** user PDFs still run on lopdf 0.42, without the
+recovered-user-password fix, reference-cycle/recursion bound, crafted-PDF crash
+fixes or decompression bound. Input byte limits and catch_unwind do not prevent
+stack overflow, memory exhaustion or silent empty text. The runtime follow-up,
+not this fixture bump, owns remediation.
 
 ## Source review
 
