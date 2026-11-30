@@ -23,13 +23,26 @@ generator now implements:
   * a module plain `cargo test` compiles (`cfg(any(test, feature))`) is test
     infrastructure, not dormant Stage-19 code;
   * a file reachable through ANY ungated declaration chain is not dormant.
+
+StaticMappings and UnknownPathFailClosed (plan t_3bdce427, implementation
+t_92fafbae) pin the exact-string static mapping rules at
+release-split-audit.py:798-819 and the fail-closed unknown-path refusal
+in main() (:1025-1031): exit 2, every unknown path listed exactly once on
+stderr, stdout empty, nothing written to --out, and an existing --out
+left byte-for-byte untouched. README.md, the RUSTSEC exception note and
+scripts/audit-0429-guard.mjs would be SILENTLY reclassified as
+stage17-18 / frontend-or-doc through the extension fallback if their rule
+were deleted, so every positive assertion pins category AND evidence.kind.
 """
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -314,6 +327,384 @@ class RealRepository(unittest.TestCase):
             audit._package_root(self.root, "vendor/tauri-plugin-single-instance-stage19/src/lib.rs"),
             REPO / "vendor/tauri-plugin-single-instance-stage19",
         )
+
+
+# ---------------------------------------------------------------------------
+# Static mapping rules and the fail-closed unknown-path refusal (plan
+# t_3bdce427). The 0.86.0 split audit is a historical snapshot bound to
+# commit c90ebac7 — the audited post-merge master of PR #153, where all
+# 244 entries match — and is intentionally NOT regenerated for this
+# test-only change (Option A). Editing this file changes its hash
+# relative to docs/release-0.86.0-split-audit.json on purpose. Tag
+# v0.86.0 (9ba056c8) diverges from the audit by 20 pre-existing
+# owner-side entries; that discrepancy is tracked separately on root
+# task t_dbe541d2 and is not repaired here.
+# ---------------------------------------------------------------------------
+
+# (path, category, evidence kind) for the three mapping families under test.
+EXACT_RULED_PATHS = (
+    (".github/workflows/audit.yml", "release-meta", "release-maintenance"),
+    (".github/workflows/ci.yml", "release-meta", "release-maintenance"),
+    # Dormant mapping: release.yml is unchanged versus the pinned base
+    # 82ddba78, so it has no entry in docs/release-0.86.0-split-audit.json
+    # and only a unit test can exercise the rule.
+    (".github/workflows/release.yml", "release-meta", "release-maintenance"),
+    # Silent-drift paths: without the rule, the extension fallback would
+    # reclassify these as stage17-18 / frontend-or-doc with no error.
+    ("README.md", "release-meta", "release-maintenance"),
+    ("docs/security/RUSTSEC-2026-0429-exception.md", "release-meta", "release-maintenance"),
+    ("scripts/audit-0429-guard.mjs", "release-meta", "release-maintenance"),
+    ("package-lock.json", "release-meta", "npm-lockfile"),
+    ("scripts/transcript-layout/verify.py", "stage17-18", "frontend-test-harness"),
+)
+
+# Neighbouring paths with static rules of their own: pinning them preserves
+# the surrounding categories and the dormant guarantees.
+NEIGHBOURING_RULED_PATHS = (
+    ("package.json", "release-meta", "version-carrier"),
+    ("src-tauri/tauri.conf.json", "release-meta", "version-carrier"),
+    ("scripts/release-split-audit.py", "release-meta", "release-artefact"),
+    ("CHANGELOG.md", "release-meta", "release-artefact"),
+    ("docs/release-0.86.0.md", "release-meta", "release-artefact"),
+    ("scripts/test_release_split_audit.py", "release-meta", "release-artefact-test"),
+    ("Cargo.toml", "shared", "cargo-manifest"),
+    ("Cargo.lock", "shared", "cargo-manifest"),
+    ("src-tauri/Cargo.toml", "shared", "cargo-manifest"),
+    ("src-tauri/src/synthetic_native.sb", "stage19-dormant", "data-file"),
+    ("src-tauri/tauri.synthetic.conf.json", "stage19-dormant", "alternate-tauri-config"),
+    ("src-tauri/synthetic/tauri.conf.json", "stage19-dormant", "alternate-tauri-config"),
+    ("vendor/tauri-plugin-single-instance-stage19/src/lib.rs", "stage19-dormant", "optional-dependency"),
+)
+
+# Adjacent paths with NO rule and NO extension fallback: main() must collect
+# them as UNCLASSIFIED and refuse. scripts/transcript-layout/index.html is a
+# real tracked harness file with no rule on purpose — a future edit to it
+# fails closed; that is correct behaviour, pinned here, not "fixed".
+ADJACENT_UNKNOWN_PATHS = (
+    ".github/workflows/audit.yaml",  # .yaml spelling
+    ".github/workflows/nightly.yml",  # new workflow in the same directory
+    ".github/workflows/CI.yml",  # case variant
+    ".github/dependabot.yml",  # parent directory
+    "src-tauri/package-lock.json",  # nested lockfile
+    "npm-shrinkwrap.json",  # sibling npm lock format
+    "package-lock.json.bak",  # suffix trap
+    "scripts/transcript-layout/verify_helpers.py",  # new .py beside verify.py
+    "scripts/verify.py",  # same name, wrong directory
+    "scripts/transcript-layout/index.html",  # tracked file, no rule by design
+    "scripts/__pycache__/release-split-audit.cpython-39.pyc",  # real by-product
+    "docs/security/RUSTSEC-2026-0429-exception.md.orig",  # suffix trap
+)
+
+# Adjacent paths with no static rule that DO take the extension fallback:
+# they must not inherit the neighbouring exact-path rules. The end-to-end
+# category (stage17-18 / frontend-or-doc) is asserted by
+# UnknownPathFailClosed. The root "readme.md" case-variant of README.md is
+# asserted only here: on the case-insensitive filesystems macOS uses by
+# default it is the SAME file as README.md, so it can never appear as a
+# separate untracked path in a git working-tree fixture.
+FALLBACK_NEIGHBOUR_PATHS = (
+    "docs/README.md",
+    "readme.md",
+    "docs/security/RUSTSEC-2026-0430-exception.md",
+    "scripts/audit-0429-guard.test.mjs",
+    "scripts/transcript-layout/README.md",
+    "scripts/transcript-layout/vite.config.ts",
+)
+# Subset realizable as separate files on a case-insensitive filesystem.
+FALLBACK_NEIGHBOUR_FILE_PATHS = tuple(
+    p for p in FALLBACK_NEIGHBOUR_PATHS if p != "readme.md"
+)
+
+# Unknown probes for the refusal cases: several at once, one per adjacency
+# family, including the __pycache__ by-product.
+REFUSAL_PROBE_PATHS = (
+    ".github/workflows/audit.yaml",
+    "src-tauri/package-lock.json",
+    "scripts/transcript-layout/verify_helpers.py",
+    "scripts/transcript-layout/index.html",
+    "scripts/__pycache__/release-split-audit.cpython-39.pyc",
+)
+
+
+def hermetic_env() -> dict:
+    """Subprocess env with no bytecode and no machine-level git config.
+
+    A user-level ignore list (e.g. a global __pycache__ entry) would make
+    `git ls-files --others --exclude-standard` silently drop the
+    __pycache__ probe path — the exact by-product that must fail closed.
+    """
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    return env
+
+
+class StaticMappings(unittest.TestCase):
+    """Pin the exact-path static rules (release-split-audit.py:798-819).
+
+    static_rule_for() is consulted before the .rs/.inc dispatch and before
+    the .ts/.svelte/.css/.md/.mjs extension fallback, so these rules are
+    pure exact-string matches. Assert BOTH category and evidence.kind:
+    README.md, the RUSTSEC exception note and audit-0429-guard.mjs do not
+    fail closed if their rule is deleted — the fallback silently
+    reclassifies them as stage17-18 / frontend-or-doc.
+    """
+
+    def test_release_maintenance_rule_matches_the_exact_paths(self) -> None:
+        for path, category, kind in EXACT_RULED_PATHS:
+            if kind != "release-maintenance":
+                continue
+            with self.subTest(path=path):
+                rule = audit.static_rule_for(path)
+                self.assertIsNotNone(rule, f"{path} lost its static rule")
+                self.assertEqual(rule[0], category)
+                self.assertEqual(rule[1]["kind"], kind)
+                self.assertTrue(rule[1]["detail"])
+                self.assertNotEqual(rule[0], "stage19-dormant")  # P16
+
+    def test_npm_lockfile_rule_is_the_root_lockfile_only(self) -> None:
+        rule = audit.static_rule_for("package-lock.json")
+        self.assertIsNotNone(rule)
+        self.assertEqual(rule[0], "release-meta")
+        self.assertEqual(rule[1]["kind"], "npm-lockfile")
+        self.assertTrue(rule[1]["detail"])
+        self.assertNotEqual(rule[0], "stage19-dormant")  # P16
+
+    def test_transcript_layout_rule_covers_only_verify_py(self) -> None:
+        rule = audit.static_rule_for("scripts/transcript-layout/verify.py")
+        self.assertIsNotNone(rule)
+        self.assertEqual(rule[0], "stage17-18")
+        self.assertEqual(rule[1]["kind"], "frontend-test-harness")
+        self.assertTrue(rule[1]["detail"])
+        self.assertNotEqual(rule[0], "stage19-dormant")  # P16
+
+    def test_neighbouring_rules_keep_their_categories(self) -> None:
+        for path, category, kind in NEIGHBOURING_RULED_PATHS:
+            with self.subTest(path=path):
+                rule = audit.static_rule_for(path)
+                self.assertIsNotNone(rule, f"{path} lost its static rule")
+                self.assertEqual(rule[0], category)
+                self.assertEqual(rule[1]["kind"], kind)
+
+    def test_adjacent_unknown_paths_have_no_rule_and_no_fallback(self) -> None:
+        for path in ADJACENT_UNKNOWN_PATHS:
+            with self.subTest(path=path):
+                self.assertIsNone(audit.static_rule_for(path), f"{path} must not match a static rule")
+                # main() dispatch order: static rule -> classify_rust
+                # (.rs/.inc) -> extension fallback -> UNCLASSIFIED. With no
+                # rule and neither suffix family, these must fail closed.
+                self.assertFalse(path.endswith((".rs", ".inc")))
+                self.assertFalse(path.endswith((".ts", ".svelte", ".css", ".md", ".mjs")))
+
+    def test_adjacent_fallback_paths_do_not_inherit_the_rules(self) -> None:
+        for path in FALLBACK_NEIGHBOUR_PATHS:
+            with self.subTest(path=path):
+                self.assertIsNone(audit.static_rule_for(path), f"{path} must not inherit the exact-path rule")
+                self.assertTrue(
+                    path.endswith((".ts", ".svelte", ".css", ".md", ".mjs")),
+                    "fallback neighbour must actually take the extension fallback",
+                )
+
+    def test_committed_release_audit_matches_the_static_rules(self) -> None:
+        # G1: the permanent tie between the rules and the reviewed
+        # artefact — any future rule edit forces an explicit audit
+        # decision. The 0.86.0 audit is frozen and bound to c90ebac7
+        # (audited post-merge master of PR #153: 244/244 entries match
+        # there, 224/244 at tag v0.86.0, which diverges by 20
+        # pre-existing owner-side entries tracked separately on root
+        # task t_dbe541d2); it is intentionally NOT regenerated (Option
+        # A). This test file's own hash divergence from the audit is
+        # that recorded decision, not an accident to repair here.
+        audit_json = REPO / "docs/release-0.86.0-split-audit.json"
+        if not audit_json.is_file():
+            self.skipTest("docs/release-0.86.0-split-audit.json not present on this checkout")  # foreman:allow — conditional skip only when the checkout lacks the audit artefact
+        doc = json.loads(audit_json.read_text())
+        by_kind = {}
+        for entry in doc["files"]:
+            rule = audit.static_rule_for(entry["path"])
+            if rule is None:
+                continue
+            with self.subTest(path=entry["path"]):
+                self.assertEqual((entry["category"], entry["evidence"]), rule)
+            by_kind.setdefault(rule[1]["kind"], set()).add(entry["path"])
+        # release.yml is the dormant sixth path: unchanged versus base
+        # 82ddba78, so the committed audit has no entry for it.
+        self.assertEqual(
+            by_kind.get("release-maintenance"),
+            {p for p, _c, k in EXACT_RULED_PATHS if k == "release-maintenance"}
+            - {".github/workflows/release.yml"},
+        )
+        self.assertEqual(by_kind.get("npm-lockfile"), {"package-lock.json"})
+        self.assertEqual(by_kind.get("frontend-test-harness"), {"scripts/transcript-layout/verify.py"})
+        counts = doc["counts"]
+        self.assertEqual(
+            (counts["files"], counts["stage17-18"], counts["stage19-dormant"], counts["shared"], counts["release-meta"]),
+            (244, 170, 41, 21, 12),
+            "the 0.86.0 audit is frozen and bound to c90ebac7 (not regenerated; the v0.86.0 tag diverges by 20 pre-existing owner-side entries, tracked separately); a counts change here is an explicit release decision",
+        )
+
+
+def build_split_audit_repo(root: pathlib.Path) -> None:
+    """A minimal git repository the generator runs against end to end.
+
+    Everything main() and feature_gate_evidence() read on the success path
+    is committed as a base: the workspace manifest with its `exclude`
+    line, the four feature manifests, package.json, and placeholder
+    versions of the exact-mapped paths, so later modifications show up as
+    'modified' relative to the base commit.
+    """
+    write(root, "Cargo.toml", '[workspace]\nexclude = ["vendor/example"]\n')
+    write(
+        root,
+        "src-tauri/Cargo.toml",
+        "[features]\ndefault = []\nsynthetic-native = []\n\n[dependencies]\n"
+        'stage19-single-instance = { path = "../vendor/example", optional = true }\n',
+    )
+    write(root, "crates/db/Cargo.toml", "[features]\nsynthetic-native = []\n")
+    write(root, "crates/security/Cargo.toml", "[features]\ndefault = []\n")
+    write(root, "crates/backup/Cargo.toml", "[features]\nsynthetic-native = []\n")
+    write(root, "package.json", '{\n  "name": "fixture",\n  "version": "0.86.0"\n}\n')
+    for path, _category, _kind in EXACT_RULED_PATHS:
+        write(root, path, f"base placeholder for {path}\n")
+    env = hermetic_env()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, env=env)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, env=env)
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"],
+        check=True,
+        env=env,
+    )
+
+
+@unittest.skipUnless(shutil.which("git"), "git not available")
+class UnknownPathFailClosed(unittest.TestCase):
+    """End-to-end: unknown paths abort generation, fail closed.
+
+    Pins the refusal at release-split-audit.py:1025-1031 (receipt
+    44-postmerge-unknown-path-refusal): exit code 2, `UNCLASSIFIED paths:`
+    on stderr with every unknown path exactly once on a two-space-indented
+    line, stdout empty, no --out created (the refusal precedes the write
+    at :1078), and a pre-existing repo-relative --out left byte-for-byte
+    untouched. main() excludes os.path.normpath(--out) from the scan while
+    writing to root / args.out, so the fixture must pass a REPO-RELATIVE
+    --out, exactly like the real invocation.
+    """
+
+    OUT_REL = "docs/test-audit.json"
+
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="split-audit-failclosed-"))
+        build_split_audit_repo(self.tmp)
+        self.root = self.tmp.resolve()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_generator(self) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(HERE / "release-split-audit.py"),
+                "--root",
+                str(self.root),
+                "--base",
+                "HEAD",
+                "--out",
+                self.OUT_REL,
+            ],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+            env=hermetic_env(),
+        )
+
+    def apply_success_path_changes(self) -> None:
+        # E1 setup: modify every exact-mapped path (committed in the base)
+        # and add the extension-fallback neighbours (untracked).
+        for path, _category, _kind in EXACT_RULED_PATHS:
+            write(self.root, path, f"modified placeholder for {path}\n")
+        for path in FALLBACK_NEIGHBOUR_FILE_PATHS:
+            write(self.root, path, f"neighbour placeholder for {path}\n")
+
+    def add_refusal_probes(self) -> None:
+        for path in REFUSAL_PROBE_PATHS:
+            write(self.root, path, f"unclassified probe for {path}\n")
+
+    def refusal_paths(self, proc: subprocess.CompletedProcess) -> list:
+        self.assertTrue(proc.stderr, "the refusal must list the unknown paths on stderr")
+        lines = proc.stderr.splitlines()
+        self.assertEqual(lines[0], "UNCLASSIFIED paths:", proc.stderr)
+        listed = []
+        for ln in lines[1:]:
+            self.assertTrue(ln.startswith("  "), f"unknown paths must be two-space indented: {ln!r}")
+            listed.append(ln[2:])
+        return listed
+
+    def test_success_path_classifies_every_mapped_and_fallback_path(self) -> None:
+        # E1: exact rules and extension fallback both classify, no
+        # UNCLASSIFIED anywhere, and the audit is written.
+        self.apply_success_path_changes()
+        proc = self.run_generator()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        out = self.root / self.OUT_REL
+        self.assertTrue(out.is_file(), "the audit must be written on the success path")
+        doc = json.loads(out.read_text())
+        entries = {e["path"]: e for e in doc["files"]}
+        self.assertEqual(
+            sorted(entries),
+            sorted([p for p, _c, _k in EXACT_RULED_PATHS] + list(FALLBACK_NEIGHBOUR_FILE_PATHS)),
+            "exactly the modified mapped paths plus the added fallback neighbours",
+        )
+        for path, category, kind in EXACT_RULED_PATHS:
+            with self.subTest(path=path):
+                entry = entries[path]
+                self.assertEqual(entry["status"], "modified")
+                self.assertEqual(entry["category"], category)
+                self.assertEqual(entry["evidence"]["kind"], kind)
+        for path in FALLBACK_NEIGHBOUR_FILE_PATHS:
+            with self.subTest(path=path):
+                entry = entries[path]
+                self.assertEqual(entry["status"], "added")
+                self.assertEqual(entry["category"], "stage17-18")
+                self.assertEqual(entry["evidence"]["kind"], "frontend-or-doc")
+        for entry in doc["files"]:
+            self.assertNotEqual(entry["category"], "UNCLASSIFIED")
+
+    def test_unknown_paths_abort_generation_fail_closed(self) -> None:
+        # E2: several unknown paths at once — all listed exactly once,
+        # nothing written, stdout empty, exit 2.
+        self.apply_success_path_changes()
+        self.add_refusal_probes()
+        proc = self.run_generator()
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertFalse((self.root / self.OUT_REL).exists(), "no --out may be created on refusal")
+        listed = self.refusal_paths(proc)
+        self.assertEqual(len(listed), len(set(listed)), "each unknown path appears exactly once")
+        self.assertEqual(set(listed), set(REFUSAL_PROBE_PATHS))
+        known = {p for p, _c, _k in EXACT_RULED_PATHS} | set(FALLBACK_NEIGHBOUR_FILE_PATHS)
+        self.assertFalse(set(listed) & known, "no mapped or fallback path may be refused")
+
+    def test_existing_out_file_is_left_untouched_on_refusal(self) -> None:
+        # E3: a pre-existing untracked --out (repo-relative) must not be
+        # truncated or overwritten and must not itself be scanned as an
+        # unknown .json path: main() excludes os.path.normpath(--out)
+        # before classification.
+        self.apply_success_path_changes()
+        self.add_refusal_probes()
+        out = self.root / self.OUT_REL
+        out.parent.mkdir(parents=True, exist_ok=True)
+        sentinel = b"pre-existing audit bytes \xef\xbb\xbf must not change"
+        out.write_bytes(sentinel)
+        proc = self.run_generator()
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(out.read_bytes(), sentinel, "the refusal must happen before --out is opened")
+        listed = self.refusal_paths(proc)
+        self.assertEqual(set(listed), set(REFUSAL_PROBE_PATHS))
+        self.assertNotIn(self.OUT_REL, listed, "repo-relative --out must be excluded from the scan")
 
 
 if __name__ == "__main__":
