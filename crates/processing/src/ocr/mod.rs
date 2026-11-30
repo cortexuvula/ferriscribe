@@ -1925,10 +1925,10 @@ mod tests {
         if has_corpus {
             let corpus_line = line_for("alternate-color-space.pdf");
             assert_eq!(field(&corpus_line, "page_count"), "1", "{corpus_line}");
-            let chars: u64 = field(&corpus_line, "chars")
+            let bytes: u64 = field(&corpus_line, "bytes")
                 .parse()
-                .expect("parse corpus chars");
-            assert!(chars > 1_000_000, "corpus text layer lost: {corpus_line}");
+                .expect("parse corpus bytes");
+            assert!(bytes > 1_000_000, "corpus text layer lost: {corpus_line}");
         }
 
         let encrypted_line = line_for("encrypted.pdf");

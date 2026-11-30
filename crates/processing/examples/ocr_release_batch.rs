@@ -92,7 +92,7 @@ async fn main() {
             String::new()
         };
         println!(
-            "file={} page_count={} chars={}{}",
+            "file={} page_count={} bytes={}{}",
             result.filename,
             result.page_count,
             result.text.len(),
