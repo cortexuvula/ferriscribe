@@ -1,16 +1,20 @@
 name: loader-fix-verify (t_c34d0c71)
 
 # Owned fix-verification workflow for kanban card t_c34d0c71 (assignee: turing).
-# Verifies repair 45d3e4a8 ("give cargo test targets the Common-Controls v6
-# SxS manifest dependency") against the exact ci.yml capture-windows command.
+# Verifies the repair on branch fix/windows-comctl32-test-manifest-t_c34d0c71
+# (give cargo's lib unit-test binary the Common-Controls v6 SxS manifest
+# dependency) against the exact ci.yml capture-windows command, plus the app
+# binary build to prove the res-embedded tauri manifest and the linker
+# manifest flags coexist.
 #
 # RED (pre-fix) is already proven on the frozen refs: hosted runs
 # 46356528385/job 141641806873 (PR154 1487d49e) and 46356532719/job
 # 141641821690 (PR155 63431242), plus diagnostic run 46361822557 whose loader
 # probe named the missing entry point: comctl32.dll!TaskDialogIndirect, with
-# no embedded manifest in the test executable. This workflow proves GREEN on
-# the repair commit: same staging, same command, then loader evidence
-# (embedded manifest, comctl32 v6 resolution, all imports resolving).
+# no embedded manifest in the test executable. Iteration note: run
+# 46367641933 stayed RED because cargo:rustc-link-arg-tests never reaches the
+# lib unit-test link; the repair now uses the plain cargo:rustc-link-arg
+# directive (verified against cargo 1.100 locally).
 #
 # Read-only against frozen refs; this branch is owned by the card.
 
@@ -28,8 +32,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: fix45d3e4a8-on-63431242
-            ref: 45d3e4a800cbee703a7774914d62a4a3d6c0386f
+          - label: fix21f7985e-on-63431242
+            ref: 21f7985e07264c88ab073fd610c9ba972e328a63
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -78,13 +82,28 @@ jobs:
         id: exact_command
         run: cargo test -p rust-medical-assistant --lib screen_capture::tests --locked
 
-      - name: Loader evidence - manifest, comctl32 resolution, executable run
+      - name: Build the app binary (bin target) - res manifest + linker flags coexistence check
         continue-on-error: true
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cmd /c "cargo build -p rust-medical-assistant --locked > diag\05-appbin-build.log 2>&1"
+          "EXIT=$LASTEXITCODE" | Out-File diag\05-appbin-build-exit.txt -Encoding utf8
+          $appexe = "target\debug\rust-medical-assistant.exe"
+          if (Test-Path $appexe) {
+            (Get-FileHash $appexe -Algorithm SHA256).Hash.ToLower() | Out-File diag\05-appbin-sha256.txt -Encoding utf8
+            Add-Content $env:GITHUB_ENV "APPBIN_PATH=$(Resolve-Path $appexe).Path"
+          } else { 'APPBIN_NOT_FOUND' | Out-File diag\05-appbin-build-exit.txt -Encoding utf8 -Append }
+          exit 0
+
+      - name: Loader evidence - manifests, comctl32 resolution, executable run
+        continue-on-error: true
+        if: always()
         run: |
           $ErrorActionPreference = 'Continue'
           $repo = (Get-Location).Path
           cmd /c "cargo test -p rust-medical-assistant --lib screen_capture::tests --locked --no-run > diag\01-build-no-run.log 2>&1"
-          "EXIT=$LASTEXITCODE" | Out-File diag/01-build-no-run-exit.txt -Encoding utf8
+          "EXIT=$LASTEXITCODE" | Out-File diag\01-build-no-run-exit.txt -Encoding utf8
           $log = ''
           if (Test-Path diag\01-build-no-run.log) { $log = (Get-Content diag\01-build-no-run.log -Raw) -replace "`e\[[0-9;]*m", '' }
           $m = [regex]::Matches($log, '(?:Executable|Running)\s+unittests\s+.*?\((.+?)\)')
@@ -95,24 +114,30 @@ jobs:
             Add-Content $env:GITHUB_ENV "EXE_PATH=$exe"
             Write-Host "EXE=$exe"
             (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() | Out-File diag\03-exe-sha256.txt -Encoding utf8
-            # Direct run + --list from the package dir (cargo's cwd) - expect 0.
+            # Direct --list from the package dir (cargo's cwd) - expect 0 now.
             Push-Location src-tauri
             cmd /c "`"$exe`" --list > `"$repo\diag\03b-direct-list.log`" 2>&1"
             "EXIT=0x{0:X8}" -f $LASTEXITCODE | Out-File "$repo\diag\03b-direct-list-exit.txt" -Encoding utf8
             Pop-Location
-            $env:LDPROBE_RUSTC_VERSION = (rustc -vV | Select-String '^rustc ' | Select-Object -First 1).Line.Trim()
-            cmd /c "rustc -O --edition 2021 diag-src\diag\ldprobe.rs -o diag\ldprobe.exe > diag\04-probe-build.log 2>&1"
-            if (Test-Path diag\ldprobe.exe) {
-              $dir = Split-Path $exe
-              Copy-Item diag\ldprobe.exe (Join-Path $dir 'ldprobe.exe') -Force
-              Push-Location $dir
-              cmd /c "ldprobe.exe `"$exe`" --json `"$repo\diag\probe-report.json`" > `"$repo\diag\04-probe.txt`" 2>&1"
-              "EXIT=$LASTEXITCODE" | Out-File "$repo\diag\04-probe-exit.txt" -Encoding utf8
-              Pop-Location
-            } else { 'ldprobe build failed' | Out-File diag\04-probe.txt -Encoding utf8 }
           } else {
             'EXE_NOT_FOUND' | Out-File diag\exe-path.txt -Encoding utf8
           }
+          $env:LDPROBE_RUSTC_VERSION = (rustc -vV | Select-String '^rustc ' | Select-Object -First 1).Line.Trim()
+          cmd /c "rustc -O --edition 2021 diag-src\diag\ldprobe.rs -o diag\ldprobe.exe > diag\04-probe-build.log 2>&1"
+          if (Test-Path diag\ldprobe.exe) {
+            foreach ($targetExe in @($exe, $env:APPBIN_PATH)) {
+              if ($targetExe -and (Test-Path $targetExe)) {
+                $dir = Split-Path $targetExe
+                $tag = if ($targetExe -eq $exe) { 'libtest' } else { 'appbin' }
+                Copy-Item diag\ldprobe.exe (Join-Path $dir 'ldprobe.exe') -Force
+                Push-Location $dir
+                cmd /c "ldprobe.exe `"$targetExe`" --json `"$repo\diag\probe-report-$tag.json`" > `"$repo\diag\04-probe-$tag.txt`" 2>&1"
+                "EXIT=$LASTEXITCODE" | Out-File "$repo\diag\04-probe-$tag-exit.txt" -Encoding utf8
+                Pop-Location
+                Remove-Item (Join-Path $dir 'ldprobe.exe') -ErrorAction SilentlyContinue
+              }
+            }
+          } else { 'ldprobe build failed' | Out-File diag\04-probe-libtest.txt -Encoding utf8 }
           exit 0
 
       - name: Upload fix-verification diagnostics
