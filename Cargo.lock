@@ -4984,7 +4984,7 @@ dependencies = [
 [[package]]
 name = "pdf-extract"
 version = "0.12.2"
-source = "git+https://github.com/cortexuvula/pdf-extract?rev=6cb6653a0d5db7d175cc9da502095b395e537106#6cb6653a0d5db7d175cc9da502095b395e537106"
+source = "git+https://github.com/cortexuvula/pdf-extract?rev=312ca901464c3a6107d5890ec3d8bba5ea1fefb7#312ca901464c3a6107d5890ec3d8bba5ea1fefb7"
 dependencies = [
  "adobe-cmap-parser",
  "cff-parser",

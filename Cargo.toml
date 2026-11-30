@@ -108,8 +108,13 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 # (b) drops the caller's cycle-tracking set in get_compressed_object, so an
 # object-stream reference cycle aborts the whole process with a stack
 # overflow (catch_unwind cannot catch it). The fork is upstream 0.12.1 plus
-# exactly upstream PR #163's one-line get_page_content fix, built against
-# lopdf 0.47. Remove the pin when upstream ships lopdf >= 0.44.
-# Full scope, receipts and the one known behavioral delta:
+# upstream PR #163's one-line get_page_content fix at lopdf 0.47, plus two
+# guards (Do skips non-/Form XObjects; process_stream skips under-arity
+# operators) that lopdf 0.46+'s stricter decoding made necessary: without
+# them, image-XObject bytes decode into zero-arity operators whose unchecked
+# indexing panics — fatal under the release profile's panic=abort, which the
+# per-file catch_unwind cannot contain. Remove the pin when upstream ships
+# lopdf >= 0.44 with both fixes (or takes ours).
+# Full scope, receipts and the release-profile verification:
 # docs/dependencies/pdf-extract-fork-lopdf-047.md
-pdf-extract = { git = "https://github.com/cortexuvula/pdf-extract", rev = "6cb6653a0d5db7d175cc9da502095b395e537106" }
+pdf-extract = { git = "https://github.com/cortexuvula/pdf-extract", rev = "312ca901464c3a6107d5890ec3d8bba5ea1fefb7" }
