@@ -818,6 +818,14 @@ mod tests {
     /// When the backend refuses the first attempt but comes up within the
     /// 3s backoff window, the proxy's retry must succeed and stream a 200 back
     /// to the client. This is the core self-healing behavior.
+    ///
+    /// Determinism contract: the relay fails the first accepted connection
+    /// unconditionally — however delayed the attempt — and forwarding opens
+    /// only after the test has acknowledged that failure, never on a
+    /// wall-clock guess. A proxy with retry disabled must therefore fail
+    /// this test under both the ordinary and a delayed first-attempt
+    /// schedule (that delayed-schedule false pass is exactly the gap this
+    /// fixture closed).
     #[tokio::test]
     async fn proxy_retries_and_succeeds_when_backend_comes_up() {
         let (store, _dir) = fresh_store();
@@ -831,17 +839,18 @@ mod tests {
             .mount(&upstream)
             .await;
 
-        // Point the proxy at a relay we control: it drops the first
-        // connection (backend "down") and forwards to the live wiremock once
-        // the gate opens, before the proxy's retry after the 3s backoff
-        // fires. We can't reconfigure a running proxy's backend_url, so the
-        // relay stands in for the backend. The relay OWNS its loopback
-        // listener from before the proxy exists — no ephemeral
-        // release/rebind window — and simulates downtime by accepting
-        // connections and dropping them until the gate opens. The proxy sees
-        // a connection reset instead of a connection refusal; both land in
-        // the same "upstream send error, retry once" arm (the 502 tests
-        // cover the refusal flavor end to end).
+        // Point the proxy at a relay we control: it unconditionally drops
+        // the first accepted connection (backend "down") and forwards to
+        // the live wiremock only after the test has acknowledged that drop
+        // — before the proxy's retry after the 3s backoff fires. We can't
+        // reconfigure a running proxy's backend_url, so the relay stands in
+        // for the backend. The relay OWNS its loopback listener from before
+        // the proxy exists — no ephemeral release/rebind window — and
+        // simulates downtime by accepting connections and dropping them
+        // until the gate opens. The proxy sees a connection reset instead
+        // of a connection refusal; both land in the same "upstream send
+        // error, retry once" arm (the 502 tests cover the refusal flavor
+        // end to end).
         let upstream_uri = upstream.uri();
         let relay_listener = TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -852,6 +861,13 @@ mod tests {
             .port();
         let relay_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gate = relay_open.clone();
+        // Fired whenever the relay drops a connection while the gate is
+        // closed: the "backend down" phase is observed, not assumed.
+        // notify_one() leaves a permit behind when it fires before anyone
+        // waits, so the acknowledgment wait below cannot miss an early
+        // drop.
+        let first_drop = Arc::new(tokio::sync::Notify::new());
+        let dropped = first_drop.clone();
         let relay_handle = tokio::spawn(async move {
             // Accept and blindly forward all subsequent connections to the
             // wiremock upstream. Simplest correct forwarder: act as a dumb
@@ -866,6 +882,10 @@ mod tests {
                     // with the proxy's request bytes still unread sends an
                     // RST, so the first upstream send fails fast.
                     drop(client);
+                    // Acknowledge the failed attempt: forwarding must not
+                    // open until at least one connection has actually been
+                    // dropped, whatever the wall clock says.
+                    dropped.notify_one();
                     continue;
                 }
                 let upstream_uri = upstream_uri.clone();
@@ -888,8 +908,9 @@ mod tests {
         let (port, handle) =
             spawn_test_proxy(store, format!("http://127.0.0.1:{relay_port}"), None).await;
 
-        // Fire the request from a task so we can open the relay gate while
-        // it's in flight (during the 3s backoff).
+        // Fire the request from a task so we can acknowledge the first
+        // failure and open the gate while it's in flight (during the 3s
+        // backoff).
         let url = format!("http://127.0.0.1:{port}/anything");
         let token = issued.token.clone();
         let req_task = tokio::spawn(async move {
@@ -901,14 +922,28 @@ mod tests {
                 .expect("send")
         });
 
-        // Let the proxy's first attempt fail (the relay drops it), then open
-        // the gate so the relay starts forwarding before the retry after the
-        // 3s backoff. The retry will then connect through the relay to
-        // wiremock.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Acknowledge the failed first attempt BEFORE opening forwarding:
+        // wait until the relay has actually dropped the proxy's first
+        // connection, under a bounded deadline. This replaces the old fixed
+        // 200ms sleep, which opened the gate on a wall-clock guess — a
+        // delayed first attempt could land after the gate had opened and
+        // succeed with no retry at all, so the test passed even with retry
+        // disabled. Opening the gate only after an observed drop makes the
+        // ordering causal: whenever the first attempt actually runs, it is
+        // failed first, and only then does the backend "come up". If retry
+        // is broken, the first failure already surfaced as a 502 and the
+        // 200 assertion below fails.
+        tokio::time::timeout(std::time::Duration::from_secs(10), first_drop.notified())
+            .await
+            .expect("relay should drop the first upstream attempt within 10s");
         relay_open.store(true, std::sync::atomic::Ordering::Release);
 
-        let resp = req_task.await.expect("task");
+        // The 3s backoff plus two round trips fit comfortably inside this
+        // bound; without it a broken proxy would hang the test forever.
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(15), req_task)
+            .await
+            .expect("retry response should arrive within 15s")
+            .expect("task");
         assert_eq!(
             resp.status(),
             200,
@@ -917,7 +952,12 @@ mod tests {
         let body = resp.text().await.expect("text");
         assert_eq!(body, "ok-body");
 
+        // Abort AND join: both tasks are reaped and their listeners are
+        // actually released before the test returns, so no port leaks into
+        // the other default-parallel tests.
         handle.abort();
         relay_handle.abort();
+        let _ = relay_handle.await;
+        let _ = handle.await;
     }
 }
