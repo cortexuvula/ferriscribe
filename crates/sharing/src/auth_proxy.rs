@@ -460,38 +460,117 @@ mod tests {
         (store, dir)
     }
 
-    /// Bind on 127.0.0.1:0, capture the kernel-assigned port, drop the
-    /// listener so spawn_auth_proxy can re-bind. Rare race with other
-    /// processes for the same port; acceptable for tests.
-    async fn ephemeral_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0")
+    /// Bind the test proxy's wildcard listener on a kernel-chosen port.
+    ///
+    /// The listener stays owned from allocation until it is handed to
+    /// `spawn_test_proxy_on_listener`, so the port is never unreserved.
+    /// This replaces the old "bind 127.0.0.1:0, read the port, drop the
+    /// listener, let spawn_auth_proxy re-bind 0.0.0.0" fixture: in that
+    /// release window a parallel test's wildcard bind could take the port
+    /// (the kernel happily reuses a just-freed number), and the production
+    /// proxy's own bind then panicked with EADDRINUSE — observed on
+    /// `proxy_401_revoked_token`, bind `0.0.0.0:60984`, during a
+    /// full-workspace default-parallel `--lib` run. Binding the wildcard
+    /// address here also makes the fixture's bind match production exactly.
+    async fn test_proxy_listener() -> TcpListener {
+        bind_proxy_listener(0)
             .await
-            .expect("bind ephemeral");
-        let port = listener.local_addr().expect("local_addr").port();
-        drop(listener);
-        port
+            .expect("bind wildcard ephemeral")
     }
 
-    /// Start the proxy and return (port, JoinHandle). The TempDir from
+    /// Hand an owned listener to the same production spawn path the
+    /// readiness gate uses, and return (port, JoinHandle). The TempDir from
     /// fresh_store() must outlive the test — keep it bound.
-    async fn spawn_test_proxy(
+    ///
+    /// Taking a pre-bound listener instead of a port number is what closes
+    /// the flake: the proxy never re-binds, so there is no instant at which
+    /// the port is free for another test to steal.
+    async fn spawn_test_proxy_on_listener(
+        listener: TcpListener,
         store: Arc<TokenStore>,
         backend_url: String,
         inject_api_key: Option<String>,
     ) -> (u16, tokio::task::JoinHandle<()>) {
-        let port = ephemeral_port().await;
+        let port = listener.local_addr().expect("local_addr").port();
         let cfg = ProxyConfig {
             listen_port: port,
             backend_url,
             path_prefix: "/".into(),
             inject_api_key,
         };
-        let handle = spawn_auth_proxy(cfg, store).await.expect("spawn");
-        // Give the spawned task a moment to begin serving. axum::serve
-        // is ready immediately after spawn but on slow CI a 50ms warmup
-        // avoids flakes.
+        let handle = spawn_auth_proxy_on_listener(listener, cfg, store)
+            .await
+            .expect("spawn on owned listener");
+        // The listener is bound before the serve task exists, so early
+        // connections just wait in the accept backlog; this warmup only
+        // keeps slow-CI first-request latency out of the assertions.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         (port, handle)
+    }
+
+    /// Start the test proxy on an owned ephemeral wildcard listener and
+    /// return (port, JoinHandle). Race-free by construction; see
+    /// `test_proxy_listener`.
+    async fn spawn_test_proxy(
+        store: Arc<TokenStore>,
+        backend_url: String,
+        inject_api_key: Option<String>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = test_proxy_listener().await;
+        spawn_test_proxy_on_listener(listener, store, backend_url, inject_api_key).await
+    }
+
+    /// Regression (discriminating): the test proxy's port must be owned by
+    /// one continuously-held wildcard listener from kernel assignment until
+    /// serve — no release/rebind window. The old fixture dropped its
+    /// `127.0.0.1:0` probe listener before the production proxy re-bound
+    /// `0.0.0.0:<port>`; a foreign wildcard bind landing in that window is
+    /// exactly the steal that became `bind 0.0.0.0:60984: Address already
+    /// in use` on `proxy_401_revoked_token`. This test interposes a foreign
+    /// wildcard bind at that precise point — after the port is chosen,
+    /// before the proxy task exists — and asserts it is refused; under a
+    /// drop-and-rebind design the same bind succeeds and this test fails.
+    #[tokio::test]
+    async fn test_proxy_port_owned_from_allocation_through_serve() {
+        let (store, _dir) = fresh_store();
+
+        // The fixture's allocation step: a wildcard ephemeral bind that is
+        // never dropped.
+        let listener = test_proxy_listener().await;
+        let port = listener.local_addr().expect("local_addr").port();
+
+        // Interposed steal, exactly where the old design was vulnerable.
+        // Port 1 backend: the 401 path never contacts the upstream.
+        let stolen = TcpListener::bind(("0.0.0.0", port)).await;
+        assert!(
+            stolen.is_err(),
+            "port {port} must be owned at allocation; a foreign wildcard bind must fail"
+        );
+
+        let (port, handle) =
+            spawn_test_proxy_on_listener(listener, store, "http://127.0.0.1:1".to_string(), None)
+                .await;
+
+        // Ownership must persist while the proxy serves.
+        let stolen_again = TcpListener::bind(("0.0.0.0", port)).await;
+        assert!(
+            stolen_again.is_err(),
+            "port {port} must stay owned while the proxy serves"
+        );
+
+        // The seam must yield a genuinely serving proxy (real auth path).
+        let resp = reqwest::get(format!("http://127.0.0.1:{port}/anything"))
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), 401);
+        assert_eq!(
+            resp.headers()
+                .get("x-auth-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("missing-bearer"),
+            "owned-listener spawn must produce a serving proxy with real 401 behavior"
+        );
+        handle.abort();
     }
 
     #[tokio::test]
@@ -752,31 +831,43 @@ mod tests {
             .mount(&upstream)
             .await;
 
-        // Point the proxy at a closed port first, then flip it to the live
-        // upstream before the retry fires. We can't reconfigure a running
-        // proxy's backend_url, so instead we use a tiny TCP relay we control:
-        // it refuses (port closed) for the first connection, then accepts and
-        // forwards to the wiremock thereafter.
+        // Point the proxy at a relay we control: it drops the first
+        // connection (backend "down") and forwards to the live wiremock once
+        // the gate opens, before the proxy's retry after the 3s backoff
+        // fires. We can't reconfigure a running proxy's backend_url, so the
+        // relay stands in for the backend. The relay OWNS its loopback
+        // listener from before the proxy exists — no ephemeral
+        // release/rebind window — and simulates downtime by accepting
+        // connections and dropping them until the gate opens. The proxy sees
+        // a connection reset instead of a connection refusal; both land in
+        // the same "upstream send error, retry once" arm (the 502 tests
+        // cover the refusal flavor end to end).
         let upstream_uri = upstream.uri();
-        let relay_port = ephemeral_port().await;
-        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
-        let gate_clone = gate.clone();
+        let relay_listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("relay bind");
+        let relay_port = relay_listener
+            .local_addr()
+            .expect("relay local_addr")
+            .port();
+        let relay_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = relay_open.clone();
         let relay_handle = tokio::spawn(async move {
-            // First bind is deliberately delayed until notified, so the first
-            // incoming connection from the proxy gets refused (nothing
-            // listening yet).
-            gate_clone.notified().await;
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", relay_port))
-                .await
-                .expect("relay bind");
             // Accept and blindly forward all subsequent connections to the
             // wiremock upstream. Simplest correct forwarder: act as a dumb
             // byte pipe (we don't parse HTTP here).
             loop {
-                let (mut client, _) = match listener.accept().await {
+                let (mut client, _) = match relay_listener.accept().await {
                     Ok(p) => p,
                     Err(_) => break,
                 };
+                if !gate.load(std::sync::atomic::Ordering::Acquire) {
+                    // Backend down: kill the connection as it lands. Closing
+                    // with the proxy's request bytes still unread sends an
+                    // RST, so the first upstream send fails fast.
+                    drop(client);
+                    continue;
+                }
                 let upstream_uri = upstream_uri.clone();
                 tokio::spawn(async move {
                     let (host, port) = upstream_uri
@@ -810,11 +901,12 @@ mod tests {
                 .expect("send")
         });
 
-        // Let the proxy's first attempt fail (relay not listening yet), then
-        // open the gate so the bind completes before the retry after the 3s
-        // backoff. The retry will then connect through the relay to wiremock.
+        // Let the proxy's first attempt fail (the relay drops it), then open
+        // the gate so the relay starts forwarding before the retry after the
+        // 3s backoff. The retry will then connect through the relay to
+        // wiremock.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        gate.notify_waiters();
+        relay_open.store(true, std::sync::atomic::Ordering::Release);
 
         let resp = req_task.await.expect("task");
         assert_eq!(
