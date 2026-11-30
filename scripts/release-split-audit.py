@@ -389,6 +389,10 @@ def gated_regions(src: str) -> list[dict]:
     regions: list[dict] = []
     for m in ATTR.finditer(src):
         open_idx = m.end() - 1  # the '(' of cfg(
+        if clean[open_idx] != "(":
+            # The `#[cfg(` text only occurs inside a string/comment (blanked in
+            # `clean`), so there is no bracket here to balance.
+            continue
         close = match_bracket(clean, open_idx)
         if close is None:
             continue
@@ -419,6 +423,8 @@ def gated_regions(src: str) -> list[dict]:
         )
     for m in MACRO.finditer(src):
         open_idx = m.end() - 1
+        if clean[open_idx] != "(":
+            continue
         close = match_bracket(clean, open_idx)
         if close is None:
             continue
@@ -763,6 +769,7 @@ MANIFEST_NOTE = {
     "crates/db/Cargo.toml": "manifest: declares `[features] synthetic-native = []` (default = []) next to the accepted custody/pool dependency additions (sha2, fs2, libc, rusqlite `hooks` for the Stage10 C2 test mechanism); advisory clearance aligns r2d2_sqlite 0.37 with rusqlite 0.42",
     "crates/security/Cargo.toml": "manifest: adds `[features] default = []` / `synthetic-native = []` only",
     "crates/backup/Cargo.toml": "manifest: adds `synthetic-verifier = []` and `synthetic-native = [medical-security/synthetic-native, medical-db/synthetic-native]` (both off by default) next to the accepted verifier binaries and dependencies (fs2, rcgen, tokio-rustls, rustls-pemfile); advisory clearance raises rust-version to 1.89",
+    "crates/processing/Cargo.toml": "manifest: the synthetic PDF fixture builder's `[dev-dependencies]` lopdf 0.42 -> 0.47, pinned level with the runtime parser's lopdf (via the pdf-extract fork pin) so the tree carries one lopdf beside printpdf's; no product-code or Stage-19 gating change",
     "src-tauri/Cargo.toml": "manifest: `[features] default = []`; `synthetic-native = [custom-protocol, medical-*/synthetic-native, dep:stage19-single-instance]`; line 75 declares the optional path dependency `stage19-single-instance` -> vendor/tauri-plugin-single-instance-stage19; version carrier 0.85.1 -> 0.86.0",
     "Cargo.lock": "lockfile: new accepted dependencies, the optional stage19-single-instance path package, the rust-medical-assistant 0.86.0 version bump, and reviewed dependency/advisory updates including rusqlite 0.42 / libsqlite3-sys 0.40 / quinn-udp 0.5.16",
 }
@@ -799,9 +806,11 @@ def static_rule_for(path: str) -> tuple[str, dict] | None:
         ".github/workflows/audit.yml",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
+        ".github/workflows/probe-keyring.yml",
         "README.md",
         "docs/security/RUSTSEC-2026-0429-exception.md",
         "scripts/audit-0429-guard.mjs",
+        "tsconfig.node.json",
     ):
         return (
             "release-meta",
