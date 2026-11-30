@@ -2,6 +2,7 @@
   import EditorTab from '../../src/lib/pages/EditorTab.svelte';
   import { recordings } from '../../src/lib/stores/recordings.svelte';
   import type { Recording } from '../../src/lib/types';
+  import { SYNTHETIC_RECORDING_ID } from './tauri';
 
   // Each case navigates to a new document. These fixtures are initialization-only;
   // editing remains reactive through the real recording store and EditorTab.
@@ -20,7 +21,7 @@
     metadata.transcript_segments = [{ speaker: null, text: transcript, start: 0, end: 1 }];
   }
   recordings.selectedRecording = {
-    id: 'synthetic-gate-record', filename: 'synthetic-fixture.wav', transcript,
+    id: SYNTHETIC_RECORDING_ID, filename: 'synthetic-fixture.wav', transcript,
     soap_note: null, referral: null, letter: null, peer_discussion: null,
     chat: null, patient_name: null, audio_path: '', duration_seconds: null,
     file_size_bytes: null, stt_provider: null, ai_provider: null,
