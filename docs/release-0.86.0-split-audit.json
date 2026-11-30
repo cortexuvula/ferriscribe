@@ -1,8 +1,8 @@
 {
   "schema": "ferriscribe-release-split-audit/v1",
-  "generated_utc": "2026-11-30T20:11:40Z",
+  "generated_utc": "2026-11-30T20:43:53Z",
   "generator": "python3 scripts/release-split-audit.py --base 82ddba7887d442fb0facd041e0b307f85c5f9d1c --out docs/release-0.86.0-split-audit.json",
-  "branch": "fix/split-audit-cfg-in-string-and-rules",
+  "branch": "",
   "base": {
     "ref": "82ddba7887d442fb0facd041e0b307f85c5f9d1c",
     "commit": "82ddba7887d442fb0facd041e0b307f85c5f9d1c"
@@ -10,15 +10,15 @@
   "version": "0.86.0",
   "counts": {
     "git_status_entries": 0,
-    "files": 259,
-    "modified": 115,
+    "files": 263,
+    "modified": 119,
     "added": 144,
-    "stage17-18": 181,
+    "stage17-18": 185,
     "stage19-dormant": 41,
     "shared": 22,
     "release-meta": 15
   },
-  "tree_digest_sha256": "644dfd5ea0c61dfcea37cf163920e47847fc8dce7780fb674b330256ee89ba88",
+  "tree_digest_sha256": "f447a1d9c1ddf33d609b70ee8a2da707f2cf6fc4f701147ecd88ee59202bb061",
   "self": {
     "path": "docs/release-0.86.0-split-audit.json",
     "note": "this audit file is excluded from `files` (it cannot carry its own digest); it is a release-meta path"
@@ -1792,6 +1792,94 @@
       }
     },
     {
+      "path": "crates/sharing/src/auth_proxy.rs",
+      "status": "modified",
+      "sha256": "f78f00530d869d1e89fd8098f959e66c0d889fe71d1a2ef93c60ae3ab81ea616",
+      "bytes": 40164,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "rust-source",
+        "synthetic_native_regions": [],
+        "unknown_predicates": [],
+        "metrics": {
+          "added": 172,
+          "removed": 40,
+          "added_in_enabled_gates": 0,
+          "added_in_cfg_not_regions": 0,
+          "added_outside_gates": 172,
+          "attribute_lines": 0,
+          "substantive_default_path_changes": 66
+        },
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
+      }
+    },
+    {
+      "path": "crates/sharing/src/orchestrator.rs",
+      "status": "modified",
+      "sha256": "efea3db6a9806e0c5b57bbd7f6b3a43cfd2a50411dd0fea9e9e633ea34fc583d",
+      "bytes": 81604,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "rust-source",
+        "synthetic_native_regions": [],
+        "unknown_predicates": [],
+        "metrics": {
+          "added": 227,
+          "removed": 58,
+          "added_in_enabled_gates": 0,
+          "added_in_cfg_not_regions": 0,
+          "added_outside_gates": 227,
+          "attribute_lines": 0,
+          "substantive_default_path_changes": 159
+        },
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
+      }
+    },
+    {
+      "path": "crates/sharing/tests/auth_proxy.rs",
+      "status": "modified",
+      "sha256": "33ef1f5bc32612c866d6c025791903f60da223aea14c36d7b2ce1f59e80081bd",
+      "bytes": 5621,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "rust-source",
+        "synthetic_native_regions": [],
+        "unknown_predicates": [],
+        "metrics": {
+          "added": 69,
+          "removed": 42,
+          "added_in_enabled_gates": 0,
+          "added_in_cfg_not_regions": 0,
+          "added_outside_gates": 69,
+          "attribute_lines": 0,
+          "substantive_default_path_changes": 33
+        },
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
+      }
+    },
+    {
+      "path": "crates/sharing/tests/orchestrator_e2e.rs",
+      "status": "modified",
+      "sha256": "069421cd88b8ca1876f07626e0204418b720ea1e915f1800b18febbc69ce6257",
+      "bytes": 5932,
+      "category": "stage17-18",
+      "evidence": {
+        "kind": "rust-source",
+        "synthetic_native_regions": [],
+        "unknown_predicates": [],
+        "metrics": {
+          "added": 32,
+          "removed": 24,
+          "added_in_enabled_gates": 0,
+          "added_in_cfg_not_regions": 0,
+          "added_outside_gates": 32,
+          "attribute_lines": 0,
+          "substantive_default_path_changes": 25
+        },
+        "gating": "none \u2014 file does not mention synthetic-native and is not declared under a gated module; every change is accepted work"
+      }
+    },
+    {
       "path": "docs/dependencies/lopdf-0.46-fixture-migration.md",
       "status": "added",
       "sha256": "f9ffc104748dee20b40eed5b50b0e2292c9c74c0f134b03b7be4fc09140b8210",
@@ -2048,8 +2136,8 @@
     {
       "path": "scripts/test_release_split_audit.py",
       "status": "added",
-      "sha256": "0d7530865d6e20d1f484b12ea12fb343ee46e651a615230519ef9865b4cb8b6b",
-      "bytes": 40547,
+      "sha256": "23e497f1ae8a3f7efa13e3fa3dbd9f153a18daee88dc27b7d08b798b567fd414",
+      "bytes": 40766,
       "category": "release-meta",
       "evidence": {
         "kind": "release-artefact-test",

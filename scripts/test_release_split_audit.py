@@ -614,8 +614,12 @@ class StaticMappings(unittest.TestCase):
         counts = doc["counts"]
         self.assertEqual(
             (counts["files"], counts["stage17-18"], counts["stage19-dormant"], counts["shared"], counts["release-meta"]),
-            (259, 181, 41, 22, 15),
-            "the 0.86.0 audit is the regenerated snapshot of this head over base 82ddba78 (244 carried categories + 15 newly covered paths, none lost); a counts change here is an explicit release decision that must regenerate the audit",
+            (263, 185, 41, 22, 15),
+            "the 0.86.0 audit is the regenerated snapshot of this head over base 82ddba78 "
+            "(244 carried categories + every path landed since, none lost); the four paths over the "
+            "259 of the pre-merge snapshot are the sharing-test files from PR #179/#180 that the "
+            "pulled-forward master brought in, all stage17-18. A counts change here is an explicit "
+            "release decision that must regenerate the audit",
         )
 
 
