@@ -1,0 +1,26 @@
+{
+  // Root Node-side config files. tsconfig.json includes only src/**, so
+  // `svelte-check` never type-checked vitest.config.ts — which is how the
+  // historical array-form coverage.thresholds (a shape Vitest silently
+  // ignores) passed every ordinary gate. `npm run check` runs this file so the
+  // Vitest schema itself is enforced: the object form type-checks, the array
+  // of {glob, …} entries fails with TS2769 on every `glob` key.
+  //
+  // The two configs are listed in `files`, not `include`, so a missing or
+  // renamed config (e.g. vitest.config.mts) is a hard TS6053 error instead of
+  // a silently smaller program.
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "verbatimModuleSyntax": true,
+    "esModuleInterop": true,
+    "noEmit": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true
+  },
+  "files": ["vite.config.ts", "vitest.config.ts"]
+}
