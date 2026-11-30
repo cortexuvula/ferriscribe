@@ -5956,6 +5956,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "rusqlite",
+ "rust-medical-assistant",
  "serde",
  "serde_json",
  "sha2 0.10.9",
