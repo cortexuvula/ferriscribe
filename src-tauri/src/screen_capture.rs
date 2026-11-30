@@ -588,9 +588,8 @@ fn capture_screen_region_png(rect: CaptureRect) -> Result<Vec<u8>, RegionCapture
     let local = clamp_rect(local, image.width() as i32, image.height() as i32)
         .ok_or(RegionCaptureError::Cancelled)?;
 
-    // Inherent `view`/`to_image` (not the GenericImageView-trait `crop_imm`)
-    // so this compiles against both image 0.24 (xcap 0.4) and 0.25 types
-    // without trait imports.
+    // xcap 0.9 and this crate share image 0.25's RgbaImage type.
+    // Crop and PNG encoding stay in memory; only OCR text reaches clipboard.
     let mut cropped = image
         .view(local.x as u32, local.y as u32, local.width, local.height)
         .to_image();
@@ -812,6 +811,63 @@ mod tests {
         assert!(!is_png(b"PNGPNGPNG"));
         assert!(!is_png(&[0x89, b'P', b'N', b'G']));
         assert!(!is_png(b""));
+    }
+
+    /// Native capture acceptance uses ONLY a dedicated synthetic Xvfb display.
+    /// CI paints its root window #336699 before invoking this ignored test.
+    /// Never opt in against a user's desktop: capture bytes may contain PHI.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated synthetic X11 display; run via CI's Xvfb capture step"]
+    fn xcap_captures_synthetic_x11_root_in_memory() {
+        assert_eq!(
+            std::env::var("FERRISCRIBE_XCAP_SYNTHETIC_DISPLAY").as_deref(),
+            Ok("1"),
+            "refusing native capture without the synthetic-display opt-in"
+        );
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+        assert_eq!(
+            monitor_union().expect("enumerate the synthetic monitor"),
+            CaptureRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480
+            }
+        );
+        for (rect, expected_size) in [
+            (
+                CaptureRect {
+                    x: 10,
+                    y: 20,
+                    width: 30,
+                    height: 40,
+                },
+                (30, 40),
+            ),
+            // Monitor-local clipping must retain only the visible selection.
+            (
+                CaptureRect {
+                    x: -10,
+                    y: -10,
+                    width: 30,
+                    height: 30,
+                },
+                (20, 20),
+            ),
+        ] {
+            let png = capture_screen_region_png(rect).expect("capture synthetic pixels");
+            assert!(is_png(&png));
+            let decoded = image::load_from_memory(&png)
+                .expect("decode in-memory PNG")
+                .to_rgba8();
+            assert_eq!(decoded.dimensions(), expected_size);
+            assert!(
+                decoded
+                    .pixels()
+                    .all(|pixel| pixel.0 == [0x33, 0x66, 0x99, 255])
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
