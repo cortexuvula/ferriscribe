@@ -379,6 +379,7 @@ pub fn try_acquire_artifact_guard(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
     use tempfile::TempDir;
 
     fn owned_dir() -> (TempDir, std::path::PathBuf) {
@@ -728,5 +729,237 @@ mod tests {
              file description lives in a forked child: {:?}",
             reacquired.err()
         );
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // t_49a08a7f: real-child supervision harness for the process-death
+    // tests. The original harness had three defects, all at the TEST
+    // boundary (production acquisition semantics are untouched):
+    //
+    // 1. READINESS BY COLLISION: the parent waited for the child by
+    //    probing the SAME lock with transient shared Capture
+    //    acquisitions. The child made a ONE-SHOT non-blocking Mutation
+    //    attempt; whenever that single attempt landed inside a
+    //    parent-held probe window it returned Busy, the child panicked
+    //    and exited, and the parent timed out with "child never
+    //    acquired the artifact guard" (run3490 initial failure,
+    //    ownership.rs:660, exact frozen 6b43bb86).
+    // 2. DISCARDED EVIDENCE: child stdout/stderr were Stdio::null(),
+    //    so the child's panic and exit status were never observable —
+    //    the root cause of the initial failure could not be confirmed.
+    // 3. NO REAP ON FAILURE: when the parent timed out or panicked, the
+    //    parked child was never killed or reaped (wait() was only
+    //    reached on the success path), leaking a process that holds the
+    //    guard in the tempdir.
+    // ─────────────────────────────────────────────────────────────────
+
+    /// Marker file the guard child writes ONLY after it holds the
+    /// mutation guard, so the parent can wait for readiness without
+    /// touching the lock (and without racing the child's acquire).
+    /// Distinct from [`ARTIFACT_LOCK_FILE_NAME`].
+    const GUARD_CHILD_READY_MARKER: &str = ".ferriscribe-guard-test-ready";
+
+    /// Raw exit evidence for a supervised guard child: the reaped exit
+    /// status plus everything the child wrote to its piped stdio.
+    struct GuardChildOutcome {
+        status: std::process::ExitStatus,
+        stdout: String,
+        stderr: String,
+    }
+
+    /// Test-boundary supervision for the real guard-child process: piped
+    /// stdio (raw evidence instead of `Stdio::null()`), non-blocking
+    /// exit detection that reaps and drains, and a `Drop` that ALWAYS
+    /// kills and reaps, so a panicking parent can never leak a parked
+    /// child holding the guard.
+    struct SupervisedChild {
+        child: Option<std::process::Child>,
+        outcome: Option<GuardChildOutcome>,
+    }
+
+    impl SupervisedChild {
+        /// Spawn the real test binary as the guard child (the same
+        /// command shape the process-death test has always used).
+        fn spawn_guard_child(dir: &std::path::Path) -> Self {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ownership::tests::artifact_guard_child_parks_on_mutation",
+                    "--nocapture",
+                ])
+                .env("FERRISCRIBE_ARTIFACT_GUARD_TEST_DIR", dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn guard child");
+            Self {
+                child: Some(child),
+                outcome: None,
+            }
+        }
+
+        /// Drain the exited child's piped stdio into retained evidence.
+        /// The caller must already have observed the exit status (via
+        /// `try_wait`/`wait`, which reap the child on unix).
+        fn finish(
+            &mut self,
+            mut child: std::process::Child,
+            status: std::process::ExitStatus,
+        ) -> &GuardChildOutcome {
+            let mut stdout = String::new();
+            if let Some(mut pipe) = child.stdout.take() {
+                let _ = pipe.read_to_string(&mut stdout);
+            }
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            self.outcome.insert(GuardChildOutcome {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+
+        /// Non-blocking: if the child has exited, reap it and retain its
+        /// raw status/stdout/stderr for failure messages.
+        fn try_exit(&mut self) -> Option<&GuardChildOutcome> {
+            if self.outcome.is_some() {
+                return self.outcome.as_ref();
+            }
+            let status = self
+                .child
+                .as_mut()
+                .expect("guard child already reaped")
+                .try_wait()
+                .expect("try_wait guard child");
+            match status {
+                None => None,
+                Some(status) => {
+                    let child = self.child.take().expect("guard child present");
+                    Some(self.finish(child, status))
+                }
+            }
+        }
+
+        /// Kill (simulated process death) and reap, retaining the raw
+        /// status/stdout/stderr as evidence.
+        fn kill_and_reap(&mut self) -> &GuardChildOutcome {
+            let mut child = self.child.take().expect("guard child still running");
+            child.kill().expect("kill parked guard child");
+            let status = child.wait().expect("reap killed guard child");
+            self.finish(child, status)
+        }
+    }
+
+    impl Drop for SupervisedChild {
+        fn drop(&mut self) {
+            // ALWAYS kill and reap on any exit path — including panic
+            // unwind — so a failing parent can never leak a parked child
+            // that holds the guard (and its tempdir) forever.
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Wait for the child's readiness marker WITHOUT touching the
+    /// artifact lock. If the child exits first, fail immediately with
+    /// its raw status and piped output.
+    fn wait_for_guard_child_readiness(
+        child: &mut SupervisedChild,
+        dir: &std::path::Path,
+        timeout: std::time::Duration,
+    ) {
+        let marker = dir.join(GUARD_CHILD_READY_MARKER);
+        let deadline = std::time::Instant::now() + timeout;
+        while !marker.exists() {
+            if let Some(outcome) = child.try_exit() {
+                panic!(
+                    "guard child exited before signaling readiness — \
+                     raw child evidence: status={:?}, stdout:\n{}\nstderr:\n{}",
+                    outcome.status, outcome.stdout, outcome.stderr
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "guard child never signaled readiness within {timeout:?} \
+                 (marker {} absent, child still running)",
+                marker.display()
+            );
+            // Poll pacing only: the synchronization is the marker
+            // handshake, not this sleep.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// The preserved production assertion: a live child holding the
+    /// mutation guard must exclude every other actor, shared and
+    /// exclusive alike.
+    fn assert_live_child_excludes_every_actor(dir: &std::path::Path) {
+        for access in [ArtifactAccess::Capture, ArtifactAccess::Mutation] {
+            let refused = try_acquire_artifact_guard(dir, access);
+            assert!(
+                matches!(refused, Err(ArtifactGuardError::Busy)),
+                "a live guard child holding Mutation must exclude {access:?}: {refused:?}"
+            );
+        }
+    }
+
+    /// The child must die by the parent's kill signal — actual process
+    /// death, not a graceful exit or a dropped handle.
+    fn assert_child_died_by_kill(outcome: &GuardChildOutcome) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert!(
+                outcome.status.signal() == Some(libc::SIGKILL as i32),
+                "child must have died by SIGKILL (actual process death), got {:?}",
+                outcome.status
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows TerminateProcess has no signal concept; a recorded
+            // exit status still proves termination rather than parking.
+            assert!(
+                outcome.status.code().is_some(),
+                "child must have terminated, got {:?}",
+                outcome.status
+            );
+        }
+    }
+
+    /// Regression (t_49a08a7f): deterministic witness for the run3490
+    /// harness defect. The parent HOLDS a shared Capture probe across
+    /// the child's startup — taken BEFORE the child exists, so the
+    /// child's first Mutation attempt must meet it — exactly the
+    /// collision the original readiness polling could produce by
+    /// accident. A one-shot child dies here (its panic and exit status
+    /// are now captured as raw evidence); only a child that retries
+    /// until the transient probe drops AND signals readiness through
+    /// the side-channel marker can pass.
+    #[test]
+    fn artifact_guard_child_readiness_survives_parent_transient_shared_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        // Contention fixture (fault injection, not synchronization): a
+        // parent-held transient shared probe covering child startup.
+        let probe = try_acquire_artifact_guard(dir.path(), ArtifactAccess::Capture)
+            .expect("parent transient shared probe");
+        let mut child = SupervisedChild::spawn_guard_child(dir.path());
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        // The "transient" probe goes away, as each real poll iteration
+        // did; the child must acquire after — never inside — it.
+        drop(probe);
+        wait_for_guard_child_readiness(&mut child, dir.path(), std::time::Duration::from_secs(15));
+        // The live child now holds Mutation: it must exclude every
+        // other actor.
+        assert_live_child_excludes_every_actor(dir.path());
+        // Actual process death releases the guard for the next process.
+        let outcome = child.kill_and_reap();
+        assert_child_died_by_kill(outcome);
+        try_acquire_artifact_guard(dir.path(), ArtifactAccess::Mutation)
+            .expect("guard must be free after the child's process death");
     }
 }
