@@ -1418,6 +1418,339 @@ mod tests {
         assert_eq!(results[1].page_count, 1);
     }
 
+    /// Builds a PDF whose object 6 is a compressed object inside object
+    /// stream 8, while object stream 8's `/Length` is an indirect reference
+    /// to object 6: resolving the stream length requires decompressing the
+    /// very stream whose length is being resolved — a reference cycle
+    /// through an object stream.
+    ///
+    /// lopdf 0.42's `get_compressed_object` drops the caller's
+    /// `already_seen` set, so this recursed without bound and overflowed the
+    /// stack (`catch_unwind` cannot catch a stack overflow — the process
+    /// aborts). lopdf 0.46+ threads the set through, resolves the cycle to a
+    /// `ReferenceCycle` error, and the page text layer still extracts.
+    fn build_object_stream_reference_cycle_pdf() -> Vec<u8> {
+        let content_stream: &[u8] = b"BT /F1 24 Tf 72 700 Td (Hello PDF) Tj ET";
+        // Object 6 has no direct body: it lives compressed inside object
+        // stream 8. Object 7 is the xref stream, appended last so its offset
+        // is known before the entry table is built.
+        let objs: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                4,
+                [
+                    b"<< /Length ".to_vec(),
+                    content_stream.len().to_string().into_bytes(),
+                    b" >>\nstream\n".to_vec(),
+                    content_stream.to_vec(),
+                    b"\nendstream".to_vec(),
+                ]
+                .concat(),
+            ),
+            (
+                5,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ),
+            (
+                8,
+                // /Length 6 0 R is the cycle: object 6 lives in this stream.
+                b"<< /Type /ObjStm /N 1 /First 4 /Length 6 0 R >>\nstream\n\
+6 0 << /Self 6 0 R >>\nendstream"
+                    .to_vec(),
+            ),
+        ];
+
+        let mut out: Vec<u8> = b"%PDF-1.5\n".to_vec();
+        let mut offsets: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+        for (num, body) in &objs {
+            offsets.insert(*num, out.len());
+            out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+
+        // Xref stream (object 7). W = [1 4 1]: one type byte, a 4-byte field,
+        // a 1-byte field; entries cover object numbers 0..=8.
+        offsets.insert(7, out.len());
+        let mut entries: Vec<u8> = Vec::new();
+        for num in 0u32..=8 {
+            let (etype, field2, field3): (u8, u32, u8) = match num {
+                0 => (0, 0, 0xFF), // free head
+                6 => (2, 8, 0),    // compressed in ObjStm 8, index 0
+                7 => (1, 0, 0),    // patched below with the stream's offset
+                n => (1, *offsets.get(&n).unwrap() as u32, 0),
+            };
+            entries.push(etype);
+            entries.extend_from_slice(&field2.to_be_bytes());
+            entries.push(field3);
+        }
+        let off7 = *offsets.get(&7).unwrap() as u32;
+        entries[7 * 6 + 1..7 * 6 + 5].copy_from_slice(&off7.to_be_bytes());
+
+        out.extend_from_slice(
+            format!(
+                "7 0 obj\n<< /Type /XRef /Size 9 /Root 1 0 R /W [1 4 1] /Length {} >>\nstream\n",
+                entries.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&entries);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        out.extend_from_slice(format!("startxref\n{off7}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn object_stream_reference_cycle_pdf_does_not_hang_or_crash_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cycle = dir.path().join("cycle.pdf");
+        std::fs::write(&cycle, build_object_stream_reference_cycle_pdf()).unwrap();
+        let next = dir.path().join("next.txt");
+        std::fs::write(&next, "synthetic next document").unwrap();
+
+        // On the pre-fork runtime (pdf-extract 0.12.1 over lopdf 0.42) this
+        // call stack-overflows and the whole test binary aborts — the exact
+        // production hazard: MAX_OCR_FILE_BYTES bounds input size and
+        // catch_unwind covers panics, but neither covers a stack overflow.
+        // On lopdf 0.46+ the cycle resolves to an error, the cycle object is
+        // inert, and the page text layer still extracts.
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+        let results = extract_text(
+            &[
+                cycle.to_string_lossy().to_string(),
+                next.to_string_lossy().to_string(),
+            ],
+            "unused",
+            provider,
+        )
+        .await
+        .expect("a crafted cycle PDF must not hang or abort the import batch");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].filename, "cycle.pdf");
+        assert_eq!(results[0].page_count, 1);
+        assert!(
+            results[0].text.contains("Hello PDF"),
+            "cycle PDF text layer should extract, got {:?}",
+            results[0].text
+        );
+        assert_eq!(results[1].text, "synthetic next document");
+        assert_eq!(results[1].page_count, 1);
+    }
+
+    #[tokio::test]
+    async fn encrypted_pdf_with_empty_owner_password_yields_its_text_layer() {
+        // V2/RC4-128 with an EMPTY owner password and a real user password:
+        // readable by pdftotext, but pdf-extract 0.12.1 over lopdf 0.42
+        // returned Ok("") for it — a clean text layer silently misread as a
+        // scanned PDF (pdfium rasterization + vision OCR). lopdf 0.46+
+        // recovers the text with the empty (owner) password. This extends
+        // the "Ok(\"\") is not success" contract from the plain fixture to
+        // the encrypted-with-text-layer class.
+        use lopdf::content::{Content, Operation};
+        use lopdf::{
+            Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
+            dictionary,
+        };
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![100.into(), 700.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Hello PDF")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        let pages = Dictionary::from_iter([
+            ("Type", Object::Name(b"Pages".to_vec())),
+            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+            ("Count", Object::Integer(1)),
+            ("Resources", Object::Reference(resources_id)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            ),
+        ]);
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        // The trailer /ID is part of the encryption key derivation.
+        doc.trailer.set(
+            "ID",
+            vec![
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+            ],
+        );
+
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &doc,
+            owner_password: "",
+            user_password: "USERPW",
+            key_length: 128,
+            permissions: Permissions::PRINTABLE | Permissions::COPYABLE,
+        })
+        .expect("build encryption state");
+        doc.encrypt(&state).expect("encrypt fixture");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("encrypted.pdf");
+        doc.save(&path).unwrap();
+
+        // Sync helper first: an encrypted PDF whose text layer decrypts with
+        // the empty owner password must not silently yield "".
+        let text = extract_pdf_text(&path).expect("parse the encrypted text PDF");
+        assert!(
+            text.contains("Hello PDF"),
+            "encrypted fixture text was not extracted, got {text:?}"
+        );
+
+        // Async production path: a recovered text layer must not fall through
+        // to the scanned-PDF branch (NullProvider errors on any vision call).
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+        let results = extract_text(&[path.to_string_lossy().to_string()], "unused", provider)
+            .await
+            .expect("import the encrypted PDF");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].filename, "encrypted.pdf");
+        assert_eq!(results[0].page_count, 1);
+        assert!(results[0].text.contains("Hello PDF"));
+    }
+
+    #[tokio::test]
+    async fn crafted_xobject_garbage_pdf_fails_visibly_and_preserves_the_next_file() {
+        // pdf-extract's `Do` handler recurses into ANY XObject without a
+        // /Subtype check, so an image XObject's raw bytes get parsed as a
+        // content stream. The 20 bytes below decode (lopdf 0.46+) into a
+        // zero-arity curve operator that pdf-extract indexes unchecked, so
+        // extract_text panics — the panic is caught per file and must fail
+        // VISIBLY without aborting the batch. (On the pre-fork runtime these
+        // bytes decoded to zero operators and the file still extracted; the
+        // behavioral delta is recorded in docs/dependencies/.)
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+
+        let poison: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x63, 0xff, 0x9d, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x63, 0xff, 0x9d, 0x00,
+        ];
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            poison,
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "XObject" => dictionary! { "Im1" => image_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![100.into(), 700.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Hello PDF")]),
+                Operation::new("ET", vec![]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        let pages = Dictionary::from_iter([
+            ("Type", Object::Name(b"Pages".to_vec())),
+            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+            ("Count", Object::Integer(1)),
+            ("Resources", Object::Reference(resources_id)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            ),
+        ]);
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.compress();
+
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = dir.path().join("garbage-xobject.pdf");
+        doc.save(&garbage).unwrap();
+        let next = dir.path().join("next.txt");
+        std::fs::write(&next, "synthetic next document").unwrap();
+
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+        let results = extract_text(
+            &[
+                garbage.to_string_lossy().to_string(),
+                next.to_string_lossy().to_string(),
+            ],
+            "unused",
+            provider,
+        )
+        .await
+        .expect("a crafted XObject PDF must not abort the import batch");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].filename, "garbage-xobject.pdf");
+        assert_eq!(results[0].page_count, 0);
+        assert_eq!(results[0].text, "[PDF appears to be corrupt or malformed.]");
+        assert_eq!(results[1].text, "synthetic next document");
+        assert_eq!(results[1].page_count, 1);
+    }
+
     #[test]
     fn extract_pdf_text_returns_error_for_nonexistent_file() {
         let result = extract_pdf_text(Path::new("/nonexistent/path/test.pdf"));
