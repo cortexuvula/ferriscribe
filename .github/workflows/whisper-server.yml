@@ -173,7 +173,7 @@ jobs:
         # Skipped on manual dispatch without an explicit release_tag —
         # github.ref_name would be the branch, not a whisper-server tag.
         if: env.RELEASE_TAG != ''
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           files: whisper-server-${{ matrix.triple }}.${{ matrix.archive }}
           tag_name: ${{ env.RELEASE_TAG }}
