@@ -625,6 +625,7 @@ mod tests {
         // Age every blob past the GC grace window so the orphan sweep can
         // actually collect (fresh orphans are in-flight-push protection).
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             let old = std::time::SystemTime::now()
                 - crate::agent::BLOB_GC_GRACE
@@ -633,6 +634,7 @@ mod tests {
                 let shard = shard.unwrap().path();
                 for blob in std::fs::read_dir(&shard).unwrap() {
                     let p = blob.unwrap().path();
+                    #[cfg(unix)]
                     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
                     std::fs::File::open(&p).unwrap().set_modified(old).unwrap();
                 }

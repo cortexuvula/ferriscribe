@@ -2714,14 +2714,13 @@ mod tests {
         let key_file = state_dir.join("wrapping-key.hex");
         {
             use std::io::Write;
+            #[cfg(unix)]
             use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&key_file)
-                .unwrap();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut f = options.open(&key_file).unwrap();
             f.write_all(format!("{}\n", hex::encode(wrapping)).as_bytes())
                 .unwrap();
         }
@@ -2743,14 +2742,13 @@ mod tests {
         );
         {
             use std::io::Write;
+            #[cfg(unix)]
             use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&config_path)
-                .unwrap();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut f = options.open(&config_path).unwrap();
             f.write_all(json.as_bytes()).unwrap();
         }
         let ca_pem_path = env.ca_pem_path.clone();
@@ -3499,6 +3497,8 @@ mod tests {
     // after the target copy is repaired the next independent verifier
     // pass promotes the SAME candidate, after which the next valid
     // source action reconciles against it. ──
+    // This corruption/repair fixture requires Unix at-rest mode bits.
+    #[cfg(unix)]
     #[test]
     fn k3_target_corrupt_verifier_failure_pending_and_prior_current_kept_then_recovery() {
         use medical_core::types::recording::Recording;
