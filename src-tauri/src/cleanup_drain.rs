@@ -917,6 +917,13 @@ mod stage10_tests {
 
     /// N6-3 symlink at the bound path: never followed, target bytes
     /// survive, intent blocked.
+    ///
+    /// Unix-only fixture: the symlink is planted through
+    /// `std::os::unix::fs::symlink`, which has no Windows counterpart (an
+    /// ungated call is E0433 there and breaks the whole lib-test target).
+    /// The refusal under test (`symlink_metadata` + `is_symlink`) is
+    /// platform-independent.
+    #[cfg(unix)]
     #[test]
     fn n6_symlink_never_followed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1280,6 +1287,11 @@ mod stage10_tests {
 
     /// N6/evidence symlink: the bound path became a symlink after the
     /// capture — never followed, target bytes survive, blocked.
+    ///
+    /// Unix-only fixture for the same reason as `n6_symlink_never_followed`:
+    /// planted via `std::os::unix::fs::symlink`, which does not exist on
+    /// Windows.
+    #[cfg(unix)]
     #[test]
     fn n6_evidence_route_symlink_refused() {
         let tmp = tempfile::tempdir().unwrap();
