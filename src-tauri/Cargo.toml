@@ -16,6 +16,11 @@ tauri-build = { version = "2", features = [] }
 
 [features]
 default = []
+# Windows-only, test-compilation-only: turns on the Common-Controls v6
+# manifest link flags in build.rs. Activated solely by the self
+# dev-dependency below — cargo enables dev-dependencies only while
+# compiling tests/benches — so `cargo build`/release never see it.
+win-test-manifest = []
 # Non-dev asset routing is required even for a debug synthetic executable.
 # The default production feature graph remains unchanged.
 custom-protocol = ["tauri/custom-protocol"]
@@ -102,6 +107,13 @@ tokio-stream = { workspace = true }
 tauri = { version = "2", features = ["test"] }
 # ServiceExt::oneshot to drive the axum router without binding a port
 tower = { version = "0.5", features = ["util"] }
+# Self dev-dependency: cargo activates dev-dependencies only for test/bench
+# compilations, which is the only scope that needs the Common-Controls v6
+# manifest for the test executables (see build.rs — without it the Windows
+# loader binds comctl32 5.82 and muda's TaskDialogIndirect import fails at
+# process start). Never active for `cargo build`/release, where
+# tauri-build's res-embedded app manifest applies as before.
+rust-medical-assistant = { path = ".", features = ["win-test-manifest"] }
 
 [lints]
 workspace = true
