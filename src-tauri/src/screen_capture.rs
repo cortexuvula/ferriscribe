@@ -588,9 +588,8 @@ fn capture_screen_region_png(rect: CaptureRect) -> Result<Vec<u8>, RegionCapture
     let local = clamp_rect(local, image.width() as i32, image.height() as i32)
         .ok_or(RegionCaptureError::Cancelled)?;
 
-    // Inherent `view`/`to_image` (not the GenericImageView-trait `crop_imm`)
-    // so this compiles against both image 0.24 (xcap 0.4) and 0.25 types
-    // without trait imports.
+    // xcap 0.9 and this crate share image 0.25's RgbaImage type.
+    // Crop and PNG encoding stay in memory; only OCR text reaches clipboard.
     let mut cropped = image
         .view(local.x as u32, local.y as u32, local.width, local.height)
         .to_image();
@@ -812,6 +811,96 @@ mod tests {
         assert!(!is_png(b"PNGPNGPNG"));
         assert!(!is_png(&[0x89, b'P', b'N', b'G']));
         assert!(!is_png(b""));
+    }
+
+    // Keep this pure so refusal cases never enumerate or capture a desktop.
+    fn synthetic_x11_environment_allowed(
+        opt_in: Option<&str>,
+        wayland_display_present: bool,
+        session_type: Option<&str>,
+    ) -> bool {
+        opt_in == Some("1") && !wayland_display_present && session_type == Some("x11")
+    }
+
+    #[test]
+    fn synthetic_x11_guard_refuses_wayland_and_missing_session() {
+        assert!(synthetic_x11_environment_allowed(
+            Some("1"),
+            false,
+            Some("x11")
+        ));
+        for (opt_in, wayland, session) in [
+            (Some("1"), false, Some("wayland")),
+            (Some("1"), false, None),
+            (Some("1"), false, Some("X11")),
+            (Some("1"), true, Some("x11")),
+            (None, false, Some("x11")),
+        ] {
+            assert!(!synthetic_x11_environment_allowed(opt_in, wayland, session));
+        }
+    }
+
+    /// Native capture acceptance uses ONLY a dedicated synthetic Xvfb display.
+    /// CI paints its root window #336699 before invoking this ignored test.
+    /// Never opt in against a user's desktop: capture bytes may contain PHI.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated synthetic X11 display; run via CI's Xvfb capture step"]
+    fn xcap_captures_synthetic_x11_root_in_memory() {
+        // xcap also selects Wayland from session type, even with DISPLAY set.
+        // Refuse before monitor enumeration can reach a session D-Bus portal.
+        assert!(
+            synthetic_x11_environment_allowed(
+                std::env::var("FERRISCRIBE_XCAP_SYNTHETIC_DISPLAY")
+                    .ok()
+                    .as_deref(),
+                std::env::var_os("WAYLAND_DISPLAY").is_some(),
+                std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+            ),
+            "refusing native capture without opt-in and an explicit non-Wayland X11 session"
+        );
+        assert_eq!(
+            monitor_union().expect("enumerate the synthetic monitor"),
+            CaptureRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480
+            }
+        );
+        for (rect, expected_size) in [
+            (
+                CaptureRect {
+                    x: 10,
+                    y: 20,
+                    width: 30,
+                    height: 40,
+                },
+                (30, 40),
+            ),
+            // Monitor-local clipping must retain only the visible selection.
+            (
+                CaptureRect {
+                    x: -10,
+                    y: -10,
+                    width: 30,
+                    height: 30,
+                },
+                (20, 20),
+            ),
+        ] {
+            let png = capture_screen_region_png(rect).expect("capture synthetic pixels");
+            assert!(is_png(&png));
+            let decoded = image::load_from_memory(&png)
+                .expect("decode in-memory PNG")
+                .to_rgba8();
+            assert_eq!(decoded.dimensions(), expected_size);
+            assert!(
+                decoded
+                    .pixels()
+                    .all(|pixel| pixel.0 == [0x33, 0x66, 0x99, 255])
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -44,26 +44,29 @@ export default defineConfig({
       // Floors, not targets — calibrated to just under the measured
       // baseline (2026-08-25) so coverage drift fails CI instead of
       // silently eroding. Ratchet up as the known gaps close.
-      thresholds: [
+      //
+      // Must be an OBJECT: the global floors are the numeric properties and
+      // each per-area floor is keyed by its glob. Vitest (4.x and 5.x alike)
+      // never reads a `glob` property — an array is keyed "0".."n", every
+      // index is treated as a glob that matches no file, and the global
+      // floors come out undefined — so an array-form gate is silently
+      // ignored and `vitest --coverage` always exits 0.
+      thresholds: {
         // Workspace-wide floor (well-tested stores/utils mask these).
-        {
-          lines: 25,
-          statements: 25,
-          functions: 30,
-          branches: 20,
-        },
+        lines: 25,
+        statements: 25,
+        functions: 30,
+        branches: 20,
         // Per-area floors (2026-09-02, measured baseline): without them the
         // big component/page trees (Models, BackupWizard, EditorTab…) hide
         // under the global average. Ratchet up as component tests land.
-        {
-          glob: 'src/lib/components/**',
+        'src/lib/components/**': {
           lines: 21,
           statements: 24,
           functions: 24,
           branches: 12,
         },
-        {
-          glob: 'src/lib/pages/**',
+        'src/lib/pages/**': {
           lines: 9,
           statements: 12,
           functions: 16,
@@ -73,14 +76,13 @@ export default defineConfig({
         // translation/support/letterAudiences wrapper tests landed): every
         // new api module must arrive with its invoke-shape test instead of
         // hiding under the global average.
-        {
-          glob: 'src/lib/api/**',
+        'src/lib/api/**': {
           lines: 70,
           statements: 70,
           functions: 70,
           branches: 70,
         },
-      ],
+      },
     },
   },
 });

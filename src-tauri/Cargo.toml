@@ -84,15 +84,13 @@ stage19-single-instance = { package = "tauri-plugin-single-instance", path = "..
 medical-tts-providers = { path = "../crates/tts-providers", features = ["local-tts"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-# Pinned to 0.4: xcap 0.5+ pulls `pipewire` on Linux (libspa C headers,
-# libpipewire-0.3-dev) which breaks every Linux build without that system
-# package — same failure mode as the tts/speech-dispatcher note above. The
-# Linux arms here are X11-only (Wayland goes slurp+grim), so 0.4's
-# xcb+libwayshot stack is all we need. Its dbus dep links libdbus
-# (libdbus-1-dev on CI/build boxes). image pinned to 0.25 to match xcap
-# 0.4's types (capture_image returns an image-0.25 RgbaImage).
+# xcap 0.9 requires PipeWire/libspa development headers on Linux even
+# though our capture path is X11-only (Wayland still uses slurp+grim).
+# CI/release build hosts install libpipewire-0.3-dev and libclang-dev;
+# bundled Linux packages also declare the PipeWire runtime dependency.
+# capture_image still returns image-0.25 RgbaImage; keep image aligned.
 image = { version = "0.25", default-features = false, features = ["png"] }
-xcap = "=0.4.1"
+xcap = "=0.9.8"
 
 [dev-dependencies]
 tempfile = { workspace = true }
