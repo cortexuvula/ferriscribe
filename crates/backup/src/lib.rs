@@ -897,6 +897,7 @@ mod transport_tests {
         // Age the to-be-orphaned blob past the GC grace window (fresh
         // orphans are in-flight-push protection).
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             let p = env
                 ._root
@@ -904,6 +905,7 @@ mod transport_tests {
                 .join(agent::BLOBS_DIR)
                 .join(&old_private[..2])
                 .join(&old_private);
+            #[cfg(unix)]
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
             let f = std::fs::File::open(&p).unwrap();
             f.set_modified(
@@ -2494,7 +2496,9 @@ mod qualified_transport_tests {
         let blob_path = agent::blob_path(&env2.root, &orphan_hash);
         assert!(blob_path.is_file());
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
+            #[cfg(unix)]
             std::fs::set_permissions(&blob_path, std::fs::Permissions::from_mode(0o644)).unwrap();
             let f = std::fs::File::open(&blob_path).unwrap();
             f.set_modified(
@@ -2508,11 +2512,13 @@ mod qualified_transport_tests {
         // GC below must reclaim the identically-aged orphan yet keep
         // these purely by REFERENCE — age cannot be the protector.
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             let idx =
                 std::fs::read(env2.root.join(&a.snapshot_id).join(agent::BLOBS_IDX_FILE)).unwrap();
             for h in serde_json::from_slice::<Vec<String>>(&idx).unwrap() {
                 let p = agent::blob_path(&env2.root, &h);
+                #[cfg(unix)]
                 std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
                 let f = std::fs::File::open(&p).unwrap();
                 f.set_modified(
@@ -2546,7 +2552,9 @@ mod qualified_transport_tests {
         // nothing deleted.
         let idx_path = env3.root.join(&a.snapshot_id).join(agent::BLOBS_IDX_FILE);
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
+            #[cfg(unix)]
             std::fs::set_permissions(&idx_path, std::fs::Permissions::from_mode(0o644)).unwrap();
             std::fs::write(&idx_path, b"not-json").unwrap();
         }

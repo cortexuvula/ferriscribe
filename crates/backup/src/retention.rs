@@ -1774,6 +1774,8 @@ mod tests {
         assert!(root2.path().join(MANAGED_MARKER).is_file());
     }
 
+    // The injected write failure relies on Unix directory mode bits.
+    #[cfg(unix)]
     #[test]
     fn h4_write_failure_preserves_old_state_and_blocks_prune() {
         let dest = tempfile::tempdir().unwrap();
@@ -2021,6 +2023,7 @@ mod tests {
         // orphan (positive control).
         let blobs_root = store.path().join(crate::agent::BLOBS_DIR);
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             let old = std::time::SystemTime::now()
                 - crate::agent::BLOB_GC_GRACE
@@ -2029,6 +2032,7 @@ mod tests {
                 let shard = shard.unwrap().path();
                 for blob in std::fs::read_dir(&shard).unwrap() {
                     let p = blob.unwrap().path();
+                    #[cfg(unix)]
                     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
                     std::fs::File::open(&p).unwrap().set_modified(old).unwrap();
                 }
@@ -2040,6 +2044,7 @@ mod tests {
         std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
         std::fs::write(&orphan, b"unreferenced garbage").unwrap();
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             let old = std::time::SystemTime::now()
                 - crate::agent::BLOB_GC_GRACE
@@ -2048,6 +2053,7 @@ mod tests {
                 .unwrap()
                 .set_modified(old)
                 .unwrap();
+            #[cfg(unix)]
             let _ = std::fs::Permissions::from_mode(0o644);
         }
 
@@ -2080,6 +2086,7 @@ mod tests {
         std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
         std::fs::write(&orphan, b"unreferenced garbage 2").unwrap();
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             let old = std::time::SystemTime::now()
                 - crate::agent::BLOB_GC_GRACE
@@ -2088,6 +2095,7 @@ mod tests {
                 .unwrap()
                 .set_modified(old)
                 .unwrap();
+            #[cfg(unix)]
             let _ = std::fs::Permissions::from_mode(0o644);
         }
         let guard = acquire_store_guard(store.path()).unwrap();
