@@ -1,0 +1,31 @@
+name: probe-keyring
+# Throwaway: prove the boot-smoke keyring mechanism without spending a release.
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus-x11 gnome-keyring libsecret-tools xvfb
+      - name: secret service reachable on a session bus
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "$(dbus-launch --sh-syntax)"
+          export DBUS_SESSION_BUS_ADDRESS
+          eval "$(printf '\n' | gnome-keyring-daemon --unlock --components=secrets)"
+          export GNOME_KEYRING_CONTROL
+          echo "bus=$DBUS_SESSION_BUS_ADDRESS"
+          echo "ctl=$GNOME_KEYRING_CONTROL"
+          # The service must actually answer on the bus, and a secret must
+          # round-trip — that is exactly what the app does with the DB key.
+          busctl --user list 2>/dev/null | grep -i secrets || \
+            dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+              /org/freedesktop/DBus org.freedesktop.DBus.ListNames | grep -i secrets
+          printf 'probe-secret' | secret-tool store --label=probe probe key
+          got="$(secret-tool lookup probe key)"
+          echo "roundtrip=$got"
+          test "$got" = "probe-secret"
