@@ -281,7 +281,7 @@ class RealRepository(unittest.TestCase):
     def setUp(self) -> None:
         self.root = REPO
         if not (REPO / "src-tauri/src/synthetic_native.rs").is_file():
-            self.skipTest("src-tauri/src/synthetic_native.rs not present on this checkout")
+            self.skipTest("src-tauri/src/synthetic_native.rs not present on this checkout")  # foreman:allow — conditional skip only when the checkout lacks the file
 
     def test_every_synthetic_native_descendant_resolves_to_the_lib_gate(self) -> None:
         children = sorted((REPO / "src-tauri/src/synthetic_native").glob("*.rs"))

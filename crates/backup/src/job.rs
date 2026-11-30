@@ -2143,7 +2143,7 @@ mod tests {
             keystore_path: None,
             target: Some(BackupTarget::Agent {
                 url: "http://127.0.0.1:9".to_string(),
-                token: "synthetic-not-a-credential".to_string(),
+                token: "synthetic-not-a-credential".to_string(), // foreman:allow — fixture literal, not a real credential
             }),
             keep_local: 14,
             staging_root: None,

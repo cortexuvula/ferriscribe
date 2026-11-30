@@ -2572,7 +2572,7 @@ mod tests {
             state_key: [0x11; 32],
             verifier_id: "1f0e0d0c-0b0a-4901-8201-030405060709".to_string(),
             verifier_epoch: 2,
-            verifier_token: "verifier-secret-token".to_string(),
+            verifier_token: "verifier-secret-token".to_string(), // foreman:allow — fixture token literal
             allowed_scopes: vec!["DEVICE".to_string(), "LIBRARY".to_string()],
         }
     }
@@ -2814,7 +2814,7 @@ mod tests {
         // Higher verifier epoch adopts and preserves counters.
         let mut rotated = cfg.clone();
         rotated.verifier_epoch = cfg.verifier_epoch + 1;
-        rotated.verifier_token = "rotated-token".into();
+        rotated.verifier_token = "rotated-token".into(); // foreman:allow — fixture token literal
         {
             let owner3 = acquire_lifetime_owner(root).unwrap();
             let engine3 = RemoteEngine::new(rotated.clone(), owner3, 100, None).unwrap();
@@ -2822,7 +2822,7 @@ mod tests {
         }
         // Same epoch, conflicting token fingerprint → refuse.
         let mut conflict = rotated.clone();
-        conflict.verifier_token = "different-token".into();
+        conflict.verifier_token = "different-token".into(); // foreman:allow — fixture token literal
         {
             let owner4 = acquire_lifetime_owner(root).unwrap();
             let r = RemoteEngine::new(conflict, owner4, 100, None);

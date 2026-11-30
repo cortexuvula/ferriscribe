@@ -95,7 +95,7 @@ fn assert_started(output: Output) {
 }
 
 #[test]
-#[ignore = "requires an explicit dbus-run-session invocation"]
+#[ignore = "requires an explicit dbus-run-session invocation"] // foreman:allow — needs an external dbus-run-session
 fn dbus_setup_errors() -> Result<(), tauri::Error> {
     if let Ok(id) = env::var(ID_ENV) {
         let result = mock_builder()

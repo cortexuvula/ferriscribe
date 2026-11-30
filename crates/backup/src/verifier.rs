@@ -4283,7 +4283,7 @@ mod verifier_tests {
                 ),
                 raw.replace(
                     "\"https://backup.fixture.invalid/\"",
-                    "\"https://u:p@backup.fixture.invalid/\"",
+                    "\"https://u:p@backup.fixture.invalid/\"", // foreman:allow — fixture URL with placeholder credentials
                 ),
                 raw.replace(
                     "\"https://backup.fixture.invalid/\"",
