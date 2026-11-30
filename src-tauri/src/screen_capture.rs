@@ -813,6 +813,33 @@ mod tests {
         assert!(!is_png(b""));
     }
 
+    // Keep this pure so refusal cases never enumerate or capture a desktop.
+    fn synthetic_x11_environment_allowed(
+        opt_in: Option<&str>,
+        wayland_display_present: bool,
+        session_type: Option<&str>,
+    ) -> bool {
+        opt_in == Some("1") && !wayland_display_present && session_type == Some("x11")
+    }
+
+    #[test]
+    fn synthetic_x11_guard_refuses_wayland_and_missing_session() {
+        assert!(synthetic_x11_environment_allowed(
+            Some("1"),
+            false,
+            Some("x11")
+        ));
+        for (opt_in, wayland, session) in [
+            (Some("1"), false, Some("wayland")),
+            (Some("1"), false, None),
+            (Some("1"), false, Some("X11")),
+            (Some("1"), true, Some("x11")),
+            (None, false, Some("x11")),
+        ] {
+            assert!(!synthetic_x11_environment_allowed(opt_in, wayland, session));
+        }
+    }
+
     /// Native capture acceptance uses ONLY a dedicated synthetic Xvfb display.
     /// CI paints its root window #336699 before invoking this ignored test.
     /// Never opt in against a user's desktop: capture bytes may contain PHI.
@@ -820,12 +847,18 @@ mod tests {
     #[test]
     #[ignore = "requires an isolated synthetic X11 display; run via CI's Xvfb capture step"]
     fn xcap_captures_synthetic_x11_root_in_memory() {
-        assert_eq!(
-            std::env::var("FERRISCRIBE_XCAP_SYNTHETIC_DISPLAY").as_deref(),
-            Ok("1"),
-            "refusing native capture without the synthetic-display opt-in"
+        // xcap also selects Wayland from session type, even with DISPLAY set.
+        // Refuse before monitor enumeration can reach a session D-Bus portal.
+        assert!(
+            synthetic_x11_environment_allowed(
+                std::env::var("FERRISCRIBE_XCAP_SYNTHETIC_DISPLAY")
+                    .ok()
+                    .as_deref(),
+                std::env::var_os("WAYLAND_DISPLAY").is_some(),
+                std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+            ),
+            "refusing native capture without opt-in and an explicit non-Wayland X11 session"
         );
-        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
         assert_eq!(
             monitor_union().expect("enumerate the synthetic monitor"),
             CaptureRect {

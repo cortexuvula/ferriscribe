@@ -149,7 +149,7 @@ jobs:
       - name: Native X11 capture against synthetic pixels (no desktop/PHI)
         run: |
           sudo apt-get install -y xvfb x11-xserver-utils
-          env -u WAYLAND_DISPLAY FERRISCRIBE_XCAP_SYNTHETIC_DISPLAY=1 \
+          env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 FERRISCRIBE_XCAP_SYNTHETIC_DISPLAY=1 \
             xvfb-run --auto-servernum --server-args="-screen 0 640x480x24 -nolisten tcp -noreset" \
             sh -eu -c 'xsetroot -solid "#336699"; cargo test -p rust-medical-assistant --lib screen_capture::tests::xcap_captures_synthetic_x11_root_in_memory -- --ignored --exact'
 

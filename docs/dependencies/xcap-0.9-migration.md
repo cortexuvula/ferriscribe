@@ -32,7 +32,12 @@ CI's test job runs the actual production `capture_screen_region_png` against an
 isolated 640x480 Xvfb root painted `#336699`. It checks decoded PNG dimensions,
 every RGB pixel, opaque alpha and partially off-monitor clipping. The test is
 ignored in ordinary runs because sampling a real desktop can expose PHI; it
-requires an explicit synthetic-display opt-in and rejects Wayland. Never run
+requires an explicit synthetic-display opt-in, no WAYLAND_DISPLAY and exactly
+`XDG_SESSION_TYPE=x11` before **any** xcap monitor enumeration. CI sets that
+session explicitly: xcap also recognizes `XDG_SESSION_TYPE=wayland` even when
+WAYLAND_DISPLAY is absent and DISPLAY points at Xvfb. The pure guard's negative
+cases pin Wayland, missing/invalid session and missing opt-in refusal without
+capturing anything. Never run
 this opt-in against a clinical desktop. No screenshots are saved.
 
 The Windows job compiles the Windows backend and executes only pure capture
