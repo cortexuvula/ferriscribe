@@ -15,8 +15,138 @@ use medical_db::{
     generated_drafts::GeneratedDraftsRepo,
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use std::{
+    collections::HashMap,
+    path::Path,
+    process::{ExitStatus, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    process::Child,
+    sync::{Mutex, mpsc, oneshot},
+};
+
+// Cold Vite/Svelte transforms compete with parallel Rust tests and coverage on
+// hosted Linux runners. Allow two minutes per bridge phase, never an unbounded
+// wait; an exited child is reported immediately rather than waiting this out.
+const FRONTEND_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn frontend_diagnostics(artifacts: &Path, status: std::io::Result<Option<ExitStatus>>) -> String {
+    let stderr = std::fs::read_to_string(artifacts.join("frontend.stderr"))
+        .unwrap_or_else(|error| format!("<cannot read stderr: {error}>"));
+    let status = match status {
+        Ok(Some(status)) => status.to_string(),
+        Ok(None) => "not started or still running".into(),
+        Err(error) => format!("unavailable: {error}"),
+    };
+    format!(
+        "vitest exit status: {status}; stderr:\n{stderr}\nRAW {}",
+        artifacts.display()
+    )
+}
+
+async fn await_bridge_phase<T, E: std::fmt::Debug>(
+    phase: &str,
+    signal: impl std::future::Future<Output = Result<T, E>>,
+    child: &mut Child,
+    artifacts: &Path,
+    timeout: Duration,
+) -> T {
+    let failure = tokio::select! {
+        // If the last signal and child exit become ready together, consume the
+        // signal first. The final wait still requires a successful child exit.
+        biased;
+        result = signal => match result {
+            Ok(value) => return value,
+            Err(error) => format!("bridge {phase} failed: {error:?}"),
+        },
+        status = child.wait() => panic!(
+            "vitest exited before bridge {phase}; {}",
+            frontend_diagnostics(artifacts, status.map(Some))
+        ),
+        _ = tokio::time::sleep(timeout) => {
+            format!("bridge {phase} timed out after {timeout:?}")
+        },
+    };
+    // Reap on failure, then report the final status and already-flushed stderr.
+    // File-backed output also preserves diagnostics while a child is hung.
+    let cleanup = child.kill().await;
+    panic!(
+        "{failure}; child cleanup: {cleanup:?}; {}",
+        frontend_diagnostics(artifacts, child.try_wait())
+    );
+}
+
+#[tokio::test]
+async fn child_failure_reports_status_and_stderr() {
+    for (script, phase, timeout) in [
+        (
+            "printf 'synthetic early failure' >&2; exit 17",
+            "early exit",
+            FRONTEND_TIMEOUT,
+        ),
+        (
+            "printf 'synthetic hung child' >&2; exec sleep 30",
+            "timeout",
+            Duration::from_millis(10),
+        ),
+    ] {
+        let artifacts = tempfile::tempdir().unwrap();
+        let path = artifacts.path().to_path_buf();
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .stderr(Stdio::from(
+                std::fs::File::create(path.join("frontend.stderr")).unwrap(),
+            ))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        // Synchronize on actual output, not a timing guess about shell startup.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while std::fs::read_to_string(path.join("frontend.stderr"))
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let failure = tokio::spawn(async move {
+            await_bridge_phase(
+                phase,
+                std::future::pending::<Result<(), std::io::Error>>(),
+                &mut child,
+                &path,
+                timeout,
+            )
+            .await;
+        })
+        .await
+        .unwrap_err()
+        .into_panic();
+        let message = failure
+            .downcast_ref::<String>()
+            .expect("string diagnostic panic");
+        assert!(message.contains("vitest exit status:"), "{message}");
+        assert!(
+            !message.contains("not started or still running"),
+            "{message}"
+        );
+        assert!(message.contains("stderr:\nsynthetic"), "{message}");
+        if phase == "early exit" {
+            assert!(
+                message.contains("exited before bridge early exit"),
+                "{message}"
+            );
+            assert!(message.contains("exit status: 17"), "{message}");
+        } else {
+            assert!(message.contains("timed out after 10ms"), "{message}");
+            assert!(message.contains("child cleanup: Ok(())"), "{message}");
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Bridge {
@@ -181,42 +311,54 @@ async fn combined_journey(mode: &str) {
         .to_path_buf();
     let artifacts = tempfile::tempdir().unwrap();
     let artifact_path = artifacts.keep();
-    let child_env = env.clone();
-    let child_cwd = cwd.clone();
-    let child_path = artifact_path.clone();
-    let frontend = tokio::task::spawn_blocking(move || {
-        let probe = std::process::Command::new("/usr/bin/env")
-            .env_clear()
-            .envs(&child_env)
-            .output()
-            .unwrap();
-        let actual: std::collections::HashSet<_> = String::from_utf8(probe.stdout)
-            .unwrap()
-            .lines()
-            .map(|l| l.split('=').next().unwrap().to_string())
-            .collect();
-        assert_eq!(actual, child_env.keys().cloned().collect());
-        let output = std::process::Command::new("npx")
-            .args([
-                "--no-install",
-                "vitest",
-                "run",
-                "--config",
-                "scripts/stage17/bridge.vitest.config.ts",
-            ])
-            .current_dir(child_cwd)
-            .env_clear()
-            .envs(child_env)
-            .output()
-            .unwrap();
-        std::fs::write(child_path.join("frontend.stdout"), &output.stdout).unwrap();
-        std::fs::write(child_path.join("frontend.stderr"), &output.stderr).unwrap();
-        output.status.success()
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(45), start_rx)
-        .await
+    let probe = std::process::Command::new("/usr/bin/env")
+        .env_clear()
+        .envs(&env)
+        .output()
+        .expect("run frontend environment allowlist probe");
+    assert!(
+        probe.status.success(),
+        "frontend env probe exited {}; stderr: {}",
+        probe.status,
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let actual: std::collections::HashSet<_> = String::from_utf8(probe.stdout)
         .unwrap()
-        .unwrap();
+        .lines()
+        .map(|l| l.split('=').next().unwrap().to_string())
+        .collect();
+    let expected = env.keys().cloned().collect();
+    assert_eq!(
+        actual, expected,
+        "frontend environment keys differ: actual={actual:?}, expected={expected:?}"
+    );
+    let mut frontend = tokio::process::Command::new(cwd.join("node_modules/.bin/vitest"))
+        .args(["run", "--config", "scripts/stage17/bridge.vitest.config.ts"])
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(env)
+        .stdout(Stdio::from(
+            std::fs::File::create(artifact_path.join("frontend.stdout")).unwrap(),
+        ))
+        .stderr(Stdio::from(
+            std::fs::File::create(artifact_path.join("frontend.stderr")).unwrap(),
+        ))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap_or_else(|error| {
+            panic!(
+                "cannot spawn node_modules/.bin/vitest (run npm ci): {error}; {}",
+                frontend_diagnostics(&artifact_path, Ok(None))
+            )
+        });
+    await_bridge_phase(
+        "start",
+        start_rx,
+        &mut frontend,
+        &artifact_path,
+        FRONTEND_TIMEOUT,
+    )
+    .await;
     let work_state = state.clone();
     let work_id = id.clone();
     let action = tokio::spawn(async move {
@@ -260,24 +402,43 @@ async fn combined_journey(mode: &str) {
             }
         }
     });
-    let accepted = tokio::time::timeout(std::time::Duration::from_secs(45), proceed_rx)
-        .await
-        .unwrap()
-        .unwrap();
+    let accepted = await_bridge_phase(
+        "continue",
+        proceed_rx,
+        &mut frontend,
+        &artifact_path,
+        FRONTEND_TIMEOUT,
+    )
+    .await;
     drop(held);
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), action)
-        .await
-        .unwrap()
-        .unwrap();
+    let outcome = await_bridge_phase(
+        "Rust action",
+        action,
+        &mut frontend,
+        &artifact_path,
+        FRONTEND_TIMEOUT,
+    )
+    .await;
     assert_eq!(
         outcome["status"], "applied",
         "real production action must commit"
     );
     result_tx.send(outcome).unwrap();
-    let frontend_ok = tokio::time::timeout(std::time::Duration::from_secs(45), frontend)
-        .await
-        .unwrap()
-        .unwrap();
+    let frontend_status = match tokio::time::timeout(FRONTEND_TIMEOUT, frontend.wait()).await {
+        Ok(status) => status.unwrap_or_else(|error| {
+            panic!(
+                "cannot wait for vitest: {error}; {}",
+                frontend_diagnostics(&artifact_path, frontend.try_wait())
+            )
+        }),
+        Err(_) => {
+            let cleanup = frontend.kill().await;
+            panic!(
+                "vitest exit timed out after {FRONTEND_TIMEOUT:?}; child cleanup: {cleanup:?}; {}",
+                frontend_diagnostics(&artifact_path, frontend.try_wait())
+            );
+        }
+    };
     server.abort();
     assert_eq!(
         accepted["targetAccepted"],
@@ -290,9 +451,9 @@ async fn combined_journey(mode: &str) {
         "post-ACK effective input must remain fenced ({mode})"
     );
     assert!(
-        frontend_ok,
-        "combined frontend assertions failed ({mode}); RAW {}",
-        artifact_path.display()
+        frontend_status.success(),
+        "combined frontend assertions failed ({mode}); {}",
+        frontend_diagnostics(&artifact_path, Ok(Some(frontend_status)))
     );
     assert_eq!(
         medical_db::recordings::RecordingsRepo::get_by_id(&state.db.conn().unwrap(), &rid)
