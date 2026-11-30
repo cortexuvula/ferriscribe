@@ -225,6 +225,24 @@ jobs:
         # Standalone normal-library target: the inherited backup lib-test
         # Unix-only cfg errors remain tracked separately in t_d2bf1d7a.
         run: cargo test -p medical-backup --test non_unix_verifier_refusal --locked
+      - name: Run the 3 named non-Unix medical-backup lib refusals
+        # t_bc0804e6: the t_d2bf1d7a six-file test repair makes this crate's
+        # lib-test target compile on Windows, so the two private verifier
+        # helpers and the existing r9 remote-state refusal execute natively
+        # here. Fail-closed selection: `cargo test` exits 0 when a filter
+        # selects zero tests (a rename or cfg regression), so each exact
+        # name and the 3-pass/0-fail summary line are asserted explicitly.
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p medical-backup --lib non_unix --locked 2>&1 | tee non-unix-lib-tests.log
+          for t in \
+            'verifier::verifier_tests::non_unix_open_protected_file_refuses_without_io' \
+            'verifier::verifier_tests::non_unix_check_protected_state_dir_refuses_without_io' \
+            'remote_retention::tests::r9_non_unix_remote_state_write_refuses'; do
+            grep -F "test $t ... ok" non-unix-lib-tests.log
+          done
+          grep -E '^test result: ok\. 3 passed; 0 failed; 0 ignored' non-unix-lib-tests.log
       - name: Compile Windows capture backend and test geometry only
         run: cargo test -p rust-medical-assistant --lib screen_capture::tests --locked
 

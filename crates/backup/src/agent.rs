@@ -1902,7 +1902,9 @@ mod tests {
         // Age the third blob past the grace window (clear readonly first;
         // futimens needs ownership only, but be tidy).
         {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
+            #[cfg(unix)]
             std::fs::set_permissions(&aged_orphan, std::fs::Permissions::from_mode(0o644)).unwrap();
             let f = std::fs::File::open(&aged_orphan).unwrap();
             f.set_modified(
