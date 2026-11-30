@@ -396,12 +396,16 @@ mod faults {
         ARMED.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    /// True when the current process looks like a Rust test harness
-    /// (nextest env, RUST_TEST_THREADS, or cargo's test-binary layout —
-    /// an executable directly inside a `deps/` directory whose file name
-    /// ends in a build hash). Same belt-and-braces detection the keychain
-    /// test sentinel uses; arming faults in a production binary refuses.
+    /// True for this crate's unit tests, or when the current process looks
+    /// like a Rust test harness (nextest env, RUST_TEST_THREADS, or cargo's
+    /// test-binary layout — an executable directly inside a `deps/`
+    /// directory whose file name ends in a build hash). The heuristics also
+    /// cover this crate compiled as a dependency of another crate's tests;
+    /// an ordinary production binary (including debug builds) still refuses.
     pub(super) fn is_test_context() -> bool {
+        if cfg!(test) {
+            return true;
+        }
         if std::env::var_os("NEXTEST").is_some() {
             return true;
         }
@@ -440,9 +444,15 @@ mod faults {
             action: FaultAction,
         ) -> Result<(), TransitionError> {
             if !is_test_context() {
-                return Err(TransitionError::Secret(
-                    "fault arming is test-only and this is not a recognized test context".into(),
-                ));
+                return Err(TransitionError::Secret(format!(
+                    "fault arming is test-only and this is not a recognized test context; \
+                     evaluated: cfg(test)={}, NEXTEST present={}, RUST_TEST_THREADS present={}, \
+                     deps/build-hash layout=false; current_exe={:?}",
+                    cfg!(test),
+                    std::env::var_os("NEXTEST").is_some(),
+                    std::env::var_os("RUST_TEST_THREADS").is_some(),
+                    std::env::current_exe(),
+                )));
             }
             let mut guard = armed().lock().unwrap_or_else(|e| e.into_inner());
             guard.entry(point).or_default().push_back(action);
@@ -1867,6 +1877,39 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    #[test]
+    fn unit_test_context_does_not_require_environment_or_hashed_executable() {
+        let exe = std::env::current_exe().unwrap();
+        println!("fault test current_exe={}", exe.display());
+        assert!(faults::is_test_context());
+
+        // Re-execute without the dependency-test heuristics: no runner env,
+        // no deps/ parent and no build-hash suffix. cfg(test) must suffice.
+        const PROBE_NAME: &str = "fault-context-probe";
+        if exe.file_stem().is_some_and(|name| name == PROBE_NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir
+            .path()
+            .join(format!("{PROBE_NAME}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(&exe, &probe).unwrap();
+        let output = std::process::Command::new(probe)
+            .env_remove("NEXTEST")
+            .env_remove("RUST_TEST_THREADS")
+            .args([
+                "--exact",
+                "family_transition::tests::unit_test_context_does_not_require_environment_or_hashed_executable",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "hashless unit-test probe failed: {output:?}"
+        );
+    }
 
     /// Serialize tests that arm global fault state. ONE crate-wide
     /// lock (`faults::fault_test_lock`, shared with the encryption
