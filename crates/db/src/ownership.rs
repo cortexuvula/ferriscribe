@@ -381,12 +381,51 @@ mod tests {
     use super::*;
     use std::io::Read as _;
     use std::io::Write as _;
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     fn owned_dir() -> (TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
         (dir, path)
+    }
+
+    /// Bounded reacquire after a close-only release (t_a5d5f356).
+    ///
+    /// This test binary forks itself from several fixtures (the ownership
+    /// process-death probes and the family_transition child probes). A
+    /// fork that lands while a data-dir lease is held duplicates the
+    /// locked open file DESCRIPTION into the child, and until that child
+    /// execs — FD_CLOEXEC then closes the inherited fd — the description
+    /// and its `flock` stay alive. A close-only drop therefore releases
+    /// the lease only when the LAST description reference closes, so an
+    /// IMMEDIATE reacquire can be refused with `AlreadyHeld` for the
+    /// fork→exec window: exactly the transient `lease after release:
+    /// AlreadyHeld` observed under full-suite concurrency (run3482 at
+    /// 63431242, review3490 run4 at 4e136cd2; deterministic reproduction
+    /// in `exclusive_reacquire_tolerates_concurrent_fork_window`).
+    ///
+    /// `DataDirLease` stays close-only ON PURPOSE: an explicit `LOCK_UN`
+    /// on drop would release the SHARED description while a worker still
+    /// holds a duplicated reference, regressing the synthetic-native
+    /// `close_only_worker_held` guarantee
+    /// (src-tauri/src/synthetic_native/descriptors.rs). The suite bounds
+    /// the transient instead: retry while the window is open, then
+    /// surface the real error. A genuinely stuck lease still fails at
+    /// the deadline.
+    fn reacquire_after_release(
+        dir: &Path,
+        acquire: impl Fn(&Path) -> Result<DataDirLease, OwnershipError>,
+    ) -> Result<DataDirLease, OwnershipError> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match acquire(dir) {
+                Err(OwnershipError::AlreadyHeld) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                outcome => return outcome,
+            }
+        }
     }
 
     #[test]
@@ -399,8 +438,11 @@ mod tests {
             "a second exclusive acquisition must be refused: {second:?}"
         );
         drop(first);
-        // Released on drop: the next acquisition succeeds.
-        try_acquire_exclusive(&dir, LeaseMode::AppOwner).expect("lease after release");
+        // Released on drop: the next acquisition succeeds. Bounded rather
+        // than immediate — see `reacquire_after_release` for the fork→exec
+        // window a concurrent spawn in this process can open.
+        reacquire_after_release(&dir, |d| try_acquire_exclusive(d, LeaseMode::AppOwner))
+            .expect("lease after release");
     }
 
     #[test]
@@ -413,8 +455,10 @@ mod tests {
             "maintenance cannot start while the app owns the directory"
         );
         drop(app);
-        try_acquire_exclusive(&dir, LeaseMode::ExclusiveMaintenance)
-            .expect("maintenance after app exit");
+        reacquire_after_release(&dir, |d| {
+            try_acquire_exclusive(d, LeaseMode::ExclusiveMaintenance)
+        })
+        .expect("maintenance after app exit");
     }
 
     #[test]
@@ -427,7 +471,7 @@ mod tests {
             "a backup reader must not attach while the app runs"
         );
         drop(app);
-        try_acquire_shared(&dir).expect("reader after app exit");
+        reacquire_after_release(&dir, try_acquire_shared).expect("reader after app exit");
     }
 
     #[test]
@@ -475,7 +519,7 @@ mod tests {
         );
         release_tx.send(()).expect("release the thread's lease");
         holder.join().unwrap();
-        try_acquire_exclusive(&dir, LeaseMode::AppOwner)
+        reacquire_after_release(&dir, |d| try_acquire_exclusive(d, LeaseMode::AppOwner))
             .expect("lease must be free after owner death");
     }
 
@@ -1444,5 +1488,134 @@ mod tests {
         // kill must have released it for the next actor.
         try_acquire_artifact_guard(dir.path(), ArtifactAccess::Mutation)
             .expect("the timeout kill must release the never-ready child's guard");
+    }
+    /// DB-07 fork-window tolerance (t_a5d5f356, 2026-11-30), data-dir
+    /// lease counterpart of the R1 discriminator above. A fork that lands
+    /// while a data-dir lease is held (this binary's own ownership and
+    /// family_transition fixtures fork it constantly) duplicates the
+    /// locked open file DESCRIPTION into the child; until the child
+    /// execs, FD_CLOEXEC keeps that reference alive, so a close-only
+    /// drop followed by an IMMEDIATE reacquire is refused with
+    /// `AlreadyHeld` — the transient `lease after release: AlreadyHeld`
+    /// from run3482 / review3490 run4. Deterministic shape: the child
+    /// signals from inside `pre_exec` (provably pre-exec) and parks on a
+    /// pipe read until released, so the inherited description is
+    /// guaranteed alive across the parent's drop.
+    ///
+    /// This test pins BOTH sides: the immediate reacquire MUST be refused
+    /// while the forked child holds the description (an explicit unlock
+    /// in `DataDirLease::drop` would make it succeed and regress the
+    /// synthetic-native worker-descriptor guarantee), and the bounded
+    /// reacquire must succeed once the child is released to exec.
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_reacquire_tolerates_concurrent_fork_window() {
+        use std::os::unix::process::CommandExt;
+
+        let (_g, dir) = owned_dir();
+        let first = try_acquire_exclusive(&dir, LeaseMode::AppOwner).expect("first lease");
+
+        // `go`: the child signals "forked, pre-exec" with one byte.
+        // `park`: the child blocks in read() (async-signal-safe) until
+        // the parent releases it.
+        let mut go = [0i32; 2];
+        let mut park = [0i32; 2];
+        unsafe {
+            assert_eq!(libc::pipe(go.as_mut_ptr()), 0, "go pipe");
+            assert_eq!(libc::pipe(park.as_mut_ptr()), 0, "park pipe");
+        }
+        let (go_rd, go_wr) = (go[0], go[1]);
+        let (park_rd, park_wr) = (park[0], park[1]);
+
+        // Panic-safe release. If this test unwinds anywhere between the
+        // fork and the controlled release below, the guard still writes
+        // the park byte: a child parked forever would hold every
+        // description it inherited — including OTHER tests' leases —
+        // hostage, which is exactly the poison a fixture must never
+        // inject into a concurrent suite.
+        struct ParkRelease(i32);
+        impl Drop for ParkRelease {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = libc::write(self.0, b"x".as_ptr().cast(), 1);
+                    let _ = libc::close(self.0);
+                }
+            }
+        }
+        let release = ParkRelease(park_wr);
+
+        // Command::spawn (fork path) blocks its own thread until the child
+        // execs, so the spawn runs on a helper thread; the parked child
+        // keeps the forked description alive across that window. The child
+        // closes its OWN copy of the park write end before parking, so if
+        // this whole process dies the park read gets EOF (never an
+        // immortal child) and the child exits through the pre_exec error
+        // path.
+        let spawner = std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new("/usr/bin/true");
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::write(go_wr, b"f".as_ptr().cast(), 1) != 1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::close(park_wr) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let mut b = [0u8; 1];
+                    if libc::read(park_rd, b.as_mut_ptr().cast(), 1) != 1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd.spawn().expect("spawn fork-parked child")
+        });
+
+        // Fork provably happened and the child is parked pre-exec. Bounded
+        // wait (poll, not a bare read): a failed spawn cannot hang the
+        // suite — EOF or timeout panics with the pipe state instead.
+        let mut pfd = libc::pollfd {
+            fd: go_rd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 30_000) };
+        assert_eq!(ready, 1, "fork signal within 30s (poll)");
+        let mut signal = [0u8; 1];
+        unsafe {
+            assert_eq!(
+                libc::read(go_rd, signal.as_mut_ptr().cast(), 1),
+                1,
+                "go byte"
+            );
+        }
+        drop(first);
+
+        // Close-only pin: while the forked child holds the inherited
+        // description, the immediate reacquire is refused. If this ever
+        // succeeds, an explicit unlock crept into the data-dir lease drop
+        // and the worker-descriptor guarantee regressed.
+        let immediate = try_acquire_exclusive(&dir, LeaseMode::AppOwner);
+        assert!(
+            matches!(immediate, Err(OwnershipError::AlreadyHeld)),
+            "close-only drop must leave the flock held while a forked, \
+             pre-exec child holds the description: {immediate:?}"
+        );
+
+        // Release the child: it execs, FD_CLOEXEC closes the inherited
+        // reference, the last description reference closes, and the lock
+        // frees. The bounded reacquire starts while that window may still
+        // be open — that is the tolerance being tested — then joins the
+        // child and asserts success.
+        drop(release);
+        let reacquired =
+            reacquire_after_release(&dir, |d| try_acquire_exclusive(d, LeaseMode::AppOwner));
+        let mut child = spawner.join().expect("spawner thread");
+        child.wait().expect("child exit");
+        reacquired.expect("lease after release (bounded for the fork window)");
+        unsafe {
+            libc::close(go_rd);
+            libc::close(go_wr);
+        }
     }
 }
