@@ -154,6 +154,13 @@ jobs:
             libasound2-dev \
             libgtk-3-dev \
             libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            libxcb1-dev \
+            libxrandr-dev \
+            libwayland-dev \
+            libegl-dev \
+            libgbm-dev \
             libsoup-3.0-dev \
             libjavascriptcoregtk-4.1-dev \
             clang \
