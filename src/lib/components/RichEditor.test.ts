@@ -15,6 +15,30 @@ function realEditor() {
 }
 
 describe('RichEditor programmatic editability versus content admission', () => {
+  it('registers each extension once without adding link, list-keymap or trailing-node behavior', async () => {
+    render(RichEditor, { value: 'Synthetic draft.' });
+    await tick();
+    const editor = realEditor();
+    const names = editor.extensionManager.extensions.map((extension) => extension.name);
+    expect(new Set(names).size).toBe(names.length);
+    expect(names.filter((name) => name === 'underline')).toHaveLength(1);
+    expect(names).not.toContain('link');
+    expect(names).not.toContain('listKeymap');
+    expect(names).not.toContain('trailingNode');
+  });
+
+  it('keeps underline formatting and undo/redo commands operational', async () => {
+    render(RichEditor, { value: 'Synthetic draft.' });
+    await tick();
+    const editor = realEditor();
+    editor.chain().setTextSelection({ from: 1, to: 10 }).toggleUnderline().run();
+    expect(editor.getHTML()).toContain('<u>Synthetic</u>');
+    expect(editor.commands.undo()).toBe(true);
+    expect(editor.getHTML()).not.toContain('<u>');
+    expect(editor.commands.redo()).toBe(true);
+    expect(editor.getHTML()).toContain('<u>Synthetic</u>');
+  });
+
   it('never reports mount, readonly toggles or external prop synchronization as user content', async () => {
     const onChange = vi.fn();
     const view = render(RichEditor, { value: 'Retained draft.', onChange });
@@ -42,7 +66,7 @@ describe('RichEditor programmatic editability versus content admission', () => {
     await tick();
     const editor = realEditor();
     expect(onChange).not.toHaveBeenCalled();
-    editor.commands.setContent('First line.\nSecond line.', true);
+    editor.commands.setContent('First line.\nSecond line.', { emitUpdate: true });
     expect(onChange).toHaveBeenLastCalledWith('First line.\nSecond line.');
     onChange.mockClear();
     // Actual Toolbar command, without browser-only focus geometry.
@@ -72,20 +96,20 @@ describe('RichEditor programmatic editability versus content admission', () => {
     await tick();
     const editor = realEditor();
     expect(onChange).not.toHaveBeenCalled();
-    editor.commands.setContent('Accepted draft.', true);
+    editor.commands.setContent('Accepted draft.', { emitUpdate: true });
     expect(editor.getText()).toBe('Accepted draft.');
     admit = false;
-    editor.commands.setContent('REFUSED before readonly render.', true);
+    editor.commands.setContent('REFUSED before readonly render.', { emitUpdate: true });
     expect(editor.getText()).toBe('Accepted draft.');
     expect(onChange).toHaveBeenCalledTimes(2);
     await view.rerender({ value: 'Accepted draft.', readonly: true, onChange });
     onChange.mockClear();
-    editor.commands.setContent('REFUSED while frozen.', true);
+    editor.commands.setContent('REFUSED while frozen.', { emitUpdate: true });
     expect(editor.getText()).toBe('Accepted draft.');
     expect(onChange).not.toHaveBeenCalled();
     await view.rerender({ value: 'Accepted draft.', readonly: false, onChange });
     admit = true;
-    editor.commands.setContent('Accepted after resume.', true);
+    editor.commands.setContent('Accepted after resume.', { emitUpdate: true });
     expect(editor.getText()).toBe('Accepted after resume.');
     expect(onChange).toHaveBeenCalledExactlyOnceWith('Accepted after resume.');
   });
