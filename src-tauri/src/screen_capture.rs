@@ -845,6 +845,7 @@ mod tests {
     /// Never opt in against a user's desktop: capture bytes may contain PHI.
     #[cfg(target_os = "linux")]
     #[test]
+    // foreman:allow — runs in CI via the Xvfb capture step with `--ignored`; ungated it would touch a user's desktop and could capture PHI
     #[ignore = "requires an isolated synthetic X11 display; run via CI's Xvfb capture step"]
     fn xcap_captures_synthetic_x11_root_in_memory() {
         // xcap also selects Wayland from session type, even with DISPLAY set.
