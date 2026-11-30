@@ -200,31 +200,59 @@ pub fn assemble_from_folder(
     Ok(local_dir)
 }
 
-/// Retention on a folder destination: keep the newest `keep` committed
-/// snapshots (at least one), remove the rest, then garbage-collect blobs
-/// no remaining snapshot references. Blobs younger than the agent's GC
-/// grace window are spared (in-flight-push protection). Returns pruned ids.
-pub fn prune_folder_store(store_root: &Path, keep: usize) -> Vec<String> {
-    let Ok(mut committed) = list_folder_snapshots(store_root) else {
-        return Vec::new();
-    };
-    let keep = keep.max(1);
-    let mut pruned = Vec::new();
-    // List is newest-first; pop() removes the oldest.
-    while committed.len() > keep {
-        let victim = committed.pop().expect("len > keep");
-        let dir = store_root.join(&victim.snapshot_id);
-        if agent::unfreeze_and_remove(&dir).is_ok() {
-            pruned.push(victim.snapshot_id);
-        }
+/// Retention on a folder destination (Stage04 B1b2: participates in the
+/// store-wide retention protocol). Takes the exclusive store guard;
+/// on a MANAGED root this is anchor-aware qualified retention; a REFUSED
+/// root (corrupt/future/inauthentic state, missing managed state) prunes
+/// NOTHING and reports the refusal; an unmanaged legacy root keeps the
+/// historical keep-N semantics under the same guard. Returns pruned ids.
+pub fn prune_folder_store(store_root: &Path, keep: usize) -> BackupResult<Vec<String>> {
+    // The legacy Vec-only signature swallowed failures; the wrapping-key
+    // parameter is supplied by the job/retention callers. This public
+    // low-level API cannot authenticate state without a key, so it
+    // enforces the DESTRUCTIVE refusal conservatively: managed-marker
+    // present ⇒ refuse (a managed store may only be pruned through the
+    // qualified retention path with valid authenticated anchor state).
+    let canonical = store_root
+        .canonicalize()
+        .map_err(|e| crate::BackupError::Setup(format!("prune: destination not available: {e}")))?;
+    let marker = canonical.join(crate::retention::MANAGED_MARKER);
+    let state = canonical.join(crate::retention::STATE_FILE);
+    // Stage05 B2a: a REMOTE-managed root (agent qualification protocol)
+    // is likewise refused here — local folder tools cannot cooperate
+    // safely with managed remote roots, and must detect the marker and
+    // refuse rather than try wrong-state fallbacks.
+    let remote_marker = canonical.join(crate::remote_retention::REMOTE_MANAGED_MARKER);
+    if marker.exists() || state.exists() || remote_marker.exists() {
+        return Err(crate::BackupError::Setup(
+            "prune refused: this folder store is managed by the v1 retention \
+             protocol — use the qualified retention path (the backup job) so \
+             verified recovery anchors are protected"
+                .into(),
+        ));
     }
-    let _ = gc_blobs(store_root);
-    sweep_commit_temps(store_root);
-    pruned
+    let guard = crate::retention::acquire_store_guard(store_root)?;
+    // No wrapping key available on this legacy path: unmanaged root only.
+    crate::retention::prune_folder_under_guard(
+        &guard, &[0u8; 32], // UNMANAGED roots never read state; refused roots errored above.
+        keep,
+    )
+    .map_err(Into::into)
+}
+
+/// Mark-and-sweep the shared CAS blob store (folder layout). A blob
+/// survives iff some committed snapshot's `blobs.idx` references it OR it
+/// is younger than the GC grace window. Shared with the retention
+/// module's qualified prune path.
+pub(crate) fn gc_folder_blobs(store_root: &Path) -> std::io::Result<usize> {
+    gc_blobs(store_root)
 }
 
 /// Remove root-level `.tmp-<id>-*` dirs from crashed snapshot commits,
 /// aged past the GC grace window (a live commit's temp is fresh).
+/// Stage04 B1b2: the retention module owns the sweep used by the
+/// qualified prune path; this copy is retained for the legacy store path.
+#[allow(dead_code)]
 fn sweep_commit_temps(store_root: &Path) {
     let grace_cutoff = std::time::SystemTime::now()
         .checked_sub(crate::agent::BLOB_GC_GRACE)
@@ -434,15 +462,23 @@ mod tests {
                 recordings
             }
         };
-        let receipt = snapshot::build_snapshot(&snapshot::BuildOptions {
-            db_path,
-            recordings_dir: recordings.clone(),
-            keystore_path: None,
-            dest_dir: dest.to_path_buf(),
-            db_key,
-            wrapping_key: wrapping,
-            staging: snapshot::StagingMode::Hardlink,
-        })
+        let lease = medical_db::ownership::try_acquire_shared(dest).expect("fixture lease");
+        let receipt = snapshot::build_snapshot(
+            &snapshot::BuildOptions {
+                db_path,
+                recordings_dir: recordings.clone(),
+                keystore_path: None,
+                dest_dir: dest.to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: snapshot::StagingMode::Hardlink,
+                scope: crate::coverage::BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
         .unwrap();
         (receipt, wrapping, recordings)
     }
@@ -603,7 +639,7 @@ mod tests {
             }
         }
 
-        let pruned = prune_folder_store(store.path(), 1);
+        let pruned = prune_folder_store(store.path(), 1).unwrap();
         assert_eq!(pruned, vec![r1.snapshot_id.clone()]);
         assert!(
             !store.path().join(&r1.snapshot_id).exists(),

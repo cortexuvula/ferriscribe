@@ -100,6 +100,7 @@ pub(super) fn recording_to_sync(
     rec: &Recording,
     deleted_at: Option<String>,
     revisions: Option<&Vec<FieldRevision>>,
+    audio: Option<medical_db::content_sync::AudioDeclarationV1>,
 ) -> SyncRecording {
     SyncRecording {
         id: rec.id.to_string(),
@@ -116,6 +117,10 @@ pub(super) fn recording_to_sync(
         stt_provider: rec.stt_provider.clone(),
         ai_provider: rec.ai_provider.clone(),
         fields: build_sparse_fields(rec, revisions),
+        // Stage02 B1a: typed audio declaration from LOCAL-ONLY evidence,
+        // same shared mapping as the client push path. Omitted when the
+        // local obligation is UNKNOWN (legacy readers see UNKNOWN).
+        audio,
     }
 }
 
@@ -163,15 +168,21 @@ pub(super) fn load_sync_recordings(
     let rev_map = ContentSyncRepo::revisions_for_batch(conn, &rec_ids)
         .map_err(medical_core::error::AppError::from)?;
 
-    let out = rows
+    let out: Result<Vec<SyncRecording>, medical_core::error::AppError> = rows
         .into_iter()
         .map(|(rec, deleted_at)| {
             let id_str = rec.id.to_string();
             let revs = rev_map.get(&id_str);
-            recording_to_sync(&rec, deleted_at, revs)
+            // Stage02 B1a: pull responses carry the typed audio
+            // declaration derived from LOCAL-ONLY evidence (shared
+            // mapping with the client push path). A state-read failure
+            // fails the whole pull — an omission would let the client
+            // misread a REQUIRED recording's audio as absent.
+            let audio = crate::commands::content_sync::audio_declaration_from_state(conn, &rec.id)?;
+            Ok(recording_to_sync(&rec, deleted_at, revs, audio))
         })
         .collect();
-    Ok(out)
+    out
 }
 
 /// GET /v1/content/sync — incremental delta pull.

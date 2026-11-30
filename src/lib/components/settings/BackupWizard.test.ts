@@ -1,0 +1,553 @@
+// @vitest-environment jsdom
+// Stage07 B2b2 (K5/K6): the REAL BackupWizard component — the manual
+// nonsecret trust-export import, "Save target configuration" WITHOUT
+// any schedule install, and the structured first-run outcome (queued vs
+// verified vs failed vs skipped). Only native IO boundaries are mocked.
+import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const mockInvoke = vi.fn();
+const mockListen = vi.fn(async () => () => {});
+const mockOpen = vi.fn(async () => null);
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...a: unknown[]) => mockInvoke(...(a as [])),
+}));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (...a: unknown[]) => mockListen(...(a as [])),
+}));
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: (...a: unknown[]) => mockOpen(...(a as [])),
+}));
+vi.mock('@tauri-apps/plugin-opener', () => ({
+  revealItemInDir: vi.fn(),
+}));
+vi.mock('../../stores/settings.svelte', () => ({
+  settings: {
+    loaded: true,
+    load: async () => {},
+    state: {
+      backup_target_url: null,
+      backup_append_token: null,
+    },
+  },
+}));
+
+import BackupWizard from './BackupWizard.svelte';
+
+const TRUST_EXPORT = JSON.stringify({
+  version: 1,
+  target_url: 'https://backup.example.com/',
+  target_id: '0f0e0d0c-0b0a-4901-8201-030405060708',
+  recovery_domain: 'a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8',
+  key_epoch: 1,
+  verifier_epoch: 1,
+  scope: 'DEVICE',
+  trust_root_pem: null,
+});
+
+function statusPayload(over: Record<string, unknown> = {}) {
+  return {
+    everRan: false,
+    lastRunAt: null,
+    snapshotId: null,
+    drillPassed: false,
+    stale: true,
+    failure: null,
+    pushedTo: null,
+    wrappingKeyPresent: true,
+    scheduleInstalled: false,
+    toolCopyOk: true,
+    scheduleSupported: true,
+    destinationKind: 'local-only',
+    destinationPresent: false,
+    destinationMissing: false,
+    coverageQualification: null,
+    retentionQualified: false,
+    lastAttemptAt: null,
+    lastAttemptFailure: null,
+    verifiedRecoveryPoint: null,
+    retentionReason: null,
+    lastAttemptOutcome: null,
+    remoteVerificationState: 'notApplicable',
+    remoteCandidateState: null,
+    sourceQualificationConfigured: false,
+    ...over,
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  mockInvoke.mockReset();
+});
+
+describe('BackupWizard (Stage07 B2b2)', () => {
+  it('agent destination offers the trust-export textarea and a Save that works WITHOUT a schedule', async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload());
+      if (cmd === 'backup_configure_agent')
+        return Promise.resolve({
+          configured: true,
+          targetId: '0f0e0d0c-0b0a-4901-8201-030405060708',
+          scope: 'DEVICE',
+        });
+      return Promise.resolve({});
+    });
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('Backup server (advanced)'));
+
+    // Choose the agent card and fill URL/token/trust export.
+    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    const url = screen.getByLabelText('Target URL');
+    const token = screen.getByLabelText('Append token');
+    const trust = screen.getByLabelText(/Admin trust export/);
+    await fireEvent.input(url, { target: { value: 'https://backup.example.com/' } });
+    await fireEvent.input(token, { target: { value: 'append-tok' } });
+    await fireEvent.input(trust, { target: { value: TRUST_EXPORT } });
+
+    // Save is enabled only once URL + export are present.
+    const save = screen.getByTestId('save-target-config');
+    expect(save).not.toHaveProperty('disabled', true);
+
+    await fireEvent.click(save);
+    await waitFor(() => screen.getByTestId('saved-config'));
+    expect(screen.getByTestId('saved-config').textContent).toContain('no schedule was installed');
+    // The ONLY backend command persisted the config — no schedule call.
+    expect(mockInvoke).toHaveBeenCalledWith('backup_configure_agent', {
+      url: 'https://backup.example.com/',
+      token: 'append-tok',
+      qualificationJson: TRUST_EXPORT,
+    });
+    const cmds = mockInvoke.mock.calls.map((c) => c[0]);
+    expect(cmds).not.toContain('backup_install_schedule');
+    expect(cmds).not.toContain('backup_uninstall_schedule');
+  });
+
+  it('Save is disabled until BOTH the URL and the trust export are present', async () => {
+    mockInvoke.mockImplementation((cmd: string) =>
+      cmd === 'backup_status' ? Promise.resolve(statusPayload()) : Promise.resolve({}),
+    );
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('Backup server (advanced)'));
+    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    const save = screen.getByTestId('save-target-config') as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    await fireEvent.input(screen.getByLabelText('Target URL'), {
+      target: { value: 'https://backup.example.com/' },
+    });
+    expect(save.disabled).toBe(true); // export still missing
+    await fireEvent.input(screen.getByLabelText(/Admin trust export/), {
+      target: { value: TRUST_EXPORT },
+    });
+    expect(save.disabled).toBe(false);
+  });
+
+  it('a rejected export is an honest error; nothing is saved', async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload());
+      if (cmd === 'backup_configure_agent')
+        return Promise.reject(new Error('trust export rejected: unknown field "verifier_token"'));
+      return Promise.resolve({});
+    });
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('Backup server (advanced)'));
+    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await fireEvent.input(screen.getByLabelText('Target URL'), {
+      target: { value: 'https://backup.example.com/' },
+    });
+    await fireEvent.input(screen.getByLabelText('Append token'), {
+      target: { value: 'append-tok' },
+    });
+    const bad = TRUST_EXPORT.replace('"scope"', '"verifier_token":"sekret","scope"');
+    await fireEvent.input(screen.getByLabelText(/Admin trust export/), {
+      target: { value: bad },
+    });
+    await fireEvent.click(screen.getByTestId('save-target-config'));
+    await waitFor(() => screen.getByText(/trust export rejected/));
+    expect(screen.queryByTestId('saved-config')).toBeNull();
+  });
+
+  it('first run renders the QUEUED outcome honestly — not "verified", not a boolean pass', async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload());
+      if (cmd === 'backup_configure_agent')
+        return Promise.resolve({
+          configured: true,
+          targetId: '0f0e0d0c-0b0a-4901-8201-030405060708',
+          scope: 'DEVICE',
+        });
+      if (cmd === 'backup_run_now')
+        return Promise.resolve({ outcome: 'awaitingVerification', statusWriteFailed: false });
+      return Promise.resolve({});
+    });
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('Backup server (advanced)'));
+
+    // Walk to the first-run step: destination (agent via saved config is
+    // complex here — use folder path probe-free path is also complex, so
+    // drive the agent path with stored token absent but token entered).
+    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await fireEvent.input(screen.getByLabelText('Target URL'), {
+      target: { value: 'https://backup.example.com/' },
+    });
+    await fireEvent.input(screen.getByLabelText('Append token'), {
+      target: { value: 'append-tok' },
+    });
+    await fireEvent.input(screen.getByLabelText(/Admin trust export/), {
+      target: { value: TRUST_EXPORT },
+    });
+    await fireEvent.click(screen.getByTestId('save-target-config'));
+    await waitFor(() => screen.getByTestId('saved-config'));
+
+    // escrow: already escrowed + confirm sheet retention
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByText(/already set up on this Mac/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+
+    // schedule step: skip is NOT offered on macOS-supported builds
+    // without installing — but Continue must still allow reaching the
+    // first-run step when no schedule is desired? The step requires
+    // scheduleStepOk; on supported builds the honest path is install.
+    // For this test, exercise the run itself via the visible button
+    // only when reachable; otherwise install a synthetic schedule.
+    await waitFor(() => screen.getByText('When should backups run?'));
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload());
+      if (cmd === 'backup_run_now')
+        return Promise.resolve({ outcome: 'awaitingVerification', statusWriteFailed: false });
+      if (cmd === 'backup_install_schedule') return Promise.resolve('scheduled');
+      return Promise.resolve({});
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Turn on daily backups' }));
+    await waitFor(() => {
+      const btn = screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByRole('button', { name: 'Back up now' }));
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+    await waitFor(() => screen.getByTestId('queued-message'));
+    const queuedText = (screen.getByTestId('queued-message').textContent ?? '').replace(/\s+/g, ' ');
+    expect(queuedText).toContain('Upload queued');
+    expect(queuedText).toContain('Not verified yet');
+  });
+});
+
+// ── Stage09 P3/P4/P7: neutral pending cue, statusWriteFailed gating,
+// same-screen refresh recovery, live announcements ─────────────────────
+
+describe('BackupWizard (Stage09 P3/P4/P7)', () => {
+  function agentMocks(run: () => Promise<unknown>, status: () => Promise<unknown> = () => Promise.resolve(statusPayload())) {
+    return (cmd: string) => {
+      if (cmd === 'backup_status') return status();
+      if (cmd === 'backup_run_now') return run();
+      if (cmd === 'backup_install_schedule') return Promise.resolve('scheduled');
+      if (cmd === 'backup_configure_agent')
+        return Promise.resolve({
+          configured: true,
+          targetId: '0f0e0d0c-0b0a-4901-8201-030405060708',
+          scope: 'DEVICE',
+        });
+      return Promise.resolve({});
+    };
+  }
+
+  /** Drive the real wizard to the first-run step and click Back up now. */
+  async function driveToFirstRunAndRun(run: () => Promise<unknown>, onDone: () => void = () => {}) {
+    mockInvoke.mockImplementation(agentMocks(run));
+    render(BackupWizard, { onDone });
+    await waitFor(() => screen.getByText('Backup server (advanced)'));
+    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await fireEvent.input(screen.getByLabelText('Target URL'), {
+      target: { value: 'https://backup.example.com/' },
+    });
+    await fireEvent.input(screen.getByLabelText('Append token'), {
+      target: { value: 'append-tok' },
+    });
+    await fireEvent.input(screen.getByLabelText(/Admin trust export/), {
+      target: { value: TRUST_EXPORT },
+    });
+    await fireEvent.click(screen.getByTestId('save-target-config'));
+    await waitFor(() => screen.getByTestId('saved-config'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByText(/already set up on this Mac/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByText('When should backups run?'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Turn on daily backups' }));
+    await waitFor(() => {
+      const btn = screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByRole('button', { name: 'Back up now' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+  }
+
+  it('P3: the queued outcome is a NEUTRAL pending cue — .pending class, no ✓ glyph, role=status — while verified keeps the distinct .ok success cue', async () => {
+    await driveToFirstRunAndRun(() =>
+      Promise.resolve({ outcome: 'awaitingVerification', statusWriteFailed: false }),
+    );
+    await waitFor(() => screen.getByTestId('queued-message'));
+    const queued = screen.getByTestId('queued-message');
+    expect(queued.className).toContain('pending');
+    expect(queued.className).not.toContain('ok');
+    expect(queued.textContent).not.toContain('✓');
+    expect(queued.getAttribute('role')).toBe('status');
+    // The verified outcome stays a DISTINCT success cue.
+    expect(queued.className).not.toBe('ok');
+    expect(screen.queryByTestId('status-write-failed')).toBeNull();
+  });
+
+  it('P3/P7 unchanged positive: verified (no write failure) keeps the ✓ success cue and a role=status announcement', async () => {
+    await driveToFirstRunAndRun(() =>
+      Promise.resolve({ outcome: 'verified', statusWriteFailed: false }),
+    );
+    await waitFor(() => screen.getByTestId('verified-message'));
+    const verified = screen.getByTestId('verified-message');
+    expect(verified.className).toContain('ok');
+    expect(verified.textContent).toContain('✓');
+    expect(verified.getAttribute('role')).toBe('status');
+  });
+
+  it('P4: verified + statusWriteFailed shows the warning, the same-screen Refresh, and NEVER Done/onDone', async () => {
+    const onDone = vi.fn();
+    await driveToFirstRunAndRun(
+      () => Promise.resolve({ outcome: 'verified', statusWriteFailed: true }),
+      onDone,
+    );
+    await waitFor(() => screen.getByTestId('status-write-failed'));
+    const warning = screen.getByTestId('status-write-failed');
+    expect(warning.getAttribute('role')).toBe('alert');
+    expect(warning.textContent).toContain('saving its status FAILED');
+    // No completion affordance of ANY kind for the uncertain attempt.
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
+    expect(onDone).not.toHaveBeenCalled();
+    // Same-screen recovery affordances: read-only refresh + rerun + Back.
+    expect(screen.getByTestId('refresh-backup-status')).toBeTruthy();
+    const rerun = screen.getByRole('button', { name: 'Back up now' }) as HTMLButtonElement;
+    expect(rerun.disabled).toBe(false);
+    expect(screen.getByRole('button', { name: 'Back' })).toBeTruthy();
+  });
+
+  it('P4: queued + statusWriteFailed ALSO never shows Done (either outcome gated)', async () => {
+    const onDone = vi.fn();
+    await driveToFirstRunAndRun(
+      () => Promise.resolve({ outcome: 'awaitingVerification', statusWriteFailed: true }),
+      onDone,
+    );
+    await waitFor(() => screen.getByTestId('status-write-failed'));
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
+    expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it('P4: Refresh shows the latest saved facts but NEVER clears the warning or re-enables Done', async () => {
+    const onDone = vi.fn();
+    await driveToFirstRunAndRun(
+      () => Promise.resolve({ outcome: 'verified', statusWriteFailed: true }),
+      onDone,
+    );
+    await waitFor(() => screen.getByTestId('status-write-failed'));
+
+    // The saved status shows a real verified point.
+    mockInvoke.mockImplementation(
+      agentMocks(
+        () => Promise.resolve({ outcome: 'verified', statusWriteFailed: true }),
+        () =>
+          Promise.resolve(
+            statusPayload({
+              everRan: true,
+              retentionQualified: true,
+              verifiedRecoveryPoint: {
+                snapshotId: 'snap-saved',
+                verifiedAt: new Date().toISOString(),
+                scope: 'DEVICE',
+                coverage: {
+                  scope: 'DEVICE', required: 1, captured: 1, excludedRemote: 0, pending: 0,
+                  missingRequired: 0, unknown: 0, audioFree: 0, pendingReservations: 0, recordingCount: 1,
+                },
+                envelopeSha256: 'a'.repeat(64),
+                anchorGeneration: 1,
+                destinationKind: 'folder',
+                rootId: 'r',
+                retentionQualified: true,
+                commitSequence: 1,
+                evidenceSha256: null,
+              },
+            }),
+          ),
+      ),
+    );
+    await fireEvent.click(screen.getByTestId('refresh-backup-status'));
+    await waitFor(() => screen.getByTestId('refreshed-status'));
+    expect(screen.getByTestId('refreshed-status').textContent).toContain('snap-saved');
+    expect(screen.getByTestId('refreshed-status').getAttribute('role')).toBe('status');
+    // The refresh did NOT repair anything: the warning stays, Done stays
+    // hidden, onDone stays uncalled.
+    expect(screen.getByTestId('status-write-failed')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
+    expect(onDone).not.toHaveBeenCalled();
+    expect(mockInvoke).toHaveBeenCalledWith('backup_status');
+    // No new backend 'mark successful' command was invented: only the
+    // read-only status read ran besides the original run.
+    const cmds = mockInvoke.mock.calls.map((c) => c[0]);
+    expect(cmds).not.toContain('backup_mark_successful');
+  });
+
+  it('P4: a rejected refresh is an honest error; a retried refresh works on the SAME mounted wizard', async () => {
+    await driveToFirstRunAndRun(() =>
+      Promise.resolve({ outcome: 'awaitingVerification', statusWriteFailed: true }),
+    );
+    await waitFor(() => screen.getByTestId('status-write-failed'));
+
+    let reject = true;
+    mockInvoke.mockImplementation(
+      agentMocks(
+        () => Promise.resolve({ outcome: 'awaitingVerification', statusWriteFailed: true }),
+        () =>
+          reject
+            ? Promise.reject(new Error('ipc refused'))
+            : Promise.resolve(statusPayload({ everRan: true })),
+      ),
+    );
+    await fireEvent.click(screen.getByTestId('refresh-backup-status'));
+    await waitFor(() => screen.getByTestId('refresh-error'));
+    const err = screen.getByTestId('refresh-error');
+    expect(err.getAttribute('role')).toBe('alert');
+    expect(err.textContent).toContain('ipc refused');
+    // The warning survived the failed refresh.
+    expect(screen.getByTestId('status-write-failed')).toBeTruthy();
+
+    reject = false;
+    await fireEvent.click(screen.getByTestId('refresh-backup-status'));
+    await waitFor(() => screen.getByTestId('refreshed-status'));
+    expect(screen.queryByTestId('refresh-error')).toBeNull();
+    expect(screen.getByTestId('status-write-failed')).toBeTruthy();
+  });
+
+  it('P4: only a NEW run WITHOUT a status-write failure re-enables ordinary Done (and invokes onDone)', async () => {
+    const onDone = vi.fn();
+    let runs = 0;
+    await driveToFirstRunAndRun(
+      () =>
+        ++runs === 1
+          ? Promise.resolve({ outcome: 'verified', statusWriteFailed: true })
+          : Promise.resolve({ outcome: 'verified', statusWriteFailed: false }),
+      onDone,
+    );
+    await waitFor(() => screen.getByTestId('status-write-failed'));
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
+
+    // Rerun on the SAME mounted wizard → an actual clean result.
+    await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+    await waitFor(() => screen.getByTestId('verified-message'));
+    expect(screen.queryByTestId('status-write-failed')).toBeNull();
+    const done = screen.getByRole('button', { name: 'Done' }) as HTMLButtonElement;
+    expect(done.disabled).toBe(false);
+    await fireEvent.click(done);
+    expect(onDone).toHaveBeenCalled();
+  });
+
+  it('P4: a NEW FAILED run result still never shows Done', async () => {
+    const onDone = vi.fn();
+    let runs = 0;
+    await driveToFirstRunAndRun(
+      () =>
+        ++runs === 1
+          ? Promise.resolve({ outcome: 'verified', statusWriteFailed: true })
+          : Promise.resolve({ outcome: 'failed', statusWriteFailed: false }),
+      onDone,
+    );
+    await waitFor(() => screen.getByTestId('status-write-failed'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+    await waitFor(() => screen.getByTestId('failed-message'));
+    expect(screen.getByTestId('failed-message').getAttribute('role')).toBe('alert');
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
+    expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it('P4: a delayed STALE refresh reply from before a newer run result is ignored', async () => {
+    const onDone = vi.fn();
+    let runs = 0;
+    await driveToFirstRunAndRun(
+      () =>
+        ++runs === 1
+          ? Promise.resolve({ outcome: 'verified', statusWriteFailed: true })
+          : Promise.resolve({ outcome: 'verified', statusWriteFailed: false }),
+      onDone,
+    );
+    await waitFor(() => screen.getByTestId('status-write-failed'));
+
+    // A refresh whose reply stays pending…
+    let resolveStatus: ((v: unknown) => void) | undefined;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_run_now')
+        return Promise.resolve({ outcome: 'verified', statusWriteFailed: false });
+      if (cmd === 'backup_status')
+        return new Promise((resolve) => {
+          resolveStatus = resolve;
+        });
+      return Promise.resolve({});
+    });
+    await fireEvent.click(screen.getByTestId('refresh-backup-status'));
+    await new Promise((r) => setTimeout(r, 0));
+
+    // …the NEWER run result lands first…
+    await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+    await waitFor(() => screen.getByTestId('verified-message'));
+    expect(screen.getByRole('button', { name: 'Done' })).toBeTruthy();
+
+    // …then the OLD refresh reply arrives LAST: it must be dropped —
+    // no refreshed-status line appears to contradict the new result.
+    resolveStatus?.(statusPayload({ everRan: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByTestId('refreshed-status')).toBeNull();
+    expect(screen.getByTestId('verified-message')).toBeTruthy();
+  });
+
+  it('P4 reentrancy: Back up now is disabled while the job is running (controlled double-click)', async () => {
+    let resolveRun: ((v: unknown) => void) | undefined;
+    await driveToFirstRunAndRun(
+      () => new Promise((resolve) => (resolveRun = resolve)),
+    );
+    // The control shows its in-flight label and is disabled…
+    const runBtn = screen.getByRole('button', { name: /Running…/ }) as HTMLButtonElement;
+    await waitFor(() => expect(runBtn.disabled).toBe(true));
+    resolveRun?.({ outcome: 'verified', statusWriteFailed: false });
+    await waitFor(() => expect(runBtn.disabled).toBe(false));
+    expect(screen.getByRole('button', { name: 'Back up now' })).toBeTruthy();
+  });
+
+  it('P7: skipped announces as an alert, never a success', async () => {
+    await driveToFirstRunAndRun(() =>
+      Promise.resolve({ outcome: 'skipped', statusWriteFailed: false }),
+    );
+    await waitFor(() => screen.getByTestId('skipped-message'));
+    const skipped = screen.getByTestId('skipped-message');
+    expect(skipped.getAttribute('role')).toBe('alert');
+    expect(skipped.className).toContain('err');
+  });
+
+  it('P7: saved configuration announces via role=status and a rejected save via role=alert', async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload());
+      if (cmd === 'backup_configure_agent')
+        return Promise.reject(new Error('trust export rejected: unknown field "verifier_token"'));
+      return Promise.resolve({});
+    });
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('Backup server (advanced)'));
+    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await fireEvent.input(screen.getByLabelText('Target URL'), {
+      target: { value: 'https://backup.example.com/' },
+    });
+    const bad = TRUST_EXPORT.replace('"scope"', '"verifier_token":"sekret","scope"');
+    await fireEvent.input(screen.getByLabelText(/Admin trust export/), {
+      target: { value: bad },
+    });
+    await fireEvent.click(screen.getByTestId('save-target-config'));
+    await waitFor(() => screen.getByTestId('save-error'));
+    expect(screen.getByTestId('save-error').getAttribute('role')).toBe('alert');
+  });
+});

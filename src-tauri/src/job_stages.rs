@@ -20,6 +20,12 @@ pub(crate) const COMPLETED: &str = "completed";
 /// Terminal failure. As a `generation-progress` status it carries a
 /// `": message"` suffix (see `commands::generation::format_progress_error`).
 pub(crate) const FAILED: &str = "failed";
+/// Pipeline stage 1 completed with a conflict draft (transcript edits
+/// preserved, generated output saved as a draft).
+pub(crate) const DRAFT_RETAINED: &str = "draft_retained";
+/// Pipeline stage 1 could not persist the generated output to the
+/// encrypted DB (stored in process-owned retry memory).
+pub(crate) const PRESERVATION_FAILED: &str = "preservation_failed";
 /// `generation-progress` status meaning the command started.
 pub(crate) const STATUS_STARTED: &str = "started";
 
@@ -31,8 +37,14 @@ pub(crate) fn generating(doc_type: &str) -> String {
 
 /// Whether a stage is terminal — a job in one of these states never
 /// changes again.
+///
+/// Stage17 R3 (W3): `draft_retained` and `preservation_failed` are
+/// terminal too — the retained draft awaits explicit user review and the
+/// failed preservation awaits an explicit Retry Save Draft; neither
+/// transitions on its own. Without this, the mobile registry's terminal
+/// sweep never aged these per-recording job entries out.
 pub(crate) fn is_terminal(stage: &str) -> bool {
-    stage == COMPLETED || stage == FAILED
+    stage == COMPLETED || stage == FAILED || stage == DRAFT_RETAINED || stage == PRESERVATION_FAILED
 }
 
 #[cfg(test)]
@@ -46,9 +58,19 @@ mod tests {
     }
 
     #[test]
-    fn terminal_stages_are_exactly_completed_and_failed() {
+    fn terminal_stages_are_exactly_completed_failed_and_stage17_outcomes() {
         assert!(is_terminal(COMPLETED));
         assert!(is_terminal(FAILED));
+        // W3: the Stage17 non-applied outcomes are terminal (the 24-hour
+        // terminal sweep must prune them; they never change on their own).
+        assert!(
+            is_terminal(DRAFT_RETAINED),
+            "draft_retained must be terminal"
+        );
+        assert!(
+            is_terminal(PRESERVATION_FAILED),
+            "preservation_failed must be terminal"
+        );
         for live in [
             QUEUED,
             TRANSCRIBING,

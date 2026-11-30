@@ -128,7 +128,9 @@
 
   .toast-btn-dismiss {
     background-color: transparent;
-    color: var(--text-muted, #9ca3af);
+    /* T2: Dismiss is an enabled action on both success and error toasts —
+       measured 3.151:1 light / 2.361:1 dark as --text-muted. */
+    color: var(--text-primary, #f9fafb);
     border: 1px solid var(--border, #374151);
   }
 

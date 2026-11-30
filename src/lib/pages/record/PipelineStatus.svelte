@@ -23,6 +23,9 @@
     regenerating?: boolean;
     onCancel: () => void;
     onRetry: () => void;
+    /** Retry Save Draft — persists a held (preservation_failed) output WITHOUT
+     *  re-running inference/full pipeline. Distinct from `onRetry` (full retry). */
+    onRetrySave: () => void;
     onCopySoap: () => Promise<void> | void;
     onSpeedRead: () => void;
     onRegenerate: () => void;
@@ -35,6 +38,7 @@
     regenerating = false,
     onCancel,
     onRetry,
+    onRetrySave,
     onCopySoap,
     onSpeedRead,
     onRegenerate,
@@ -54,6 +58,8 @@
       case 'generating_soap': return 'Generating SOAP note...';
       case 'completed': return 'SOAP note ready';
       case 'failed': return 'Pipeline failed';
+      case 'draft_retained': return 'SOAP not applied — saved as a review draft';
+      case 'preservation_failed': return 'SOAP could not be saved';
       default: return '';
     }
   }
@@ -178,6 +184,21 @@
         <button class="btn-primary" onclick={onRetry}>Retry</button>
       </div>
     {/if}
+
+    {#if pipeline.state.current.stage === 'draft_retained'}
+      <div class="pipeline-warning">
+        Your edits were kept — the generated SOAP note was saved as an encrypted draft for review.
+      </div>
+    {/if}
+
+    {#if pipeline.state.current.stage === 'preservation_failed'}
+      <div class="error-text">
+        The generated note could not be saved to the encrypted store and is held in this session — Retry Save Draft keeps this output without re-running the AI pipeline.
+      </div>
+      <div class="post-actions">
+        <button class="btn-primary" onclick={onRetrySave}>Retry Save Draft</button>
+      </div>
+    {/if}
   </div>
 {/if}
 
@@ -189,6 +210,7 @@
 
   .pipeline-stages {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: center;
     gap: 12px;
@@ -237,21 +259,21 @@
 
   .pipeline-elapsed {
     font-size: 13px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
     margin-bottom: 8px;
   }
 
   .pipeline-progress {
     font-size: 13px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
     margin: 0 0 4px;
   }
 
   .pipeline-warning {
     font-size: 13px;
-    color: var(--warning, #d97706);
+    color: var(--warning-text, #8a3c00);
     background-color: rgba(217, 119, 6, 0.1);
     padding: 6px 12px;
     border-radius: var(--radius-sm);
@@ -272,8 +294,8 @@
     align-items: center;
     gap: 8px;
     padding: 10px 24px;
-    background-color: var(--accent);
-    color: white;
+    background-color: var(--accent-solid, var(--accent));
+    color: var(--text-inverse, #ffffff);
     border-radius: var(--radius-md);
     font-size: 14px;
     font-weight: 500;
@@ -281,7 +303,7 @@
   }
 
   .btn-primary:hover:not(:disabled) {
-    background-color: var(--accent-hover);
+    background-color: var(--accent-solid-hover, var(--accent-hover));
   }
 
   .btn-primary:disabled {
@@ -328,7 +350,7 @@
     padding: 8px 12px;
     border-radius: var(--radius-sm);
     background-color: rgba(239, 68, 68, 0.1);
-    color: var(--danger, #ef4444);
+    color: var(--danger-text, #b42318);
     font-size: 13px;
   }
 

@@ -8,6 +8,15 @@ use serde::{Deserialize, Serialize};
 
 use medical_core::error::AppError;
 
+#[cfg(test)]
+mod e2_frontend_bridge_tests;
+#[cfg(test)]
+mod e2_journey_tests;
+#[cfg(test)]
+mod e2_ownership_tests;
+pub mod e2_publish;
+#[cfg(test)]
+mod e2_stt_backup_tests;
 pub mod freshness;
 #[cfg(test)]
 pub mod freshness_acceptance;
@@ -19,6 +28,8 @@ pub mod letter_writer;
 pub mod peer_discussion;
 pub mod referral;
 pub mod soap;
+#[cfg(feature = "synthetic-native")]
+pub(crate) mod stage19;
 pub(super) mod stream;
 pub mod synopsis;
 #[cfg(test)]
@@ -90,8 +101,103 @@ pub(crate) struct GenerationProgressStats {
     pub tokens: u64,
     /// Ms since the first streamed chunk.
     pub elapsed_ms: u64,
-    /// Tokens/sec since the first chunk.
+    /// Tokens/sec since the first streamed chunk.
     pub tokens_per_second: f64,
+}
+
+/// Typed producer outcome crossing Rust → Tauri IPC → TypeScript (W1).
+///
+/// `"applied"` — output auto-applied cleanly (text is the generated text).
+/// `"draft_retained"` — clinician edits were kept; the output is stored as
+/// an encrypted `unapplied` draft (`draft_id` names it).
+/// `"preservation_failed"` — the output could not be persisted; it is held
+/// in bounded session retry memory (`job_id` names it; Retry Save Draft).
+///
+/// No caller receives a bare `Ok(String)` for a non-applied outcome, and
+/// no consumer may show a success toast/chime for a non-applied outcome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GenerationOutcome {
+    pub outcome: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_reason: Option<String>,
+}
+
+impl GenerationOutcome {
+    pub(crate) fn applied(text: String) -> Self {
+        Self {
+            outcome: "applied".into(),
+            text,
+            draft_id: None,
+            job_id: None,
+            conflict_reason: None,
+        }
+    }
+
+    pub(crate) fn draft_retained(
+        text: String,
+        draft_id: impl Into<String>,
+        conflict_reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            outcome: "draft_retained".into(),
+            text,
+            draft_id: Some(draft_id.into()),
+            job_id: None,
+            conflict_reason: Some(conflict_reason.into()),
+        }
+    }
+
+    pub(crate) fn preservation_failed(
+        text: String,
+        job_id: impl Into<String>,
+        conflict_reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            outcome: "preservation_failed".into(),
+            text,
+            draft_id: None,
+            job_id: Some(job_id.into()),
+            conflict_reason: Some(conflict_reason.into()),
+        }
+    }
+
+    pub(crate) fn is_applied(&self) -> bool {
+        self.outcome == "applied"
+    }
+}
+
+/// Emit the truthful terminal `generation-progress` status for a typed
+/// producer outcome (W1): `completed` ONLY for `applied`; the distinct
+/// `draft_retained` / `preservation_failed` statuses otherwise — never a
+/// misleading "completed" for non-applied output.
+pub(super) fn emit_outcome_progress(
+    app: &tauri::AppHandle,
+    doc_type: &str,
+    recording_id: &str,
+    outcome: &GenerationOutcome,
+) {
+    use tauri::Emitter;
+    let status = match outcome.outcome.as_str() {
+        "applied" => crate::job_stages::COMPLETED,
+        "draft_retained" => crate::job_stages::DRAFT_RETAINED,
+        "preservation_failed" => crate::job_stages::PRESERVATION_FAILED,
+        _ => crate::job_stages::COMPLETED,
+    };
+    let _ = app.emit(
+        "generation-progress",
+        GenerationProgress {
+            doc_type: doc_type.into(),
+            status: status.into(),
+            recording_id: recording_id.to_string(),
+            progress: None,
+        },
+    );
 }
 
 /// Format an error for a `generation-progress` "failed" event. Falls back to a

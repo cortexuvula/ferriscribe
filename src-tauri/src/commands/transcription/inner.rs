@@ -4,18 +4,24 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::recording::ProcessingStatus;
 use medical_core::types::stt::{AudioData, SttConfig, Transcript};
+use medical_db::audio_artifacts::{AudioArtifactsRepo, EvidenceCategory};
+use medical_db::content_identity::ContentField;
+use medical_db::ownership::{ArtifactAccess, try_acquire_artifact_guard};
 use medical_db::recordings::RecordingsRepo;
 use medical_db::settings::SettingsRepo;
 use medical_db::vocabulary::VocabularyRepo;
 use medical_processing::vocabulary_corrector;
 
+use crate::commands::generation::e2_publish::{
+    ProducerPublishOutcome, ProducerStartSnapshot, capture_start_snapshot, publish_or_create_draft,
+};
 use crate::commands::resolve_recordings_dir;
 use crate::commands::unwrap_app_error_message;
 use crate::state::AppState;
@@ -23,8 +29,35 @@ use crate::state::AppState;
 use super::helpers::{
     filter_cross_segment_repetitions, filter_segment_repetitions, is_repeated_phrase_hallucination,
     load_wav_to_audio_data, mark_recording_failed, mark_recording_failed_db_only,
-    persist_orphaned_transcript,
 };
+
+/// Outcome of the transcription persist step.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum TranscriptionOutcomeKind {
+    /// Auto-apply succeeded.
+    Applied,
+    /// Conflict detected — draft saved in encrypted DB.
+    DraftRetained,
+    /// DB error during draft preservation — stored in retry memory.
+    PreservationFailed,
+}
+
+/// Returned by [`transcribe_recording_inner`], carrying the text and the
+/// persist outcome so the caller (pipeline) can decide whether to proceed
+/// to Stage 2.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct TranscribeResult {
+    pub text: String,
+    pub outcome_kind: TranscriptionOutcomeKind,
+    /// The retained conflict draft (DraftRetained).
+    pub draft_id: Option<Uuid>,
+    /// The unpersisted job held in retry memory (PreservationFailed).
+    pub job_id: Option<Uuid>,
+    /// Why the output was not applied (DraftRetained/PreservationFailed).
+    pub conflict_reason: Option<String>,
+}
 
 /// Inner implementation of [`super::transcribe_recording`] that accepts an
 /// optional cancel token. The token is forwarded into the STT provider's
@@ -40,7 +73,7 @@ pub async fn transcribe_recording_inner(
     language: Option<String>,
     diarize: Option<bool>,
     cancel: Option<CancellationToken>,
-) -> AppResult<String> {
+) -> AppResult<TranscribeResult> {
     tracing::info!(
         language = language.as_deref().unwrap_or("auto"),
         diarize = diarize.unwrap_or(false),
@@ -70,29 +103,26 @@ pub async fn transcribe_recording_inner(
 
     // Step 3: Load the recording and mark as Processing — on a blocking thread.
     // Pre-flight passed, so it is now safe to advance the recording's status.
+    //
+    // Stage14 E1a: NARROW status mutation, not the whole-row
+    // `RecordingsRepo::update` this used to be. That whole-row write
+    // carried a stale snapshot and could revert a clinician's concurrent
+    // text edit column-by-column; `set_processing_status` writes ONLY the
+    // status column (+ LWW-rider `updated_at`) and stamps the
+    // processing_status revision strictly in the SAME transaction. Status
+    // is not content: no text identity advances here.
     let db = Arc::clone(&state.db);
     let mut recording = tokio::task::spawn_blocking(move || {
         let conn = db.conn()?;
-        let mut recording = RecordingsRepo::get_by_id(&conn, &uuid)?;
+        let recording = RecordingsRepo::get_by_id(&conn, &uuid)?;
 
-        recording.status = ProcessingStatus::Processing {
-            started_at: Utc::now(),
-        };
-        RecordingsRepo::update(&conn, &recording)?;
-        // Field-revision stamp for the syncable status column (2026-08-17
-        // review item 8) — the whole-row update above leaves the revision
-        // table stale; the wire builder's max(revision,row) rider covers
-        // LWW, this records the precise per-field clock. Best-effort: a
-        // failed stamp must not fail the transcription over sync metadata.
-        if let Err(e) = medical_db::ContentSyncRepo::upsert_revision(
+        RecordingsRepo::set_processing_status(
             &conn,
             &uuid,
-            "processing_status",
-            &Utc::now().to_rfc3339(),
-            None,
-        ) {
-            tracing::warn!(error = %e, "transcription: status revision stamp failed (non-fatal)");
-        }
+            &ProcessingStatus::Processing {
+                started_at: Utc::now(),
+            },
+        )?;
         Ok::<_, AppError>(recording)
     })
     .await
@@ -112,15 +142,63 @@ pub async fn transcribe_recording_inner(
                         resolved = %candidate.display(),
                         "Resolved stale audio_path to current recordings directory"
                     );
-                    // Persist the corrected path so future retries work directly.
+                    // Persist the corrected path so future retries work
+                    // directly.
                     recording.audio_path = candidate.clone();
-                    // Wrap the SQLite update in spawn_blocking so we never
-                    // block the async runtime worker.
-                    let rec_clone = recording.clone();
+                    // Stage02 B1a (Relocation): a stale-path repair is a
+                    // binding RELOCATION, not a whole-row update —
+                    // `relocate_binding` moves audio_path AND rebinds the
+                    // evidence state under a fresh generation (back to
+                    // PENDING: a filename coincidence is never promoted to
+                    // proof), under the shared artifact mutation guard.
+                    // Full-AEAD verification of the relocated ciphertext
+                    // then re-finalizes honestly; a verification failure
+                    // leaves the binding PENDING (enumerable), never
+                    // falsely FINALIZED. A busy guard defers the persist
+                    // (this transcription still uses the resolved path;
+                    // the next retry re-attempts the repair).
+                    let rec_id = uuid;
+                    let data_dir = state.data_dir.clone();
                     let db = Arc::clone(&state.db);
+                    let candidate_for_db = candidate.clone();
+                    let size = std::fs::metadata(&candidate).ok().map(|m| m.len());
                     tokio::task::spawn_blocking(move || -> AppResult<()> {
+                        let _guard = match try_acquire_artifact_guard(
+                            &data_dir,
+                            ArtifactAccess::Mutation,
+                        ) {
+                            Ok(guard) => guard,
+                            Err(e) => {
+                                // Busy/failed acquisition defers the
+                                // repair to the next retry — this
+                                // transcription still uses the
+                                // resolved path.
+                                tracing::info!(
+                                    error = %e,
+                                    recording_id = %rec_id,
+                                    "transcription: artifact guard busy; stale-path repair deferred"
+                                );
+                                return Ok(());
+                            }
+                        };
                         let conn = db.conn()?;
-                        RecordingsRepo::update(&conn, &rec_clone)?;
+                        let generation = AudioArtifactsRepo::relocate_binding(
+                            &conn,
+                            &rec_id,
+                            &candidate_for_db,
+                            size,
+                            EvidenceCategory::Relocation,
+                        )
+                        .map_err(AppError::from)?;
+                        // Re-verify the relocated bytes and finalize.
+                        // A plaintext/unverifiable file stays PENDING.
+                        let _ = crate::commands::audio::verify_and_finalize_local(
+                            &conn,
+                            rec_id,
+                            &candidate_for_db,
+                            &generation,
+                            EvidenceCategory::Relocation,
+                        );
                         Ok(())
                     })
                     .await
@@ -234,6 +312,37 @@ pub async fn transcribe_recording_inner(
         let _ = app.emit("transcription-progress", "failed");
         return Err(AppError::Cancelled);
     }
+
+    // C2: reserve a bounded retry-capacity slot BEFORE the STT call. A
+    // full pool refuses the new transcription start cleanly here — never
+    // an eviction of an unpersisted transcript later. Moved into the
+    // backend publish task below so caller cancellation cannot release it.
+    let retry_reservation = state
+        .edit_coordinator
+        .reserve_retry_capacity()
+        .map_err(AppError::Other)?;
+
+    // ── Capture pre-STT identity snapshot for CAS publish ─────────────
+    // Provider/model are placeholders; the snapshot is cloned with the
+    // actual provider info after STT, before the publish call.
+    let pre_stt_snapshot: ProducerStartSnapshot = {
+        let db = Arc::clone(&state.db);
+        let rid = uuid;
+        let empty_inputs: Vec<ContentField> = vec![];
+        tokio::task::spawn_blocking(move || -> AppResult<ProducerStartSnapshot> {
+            capture_start_snapshot(
+                &db,
+                &rid,
+                ContentField::Transcript,
+                &empty_inputs,
+                "pending",
+                "",
+                "transcript",
+            )
+        })
+        .await
+        .map_err(crate::commands::join_err)??
+    };
 
     // --- emit: transcribing ---
     let _ = app.emit("transcription-progress", "transcribing");
@@ -554,6 +663,107 @@ pub async fn transcribe_recording_inner(
         completed_at: Utc::now(),
     };
 
+    let persist_id = recording.id;
+    let outcome = publish_transcript_output(
+        &state,
+        Some(&app),
+        pre_stt_snapshot,
+        transcript,
+        display_text.clone(),
+        outcome,
+        retry_reservation,
+    )
+    .await;
+
+    match outcome {
+        ProducerPublishOutcome::Applied { .. } => {
+            // The Processing→Completed transition landed ATOMICALLY inside
+            // the publish transaction (C5.6) — no split post-tx write.
+            let _ = app.emit("transcription-progress", "complete");
+            Ok(TranscribeResult {
+                text: display_text,
+                outcome_kind: TranscriptionOutcomeKind::Applied,
+                draft_id: None,
+                job_id: None,
+                conflict_reason: None,
+            })
+        }
+        ProducerPublishOutcome::DraftRetained {
+            draft_id,
+            conflict_reason,
+            ..
+        } => {
+            // The Processing→Completed recovery landed ATOMICALLY inside
+            // the conflict transaction (C5.6) — the recording is never
+            // stranded in Processing by a retained draft.
+            tracing::info!(
+                recording_id = %persist_id.to_string(),
+                draft_id = %draft_id.to_string(),
+                conflict_reason = %conflict_reason,
+                "Transcription conflict — draft retained"
+            );
+            let _ = app.emit("transcription-progress", "draft_retained");
+            Ok(TranscribeResult {
+                text: display_text,
+                outcome_kind: TranscriptionOutcomeKind::DraftRetained,
+                draft_id: Some(draft_id),
+                job_id: None,
+                conflict_reason: Some(conflict_reason),
+            })
+        }
+        ProducerPublishOutcome::PreservationFailed {
+            job_id,
+            conflict_reason,
+            ..
+        } => {
+            // The coordinator-owned task already stored the transcript in
+            // bounded retry memory (persist_orphaned_transcript plaintext
+            // fallback REMOVED — C2). A Branch-C transaction rolled back,
+            // so complete the owned Processing status via one narrow
+            // best-effort write (qualified to Processing rows only).
+            {
+                let db = Arc::clone(&state.db);
+                let rid = persist_id;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(conn) = db.conn() {
+                        let _ = RecordingsRepo::set_processing_status(
+                            &conn,
+                            &rid,
+                            &ProcessingStatus::Completed {
+                                completed_at: Utc::now(),
+                            },
+                        );
+                    }
+                })
+                .await;
+            }
+            let _ = app.emit("transcription-progress", "preservation_failed");
+            // Return the text and a PreservationFailed outcome so the
+            // pipeline stops before Stage 2 and the UI can offer Retry.
+            Ok(TranscribeResult {
+                text: display_text,
+                outcome_kind: TranscriptionOutcomeKind::PreservationFailed,
+                draft_id: None,
+                job_id: Some(job_id),
+                conflict_reason: Some(conflict_reason),
+            })
+        }
+    }
+}
+
+/// Actual STT post-inference publication core. Metadata assembly and the
+/// detached reservation owner are shared with synthetic boundary tests;
+/// no alternate hand-built draft path or native AppHandle is needed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn publish_transcript_output(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
+    pre_stt_snapshot: ProducerStartSnapshot,
+    transcript: Transcript,
+    display_text: String,
+    outcome: DiarizationOutcome,
+    retry_reservation: crate::edit_coordinator::RetryReservation,
+) -> ProducerPublishOutcome {
     // Store structured segment data (with speaker labels and timestamps) in
     // the recording's metadata JSON so the frontend can render a rich speaker
     // display without re-parsing the formatted text. Applied as a persist-time
@@ -591,123 +801,195 @@ pub async fn transcribe_recording_inner(
     // itself always stands.
     let diarization_reason_json = outcome.reason_json();
 
-    let recording_for_failure = recording.clone();
-    let persist_id = recording.id;
     let persist_transcript = display_text.clone();
     let persist_stt_provider = transcript.provider.clone();
-    let persist_status_json = serde_json::to_string(&ProcessingStatus::Completed {
-        completed_at: Utc::now(),
-    })
-    .unwrap_or_else(|_| "\"pending\"".to_string());
-    let join_result = tokio::task::spawn_blocking({
-        let db = Arc::clone(&state.db);
-        move || {
-            let conn = db.conn()?;
-            // Targeted producer persist: the recording snapshot above is
-            // minutes stale by now — a whole-row update would revert any
-            // column the editor (or a concurrent generator) saved while
-            // transcription ran. Only the transcription-owned columns are
-            // written; the segments patch merges into current metadata.
-            RecordingsRepo::persist_producer_update(
-                &conn,
-                &persist_id,
-                &medical_db::recordings::ProducerPersist {
-                    transcript: Some(persist_transcript),
-                    stt_provider: Some(persist_stt_provider),
-                    processing_status: Some(persist_status_json),
-                    // One atomic write: transcript + segments + diarization
-                    // outcome. diarization_reason is always written (null when
-                    // the outcome is self-explanatory) so a retranscription
-                    // that resolves an earlier skip/failure cannot leave the
-                    // stale reason coexisting with the new outcome.
-                    //
-                    // TRANSCRIPT FORMAT VERSION (copy-gate contract,
-                    // 2026-09-13): the marker-emitting formatter above is
-                    // what renders this text, so this persist writes the
-                    // system-authored version stamp. The copy gate reads
-                    // ONLY system-written persisted fields — user-editable
-                    // text can never be evidence of safety — and >= 2 is
-                    // the only "proceed" signal that a typed marker cannot
-                    // forge.
-                    //
-                    // RETRANSCRIPTION BINDING: the evidence pair
-                    // (version + fold flag) is bound to THIS transcription
-                    // result. A prior segment-clear may have persisted
-                    // `diarization_fold_evidence`; this new result replaces
-                    // the transcript, so the stale flag is REMOVED in the
-                    // same transaction — it described segments that no
-                    // longer exist. If this persist fails, nothing is
-                    // written and the old pair survives intact.
-                    metadata_patch: vec![
-                        ("transcript_segments".into(), segments_json),
-                        ("diarization_outcome".into(), diarization_outcome_json),
-                        ("diarization_reason".into(), diarization_reason_json),
-                        ("transcript_format_version".into(), serde_json::json!(2)),
-                    ],
-                    metadata_remove: vec!["diarization_fold_evidence".into()],
-                    ..Default::default()
+
+    // Build the final start snapshot with the actual STT provider info.
+    let start_snapshot = ProducerStartSnapshot {
+        provider_name: persist_stt_provider.clone(),
+        model_name: "".to_string(),
+        ..pre_stt_snapshot.clone()
+    };
+
+    // Build bound_metadata_json for draft storage. This carries all
+    // metadata that must install only if the draft is later applied
+    // (never applied to clinician-retained text on conflict).
+    let bound_metadata_obj = serde_json::json!({
+        "transcript_segments": segments_json,
+        "diarization_outcome": diarization_outcome_json,
+        "diarization_reason": diarization_reason_json,
+        // C5.3: the format version and stale-key removals ride the bound
+        // payload so an explicit draft apply installs them atomically with
+        // the text (a clean publish installs them via metadata_patch).
+        "transcript_format_version": serde_json::json!(2),
+        "metadata_remove": serde_json::json!(["diarization_fold_evidence"]),
+        "stt_provider": serde_json::Value::String(persist_stt_provider.clone()),
+    });
+    let bound_metadata_json =
+        serde_json::to_string(&bound_metadata_obj).unwrap_or_else(|_| "{}".to_string());
+
+    // metadata_patch is used by Branch A (auto-apply) to write metadata
+    // into the recordings row; metadata_remove cleans stale keys.
+    let metadata_patch: Vec<(String, serde_json::Value)> = vec![
+        ("transcript_segments".into(), segments_json),
+        ("diarization_outcome".into(), diarization_outcome_json),
+        ("diarization_reason".into(), diarization_reason_json),
+        ("transcript_format_version".into(), serde_json::json!(2)),
+        (
+            "stt_provider".into(),
+            serde_json::Value::String(persist_stt_provider.clone()),
+        ),
+    ];
+    let metadata_remove: Vec<String> = vec!["diarization_fold_evidence".into()];
+
+    let now_rfc3339 = Utc::now().to_rfc3339();
+
+    // ── Stage17 R3 (C1/C2): CAS publish in a coordinator-owned task ────
+    // The full sequence — bounded live-editor rendezvous → shared
+    // cross-writer admission → IMMEDIATE CAS publish (with the atomic
+    // Processing→Completed status recovery for both clean apply and
+    // conflict) → retry-memory conversion on failure — runs in a
+    // backend-owned task: cancelling the transcription future (pipeline
+    // cancel) never orphans the output, and a join error is converted to
+    // a PreservationFailed result instead of discarding the transcript.
+    let coordinator = state.edit_coordinator.clone();
+    let db_for_publish = Arc::clone(&state.db);
+    let app_for_publish = app.cloned();
+    let start_snapshot_for_task = start_snapshot.clone();
+    let body_for_task = persist_transcript.clone();
+    let meta_json_for_task = bound_metadata_json.clone();
+    let meta_patch_for_task = metadata_patch.clone();
+    let meta_remove_for_task = metadata_remove.clone();
+    let now_for_task = now_rfc3339.clone();
+    let input_fields: Vec<ContentField> = Vec::new();
+
+    let publish_handle = tokio::spawn(async move {
+        // C2a (R5): the reservation moves into this backend publish task; it
+        // is released only when publish/preserve finishes, so a cancelled
+        // transcription caller cannot drop it while the output is in flight.
+        #[cfg(test)]
+        let _completion = coordinator.publication_pause_for_test().await;
+        let _reservation = retry_reservation;
+        // Bounded live-editor rendezvous OUTSIDE every DB lock.
+        let rendezvous_clean = coordinator
+            .producer_frontier_check(
+                app_for_publish.as_ref(),
+                start_snapshot_for_task.recording_id,
+                start_snapshot_for_task.incarnation,
+                start_snapshot_for_task.target_field,
+                &input_fields,
+            )
+            .await;
+        // Shared cross-writer admission.
+        let admission = coordinator
+            .acquire_producer_admission(
+                start_snapshot_for_task.recording_id,
+                start_snapshot_for_task.incarnation,
+                start_snapshot_for_task.target_field,
+            )
+            .await;
+        // C1b (R4): authoritative recheck UNDER the held admission.
+        let frontier_clean = rendezvous_clean.is_clean()
+            && coordinator
+                .producer_frontier_recheck(
+                    start_snapshot_for_task.recording_id,
+                    start_snapshot_for_task.incarnation,
+                    start_snapshot_for_task.target_field,
+                    &input_fields,
+                )
+                .await;
+        // The IMMEDIATE CAS publish while holding the admission.
+        let outcome = {
+            let db = Arc::clone(&db_for_publish);
+            let snap = start_snapshot_for_task.clone();
+            let body = body_for_task.clone();
+            let meta_json = meta_json_for_task.clone();
+            let meta_patch = meta_patch_for_task.clone();
+            let meta_remove = meta_remove_for_task.clone();
+            let now_local = now_for_task.clone();
+            match tokio::task::spawn_blocking(move || {
+                let _admission = admission; // moved in: held for the tx
+                publish_or_create_draft(
+                    &db,
+                    &snap,
+                    &body,
+                    &meta_json,
+                    meta_patch,
+                    meta_remove,
+                    frontier_clean,
+                    &now_local,
+                )
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(join_err) => ProducerPublishOutcome::PreservationFailed {
+                    job_id: start_snapshot_for_task.job_id,
+                    recording_id: start_snapshot_for_task.recording_id,
+                    incarnation: start_snapshot_for_task.incarnation,
+                    field: start_snapshot_for_task.target_field,
+                    conflict_reason: "task_panic".into(),
+                    error: format!("publish worker panicked: {join_err}"),
                 },
-            )?;
-            Ok::<(), AppError>(())
+            }
+        };
+        // PreservationFailed → bounded process-owned retry memory (result
+        // surfaced, never silently dropped).
+        if let ProducerPublishOutcome::PreservationFailed {
+            job_id,
+            recording_id,
+            incarnation,
+            field,
+            conflict_reason,
+            error,
+        } = &outcome
+        {
+            match coordinator.store_retry_draft(
+                *job_id,
+                *recording_id,
+                *incarnation,
+                *field,
+                "transcript",
+                &body_for_task,
+                &meta_json_for_task,
+                start_snapshot_for_task.captured_target_generation,
+                &start_snapshot_for_task.captured_inputs_json,
+                &start_snapshot_for_task.provider_name,
+                &start_snapshot_for_task.model_name,
+                conflict_reason,
+                error,
+            ) {
+                Ok(()) => {
+                    tracing::warn!(
+                        recording_id = %recording_id,
+                        job_id = %job_id,
+                        "transcript preserved in process retry memory"
+                    );
+                }
+                Err(capacity_err) => {
+                    tracing::error!(
+                        recording_id = %recording_id,
+                        job_id = %job_id,
+                        error = %capacity_err,
+                        "transcript could not be preserved: retry memory at capacity"
+                    );
+                }
+            }
         }
-    })
-    .await;
+        outcome
+    });
 
-    match join_result {
-        Ok(Ok(())) => { /* success — fall through to emit */ }
-        Ok(Err(db_err)) => {
-            let inner = unwrap_app_error_message(db_err);
-            let err_msg =
-                format!("Transcription succeeded but failed to persist final status: {inner}");
-            let dir = match app.path().app_data_dir() {
-                Ok(d) => d,
-                Err(_) => std::env::temp_dir(),
-            };
-            match persist_orphaned_transcript(&dir, &recording_for_failure.id, &display_text) {
-                Ok(path) => tracing::error!(
-                    recording_id = %recording_for_failure.id,
-                    orphaned_transcript_path = %path.display(),
-                    "{err_msg} — orphaned transcript written for manual recovery"
-                ),
-                Err(io_err) => tracing::error!(
-                    recording_id = %recording_for_failure.id,
-                    orphan_persist_error = %io_err,
-                    "{err_msg} — additionally failed to write orphaned transcript file"
-                ),
-            }
-            return Err(AppError::database(
-                mark_recording_failed(&app, &state.db, recording_for_failure, err_msg).await,
-            ));
-        }
-        Err(join_err) => {
-            let err_msg =
-                format!("Transcription succeeded but DB persist task panicked: {join_err}");
-            let dir = match app.path().app_data_dir() {
-                Ok(d) => d,
-                Err(_) => std::env::temp_dir(),
-            };
-            match persist_orphaned_transcript(&dir, &recording_for_failure.id, &display_text) {
-                Ok(path) => tracing::error!(
-                    recording_id = %recording_for_failure.id,
-                    orphaned_transcript_path = %path.display(),
-                    "{err_msg} — orphaned transcript written for manual recovery"
-                ),
-                Err(io_err) => tracing::error!(
-                    recording_id = %recording_for_failure.id,
-                    orphan_persist_error = %io_err,
-                    "{err_msg} — additionally failed to write orphaned transcript file"
-                ),
-            }
-            return Err(AppError::Other(
-                mark_recording_failed(&app, &state.db, recording_for_failure, err_msg).await,
-            ));
-        }
+    match publish_handle.await {
+        Ok(outcome) => outcome,
+        Err(join_err) => ProducerPublishOutcome::PreservationFailed {
+            job_id: start_snapshot.job_id,
+            recording_id: start_snapshot.recording_id,
+            incarnation: start_snapshot.incarnation,
+            field: start_snapshot.target_field,
+            conflict_reason: "publish_task_panic".into(),
+            error: format!("publish task panicked: {join_err}"),
+        },
     }
-
-    // --- emit: complete ---
-    let _ = app.emit("transcription-progress", "complete");
-
-    Ok(display_text)
 }
 
 /// Outcome of [`retry_empty_first_pass_with_beam_search`].

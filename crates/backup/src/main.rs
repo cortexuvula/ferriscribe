@@ -16,6 +16,34 @@ use medical_backup::{drill, schedule};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(all(unix, feature = "synthetic-native"))]
+    {
+        let command = match medical_backup::synthetic_native::prepare(&args) {
+            Ok(command) => command,
+            Err(_) => {
+                eprintln!("STAGE19_SIDECAR_REFUSED_BEFORE_COMMAND");
+                return ExitCode::from(4);
+            }
+        };
+        let code = if command == ["stage19-resume-key"] {
+            if medical_backup::synthetic_native::resume_key().is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        } else {
+            run_cli(&command)
+        };
+        if medical_backup::synthetic_native::finish(code == ExitCode::SUCCESS).is_err() {
+            return ExitCode::from(4);
+        }
+        code
+    }
+    #[cfg(not(all(unix, feature = "synthetic-native")))]
+    run_cli(&args)
+}
+
+fn run_cli(args: &[String]) -> ExitCode {
     let (cmd, rest) = match args.split_first() {
         Some((cmd, rest)) => (cmd.as_str(), rest),
         None => {
@@ -23,7 +51,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let flags = Flags::parse(rest);
+    let flags = if cmd == "restore" {
+        match parse_restore_flags(rest) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        Flags::parse(rest)
+    };
 
     let result = match cmd {
         "escrow" => cmd_escrow(&flags),
@@ -64,16 +102,22 @@ fn print_usage() {
   escrow init [--out-dir DIR]              generate the wrapping key (keychain) + write
                                             the recovery sheet and USB escrow files
   escrow verify --file PATH                verify an escrow artifact (sheet or USB)
-  backup [--data-dir DIR] [--recordings-dir DIR] [--out DIR]
-                                            build an encrypted snapshot locally
-  backup-and-push ... (--url URL --token T | --dest DIR)
+  backup [--data-dir DIR] [--recordings-dir DIR] [--out DIR] [--staging-dir DIR]
+                                            build an encrypted v4 snapshot locally
+                                            (private staged copies + source drill)
+  backup-and-push ... (--url URL --token T | --dest DIR) [--staging-dir DIR]
                                             build + push (agent or folder) + drill;
                                             --token may instead come from the
                                             FERRISCRIBE_BACKUP_APPEND_TOKEN env
   push --url URL --token T --snapshot-dir DIR
   pull --url URL --token T [--id ID] --out DIR (--escrow-file F | --key-hex H)
   verify --snapshot-dir DIR (--escrow-file F | --key-hex H)
-  restore (--snapshot-dir DIR | --store-dir DIR) --dest DIR (--escrow-file F | --key-hex H)
+  restore (--snapshot-dir DIR | --store-dir DIR) --dest DIR
+          (--escrow-file F | --key-hex H) [--replace-destination]
+          [--install-live-key if-absent-or-equal|overwrite]
+                                            restore a snapshot (default: Skip — no
+                                            keychain access; replacement and key
+                                            install are independent choices)
   drill --snapshot-dir DIR | --store-dir DIR | --url URL --token T ...
                                             restore to a temp dir and verify; exits 1
                                             loudly on any failure
@@ -88,6 +132,7 @@ fn print_usage() {
 
 // ── flag parsing (deliberately tiny; no clap dependency) ─────────────────
 
+#[derive(Debug)]
 struct Flags {
     values: std::collections::HashMap<String, String>,
     positional: Vec<String>,
@@ -238,74 +283,257 @@ fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Default recordings dir from the APP CONFIG (`storage_path`), falling
-/// back to `<data-dir>/recordings` — the same resolution the app itself
-/// uses (`resolve_recordings_dir`). A hardcoded path here would silently
-/// back up the wrong directory on any install that configured a custom
-/// location. Best-effort: a missing/unreadable DB falls back to the
-/// default.
-fn resolve_recordings_dir(db_path: &Path, data_dir: &Path) -> PathBuf {
-    // Guard: `Database::open` CREATES and migrates the file when missing —
-    // path resolution must never conjure a stray encrypted medical.db on a
-    // machine that has none (e.g. the target box).
-    let configured = if db_path.is_file() {
-        medical_security::keychain::get_or_create_db_key()
-            .ok()
-            .and_then(|key| {
-                medical_db::Database::open(db_path, Some(key))
-                    .ok()
-                    .and_then(|db| db.conn().ok())
-                    .and_then(|conn| {
-                        medical_db::settings::SettingsRepo::load_config(&conn)
-                            .ok()
-                            .map(|mut c| {
-                                c.migrate();
-                                c
-                            })
-                            .and_then(|cfg| cfg.storage_path.filter(|s| !s.is_empty()))
-                    })
-                    .map(PathBuf::from)
-            })
-    } else {
-        None
+/// Typed outcome of truthful read-only source resolution (Stage02
+/// B1a). Resolution either names a real configured source, names the
+/// DOCUMENTED default (only when the config is valid, readable and has
+/// no `storage_path` set), or fails with a typed cause. It never falls
+/// back from a broken configured/custom source to an empty default
+/// tree, and never creates anything.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResolvedSource {
+    /// The app config was read successfully and names a custom
+    /// `storage_path`. The directory is NOT created and its existence
+    /// is checked by the caller at capture time.
+    Configured(PathBuf),
+    /// The app config was read successfully and has no `storage_path`:
+    /// the documented default `<data-dir>/recordings` applies.
+    Default(PathBuf),
+}
+
+/// Typed resolution failure. Every variant means "do not run a backup
+/// against a default/empty tree" — the operator must fix the source.
+#[derive(Debug, thiserror::Error)]
+pub enum SourceError {
+    /// No `medical.db` in the data directory: there is no clinical
+    /// store to resolve a configured source FROM. Backing up a
+    /// defaulted empty tree would be a false success.
+    #[error("no clinical database at {0}; nothing to resolve a configured source from")]
+    DbMissing(PathBuf),
+    /// The clinical DB exists but no keychain key is available
+    /// (secondary machine, locked keychain, legacy plaintext install):
+    /// its config cannot be read. Never mint a key to find out.
+    #[error(
+        "no database key available in the keychain; cannot read the configured source read-only"
+    )]
+    KeyUnavailable,
+    /// The DB could not be opened read-only (permissions, I/O).
+    #[error("cannot open {0} read-only: {1}")]
+    DbUnreadable(PathBuf, #[source] rusqlite::Error),
+    /// The key was rejected / the store is corrupt (PRAGMA key failed).
+    #[error("cannot decrypt {0} with the available key (wrong key or corrupt store)")]
+    KeyRejected(PathBuf),
+    /// The app config row could not be read from the opened DB.
+    #[error("cannot read app config from {0}")]
+    ConfigUnreadable(PathBuf, #[source] medical_db::DbError),
+}
+
+/// Resolve the recordings source directory READ-ONLY with truthful
+/// errors (Stage02 B1a replaces the Stage01 `Option` resolver, which
+/// masked key/open/config failures and fell back to the default).
+///
+/// - No `storage_path` on a VALID readable config → documented default.
+/// - Unavailable key / unreadable or corrupt DB / unreadable config →
+///   typed [`SourceError`]; NO fallback to an empty/default tree.
+/// - Never creates directories, never opens a migrating connection,
+///   never mints a key (`get_db_key` only — the EXISTING key).
+pub fn resolve_recordings_dir_truthful(
+    db_path: &Path,
+    data_dir: &Path,
+) -> Result<ResolvedSource, SourceError> {
+    if !db_path.is_file() {
+        return Err(SourceError::DbMissing(db_path.to_path_buf()));
+    }
+    // Read-only key lookup: a sidecar resolving paths must never mint
+    // keys. No key → typed refusal (this machine cannot read this DB's
+    // config at all), NOT a default-tree fallback.
+    let key = medical_security::keychain::get_db_key()
+        .map_err(|e| {
+            tracing::warn!(error = %e, "keychain read failed during source resolution");
+            SourceError::KeyUnavailable
+        })?
+        .ok_or(SourceError::KeyUnavailable)?;
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| SourceError::DbUnreadable(db_path.to_path_buf(), e))?;
+    medical_db::encryption::apply_pragma_key(&conn, &key)
+        .map_err(|_| SourceError::KeyRejected(db_path.to_path_buf()))?;
+    let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn).map_err(|e| {
+        // SQLCipher applies the key lazily: a wrong key survives the
+        // PRAGMA and only fails at the first actual read ("file is not
+        // a database"). That is the wrong-key/corrupt-store signal, not
+        // a config-schema problem.
+        match &e {
+            medical_db::DbError::Sqlite(rusqlite::Error::SqliteFailure(f, _))
+                if f.code == rusqlite::ErrorCode::NotADatabase =>
+            {
+                SourceError::KeyRejected(db_path.to_path_buf())
+            }
+            _ => SourceError::ConfigUnreadable(db_path.to_path_buf(), e),
+        }
+    })?;
+    // `c.migrate()` is the in-memory AppConfig migration, not a DB
+    // schema change.
+    cfg.migrate();
+    match cfg.storage_path.filter(|s| !s.is_empty()) {
+        Some(configured) => Ok(ResolvedSource::Configured(PathBuf::from(configured))),
+        None => Ok(ResolvedSource::Default(data_dir.join("recordings"))),
+    }
+}
+
+/// Stage07 B2b2: read the saved source qualification expectations from
+/// AppConfig through the READ-ONLY resolver path — existing-only
+/// keychain key, `SQLITE_OPEN_READ_ONLY` open, no migration beyond the
+/// in-memory `migrate()`, no source creation. The CLI consumes the SAME
+/// saved config the app persisted (Settings → Backup); the sidecar argv
+/// never carries it.
+fn load_saved_qualification(
+    db_path: &Path,
+    data_dir: &Path,
+) -> medical_backup::BackupResult<Option<medical_core::types::settings::BackupSourceQualification>>
+{
+    let wrap_err = |e: SourceError| {
+        medical_backup::BackupError::Setup(format!("saved source configuration unreadable: {e}"))
     };
-    let dir = configured.unwrap_or_else(|| data_dir.join("recordings"));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    if !db_path.is_file() {
+        return Err(medical_backup::BackupError::Setup(format!(
+            "data directory {} has no database; no saved source configuration",
+            data_dir.display()
+        )));
+    }
+    let key = medical_security::keychain::get_db_key()
+        .map_err(|e| medical_backup::BackupError::Setup(format!("keychain read failed: {e}")))?
+        .ok_or_else(|| wrap_err(SourceError::KeyUnavailable))?;
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| wrap_err(SourceError::DbUnreadable(db_path.to_path_buf(), e)))?;
+    medical_db::encryption::apply_pragma_key(&conn, &key)
+        .map_err(|_| wrap_err(SourceError::KeyRejected(db_path.to_path_buf())))?;
+    let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
+        .map_err(|e| wrap_err(SourceError::ConfigUnreadable(db_path.to_path_buf(), e)))?;
+    cfg.migrate();
+    Ok(cfg.backup_source_qualification)
+}
+
+/// Acquire the sidecar's SOURCE ROLE (shared BackupReader lease on the
+/// data directory) BEFORE any clinical key lookup or DB read (Stage02
+/// B1a lock order: source role → job serialization → artifact guard →
+/// DB transaction). A sidecar attaching while the app holds AppOwner
+/// DEFERS explicitly (typed busy) rather than failing the running
+/// owner's backup or reading the store beside it.
+fn acquire_source_role(
+    data_dir: &Path,
+) -> medical_backup::BackupResult<medical_db::ownership::DataDirLease> {
+    medical_db::ownership::try_acquire_shared(data_dir).map_err(|e| match e {
+        medical_db::ownership::OwnershipError::AlreadyHeld => medical_backup::BackupError::Setup(
+            "the FerriScribe app is running and owns the data directory; the backup sidecar defers (app-owned backups run in-app)".into(),
+        ),
+        medical_db::ownership::OwnershipError::DataDirMissing(p) => {
+            medical_backup::BackupError::Setup(format!(
+                "data directory {} does not exist; no clinical source to back up",
+                p.display()
+            ))
+        }
+        other => medical_backup::BackupError::Setup(format!(
+            "cannot acquire backup-reader lease: {other}"
+        )),
+    })
+}
+
+/// Resolve the recordings dir through the truthful resolver, mapping
+/// typed source errors to setup failures. Only called with the source
+/// role already held.
+fn resolve_recordings_dir_or_fail(
+    db_path: &Path,
+    data_dir: &Path,
+) -> medical_backup::BackupResult<PathBuf> {
+    match resolve_recordings_dir_truthful(db_path, data_dir) {
+        Ok(ResolvedSource::Configured(p)) | Ok(ResolvedSource::Default(p)) => Ok(p),
+        Err(e) => Err(medical_backup::BackupError::Setup(format!(
+            "backup source unavailable: {e}"
+        ))),
+    }
 }
 
 fn build_options_from(flags: &Flags) -> medical_backup::BackupResult<BuildOptions> {
+    // Stage03 B1b1: the default CLI build is the v4 qualified private-
+    // copy capture (DB-derived coverage + FBTAG2), staged on the
+    // destination volume or an explicit --staging-dir.
+
     let data_dir = flags
         .get("data-dir")
         .map(PathBuf::from)
         .unwrap_or_else(default_data_dir);
     let db_path = data_dir.join("medical.db");
-    let recordings_dir = flags
-        .get("recordings-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_recordings_dir(&db_path, &data_dir));
+    let recordings_dir = match flags.get("recordings-dir") {
+        Some(explicit) => PathBuf::from(explicit),
+        None => resolve_recordings_dir_or_fail(&db_path, &data_dir)?,
+    };
     let out = flags
         .get("out")
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir.join("backups"));
     std::fs::create_dir_all(&out)?;
+    // Existing-only clinical key (Stage02 B1a): a backup sidecar must
+    // never MINT a keychain entry. No key → loud setup failure.
+    let db_key = medical_security::keychain::get_db_key()
+        .map_err(|e| medical_backup::BackupError::Setup(format!("keychain read failed: {e}")))?
+        .ok_or_else(|| {
+            medical_backup::BackupError::Setup(
+                "no database key in the keychain; a backup requires the existing key (never mints one)".into(),
+            )
+        })?;
+    let staging_root = match flags.get("staging-dir") {
+        // Stage root must exist; never conjure a missing mounted root.
+        Some(dir) => {
+            let p = PathBuf::from(dir);
+            if !p.is_dir() {
+                return Err(medical_backup::BackupError::Setup(format!(
+                    "staging directory {} is not available",
+                    p.display()
+                )));
+            }
+            Some(p)
+        }
+        None => None,
+    };
     Ok(BuildOptions {
         db_path,
         recordings_dir,
         keystore_path: Some(data_dir.join("config").join("keys.json")),
         dest_dir: out,
-        db_key: medical_security::keychain::get_or_create_db_key()?,
+        db_key,
         wrapping_key: keys::load_or_create_wrapping_key()?,
-        // Local `backup` produces a self-contained tree (Hardlink); the
-        // streaming mode belongs to `backup-and-push`, which stages per
-        // its JobConfig.
-        staging: StagingMode::Hardlink,
+        // Stage03 B1b1: qualified private-copy staging by default; the
+        // legacy Hardlink/Stream modes remain internal fixtures.
+        staging: StagingMode::PrivateCopy,
+        scope: medical_backup::coverage::BackupScope::Device,
+        staging_root,
+        capacity_probe: None,
+        capture_observer: None,
     })
 }
 
 async fn cmd_backup(flags: &Flags) -> CmdResult {
+    let data_dir = flags
+        .get("data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    // Source role BEFORE any key lookup or option build (Stage02 B1a).
+    let _source_role = match acquire_source_role(&data_dir) {
+        Ok(lease) => lease,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("the backup sidecar defers") {
+                // Deferral is not a failure: the running app owns this
+                // data directory and its own in-app backups.
+                println!("skipped: {msg}");
+                return Ok(());
+            }
+            return Err(e);
+        }
+    };
     let opts = build_options_from(flags)?;
-    let receipt = snapshot::build_snapshot(&opts)?;
+    let receipt = snapshot::build_snapshot(&opts, &_source_role)?;
     println!(
         "snapshot {} built at {}",
         receipt.snapshot_id,
@@ -315,7 +543,41 @@ async fn cmd_backup(flags: &Flags) -> CmdResult {
         "  files: {}, recordings rows: {}, bytes: {}",
         receipt.file_count, receipt.recording_count, receipt.total_bytes
     );
-    Ok(())
+    if let Some(summary) = &receipt.coverage_summary {
+        println!(
+            "  coverage ({}): {} captured / {} remote-excluded / {} pending / {} missing / {} unknown / {} audio-free / {} pending reservation(s)",
+            summary.scope,
+            summary.captured,
+            summary.excluded_remote,
+            summary.pending,
+            summary.missing_required,
+            summary.unknown,
+            summary.audio_free,
+            summary.pending_reservations
+        );
+    }
+    // Qualified capture is only real once a source drill passes on it.
+    let outcome = drill::run_drill(
+        &opts.dest_dir.join(&receipt.snapshot_id),
+        &opts.wrapping_key,
+    );
+    for check in &outcome.checks {
+        println!("  ✓ {check}");
+    }
+    if outcome.passed {
+        println!(
+            "source drill passed (qualification: {})",
+            outcome.qualification
+        );
+        Ok(())
+    } else {
+        for failure in &outcome.failures {
+            eprintln!("  ✗ {failure}");
+        }
+        Err(medical_backup::BackupError::Verification(
+            "source drill failed — this snapshot cannot be certified".into(),
+        ))
+    }
 }
 
 /// The scheduled unit, now delegating to `job::run_backup_job` — the SAME
@@ -327,12 +589,54 @@ async fn cmd_backup_and_push(flags: &Flags) -> CmdResult {
         .get("data-dir")
         .map(PathBuf::from)
         .unwrap_or_else(default_data_dir);
+    // Source role BEFORE any key lookup or job serialization (Stage02
+    // B1a lock order). The lease MOVES into the blocking job closure —
+    // production run_backup_job receives the held source proof and keeps
+    // it alive through capture.
+    let source_role = match acquire_source_role(&data_dir) {
+        Ok(lease) => lease,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("the backup sidecar defers") {
+                println!("skipped: {msg}");
+                return Ok(());
+            }
+            return Err(e);
+        }
+    };
     let db_path = data_dir.join("medical.db");
+    let recordings_dir = match flags.get("recordings-dir") {
+        Some(explicit) => PathBuf::from(explicit),
+        None => resolve_recordings_dir_or_fail(&db_path, &data_dir)?,
+    };
+    // Stage07 B2b2: agent targets load the saved SAME-target source
+    // expectations from AppConfig through the READ-ONLY resolver (no
+    // migration, no source creation, no key mint — the existing-only
+    // key + SQLITE_OPEN_READ_ONLY path the recordings resolver uses).
+    let source_expectation: Option<medical_core::types::settings::BackupSourceQualification> =
+        match flags.get("url") {
+            Some(url) => {
+                let expect = load_saved_qualification(&db_path, &data_dir)?;
+                match expect {
+                    None => Err(medical_backup::BackupError::Setup(format!(
+                        "the saved configuration has no source qualification expectations \
+                         for remote target {url} — import the admin trust export in \
+                         Settings → Backup before a remote push"
+                    ))),
+                    Some(e) if !e.matches_target_url(url) => {
+                        Err(medical_backup::BackupError::Setup(format!(
+                            "the saved source qualification is for target {} but this run \
+                             targets {url} — refusing to reuse mismatched expectations",
+                            e.target_url
+                        )))
+                    }
+                    Some(e) => Ok(Some(e)),
+                }
+            }
+            None => Ok(None),
+        }?;
     let cfg = medical_backup::job::JobConfig {
-        recordings_dir: flags
-            .get("recordings-dir")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| resolve_recordings_dir(&db_path, &data_dir)),
+        recordings_dir,
         db_path,
         keystore_path: Some(data_dir.join("config").join("keys.json")),
         data_dir,
@@ -357,14 +661,42 @@ async fn cmd_backup_and_push(flags: &Flags) -> CmdResult {
             .get("keep-local")
             .and_then(|v| v.parse().ok())
             .unwrap_or(14),
+        staging_root: match flags.get("staging-dir") {
+            Some(dir) => {
+                let p = PathBuf::from(dir);
+                if !p.is_dir() {
+                    return Err(medical_backup::BackupError::Setup(format!(
+                        "staging directory {} is not available",
+                        p.display()
+                    )));
+                }
+                Some(p)
+            }
+            None => None,
+        },
+        // Stage07 B2b2: an agent target loads the SAME saved expectations
+        // the app persisted (Settings → Backup), read-only — the sidecar's
+        // argv carries no new secrets or trust assumptions, and a URL
+        // override that does not match the saved expectations is refused
+        // by the job itself (never a silent reuse).
+        source_expectation,
+        transport_loopback_test: false,
     };
-    let db_key = medical_security::keychain::get_or_create_db_key()?;
+    // Existing-only clinical key (Stage02 B1a): never mint from a
+    // backup entrypoint.
+    let db_key = medical_security::keychain::get_db_key()
+        .map_err(|e| medical_backup::BackupError::Setup(format!("keychain read failed: {e}")))?
+        .ok_or_else(|| {
+            medical_backup::BackupError::Setup(
+                "no database key in the keychain; a backup requires the existing key (never mints one)".into(),
+            )
+        })?;
     let wrapping = keys::load_or_create_wrapping_key()?;
 
-    // The job is sync (it builds nested runtimes for client calls), so it
-    // must run on a blocking thread, not this async one.
+    // The job is sync, so it must run on a blocking thread, not this
+    // async one. The source-role lease moves in with it.
     let outcome = tokio::task::spawn_blocking(move || {
-        medical_backup::job::run_backup_job(&cfg, db_key, wrapping)
+        medical_backup::job::run_backup_job(&cfg, db_key, wrapping, &source_role)
     })
     .await
     .map_err(|e| medical_backup::BackupError::Setup(format!("job task: {e}")))?;
@@ -382,18 +714,38 @@ async fn cmd_backup_and_push(flags: &Flags) -> CmdResult {
         // log spurious nightly errors; the running job owns the status.
         println!("skipped: another backup job is already running");
         Ok(())
-    } else if outcome.success() {
-        println!("backup job passed");
-        Ok(())
     } else {
-        Err(medical_backup::BackupError::Setup(format!(
-            "backup job failed: {}",
-            outcome
-                .status
-                .failure
-                .as_deref()
-                .unwrap_or("unknown failure")
-        )))
+        // Stage07 B2b2: the CLI renders the structured outcome
+        // explicitly — exit 0 for `awaitingVerification` means QUEUED
+        // UPLOAD, never "backup verified" (JobOutcome::success stays
+        // strictly verified).
+        match outcome.outcome() {
+            medical_backup::job::JobAttemptOutcome::Verified => {
+                println!("backup job passed (independently verified current)");
+                Ok(())
+            }
+            medical_backup::job::JobAttemptOutcome::AwaitingVerification => {
+                println!(
+                    "backup upload queued — awaiting independent verification (NOT \
+                     backup-verified yet)"
+                );
+                Ok(())
+            }
+            medical_backup::job::JobAttemptOutcome::Skipped => {
+                println!("skipped: another backup job is already running");
+                Ok(())
+            }
+            medical_backup::job::JobAttemptOutcome::Failed => {
+                Err(medical_backup::BackupError::Setup(format!(
+                    "backup job failed: {}",
+                    outcome
+                        .status
+                        .failure
+                        .as_deref()
+                        .unwrap_or("unknown failure")
+                )))
+            }
+        }
     }
 }
 
@@ -440,7 +792,196 @@ async fn cmd_verify(flags: &Flags) -> CmdResult {
     Ok(())
 }
 
+/// D5/Q6: legacy `--force` was conflating destination replacement with
+/// live-key overwrite. It is refused with this actionable explanation
+/// BEFORE any key lookup, assembly, or destination write.
+const LEGACY_FORCE_MESSAGE: &str = concat!(
+    "--force has been replaced by two independent options:\n",
+    "  --replace-destination     allow restoring into a non-empty directory\n",
+    "  --install-live-key if-absent-or-equal|overwrite\n",
+    "                            install the recovered DB key into the live\n",
+    "                            keychain (default: Skip -- no keychain access)\n",
+    "\n",
+    "These are no longer conflated. Remove --force and choose the\n",
+    "specific permission(s) you need."
+);
+
+/// Strict parser for restore flags that rejects unknown/duplicate flags,
+/// missing values, value-on-boolean, equals-form, and positional arguments
+/// BEFORE any key lookup, assembly, or destination writes (D5/D6/Q6).
+fn parse_restore_flags(args: &[String]) -> Result<Flags, medical_backup::BackupError> {
+    let valid_flags: std::collections::HashSet<&str> = [
+        "snapshot-dir",
+        "store-dir",
+        "dest",
+        "escrow-file",
+        "key-hex",
+        "replace-destination",
+        "install-live-key",
+    ]
+    .into_iter()
+    .collect();
+    let boolean_flags: std::collections::HashSet<&str> =
+        ["replace-destination"].into_iter().collect();
+
+    let mut values = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            // Stop processing flags; everything after is positional.
+            i += 1;
+            break;
+        }
+        if let Some(name) = a.strip_prefix("--") {
+            // D5/Q6: legacy --force is an actionable pre-mutation error —
+            // refused HERE, before any key lookup/assembly/destination write.
+            if name == "force" {
+                return Err(medical_backup::BackupError::Setup(
+                    LEGACY_FORCE_MESSAGE.to_string(),
+                ));
+            }
+            // Handle --flag=value form (reject for restore)
+            if name.contains('=') {
+                return Err(medical_backup::BackupError::Setup(format!(
+                    "invalid flag format '--{name}': use '--{flag} VALUE' (space-separated), not '--{flag}=value'",
+                    flag = name.split('=').next().unwrap_or(name)
+                )));
+            }
+            if !valid_flags.contains(name) {
+                return Err(medical_backup::BackupError::Setup(format!(
+                    "unknown flag '--{name}' for restore command"
+                )));
+            }
+            if !seen.insert(name) {
+                return Err(medical_backup::BackupError::Setup(format!(
+                    "duplicate flag '--{name}'"
+                )));
+            }
+            if boolean_flags.contains(name) {
+                // Boolean flag: must NOT have a following value argument
+                // (i.e. no next arg or next arg starts with --)
+                let next_has_value = args
+                    .get(i + 1)
+                    .map(|v| !v.starts_with("--"))
+                    .unwrap_or(false);
+                if next_has_value {
+                    return Err(medical_backup::BackupError::Setup(format!(
+                        "'--{name}' does not take a value (got '{}')",
+                        args[i + 1]
+                    )));
+                }
+                values.insert(name.to_string(), String::new());
+                i += 1;
+            } else {
+                // Value flag: require a following value argument
+                let value = args
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .ok_or_else(|| {
+                        medical_backup::BackupError::Setup(format!(
+                            "'--{name}' requires a value argument"
+                        ))
+                    })?;
+                values.insert(name.to_string(), value.clone());
+                i += 2;
+            }
+        } else {
+            // Positional argument — reject for restore
+            return Err(medical_backup::BackupError::Setup(format!(
+                "unexpected positional argument '{}': restore takes only --flags",
+                a
+            )));
+        }
+    }
+    // Remaining positional args after -- are rejected too
+    if i < args.len() {
+        let rest: Vec<&str> = args[i..].iter().map(|s| s.as_str()).collect();
+        return Err(medical_backup::BackupError::Setup(format!(
+            "unexpected positional arguments after '--': {}",
+            rest.join(" ")
+        )));
+    }
+    Ok(Flags {
+        values,
+        positional: Vec::new(),
+    })
+}
+
+// ── D2 FamilyTransition coordinator for safe restore ──────────────
+// The coordinator flow lives in the library (`restore_flow`) so the
+// EXACT production path is testable with synthetic paths and injected
+// resolvers/providers. The binary delegates and prints the summary only
+// AFTER final verification completes.
+
 async fn cmd_restore(flags: &Flags) -> CmdResult {
+    // D5/D6: strict restore-arg grammar — validate BEFORE any secret access,
+    // assembly or destination writes (per the brief's Q6 requirement).
+
+    // Legacy --force is now a pre-mutation error explaining the two
+    // independent options that replaced it.
+    if flags.has("force") {
+        // Defense in depth: the parser already refuses --force with the
+        // same actionable message (LEGACY_FORCE_MESSAGE).
+        return Err(medical_backup::BackupError::Setup(
+            LEGACY_FORCE_MESSAGE.to_string(),
+        ));
+    }
+
+    // --install-live-key: independent of --replace-destination.
+    let key_mode = match flags.get("install-live-key") {
+        None => snapshot::KeyInstall::Skip,
+        Some(v) => match v {
+            "if-absent-or-equal" => snapshot::KeyInstall::IfAbsentOrEqual,
+            "overwrite" => snapshot::KeyInstall::Overwrite,
+            other => {
+                return Err(medical_backup::BackupError::Setup(format!(
+                    "invalid --install-live-key value {other:?}; \
+                     expected 'if-absent-or-equal' or 'overwrite'"
+                )));
+            }
+        },
+    };
+
+    // --replace-destination: independent boolean; separates non-empty
+    // destination permission from key installation authority.
+    let replace_dest = flags.has("replace-destination");
+
+    if replace_dest && key_mode != snapshot::KeyInstall::Skip {
+        // Both replacement and live-key install requested — the destination
+        // must be verified as a canonical live directory before any
+        // destructive work. This check happens at restore_snapshot time;
+        // do the assembly first.
+        if !flags.has("dest") {
+            return Err(medical_backup::BackupError::Setup(
+                "--dest is required even with --replace-destination".into(),
+            ));
+        }
+    }
+
+    // Strict pre-side-effect grammar: refuse conflicting sources BEFORE
+    // any key lookup, assembly or destination writes (Q6 / D5).
+    let has_store = flags.has("store-dir");
+    let has_snapshot = flags.has("snapshot-dir");
+    if has_store && has_snapshot {
+        return Err(medical_backup::BackupError::Setup(
+            "conflicting sources: use --snapshot-dir or --store-dir, not both".into(),
+        ));
+    }
+    if !has_store && !has_snapshot {
+        return Err(medical_backup::BackupError::Setup(
+            "required: --snapshot-dir or --store-dir".into(),
+        ));
+    }
+    let has_escrow = flags.has("escrow-file");
+    let has_keyhex = flags.has("key-hex");
+    if has_escrow && has_keyhex {
+        return Err(medical_backup::BackupError::Setup(
+            "conflicting wrapping key sources: use --escrow-file or --key-hex, not both".into(),
+        ));
+    }
+
     let wrapping = resolve_wrapping_key(flags)?;
     let mut _staging_guard: Option<TempDirOnDrop> = None;
     let dir = if let Some(store) = flags.get("store-dir") {
@@ -457,40 +998,37 @@ async fn cmd_restore(flags: &Flags) -> CmdResult {
         PathBuf::from(flags.req("snapshot-dir")?)
     };
     let dest = flags.req("dest")?;
-    // R6: install the recovered DB key so the restored database actually
-    // opens on this machine. Refuse to clobber a differing live key
-    // unless --force (which locks out the CURRENT database).
-    let mode = if flags.has("force") {
-        snapshot::KeyInstall::Overwrite
-    } else {
-        snapshot::KeyInstall::IfAbsentOrEqual
-    };
-    // --force doubles as the non-empty-destination override: restoring
-    // into a used dir mixes old snapshot data with newer files.
-    let report =
-        snapshot::restore_snapshot(&dir, &wrapping, Path::new(&dest), mode, flags.has("force"))?;
+    // D1/D5/D6: ALL restore paths use the FamilyTransition coordinator
+    // (library `restore_flow`) for safe, journaled placement, late-writer
+    // detection, conditional rollback, and key commitment (D1–D7). Even
+    // Skip+no-replace benefits from staged verification (before
+    // placement), parking, and rollback. The coordinator's key step
+    // (commit_keys) is skipped when Skip.
+    #[cfg(all(unix, feature = "synthetic-native"))]
+    let resolver = medical_backup::synthetic_native::live_dir;
+    #[cfg(not(all(unix, feature = "synthetic-native")))]
+    let resolver = medical_backup::restore_flow::default_live_dir_check;
+    let summary = medical_backup::restore_flow::restore_with_transition(
+        &dir,
+        &wrapping,
+        Path::new(&dest),
+        key_mode,
+        replace_dest,
+        &resolver,
+    )
+    .await?;
+    // Success output only AFTER final verification passed.
     println!(
-        "restored {} → {} ({} files, db key recovered: {})",
-        report.snapshot_id, dest, report.files_restored, report.db_key_recovered
-    );
-    if report.key_install == snapshot::KeyInstallOutcome::RefusedExistingKeyDiffers {
-        eprintln!(
-            "REFUSED: this machine's keychain already holds a DIFFERENT database key.\n\
-             The snapshot files are restored, but its key was NOT installed —\n\
-             installing it would lock you out of your CURRENT database.\n\
-             Re-run with --force only if you intend to replace the current key."
-        );
-        return Err(medical_backup::BackupError::Verification(
-            "key install refused: existing keychain key differs".into(),
-        ));
-    }
-    println!(
-        "db key: {:?} — the restored database will open on this machine",
-        report.key_install
+        "restored {} → {} ({} files, db key recovered: {}, remapped {} bindings)",
+        summary.snapshot_id,
+        dest,
+        summary.files_restored,
+        summary.db_key_recovered,
+        summary.remapped,
     );
     println!(
-        "verify with: ferriscribe-backup drill --snapshot-dir {}",
-        dir.display()
+        "restored tree verified (qualification: {})",
+        summary.qualification
     );
     Ok(())
 }
@@ -602,11 +1140,26 @@ fn cmd_install_schedule(flags: &Flags) -> CmdResult {
             .get("recordings-dir")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                // Same config-aware default as `backup`/`backup-and-push`: the
-                // schedule is the PRIMARY backup path — baking the fallback
-                // path here would silently back up the wrong directory every
-                // night on installs with a custom storage_path.
-                resolve_recordings_dir(&data_dir.join("medical.db"), &data_dir)
+                // Same truthful resolution as `backup`/`backup-and-push`
+                // (the schedule is the PRIMARY backup path — baking a
+                // fallback path here would silently back up the wrong
+                // directory every night on installs with a custom
+                // storage_path). At INSTALL time the source must already
+                // resolve; an unresolved source refuses the install
+                // rather than scheduling a wrong-directory backup.
+                match resolve_recordings_dir_truthful(
+                    &default_data_dir().join("medical.db"),
+                    &default_data_dir(),
+                ) {
+                    Ok(ResolvedSource::Configured(p)) | Ok(ResolvedSource::Default(p)) => p,
+                    Err(e) => {
+                        eprintln!(
+                            "error: cannot resolve the recordings source for the schedule: {e}\n\
+                             pass --recordings-dir explicitly or install on the machine holding the source"
+                        );
+                        std::process::exit(1);
+                    }
+                }
             }),
         log_dir: data_dir.join("logs"),
     };
@@ -627,4 +1180,402 @@ fn cmd_uninstall_schedule() -> CmdResult {
     schedule::uninstall()?;
     println!("removed launchd agent ({})", schedule::LAUNCHD_LABEL);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use medical_security::keychain::{
+        TestProvider, get_db_key, serial_test_lock, with_test_provider,
+    };
+
+    // ── Stage02 B1a: truthful read-only source resolution. All keychain
+    // access goes through the synthetic provider under medical-security's
+    // cross-crate serialization lock.
+
+    #[test]
+    fn resolver_missing_db_is_typed_error_and_creates_nothing() {
+        let _guard = serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let db_path = data.join("medical.db");
+
+        let result = with_test_provider(TestProvider::empty(), || {
+            let r = resolve_recordings_dir_truthful(&db_path, &data);
+            // No key was minted by resolution.
+            assert_eq!(
+                get_db_key().expect("keychain read"),
+                None,
+                "the resolver must never mint a keychain entry"
+            );
+            r
+        });
+
+        assert!(
+            matches!(result, Err(SourceError::DbMissing(_))),
+            "a missing clinical DB must be a typed error, not a default-tree fallback: {result:?}"
+        );
+        assert!(!data.exists(), "not even the data dir may be created");
+    }
+
+    #[test]
+    fn resolver_encrypted_db_without_key_never_falls_back_or_mints() {
+        let _guard = serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let db_path = data.join("medical.db");
+        let key = [0x5Eu8; 32];
+        std::fs::create_dir(&data).unwrap();
+        drop(medical_db::Database::open(&db_path, Some(key)).expect("encrypted fixture db"));
+
+        // Keychain WITHOUT the key: typed refusal — no fallback to the
+        // default tree, no minting, no DB modification.
+        let before = std::fs::read(&db_path).unwrap();
+        let result = with_test_provider(TestProvider::empty(), || {
+            let r = resolve_recordings_dir_truthful(&db_path, &data);
+            assert_eq!(
+                get_db_key().expect("keychain read"),
+                None,
+                "the resolver must never mint a keychain entry for an encrypted DB"
+            );
+            r
+        });
+        assert!(
+            matches!(result, Err(SourceError::KeyUnavailable)),
+            "an encrypted DB with no available key must be a typed refusal: {result:?}"
+        );
+        let after = std::fs::read(&db_path).unwrap();
+        assert_eq!(before, after, "the resolver must not modify the DB file");
+        assert!(
+            !data.join("recordings").exists(),
+            "no default source directory may be conjured"
+        );
+    }
+
+    #[test]
+    fn resolver_wrong_key_is_typed_rejection_not_fallback() {
+        let _guard = serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let db_path = data.join("medical.db");
+        std::fs::create_dir(&data).unwrap();
+        drop(
+            medical_db::Database::open(&db_path, Some([0x5Eu8; 32])).expect("encrypted fixture db"),
+        );
+        let result = with_test_provider(TestProvider::fixed_db_key([0x99u8; 32]), || {
+            resolve_recordings_dir_truthful(&db_path, &data)
+        });
+        assert!(
+            matches!(result, Err(SourceError::KeyRejected(_))),
+            "a wrong key must be a typed rejection, never a default fallback: {result:?}"
+        );
+    }
+
+    #[test]
+    fn resolver_reads_configured_source_readonly() {
+        let _guard = serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let db_path = data.join("medical.db");
+        let custom = dir.path().join("custom-recordings");
+        let key = [0x5Fu8; 32];
+        std::fs::create_dir(&data).unwrap();
+        {
+            let db = medical_db::Database::open(&db_path, Some(key)).expect("fixture db");
+            let conn = db.conn().expect("fixture conn");
+            let mut cfg =
+                medical_db::settings::SettingsRepo::load_config(&conn).expect("load config");
+            cfg.storage_path = Some(custom.to_string_lossy().to_string());
+            medical_db::settings::SettingsRepo::save_config(&conn, &cfg).expect("save config");
+        }
+
+        let before = std::fs::read(&db_path).unwrap();
+        let resolved = with_test_provider(TestProvider::fixed_db_key([0x5Fu8; 32]), || {
+            resolve_recordings_dir_truthful(&db_path, &data)
+        });
+        assert_eq!(
+            resolved.expect("valid configured source resolves"),
+            ResolvedSource::Configured(custom.clone()),
+            "configured storage_path must win"
+        );
+        assert!(
+            !custom.exists(),
+            "the configured dir must not be created either"
+        );
+        let after = std::fs::read(&db_path).unwrap();
+        assert_eq!(before, after, "read-only resolution must not modify the DB");
+    }
+
+    #[test]
+    fn resolver_valid_config_without_storage_path_selects_documented_default() {
+        let _guard = serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let db_path = data.join("medical.db");
+        std::fs::create_dir(&data).unwrap();
+        drop(medical_db::Database::open(&db_path, Some([0x61u8; 32])).expect("fixture db"));
+        let resolved = with_test_provider(TestProvider::fixed_db_key([0x61u8; 32]), || {
+            resolve_recordings_dir_truthful(&db_path, &data)
+        });
+        // "No configured path on a valid readable config can select
+        // documented default" — and DOES here.
+        assert_eq!(
+            resolved.expect("valid default resolves"),
+            ResolvedSource::Default(data.join("recordings"))
+        );
+    }
+
+    /// Active app owner: the sidecar DEFERS before any key lookup —
+    /// zero keychain reads or writes happen on the refusal path.
+    #[test]
+    fn active_owner_defers_sidecar_with_zero_key_access_then_closed_app_retry_works() {
+        let _guard = serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let _app = medical_db::ownership::try_acquire_exclusive(
+            &data,
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("app owner lease");
+
+        let outcome = with_test_provider(TestProvider::empty(), || {
+            let r = acquire_source_role(&data);
+            // Zero key reads/writes: the provider still holds nothing.
+            assert_eq!(
+                get_db_key().expect("keychain read"),
+                None,
+                "an active-owner refusal must perform zero keychain access"
+            );
+            r
+        });
+        let err = outcome.expect_err("sidecar must defer under an active app owner");
+        assert!(
+            err.to_string().contains("the backup sidecar defers"),
+            "the refusal must be the typed deferral: {err}"
+        );
+
+        // The app closes: the next attempt acquires the reader role.
+        drop(_app);
+        let _reader = acquire_source_role(&data).expect("closed-app retry acquires source role");
+    }
+
+    /// G1 evidence standard (Stage03 brief / R1 CR-1): zero secret
+    /// accesses on the deferral path must be proven with a COUNTING
+    /// SENTINEL — a `None` key value from an EMPTY provider is not
+    /// evidence (any number of reads against an empty keychain still
+    /// yields `None`). This wrapper delegates to a NON-empty provider
+    /// (a real key IS available, so a read would observably return it)
+    /// and counts every provider read/write/delete.
+    struct CountingSentinelProvider {
+        inner: TestProvider,
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        deletes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl medical_security::keychain::SecretProvider for CountingSentinelProvider {
+        fn get_secret(
+            &self,
+            account: &str,
+        ) -> medical_security::keychain::KeychainResult<Option<[u8; 32]>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_secret(account)
+        }
+
+        fn set_secret(
+            &self,
+            account: &str,
+            key: [u8; 32],
+        ) -> medical_security::keychain::KeychainResult<()> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.set_secret(account, key)
+        }
+
+        fn delete_secret(&self, account: &str) -> medical_security::keychain::KeychainResult<()> {
+            self.deletes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.delete_secret(account)
+        }
+    }
+
+    // G1 (R1 CR-1): the active-owner deferral path performs ZERO
+    // provider reads, writes and deletes — proven by counters around a
+    // non-empty provider, with a wiring control showing a genuine read
+    // IS counted.
+    #[test]
+    fn active_owner_deferral_makes_zero_provider_accesses_proven_by_counting_sentinel() {
+        let _guard = serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let _app = medical_db::ownership::try_acquire_exclusive(
+            &data,
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("app owner lease");
+
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let deletes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = CountingSentinelProvider {
+            // NON-empty: the DB key exists, so any access on the
+            // deferral path would be counted AND would return a value.
+            inner: TestProvider::fixed_db_key([0x77u8; 32]),
+            reads: reads.clone(),
+            writes: writes.clone(),
+            deletes: deletes.clone(),
+        };
+
+        let err = with_test_provider(provider, || acquire_source_role(&data))
+            .expect_err("sidecar must defer under an active app owner");
+        assert!(
+            err.to_string().contains("the backup sidecar defers"),
+            "the refusal must be the typed deferral: {err}"
+        );
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "deferral path performed ZERO provider reads"
+        );
+        assert_eq!(
+            writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "deferral path performed ZERO provider writes"
+        );
+        assert_eq!(
+            deletes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "deferral path performed ZERO provider deletes"
+        );
+
+        // Wiring control: the sentinel counts a GENUINE read — a real
+        // key lookup increments the counter and returns the key, so the
+        // zeros above mean "no access", not "counter not wired".
+        let ctl_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctl = CountingSentinelProvider {
+            inner: TestProvider::fixed_db_key([0x77u8; 32]),
+            reads: ctl_reads.clone(),
+            writes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            deletes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let got = with_test_provider(ctl, || get_db_key().expect("keychain read"));
+        assert_eq!(got, Some([0x77u8; 32]));
+        assert_eq!(
+            ctl_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "control: a genuine read is counted by the sentinel"
+        );
+    }
+
+    // ── D5/D6 strict restore grammar tests ──────────────────────────
+
+    #[test]
+    fn strict_grammar_unknown_flag_is_rejected() {
+        let err =
+            parse_restore_flags(&["--snapshot-dir".into(), "/tmp/x".into(), "--unknown".into()])
+                .expect_err("unknown flag must be rejected");
+        assert!(err.to_string().contains("unknown flag '--unknown'"));
+    }
+
+    #[test]
+    fn strict_grammar_duplicate_flag_is_rejected() {
+        let err = parse_restore_flags(&[
+            "--snapshot-dir".into(),
+            "/tmp/x".into(),
+            "--snapshot-dir".into(),
+            "/tmp/y".into(),
+        ])
+        .expect_err("duplicate flag must be rejected");
+        assert!(err.to_string().contains("duplicate flag '--snapshot-dir'"));
+    }
+
+    #[test]
+    fn strict_grammar_missing_value_is_rejected() {
+        let err = parse_restore_flags(&["--snapshot-dir".into()])
+            .expect_err("missing value must be rejected");
+        assert!(err.to_string().contains("requires a value argument"));
+    }
+
+    #[test]
+    fn strict_grammar_value_on_boolean_flag_is_rejected() {
+        let err = parse_restore_flags(&["--replace-destination".into(), "yes".into()])
+            .expect_err("value on boolean flag must be rejected");
+        assert!(err.to_string().contains("does not take a value"));
+    }
+
+    #[test]
+    fn strict_grammar_equals_form_is_rejected() {
+        let err = parse_restore_flags(&["--dest=/tmp/out".into()])
+            .expect_err("equals form must be rejected");
+        assert!(err.to_string().contains("invalid flag format"));
+    }
+
+    #[test]
+    fn strict_grammar_positional_arg_is_rejected() {
+        let err = parse_restore_flags(&["--snapshot-dir".into(), "/tmp/x".into(), "extra".into()])
+            .expect_err("positional arg must be rejected");
+        assert!(err.to_string().contains("unexpected positional argument"));
+    }
+
+    #[test]
+    fn strict_grammar_valid_flags_parse_ok() {
+        let flags = parse_restore_flags(&[
+            "--snapshot-dir".into(),
+            "/tmp/x".into(),
+            "--dest".into(),
+            "/tmp/y".into(),
+            "--replace-destination".into(),
+            "--install-live-key".into(),
+            "if-absent-or-equal".into(),
+        ])
+        .expect("valid flags must parse");
+        assert_eq!(flags.get("snapshot-dir"), Some("/tmp/x"));
+        assert_eq!(flags.get("dest"), Some("/tmp/y"));
+        assert!(flags.has("replace-destination"));
+        assert_eq!(flags.get("install-live-key"), Some("if-absent-or-equal"));
+    }
+
+    #[test]
+    fn strict_grammar_minimal_valid_restore() {
+        let flags = parse_restore_flags(&[
+            "--snapshot-dir".into(),
+            "/tmp/x".into(),
+            "--dest".into(),
+            "/tmp/y".into(),
+        ])
+        .expect("minimal valid flags must parse");
+        assert_eq!(flags.get("snapshot-dir"), Some("/tmp/x"));
+        assert_eq!(flags.get("dest"), Some("/tmp/y"));
+    }
+
+    /// Q6/D5: legacy `--force` is refused with the ACTIONABLE pre-mutation
+    /// error naming BOTH independent replacements, before any key lookup,
+    /// assembly, or destination write. Corrected forms parse (see
+    /// strict_grammar_valid_flags_parse_ok) and restore end-to-end (q5/q7/q10).
+    #[test]
+    fn q6_legacy_force_is_actionable_pre_mutation_error() {
+        let err = parse_restore_flags(&[
+            "--snapshot-dir".into(),
+            "/tmp/x".into(),
+            "--dest".into(),
+            "/tmp/y".into(),
+            "--force".into(),
+        ])
+        .expect_err("legacy --force must be refused before any lookup/assembly/write");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--force has been replaced"),
+            "actionable replacement message: {msg}"
+        );
+        assert!(
+            msg.contains("--replace-destination"),
+            "names the destination option: {msg}"
+        );
+        assert!(
+            msg.contains("--install-live-key"),
+            "names the live-key option: {msg}"
+        );
+    }
 }

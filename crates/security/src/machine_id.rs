@@ -42,7 +42,13 @@ use crate::SecurityResult;
 /// the `USER`/`HOME` environment variables to be unset *and* the platform
 /// identifier to be unreadable.
 pub fn get_machine_id() -> SecurityResult<String> {
-    let raw = raw_machine_id()?;
+    let raw = if cfg!(feature = "synthetic-native") {
+        // Compile-time-only synthetic identity: never invoke ioreg/registry
+        // or consult a live machine-id fallback in native qualification.
+        "FERRISCRIBE-STAGE19-SYNTHETIC-MACHINE".to_string()
+    } else {
+        raw_machine_id()?
+    };
     Ok(sha256_hex(raw.as_bytes()))
 }
 

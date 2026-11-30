@@ -50,7 +50,7 @@ use axum::routing::{get, post, put};
 use medical_db::Database;
 use medical_sharing::token_store::TokenStore;
 use std::path::PathBuf;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tracing::{info, warn};
 
 pub(super) mod audio;
@@ -69,6 +69,7 @@ mod route_tests;
 /// tokens and read/write data.
 pub(super) struct ApiState<R: tauri::Runtime> {
     pub(super) db: Arc<Database>,
+    pub(super) edit_coordinator: Arc<crate::edit_coordinator::EditCoordinator>,
     pub(super) tokens: Arc<TokenStore>,
     /// Broadcasts `()` whenever condition chips change on the server so SSE
     /// subscribers can push realtime notifications to their clients.
@@ -112,6 +113,7 @@ impl<R: tauri::Runtime> Clone for ApiState<R> {
     fn clone(&self) -> Self {
         Self {
             db: Arc::clone(&self.db),
+            edit_coordinator: Arc::clone(&self.edit_coordinator),
             tokens: Arc::clone(&self.tokens),
             chips_changed_tx: self.chips_changed_tx.clone(),
             dict_changed_tx: self.dict_changed_tx.clone(),
@@ -156,8 +158,17 @@ pub async fn spawn(
     let (dict_changed_tx, _) = tokio::sync::broadcast::channel::<()>(16);
     let (content_changed_tx, _) = tokio::sync::broadcast::channel::<String>(32);
     let jobs = Arc::new(mobile::JobRegistry::new());
+    let edit_coordinator = app_handle
+        .try_state::<crate::state::AppState>()
+        .map(|state| Arc::clone(&state.edit_coordinator))
+        .ok_or_else(|| {
+            medical_core::error::AppError::Other(
+                "mobile API requires the application edit coordinator".into(),
+            )
+        })?;
     let state = ApiState {
         db,
+        edit_coordinator,
         tokens,
         chips_changed_tx,
         dict_changed_tx,
@@ -201,6 +212,46 @@ pub async fn spawn(
         }),
         detach,
     })
+}
+
+#[cfg(feature = "synthetic-native")]
+pub(crate) fn stage19_router(app_handle: AppHandle) -> Result<(Router, String), String> {
+    let app_state = app_handle.state::<crate::state::AppState>();
+    let runtime = rust_medical_assistant_lib::synthetic_native::launch::get();
+    if runtime.config.case_id != "mobile_put_frontier"
+        || app_state.data_dir != runtime.admission.owned_root.join("data")
+    {
+        return Err("STAGE19_MOBILE_ROUTER_SCOPE".into());
+    }
+    let tokens = Arc::new(
+        TokenStore::open(
+            runtime.admission.owned_root.join("mobile-tokens.db"),
+            &[37; 32],
+        )
+        .map_err(|_| "STAGE19_MOBILE_TOKEN_STORE")?,
+    );
+    let token = tokens
+        .issue("synthetic-stage19")
+        .map_err(|_| "STAGE19_MOBILE_TOKEN_ISSUE")?
+        .token;
+    let state = ApiState {
+        db: Arc::clone(&app_state.db),
+        edit_coordinator: Arc::clone(&app_state.edit_coordinator),
+        tokens,
+        chips_changed_tx: tokio::sync::broadcast::channel(16).0,
+        dict_changed_tx: tokio::sync::broadcast::channel(16).0,
+        content_changed_tx: tokio::sync::broadcast::channel(32).0,
+        data_dir: app_state.data_dir.clone(),
+        app_handle: app_handle.clone(),
+        merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+        fail_limiter: Arc::new(std::sync::Mutex::new(
+            medical_security::rate_limiter::RateLimiter::new(5),
+        )),
+        jobs: Arc::new(mobile::JobRegistry::new()),
+    };
+    // No fake routes/generation server: only the exact production router.
+    // The caller binds the single admitted loopback port, never 0.0.0.0.
+    Ok((build_router(state), token))
 }
 
 /// Assemble the full vocab/templates/dictionary/chips/content router.

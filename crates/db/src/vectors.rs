@@ -327,7 +327,7 @@ impl VectorsRepo {
     /// purge this was the deterministic "Couldn't purge Trash: unexpected
     /// error" failure. Before deleting, rebuild ONLY the missing entries
     /// from the authoritative rows (same guarded re-index discipline the
-    /// recordings side uses — see `RecordingsRepo::purge_soft_deleted_impl`
+    /// recordings side uses — see `RecordingsRepo::purge_soft_deleted_core`
     /// and `restore_row_within_tx`'s membership probe; the `_docsize` shadow
     /// table is the membership oracle). Any error still propagates: this
     /// repair rebuilds a derived index, it never weakens failure semantics,

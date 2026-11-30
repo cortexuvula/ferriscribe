@@ -2,6 +2,9 @@
 import { render, screen, cleanup } from '@testing-library/svelte';
 import { fireEvent } from '@testing-library/dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readySyntheticEditor, RECORDING_ID } from './testFixtures/editTransport';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import type { Recording } from './types';
 
 // ── Mocks ──────────────────────────────────────────────────────────────────
@@ -128,7 +131,7 @@ function makeRecording(
   overrides: Partial<Recording> & { metadata?: Recording['metadata'] } = {},
 ): Recording {
   return {
-    id: 'rec-1',
+    id: RECORDING_ID,
     filename: 'test.wav',
     transcript: 'Synthetic transcript content for testing.',
     soap_note: null,
@@ -152,9 +155,20 @@ function makeRecording(
 
 // ── Tests ──────────────────────────────────────────────────────────────────
 
+describe('Stage16 initial wiring readiness', () => {
+  afterEach(() => cleanup());
+  it('disables transcript admission before participant/session/identity readiness', async () => {
+    mockSelectedRecording = makeRecording({ metadata: { diarization_outcome: 'off' } });
+    const EditorTab = (await import('./pages/EditorTab.svelte')).default;
+    render(EditorTab, { tabId: 'transcript' });
+    expect((screen.getByText('Edit') as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
 describe('EditorTab — diarizationOutcome pass-through (Codie gate)', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    await readySyntheticEditor(invoke as ReturnType<typeof vi.fn>, listen as ReturnType<typeof vi.fn>);
     mockSelectedRecording = null;
   });
 
@@ -508,8 +522,9 @@ describe('EditorTab — diarizationOutcome pass-through (Codie gate)', () => {
 // (marker-aware) rather than the stale segment words.
 
 describe('EditorTab — saved transcript edit beats stale segments (contract line C)', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    await readySyntheticEditor(invoke as ReturnType<typeof vi.fn>, listen as ReturnType<typeof vi.fn>);
     mockSelectedRecording = null;
   });
   afterEach(() => {
@@ -623,9 +638,9 @@ describe('EditorTab — saved transcript edit beats stale segments (contract lin
 
     // The debounced save fires with the transcript field and new value.
     await new Promise((r) => setTimeout(r, 1300));
-    const calls = invoke.mock.calls.filter((c) => c[0] === 'save_recording_field');
+    const calls = invoke.mock.calls.filter((c) => c[0] === 'register_edit_operation');
     expect(calls.length).toBeGreaterThanOrEqual(1);
-    const last = calls[calls.length - 1]![1] as { field: string; value: string };
+    const last = (calls[calls.length - 1]![1] as { payload: { field: string; value: string } }).payload;
     expect(last.field).toBe('transcript');
     expect(last.value).toBe('Hand-corrected paragraph.');
   });

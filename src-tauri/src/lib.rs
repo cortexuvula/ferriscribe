@@ -34,10 +34,22 @@
 //! See `state::AppState` for the managed state type and the `commands`
 //! module for the full command inventory.
 
+#[cfg(feature = "synthetic-native")]
+pub mod synthetic_native;
+// state.rs is also source-included by standalone synthetic regression
+// crates. Resolve the admitted root through this library in both contexts.
+#[cfg(feature = "synthetic-native")]
+extern crate self as rust_medical_assistant_lib;
+#[cfg(feature = "synthetic-native")]
+use stage19_single_instance as tauri_plugin_single_instance;
+mod cleanup_drain;
 mod commands;
 mod conditions_remote;
 mod content_remote;
 pub mod corpus_export;
+mod edit_coordinator;
+#[cfg(test)]
+mod edit_coordinator_e1b_tests;
 mod job_stages;
 mod screen_capture;
 mod sharing_vocab_api;
@@ -85,6 +97,9 @@ pub(crate) static LOG_GUARD: std::sync::Mutex<Option<WorkerGuard>> = std::sync::
 /// - macOS:   `~/Library/Application Support/rust-medical-assistant/logs/`
 /// - Linux:   `~/.local/share/rust-medical-assistant/logs/`
 pub(crate) fn log_dir() -> PathBuf {
+    #[cfg(feature = "synthetic-native")]
+    let dir = synthetic_native::launch::data_dir().join("logs");
+    #[cfg(not(feature = "synthetic-native"))]
     let dir = dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("rust-medical-assistant")
@@ -213,11 +228,59 @@ pub fn run() {
     // no UI and no recovery path for the user.
     let fatal_error_state = Arc::new(crate::state::FatalErrorState::default());
 
-    let init_result = AppState::initialize();
+    // ── Data-directory ownership (A/DB07, DB-safety plan 2026-11-05) ─────
+    //
+    // Acquire the EXCLUSIVE data-directory lease BEFORE any keychain
+    // access, `AppState::initialize`, migration, or sweep. Previously
+    // `initialize()` ran before the Tauri single-instance plugin, so a
+    // second launch performed key creation/migration/sweeps against the
+    // live clinical store in the window before the plugin exited it.
+    //
+    // On AlreadyHeld we deliberately do NOT initialize AppState and fall
+    // through to the Builder below: if the holder is the running primary,
+    // the single-instance plugin (registered later on the builder) sees
+    // it, forwards our argv/window (preserving second-instance
+    // delegation), and exits this process cleanly. If the holder is a
+    // maintenance process with no primary running, the socket is free and
+    // the app boots into the recovery dialog explaining the situation.
+    //
+    // The OCR delegate shell (`delegate_capture_ocr`) never reaches this
+    // code: it takes no lease and never initializes AppState, so it
+    // cannot steal or destroy the real owner's lease.
+    let data_dir = crate::state::canonical_data_dir();
+    let ownership = medical_db::ownership::try_acquire_exclusive(
+        &data_dir,
+        medical_db::ownership::LeaseMode::AppOwner,
+    );
+    let init_result = match ownership {
+        Ok(lease) => {
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::launch::acquired_owner();
+            AppState::initialize(lease)
+        }
+        Err(medical_db::ownership::OwnershipError::AlreadyHeld) => {
+            tracing::warn!(
+                data_dir = %data_dir.display(),
+                "another FerriScribe process owns the data directory; skipping initialization"
+            );
+            Err(InitError::EncryptionUnavailable {
+                reason: "another FerriScribe process (or an exclusive maintenance operation) \
+                         already owns this FerriScribe data directory. If FerriScribe is \
+                         already running, this window will hand over to it; otherwise wait \
+                         for the running operation to finish and launch again."
+                    .into(),
+            })
+        }
+        Err(e) => Err(InitError::Other(
+            format!("cannot acquire data-directory ownership: {e}").into(),
+        )),
+    };
     let mut builder = tauri::Builder::default();
     let mut app_state_managed = false;
     match init_result {
         Ok(state) => {
+            #[cfg(feature = "synthetic-native")]
+            let state = synthetic_native::edits::configure_state(state);
             builder = builder.manage(state);
             app_state_managed = true;
             // Positive readiness signal for the Release workflow's boot
@@ -255,6 +318,11 @@ pub fn run() {
     // always callable, even in the recovery or fatal-error boot branches.
     builder = builder.manage(recovery_state);
     builder = builder.manage(fatal_error_state);
+    #[cfg(feature = "synthetic-native")]
+    if synthetic_native::ownership::record_startup(app_state_managed, false).is_err() {
+        eprintln!("STAGE19_STARTUP_REPORT_REFUSED");
+        std::process::exit(4);
+    }
     // One-shot channel connecting the screen-region overlay window's submit
     // invoke back to the awaiting capture future (X11/Windows path).
     builder = builder.manage(screen_capture::OverlaySelection::default());
@@ -335,9 +403,20 @@ pub fn run() {
                         api.prevent_close();
                         let handle = close_handle.clone();
                         let window = close_window.clone();
-                        tauri::async_runtime::spawn(async move {
+                        #[cfg(feature = "synthetic-native")]
+                        synthetic_native::shutdown::event(
+                            Some(synthetic_native::shutdown::Surface::Close),
+                            synthetic_native::shutdown::Phase::Entry,
+                            None,
+                        );
+                        let _shutdown_task = tauri::async_runtime::spawn(async move {
                             crate::commands::quit::on_close_requested(&handle, &window).await;
                         });
+                        #[cfg(feature = "synthetic-native")]
+                        synthetic_native::shutdown::track(
+                            synthetic_native::shutdown::Surface::Close,
+                            _shutdown_task.inner().abort_handle(),
+                        );
                     }
                 });
             }
@@ -418,6 +497,23 @@ pub fn run() {
     // included — their quits skip the settle and exit through the
     // guard). Dock-icon Quit / logout still bypass the handler and get
     // only the phase-1 crash fix; see the quit module docs.
+    #[cfg(feature = "synthetic-native")]
+    {
+        builder = builder.on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && payload.event() == tauri::webview::PageLoadEvent::Finished
+            {
+                match synthetic_native::launch::driver_script() {
+                    Ok(script) => {
+                        if webview.eval(script).is_err() {
+                            tracing::error!("STAGE19_DRIVER_EVAL_REFUSED");
+                        }
+                    }
+                    Err(_) => tracing::error!("STAGE19_DRIVER_BINDING_REFUSED"),
+                }
+            }
+        });
+    }
     builder = builder
         .menu(crate::commands::quit::build_app_menu)
         .on_menu_event(|app, event| {
@@ -426,6 +522,12 @@ pub fn run() {
             // register a second listener and double-fire clicks).
             match event.id().as_ref() {
                 crate::commands::quit::QUIT_ITEM_ID => {
+                    #[cfg(feature = "synthetic-native")]
+                    synthetic_native::shutdown::event(
+                        Some(synthetic_native::shutdown::Surface::Menu),
+                        synthetic_native::shutdown::Phase::Entry,
+                        None,
+                    );
                     crate::commands::quit::on_quit_requested(app);
                 }
                 // Re-surface the main window (same pattern as the
@@ -460,9 +562,25 @@ pub fn run() {
     // delegates the region capture into this running app (see main.rs);
     // any other second launch just re-surfaces the window.
     builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        #[cfg(feature = "synthetic-native")]
+        {
+            // The REAL pinned transport has delivered argv. Observe delegation
+            // without initiating OS screenshot capture or inference.
+            if synthetic_native::ownership::record_delegation(
+                app,
+                crate::commands::screenshot_ocr::wants_capture_ocr(&argv),
+            )
+            .is_err()
+            {
+                tracing::error!("STAGE19_DELEGATION_OBSERVATION_REFUSED");
+            }
+        }
         if crate::commands::screenshot_ocr::wants_capture_ocr(&argv) {
-            tracing::debug!("second instance requested an OCR capture");
-            crate::commands::screenshot_ocr::trigger_capture(app);
+            #[cfg(not(feature = "synthetic-native"))]
+            {
+                tracing::debug!("second instance requested an OCR capture");
+                crate::commands::screenshot_ocr::trigger_capture(app);
+            }
         } else {
             use tauri::Manager;
             if let Some(window) = app.get_webview_window("main") {
@@ -472,12 +590,12 @@ pub fn run() {
         }
     }));
 
-    builder
+    let builder = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_clipboard_manager::init());
+    register_updater(builder)
         .plugin(tauri_plugin_process::init())
         .plugin(
             // Screenshot-OCR global hotkey. The handler dispatches on Pressed
@@ -492,6 +610,82 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::probe::stage19_observe,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::probe::stage19_finish_bootstrap,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::ownership::stage19_owner_observe,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::descriptors::stage19_descriptor_controls,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::recovery::stage19_recovery_plan,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::recovery::stage19_recovery_refusal,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::recovery::stage19_release_busy,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::recovery::stage19_recovery_complete,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::mobile::stage19_mobile_start_request,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::mobile::stage19_mobile_release_request,
+            #[cfg(feature = "synthetic-native")]
+            commands::generation::stage19::stage19_capture_producer,
+            #[cfg(feature = "synthetic-native")]
+            commands::generation::stage19::stage19_finish_producer,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::stage19_prepare_required_audio,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::stage19_capture_backup,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::stage19_arm_purge,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::stage19_inspect_purge_commit,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::stage19_release_purge,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::stage19_restore_and_readback,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::stage19_failed_target,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::stage19_backup_phase,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::failure::stage19_native_failure,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::qualification::stage19_coverage_controls,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::qualification::stage19_prepare_sidecar,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::qualification::stage19_sidecar_readback,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::backup::qualification::stage19_sidecar_ready,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::edits::stage19_arm_edit,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::edits::stage19_edit_entered,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::edits::stage19_release_edit,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::fixtures::stage19_seed_editor,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::fixtures::stage19_read_editor,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::shutdown::stage19_shutdown_state,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::shutdown::stage19_cancel_shutdown,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::shutdown::stage19_request_shutdown,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::shutdown::stage19_previous_restart,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::shutdown::stage19_replacement_release_ready,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::shutdown::stage19_dismiss_refusal,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::journey::stage19_driver_checkpoint,
+            #[cfg(feature = "synthetic-native")]
+            synthetic_native::journey::stage19_set_edit_failure,
             commands::recordings::list_recordings,
             commands::recordings::get_recording,
             commands::recordings::search_recordings,
@@ -513,6 +707,21 @@ pub fn run() {
             commands::recordings::purge_trash_now,
             commands::recordings::import_audio_file,
             commands::recordings_edit::save_recording_field,
+            commands::edit_operations::begin_edit_session,
+            commands::edit_operations::ready_edit_frontier,
+            commands::edit_operations::acknowledge_edit_frontier,
+            commands::edit_operations::get_edit_content_identities,
+            commands::edit_operations::register_edit_operation,
+            commands::edit_operations::save_edit_operation,
+            commands::edit_operations::acknowledge_edit_operation,
+            commands::edit_operations::get_edit_operation_status,
+            commands::edit_operations::retire_edit_session,
+            commands::generated_drafts::list_generated_drafts,
+            commands::generated_drafts::get_generated_draft,
+            commands::generated_drafts::apply_generated_draft,
+            commands::generated_drafts::dismiss_generated_draft,
+            commands::generated_drafts::retry_preserve_generated_draft,
+            commands::generated_drafts::ack_producer_publish_rendezvous,
             commands::settings::get_settings,
             commands::settings::save_settings,
             commands::settings::set_onboarding_started,
@@ -536,6 +745,7 @@ pub fn run() {
             commands::backup::backup_run_now,
             commands::backup::backup_test_destination,
             commands::backup::backup_test_agent,
+            commands::backup::backup_configure_agent,
             commands::providers::reinit_providers,
             commands::providers::test_lmstudio_connection,
             commands::providers::test_stt_remote_connection,
@@ -652,12 +862,78 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
+// Keep the updater registration shared with the inert builder regression.
+fn register_updater<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    // Synthetic Context intentionally has no production key or endpoints.
+    // Do not initialize a config-requiring updater in that compile-time path.
+    #[cfg(not(feature = "synthetic-native"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
+}
+
+#[cfg(test)]
+mod stage19_builder_tests {
+    #[test]
+    fn stage19_builder_initializes_compiled_context_plugins_without_wry() {
+        // No run(), application setup, single-instance, OS clipboard or hotkeys.
+        // Exercise the real config-deserializing plugin seam with MockRuntime.
+        let builder = tauri::test::mock_builder().plugin(tauri_plugin_deep_link::init());
+        let result = super::register_updater(builder).build(super::app_context_for_runtime());
+        assert!(
+            result.is_ok(),
+            "STAGE19_BUILDER_COMPILED_PLUGIN_INIT_REQUIRED: {}",
+            result
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn stage19_builder_production_updater_config_remains_valid() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().plugins = serde_json::from_value(config["plugins"].clone()).unwrap();
+        let result = tauri::test::mock_builder()
+            .plugin(tauri_plugin_deep_link::init())
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context);
+        assert!(result.is_ok(), "STAGE19_PRODUCTION_UPDATER_CONFIG_REQUIRED");
+    }
+
+    #[test]
+    fn stage19_builder_updater_missing_config_is_a_real_initialization_failure() {
+        let context = tauri::test::mock_context(tauri::test::noop_assets());
+        let result = tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context);
+        let message = match result {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("missing config must fail"),
+        };
+        assert!(message.contains("updater") && message.contains("invalid type: null"));
+    }
+}
+
 /// Build the app [`tauri::Context`]. The `generate_context!` macro may be
 /// expanded exactly ONCE per crate on macOS (it embeds an Info.plist symbol
 /// with a fixed name), so both the main run and the capture delegate funnel
 /// through this helper.
 fn app_context() -> tauri::Context {
-    tauri::generate_context!()
+    app_context_for_runtime()
+}
+
+// Generate the identical Context for WRY or the inert MockRuntime regression.
+fn app_context_for_runtime<R: tauri::Runtime>() -> tauri::Context<R> {
+    #[cfg(feature = "synthetic-native")]
+    {
+        tauri::generate_context!("synthetic/tauri.conf.json")
+    }
+    #[cfg(not(feature = "synthetic-native"))]
+    {
+        tauri::generate_context!()
+    }
 }
 
 /// Handle a `--capture-ocr` launch when the full app is (maybe) already
@@ -820,6 +1096,11 @@ pub fn delegate_capture_ocr() -> ! {
             // real launch binds it directly (the plugin also self-heals off a
             // stale socket via ConnectionRefused, but don't leave one).
             tauri_plugin_single_instance::destroy(app.handle());
+            #[cfg(feature = "synthetic-native")]
+            if synthetic_native::ownership::record_startup(false, true).is_err() {
+                eprintln!("STAGE19_COLD_REPORT_REFUSED");
+                std::process::exit(4);
+            }
             crate::commands::screenshot_ocr::notify_desktop(
                 "FerriScribe OCR",
                 "FerriScribe is not running. Start FerriScribe first, then retry the capture.",

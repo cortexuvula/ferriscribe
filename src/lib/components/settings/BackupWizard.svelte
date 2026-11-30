@@ -4,6 +4,7 @@
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { settings } from '../../stores/settings.svelte';
   import {
+    configureBackupAgent,
     getBackupStatus,
     escrowInit,
     escrowVerify,
@@ -15,6 +16,7 @@
     testBackupDestination,
     type AgentProbe,
     type BackupJobEvent,
+    type BackupJobResult,
     type DestinationProbe,
   } from '../../api/backup';
 
@@ -43,6 +45,12 @@
   let agentToken = $state('');
   let agentTesting = $state(false);
   let agentProbe = $state<AgentProbe | null>(null);
+  // Stage07 B2b2: manual NONSECRET admin trust-export import, saved
+  // explicitly — independent of installing a schedule.
+  let trustExport = $state('');
+  let savingConfig = $state(false);
+  let saveError = $state<string | null>(null);
+  let savedConfig = $state<{ targetId: string; scope: string } | null>(null);
 
   let escrowDir = $state('');
   let escrowBusy = $state(false);
@@ -58,7 +66,55 @@
 
   let jobLines = $state<BackupJobEvent[]>([]);
   let jobRunning = $state(false);
-  let jobPassed = $state<boolean | null>(null);
+  // Stage07 B2b2: the structured run outcome — queued/verified/failed/
+  // skipped are DIFFERENT truths, never one boolean.
+  let jobResult = $state<BackupJobResult | null>(null);
+  let jobError = $state<string | null>(null);
+
+  // Stage09 P4: SAME-screen read-only `Refresh backup status` after a
+  // status-write failure — fenced against stale replies (monotonic
+  // sequence) and unmount. It shows the latest authoritative SAVED
+  // facts or an honest read error; it can NEVER clear the original
+  // status-write-failed warning, manufacture a repaired persistence or
+  // flip statusWriteFailed — only a NEW actual backup_run_now result
+  // without a status-write failure replaces the uncertain attempt
+  // (runFirstBackup overwrites jobResult wholesale).
+  let statusRefresh = $state<{ detail: string; fresh: boolean } | null>(null);
+  let refreshSeq = 0;
+  let statusRefreshing = $state(false);
+  let refreshError = $state<string | null>(null);
+  let wizardDisposed = false;
+
+  onMount(() => {
+    return () => {
+      // Cleanup after unmount: a delayed reply resolves into a disposed
+      // component and is dropped, not rendered.
+      wizardDisposed = true;
+    };
+  });
+
+  async function refreshBackupStatus() {
+    const seq = ++refreshSeq;
+    statusRefreshing = true;
+    refreshError = null;
+    try {
+      const s = await getBackupStatus();
+      if (wizardDisposed || seq !== refreshSeq) return; // stale/unmounted reply
+      const vp = s.verifiedRecoveryPoint;
+      statusRefresh = {
+        detail: vp
+          ? `verified point ${vp.snapshotId} (${vp.scope.toLowerCase()} scope, ${new Date(vp.verifiedAt).toLocaleString()})`
+          : 'no verified recovery point in the saved status',
+        fresh: vp ? s.retentionQualified === true : false,
+      };
+    } catch (e) {
+      if (wizardDisposed || seq !== refreshSeq) return;
+      statusRefresh = null;
+      refreshError = e instanceof Error ? e.message : String(e);
+    } finally {
+      if (!wizardDisposed && seq === refreshSeq) statusRefreshing = false;
+    }
+  }
 
   // Reflected current configuration (Settings pane / onboarding both
   // start the wizard fresh, but existing users shouldn't have to re-enter
@@ -118,7 +174,13 @@
     agentProbe = null;
     agentTesting = true;
     try {
-      agentProbe = await testBackupAgent(agentUrl, agentToken);
+      // The optional trust export travels with the probe so the target
+      // is checked against the IMPORTED expectations, not self-attested.
+      agentProbe = await testBackupAgent(
+        agentUrl,
+        agentToken,
+        trustExport.trim() ? trustExport.trim() : null,
+      );
     } catch (e) {
       agentProbe = { ok: false, problem: e instanceof Error ? e.message : String(e) };
     } finally {
@@ -126,12 +188,38 @@
     }
   }
 
+  // Stage07 B2b2: persist destination + expectations WITHOUT installing
+  // any schedule — one backend transaction; blank token keeps the stored
+  // credential for the SAME target.
+  async function saveTargetConfig() {
+    saveError = null;
+    savedConfig = null;
+    savingConfig = true;
+    try {
+      const r = await configureBackupAgent(
+        agentUrl.trim(),
+        agentToken.trim() ? agentToken.trim() : null,
+        trustExport.trim(),
+      );
+      savedConfig = { targetId: r.targetId, scope: r.scope };
+      hasStoredToken = true;
+    } catch (e) {
+      saveError = e instanceof Error ? e.message : String(e);
+    } finally {
+      savingConfig = false;
+    }
+  }
+
   const destOk = $derived.by(() => {
     if (kind === 'folder') return probe?.writable === true;
-    // A stored token satisfies the agent destination: reinstalling to
-    // change the time must not force re-pasting a secret the app never
-    // shows again (merge_destination keeps it when the field is blank).
-    if (kind === 'agent') return agentUrl.trim().length > 0 && (agentToken.trim().length > 0 || hasStoredToken);
+    // A saved configuration (this session) or a stored token satisfies
+    // the agent destination: reinstalling to change the time must not
+    // force re-pasting a secret the app never shows again.
+    if (kind === 'agent')
+      return (
+        agentUrl.trim().length > 0 &&
+        (agentToken.trim().length > 0 || hasStoredToken || savedConfig !== null)
+      );
     return false;
   });
 
@@ -194,11 +282,25 @@
   async function runFirstBackup() {
     jobLines = [];
     jobRunning = true;
-    jobPassed = null;
+    jobResult = null;
+    jobError = null;
+    // Stage09 P4: a NEW actual run supersedes the previous refresh
+    // display — the status-write-failed warning itself is carried by
+    // the NEW jobResult, never silently repaired by a refresh. A
+    // refresh still in flight from BEFORE this run is fenced out
+    // (its reply predates the new attempt and is dropped).
+    refreshSeq++;
+    statusRefresh = null;
+    refreshError = null;
     let unlisten: (() => void) | null = null;
     try {
       unlisten = await onBackupJobEvent((e) => jobLines.push(e));
-      jobPassed = await runBackupNow();
+      jobResult = await runBackupNow();
+    } catch (e) {
+      // A rejected command is a FAILED run for UI purposes — honest,
+      // never a fabricated native success.
+      jobError = e instanceof Error ? e.message : String(e);
+      jobResult = { outcome: 'failed', statusWriteFailed: false };
     } finally {
       unlisten?.();
       jobRunning = false;
@@ -282,7 +384,7 @@
           class="text-input"
           type="text"
           bind:value={agentUrl}
-          placeholder="http://100.64.0.2:8741"
+          placeholder="https://backup.example.com"
         />
         <label for="wiz-token" class="form-label">Append token</label>
         <input
@@ -293,17 +395,56 @@
           placeholder="paste token"
           autocomplete="off"
         />
-        <button class="btn-secondary" onclick={testAgent} disabled={agentTesting}>
-          {agentTesting ? 'Testing…' : 'Test connection'}
-        </button>
+        <label for="wiz-trust" class="form-label">Admin trust export (nonsecret qualification JSON)</label>
+        <textarea
+          id="wiz-trust"
+          class="text-input"
+          rows="4"
+          bind:value={trustExport}
+          placeholder="Paste the admin trust export JSON here (nonsecret)"
+          spellcheck="false"
+        ></textarea>
+        <p class="hint">
+          Provided by whoever operates the backup server. Nonsecret: it names the target's
+          identity and the verifier's epoch — it never contains a verifier or admin token.
+        </p>
+        <div class="agent-actions">
+          <button class="btn-secondary" onclick={testAgent} disabled={agentTesting}>
+            {agentTesting ? 'Testing…' : 'Test connection'}
+          </button>
+          <!-- Stage07 B2b2: explicit save — works WITHOUT installing any
+               schedule; a blank token keeps the stored one (same target). -->
+          <button
+            class="btn-secondary"
+            onclick={saveTargetConfig}
+            disabled={savingConfig || !agentUrl.trim() || !trustExport.trim()}
+            data-testid="save-target-config"
+          >
+            {savingConfig ? 'Saving…' : 'Save target configuration'}
+          </button>
+        </div>
         {#if agentProbe}
           {#if agentProbe.ok}
-            <p class="ok">✓ Backup server reachable.</p>
+            <p class="ok">
+              ✓ Backup server reachable{agentProbe.qualified === true
+                ? ' · target presented qualified capabilities matching the trust export'
+                : agentProbe.qualified === false
+                  ? ' · NOT qualified (capabilities do not match the trust export)'
+                  : ''}
+              .
+            </p>
           {:else}
             <p class="err">✗ {agentProbe.problem}</p>
           {/if}
         {/if}
-        <p class="hint">Stored encrypted; never shown again after saving.</p>
+        {#if savedConfig}
+          <p class="ok" role="status" data-testid="saved-config">
+            ✓ Target configuration saved (target {savedConfig.targetId.slice(0, 8)}… ·
+            {savedConfig.scope} scope) — no schedule was installed.
+          </p>
+        {/if}
+        {#if saveError}<p class="err" role="alert" data-testid="save-error">{saveError}</p>{/if}
+        <p class="hint">Token stored encrypted; never shown again after saving.</p>
       </div>
     {/if}
   {:else if step === 'escrow'}
@@ -339,7 +480,7 @@
       </div>
     {:else}
       {#if escrowVerified}
-        <p class="ok">✓ Recovery files written and verified.</p>
+        <p class="ok" role="status">✓ Recovery files written and verified.</p>
       {/if}
       <ul class="artifact-list">
         <li>
@@ -376,8 +517,8 @@
         <button class="btn-primary" onclick={installSchedule} disabled={scheduleBusy}>
           {scheduleBusy ? 'Scheduling…' : scheduleInstalled ? 'Re-schedule' : 'Turn on daily backups'}
         </button>
-        {#if scheduleInstalled}<p class="ok">✓ Daily backups scheduled.</p>{/if}
-        {#if scheduleError}<p class="err">{scheduleError}</p>{/if}
+        {#if scheduleInstalled}<p class="ok" role="status">✓ Daily backups scheduled.</p>{/if}
+        {#if scheduleError}<p class="err" role="alert">{scheduleError}</p>{/if}
       </div>
     {:else}
       <p class="hint">
@@ -404,14 +545,66 @@
         {/each}
       </div>
     {/if}
-    {#if jobPassed === true}
-      <p class="ok">✓ Your data is backed up and a test restore passed.</p>
-    {:else if jobPassed === false}
-      <p class="err">
-        ✗ The backup or its test failed — see the log above. {kind === 'folder'
-          ? 'If the drive was unplugged, connect it and try again.'
-          : ''}
+    {#if jobResult?.outcome === 'verified' && !jobResult.statusWriteFailed}
+      <p class="ok" role="status" data-testid="verified-message">
+        ✓ Your data is backed up and a test restore passed.
       </p>
+    {:else if jobResult?.outcome === 'awaitingVerification' && !jobResult.statusWriteFailed}
+      <!-- Stage09 P3: queued/awaitingVerification is NEUTRAL pending —
+           no .ok green and no ✓ success glyph (those stay reserved for
+           a verified drill pass); the honest "not verified yet" text
+           is the cue. -->
+      <p class="pending" role="status" data-testid="queued-message">
+        Upload queued — the backup server's independent verifier will confirm it. Not
+        verified yet; check Settings → Backup after the verifier runs.
+      </p>
+    {:else if jobResult?.outcome === 'skipped'}
+      <p class="err" role="alert" data-testid="skipped-message">
+        ⏳ Another backup was already running — this one was skipped. Try again shortly.
+      </p>
+    {:else if jobResult}
+      {#if jobResult.statusWriteFailed}
+        <!-- Stage09 P4: the run's outcome is UNCERTAIN in its recorded
+             state — never a completion affordance. Warning + same-screen
+             read-only refresh + rerun; remounting or refreshing can
+             never repair the failed write. -->
+        <p class="err" role="alert" data-testid="status-write-failed">
+          ⚠ The backup ran, but saving its status FAILED — this screen cannot confirm
+          the run was recorded. Refresh reads the saved state; run the backup again to
+          replace the uncertain attempt.
+        </p>
+        <div class="swf-recovery">
+          <button
+            class="btn-secondary"
+            onclick={refreshBackupStatus}
+            disabled={statusRefreshing}
+            data-testid="refresh-backup-status"
+          >
+            {statusRefreshing ? 'Refreshing…' : 'Refresh backup status'}
+          </button>
+          {#if statusRefresh}
+            <p class="pending" role="status" data-testid="refreshed-status">
+              Saved status now shows: {statusRefresh.detail}
+              {statusRefresh.fresh ? '(retention-qualified)' : '(not retention-qualified)'}
+            </p>
+          {/if}
+          {#if refreshError}
+            <p class="err" role="alert" data-testid="refresh-error">
+              Couldn't read the saved status: {refreshError} — try Refresh again, or run
+              the backup again.
+            </p>
+          {/if}
+          <p class="hint">
+            Refreshing cannot repair the failed status write — only a new backup run
+            records a fresh result.
+          </p>
+        </div>
+      {:else}
+        <p class="err" role="alert" data-testid="failed-message">
+          ✗ {jobError ? `${jobError} ` : 'The backup or its test failed — see the log above.'}
+          {kind === 'folder' ? 'If the drive was unplugged, connect it and try again.' : ''}
+        </p>
+      {/if}
     {/if}
   {/if}
 
@@ -419,7 +612,11 @@
     {#if step !== 'destination'}
       <button class="btn-secondary" onclick={back}>Back</button>
     {/if}
-    {#if step === 'firstrun' && jobPassed !== null}
+    <!-- Stage09 P4: a status-write-failed result NEVER exposes Done or
+         invokes onDone — for EITHER outcome (verified or queued). Only
+         a NEW actual run without a status-write failure re-enables the
+         ordinary completion (queued Done = leave setup, NOT verified). -->
+    {#if step === 'firstrun' && jobResult !== null && !jobResult.statusWriteFailed && (jobResult.outcome === 'verified' || jobResult.outcome === 'awaitingVerification')}
       <button class="btn-primary" onclick={() => onDone?.()}>Done</button>
     {:else if step !== 'firstrun'}
       <button
@@ -445,6 +642,9 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    /* Stage09 P5: the pip row + label wrap at 320px/200% (160 CSS px)
+       instead of pushing the label off-screen. */
+    flex-wrap: wrap;
   }
   .pip {
     width: 22px;
@@ -461,7 +661,11 @@
   }
   .progress-label {
     font-size: 11px;
-    color: var(--text-muted);
+    /* Stage09 P6: the inherited --text-muted measured 3.321:1 light /
+       2.693:1 dark at 11px — below the 4.5:1 floor. --text-secondary
+       measured 8.176:1 (light) / 5.525:1 (dark) in the Stage04/07
+       acceptance runs. Scoped here, no global palette change. */
+    color: var(--text-secondary);
     margin-left: 6px;
   }
   h4 {
@@ -470,9 +674,12 @@
   }
   .hint {
     font-size: 12px;
-    color: var(--text-muted);
+    /* Stage09 P6: same scoped repair as .progress-label (was
+       --text-muted at 3.321:1 light / 2.693:1 dark). */
+    color: var(--text-secondary);
     line-height: 1.5;
     margin: 0;
+    overflow-wrap: anywhere;
   }
   .cards {
     display: flex;
@@ -500,11 +707,23 @@
   }
   .card code {
     font-size: 11px;
+    /* Stage09 P5: long folder paths wrap inside the card. */
+    overflow-wrap: anywhere;
   }
   .form-group {
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+  .agent-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  textarea.text-input {
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    resize: vertical;
   }
   .form-label {
     font-size: 12px;
@@ -521,14 +740,51 @@
     width: 120px;
   }
   .ok {
-    color: var(--success, #22c55e);
+    /* Stage09 P6: the inherited --success green measured 3.445:1 on the
+       light theme backgrounds (13px small text — needs 4.5:1). The
+       scoped light value #1e7a34 measures 5.4:1 on --bg-primary,
+       5.123:1 on --bg-secondary, 4.554:1 on --bg-tertiary; the dark
+       token #40c057 already measures 7.295:1 / 6.396:1 / 5.755:1, so it
+       is kept. Verified success stays visually DISTINCT from the
+       neutral .pending cue (Stage09 P3). */
+    color: #1e7a34;
     font-size: 13px;
     margin: 4px 0;
+    overflow-wrap: anywhere;
+  }
+  :global([data-theme='dark']) .ok {
+    color: var(--success, #40c057);
+  }
+  .pending {
+    /* Stage09 P3: neutral pending cue — --text-secondary measures
+       8.176:1 light / 5.525:1 dark; deliberately NOT the success green
+       and carrying no ✓ glyph. */
+    color: var(--text-secondary);
+    font-size: 13px;
+    margin: 4px 0;
+    overflow-wrap: anywhere;
   }
   .err {
-    color: var(--danger, #ef4444);
+    /* Stage09 P6: the inherited --danger red measured 4.513:1 on
+       --bg-primary but only 4.281:1 on --bg-secondary (light). The
+       scoped light value #c92a2a measures 5.457:1 / 5.177:1 / 4.602:1;
+       the dark token #ff6b6b already measures 6.206:1 / 5.441:1 /
+       4.896:1 and is kept. */
+    color: #c92a2a;
     font-size: 13px;
     margin: 4px 0;
+    overflow-wrap: anywhere;
+  }
+  :global([data-theme='dark']) .err {
+    color: var(--danger, #ff6b6b);
+  }
+  .swf-recovery {
+    /* Stage09 P4: the same-screen recovery affordances under a
+       status-write failure. */
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: flex-start;
   }
   .artifact-list {
     margin: 8px 0;
@@ -537,6 +793,9 @@
   }
   .artifact-list code {
     font-size: 11px;
+    /* Stage09 P5: escrow/trust-export paths wrap instead of forcing
+       horizontal overflow at narrow zoomed widths. */
+    overflow-wrap: anywhere;
   }
   .confirm {
     display: flex;
@@ -549,6 +808,8 @@
     justify-content: flex-end;
     gap: 8px;
     margin-top: 6px;
+    /* Stage09 P5: Back/Done wrap instead of clipping at 160 CSS px. */
+    flex-wrap: wrap;
   }
   .btn-secondary {
     padding: 8px 16px;
@@ -596,7 +857,13 @@
   .job-line.fail {
     color: var(--danger, #ef4444);
   }
+  /* Stage11 P6: the inherited --text-muted step text measured 2.801:1 light
+     / 2.124:1 dark on the .job-log --bg-tertiary surface (sealed Stage09
+     rendered gate) — below the 4.5:1 WCAG AA floor for this meaningful 11px
+     live-region progress text. Scoped to THIS rule only: --text-primary
+     measures 13.009:1 light / 7.628:1 dark on the same tertiary surface.
+     Background, size, layout and distinct ok/fail cues unchanged. */
   .job-line.step {
-    color: var(--text-muted);
+    color: var(--text-primary);
   }
 </style>

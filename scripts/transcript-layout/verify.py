@@ -64,7 +64,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     result = {'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
               'source_sha256': hashlib.sha256((ROOT/'src/lib/pages/EditorTab.svelte').read_bytes()).hexdigest(),
-              'blocked': [], 'absence': [], 'positive': [], 'errors': [], 'external': []}
+              'blocked': [], 'absence': [], 'positive': [], 'readonly': [], 'errors': [], 'external': []}
     def persist():
         (out/'results.json').write_text(json.dumps(result, indent=2))
     with (out/'vite.log').open('w') as log:
@@ -103,12 +103,22 @@ def main():
                     page.emulate_media(color_scheme=theme, forced_colors='active' if mode == 'forced' else 'none', reduced_motion='reduce')
                     page.goto(BASE+'?'+urlencode(dict(theme=theme, **query)))
                     page.wait_for_selector('.transcript-view')
+                    expect(page.locator('.btn-edit')).to_have_count(1)
+                    if query.get('edit') == 'unready':
+                        expect(page.locator('.btn-edit')).to_be_disabled()
+                    else:
+                        expect(page.locator('.btn-edit')).to_be_enabled()
+                    expect(page.locator('.drafts-banner')).to_have_count(0)
                     page.evaluate('(mode)=>document.documentElement.style.filter=mode==="grayscale"?"grayscale(1)":"none"', mode)
                     expect(page.locator('html')).to_have_attribute('data-theme', theme)
                     assert page.evaluate("matchMedia('(forced-colors: active)').matches") == (mode == 'forced')
                     assert page.evaluate('getComputedStyle(document.documentElement).filter') == ('grayscale(1)' if mode == 'grayscale' else 'none')
                 def capture(name):
                     d = page.evaluate(GEOMETRY)
+                    d['editEnabled'] = page.locator('.btn-edit').is_enabled()
+                    d['bannerCount'] = page.locator('.drafts-banner').count()
+                    assert d['bannerCount'] == 0
+                    assert any(c['command'] == 'list_generated_drafts' for c in d['audit']['calls'])
                     screenshot = out/(name+'.png')
                     page.screenshot(path=str(screenshot), animations='disabled')
                     d['screenshot'] = screenshot.name
@@ -170,12 +180,28 @@ def main():
                         dark = next(r for r in result['blocked'] if r['theme']=='dark' and all(r[k]==light[k] for k in ['mode','viewport','evidence','version']))
                         assert dark['sha256'] != light['sha256']
                         assert dark['surface'] != light['surface']
+                # Copy evidence/version gates are independent of session readiness.
+                # Omit App-owned startup: the real readonly guard must still win.
+                for size in sizes[:1] if args.smoke else sizes:
+                    visit('light', 'normal', size, bypass='1', evidence='unknown', version='0', edit='unready')
+                    page.get_by_role('button', name='Copy', exact=True).click()
+                    expect(page.get_by_role('button', name='Copy blocked', exact=True)).to_be_disabled()
+                    expect(page.locator('.btn-edit')).to_be_disabled()
+                    expect(page.locator('textarea')).to_have_count(0)
+                    d = capture(f'readonly-{size[0]}')
+                    assert d['audit']['copied'] == []
+                    assert not any(c['command'] in ['begin_edit_session', 'ready_edit_frontier', 'get_edit_content_identities'] for c in d['audit']['calls'])
+                    d.update(expectedEditEnabled=False)
+                    result['readonly'].append(d)
+                    persist()
                 browser.close()
-            result['counts'] = {key:len(result[key]) for key in ['blocked','absence','positive']}
-            result['layoutFailures'] = sum(bool(d['failures']) for key in ['blocked','absence'] for d in result[key])
+            result['counts'] = {key:len(result[key]) for key in ['blocked','absence','positive','readonly']}
+            result['layoutFailures'] = sum(bool(d['failures']) for key in ['blocked','absence','readonly'] for d in result[key])
             persist()
             assert result['counts']['blocked'] == (1 if args.smoke else 144)
-            assert args.smoke or result['counts']['absence'] == 18
+            assert result['counts']['absence'] == (0 if args.smoke else 18)
+            assert result['counts']['positive'] == (0 if args.smoke else 1)
+            assert result['counts']['readonly'] == (1 if args.smoke else 4)
             assert not result['errors'] and not result['external'], result
             assert result['layoutFailures'] == 0, f"{result['layoutFailures']} layout cases failed; see {out/'results.json'}"
             print(json.dumps({'counts':result['counts'],'layoutFailures':result['layoutFailures'],'browser':result['browser'],'out':str(out)}))

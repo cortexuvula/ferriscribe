@@ -81,3 +81,56 @@ describe('ConfirmDialog — ARIA', () => {
     expect(document.getElementById(id2!)?.textContent).toBe('second body');
   });
 });
+
+// ── Stage13 T1: consent stays complete and actionable under long content ───
+// The rendered gate owns reachability proof; these pin that the reflow
+// repair changed only layout, never the consent contract: the full warning
+// text stays in the described body and BOTH actions stay real buttons in
+// source order (Cancel first = safe focus), for every existing caller mode.
+describe('ConfirmDialog — long content and caller modes (Stage13 T1)', () => {
+  it('a very long destructive warning keeps title, full body text and both actions', () => {
+    const longWarning = 'This permanently deletes every recording in Trash.'.repeat(40);
+    render(ConfirmDialog, {
+      open: true,
+      title: 'Permanently delete all 2 recordings in Trash?',
+      message: longWarning,
+      confirmLabel: 'Purge 2 recordings now',
+      onConfirm: () => {},
+      onCancel: () => {},
+    });
+    expect(screen.getByRole('alertdialog').getAttribute('aria-label'))
+      .toBe('Permanently delete all 2 recordings in Trash?');
+    const describedBy = screen.getByRole('alertdialog').getAttribute('aria-describedby')!;
+    expect(document.getElementById(describedBy)?.textContent).toBe(longWarning);
+    const buttons = screen.getAllByRole('button');
+    expect(buttons.map((b) => b.textContent)).toEqual(['Cancel', 'Purge 2 recordings now']);
+  });
+
+  it('confirmOnly mode hides Cancel and keeps the (Close) action — unchanged', () => {
+    render(ConfirmDialog, {
+      open: true,
+      confirmOnly: true,
+      title: 'Done',
+      message: 'body copy',
+      onConfirm: () => {},
+      onCancel: () => {},
+    });
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
+  });
+
+  it('tallBody mode still renders the full monospace body copy', () => {
+    const body = 'line-one\nline-two\nline-three';
+    render(ConfirmDialog, {
+      open: true,
+      tallBody: true,
+      title: 'Stored prompt',
+      message: body,
+      onConfirm: () => {},
+      onCancel: () => {},
+    });
+    const describedBy = screen.getByRole('alertdialog').getAttribute('aria-describedby')!;
+    expect(document.getElementById(describedBy)?.textContent).toBe(body);
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeTruthy();
+  });
+});

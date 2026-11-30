@@ -10,6 +10,10 @@ use medical_audio::capture::{CaptureConfig, CaptureHealth, CaptureHealthSnapshot
 use medical_audio::device::{AudioDevice, get_input_device, list_input_devices};
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::recording::{ProcessingStatus, Recording};
+use medical_db::audio_artifacts::{
+    AudioArtifactsRepo, AudioObligation, AudioPlacement, EvidenceCategory, VerifiedAeadEvidence,
+};
+use medical_db::ownership::{ArtifactAccess, try_acquire_artifact_guard};
 use medical_db::recordings::RecordingsRepo;
 
 use super::resolve_recordings_dir;
@@ -504,35 +508,51 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
     // back — otherwise we'd have committed a row whose encryption_pending
     // flag is stuck at 0 and the startup sweep would miss it, leaving
     // plaintext on disk.
+    let mut reservation_generation: Option<String> = None;
     if file_size > 0 {
         let db = Arc::clone(&state.db);
-        tokio::task::spawn_blocking(move || -> AppResult<()> {
-            let conn = db.conn()?;
-            conn.execute_batch("BEGIN")
-                .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
-            let result: AppResult<()> = (|| {
-                RecordingsRepo::insert(&conn, &recording)?;
-                conn.execute(
-                    "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
-                    [&recording_uuid.to_string()],
-                )
-                .map_err(medical_db::DbError::from)?;
-                Ok(())
-            })();
-            match result {
-                Ok(()) => {
-                    conn.execute_batch("COMMIT")
-                        .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
-                    Ok(())
+        // Stage02 B1a: reserve the durable capture reservation in the SAME
+        // transaction as insert + encryption_pending. The reservation is
+        // committed atomically with the row, so a crash between here and
+        // publication leaves enumerable pending-capture work — never an
+        // invisible in-flight capture.
+        reservation_generation = Some(
+            tokio::task::spawn_blocking(move || -> AppResult<String> {
+                let conn = db.conn()?;
+                conn.execute_batch("BEGIN")
+                    .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
+                let result: AppResult<String> = (|| {
+                    RecordingsRepo::insert(&conn, &recording)?;
+                    conn.execute(
+                        "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+                        [&recording_uuid.to_string()],
+                    )
+                    .map_err(medical_db::DbError::from)?;
+                    let reservation = AudioArtifactsRepo::reserve(
+                        &conn,
+                        &recording_uuid,
+                        AudioObligation::Required,
+                        AudioPlacement::RequiredHere,
+                        EvidenceCategory::LocalCapture,
+                        None,
+                    )?;
+                    Ok(reservation.generation)
+                })();
+                match result {
+                    Ok(generation) => {
+                        conn.execute_batch("COMMIT")
+                            .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
+                        Ok(generation)
+                    }
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(e)
+                    }
                 }
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(e)
-                }
-            }
-        })
-        .await
-        .map_err(crate::commands::join_err)??;
+            })
+            .await
+            .map_err(crate::commands::join_err)??,
+        );
     } else {
         // No file (empty recording): still insert the row, but skip the
         // encryption_pending flag since there's nothing to encrypt.
@@ -550,12 +570,52 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
     // The reader handles both plaintext and encrypted files (checks FE1 magic),
     // so transcription works regardless. The atomic rename guarantees the reader
     // never sees a half-encrypted file.
+    //
+    // Stage02 B1a: publish the location+state binding SYNCHRONOUSLY at the
+    // stop boundary (atomic transaction, consumes the reservation) so a
+    // coherent pending-encryption state exists before this command returns;
+    // the background task then only encrypts + finalizes evidence.
+    let mut binding_generation: Option<String> = None;
     if file_size > 0 {
+        let db = Arc::clone(&state.db);
+        let enc_path = current.wav_path.clone();
+        let rec_id = recording_uuid;
+        let size = file_size;
+        let reservation =
+            reservation_generation.expect("nonzero file implies a reservation generation");
+        let generation = tokio::task::spawn_blocking(move || -> AppResult<String> {
+            let conn = db.conn()?;
+            match AudioArtifactsRepo::publish_binding(
+                &conn,
+                &rec_id,
+                &enc_path,
+                Some(size as u64),
+                &reservation,
+                EvidenceCategory::LocalCapture,
+                None,
+            ) {
+                Ok(g) => Ok(g),
+                Err(e) => {
+                    // Publication refused (row trashed mid-stop / stale
+                    // generation): release only OUR reservation so a retry
+                    // stays possible, and surface the failure honestly.
+                    let _ = AudioArtifactsRepo::cancel_reservation(&conn, &reservation);
+                    Err(AppError::from(e))
+                }
+            }
+        })
+        .await
+        .map_err(crate::commands::join_err)??;
+        binding_generation = Some(generation);
+    }
+
+    if let Some(generation) = binding_generation {
         let enc_path = current.wav_path.clone();
         let rec_id = recording_uuid;
         let db_for_enc = Arc::clone(&state.db);
+        let data_dir = state.data_dir.clone();
         tokio::task::spawn_blocking(move || {
-            encrypt_stopped_recording(&db_for_enc, rec_id, &enc_path);
+            encrypt_stopped_recording(&db_for_enc, rec_id, &enc_path, &generation, &data_dir);
         });
         // NOT awaited — fire and forget.
     }
@@ -584,30 +644,135 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
     })
 }
 
+/// Full-AEAD verification + evidence finalization for one local artifact.
+///
+/// Returns `true` only when the on-disk ciphertext passed COMPLETE AES-GCM
+/// authentication and the verified evidence was recorded against
+/// `binding_generation` (or was already recorded idempotently). An FE1
+/// magic prefix alone can never satisfy this — the bytes are actually
+/// decrypted with the real key.
+pub(crate) fn verify_and_finalize_local(
+    conn: &rusqlite::Connection,
+    rec_id: Uuid,
+    path: &std::path::Path,
+    binding_generation: &str,
+    evidence_category: EvidenceCategory,
+) -> bool {
+    let ciphertext = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::error!(error = %e, path = %path.display(), "cannot read artifact for full AEAD verification");
+            return false;
+        }
+    };
+    if let Err(e) = medical_security::file_crypto::decrypt_bytes(&ciphertext) {
+        tracing::error!(
+            error = %e,
+            recording_id = %rec_id,
+            "full AEAD verification failed; NOT finalizing and NOT clearing encryption_pending"
+        );
+        return false;
+    }
+    let evidence = VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&ciphertext);
+    match AudioArtifactsRepo::finalize(
+        conn,
+        &rec_id,
+        binding_generation,
+        &evidence,
+        evidence_category,
+    ) {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, recording_id = %rec_id, "audio evidence finalize refused");
+            false
+        }
+    }
+}
+
 /// Background at-rest encryption for a freshly stopped recording — the
-/// stop-path twin of `sweeps::encryption_pending_sweep`, including its
-/// already-encrypted guard: a file already carrying the FE1 magic is NEVER
-/// re-encrypted (encrypting ciphertext would corrupt it); the pending flag
-/// is cleared and the skip logged instead.
-fn encrypt_stopped_recording(db: &medical_db::Database, rec_id: Uuid, path: &std::path::Path) {
+/// stop-path twin of `sweeps::encryption_pending_sweep`.
+///
+/// Stage02 B1a semantics:
+/// - The in-place encryption (a file replacement) and the evidence finalize
+///   run under the EXCLUSIVE artifact guard for the canonical data
+///   directory. `Busy` defers: `encryption_pending` stays set and the boot
+///   sweep retries — the guard is never awaited while holding anything.
+/// - The old FE1-magic "already encrypted" shortcut is GONE: the pending
+///   flag is cleared only after the existing ciphertext passes FULL AEAD
+///   verification, and the verified evidence is recorded at the same time.
+///   Magic alone never certified anything.
+/// - After a successful in-place encryption the new ciphertext is verified
+///   and finalized the same way; verification failure keeps the pending
+///   flag for the sweep to re-examine. `pub(crate)` so the Stage03 G3
+///   capture-contention integration test can drive the REAL replacement
+///   producer from another module's tests.
+pub(crate) fn encrypt_stopped_recording(
+    db: &medical_db::Database,
+    rec_id: Uuid,
+    path: &std::path::Path,
+    binding_generation: &str,
+    data_dir: &std::path::Path,
+) {
+    // Guard BEFORE any file mutation; a Busy/failed acquisition defers to
+    // the boot sweep instead of blocking.
+    let _guard = match try_acquire_artifact_guard(data_dir, ArtifactAccess::Mutation) {
+        Ok(guard) => guard,
+        Err(e) => {
+            tracing::info!(
+                error = %e,
+                recording_id = %rec_id,
+                "artifact guard unavailable; deferring background encryption to the boot sweep"
+            );
+            return;
+        }
+    };
     // Guard against the encrypt-landed-but-flag-still-set window (e.g. the
     // boot sweep raced us to this file): re-encrypting ciphertext would
-    // corrupt it — clear the flag and move on, exactly like the sweep.
+    // corrupt it — but only FULL AEAD verification clears the flag now.
     if medical_security::file_crypto::is_encrypted(path) {
         if let Ok(conn) = db.conn() {
-            let _ = RecordingsRepo::set_encryption_done(&conn, &rec_id);
+            if verify_and_finalize_local(
+                &conn,
+                rec_id,
+                path,
+                binding_generation,
+                EvidenceCategory::LocalCapture,
+            ) {
+                let _ = RecordingsRepo::set_encryption_done(&conn, &rec_id);
+                tracing::debug!(
+                    recording_id = %rec_id,
+                    "Stopped recording verified by full AEAD; evidence finalized and pending flag cleared"
+                );
+            } else {
+                tracing::warn!(
+                    recording_id = %rec_id,
+                    "Already-encrypted file failed full AEAD verification; keeping encryption_pending"
+                );
+            }
         }
-        tracing::debug!(
-            recording_id = %rec_id,
-            "Stopped recording already encrypted at rest; cleared the pending flag"
-        );
         return;
     }
     match medical_security::file_crypto::encrypt_file_in_place(path) {
         Ok(()) => {
             tracing::debug!(path = %path.display(), "Recording encrypted at rest (background)");
             if let Ok(conn) = db.conn() {
-                let _ = RecordingsRepo::set_encryption_done(&conn, &rec_id);
+                if verify_and_finalize_local(
+                    &conn,
+                    rec_id,
+                    path,
+                    binding_generation,
+                    EvidenceCategory::LocalCapture,
+                ) {
+                    let _ = RecordingsRepo::set_encryption_done(&conn, &rec_id);
+                } else {
+                    // Encryption succeeded but the just-written ciphertext
+                    // did not verify — deeply abnormal; leave the pending
+                    // flag for the boot sweep to re-examine honestly.
+                    tracing::warn!(
+                        recording_id = %rec_id,
+                        "fresh ciphertext failed full AEAD verification; keeping encryption_pending"
+                    );
+                }
             }
         }
         Err(e) => {
@@ -713,9 +878,26 @@ async fn discard_cancelled_recording(state: &AppState) -> AppResult<Option<Curre
 
     if let Some(current) = &taken
         && current.wav_path.exists()
-        && let Err(e) = medical_security::file_crypto::shred_and_unlink(&current.wav_path)
     {
-        tracing::debug!(error = %e, "cancel: shred/unlink of discarded capture failed");
+        // Stage02 B1a: the shred/unlink of a discarded capture is an
+        // artifact mutation — it must not race a backup Capture guard or
+        // another mutation. Busy/failed acquisition leaves the plaintext
+        // WAV in place (the slot is already consumed) and logs; the orphan
+        // sweep cleans it up later.
+        match try_acquire_artifact_guard(&state.data_dir, ArtifactAccess::Mutation) {
+            Ok(_guard) => {
+                if let Err(e) = medical_security::file_crypto::shred_and_unlink(&current.wav_path) {
+                    tracing::debug!(error = %e, "cancel: shred/unlink of discarded capture failed");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %current.wav_path.display(),
+                    "cancel: artifact guard busy; deferring discarded-capture cleanup to the orphan sweep"
+                );
+            }
+        }
     }
     Ok(taken)
 }
@@ -1205,20 +1387,23 @@ mod tests {
 
     /// Stop-path twin of the boot sweep's already-encrypted guard
     /// (`encryption_sweep_clears_flag_when_file_already_encrypted`): a file
-    /// already carrying the FE1 magic is never re-encrypted — the flag is
-    /// cleared and the bytes are left untouched.
+    /// Already carrying the FE1 magic: never re-encrypted — and since
+    /// Stage02 B1a the flag only clears after FULL AEAD verification, a
+    /// magic-only unauthenticated file keeps the pending flag.
     #[test]
-    fn encrypt_stopped_recording_skips_an_already_encrypted_file() {
+    fn encrypt_stopped_recording_magic_only_ciphertext_cannot_clear_pending() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xCCu8; 32]);
         let tmp = tempfile::tempdir().expect("tempdir");
-        // FE1 magic + junk: `is_encrypted` only inspects the prefix, so no
-        // key material is needed to exercise the guard.
+        // FE1 magic + junk: `is_encrypted` only inspects the prefix, but
+        // Stage02 B1a requires FULL AEAD verification before the pending
+        // flag clears — magic alone must NOT certify the artifact.
         let audio_path = tmp.path().join("already-enc.wav");
         let original = b"FE1\x00\x01\x02ciphertext-bytes".to_vec();
         std::fs::write(&audio_path, &original).expect("write fake enc");
 
         let db = medical_db::Database::open_in_memory().expect("db");
         let rec_id = Uuid::new_v4();
-        {
+        let generation = {
             let conn = db.conn().expect("conn");
             let mut rec = Recording::new("already-enc.wav", audio_path.clone());
             rec.id = rec_id;
@@ -1228,9 +1413,28 @@ mod tests {
                 [&rec_id.to_string()],
             )
             .expect("flag pending");
-        }
+            let reservation = AudioArtifactsRepo::reserve(
+                &conn,
+                &rec_id,
+                AudioObligation::Required,
+                AudioPlacement::RequiredHere,
+                EvidenceCategory::LocalCapture,
+                None,
+            )
+            .expect("reserve");
+            AudioArtifactsRepo::publish_binding(
+                &conn,
+                &rec_id,
+                &audio_path,
+                Some(original.len() as u64),
+                &reservation.generation,
+                EvidenceCategory::LocalCapture,
+                None,
+            )
+            .expect("publish")
+        };
 
-        encrypt_stopped_recording(&db, rec_id, &audio_path);
+        encrypt_stopped_recording(&db, rec_id, &audio_path, &generation, tmp.path());
 
         assert_eq!(
             std::fs::read(&audio_path).expect("read back"),
@@ -1239,7 +1443,19 @@ mod tests {
         );
         let conn = db.conn().expect("conn");
         let pending = RecordingsRepo::list_encryption_pending(&conn).expect("list pending");
-        assert!(pending.is_empty(), "flag cleared without re-encrypting");
+        assert_eq!(
+            pending.len(),
+            1,
+            "magic-only ciphertext failed full AEAD verification; the pending flag MUST stay set"
+        );
+        let state = AudioArtifactsRepo::state(&conn, &rec_id)
+            .expect("state")
+            .expect("state row");
+        assert_ne!(
+            state.lifecycle,
+            medical_db::audio_artifacts::AudioLifecycle::Finalized,
+            "unauthenticated ciphertext can never finalize"
+        );
     }
 
     /// The plaintext path still encrypts and clears the flag (the happy
@@ -1253,7 +1469,7 @@ mod tests {
 
         let db = medical_db::Database::open_in_memory().expect("db");
         let rec_id = Uuid::new_v4();
-        {
+        let generation = {
             let conn = db.conn().expect("conn");
             let mut rec = Recording::new("plaintext.wav", audio_path.clone());
             rec.id = rec_id;
@@ -1263,9 +1479,30 @@ mod tests {
                 [&rec_id.to_string()],
             )
             .expect("flag pending");
-        }
+            // Stage02 B1a: mirror the stop path — durable reservation then
+            // guarded publication — so finalize can bind the evidence.
+            let reservation = AudioArtifactsRepo::reserve(
+                &conn,
+                &rec_id,
+                AudioObligation::Required,
+                AudioPlacement::RequiredHere,
+                EvidenceCategory::LocalCapture,
+                None,
+            )
+            .expect("reserve");
+            AudioArtifactsRepo::publish_binding(
+                &conn,
+                &rec_id,
+                &audio_path,
+                Some(28),
+                &reservation.generation,
+                EvidenceCategory::LocalCapture,
+                None,
+            )
+            .expect("publish")
+        };
 
-        encrypt_stopped_recording(&db, rec_id, &audio_path);
+        encrypt_stopped_recording(&db, rec_id, &audio_path, &generation, tmp.path());
 
         assert!(
             medical_security::file_crypto::is_encrypted(&audio_path),
@@ -1273,7 +1510,19 @@ mod tests {
         );
         let conn = db.conn().expect("conn");
         let pending = RecordingsRepo::list_encryption_pending(&conn).expect("list pending");
-        assert!(pending.is_empty(), "flag cleared after encryption");
+        assert!(pending.is_empty(), "flag cleared after verified encryption");
+        let state = AudioArtifactsRepo::state(&conn, &rec_id)
+            .expect("state")
+            .expect("state row");
+        assert_eq!(
+            state.lifecycle,
+            medical_db::audio_artifacts::AudioLifecycle::Finalized,
+            "full AEAD verification finalizes the evidence"
+        );
+        assert!(
+            state.ciphertext_sha256.is_some() && state.ciphertext_len.is_some(),
+            "finalized state carries ciphertext identity"
+        );
     }
 
     /// The bps bound its transcription-side sibling
@@ -1306,16 +1555,21 @@ mod tests {
         use medical_core::types::settings::AppConfig;
 
         let provider = Arc::new(MockCompletionProvider::new("mock", "x", 1));
-        let (state, _) = crate::commands::generation::test_helpers::build_test_state_with_provider(
-            AppConfig::default(),
-            "",
-            provider,
-        )
-        .await;
+        let (mut state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_provider(
+                AppConfig::default(),
+                "",
+                provider,
+            )
+            .await;
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let wav_path = tmp.path().join("discarded-take.wav");
         std::fs::write(&wav_path, b"RIFF plaintext capture").expect("write wav");
+        // Stage02 B1a: the discard shred runs under the artifact guard for
+        // the canonical data dir; point the test state's data_dir at the
+        // real temp dir holding the WAV so the guard canonicalizes.
+        state.data_dir = tmp.path().to_path_buf();
         *state.current_recording.lock().unwrap() = Some(CurrentRecording {
             id: Uuid::new_v4().to_string(),
             wav_path: wav_path.clone(),

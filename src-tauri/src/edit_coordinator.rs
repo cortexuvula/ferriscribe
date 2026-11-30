@@ -1,0 +1,2338 @@
+//! Edit coordinator (Stage15 E1b, selected-e1-runtime-contract §4,
+//! selected-edit-contract §3, DB-safety plan 2026-11-05 DB-04).
+//!
+//! Replaces the unsafe single-slot `pending_edit` model FOR THE NEW
+//! protocol (the legacy slot and its flush keep their exact semantics
+//! until the Stage16 frontend migration — nothing here claims the old
+//! callers are protected yet).
+//!
+//! What this module owns:
+//!
+//! - **Sessions** — backend-issued UUIDs bound SERVER-SIDE to the
+//!   coordinator's app epoch (fresh per process, memory-only) and to
+//!   the actual webview identity taken from the injected Tauri context,
+//!   never a caller-controlled owner label. Retired/old-epoch/spoofed
+//!   webview requests refuse BEFORE any DB mutation.
+//! - **The operation registry** — keyed immutable entries for every
+//!   `(session, recording, incarnation, field, sequence, operationId)`,
+//!   retaining pending values, in-flight worker handles, exact terminal
+//!   outcomes and per-target sequence highwaters. Entries are never
+//!   evicted during the epoch; a flush snapshots work instead of taking
+//!   the only copy; no `.take()` of the sole copy across an await.
+//! - **Admission ordering** — per-target
+//!   `(recording, incarnation, field)` admission serializes DB saves so
+//!   backend registration order — not worker arrival order — decides
+//!   what commits. A newer registered sequence fences any older NOT YET
+//!   committed operation in the same session+target; an acknowledged
+//!   older operation can never clear or resurrect newer work.
+//! - **Cancellation-safe ownership** — every save runs in a backend-
+//!   owned task; the awaiting IPC caller may disappear without aborting
+//!   the durable worker or discarding retry state. Post-commit/pre-ack
+//!   cancellation reconciles via the DURABLE RECEIPT (exact replay),
+//!   never a duplicate semantic apply.
+//! - **Flush** — an explicit finite report of committed/replayed,
+//!   pending, failed/conflicting and uncertain operations with handles
+//!   retained. (Callable core only; terminal exit wiring is Stage16.)
+//!
+//! Lock discipline (selected-edit-contract §1): the registry mutex is a
+//! bounded in-memory critical section — it is NEVER held across a DB,
+//! UI, network or worker await. Ordering is per-target admission →
+//! (field-only saves need no artifact guard) → short DB transaction;
+//! the registry is never acquired from inside a DB/artifact lock.
+//! Distinct fields/recordings stay independently live; there is no
+//! global IO serialization across unrelated targets.
+
+use std::collections::{HashMap, HashSet};
+
+#[path = "edit_frontier.rs"]
+mod frontier;
+pub use frontier::{FrontierPhase, IdentityRead};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use medical_core::error::AppError;
+use medical_db::content_edit::{
+    ContentEditError, EditOperation, EditReceipt, EditReceiptRepo, ReceiptOutcome, StoredReceipt,
+    parse_canonical_decimal,
+};
+use medical_db::content_identity::{ContentField, ContentIdentityRepo, FieldMutationIdentity};
+use medical_db::generated_drafts::{ConflictReason, GeneratedDraftsRepo, NewGeneratedDraft};
+#[cfg(test)]
+use tokio::sync::oneshot;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use uuid::Uuid;
+
+use crate::commands::recordings_edit::{
+    max_chars_for_field, persist_edited_field_in_tx, persist_synopsis_in_tx,
+};
+
+/// The trusted command context, extracted at the Tauri command boundary
+/// from the ACTUAL injected webview identity (`Webview::label()`). The
+/// coordinator binds every session to the context that began it; a
+/// different webview presenting a session id is refused. Tests build an
+/// explicit synthetic context — that is a test core seam, not native
+/// IPC, and the tests do not pretend otherwise.
+#[derive(Debug, Clone)]
+pub struct TrustedContext {
+    pub webview_label: String,
+}
+
+/// Bounded test/boundary hooks at the three protocol boundaries named
+/// by the contract: target admission, pre-transaction and
+/// post-commit/pre-ack. Production leaves this empty; tests install
+/// deterministic gates (no sleeps are used as race proof).
+pub type HookFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub type HookFn = Arc<dyn Fn(HookPoint, Uuid) -> HookFuture + Send + Sync>;
+
+/// Persistence-layer clock source (Stage15 closure E15-3 seam,
+/// FERRISCRIBE-STAGE15-CLOSE-20261112): returns the RFC 3339 stamp the
+/// editor primitive writes into `updated_at` and the per-field LWW
+/// revision row. Default production is the LIVE wall clock; the test or
+/// compile-time `synthetic-native`-only
+/// constructor below can inject a fixed clock so the fixed-clock ABA
+/// oracle can freeze the persistence layer exactly (equal LWW stamps
+/// with advancing generations). The delegate is per-coordinator and
+/// IMMUTABLE for the instance's lifetime — no global mutable clock, no
+/// override window, nothing that could leak across coordinators, tests,
+/// async migrations or recordings; every default production construction is
+/// provably on the live clock.
+pub type ClockFn = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// The production clock: live `Utc::now`, RFC 3339, same shape the
+/// persist arms previously computed inline.
+fn live_clock() -> ClockFn {
+    Arc::new(|| chrono::Utc::now().to_rfc3339())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPoint {
+    /// Acquired the per-target admission lock, before the authoritative
+    /// re-authentication/fence pass.
+    Admission,
+    /// Session/epoch re-authenticated (initial pass), before the DB
+    /// transaction opens. Fires BEFORE the per-target admission is
+    /// acquired (R3 P-2): a save parked here holds nothing, so newer
+    /// registrations complete; the authoritative fence re-check under
+    /// the admission then fences an older not-yet-committed save.
+    PreTransaction,
+    /// Transaction committed, before the outcome lands in the registry
+    /// (the exact post-commit/pre-ack cancellation window).
+    PostCommitPreAck,
+}
+
+/// Typed coordinator refusals. Every refusal names its reason; none of
+/// them is an ordinary success. (`Display` is implemented by hand —
+/// this crate deliberately does not take a `thiserror` dependency.)
+#[derive(Debug)]
+pub enum CoordinatorError {
+    UnknownSession(Uuid),
+    SessionRetired(Uuid),
+    OldEpoch { op: Uuid, live: Uuid },
+    SpoofedWebview { webview: String, session: Uuid },
+    UnknownOperation(Uuid),
+    SequenceCollision { sequence: i64 },
+    DuplicateMismatch(Uuid),
+    MalformedEnvelope(String),
+    Database(String),
+    RetireRefused(Uuid),
+}
+impl std::fmt::Display for CoordinatorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownSession(id) => write!(f, "session {id} is unknown in this app epoch"),
+            Self::SessionRetired(id) => write!(f, "session {id} is retired"),
+            Self::OldEpoch { op, live } => write!(
+                f,
+                "operation carries app epoch {op} but this process is {live}; refusing before any DB mutation"
+            ),
+            Self::SpoofedWebview { webview, session } => write!(
+                f,
+                "webview {webview:?} is not the webview that began session {session}"
+            ),
+            Self::UnknownOperation(id) => {
+                write!(f, "operation {id} is unknown or belongs to another session")
+            }
+            Self::SequenceCollision { sequence } => write!(
+                f,
+                "sequence {sequence} for this target is already registered to another operation"
+            ),
+            Self::DuplicateMismatch(id) => write!(
+                f,
+                "operation {id} was registered with a different envelope or value; refusing the mismatch"
+            ),
+            Self::MalformedEnvelope(reason) => write!(f, "malformed operation envelope: {reason}"),
+            Self::Database(reason) => write!(f, "database error: {reason}"),
+            Self::RetireRefused(id) => write!(
+                f,
+                "session {id} still has unresolved work (pending/in-flight/failed/conflicting operations)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CoordinatorError {}
+
+impl From<CoordinatorError> for AppError {
+    fn from(e: CoordinatorError) -> Self {
+        AppError::Other(e.to_string())
+    }
+}
+
+/// The wire-shaped registration request as it crosses the IPC boundary
+/// (camelCase on the wire; the command layer maps). Decimal fields are
+/// STRINGS — checked here, never normalized.
+#[derive(Debug, Clone)]
+pub struct RegisterRequest {
+    pub operation_id: Uuid,
+    pub app_epoch: Uuid,
+    pub session_id: Uuid,
+    pub recording_id: Uuid,
+    pub incarnation: Uuid,
+    pub field: ContentField,
+    pub sequence: String,
+    pub expected_generation: String,
+    pub value: String,
+}
+
+impl RegisterRequest {
+    /// Validate + collapse into the typed immutable operation. Refuses
+    /// unknown field, malformed/overflowing decimal strings, sequence
+    /// below 1, negative expected generation — every one BEFORE any
+    /// registry or DB mutation.
+    pub fn into_operation(self) -> Result<(EditOperation, String), CoordinatorError> {
+        let field_ok = ContentField::ALL.contains(&self.field);
+        if !field_ok {
+            return Err(CoordinatorError::MalformedEnvelope(format!(
+                "field {:?} is outside the closed seven-field vocabulary",
+                self.field.as_str()
+            )));
+        }
+        let Some(sequence) = parse_canonical_decimal(&self.sequence, i64::MAX) else {
+            return Err(CoordinatorError::MalformedEnvelope(format!(
+                "sequence {:?} is not a canonical decimal string in 1..=i64::MAX",
+                self.sequence
+            )));
+        };
+        if sequence < 1 {
+            return Err(CoordinatorError::MalformedEnvelope(format!(
+                "sequence {sequence} is below 1"
+            )));
+        }
+        let Some(expected_generation) =
+            parse_canonical_decimal(&self.expected_generation, i64::MAX)
+        else {
+            return Err(CoordinatorError::MalformedEnvelope(format!(
+                "expectedGeneration {:?} is not a canonical decimal string",
+                self.expected_generation
+            )));
+        };
+        // Caps: the editor's own per-field cap applies to the new
+        // protocol identically (defense in depth; empty = clear bypasses
+        // the cap, matching the editor).
+        let max_chars = max_chars_for_field(self.field.as_str());
+        if !self.value.is_empty() && self.value.chars().count() > max_chars {
+            return Err(CoordinatorError::MalformedEnvelope(format!(
+                "field '{}' value exceeds {max_chars} character limit",
+                self.field.as_str()
+            )));
+        }
+        Ok((
+            EditOperation {
+                operation_id: self.operation_id,
+                app_epoch: self.app_epoch,
+                session_id: self.session_id,
+                recording_id: self.recording_id,
+                incarnation: self.incarnation,
+                field: self.field,
+                sequence,
+                expected_generation,
+            },
+            self.value,
+        ))
+    }
+}
+
+/// Registration outcome (contract §2): exact accepted/duplicate/stale/
+/// refused result plus the operation key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisterOutcome {
+    Accepted,
+    /// Same operation UUID with the exact same envelope and value —
+    /// idempotent re-registration; the original entry (and any of its
+    /// progress) is retained untouched.
+    Duplicate,
+    /// An older sequence than one already registered for this
+    /// session+target: a delayed older register cannot displace newest
+    /// work or resurrect acknowledged obsolete work.
+    Stale {
+        highwater: i64,
+    },
+}
+
+/// The save outcome (contract §2): `applied` or `replayed` with the
+/// exact durable receipt, or `stale`/`conflict`/`refused`/`failed`
+/// with the unsaved/retryable state.
+#[derive(Debug, Clone)]
+pub enum SaveOutcome {
+    Applied(EditReceipt),
+    Replayed(EditReceipt),
+    Stale {
+        highwater: i64,
+    },
+    /// Another writer changed the expected identity. The operation and
+    /// its value are RETAINED in the registry; the holder re-reads,
+    /// reconciles, and retries as an explicit NEW operation. The
+    /// expected identity is never silently refreshed inside the
+    /// comparison.
+    Conflict {
+        current_generation: i64,
+    },
+    Refused(String),
+    /// The transaction failed and rolled back atomically; the operation
+    /// is retained and a same-process retry is possible.
+    Failed {
+        reason: String,
+        retryable: bool,
+    },
+}
+
+/// Terminal-vs-live view of one registry entry for status reads.
+#[derive(Debug, Clone)]
+pub enum OperationStatus {
+    Pending,
+    InFlight,
+    Applied {
+        receipt: EditReceipt,
+        acknowledged: bool,
+    },
+    Stale,
+    Conflict {
+        current_generation: i64,
+    },
+    Failed {
+        reason: String,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+/// The finite flush report (contract §4): exact keys per bucket,
+/// handles retained. `all_settled` is true ONLY when the flush was not
+/// refused AND genuinely nothing is pending/failed/conflicting/uncertain
+/// — an empty acknowledged registry succeeds; timeout/cancel is not
+/// acknowledgment; an authentication-refused flush never claims
+/// settled.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct FlushReport {
+    pub committed: Vec<String>,
+    pub replayed: Vec<String>,
+    /// Fenced by a newer registered operation in the same
+    /// session+target — superseded, never committable.
+    pub stale: Vec<String>,
+    pub conflicting: Vec<String>,
+    pub failed: Vec<String>,
+    /// Not resolved at flush return (worker still in flight).
+    pub uncertain: Vec<String>,
+    /// The flush itself was REFUSED for the calling context
+    /// (authentication/session failure) — truthful finite uncertainty,
+    /// never a default empty success: `all_settled` is FALSE for a
+    /// refused report and NO protected operation keys are leaked to a
+    /// context that failed authentication (R3 repair P-3; the pre-R3
+    /// code returned `FlushReport::default()`, which reported
+    /// all_settled about a session with unresolved pending work).
+    pub refused: Option<String>,
+}
+
+impl FlushReport {
+    /// Count one refused flush even when authentication intentionally hides
+    /// protected operation keys. Otherwise count unresolved operations.
+    pub fn diagnostic(&self) -> Option<medical_db::diagnostics::DiagnosticRecord> {
+        let count = (self.conflicting.len() as u64)
+            .saturating_add(self.failed.len() as u64)
+            .saturating_add(self.uncertain.len() as u64)
+            .max(u64::from(self.refused.is_some()));
+        (count > 0).then(|| {
+            medical_db::diagnostics::DiagnosticRecord::new(
+                medical_db::diagnostics::DiagnosticCategory::EditBarrierRefused,
+                count,
+            )
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn all_settled(&self) -> bool {
+        self.diagnostic().is_none()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SessionRecord {
+    epoch: Uuid,
+    webview_label: String,
+    retired: Option<String>,
+    /// Ready only after the frontend installs freeze/resume listeners.
+    frontier_ready: bool,
+}
+
+/// One keyed immutable registry entry. The value and the outcome live
+/// here for the whole epoch — a flush snapshots this entry; it never
+/// takes the only copy out.
+#[derive(Debug)]
+struct OpEntry {
+    operation: EditOperation,
+    value: String,
+    state: OpState,
+    acknowledged: bool,
+    /// Sticky: this operation reached a durable `Applied` commit at some
+    /// point in this epoch. A committed operation is never fenced as
+    /// "not yet committed" by a newer registration, and a later re-save
+    /// RECONCILES its durable receipt instead of rewriting text.
+    committed_in_epoch: bool,
+    /// Completion signal for the current worker (owned by the registry,
+    /// never aborted by caller cancellation).
+    completion: Option<Arc<Notify>>,
+    /// The backend-owned save worker's join handle, retained so flush
+    /// (and diagnostics) can observe it. NEVER aborted — cancellation
+    /// of an awaiting caller must not kill the durable worker.
+    worker_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone)]
+enum OpState {
+    Pending,
+    InFlight,
+    Applied(EditReceipt),
+    Stale { highwater: i64 },
+    Conflict { current_generation: i64 },
+    Failed { reason: String },
+    Refused { reason: String },
+}
+
+impl OpState {
+    fn unresolved(&self) -> bool {
+        matches!(
+            self,
+            OpState::Pending
+                | OpState::InFlight
+                | OpState::Failed { .. }
+                | OpState::Conflict { .. }
+        )
+    }
+}
+
+/// Target key: admission and highwater scope. Distinct fields and
+/// distinct recordings are independent; a reinserted recording has a
+/// new incarnation, so its old target's work can never fence or apply
+/// to the new incarnation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TargetKey {
+    session_id: Uuid,
+    recording_id: Uuid,
+    incarnation: Uuid,
+    field: ContentField,
+}
+
+/// Internal dispatch for `save_operation`'s registry pass.
+enum SettleAction {
+    Return(SaveOutcome),
+    Join,
+    /// Drive (or re-drive) the owned worker. `was_applied` marks an
+    /// entry that already reached a terminal `Applied` in this epoch:
+    /// its re-drive is a DURABLE RECEIPT recheck (contract §3: replay
+    /// reconciles the durable receipt and authenticates the recording
+    /// incarnation FIRST — a purged recording must refuse, never replay
+    /// from the in-memory registry).
+    Start {
+        was_applied: bool,
+    },
+}
+
+#[derive(Default)]
+struct Registry {
+    sessions: HashMap<Uuid, SessionRecord>,
+    frontier: Option<frontier::ClosingFrontier>,
+    frontier_flushes: Vec<tokio::task::JoinHandle<()>>,
+    ops: HashMap<Uuid, OpEntry>,
+    highwater: HashMap<TargetKey, i64>,
+}
+
+/// Shared cross-writer admission key: producer publishes, editor saves,
+/// mobile `document_put` and explicit draft apply all contend on the
+/// recording target itself — the per-session `TargetKey` orders sequences
+/// WITHIN one webview session, not across writers (Stage17 E2 contract
+/// §1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SharedTargetKey {
+    recording_id: Uuid,
+    incarnation: Uuid,
+    field: ContentField,
+}
+
+/// One frontend participant's answer to a producer publication rendezvous.
+#[derive(Debug, Clone)]
+pub struct RendezvousAck {
+    pub session_id: Uuid,
+    pub clean: bool,
+    pub has_unresolved_local_work: bool,
+}
+
+/// Bounded live-editor publication rendezvous window (contract §3.2:
+/// 1,500–2,000 ms — never block forever, never overwrite uncertain state).
+const PRODUCER_RENDEZVOUS_TIMEOUT_MS: u64 = 1_800;
+
+/// Collector for one rendezvous nonce: which live sessions answered and
+/// whether each reported a clean frontier.
+#[derive(Debug, Default)]
+struct RendezvousCollector {
+    /// session_id → reported clean (true = clean).
+    answers: HashMap<Uuid, bool>,
+}
+
+/// A pending draft that failed to persist to DB, held in process-owned
+/// retry memory. These never fall back to plaintext files.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct RetryDraft {
+    pub job_id: Uuid,
+    pub recording_id: Uuid,
+    pub incarnation: Uuid,
+    pub field: ContentField,
+    pub doc_type: String,
+    pub body: String,
+    pub bound_metadata_json: String,
+    pub captured_target_generation: i64,
+    pub captured_inputs_json: String,
+    pub observed_target_generation: i64,
+    pub provider_name: String,
+    pub model_name: String,
+    pub conflict_reason: String,
+    pub last_error: String,
+    pub created_at: String,
+}
+
+/// Maximum number of retry entries in the bounded process-owned memory.
+/// When at capacity, new producer starts are refused before inference.
+#[allow(dead_code)]
+pub const MAX_RETRY_DRAFTS: usize = 64;
+
+struct Inner {
+    app_epoch: Uuid,
+    db: Arc<medical_db::Database>,
+    registry: AsyncMutex<Registry>,
+    /// Per-target admission locks. The outer map lock is held only to
+    /// look up/clone the Arc — never across an await on the admission.
+    admissions: StdMutex<HashMap<TargetKey, Arc<AsyncMutex<()>>>>,
+    /// Shared CROSS-WRITER admission locks (recording, incarnation, field)
+    /// — producer publishes, editor saves, mobile document_put and draft
+    /// apply contend here (Stage17 E2 §1.2). Same clone-only map lock rule.
+    shared_admissions: StdMutex<HashMap<SharedTargetKey, Arc<AsyncMutex<()>>>>,
+    hooks: StdMutex<Vec<HookFn>>,
+    /// E15-3 seam: the persistence-layer stamp source.
+    clock: ClockFn,
+    /// E2: bounded process-owned retry memory for unpersisted drafts.
+    retry_drafts: StdMutex<HashMap<Uuid, RetryDraft>>,
+    /// E2/C2: pre-inference capacity reservations. Counted together with
+    /// stored entries against MAX_RETRY_DRAFTS so a full memory refuses
+    /// new producer starts BEFORE inference.
+    retry_reservations: std::sync::atomic::AtomicUsize,
+    /// E2/C2 (R4): once set, new producer admission (reservations) is
+    /// sealed for the coordinated exit barrier — no new producer can start
+    /// mid-close; outstanding reservations then hold the barrier.
+    producer_admission_sealed: std::sync::atomic::AtomicBool,
+    /// E2/C1: live frontend answers to producer publication rendezvous
+    /// nonces (removed on completion or timeout).
+    rendezvous_collectors: StdMutex<HashMap<Uuid, Arc<StdMutex<RendezvousCollector>>>>,
+    #[cfg(test)]
+    publication_transport: StdMutex<Option<PublicationTransport>>,
+    #[cfg(test)]
+    publication_pause: StdMutex<Option<TestPublicationPause>>,
+}
+
+/// The backend edit coordinator. One instance lives in `AppState` for
+/// the whole process; `app_epoch` is minted at construction (memory
+/// only — a new process is a new epoch and every old-epoch request
+/// refuses before the DB).
+#[derive(Clone)]
+pub struct EditCoordinator {
+    inner: Arc<Inner>,
+}
+
+pub struct SessionInfo {
+    pub session_id: Uuid,
+    pub app_epoch: Uuid,
+}
+
+impl EditCoordinator {
+    pub fn new(db: Arc<medical_db::Database>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                app_epoch: Uuid::new_v4(),
+                db,
+                registry: AsyncMutex::new(Registry::default()),
+                admissions: StdMutex::new(HashMap::new()),
+                shared_admissions: StdMutex::new(HashMap::new()),
+                hooks: StdMutex::new(Vec::new()),
+                clock: live_clock(),
+                retry_drafts: StdMutex::new(HashMap::new()),
+                retry_reservations: std::sync::atomic::AtomicUsize::new(0),
+                producer_admission_sealed: std::sync::atomic::AtomicBool::new(false),
+                rendezvous_collectors: StdMutex::new(HashMap::new()),
+                #[cfg(test)]
+                publication_transport: StdMutex::new(None),
+                #[cfg(test)]
+                publication_pause: StdMutex::new(None),
+            }),
+        }
+    }
+
+    /// Test/synthetic-native construction with an injected persistence-layer
+    /// clock (E15-3/Stage19 fixed-clock ABA oracle). Default production builds
+    /// do not contain this entry point and keep the live clock. The delegate
+    /// is immutable per instance —
+    /// concurrency-safe by construction, nothing to restore or leak.
+    #[cfg(any(test, feature = "synthetic-native"))]
+    pub fn with_clock_for_tests(db: Arc<medical_db::Database>, clock: ClockFn) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                app_epoch: Uuid::new_v4(),
+                db,
+                registry: AsyncMutex::new(Registry::default()),
+                admissions: StdMutex::new(HashMap::new()),
+                shared_admissions: StdMutex::new(HashMap::new()),
+                hooks: StdMutex::new(Vec::new()),
+                clock,
+                retry_drafts: StdMutex::new(HashMap::new()),
+                retry_reservations: std::sync::atomic::AtomicUsize::new(0),
+                producer_admission_sealed: std::sync::atomic::AtomicBool::new(false),
+                rendezvous_collectors: StdMutex::new(HashMap::new()),
+                #[cfg(test)]
+                publication_transport: StdMutex::new(None),
+                #[cfg(test)]
+                publication_pause: StdMutex::new(None),
+            }),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn app_epoch(&self) -> Uuid {
+        self.inner.app_epoch
+    }
+
+    /// Install a boundary hook (test seam; production keeps this empty).
+    #[allow(dead_code)]
+    pub fn add_hook(&self, hook: HookFn) {
+        self.inner.hooks.lock().unwrap().push(hook);
+    }
+
+    async fn run_hooks(&self, point: HookPoint, operation: Uuid) {
+        let hooks: Vec<HookFn> = self.inner.hooks.lock().unwrap().clone();
+        for hook in hooks {
+            hook(point, operation).await;
+        }
+    }
+
+    /// Authenticate a session against the trusted context. Fails closed
+    /// on unknown session, retired session, spoofed webview, and — for
+    /// operations carrying their own epoch — any epoch but the live
+    /// one. All BEFORE any DB mutation.
+    fn authenticate(
+        &self,
+        registry: &Registry,
+        ctx: &TrustedContext,
+        session_id: &Uuid,
+        op_epoch: Option<Uuid>,
+    ) -> Result<SessionRecord, CoordinatorError> {
+        if let Some(op_epoch) = op_epoch
+            && op_epoch != self.inner.app_epoch
+        {
+            return Err(CoordinatorError::OldEpoch {
+                op: op_epoch,
+                live: self.inner.app_epoch,
+            });
+        }
+        let record = registry
+            .sessions
+            .get(session_id)
+            .ok_or(CoordinatorError::UnknownSession(*session_id))?;
+        if record.epoch != self.inner.app_epoch {
+            return Err(CoordinatorError::OldEpoch {
+                op: record.epoch,
+                live: self.inner.app_epoch,
+            });
+        }
+        if record.retired.is_some() {
+            return Err(CoordinatorError::SessionRetired(*session_id));
+        }
+        if record.webview_label != ctx.webview_label {
+            return Err(CoordinatorError::SpoofedWebview {
+                webview: ctx.webview_label.clone(),
+                session: *session_id,
+            });
+        }
+        Ok(record.clone())
+    }
+
+    /// Issue a new session bound to the live app epoch and the actual
+    /// webview identity from the injected Tauri context. Session
+    /// recreation does NOT silently retire unresolved predecessor work
+    /// — predecessor sessions keep their entries and their own
+    /// retirement checks.
+    pub async fn begin_session(
+        &self,
+        ctx: &TrustedContext,
+    ) -> Result<SessionInfo, CoordinatorError> {
+        let session_id = Uuid::new_v4();
+        let mut registry = self.inner.registry.lock().await;
+        if let Some(frontier) = registry.frontier.as_mut() {
+            if frontier.committed {
+                return Err(frontier::refused("closing admission committed"));
+            }
+            frontier.invalidated = true;
+        }
+        // A reload never inherits the old listener readiness or silently
+        // retires its operations. Explicit retirement/reconciliation is owed.
+        for record in registry
+            .sessions
+            .values_mut()
+            .filter(|s| s.webview_label == ctx.webview_label)
+        {
+            record.frontier_ready = false;
+        }
+        registry.sessions.insert(
+            session_id,
+            SessionRecord {
+                epoch: self.inner.app_epoch,
+                webview_label: ctx.webview_label.clone(),
+                retired: None,
+                frontier_ready: false,
+            },
+        );
+        Ok(SessionInfo {
+            session_id,
+            app_epoch: self.inner.app_epoch,
+        })
+    }
+
+    /// Retire a session. Refuses while any of its operations is
+    /// unresolved (pending / in-flight / failed / conflicting — i.e.
+    /// work whose value is not durably settled). On success the
+    /// retirement is recorded for this epoch; further requests for the
+    /// session refuse.
+    pub async fn retire_session(
+        &self,
+        ctx: &TrustedContext,
+        session_id: &Uuid,
+    ) -> Result<(), CoordinatorError> {
+        let mut registry = self.inner.registry.lock().await;
+        self.authenticate(&registry, ctx, session_id, None)?;
+        let unresolved = registry
+            .ops
+            .values()
+            .any(|entry| entry.operation.session_id == *session_id && entry.state.unresolved());
+        if unresolved {
+            return Err(CoordinatorError::RetireRefused(*session_id));
+        }
+        if let Some(frontier) = registry.frontier.as_mut() {
+            if frontier.committed {
+                return Err(frontier::refused("closing admission committed"));
+            }
+            frontier.invalidated = true;
+        }
+        if let Some(record) = registry.sessions.get_mut(session_id) {
+            record.retired = Some("retired".into());
+        }
+        Ok(())
+    }
+
+    /// Register an operation. Envelope validation happens first (no
+    /// mutation on malformed input); then admission: exact duplicates
+    /// are idempotent, sequence collisions with a DIFFERENT operation
+    /// refuse, and a sequence below the session+target highwater is
+    /// fenced as stale — a delayed older register can never displace
+    /// newest work or resurrect acknowledged obsolete work. The
+    /// registry critical section runs UNDER the per-target admission
+    /// (R3 repair P-2) so the highwater this registration raises is
+    /// serialized against any older save's authoritative admission-time
+    /// fence check (contract §3).
+    pub async fn register_operation(
+        &self,
+        ctx: &TrustedContext,
+        request: RegisterRequest,
+    ) -> Result<(EditOperation, RegisterOutcome), CoordinatorError> {
+        let (operation, value) = request.into_operation()?;
+        let key = TargetKey {
+            session_id: operation.session_id,
+            recording_id: operation.recording_id,
+            incarnation: operation.incarnation,
+            field: operation.field,
+        };
+
+        // Shared CROSS-WRITER admission (Stage17 E2 §1.2): producer
+        // publishes, mobile document_put and draft apply contend with
+        // editor registrations on the recording target itself. Acquired
+        // BEFORE the per-session admission — the same order every other
+        // acquirer uses (shared → per-session → registry).
+        let _shared_guard = self
+            .acquire_shared_admission(SharedTargetKey {
+                recording_id: operation.recording_id,
+                incarnation: operation.incarnation,
+                field: operation.field,
+            })
+            .await;
+
+        // Per-target admission around the registry critical section: the
+        // map lock is held only to clone the Arc — never across the
+        // await — and the registry is acquired only AFTER the admission,
+        // the same order `execute_save` uses (never the reverse).
+        let admission = {
+            let mut map = self.inner.admissions.lock().unwrap();
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+        let _registration_guard = admission.lock().await;
+
+        let mut registry = self.inner.registry.lock().await;
+        self.authenticate(
+            &registry,
+            ctx,
+            &operation.session_id,
+            Some(operation.app_epoch),
+        )?;
+
+        // Envelope coherence: the expected identity's recording/incarnation
+        // must match the outer envelope (contract §2).
+        // (Field is the outer `field` by construction; recording/incarnation
+        // equality is enforced by constructing the expected identity from
+        // the envelope at save time — nothing else is trusted.)
+
+        // Same op id: exact duplicate is idempotent; any difference refuses.
+        if let Some(existing) = registry.ops.get(&operation.operation_id) {
+            if existing.operation == operation && existing.value == value {
+                return Ok((operation, RegisterOutcome::Duplicate));
+            }
+            return Err(CoordinatorError::DuplicateMismatch(operation.operation_id));
+        }
+
+        // Atomic with actual registry acceptance, including registrations
+        // delayed on target admission: an ack cannot race a late insertion.
+        if let Some(frontier) = &registry.frontier
+            && (frontier.committed || frontier.sealed.contains(&operation.session_id))
+        {
+            return Err(frontier::refused(
+                "input registration sealed; resume exact closing attempt",
+            ));
+        }
+        let highwater = registry.highwater.get(&key).copied().unwrap_or(0);
+        // Sequence REUSE refuses before the fence: a sequence already
+        // owned by another operation in this session+target is a caller
+        // protocol violation, not a merely delayed older register. This
+        // check must run BEFORE the highwater fence or the `==` case is
+        // unreachable (the owning registration already raised the
+        // highwater to that sequence).
+        if registry.ops.values().any(|entry| {
+            entry.operation.session_id == operation.session_id
+                && entry.operation.recording_id == operation.recording_id
+                && entry.operation.incarnation == operation.incarnation
+                && entry.operation.field == operation.field
+                && entry.operation.sequence == operation.sequence
+        }) {
+            return Err(CoordinatorError::SequenceCollision {
+                sequence: operation.sequence,
+            });
+        }
+        if operation.sequence <= highwater {
+            // Fenced by a newer registration in this session+target.
+            return Ok((operation, RegisterOutcome::Stale { highwater }));
+        }
+        registry.highwater.insert(key, operation.sequence);
+        registry.ops.insert(
+            operation.operation_id,
+            OpEntry {
+                operation,
+                value,
+                state: OpState::Pending,
+                acknowledged: false,
+                committed_in_epoch: false,
+                completion: None,
+                worker_handle: None,
+            },
+        );
+        Ok((operation, RegisterOutcome::Accepted))
+    }
+
+    /// Read-only status of one operation (by key, session-scoped).
+    pub async fn operation_status(
+        &self,
+        ctx: &TrustedContext,
+        session_id: &Uuid,
+        operation_id: &Uuid,
+    ) -> Result<OperationStatus, CoordinatorError> {
+        let registry = self.inner.registry.lock().await;
+        self.authenticate(&registry, ctx, session_id, None)?;
+        let entry = registry
+            .ops
+            .get(operation_id)
+            .filter(|e| e.operation.session_id == *session_id)
+            .ok_or(CoordinatorError::UnknownOperation(*operation_id))?;
+        Ok(match &entry.state {
+            OpState::Pending => OperationStatus::Pending,
+            OpState::InFlight => OperationStatus::InFlight,
+            OpState::Applied(receipt) => OperationStatus::Applied {
+                receipt: receipt.clone(),
+                acknowledged: entry.acknowledged,
+            },
+            OpState::Stale { .. } => OperationStatus::Stale,
+            OpState::Conflict { current_generation } => OperationStatus::Conflict {
+                current_generation: *current_generation,
+            },
+            OpState::Failed { reason } => OperationStatus::Failed {
+                reason: reason.clone(),
+            },
+            OpState::Refused { reason } => OperationStatus::Refused {
+                reason: reason.clone(),
+            },
+        })
+    }
+
+    /// Exact acknowledgment (contract §2): takes the operation UUID AND
+    /// the full envelope; never recording/field alone. Only the exact
+    /// operation's entry is marked; a newer operation's work is never
+    /// cleared or resurrected by an older operation's acknowledgment.
+    pub async fn acknowledge_operation(
+        &self,
+        ctx: &TrustedContext,
+        operation: &EditOperation,
+    ) -> Result<(), CoordinatorError> {
+        let mut registry = self.inner.registry.lock().await;
+        self.authenticate(
+            &registry,
+            ctx,
+            &operation.session_id,
+            Some(operation.app_epoch),
+        )?;
+        let entry = registry
+            .ops
+            .get_mut(&operation.operation_id)
+            .ok_or(CoordinatorError::UnknownOperation(operation.operation_id))?;
+        if entry.operation != *operation {
+            return Err(CoordinatorError::DuplicateMismatch(operation.operation_id));
+        }
+        if !matches!(entry.state, OpState::Applied(_)) {
+            return Err(CoordinatorError::MalformedEnvelope(format!(
+                "operation {} is not in the applied state; only an exact durable outcome \
+                 may be acknowledged",
+                operation.operation_id
+            )));
+        }
+        entry.acknowledged = true;
+        Ok(())
+    }
+
+    /// Save one operation. The durable work runs in a backend-owned
+    /// task; the returned future merely awaits its outcome — dropping
+    /// the future (IPC caller cancellation) does NOT abort the worker
+    /// or discard the work. Re-saving a settled operation reconciles:
+    /// an applied operation replays its exact durable receipt.
+    pub async fn save_operation(
+        &self,
+        ctx: &TrustedContext,
+        operation_id: &Uuid,
+    ) -> Result<SaveOutcome, CoordinatorError> {
+        // Snapshot what we need under the registry lock, start (or join)
+        // the owned worker, then await OUTSIDE the lock.
+        let (notify, was_applied) = {
+            let mut registry = self.inner.registry.lock().await;
+            let (session_id, app_epoch, action) = {
+                let entry = registry
+                    .ops
+                    .get(operation_id)
+                    .ok_or(CoordinatorError::UnknownOperation(*operation_id))?;
+                self.authenticate(
+                    &registry,
+                    ctx,
+                    &entry.operation.session_id,
+                    Some(entry.operation.app_epoch),
+                )?;
+                let action = match &entry.state {
+                    // A prior terminal Applied does NOT replay from
+                    // memory: re-drive the worker, which reconciles the
+                    // DURABLE receipt first (purged recording → refuse)
+                    // and replays the exact stored receipt otherwise.
+                    OpState::Applied(_) => SettleAction::Start { was_applied: true },
+                    OpState::Stale { highwater } => SettleAction::Return(SaveOutcome::Stale {
+                        highwater: *highwater,
+                    }),
+                    OpState::Refused { reason } => {
+                        SettleAction::Return(SaveOutcome::Refused(reason.clone()))
+                    }
+                    OpState::Conflict { current_generation } => {
+                        SettleAction::Return(SaveOutcome::Conflict {
+                            current_generation: *current_generation,
+                        })
+                    }
+                    OpState::InFlight => SettleAction::Join,
+                    OpState::Failed { .. } | OpState::Pending => {
+                        SettleAction::Start { was_applied: false }
+                    }
+                };
+                (
+                    entry.operation.session_id,
+                    entry.operation.app_epoch,
+                    action,
+                )
+            };
+            let _ = (session_id, app_epoch);
+            match action {
+                SettleAction::Return(outcome) => return Ok(outcome),
+                SettleAction::Join => {
+                    let entry = registry.ops.get(operation_id).expect("just checked");
+                    match entry.completion.clone() {
+                        Some(notify) => {
+                            drop(registry);
+                            return self.await_completion(notify, *operation_id).await;
+                        }
+                        // A worker settles by first taking `completion`:
+                        // between our two reads the state moved. The
+                        // terminal state is already visible — read it.
+                        None => return self.current_outcome(*operation_id).await,
+                    }
+                }
+                SettleAction::Start { was_applied } => {
+                    let notify = Arc::new(Notify::new());
+                    let entry = registry.ops.get_mut(operation_id).expect("just checked");
+                    entry.completion = Some(notify.clone());
+                    entry.state = OpState::InFlight;
+                    (notify, was_applied)
+                }
+            }
+        };
+
+        // Backend-owned worker: spawned on the tokio runtime, survives
+        // the caller's future being dropped.
+        let worker = {
+            let coordinator = self.clone();
+            let operation_id = *operation_id;
+            tokio::spawn(async move {
+                coordinator.execute_save(operation_id).await;
+            })
+        };
+        // Keep the handle in the registry so flush can observe it; the
+        // worker cannot be aborted by anyone (we never call abort).
+        {
+            let mut registry = self.inner.registry.lock().await;
+            if let Some(entry) = registry.ops.get_mut(operation_id) {
+                entry.worker_handle = Some(worker);
+            }
+        }
+        let outcome = self.await_completion(notify, *operation_id).await?;
+        // An entry that was ALREADY terminal-Applied re-drove the worker
+        // purely to reconcile the durable receipt: a confirmed commit is
+        // the exact-replay answer (contract §3), not a second apply. Any
+        // other outcome (refused/conflict after a purge, failure) passes
+        // through unchanged.
+        if was_applied && let SaveOutcome::Applied(receipt) = outcome {
+            return Ok(SaveOutcome::Replayed(receipt));
+        }
+        Ok(outcome)
+    }
+
+    /// Read the current terminal outcome of an operation (no waiting).
+    async fn current_outcome(&self, operation_id: Uuid) -> Result<SaveOutcome, CoordinatorError> {
+        let registry = self.inner.registry.lock().await;
+        Self::outcome_of(&registry, operation_id)
+    }
+
+    fn outcome_of(
+        registry: &Registry,
+        operation_id: Uuid,
+    ) -> Result<SaveOutcome, CoordinatorError> {
+        let entry = registry
+            .ops
+            .get(&operation_id)
+            .ok_or(CoordinatorError::UnknownOperation(operation_id))?;
+        Ok(match &entry.state {
+            OpState::Applied(receipt) => SaveOutcome::Applied(receipt.clone()),
+            OpState::Stale { highwater } => SaveOutcome::Stale {
+                highwater: *highwater,
+            },
+            OpState::Conflict { current_generation } => SaveOutcome::Conflict {
+                current_generation: *current_generation,
+            },
+            OpState::Refused { reason } => SaveOutcome::Refused(reason.clone()),
+            OpState::Failed { reason } => SaveOutcome::Failed {
+                reason: reason.clone(),
+                retryable: true,
+            },
+            OpState::Pending | OpState::InFlight => SaveOutcome::Failed {
+                reason: "worker settled without a terminal outcome".into(),
+                retryable: true,
+            },
+        })
+    }
+
+    async fn await_completion(
+        &self,
+        notify: Arc<Notify>,
+        operation_id: Uuid,
+    ) -> Result<SaveOutcome, CoordinatorError> {
+        notify.notified().await;
+        let registry = self.inner.registry.lock().await;
+        Self::outcome_of(&registry, operation_id)
+    }
+
+    /// The durable save worker. Runs to completion regardless of IPC
+    /// caller cancellation. Registry holds: bounded, never across an
+    /// await. DB work: per-target admission → short transaction.
+    async fn execute_save(&self, operation_id: Uuid) {
+        // Snapshot under a short hold.
+        let (operation, value, committed_in_epoch) = {
+            let registry = self.inner.registry.lock().await;
+            let Some(entry) = registry.ops.get(&operation_id) else {
+                return;
+            };
+            (
+                entry.operation,
+                entry.value.clone(),
+                entry.committed_in_epoch,
+            )
+        };
+        let key = TargetKey {
+            session_id: operation.session_id,
+            recording_id: operation.recording_id,
+            incarnation: operation.incarnation,
+            field: operation.field,
+        };
+
+        // Initial pass — re-authenticate and check the fence BEFORE the
+        // pre-transaction boundary (a cheap early-out for saves that are
+        // already fenced; the AUTHORITATIVE check runs under the
+        // per-target admission below).
+        if let Some(state) = {
+            let registry = self.inner.registry.lock().await;
+            Self::fence_state(
+                &registry,
+                &self.inner.app_epoch,
+                &operation,
+                &key,
+                committed_in_epoch,
+            )
+        } {
+            self.settle(operation_id, state, None).await;
+            return;
+        }
+
+        // Pre-transaction boundary (contract §4 test hook). Reached
+        // BEFORE the per-target admission is acquired (R3 repair P-2):
+        // a save parked here holds NOTHING, so a newer registration is
+        // never blocked by an older save that is past this initial
+        // fence but NOT yet committed — and the admission-time re-check
+        // below then fences exactly such a save as Stale.
+        self.run_hooks(HookPoint::PreTransaction, operation_id)
+            .await;
+
+        // Per-target admission. `register_operation` takes the SAME
+        // lock around its highwater update, so the authoritative fence
+        // below and every registration are serialized (contract §3 —
+        // shared per-target admission/transaction serialization; worker
+        // arrival order / the DB connection queue is NOT authority):
+        // either the newer registration completed first (its highwater
+        // is visible → this older NOT-YET-COMMITTED save is fenced
+        // Stale), or it waits on this admission until after the commit
+        // (this operation was ALREADY committed when the newer one
+        // registered — a committed operation is never fenced). The map
+        // lock is held only to clone the Arc — never across the await.
+        // Shared CROSS-WRITER admission (Stage17 E2 §1.2), acquired before
+        // the per-session admission — the same order `register_operation`
+        // uses, so editor saves and producer publishes serialize on the
+        // recording target.
+        let _shared_guard = self
+            .acquire_shared_admission(SharedTargetKey {
+                recording_id: operation.recording_id,
+                incarnation: operation.incarnation,
+                field: operation.field,
+            })
+            .await;
+
+        let admission = {
+            let mut map = self.inner.admissions.lock().unwrap();
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+        let _guard = admission.lock().await;
+        self.run_hooks(HookPoint::Admission, operation_id).await;
+
+        // Authoritative fence under the admission: a newer REGISTERED
+        // sequence fences this older NOT-YET-COMMITTED operation in the
+        // same session+recording+incarnation+target.
+        let fence = {
+            let registry = self.inner.registry.lock().await;
+            Self::fence_state(
+                &registry,
+                &self.inner.app_epoch,
+                &operation,
+                &key,
+                committed_in_epoch,
+            )
+        };
+        if let Some(state) = fence {
+            self.settle(operation_id, state, None).await;
+            return;
+        }
+
+        // Durable work on the blocking pool; the result is a terminal
+        // state (or Ok(receipt)). The persistence-layer stamp for THIS
+        // save is drawn from the coordinator clock once, on the async
+        // side, and threaded through to the in-transaction primitive
+        // (E15-3 seam — the persist arms never read a clock themselves).
+        let now_rfc3339 = (self.inner.clock)();
+        let db = Arc::clone(&self.inner.db);
+        let op = operation;
+        let value_for_db = value.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            Self::durable_apply(&db, &op, &value_for_db, committed_in_epoch, &now_rfc3339)
+        })
+        .await;
+
+        let state = match result {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(state)) => *state,
+            Err(join_err) => OpState::Failed {
+                reason: format!("save worker panicked: {join_err}"),
+            },
+        };
+
+        // Post-commit/pre-ack boundary: if this is an Applied state,
+        // the commit is durable but the registry (and any ack) is not
+        // yet updated — the exact cancellation window the contract
+        // names. A dropped caller here reconciles by replay.
+        let is_applied = matches!(state, OpState::Applied(_));
+        if is_applied {
+            self.run_hooks(HookPoint::PostCommitPreAck, operation_id)
+                .await;
+        }
+        self.settle(operation_id, state, None).await;
+    }
+
+    /// Fence/admission state for one save against the CURRENT registry:
+    /// `None` = proceed; `Some(state)` = settle with that state.
+    ///
+    /// ONE shared rule for both the initial pass and the authoritative
+    /// admission-time re-check in `execute_save` (R3 repair P-2): a
+    /// session that went away mid-flight refuses; an operation that
+    /// already committed in this epoch is NEVER fenced as "not yet
+    /// committed" (its re-drive reconciles the durable receipt);
+    /// otherwise a newer REGISTERED sequence in the same
+    /// session+recording+incarnation+target fences this operation as
+    /// Stale — a delayed older save can never displace newest work.
+    fn fence_state(
+        registry: &Registry,
+        app_epoch: &Uuid,
+        operation: &EditOperation,
+        key: &TargetKey,
+        committed_in_epoch: bool,
+    ) -> Option<OpState> {
+        let record = registry.sessions.get(&operation.session_id);
+        let live = match record {
+            None => None,
+            Some(r) if r.retired.is_some() || r.epoch != *app_epoch => None,
+            Some(_) => Some(()),
+        };
+        if live.is_none() {
+            // Session went away/retired mid-flight: record refusal.
+            return Some(OpState::Refused {
+                reason: "session retired or epoch ended before the save".into(),
+            });
+        }
+        if committed_in_epoch {
+            // A committed operation is NOT "not yet committed": the
+            // fence never applies to it. Its re-drive reconciles the
+            // DURABLE receipt (replay, or a precise refusal when the
+            // recording was purged/reincarnated or the receipt lost).
+            return None;
+        }
+        let highwater = registry.highwater.get(key).copied().unwrap_or(0);
+        if operation.sequence < highwater {
+            Some(OpState::Stale { highwater })
+        } else {
+            None
+        }
+    }
+
+    /// The synchronous durable core: receipt reconciliation, expected-
+    /// identity verification, the production editor primitive and the
+    /// receipt INSERT — all in ONE caller-owned IMMEDIATE transaction.
+    fn durable_apply(
+        db: &Arc<medical_db::Database>,
+        operation: &EditOperation,
+        value: &str,
+        committed_in_epoch: bool,
+        now_rfc3339: &str,
+    ) -> Result<OpState, Box<OpState>> {
+        let conn = match db.conn() {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(Box::new(OpState::Failed {
+                    reason: format!("pool: {e}"),
+                }));
+            }
+        };
+        let tx = match medical_db::unchecked_transaction_immediate(&conn) {
+            Ok(tx) => tx,
+            Err(e) => {
+                return Err(Box::new(OpState::Failed {
+                    reason: format!("begin: {e}"),
+                }));
+            }
+        };
+
+        // 1. Durable receipt reconciliation FIRST (after session auth,
+        //    which the caller did). An exact prior commit replays its
+        //    original receipt with NO second write.
+        match EditReceiptRepo::find_by_operation_id(&tx, &operation.operation_id) {
+            Ok(Some(stored)) => {
+                let digest = EditOperation::value_digest(value);
+                let candidate = EditReceipt {
+                    operation: *operation,
+                    value_digest: digest,
+                    result_generation: stored.result_generation,
+                    outcome: ReceiptOutcome::Applied,
+                };
+                match stored.matches(&candidate) {
+                    Ok(()) => {
+                        // Exact replay: return the ORIGINAL receipt —
+                        // no text rewrite, no identity advance, no
+                        // duplicate training, even after later commits.
+                        let receipt = EditReceipt {
+                            operation: *operation,
+                            value_digest: stored.value_digest.clone(),
+                            result_generation: stored.result_generation,
+                            outcome: stored.outcome,
+                        };
+                        return Ok(replay_state(&stored, receipt));
+                    }
+                    Err(ContentEditError::DuplicateMismatch(_, members)) => {
+                        return Ok(OpState::Refused {
+                            reason: format!(
+                                "same operation UUID with a different envelope \
+                                 ({members:?}); refusing"
+                            ),
+                        });
+                    }
+                    Err(e) => {
+                        return Err(Box::new(OpState::Failed {
+                            reason: format!("receipt read: {e}"),
+                        }));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(Box::new(OpState::Failed {
+                    reason: format!("receipt read: {e}"),
+                }));
+            }
+        }
+
+        // 2. Incarnation + expected-identity verification against the
+        //    live identity, INSIDE the transaction. A different writer
+        //    having moved the identity is a CONFLICT — the expected
+        //    identity is never silently refreshed inside the comparison.
+        let expected = FieldMutationIdentity {
+            recording_id: operation.recording_id,
+            incarnation: operation.incarnation,
+            field: operation.field,
+            generation: operation.expected_generation,
+        };
+        match ContentIdentityRepo::verify_in_tx(&tx, &expected) {
+            Ok(_) => {
+                // A committed operation whose receipt row is GONE while
+                // the identity still verifies exactly: the anchor for a
+                // replay was lost (manual row removal). NEVER rewrite the
+                // text or advance the identity for work that already
+                // committed — refuse loudly so an operator can look.
+                if committed_in_epoch {
+                    return Ok(OpState::Refused {
+                        reason: format!(
+                            "operation {} committed in this epoch but its durable receipt \
+                             is missing while the identity still verifies; refusing rather \
+                             than rewriting text or advancing the identity",
+                            operation.operation_id
+                        ),
+                    });
+                }
+            }
+            Err(medical_db::DbError::Identity(
+                medical_db::content_identity::ContentIdentityError::Mismatch {
+                    expected_incarnation,
+                    stored_incarnation,
+                    ..
+                },
+            )) if expected_incarnation != stored_incarnation => {
+                // Purged-and-reinserted recording: the stored identity is
+                // a DIFFERENT incarnation. The envelope targets a dead
+                // object — it can neither conflict-resolve (there is no
+                // coherent re-read of the old incarnation) nor apply.
+                // Refuse; the receipt is gone with the row, so replay is
+                // impossible too.
+                return Ok(OpState::Refused {
+                    reason: format!(
+                        "recording {} was purged and reinserted — a new incarnation \
+                         (envelope incarnation {expected_incarnation}, stored \
+                         {stored_incarnation}); the old operation can never apply",
+                        operation.recording_id
+                    ),
+                });
+            }
+            Err(medical_db::DbError::Identity(
+                medical_db::content_identity::ContentIdentityError::Mismatch {
+                    stored_generation,
+                    ..
+                },
+            )) => {
+                return Ok(OpState::Conflict {
+                    current_generation: stored_generation,
+                });
+            }
+            Err(medical_db::DbError::Identity(
+                medical_db::content_identity::ContentIdentityError::Missing(recording),
+            )) => {
+                // Purged-and-reinserted (or never-existed) recording:
+                // the incarnation in the envelope can never be trusted
+                // against this store. Refuse; anti-replay survives the
+                // cascade because the receipt is gone with the row and
+                // the new incarnation mismatches the envelope.
+                return Ok(OpState::Refused {
+                    reason: format!(
+                        "recording {recording} has no identity in this store; \
+                         a reinserted recording is a new incarnation"
+                    ),
+                });
+            }
+            Err(e) => {
+                return Err(Box::new(OpState::Failed {
+                    reason: format!("identity verify: {e}"),
+                }));
+            }
+        }
+
+        // 3. The production editor primitive — the SAME in-transaction
+        //    core the legacy wrapper uses (six columns + logical
+        //    synopsis with original caps/clear/sibling semantics).
+        let owned_value = if value.is_empty() {
+            None
+        } else {
+            Some(value.to_owned())
+        };
+        let apply = match operation.field.column() {
+            Some(_) => persist_edited_field_in_tx(
+                &tx,
+                &operation.recording_id,
+                operation.field.as_str(),
+                owned_value.as_deref(),
+                now_rfc3339,
+            ),
+            None => persist_synopsis_in_tx(
+                &tx,
+                &operation.recording_id,
+                owned_value.as_deref(),
+                now_rfc3339,
+            ),
+        };
+        if let Err(e) = apply {
+            // Atomic rollback of text+metadata+LWW+identity; retryable.
+            return Err(Box::new(OpState::Failed {
+                reason: format!("editor primitive: {e}"),
+            }));
+        }
+
+        // 4. Receipt INSERT in the SAME transaction.
+        let receipt = EditReceipt {
+            operation: *operation,
+            value_digest: EditOperation::value_digest(value),
+            result_generation: operation.expected_generation + 1,
+            outcome: ReceiptOutcome::Applied,
+        };
+        if let Err(e) = EditReceiptRepo::insert_in_tx(&tx, &receipt) {
+            return Err(Box::new(OpState::Failed {
+                reason: format!("receipt insert: {e}"),
+            }));
+        }
+
+        // 5. Commit — text, transcript evidence, LWW, identity and
+        //    receipt land together or not at all.
+        if let Err(e) = tx.commit() {
+            return Err(Box::new(OpState::Failed {
+                reason: format!("commit: {e}"),
+            }));
+        }
+
+        // 6. First-commit-only training capture (opt-in/best-effort,
+        //    exactly the legacy hook's shape). The replay path returned
+        //    at step 1, so this can never run twice for one operation.
+        //    Best-effort: a failure here never fails the durable save.
+        if operation.field == ContentField::SoapNote {
+            // First-commit-only training capture. Runs on THIS
+            // connection (the transaction is committed and the
+            // checkout is still held — a second pool checkout would
+            // deadlock the size-1 in-memory pools used in tests).
+            // Best-effort by contract: failures never fail the save,
+            // and the replay path returned at step 1, so this runs
+            // exactly once per operation.
+            let enabled = medical_db::settings::SettingsRepo::load_config(&conn)
+                .unwrap_or_default()
+                .capture_for_training;
+            if enabled
+                && let Ok(Some(g)) = medical_db::generations::GenerationsRepo::update_final_text(
+                    &conn,
+                    operation.recording_id,
+                    "soap",
+                    value,
+                )
+            {
+                crate::commands::generation::soap::spawn_edit_distance_task(
+                    std::sync::Arc::clone(db),
+                    g.id,
+                    g.draft_text.clone(),
+                    value.to_owned(),
+                );
+            }
+        }
+
+        Ok(OpState::Applied(receipt))
+    }
+
+    /// Record a terminal state and wake every waiter. The value and
+    /// handles stay in the registry — nothing is evicted.
+    async fn settle(&self, operation_id: Uuid, state: OpState, _keep: Option<()>) {
+        let notify = {
+            let mut registry = self.inner.registry.lock().await;
+            let Some(entry) = registry.ops.get_mut(&operation_id) else {
+                return;
+            };
+            if matches!(entry.state, OpState::Applied(_)) && !matches!(state, OpState::Applied(_)) {
+                // Never overwrite a durable outcome with a weaker one
+                // (a duplicate worker raced this entry).
+            } else {
+                entry.state = state;
+            }
+            if matches!(entry.state, OpState::Applied(_)) {
+                // Sticky for the whole epoch: later saves of this
+                // operation are durable-receipt reconciliations.
+                entry.committed_in_epoch = true;
+            }
+            entry.completion.take()
+        };
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+            // notify_waiters only wakes registered waiters; a waiter
+            // that arrives later must see the terminal state, which it
+            // does (state is already set). Also permit a spurious-free
+            // single notify for any race:
+            notify.notify_one();
+        }
+    }
+
+    /// Cancellation-safe flush (callable core; NO terminal exit here).
+    /// Drives every unresolved operation of the session (or, with
+    /// `None`, the whole epoch) through its owned worker and returns an
+    /// exact finite report. Work is snapshotted, never taken: pending
+    /// values and worker handles remain in the registry afterwards.
+    #[allow(dead_code)]
+    pub async fn flush(&self, ctx: &TrustedContext, session: Option<Uuid>) -> FlushReport {
+        // Authenticate when session-scoped; the epoch-wide flush is the
+        // terminal-path core (Stage16 wires it to close/quit/restart).
+        if let Some(session_id) = session {
+            let registry = self.inner.registry.lock().await;
+            if let Err(e) = self.authenticate(&registry, ctx, &session_id, None) {
+                // Truthful finite refusal (contract §4 / E15-5/6, R3
+                // repair P-3): a context that failed authentication is
+                // told the flush was REFUSED — never a default empty
+                // report whose `all_settled` would claim this session's
+                // unresolved work settled. No work is driven and no
+                // protected operation keys are leaked to the untrusted
+                // context; a same-process retry with the authentic
+                // context flushes normally (the report carries only the
+                // refusal, and the caller already knows its own
+                // session id and label).
+                return FlushReport {
+                    refused: Some(format!("flush refused before any work was driven: {e}")),
+                    ..FlushReport::default()
+                };
+            }
+        }
+
+        // Snapshot the work.
+        let work: Vec<(Uuid, OpState)> = {
+            let registry = self.inner.registry.lock().await;
+            registry
+                .ops
+                .iter()
+                .filter(|(_, e)| session.is_none() || e.operation.session_id == session.unwrap())
+                .map(|(id, e)| (*id, e.state.clone()))
+                .collect()
+        };
+
+        let mut report = FlushReport::default();
+        let mut to_drive = Vec::new();
+        for (id, state) in work {
+            match state {
+                OpState::Applied(_) => report.committed.push(format!("op:{id}")),
+                OpState::Stale { .. } => report.stale.push(format!("op:{id}")),
+                OpState::Conflict { .. } => report.conflicting.push(format!("op:{id}")),
+                OpState::Failed { .. } => {
+                    // Retryable: drive it again through its worker.
+                    to_drive.push(id);
+                }
+                OpState::Refused { .. } => {
+                    // Terminal refusal — counted under failed (the work
+                    // was refused; it is not uncertain).
+                    report.failed.push(format!("op:{id}"));
+                }
+                OpState::Pending | OpState::InFlight => to_drive.push(id),
+            }
+        }
+
+        // Drive each unresolved op through the owned save path and
+        // await its terminal outcome. A failed retry stays failed in
+        // the report — flush never claims success over a failed leg.
+        for id in to_drive {
+            let outcome = self.save_operation(ctx, &id).await;
+            match outcome {
+                Ok(SaveOutcome::Applied(_)) => report.committed.push(format!("op:{id}")),
+                Ok(SaveOutcome::Replayed(_)) => report.replayed.push(format!("op:{id}")),
+                Ok(SaveOutcome::Stale { .. }) => report.stale.push(format!("op:{id}")),
+                Ok(SaveOutcome::Conflict { .. }) => report.conflicting.push(format!("op:{id}")),
+                Ok(SaveOutcome::Failed { .. }) | Ok(SaveOutcome::Refused(_)) => {
+                    report.failed.push(format!("op:{id}"))
+                }
+                Err(_) => report.uncertain.push(format!("op:{id}")),
+            }
+        }
+        report
+    }
+
+    /// Store a failed-to-persist draft in bounded process-owned retry memory.
+    /// If the STORED map is full, the new draft is refused. Reservations do
+    /// NOT count against this store: the producer already reserved its slot
+    /// before inference, and its own reservation guard releases exactly once
+    /// on drop. Storing must never release a reservation (which would double-
+    /// release with the guard and silently consume another producer's slot).
+    #[allow(dead_code)]
+    pub fn check_retry_capacity(&self) -> Result<(), String> {
+        let mem = self.inner.retry_drafts.lock().unwrap();
+        if mem.len() >= MAX_RETRY_DRAFTS {
+            return Err(format!(
+                "retry memory full ({}/{MAX_RETRY_DRAFTS}); \
+                 resolve pending drafts or wait for retry",
+                mem.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Number of unresolved retry drafts.
+    #[allow(dead_code)]
+    pub fn retry_draft_count(&self) -> usize {
+        self.inner.retry_drafts.lock().unwrap().len()
+    }
+
+    /// Has any unresolved retry draft?
+    #[allow(dead_code)]
+    pub fn has_retry_drafts(&self) -> bool {
+        !self.inner.retry_drafts.lock().unwrap().is_empty()
+    }
+
+    /// Retry preservation of an in-memory draft by job_id.
+    /// On success, the draft is persisted to the DB and removed from memory.
+    /// On failure, the draft stays in memory and the error is returned.
+    /// C6: NEVER remove the entry before the await — cancellation during
+    /// `spawn_blocking` would lose the only copy. Clone for the worker,
+    /// remove only after durable commit.
+    pub async fn retry_preserve_draft(&self, job_id: Uuid) -> Result<(), String> {
+        let draft = {
+            let mem = self.inner.retry_drafts.lock().unwrap();
+            mem.get(&job_id)
+                .cloned()
+                .ok_or_else(|| format!("job {job_id} not found in retry memory"))?
+        };
+
+        let db = self.inner.db.clone();
+        let draft_for_worker = draft.clone();
+
+        let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let conn = db.conn().map_err(|e| format!("DB pool: {e}"))?;
+            let cr = ConflictReason::from_str_exact(&draft_for_worker.conflict_reason)
+                .unwrap_or(ConflictReason::TargetModifiedSinceStart);
+
+            let new_draft = NewGeneratedDraft {
+                job_id: draft_for_worker.job_id,
+                recording_id: draft_for_worker.recording_id,
+                incarnation: draft_for_worker.incarnation,
+                field: draft_for_worker.field,
+                doc_type: draft_for_worker.doc_type,
+                body: draft_for_worker.body,
+                bound_metadata_json: draft_for_worker.bound_metadata_json,
+                captured_target_generation: draft_for_worker.captured_target_generation,
+                captured_inputs_json: draft_for_worker.captured_inputs_json,
+                observed_target_generation: draft_for_worker.observed_target_generation,
+                provider_name: draft_for_worker.provider_name,
+                model_name: draft_for_worker.model_name,
+                conflict_reason: cr,
+                created_at: chrono::DateTime::parse_from_rfc3339(&draft_for_worker.created_at)
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                    .unwrap_or_else(|_| chrono::Utc::now()),
+            };
+
+            let tx = medical_db::unchecked_transaction_immediate(&conn)
+                .map_err(|e| format!("begin: {e}"))?;
+
+            // Lifecycle (R4): validate the LIVE incarnation inside the same
+            // admitted INSERT transaction. A purged-and-reinserted recording
+            // (same UUID, new incarnation) must refuse — attaching this old
+            // candidate to the replacement recording would later fail backup
+            // verification. Refusal keeps the retry entry in memory (never
+            // cleared on a stale binding).
+            let live = ContentIdentityRepo::snapshot(&tx, &new_draft.recording_id)
+                .map_err(|e| format!("identity read: {e}"))?;
+            if live.incarnation != new_draft.incarnation {
+                return Err(format!(
+                    "recording {} was purged and reinserted — a new incarnation ({}) \
+                     cannot bind this draft (incarnation {}); refusing rather than \
+                     attaching stale output",
+                    new_draft.recording_id, live.incarnation, new_draft.incarnation
+                ));
+            }
+
+            GeneratedDraftsRepo::insert_in_tx(&tx, &new_draft)
+                .map_err(|e| format!("insert: {e}"))?;
+
+            tx.commit().map_err(|e| format!("commit: {e}"))?;
+            Ok(())
+        })
+        .await;
+
+        match result {
+            Ok(Ok(())) => {
+                // Remove from memory only after durable commit.
+                self.inner.retry_drafts.lock().unwrap().remove(&job_id);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                // Draft stays in memory on failure (never removed).
+                Err(e)
+            }
+            Err(e) => {
+                // Draft stays in memory on panic/cancellation (never removed).
+                Err(format!("task panicked: {e}"))
+            }
+        }
+    }
+
+    /// Store a draft into process-owned retry memory (E2 preservation-failure
+    /// recovery). Returns an error if the retry memory is at capacity.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn store_retry_draft(
+        &self,
+        job_id: Uuid,
+        recording_id: Uuid,
+        incarnation: Uuid,
+        field: ContentField,
+        doc_type: &str,
+        body: &str,
+        bound_metadata_json: &str,
+        captured_target_generation: i64,
+        captured_inputs_json: &str,
+        provider_name: &str,
+        model_name: &str,
+        conflict_reason: &str,
+        last_error: &str,
+    ) -> Result<(), String> {
+        let mut mem = self.inner.retry_drafts.lock().unwrap();
+        // C2 (R4): capacity here is the STORED map only. The producer already
+        // reserved its slot BEFORE inference, so its reservation is not an
+        // additional occupant; requiring a free reservation slot here would
+        // refuse the producer's own 64th-slot conversion and drop its output.
+        // The reservation is released exactly once by its own guard on drop —
+        // storing must NOT release one (that would double-release and consume
+        // another producer's slot).
+        if mem.len() >= MAX_RETRY_DRAFTS {
+            return Err("retry draft memory at capacity; save and retry later".into());
+        }
+        let draft = RetryDraft {
+            job_id,
+            recording_id,
+            incarnation,
+            field,
+            doc_type: doc_type.to_string(),
+            body: body.to_string(),
+            bound_metadata_json: bound_metadata_json.to_string(),
+            captured_target_generation,
+            captured_inputs_json: captured_inputs_json.to_string(),
+            observed_target_generation: captured_target_generation,
+            provider_name: provider_name.to_string(),
+            model_name: model_name.to_string(),
+            conflict_reason: conflict_reason.to_string(),
+            last_error: last_error.to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        mem.insert(draft.job_id, draft);
+        drop(mem);
+        Ok(())
+    }
+
+    /// Return a copy of all current retry drafts for diagnostics/UI.
+    #[allow(dead_code)]
+    pub fn list_retry_drafts(&self) -> Vec<RetryDraft> {
+        self.inner
+            .retry_drafts
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Try to persist all retry drafts (called during shutdown barrier).
+    ///
+    /// Stage17 R3 (C2): loops the LIVE map — each pass re-snapshots the
+    /// keys, so a producer that enqueues a new unpersisted draft mid-pass
+    /// is picked up by the next one — until the map is empty or a full
+    /// pass persists nothing (a durably failing leg). Bounded to four
+    /// passes so an adversarial arrival stream cannot spin the close
+    /// barrier forever. Returns the number that remain unpersisted in the
+    /// LIVE map (never a stale snapshot count).
+    #[allow(dead_code)]
+    pub async fn persist_all_retry_drafts(&self) -> usize {
+        const MAX_PASSES: usize = 4;
+        for _pass in 0..MAX_PASSES {
+            let ids: Vec<Uuid> = {
+                let mem = self.inner.retry_drafts.lock().unwrap();
+                mem.keys().copied().collect()
+            };
+            if ids.is_empty() {
+                // C2 (R4): an EMPTY map is NOT completion while unsealed
+                // producers still hold reservations — their unpersisted
+                // output is not yet durable, so the barrier must hold.
+                return self.outstanding_reservations();
+            }
+            let mut progressed = false;
+            for id in &ids {
+                if self.retry_preserve_draft(*id).await.is_ok() {
+                    progressed = true;
+                }
+            }
+            let remaining = {
+                let mem = self.inner.retry_drafts.lock().unwrap();
+                mem.len()
+                    + self
+                        .inner
+                        .retry_reservations
+                        .load(std::sync::atomic::Ordering::SeqCst)
+            };
+            if remaining == 0 {
+                return 0;
+            }
+            if !progressed {
+                // A full pass with zero progress: every remaining leg is
+                // failing durably — report the live occupancy, do not spin.
+                return remaining;
+            }
+        }
+        self.inner.retry_drafts.lock().unwrap().len() + self.outstanding_reservations()
+    }
+
+    /// Number of outstanding pre-inference reservations (unsealed producers).
+    #[allow(dead_code)]
+    pub fn outstanding_reservations(&self) -> usize {
+        self.inner
+            .retry_reservations
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Seal new producer admission for the coordinated exit barrier (C2/R4).
+    /// After this, `reserve_retry_capacity` refuses new producers; the exit
+    /// check then refuses while any reservation or retry draft remains.
+    #[allow(dead_code)]
+    pub fn seal_producer_admission(&self) {
+        self.inner
+            .producer_admission_sealed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// C2 (R5): re-admit new producer starts after a refused/cancelled exit.
+    /// `resume_frontier` (abandoning the owned closing attempt) clears this
+    /// seal; a genuinely committed exit keeps the process closing so the seal
+    /// is moot. Without this inverse, a single refused close/quit/restart
+    /// would refuse every later producer for the rest of the session.
+    #[allow(dead_code)]
+    pub fn unseal_producer_admission(&self) {
+        self.inner
+            .producer_admission_sealed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Authoritative frontier recheck (C1b/R4): re-scan the backend registry
+    /// for unresolved target/input operations AFTER the shared admission is
+    /// already held, immediately before the publish transaction. The bounded
+    /// rendezvous answer alone can go stale — a session may register a
+    /// pending edit after it answered; this recheck (serialized against
+    /// registration by the held shared admission) closes that window.
+    #[allow(dead_code)]
+    pub async fn producer_frontier_recheck(
+        &self,
+        recording_id: Uuid,
+        incarnation: Uuid,
+        target_field: ContentField,
+        input_fields: &[ContentField],
+    ) -> bool {
+        let registry = self.inner.registry.lock().await;
+        for entry in registry.ops.values() {
+            if entry.operation.recording_id != recording_id
+                || entry.operation.incarnation != incarnation
+            {
+                continue;
+            }
+            let relevant = entry.operation.field == target_field
+                || input_fields.contains(&entry.operation.field);
+            if relevant && entry.state.unresolved() {
+                return false;
+            }
+        }
+        true
+    }
+
+    // ── Stage17 R3: shared cross-writer admission (E2 contract §1.2) ──────
+
+    /// Acquire the shared per-recording-field admission used by every
+    /// cross-writer (editor save/registration, producer publish, mobile
+    /// `document_put`, explicit draft apply). The map lock is held only to
+    /// clone the Arc — never across the await.
+    async fn acquire_shared_admission(
+        &self,
+        key: SharedTargetKey,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let admission = {
+            let mut map = self.inner.shared_admissions.lock().unwrap();
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+        admission.lock_owned().await
+    }
+
+    /// Public producer-facing wrapper: acquire the shared target admission
+    /// before the `IMMEDIATE` publish/apply transaction. Callers MUST run
+    /// the bounded live-editor rendezvous BEFORE acquiring this.
+    pub async fn acquire_producer_admission(
+        &self,
+        recording_id: Uuid,
+        incarnation: Uuid,
+        field: ContentField,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.acquire_shared_admission(SharedTargetKey {
+            recording_id,
+            incarnation,
+            field,
+        })
+        .await
+    }
+
+    // ── Stage17 R3: pre-inference retry-capacity reservation (C2) ─────────
+
+    /// Reserve one bounded retry-capacity slot BEFORE inference. Counted
+    /// together with stored entries against [`MAX_RETRY_DRAFTS`]; when the
+    /// pool is full the new producer start is refused cleanly here rather
+    /// than evicting an unpersisted draft later. The RAII guard releases
+    /// the reservation EXACTLY once on drop (Applied / durably DraftRetained
+    /// / stored PreservationFailed paths) — `store_retry_draft` never
+    /// releases a reservation, so there is no double-release.
+    pub fn reserve_retry_capacity(&self) -> Result<RetryReservation, String> {
+        use std::sync::atomic::Ordering;
+        if self.inner.producer_admission_sealed.load(Ordering::SeqCst) {
+            return Err(
+                "producer admission is sealed for the exit barrier; no new jobs can start"
+                    .to_string(),
+            );
+        }
+        let mem_len = self.inner.retry_drafts.lock().unwrap().len();
+        let reservations = self.inner.retry_reservations.load(Ordering::SeqCst);
+        if mem_len + reservations >= MAX_RETRY_DRAFTS {
+            return Err(format!(
+                "retry memory at capacity ({mem_len} stored + {reservations} reserved / \
+                 {MAX_RETRY_DRAFTS}); resolve existing drafts before starting new jobs"
+            ));
+        }
+        let prev = self.inner.retry_reservations.fetch_add(1, Ordering::SeqCst);
+        // Re-check under the increment to close the concurrent-reserve race.
+        if mem_len + prev + 1 > MAX_RETRY_DRAFTS {
+            self.inner.retry_reservations.fetch_sub(1, Ordering::SeqCst);
+            return Err(format!(
+                "retry memory at capacity ({mem_len} stored + {} reserved / \
+                 {MAX_RETRY_DRAFTS}); resolve existing drafts before starting new jobs",
+                prev
+            ));
+        }
+        Ok(RetryReservation {
+            coordinator: self.clone(),
+        })
+    }
+
+    /// Release one reservation (called by `RetryReservation::drop` and by
+    /// the store-side reservation conversion).
+    fn release_retry_reservation(&self) {
+        use std::sync::atomic::Ordering;
+        let mut current = self.inner.retry_reservations.load(Ordering::SeqCst);
+        while current > 0 {
+            match self.inner.retry_reservations.compare_exchange(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_publication(
+        &self,
+    ) -> (
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+    ) {
+        let (entered_tx, entered) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let (complete_tx, complete) = oneshot::channel();
+        *self.inner.publication_pause.lock().unwrap() = Some(TestPublicationPause {
+            entered: entered_tx,
+            release: release_rx,
+            complete: complete_tx,
+        });
+        (entered, release, complete)
+    }
+    #[cfg(test)]
+    pub(crate) async fn publication_pause_for_test(&self) -> Option<TestPublicationCompletion> {
+        let pause = self.inner.publication_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.release.await;
+            Some(TestPublicationCompletion(Some(pause.complete)))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_publication_transport(&self, transport: PublicationTransport) {
+        *self.inner.publication_transport.lock().unwrap() = Some(transport);
+    }
+
+    fn emit_publication(
+        &self,
+        app: Option<&tauri::AppHandle>,
+        event: &str,
+        payload: serde_json::Value,
+    ) -> bool {
+        #[cfg(test)]
+        if let Some(transport) = self.inner.publication_transport.lock().unwrap().clone() {
+            transport(event, payload);
+            return true;
+        }
+        use tauri::Emitter;
+        app.is_some_and(|app| app.emit(event, payload).is_ok())
+    }
+
+    // ── Stage17 R3: bounded live-editor publication rendezvous (C1) ───────
+
+    /// Bounded frontier check for a producer publication: run BEFORE the
+    /// shared admission/`IMMEDIATE` transaction, outside DB locks.
+    ///
+    /// Returns `true` (frontier clean) only when (a) the backend registry
+    /// has NO unresolved operation on the target or input fields for this
+    /// recording/incarnation, and (b) either no live UI session exists in
+    /// this app epoch (cleanly retired sessions do not count) or EVERY
+    /// live session answered the `producer-publish-rendezvous` event with
+    /// a clean frontier inside the bounded window. A dirty answer, a
+    /// missing/late answer, or an emit failure classifies the frontier as
+    /// dirty-or-uncertain — the caller must retain a draft, never
+    /// overwrite.
+    pub async fn producer_frontier_check(
+        &self,
+        app: Option<&tauri::AppHandle>,
+        recording_id: Uuid,
+        incarnation: Uuid,
+        target_field: ContentField,
+        input_fields: &[ContentField],
+    ) -> PublicationFence {
+        let mut fence = PublicationFence::new(self.clone(), app.cloned());
+        // 1. Backend registry scan: any unresolved (pending/in-flight/
+        //    failed/conflicting) operation on the target or an input field.
+        let (dirty_backend, live_sessions): (bool, Vec<Uuid>) = {
+            let registry = self.inner.registry.lock().await;
+            let mut dirty = false;
+            for entry in registry.ops.values() {
+                if entry.operation.recording_id != recording_id
+                    || entry.operation.incarnation != incarnation
+                {
+                    continue;
+                }
+                let relevant = entry.operation.field == target_field
+                    || input_fields.contains(&entry.operation.field);
+                if relevant && entry.state.unresolved() {
+                    dirty = true;
+                    break;
+                }
+            }
+            let live: Vec<Uuid> = registry
+                .sessions
+                .iter()
+                .filter(|(_, r)| r.retired.is_none() && r.epoch == self.inner.app_epoch)
+                .map(|(id, _)| *id)
+                .collect();
+            (dirty, live)
+        };
+        if dirty_backend {
+            return fence;
+        }
+        // No UI session has ever registered in this epoch (or all retired):
+        // no webview rendezvous is required (contract §3.2 step 1).
+        if live_sessions.is_empty() {
+            fence.clean = true;
+            return fence;
+        }
+        // Live sessions exist but this caller cannot reach the frontend
+        // (no app handle) — uncertain, fail safe.
+        #[cfg(not(test))]
+        if app.is_none() {
+            return fence;
+        }
+        #[cfg(test)]
+        if app.is_none() && self.inner.publication_transport.lock().unwrap().is_none() {
+            return fence;
+        }
+
+        // 2. Bounded frontend publication rendezvous.
+        let nonce = fence.nonce;
+        let collector = Arc::new(StdMutex::new(RendezvousCollector::default()));
+        self.inner
+            .rendezvous_collectors
+            .lock()
+            .unwrap()
+            .insert(nonce, Arc::clone(&collector));
+        let payload = serde_json::json!({
+            "nonce": nonce.to_string(),
+            "recording_id": recording_id.to_string(),
+            "incarnation": incarnation.to_string(),
+            "field": target_field.as_str(),
+            "input_fields": input_fields.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
+        });
+        let emitted = self.emit_publication(app, "producer-publish-rendezvous", payload);
+        if !emitted {
+            self.inner
+                .rendezvous_collectors
+                .lock()
+                .unwrap()
+                .remove(&nonce);
+            return fence;
+        }
+
+        let expected: HashSet<Uuid> = live_sessions.into_iter().collect();
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(PRODUCER_RENDEZVOUS_TIMEOUT_MS);
+        // Poll loop (20 ms) rather than a notify chain: bounded, simple,
+        // and correct even when an ack races the deadline check.
+        loop {
+            {
+                let collected = collector.lock().unwrap();
+                if expected.iter().all(|s| collected.answers.contains_key(s)) {
+                    break;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let answers = { collector.lock().unwrap().answers.clone() };
+        self.inner
+            .rendezvous_collectors
+            .lock()
+            .unwrap()
+            .remove(&nonce);
+        // EVERY live session must have answered clean inside the window.
+        fence.clean = expected
+            .iter()
+            .all(|s| answers.get(s).is_some_and(|clean| *clean));
+        fence
+    }
+
+    /// Resolve one frontend rendezvous ack (called by the
+    /// `ack_producer_publish_rendezvous` Tauri command). Returns whether
+    /// the nonce was still live.
+    pub fn resolve_rendezvous_ack(&self, nonce: Uuid, ack: RendezvousAck) -> bool {
+        let collectors = self.inner.rendezvous_collectors.lock().unwrap();
+        if let Some(collector) = collectors.get(&nonce) {
+            let clean = ack.clean && !ack.has_unresolved_local_work;
+            collector
+                .lock()
+                .unwrap()
+                .answers
+                .insert(ack.session_id, clean);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The short frontend seal follows the backend worker through commit/rollback.
+/// It is never released merely because an IPC caller was cancelled.
+#[cfg(test)]
+struct TestPublicationPause {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+    complete: oneshot::Sender<()>,
+}
+#[cfg(test)]
+pub(crate) struct TestPublicationCompletion(Option<oneshot::Sender<()>>);
+#[cfg(test)]
+impl Drop for TestPublicationCompletion {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            let _ = done.send(());
+        }
+    }
+}
+#[cfg(test)]
+type PublicationTransport = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+pub struct PublicationFence {
+    coordinator: EditCoordinator,
+    app: Option<tauri::AppHandle>,
+    nonce: Uuid,
+    clean: bool,
+}
+impl PublicationFence {
+    fn new(coordinator: EditCoordinator, app: Option<tauri::AppHandle>) -> Self {
+        Self {
+            coordinator,
+            app,
+            nonce: Uuid::new_v4(),
+            clean: false,
+        }
+    }
+    pub fn is_clean(&self) -> bool {
+        self.clean
+    }
+}
+impl Drop for PublicationFence {
+    fn drop(&mut self) {
+        self.coordinator
+            .inner
+            .rendezvous_collectors
+            .lock()
+            .unwrap()
+            .remove(&self.nonce);
+        self.coordinator.emit_publication(
+            self.app.as_ref(),
+            "producer-publish-release",
+            serde_json::json!({ "nonce": self.nonce }),
+        );
+    }
+}
+
+/// RAII pre-inference retry-capacity reservation (C2). Released on drop;
+/// converted into a stored `RetryDraft` by `store_retry_draft` when a
+/// producer fails to preserve its output.
+pub struct RetryReservation {
+    coordinator: EditCoordinator,
+}
+
+impl Drop for RetryReservation {
+    fn drop(&mut self) {
+        self.coordinator.release_retry_reservation();
+    }
+}
+
+/// Build the replay outcome for an exactly-matching stored receipt: the
+/// ORIGINAL receipt (stored digest/result), not the candidate — replay
+/// returns what committed, even after later operations.
+fn replay_state(stored: &StoredReceipt, receipt: EditReceipt) -> OpState {
+    debug_assert_eq!(stored.result_generation, receipt.result_generation);
+    OpState::Applied(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    // Integration-style coverage lives in tests/ suites wired to this
+    // module; these unit tests pin the pure envelope logic.
+    use super::*;
+
+    fn req(sequence: &str, expected: &str, value: &str) -> RegisterRequest {
+        RegisterRequest {
+            operation_id: Uuid::new_v4(),
+            app_epoch: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            recording_id: Uuid::new_v4(),
+            incarnation: Uuid::new_v4(),
+            field: ContentField::SoapNote,
+            sequence: sequence.into(),
+            expected_generation: expected.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn envelope_refuses_noncanonical_decimals_and_bad_ranges() {
+        for bad in [
+            "",
+            "0",
+            "-1",
+            "01",
+            "1.0",
+            "+1",
+            " 1",
+            "9223372036854775808",
+        ] {
+            let err = req(bad, "0", "x").into_operation().unwrap_err();
+            assert!(
+                matches!(err, CoordinatorError::MalformedEnvelope(_)),
+                "{bad:?}: {err}"
+            );
+        }
+        // Expected generation: 0 is legal (a fresh recording), negative
+        // and noncanonical refuse.
+        assert!(req("1", "0", "x").into_operation().is_ok());
+        assert!(req("1", "00", "x").into_operation().is_err());
+        // Unknown field refuses.
+        let mut r = req("1", "0", "x");
+        r.field = ContentField::Synopsis;
+        assert!(r.into_operation().is_ok()); // synopsis IS in the vocabulary
+    }
+
+    #[test]
+    fn envelope_enforces_caps_with_empty_clear_bypass() {
+        let big = "x".repeat(500_001);
+        assert!(req("1", "0", &big).into_operation().is_err());
+        // Empty string = clear, bypasses the cap (legacy semantics).
+        assert!(req("1", "0", "").into_operation().is_ok());
+        // Synopsis rides the metadata fallback cap of 50_000.
+        let mut r = req("1", "0", &"x".repeat(50_001));
+        r.field = ContentField::Synopsis;
+        assert!(r.into_operation().is_err());
+        let mut r = req("1", "0", &"x".repeat(50_000));
+        r.field = ContentField::Synopsis;
+        assert!(r.into_operation().is_ok());
+    }
+}

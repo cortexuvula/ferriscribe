@@ -30,8 +30,14 @@ use tracing::instrument;
 
 use medical_core::error::{AppError, AppResult};
 use medical_db::Database;
+use medical_db::audio_artifacts::{
+    AudioArtifactsRepo, AudioObligation, AudioPlacement, EvidenceCategory, VerifiedAeadEvidence,
+};
 use medical_db::content_sync::{
     ContentSyncRepo, FieldRevision, SYNCABLE_FIELDS, SyncFieldValue, SyncRecording,
+};
+use medical_db::ownership::{
+    ArtifactAccess, ArtifactGuardError, ArtifactLease, try_acquire_artifact_guard,
 };
 use medical_db::recordings::RecordingsRepo;
 
@@ -206,6 +212,10 @@ pub(crate) fn build_sync_recording(
 
     let fields = build_sparse_fields(&rec_clean, &revisions);
 
+    // Stage02 B1a: emit the typed audio declaration from LOCAL-ONLY
+    // evidence (shared mapping — the server pull path uses the same one).
+    let audio = audio_declaration_from_state(conn, &uuid)?;
+
     Ok(SyncRecording {
         id: rec.id.to_string(),
         filename: rec.filename.clone(),
@@ -221,7 +231,43 @@ pub(crate) fn build_sync_recording(
         stt_provider: rec.stt_provider.clone(),
         ai_provider: rec.ai_provider.clone(),
         fields,
+        audio,
     })
+}
+
+/// Map LOCAL-ONLY audio-artifact evidence to the typed wire declaration.
+///
+/// Single source of truth for both sync directions (client push here and
+/// the server's pull responses in `sharing_vocab_api::content_sync`).
+/// Unknown/missing state → `None` (the field is OMITTED on the wire —
+/// legacy peers read omission as UNKNOWN, never as NONE). The declaration
+/// carries obligation + producer finalization only; no paths, no hashes.
+pub(crate) fn audio_declaration_from_state(
+    conn: &rusqlite::Connection,
+    id: &uuid::Uuid,
+) -> Result<Option<medical_db::content_sync::AudioDeclarationV1>, AppError> {
+    Ok(
+        match AudioArtifactsRepo::state(conn, id).map_err(AppError::from)? {
+            Some(state) => match state.obligation {
+                AudioObligation::Required => Some(medical_db::content_sync::AudioDeclarationV1 {
+                    version: 1,
+                    obligation: medical_db::content_sync::AudioObligationWire::Required,
+                    producer_finalized: state.lifecycle
+                        == medical_db::audio_artifacts::AudioLifecycle::Finalized,
+                }),
+                AudioObligation::ExplicitNone => {
+                    Some(medical_db::content_sync::AudioDeclarationV1 {
+                        version: 1,
+                        obligation: medical_db::content_sync::AudioObligationWire::ExplicitNone,
+                        producer_finalized: true,
+                    })
+                }
+                // UNKNOWN: no declaration at all.
+                AudioObligation::Unknown => None,
+            },
+            None => None,
+        },
+    )
 }
 
 /// Build the sparse field map for a recording.
@@ -981,9 +1027,16 @@ async fn sync_fetch_missing_audio(
                 // fetch command.
                 let db2 = Arc::clone(db);
                 let rec_id_owned = rec_id.clone();
+                let data_dir_owned = data_dir.to_path_buf();
                 let recordings_dir_owned = recordings_dir.clone();
                 match tokio::task::spawn_blocking(move || {
-                    sync_loop_save_audio(&db2, &recordings_dir_owned, &rec_id_owned, &plaintext)
+                    sync_loop_save_audio(
+                        &db2,
+                        &data_dir_owned,
+                        &recordings_dir_owned,
+                        &rec_id_owned,
+                        &plaintext,
+                    )
                 })
                 .await
                 .map_err(crate::commands::join_err)
@@ -1362,8 +1415,10 @@ pub async fn subscribe_content_sync(
 /// sweep cleans rowless `.enc` artifacts (both mirror the server-side PUT
 /// handler's semantics).
 ///
-/// Returns the local file path. No-op (returns the existing path) if the
-/// audio is already present locally.
+/// Returns the local file path. If the audio is already present locally,
+/// the existing ciphertext is NOT trusted blindly: it is AEAD-verified and
+/// its binding/evidence published under the shared artifact guard (the
+/// same contract as the sync loop's existing-target branch).
 #[tauri::command]
 #[instrument(skip(state), name = "content::fetch_audio")]
 pub async fn fetch_audio_from_server(
@@ -1383,9 +1438,26 @@ pub async fn fetch_audio_from_server(
     let recordings_dir = crate::commands::resolve_recordings_dir(&db, &data_dir)?;
     let target_path = recordings_dir.join(format!("{recording_id}.enc"));
 
-    // First-write-wins: if we already have the audio, return its path.
+    // First-write-wins, VALIDATED (Stage02 B1a): an existing file at the
+    // target is not proof of a successful download — verify its bytes and
+    // publish durable evidence under the exclusive artifact mutation
+    // guard. A `Busy` guard defers with a typed error (nothing mutated);
+    // the caller retries. This mirrors `sync_loop_save_audio`'s
+    // existing-target branch instead of silently returning success.
     if target_path.exists() {
-        return Ok(target_path.to_string_lossy().into_owned());
+        let guard_dir = data_dir.clone();
+        let target_for_task = target_path.clone();
+        let rec_id_for_task = recording_id.clone();
+        let path_str = tokio::task::spawn_blocking(move || {
+            publish_validated_existing_audio(&db, &guard_dir, &target_for_task, &rec_id_for_task)
+        })
+        .await
+        .map_err(crate::commands::join_err)??;
+        tracing::debug!(
+            recording_id_len = recording_id.len(),
+            "audio already present locally; existing ciphertext validated and bound"
+        );
+        return Ok(path_str);
     }
 
     // Active-row pre-check, mirroring the server PUT handler's gate: a
@@ -1412,10 +1484,17 @@ pub async fn fetch_audio_from_server(
     let byte_count = plaintext.len();
 
     let db2 = Arc::clone(&state.db);
+    let guard_dir_for_task = data_dir.clone();
     let target_for_task = target_path.clone();
     let rec_id_for_task = recording_id.clone();
     let path_str = tokio::task::spawn_blocking(move || {
-        write_fetched_audio_locally(&db2, &target_for_task, &rec_id_for_task, &plaintext)
+        write_fetched_audio_locally(
+            &db2,
+            &guard_dir_for_task,
+            &target_for_task,
+            &rec_id_for_task,
+            &plaintext,
+        )
     })
     .await
     .map_err(crate::commands::join_err)??;
@@ -1428,19 +1507,86 @@ pub async fn fetch_audio_from_server(
     Ok(path_str)
 }
 
-/// Blocking core of [`fetch_audio_from_server`]: persist the fetched
-/// plaintext as ciphertext at `target` (in-memory encrypt + atomic temp +
-/// rename, so plaintext PHI never touches disk even on a mid-write crash),
-/// then point the row's `audio_path` at it. Extracted from the command so
-/// the failure-cleanup contract is unit-testable without a server.
+/// Map an artifact-guard acquisition failure to a caller-facing error.
+/// `Busy` keeps a distinct, greppable message: it is a deferral signal
+/// (nothing was mutated — retry), never a silent success or a generic IO
+/// error. Matches the server-side PUT handler's guard-error surface.
+fn artifact_guard_error(error: ArtifactGuardError) -> AppError {
+    match error {
+        ArtifactGuardError::Busy => AppError::Other(
+            "artifact guard busy: audio files are held by another capture or mutation; \
+             retry once it completes"
+                .to_string(),
+        ),
+        other => AppError::Other(format!("artifact mutation guard unavailable: {other}")),
+    }
+}
+
+/// Blocking core of [`fetch_audio_from_server`]. Stage02 B1a (CR-1)
+/// ordering, mirroring the in-candidate server-side PUT handler:
+///
+/// 1. acquire the EXCLUSIVE artifact `Mutation` guard for `guard_dir` —
+///    an incompatible holder (e.g. an in-flight capture) defers with a
+///    typed `Busy` error and NOTHING is mutated;
+/// 2. write the DURABLE capture reservation — enumerable by sweeps and a
+///    closed-app sidecar while the ciphertext is still invisible;
+/// 3. encrypt the plaintext to a temp file (plaintext PHI never touches
+///    disk) and atomically rename it onto `target`;
+/// 4. publish the binding (one DB transaction: `audio_path` + file size +
+///    pending evidence state, no `updated_at` bump);
+/// 5. full-AEAD verify the written ciphertext and finalize.
+///
+/// Failure cleanup is publication-gated: a failure BEFORE publication
+/// removes the file we wrote (it belongs to no row and no sweep cleans
+/// rowless `.enc` artifacts) and cancels OUR reservation so a retry stays
+/// possible — the mutation guard is still held, so no other artifact
+/// actor races this unlink. A failure AFTER publication (AEAD
+/// verification, finalize) KEEPS the file: the row's binding is already
+/// published, so unlinking would leave a published `audio_path` pointing
+/// at a deleted file (dangling binding); the state stays honestly
+/// PENDING for a retry to re-validate.
 fn write_fetched_audio_locally(
     db: &Arc<Database>,
+    guard_dir: &std::path::Path,
     target: &std::path::Path,
     rec_id: &str,
     plaintext: &[u8],
 ) -> AppResult<String> {
+    let guard = try_acquire_artifact_guard(guard_dir, ArtifactAccess::Mutation)
+        .map_err(artifact_guard_error)?;
+    write_fetched_audio_locally_guarded(db, target, rec_id, plaintext, &guard)
+}
+
+/// Guard-holding core of [`write_fetched_audio_locally`]; callers that
+/// already hold the mutation guard (e.g. [`sync_loop_save_audio`]) enter
+/// here directly — the guard is PASSED, never re-acquired reentrantly.
+fn write_fetched_audio_locally_guarded(
+    db: &Arc<Database>,
+    target: &std::path::Path,
+    rec_id: &str,
+    plaintext: &[u8],
+    _guard: &ArtifactLease,
+) -> AppResult<String> {
     let byte_count = plaintext.len();
+    let mut published = false;
+    let mut reservation: Option<String> = None;
     let result: AppResult<String> = (|| {
+        // Parse + reserve BEFORE any file work: the reservation is durable
+        // and enumerable while the ciphertext is still invisible.
+        let conn = db.conn()?;
+        let uuid = uuid::Uuid::parse_str(rec_id)
+            .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
+        let reservation_row = AudioArtifactsRepo::reserve(
+            &conn,
+            &uuid,
+            AudioObligation::Required,
+            AudioPlacement::RequiredHere,
+            EvidenceCategory::Download,
+            None,
+        )
+        .map_err(AppError::from)?;
+        reservation = Some(reservation_row.generation.clone());
+
         let tmp_path = target.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
         medical_security::file_crypto::encrypt_file(&tmp_path, plaintext).map_err(|e| {
             // Clean up on failure — never leave PHI on disk.
@@ -1452,59 +1598,170 @@ fn write_fetched_audio_locally(
             return Err(AppError::Io(e));
         }
 
-        // Update the recording's audio_path + file_size_bytes.
-        // Audio-location-only write: must not bump `updated_at` (LWW stamp
-        // inflation → silent loss of concurrent field edits).
-        let conn = db.conn()?;
-        let uuid = uuid::Uuid::parse_str(rec_id)
-            .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
-        RecordingsRepo::update_audio_location(&conn, &uuid, target, Some(byte_count as u64))
-            .map_err(AppError::from)?;
+        // Publish: location + evidence state land in ONE transaction
+        // (consuming our reservation), still without bumping `updated_at`.
+        let generation = match AudioArtifactsRepo::publish_binding(
+            &conn,
+            &uuid,
+            target,
+            Some(byte_count as u64),
+            &reservation_row.generation,
+            EvidenceCategory::Download,
+            None,
+        ) {
+            Ok(g) => g,
+            Err(e) => return Err(AppError::from(e)), // cleanup below cancels our reservation
+        };
+        published = true;
+
+        verify_and_finalize_binding(
+            &conn,
+            &uuid,
+            &generation,
+            target,
+            EvidenceCategory::Download,
+        )?;
         Ok(target.to_string_lossy().into_owned())
     })();
-    // Any failure AFTER the atomic rename removes the target: the file now
-    // belongs to no row (`update_audio_location` refused because the row
-    // was trashed/purged mid-fetch — its `deleted_at IS NULL` guard — or
-    // the DB write itself failed) and NO sweep claims rowless `.enc`
-    // artifacts, so keeping it would strand decryptable PHI forever.
-    // Mirrors the server PUT handler's failure cleanup; a transient DB
-    // error also lands here and the next fetch simply re-downloads.
-    if result.is_err() {
+    if result.is_err() && !published {
+        // Pre-publication failure: the file (if the rename landed) belongs
+        // to no row and no sweep cleans rowless `.enc` artifacts — remove
+        // it under the still-held mutation guard, and release only OUR
+        // reservation so a retry stays possible. After publication the
+        // reservation row is already consumed and the file must stay.
         let _ = std::fs::remove_file(target);
+        if let Some(generation) = reservation.as_deref()
+            && let Ok(conn) = db.conn()
+        {
+            let _ = AudioArtifactsRepo::cancel_reservation(&conn, generation);
+        }
     }
     result
 }
 
+/// Full-AEAD verification + finalize for an ALREADY-PUBLISHED binding,
+/// shared by the fresh-download and existing-target paths. Finalization
+/// requires FULL AEAD verification — decrypting the bound ciphertext
+/// authenticates every byte (never an FE1 magic prefix alone). On failure
+/// the binding stays honestly PENDING and the file is NEVER unlinked
+/// here: a published row pointing at a deleted file is a dangling
+/// binding. A retry re-validates and re-finalizes.
+fn verify_and_finalize_binding(
+    conn: &rusqlite::Connection,
+    uuid: &uuid::Uuid,
+    generation: &str,
+    target: &std::path::Path,
+    category: EvidenceCategory,
+) -> AppResult<()> {
+    let ciphertext = std::fs::read(target).map_err(AppError::Io)?;
+    match medical_security::file_crypto::decrypt_bytes(&ciphertext) {
+        Ok(_) => {
+            let evidence = VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&ciphertext);
+            AudioArtifactsRepo::finalize(conn, uuid, generation, &evidence, category)
+                .map_err(AppError::from)?;
+            Ok(())
+        }
+        Err(e) => Err(AppError::security(format!(
+            "audio failed full AEAD verification: {e}"
+        ))),
+    }
+}
+
+/// Validate + publish an EXISTING audio file at `target` — the no-op /
+/// already-exists branch of a download (public fetch command). An
+/// existing file is NOT proof of a successful download: reserve →
+/// publish → full-AEAD verify → finalize, all under the EXCLUSIVE
+/// artifact mutation guard (a `Busy` holder defers with a typed error).
+/// This caller did NOT write the file, so it NEVER unlinks the target —
+/// not on publication refusal, not on verification failure.
+fn publish_validated_existing_audio(
+    db: &Arc<Database>,
+    guard_dir: &std::path::Path,
+    target: &std::path::Path,
+    rec_id: &str,
+) -> AppResult<String> {
+    let guard = try_acquire_artifact_guard(guard_dir, ArtifactAccess::Mutation)
+        .map_err(artifact_guard_error)?;
+    publish_validated_existing_audio_guarded(db, target, rec_id, &guard)
+}
+
+/// Guard-holding core of [`publish_validated_existing_audio`].
+fn publish_validated_existing_audio_guarded(
+    db: &Arc<Database>,
+    target: &std::path::Path,
+    rec_id: &str,
+    _guard: &ArtifactLease,
+) -> AppResult<String> {
+    let conn = db.conn()?;
+    let uuid = uuid::Uuid::parse_str(rec_id)
+        .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
+    let size = std::fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+    let reservation = AudioArtifactsRepo::reserve(
+        &conn,
+        &uuid,
+        AudioObligation::Required,
+        AudioPlacement::RequiredHere,
+        EvidenceCategory::Download,
+        None,
+    )
+    .map_err(AppError::from)?;
+    let generation = match AudioArtifactsRepo::publish_binding(
+        &conn,
+        &uuid,
+        target,
+        Some(size),
+        &reservation.generation,
+        EvidenceCategory::Download,
+        None,
+    ) {
+        Ok(g) => g,
+        Err(e) => {
+            // Publication refused (row trashed / stale generation):
+            // release only OUR reservation; the file is not ours to
+            // unlink.
+            let _ = AudioArtifactsRepo::cancel_reservation(&conn, &reservation.generation);
+            return Err(AppError::from(e));
+        }
+    };
+    verify_and_finalize_binding(
+        &conn,
+        &uuid,
+        &generation,
+        target,
+        EvidenceCategory::Download,
+    )?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
 /// Blocking write path for audio the SYNC LOOP fetched (see
-/// [`sync_fetch_missing_audio`]). Rides [`write_fetched_audio_locally`] for
-/// the fresh-write path so the orphan-cleanup contract (a row refusing the
-/// guarded audio-location update mid-flight never strands the downloaded
+/// [`sync_fetch_missing_audio`]). Rides [`write_fetched_audio_locally`]'s
+/// guarded core for the fresh-write path so the orphan-cleanup contract
+/// (a row refusing publication mid-flight never strands the downloaded
 /// ciphertext) is shared with the manual fetch command. The one
 /// loop-specific addition: a file that already exists at the target is a
-/// manual fetch racing the loop — point the row at it instead of
-/// re-writing, since the row was selected for its empty `audio_path` and
-/// would otherwise be reselected forever.
+/// manual fetch racing the loop — VALIDATE it (reserve → publish →
+/// full-AEAD verify → finalize) instead of re-writing, since the row was
+/// selected for its empty `audio_path` and would otherwise be reselected
+/// forever.
+///
+/// Stage02 B1a (CR-1): ONE exclusive artifact mutation guard covers both
+/// branches and is PASSED into the fresh-write core (never re-acquired
+/// reentrantly). A `Busy` guard defers with a typed error; the sync loop
+/// retries on a later cycle.
 fn sync_loop_save_audio(
     db: &Arc<Database>,
+    data_dir: &std::path::Path,
     recordings_dir: &std::path::Path,
     rec_id: &str,
     plaintext: &[u8],
 ) -> AppResult<String> {
     let target = recordings_dir.join(format!("{rec_id}.enc"));
+    let guard = try_acquire_artifact_guard(data_dir, ArtifactAccess::Mutation)
+        .map_err(artifact_guard_error)?;
     if target.exists() {
-        let conn = db.conn()?;
-        let uuid = uuid::Uuid::parse_str(rec_id)
-            .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
-        let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-        // Audio-location-only write: must not bump `updated_at` (LWW stamp
-        // inflation → silent loss of concurrent field edits). A refusal here
-        // (row trashed mid-fetch) propagates — nothing was written, so
-        // there is nothing to clean up.
-        RecordingsRepo::update_audio_location(&conn, &uuid, &target, Some(size))
-            .map_err(AppError::from)?;
-        return Ok(target.to_string_lossy().into_owned());
+        return publish_validated_existing_audio_guarded(db, &target, rec_id, &guard);
     }
-    write_fetched_audio_locally(db, &target, rec_id, plaintext)
+    write_fetched_audio_locally_guarded(db, &target, rec_id, plaintext, &guard)
 }
 
 /// Read local audio for a recording, decrypt it to plaintext, and upload it
@@ -1566,6 +1823,7 @@ mod tests {
     use super::*;
     use medical_core::types::recording::Recording;
     use medical_db::Database;
+    use medical_db::audio_artifacts::AudioLifecycle;
     use medical_db::recordings::RecordingsRepo;
 
     #[test]
@@ -1596,8 +1854,14 @@ mod tests {
         };
         let target = tmp.path().join(format!("{}.enc", rec.id));
 
-        let out = write_fetched_audio_locally(&db, &target, &rec.id.to_string(), b"SERVER AUDIO")
-            .expect("write succeeds for a live row");
+        let out = write_fetched_audio_locally(
+            &db,
+            tmp.path(),
+            &target,
+            &rec.id.to_string(),
+            b"SERVER AUDIO",
+        )
+        .expect("write succeeds for a live row");
         assert_eq!(out, target.to_string_lossy().into_owned());
         assert!(
             medical_security::file_crypto::is_encrypted(&target),
@@ -1644,8 +1908,13 @@ mod tests {
         };
         let target = tmp.path().join(format!("{}.enc", rec.id));
 
-        let result =
-            write_fetched_audio_locally(&db, &target, &rec.id.to_string(), b"SERVER AUDIO");
+        let result = write_fetched_audio_locally(
+            &db,
+            tmp.path(),
+            &target,
+            &rec.id.to_string(),
+            b"SERVER AUDIO",
+        );
         assert!(
             result.is_err(),
             "guarded update must refuse a tombstoned row"
@@ -1681,7 +1950,13 @@ mod tests {
         };
         let target = tmp.path().join(format!("{}.enc", rec.id));
 
-        let result = sync_loop_save_audio(&db, tmp.path(), &rec.id.to_string(), b"SERVER AUDIO");
+        let result = sync_loop_save_audio(
+            &db,
+            tmp.path(),
+            tmp.path(),
+            &rec.id.to_string(),
+            b"SERVER AUDIO",
+        );
         assert!(
             result.is_err(),
             "guarded update must refuse a tombstoned row on the loop path too"
@@ -1712,8 +1987,14 @@ mod tests {
         };
 
         // Fresh write.
-        let out = sync_loop_save_audio(&db, tmp.path(), &rec.id.to_string(), b"LOOP AUDIO")
-            .expect("write");
+        let out = sync_loop_save_audio(
+            &db,
+            tmp.path(),
+            tmp.path(),
+            &rec.id.to_string(),
+            b"LOOP AUDIO",
+        )
+        .expect("write");
         assert_eq!(
             out,
             tmp.path().join(format!("{}.enc", rec.id)).to_string_lossy()
@@ -1727,8 +2008,14 @@ mod tests {
         // Already-exists race: a second save (as if the manual fetch command
         // won) re-points the row at the existing file without re-writing.
         let before = std::fs::read(tmp.path().join(format!("{}.enc", rec.id))).expect("ciphertext");
-        let out = sync_loop_save_audio(&db, tmp.path(), &rec.id.to_string(), b"OTHER AUDIO")
-            .expect("existing target short-circuits");
+        let out = sync_loop_save_audio(
+            &db,
+            tmp.path(),
+            tmp.path(),
+            &rec.id.to_string(),
+            b"OTHER AUDIO",
+        )
+        .expect("existing target short-circuits");
         assert_eq!(
             out,
             tmp.path().join(format!("{}.enc", rec.id)).to_string_lossy()
@@ -1738,6 +2025,436 @@ mod tests {
             before, after,
             "the existing ciphertext must not be re-written"
         );
+    }
+
+    // ── Stage02 B1a CR-1: download-path artifact-guard adoption ──────────
+
+    /// A `Capture` guard held on the canonical directory must defer the
+    /// fresh download write with a TYPED busy error (nothing mutated: no
+    /// file, no reservation), and the same call must succeed after the
+    /// capture is released.
+    #[test]
+    fn download_write_defers_busy_while_capture_held_then_succeeds_after_release() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xD9u8; 32]);
+
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let tmp = tempfile::tempdir().expect("tmp");
+        let rec = {
+            let conn = db.conn().expect("conn");
+            let rec = Recording::new(
+                "busy-fresh.wav",
+                std::path::PathBuf::from("/nonexistent/busy-fresh.wav"),
+            );
+            RecordingsRepo::insert(&conn, &rec).expect("insert");
+            rec
+        };
+        let target = tmp.path().join(format!("{}.enc", rec.id));
+
+        // An in-flight capture holds the shared guard; the exclusive
+        // mutation the download needs must defer, not deadlock or succeed.
+        let capture =
+            try_acquire_artifact_guard(tmp.path(), ArtifactAccess::Capture).expect("capture");
+        let err = write_fetched_audio_locally(
+            &db,
+            tmp.path(),
+            &target,
+            &rec.id.to_string(),
+            b"SERVER AUDIO",
+        )
+        .expect_err("mutation must defer behind a held capture");
+        assert!(
+            err.to_string().contains("artifact guard busy"),
+            "busy deferral must stay a distinct typed signal, got: {err}"
+        );
+        assert!(!target.exists(), "busy must not leave a file behind");
+        {
+            let conn = db.conn().expect("conn");
+            let pending = AudioArtifactsRepo::pending_reservations(&conn).expect("pending");
+            assert!(
+                pending.is_empty(),
+                "busy must not leave a durable reservation behind"
+            );
+        }
+
+        // Retry after release: the same call succeeds in the same process.
+        drop(capture);
+        let out = write_fetched_audio_locally(
+            &db,
+            tmp.path(),
+            &target,
+            &rec.id.to_string(),
+            b"SERVER AUDIO",
+        )
+        .expect("retry succeeds after the capture is released");
+        assert_eq!(out, target.to_string_lossy().into_owned());
+        assert!(medical_security::file_crypto::is_encrypted(&target));
+        {
+            let conn = db.conn().expect("conn");
+            let row = RecordingsRepo::get_by_id(&conn, &rec.id).expect("row");
+            assert_eq!(row.audio_path, target);
+            let state = AudioArtifactsRepo::state(&conn, &rec.id)
+                .expect("state")
+                .expect("binding published");
+            assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+        }
+    }
+
+    /// The fetch no-op/existing-target branch: a `Capture` guard defers
+    /// validation with the typed busy error (file untouched, no
+    /// reservation), and after release the EXISTING ciphertext is
+    /// validated + published + finalized in place.
+    #[test]
+    fn fetch_existing_target_validation_defers_busy_then_succeeds_after_release() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xDAu8; 32]);
+
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let tmp = tempfile::tempdir().expect("tmp");
+        let rec = {
+            let conn = db.conn().expect("conn");
+            let rec = Recording::new(
+                "busy-existing.wav",
+                std::path::PathBuf::from("/nonexistent/busy-existing.wav"),
+            );
+            RecordingsRepo::insert(&conn, &rec).expect("insert");
+            rec
+        };
+        let target = tmp.path().join(format!("{}.enc", rec.id));
+        medical_security::file_crypto::encrypt_file(&target, b"PRE-EXISTING AUDIO")
+            .expect("seed existing ciphertext");
+        let bytes_before = std::fs::read(&target).expect("seeded bytes");
+
+        let capture =
+            try_acquire_artifact_guard(tmp.path(), ArtifactAccess::Capture).expect("capture");
+        let err = publish_validated_existing_audio(&db, tmp.path(), &target, &rec.id.to_string())
+            .expect_err("validation must defer behind a held capture");
+        assert!(
+            err.to_string().contains("artifact guard busy"),
+            "busy deferral must stay a distinct typed signal, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("untouched"),
+            bytes_before,
+            "busy must not touch the existing file"
+        );
+        {
+            let conn = db.conn().expect("conn");
+            assert!(
+                AudioArtifactsRepo::pending_reservations(&conn)
+                    .expect("pending")
+                    .is_empty(),
+                "busy must not leave a durable reservation behind"
+            );
+        }
+        drop(capture);
+
+        let out = publish_validated_existing_audio(&db, tmp.path(), &target, &rec.id.to_string())
+            .expect("existing audio validated after release");
+        assert_eq!(out, target.to_string_lossy().into_owned());
+        assert_eq!(
+            std::fs::read(&target).expect("unchanged"),
+            bytes_before,
+            "validation must not rewrite the existing ciphertext"
+        );
+        {
+            let conn = db.conn().expect("conn");
+            let row = RecordingsRepo::get_by_id(&conn, &rec.id).expect("row");
+            assert_eq!(row.audio_path, target);
+            let state = AudioArtifactsRepo::state(&conn, &rec.id)
+                .expect("state")
+                .expect("binding published");
+            assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+        }
+    }
+
+    /// Reservation-before-visibility with a REAL coordination barrier: an
+    /// observer holds the DB write lock (BEGIN EXCLUSIVE on a second
+    /// connection to the same file DB), so the download's durable
+    /// reservation — an IMMEDIATE transaction — BLOCKS behind it. While
+    /// the reservation is blocked, no ciphertext may be visible at the
+    /// canonical path and no reservation row may exist: if the write
+    /// path renamed before reserving, the file would be sitting there
+    /// with no durable reservation at all.
+    #[test]
+    fn durable_reservation_precedes_file_visibility() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xDBu8; 32]);
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let key = [0xDBu8; 32];
+        let db_path = tmp.path().join("order.db");
+        let db = Arc::new(Database::open(&db_path, Some(key)).expect("file db"));
+        let rec = {
+            let conn = db.conn().expect("conn");
+            let rec = Recording::new(
+                "ordered.wav",
+                std::path::PathBuf::from("/nonexistent/ordered.wav"),
+            );
+            RecordingsRepo::insert(&conn, &rec).expect("insert");
+            rec
+        };
+        let target = tmp.path().join(format!("{}.enc", rec.id));
+
+        let observer = rusqlite::Connection::open(&db_path).expect("observer open");
+        medical_db::encryption::apply_pragma_key(&observer, &key).expect("observer key");
+        observer
+            .execute_batch("BEGIN EXCLUSIVE;")
+            .expect("observer holds the DB write lock");
+
+        let db2 = Arc::clone(&db);
+        let guard_dir = tmp.path().to_path_buf();
+        let target2 = target.clone();
+        let rec_id = rec.id.to_string();
+        let writer = std::thread::spawn(move || {
+            write_fetched_audio_locally(&db2, &guard_dir, &target2, &rec_id, b"ORDERED AUDIO")
+        });
+
+        // Let the writer reach (and block at) its reservation. The barrier
+        // is the EXCLUSIVE lock: the reservation cannot land while it is
+        // held, so ANY file visible by now proves visibility precedes the
+        // durable reservation.
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert!(
+            !target.exists(),
+            "ciphertext must not be visible before the durable reservation lands"
+        );
+        let partials: Vec<_> = std::fs::read_dir(tmp.path())
+            .expect("read dir")
+            .filter(|e| {
+                e.as_ref()
+                    .map(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(
+            partials.is_empty(),
+            "no partial ciphertext may be visible before the reservation"
+        );
+        let pending: i64 = observer
+            .query_row("SELECT COUNT(*) FROM audio_capture_reservations", [], |r| {
+                r.get(0)
+            })
+            .expect("observer reads its own transaction");
+        assert_eq!(
+            pending, 0,
+            "reservation must still be blocked behind the write lock"
+        );
+
+        // Release the barrier: the write completes normally.
+        observer.execute_batch("COMMIT;").expect("observer commit");
+        let out = writer
+            .join()
+            .expect("writer thread")
+            .expect("write completes after the barrier is released");
+        assert_eq!(out, target.to_string_lossy().into_owned());
+        {
+            let conn = db.conn().expect("conn");
+            let row = RecordingsRepo::get_by_id(&conn, &rec.id).expect("row");
+            assert_eq!(row.audio_path, target);
+            assert!(
+                AudioArtifactsRepo::pending_reservations(&conn)
+                    .expect("pending")
+                    .is_empty(),
+                "a successful write consumes its reservation"
+            );
+            let state = AudioArtifactsRepo::state(&conn, &rec.id)
+                .expect("state")
+                .expect("binding published");
+            assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+        }
+    }
+
+    /// Post-publication verification failure must NOT unlink the file: the
+    /// binding is already published, so removal would leave the row's
+    /// `audio_path` pointing at a deleted file (dangling binding). The
+    /// key provider serves one key for the encrypt and a DIFFERENT key
+    /// for the verification decrypt, failing full AEAD auth after the
+    /// publication commit — deterministically. The state stays honestly
+    /// PENDING and a same-process retry (now under the correct key)
+    /// re-validates and finalizes.
+    #[test]
+    fn post_publication_verification_failure_keeps_published_binding_then_retry_finalizes() {
+        struct RotatingKeyProvider {
+            first: [u8; 32],
+            later: [u8; 32],
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        impl medical_security::keychain::SecretProvider for RotatingKeyProvider {
+            fn get_secret(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<Option<[u8; 32]>> {
+                let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Some(if n == 0 { self.first } else { self.later }))
+            }
+            fn set_secret(
+                &self,
+                _account: &str,
+                _key: [u8; 32],
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+            fn delete_secret(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+        }
+
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let tmp = tempfile::tempdir().expect("tmp");
+        let rec = {
+            let conn = db.conn().expect("conn");
+            let rec = Recording::new(
+                "dangling.wav",
+                std::path::PathBuf::from("/nonexistent/dangling.wav"),
+            );
+            RecordingsRepo::insert(&conn, &rec).expect("insert");
+            rec
+        };
+        let target = tmp.path().join(format!("{}.enc", rec.id));
+
+        // First key read (encrypt) -> E1; every later read (verification
+        // decrypt) -> E2: full AEAD authentication fails AFTER publish.
+        let _lock = medical_security::keychain::serial_test_lock();
+        medical_security::keychain::set_test_provider(RotatingKeyProvider {
+            first: [0xE1u8; 32],
+            later: [0xE2u8; 32],
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let result = write_fetched_audio_locally(
+            &db,
+            tmp.path(),
+            &target,
+            &rec.id.to_string(),
+            b"SERVER AUDIO",
+        );
+        medical_security::keychain::clear_test_provider();
+        drop(_lock);
+
+        let err = result.expect_err("post-publication AEAD failure surfaces");
+        assert!(
+            err.to_string().contains("full AEAD verification"),
+            "expected the AEAD verification failure, got: {err}"
+        );
+        assert!(
+            target.exists(),
+            "the file must NOT be unlinked after publication — that would \
+             leave the row's audio_path dangling"
+        );
+        {
+            let conn = db.conn().expect("conn");
+            let row = RecordingsRepo::get_by_id(&conn, &rec.id).expect("row");
+            assert_eq!(
+                row.audio_path, target,
+                "the binding is published and must stay pointed at the file"
+            );
+            let state = AudioArtifactsRepo::state(&conn, &rec.id)
+                .expect("state")
+                .expect("binding published");
+            assert_eq!(
+                state.lifecycle,
+                AudioLifecycle::Pending,
+                "failed verification must leave the binding honestly PENDING"
+            );
+            assert!(
+                AudioArtifactsRepo::pending_reservations(&conn)
+                    .expect("pending")
+                    .is_empty(),
+                "publication consumed the reservation"
+            );
+        }
+
+        // Same-process retry under the key the file was actually written
+        // with: the write path re-encrypts, republishes and finalizes.
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xE1u8; 32]);
+        let out = write_fetched_audio_locally(
+            &db,
+            tmp.path(),
+            &target,
+            &rec.id.to_string(),
+            b"SERVER AUDIO",
+        )
+        .expect("retry finalizes after the fault");
+        assert_eq!(out, target.to_string_lossy().into_owned());
+        {
+            let conn = db.conn().expect("conn");
+            let state = AudioArtifactsRepo::state(&conn, &rec.id)
+                .expect("state")
+                .expect("binding published");
+            assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+        }
+    }
+
+    /// The sync loop's existing-target branch refuses garbage bytes at the
+    /// canonical path (an existing file is NOT proof of a successful
+    /// download), never unlinks or rewrites them, leaves the binding
+    /// honestly PENDING, and a retry after the file is repaired
+    /// finalizes.
+    #[test]
+    fn sync_loop_existing_target_garbage_refused_then_retry_finalizes() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xDCu8; 32]);
+
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let tmp = tempfile::tempdir().expect("tmp");
+        let rec = {
+            let conn = db.conn().expect("conn");
+            let rec = Recording::new(
+                "garbage.wav",
+                std::path::PathBuf::from("/nonexistent/garbage.wav"),
+            );
+            RecordingsRepo::insert(&conn, &rec).expect("insert");
+            rec
+        };
+        let target = tmp.path().join(format!("{}.enc", rec.id));
+        std::fs::write(&target, b"NOT CIPHERTEXT").expect("seed garbage");
+
+        let err = sync_loop_save_audio(
+            &db,
+            tmp.path(),
+            tmp.path(),
+            &rec.id.to_string(),
+            b"LOOP AUDIO",
+        )
+        .expect_err("garbage at the target must fail validation");
+        assert!(
+            err.to_string().contains("full AEAD verification"),
+            "expected the AEAD verification failure, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("still there"),
+            b"NOT CIPHERTEXT",
+            "a file this caller did not write must never be unlinked or rewritten"
+        );
+        {
+            let conn = db.conn().expect("conn");
+            let row = RecordingsRepo::get_by_id(&conn, &rec.id).expect("row");
+            assert_eq!(row.audio_path, target);
+            let state = AudioArtifactsRepo::state(&conn, &rec.id)
+                .expect("state")
+                .expect("binding published");
+            assert_eq!(state.lifecycle, AudioLifecycle::Pending);
+        }
+
+        // Repair the file (as a concurrent successful fetch would), then
+        // retry: the existing branch validates and finalizes.
+        medical_security::file_crypto::encrypt_file(&target, b"REPAIRED AUDIO")
+            .expect("repair ciphertext");
+        let out = sync_loop_save_audio(
+            &db,
+            tmp.path(),
+            tmp.path(),
+            &rec.id.to_string(),
+            b"LOOP AUDIO",
+        )
+        .expect("retry validates the repaired existing audio");
+        assert_eq!(out, target.to_string_lossy().into_owned());
+        {
+            let conn = db.conn().expect("conn");
+            let state = AudioArtifactsRepo::state(&conn, &rec.id)
+                .expect("state")
+                .expect("binding published");
+            assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+        }
     }
 
     /// The steady-state drain (2026-10-08 review, fix 3): queued upload
@@ -2135,6 +2852,9 @@ mod tests {
                     stt_provider: None,
                     ai_provider: None,
                     fields: HashMap::new(),
+                    // No audio-artifact state was created in this fixture:
+                    // UNKNOWN rows OMIT the declaration entirely.
+                    audio: None,
                 });
             }
             for id in &ids {

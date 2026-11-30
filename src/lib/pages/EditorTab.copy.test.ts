@@ -9,6 +9,9 @@ import { render, screen, cleanup } from '@testing-library/svelte';
 import { fireEvent } from '@testing-library/dom';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readySyntheticEditor, RECORDING_ID } from '../testFixtures/editTransport';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import type { Recording } from '../types';
 
 // ── Mocks ──────────────────────────────────────────────────────────────────
@@ -121,7 +124,7 @@ function makeRecording(
   overrides: Partial<Recording> & { metadata?: Recording['metadata'] } = {},
 ): Recording {
   return {
-    id: 'rec-1',
+    id: RECORDING_ID,
     filename: 'synthetic-fixture.wav',
     transcript: 'Synthetic transcript content for testing.',
     soap_note: 'Synthetic SOAP note for testing.',
@@ -154,8 +157,9 @@ const FOLD_METADATA = {
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 describe('EditorTab — Copy button behavior (metadata-only gate)', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    await readySyntheticEditor(invoke as ReturnType<typeof vi.fn>, listen as ReturnType<typeof vi.fn>);
     mockSelectedRecording = null;
   });
 

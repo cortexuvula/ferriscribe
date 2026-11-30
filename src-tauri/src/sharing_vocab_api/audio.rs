@@ -13,6 +13,10 @@ use axum::extract::Path;
 use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use medical_db::audio_artifacts::{
+    AudioArtifactsRepo, AudioObligation, AudioPlacement, EvidenceCategory, VerifiedAeadEvidence,
+};
+use medical_db::ownership::{ArtifactAccess, try_acquire_artifact_guard};
 use medical_db::recordings::RecordingsRepo;
 use medical_security::file_crypto;
 use tracing::{info, warn};
@@ -173,9 +177,15 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
     // exists-409 below.
     let db = Arc::clone(&state.db);
     let uuid = Uuid::parse_str(&recording_id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let exists = tokio::task::spawn_blocking({
+    // Stage02 B1a (ServerPut): durability starts BEFORE any file is
+    // visible. The visibility probe and the durable reservation share one
+    // blocking hop; the reservation (`REQUIRED + REQUIRED_HERE + Pending`,
+    // category `server_put`) is enumerable by a closed-app sidecar before
+    // the placeholder claim below, and every failure path after it
+    // consumes/cancels it.
+    let (exists, reservation) = tokio::task::spawn_blocking({
         let db = Arc::clone(&db);
-        move || -> Result<bool, StatusCode> {
+        move || -> Result<(bool, Option<String>), StatusCode> {
             let conn = db.conn().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             // Direct visibility query: `get_by_id` doesn't project
             // `deleted_at`, and a whole-row fetch of a tombstoned row
@@ -189,7 +199,19 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
                     |row| row.get(0),
                 )
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok(visible > 0)
+            if visible == 0 {
+                return Ok((false, None));
+            }
+            let reservation = AudioArtifactsRepo::reserve(
+                &conn,
+                &uuid,
+                AudioObligation::Required,
+                AudioPlacement::RequiredHere,
+                EvidenceCategory::ServerPut,
+                None,
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok((true, Some(reservation.generation)))
         }
     })
     .await
@@ -197,6 +219,7 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
     if !exists {
         return Err(StatusCode::NOT_FOUND);
     }
+    let reservation_generation = reservation.expect("visible row implies a reservation");
 
     let data_dir = state.data_dir.clone();
     let target_path = {
@@ -229,10 +252,13 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             info!(id_len, "content_audio: put rejected, file exists (409)");
+            // Release our durable reservation: nothing was written.
+            let _ = cancel_reservation_quietly(&db, &reservation_generation).await;
             return Err(StatusCode::CONFLICT);
         }
         Err(e) => {
             warn!(id_len, error = %e, "content_audio: cannot claim target path");
+            let _ = cancel_reservation_quietly(&db, &reservation_generation).await;
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
     }
@@ -243,8 +269,21 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
     let db2 = Arc::clone(&db);
     let path_for_db = target_path.clone();
     let body_vec = body.to_vec();
+    let guard_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || -> Result<(), medical_core::error::AppError> {
         let result = (|| -> Result<(), medical_core::error::AppError> {
+            // Stage02 B1a: the placeholder write + rename + binding
+            // publication are artifact mutations — hold the shared
+            // mutation lease for the whole sequence. Busy means another
+            // actor owns artifact mutation right now; fail (the outer
+            // cleanup removes the placeholder) so the client retries.
+            let _guard =
+                try_acquire_artifact_guard(&guard_dir, ArtifactAccess::Mutation).map_err(|e| {
+                    medical_core::error::AppError::Other(format!(
+                        "artifact mutation guard unavailable: {e}"
+                    ))
+                })?;
+
             // Encrypt the plaintext bytes in memory (no disk I/O).
             let ciphertext = file_crypto::encrypt_bytes_in_memory(&body_vec).map_err(|e| {
                 medical_core::error::AppError::security(format!("audio encrypt failed: {e}"))
@@ -263,19 +302,72 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
                 return Err(medical_core::error::AppError::Io(e));
             }
 
-            // Update audio_path on the recording row. Targeted update only —
-            // a whole-row update would bump `updated_at`, inflating the
-            // per-field LWW wire stamps (max(revision, row)) with the audio
-            // arrival time and silently overwriting concurrent field edits on
-            // other machines with older stored values.
+            // Stage02 B1a: bind location AND evidence atomically. The
+            // guarded publication replaces the bare
+            // `RecordingsRepo::update_audio_location` write: audio_path +
+            // file_size + pending evidence state land in ONE transaction
+            // (consuming our reservation), still without bumping
+            // `updated_at` — a whole-row update would inflate the
+            // per-field LWW wire stamps and silently overwrite concurrent
+            // field edits on other machines.
             let conn = db2.conn()?;
-            RecordingsRepo::update_audio_location(
+            let generation = match AudioArtifactsRepo::publish_binding(
                 &conn,
                 &uuid,
                 &path_for_db,
                 Some(body_vec.len() as u64),
-            )
-            .map_err(medical_core::error::AppError::from)?;
+                &reservation_generation,
+                EvidenceCategory::ServerPut,
+                None,
+            ) {
+                Ok(g) => g,
+                Err(e) => {
+                    // Publication refused (row trashed mid-PUT / stale
+                    // generation): release only OUR reservation so a
+                    // retry stays possible.
+                    let _ = AudioArtifactsRepo::cancel_reservation(&conn, &reservation_generation);
+                    return Err(medical_core::error::AppError::from(e));
+                }
+            };
+            // Finalization requires FULL AEAD verification — decrypting
+            // the written ciphertext authenticates every byte (never an
+            // FE1 magic prefix). A failure leaves the binding honestly
+            // PENDING and surfaces the error.
+            let written = std::fs::read(&path_for_db).map_err(medical_core::error::AppError::Io)?;
+            match file_crypto::decrypt_bytes(&written) {
+                Ok(_) => {
+                    let evidence =
+                        VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&written);
+                    AudioArtifactsRepo::finalize(
+                        &conn,
+                        &uuid,
+                        &generation,
+                        &evidence,
+                        EvidenceCategory::ServerPut,
+                    )
+                    .map_err(medical_core::error::AppError::from)?;
+                    // Drain same-recording pending reservations: this
+                    // recording's local audio obligation is now FINALIZED
+                    // with verified evidence, so any pre-existing marker
+                    // (e.g. the mobile-create `mobile_receive`
+                    // reservation tracking "audio not yet uploaded") is
+                    // fulfilled. Only THIS recording's markers are
+                    // touched, and only after finalization succeeded.
+                    for pending in
+                        AudioArtifactsRepo::pending_reservations(&conn).unwrap_or_default()
+                    {
+                        if pending.recording_id == uuid {
+                            let _ =
+                                AudioArtifactsRepo::cancel_reservation(&conn, &pending.generation);
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Err(medical_core::error::AppError::security(format!(
+                        "uploaded audio failed full AEAD verification: {e}"
+                    )));
+                }
+            }
             Ok(())
         })();
 
@@ -307,4 +399,24 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
 
     info!(id_len, byte_count, "content_audio: put (201)");
     Ok(StatusCode::CREATED)
+}
+
+/// Release a server-put reservation on a pre-write failure path (409 claim
+/// loss, claim I/O error). Best-effort and quiet: the caller is already
+/// returning an HTTP error, and a stuck reservation is enumerable (and
+/// manually clearable) by the sidecar — it must never mask the real status.
+async fn cancel_reservation_quietly(
+    db: &Arc<medical_db::Database>,
+    generation: &str,
+) -> Result<(), ()> {
+    let db = Arc::clone(db);
+    let generation = generation.to_string();
+    tokio::task::spawn_blocking(move || -> Result<(), ()> {
+        let conn = db.conn().map_err(|_| ())?;
+        AudioArtifactsRepo::cancel_reservation(&conn, &generation)
+            .map(|_| ())
+            .map_err(|_| ())
+    })
+    .await
+    .map_err(|_| ())?
 }

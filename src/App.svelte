@@ -1,5 +1,6 @@
 <script lang="ts">
   import './app.css';
+  import { editParticipant } from './lib/stores/editParticipant';
   import { onMount, onDestroy } from 'svelte';
   import { settings } from './lib/stores/settings.svelte';
   import { icd9 as icd9Store } from './lib/stores/icd9.svelte';
@@ -202,6 +203,9 @@
       return;
     }
 
+    // App-owned listener/session readiness; errors leave all editor input disabled.
+    void editParticipant.start().catch(() => {});
+
     // Tear down any prior listeners (Vite HMR re-runs onMount without onDestroy)
     progressUnlisten?.();
     pipelineCompleteUnlisten?.();
@@ -402,6 +406,7 @@
   });
 
   onDestroy(() => {
+    editParticipant.stop();
     if (onGlobalKeydown) window.removeEventListener('keydown', onGlobalKeydown);
     progressUnlisten?.();
     pipeline.destroy();
@@ -454,6 +459,10 @@
   </aside>
 
   <main class="app-content">
+    {#if $editParticipant.message}<div role="status">{$editParticipant.message}</div>{/if}
+    {#if !$editParticipant.ready}
+      <button onclick={() => void editParticipant.start().catch(() => {})}>Retry editor initialization</button>
+    {/if}
     {#if recordings.selectedRecording}
       <div class="selected-recording-banner">
         <span class="banner-icon">🎙</span>

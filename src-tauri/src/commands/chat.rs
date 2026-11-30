@@ -922,6 +922,10 @@ mod preflight_tests {
         let http_client = Arc::new(reqwest::Client::new());
 
         let state = AppState {
+            _data_dir_ownership: crate::state::AppState::test_data_dir_lease(),
+            edit_coordinator: std::sync::Arc::new(crate::edit_coordinator::EditCoordinator::new(
+                std::sync::Arc::clone(&db),
+            )),
             db,
             keys: Arc::new(keys),
             data_dir: std::path::PathBuf::from("/tmp/test-data"),

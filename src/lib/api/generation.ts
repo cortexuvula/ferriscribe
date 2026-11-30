@@ -1,12 +1,27 @@
 import { invokeWithOfflineHandling } from './invokeWithOfflineHandling';
 import type { PatientContext } from '../types';
 
+/**
+ * Stage17 E2 typed producer outcome (W1): `"applied"` only when the output
+ * auto-applied cleanly. `draft_retained` kept the clinician text and
+ * stored the output as an encrypted draft (draftId); `preservation_failed`
+ * could not persist and holds the output in session retry memory (jobId).
+ * No caller treats a non-applied outcome as a success.
+ */
+export interface GenerationOutcome {
+  outcome: 'applied' | 'draft_retained' | 'preservation_failed';
+  text: string;
+  draftId?: string;
+  jobId?: string;
+  conflictReason?: string;
+}
+
 export async function generateSoap(
   recordingId: string,
   template?: string,
   context?: string,
   patientContext?: PatientContext,
-): Promise<string> {
+): Promise<GenerationOutcome> {
   // Tauri omits undefined fields from the payload, so explicitly pass null
   // for optional parameters to ensure they map to Rust Option::None
   return invokeWithOfflineHandling('generate_soap', {
@@ -23,7 +38,7 @@ export async function generateReferral(
   urgency?: string,
   context?: string,
   patientContext?: PatientContext,
-): Promise<string> {
+): Promise<GenerationOutcome> {
   return invokeWithOfflineHandling('generate_referral', {
     recordingId,
     recipientType: recipientType ?? null,
@@ -39,7 +54,7 @@ export async function generateLetter(
   audienceId?: string,
   context?: string,
   patientContext?: PatientContext,
-): Promise<string> {
+): Promise<GenerationOutcome> {
   return invokeWithOfflineHandling('generate_letter', {
     recordingId,
     letterType: letterType ?? null,
@@ -76,7 +91,7 @@ export async function generateLetterFromDocument(
 
 export async function generateSynopsis(
   recordingId: string
-): Promise<string> {
+): Promise<GenerationOutcome> {
   return invokeWithOfflineHandling('generate_synopsis', { recordingId });
 }
 
@@ -87,7 +102,7 @@ export async function generatePeerDiscussion(
   reason: string,
   context?: string,
   patientContext?: PatientContext,
-): Promise<string> {
+): Promise<GenerationOutcome> {
   return invokeWithOfflineHandling('generate_peer_discussion', {
     recordingId,
     physicianName,

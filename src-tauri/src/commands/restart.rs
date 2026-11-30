@@ -177,6 +177,14 @@ pub fn exit_committed() -> bool {
 
 /// Mark a coordinated quit as in progress (closes the start-new-work
 /// TOCTOU window while the settle sequence runs).
+pub(crate) fn try_mark_quitting() -> bool {
+    !RESTARTING.load(Ordering::SeqCst)
+        && QUITTING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+}
+
+#[cfg(test)]
 pub(crate) fn mark_quitting() {
     QUITTING.store(true, Ordering::SeqCst);
 }
@@ -306,6 +314,8 @@ pub mod refusal {
     pub const RECORDING_ACTIVE: &str = "RESTART_REFUSED_RECORDING_ACTIVE: stop the recording first";
     /// A pending editor save failed to flush.
     pub const SAVE_FAILED: &str = "RESTART_REFUSED_SAVE_FAILED";
+    /// Generated retry drafts could not be persisted.
+    pub const RETRY_DRAFTS_UNPERSISTED: &str = "RESTART_REFUSED_RETRY_DRAFTS_UNPERSISTED";
 }
 
 /// Flush one pending debounced editor edit by invoking the same save
@@ -336,6 +346,22 @@ pub(crate) async fn ensure_safe_to_restart(state: &AppState) -> Result<(), AppEr
             refusal::RECORDING_ACTIVE.to_string(),
         ));
     }
+
+    // C2: retry-draft barrier — try to persist all in-memory generated
+    // drafts. If any remain after the bounded attempt, refuse the
+    // restart so the user can resolve them.
+    let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+    if remaining > 0 {
+        tracing::info!(
+            retry_draft_count = remaining,
+            "restart refused: {remaining} retry draft(s) unpersisted"
+        );
+        return Err(AppError::InvalidInput(format!(
+            "{} ({remaining} retry draft(s) remain)",
+            refusal::RETRY_DRAFTS_UNPERSISTED,
+        )));
+    }
+
     // Bind the taken edit OUTSIDE the `if let`: a scrutinee temporary
     // (the MutexGuard) lives to the END of the whole `if let` statement,
     // so the put-back inside the Err arm would re-lock a mutex this
@@ -344,21 +370,29 @@ pub(crate) async fn ensure_safe_to_restart(state: &AppState) -> Result<(), AppEr
     // path timed out after 8 s and exited WITHOUT the edit, and
     // restart_app — which has no timeout — hung outright). Found by the
     // 2026-10-14 close-while-recording regression test.
-    let pending = state.pending_edit.lock().await.take();
+    // Keep the backend copy THROUGH cancellation/timeout. The migration
+    // removes this legacy slot from actual editor callers; until then a
+    // successful save clears only the exact still-current snapshot.
+    let pending = state.pending_edit.lock().await.clone();
     if let Some(edit) = pending {
         match flush_pending_edit(state, &edit).await {
             Ok(()) => {
+                let mut pending = state.pending_edit.lock().await;
+                if pending.as_ref().is_some_and(|p| {
+                    p.recording_id == edit.recording_id
+                        && p.field == edit.field
+                        && p.value == edit.value
+                }) {
+                    *pending = None;
+                }
+                drop(pending);
                 tracing::info!(
                     value_len = edit.value.len(),
                     "pending editor edit flushed before restart"
                 );
             }
             Err(e) => {
-                // Put the edit BACK: the frontend's debounce timer may
-                // already have cleared its pendingValue when it delegated
-                // to us, so the backend copy is the only guaranteed one.
-                // The user keeps their work and the error; nothing exits.
-                *state.pending_edit.lock().await = Some(edit);
+                // Snapshot remains registered; never overwrite a newer edit.
                 return Err(AppError::Database {
                     message: format!("{} ({e})", refusal::SAVE_FAILED),
                     source: None,
@@ -426,9 +460,52 @@ pub(crate) async fn clear_pending_edit_inner(
 /// (layer 3 — the boot-time guard ALONE lost exactly that walk in the
 /// 2026-10-06 v0.77.12 field crash). On refusal, returns an error and
 /// the app keeps running with the user's work intact.
+#[cfg(feature = "synthetic-native")]
+async fn synthetic_prepare_restart(
+    app: &tauri::AppHandle,
+) -> medical_core::error::AppResult<super::edit_barrier::ClosingLease> {
+    use tauri::Manager;
+    let handle = app.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        let state = handle.state::<AppState>();
+        super::edit_barrier::prepare_restart(&handle, &state).await
+    });
+    rust_medical_assistant_lib::synthetic_native::shutdown::track(
+        rust_medical_assistant_lib::synthetic_native::shutdown::Surface::Restart,
+        task.inner().abort_handle(),
+    );
+    let result = task.await.map_err(|_| {
+        medical_core::error::AppError::InvalidInput("STAGE19_RESTART_TASK_CANCELLED".into())
+    })?;
+    if result.is_err() {
+        rust_medical_assistant_lib::synthetic_native::shutdown::event(
+            None,
+            rust_medical_assistant_lib::synthetic_native::shutdown::Phase::Refused,
+            None,
+        );
+    }
+    result
+}
 #[tauri::command]
 pub async fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<()> {
-    ensure_safe_to_restart(&state).await?;
+    #[cfg(feature = "synthetic-native")]
+    rust_medical_assistant_lib::synthetic_native::shutdown::event(
+        Some(rust_medical_assistant_lib::synthetic_native::shutdown::Surface::Restart),
+        rust_medical_assistant_lib::synthetic_native::shutdown::Phase::Entry,
+        None,
+    );
+    #[cfg(not(feature = "synthetic-native"))]
+    let frontier = super::edit_barrier::prepare_restart(&app, &state).await?;
+    #[cfg(feature = "synthetic-native")]
+    let frontier = synthetic_prepare_restart(&app).await?;
+    #[cfg(feature = "synthetic-native")]
+    let _ = &state;
+    #[cfg(feature = "synthetic-native")]
+    rust_medical_assistant_lib::synthetic_native::shutdown::terminal(
+        &app,
+        rust_medical_assistant_lib::synthetic_native::shutdown::Surface::Restart,
+    )
+    .map_err(medical_core::error::AppError::InvalidInput)?;
     // All work settled — commit the restart. Once RESTARTING is set,
     // `start_recording` refuses new takes, closing the check→exit TOCTOU
     // window (Codie review, 2026-09-09). Work settles first, always. The
@@ -445,6 +522,7 @@ pub async fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) -> A
     // `app.restart()` never returns (its signature is `!`), so there is
     // no failure path that leaves the process alive past this point.
     rearm_exit_guard();
+    std::mem::forget(frontier); // No reopening after a successful restart.
     app.restart()
 }
 

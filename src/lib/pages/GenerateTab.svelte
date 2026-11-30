@@ -24,6 +24,9 @@
   import { useOcr } from '../composables/useOcr.svelte';
   import { settings } from '../stores/settings.svelte';
   import { playSoapCompleteChime } from '../utils/notificationSound';
+  import GeneratedDraftsBanner from '../components/GeneratedDraftsBanner.svelte';
+  import { generatedDrafts } from '../stores/generatedDrafts.svelte';
+  import type { GenerationOutcome } from '../api/generation';
 
   interface Props {
     onNavigateRecordings?: () => void;
@@ -89,6 +92,9 @@
     // Clear OCR state on recording switch — OCR text from a previous patient
     // must never leak into the next patient's generation context.
     ocr.clearOcr();
+    // Stage17 E2 (W1): load the conflict-draft review list for the newly
+    // selected recording (the banner surfaces it when non-empty).
+    void generatedDrafts.load();
   });
 
   // The Active badge lights up if ANY field has user input — derived state.
@@ -315,34 +321,59 @@
       );
       return;
     }
+    // Stage17 E2 (W1): every producer returns a TYPED outcome — the
+    // success toast, the completion chime and the editor refresh fire
+    // ONLY when the output actually applied. A retained conflict draft
+    // or a preservation failure gets its truthful message (and the
+    // drafts banner for review/retry), never a success toast.
+    let outcome: GenerationOutcome;
     try {
       if (type === 'soap') {
-        await generateSoap(recordingId, undefined, ctx, pc);
+        outcome = await generateSoap(recordingId, undefined, ctx, pc);
       } else if (type === 'referral') {
-        await generateReferral(recordingId, undefined, undefined, ctx, pc);
+        outcome = await generateReferral(recordingId, undefined, undefined, ctx, pc);
       } else if (type === 'letter') {
-        await generateLetter(recordingId, letterType || undefined, selectedAudienceId ?? undefined, ctx, pc);
+        outcome = await generateLetter(recordingId, letterType || undefined, selectedAudienceId ?? undefined, ctx, pc);
       } else if (type === 'peer_discussion') {
-        await generatePeerDiscussion(recordingId, physicianName, specialty, discussionReason, ctx, pc);
+        outcome = await generatePeerDiscussion(recordingId, physicianName, specialty, discussionReason, ctx, pc);
+      } else {
+        generation.finish();
+        return;
       }
-      // Only re-select when the user hasn't moved on mid-generation —
-      // an unconditional selectRecording would hijack the view back to a
-      // recording they deliberately switched away from (the pipeline store
-      // guards the same way).
-      const stillCurrent = recordings.selectedRecording?.id === recordingId;
-      await Promise.all([
-        ...(stillCurrent ? [selectRecording(recordingId)] : []),
-        recordings.load(),
-      ]);
       generation.finish();
       // Invalidate in-flight freshness responses: they were computed
       // against the pre-generation row and must not be applied.
       freshnessReq++;
       freshnessRevision++;
       const label = type === 'soap' ? 'SOAP note' : type === 'referral' ? 'Referral letter' : type === 'letter' ? 'Letter' : 'Peer discussion note';
-      toasts.success(`${label} generated`);
-      if (type === 'soap' && settings.state.soap_notification_sound) {
-        playSoapCompleteChime();
+      if (outcome.outcome === 'applied') {
+        // Only re-select when the user hasn't moved on mid-generation —
+        // an unconditional selectRecording would hijack the view back to a
+        // recording they deliberately switched away from (the pipeline store
+        // guards the same way).
+        const stillCurrent = recordings.selectedRecording?.id === recordingId;
+        await Promise.all([
+          ...(stillCurrent ? [selectRecording(recordingId)] : []),
+          recordings.load(),
+        ]);
+        toasts.success(`${label} generated`);
+        if (type === 'soap' && settings.state.soap_notification_sound) {
+          playSoapCompleteChime();
+        }
+      } else if (outcome.outcome === 'draft_retained') {
+        // Clinician edits were kept; the output is an encrypted draft.
+        await Promise.all([recordings.load(), generatedDrafts.load()]);
+        toasts.error(
+          `${label} not applied — your edits were kept. The generated ${label} is saved as a local encrypted draft for review.`,
+        );
+      } else {
+        // Preservation failure: the output is held in session retry
+        // memory; the banner offers Retry Save Draft, and the app refuses
+        // to quit until it is resolved.
+        await generatedDrafts.load();
+        toasts.error(
+          `${label} could not be saved to the encrypted store — use Retry Save Draft in the drafts banner before closing the app.`,
+        );
       }
     } catch (e) {
       if (e instanceof OfflineCancelled) {
@@ -375,6 +406,8 @@
           <p class="patient">for {recordings.selectedRecording.patient_name}</p>
         {/if}
       </div>
+
+      <GeneratedDraftsBanner />
 
       <p class="workspace-step">Configure</p>
       <!-- Context Panel -->

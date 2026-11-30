@@ -55,12 +55,29 @@ and expiry cases.
 - Review-by: **2026-12-02** — enforced by the guard (exit 3), not a hope.
   Extending it requires an owner-approved commit changing `REVIEW_BY`.
 - Removal trigger: a docx-rs release with zip >=9 (upstream PR #944). When it
-  lands, bump docx-rs; the guard will then exit 2 until the `--ignore
-  RUSTSEC-2026-0429` entries (and the guard itself) are removed from
-  ci.yml/audit.yml.
+  lands, bump docx-rs; the guard will then exit 2 until the pre-9 zip ignores
+  (`--ignore RUSTSEC-2026-0367/0368/0369/0429/0545/0546/0547/0548`) and the
+  guard itself are removed from ci.yml/audit.yml.
 - The pre-existing zip ignores (RUSTSEC-2026-0367/0368/0369, extraction-
   hardening issues in the same docx-rs-pinned 8.6.0 copy) carry their own
   rationale in ci.yml; since 2026-11-02 they too are pinned only by docx-rs.
+- **2026-11-29 — four more advisories on the same copy** (surfaced by the
+  2026-11-23 scheduled audit, which had also gone red on RUSTSEC-2026-0459 /
+  0538): RUSTSEC-2026-0545 (AES entries returned without checking the
+  authentication code when the data ends early — `aes-crypto` reader path),
+  RUSTSEC-2026-0546 (`extract()` writes outside the destination through
+  chained symlinks), RUSTSEC-2026-0547 (legacy Shrink/Reduce/Implode decoders
+  preallocate the declared size — `legacy-zip` feature), RUSTSEC-2026-0548
+  (`ZipStreamReader` extracts under local-header names that can differ from
+  the central directory). docx-rs 0.4.22 declares `zip = "8.6.0",
+  default-features = false, features = ["deflate"]` and its source contains no
+  call to `extract*`, `by_name_decrypt`/`by_index_decrypt`, `ZipStreamReader`
+  or `read_zipfile_from_stream` (grep over the published crate, 0 hits), so
+  none of the four is reachable through it. docx-rs 0.4.22 is still the newest
+  release (crates.io index, 2026-11-29) and still requires zip `^8.6.0`.
+  They are therefore added to the same ignore list in ci.yml/audit.yml under
+  the **same residual, guard, review date (2026-12-02) and removal trigger**
+  — no new decision is taken here.
 - A new affected consumer that appears later (any new pre-9 zip dependent) is
   NOT covered by this exception — the guard blocks the audit until it is
   assessed and separately authorized.

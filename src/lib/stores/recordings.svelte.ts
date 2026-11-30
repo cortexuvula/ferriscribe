@@ -1,4 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
+import { CONTENT_FIELDS } from '../api/editOperations';
+import { editorFrontier } from './editorFrontier';
+import { editParticipant } from './editParticipant';
 import type { SyncSummary } from '../api/contentSync';
 import type { Recording, RecordingSummary, TrashedRecordingSummary } from '../types';
 import {
@@ -384,8 +387,34 @@ class RecordingsStore {
    * newer selection superseded this one mid-flight) are discarded. */
   async select(id: string): Promise<void> {
     const token = ++this.selectRequestId;
+    const selectedAtRequest = this.selectedRecording?.id ?? null;
+    const snapshot = editorFrontier.capture(id);
+    const participating = editParticipant.isReady();
+    // Sandwich content with authenticated coherent identity reads: if a
+    // writer crossed the read, refuse adoption instead of fabricating a base.
+    const before = participating ? await editorFrontier.readIdentity(id) : null;
     const recording = await getRecording(id);
-    if (token !== this.selectRequestId) return;
+    const after = participating ? await editorFrontier.readIdentity(id) : null;
+    if (recording.id !== id) throw new Error('Recording read identity mismatch');
+    if (token !== this.selectRequestId || !editorFrontier.matches(snapshot) ||
+        (this.selectedRecording?.id ?? null) !== selectedAtRequest) return;
+    if (before && after) {
+      if (before.incarnation !== after.incarnation || CONTENT_FIELDS.some((f) => before.generations[f] !== after.generations[f])) {
+        throw new Error('Content changed during read. Retry refresh; retained edits are unchanged.');
+      }
+      editorFrontier.adoptIdentity(after);
+      for (const field of CONTENT_FIELDS) {
+        const target = editorFrontier.target(id, field)!;
+        if (field === 'synopsis') {
+          if (editorFrontier.hasDraft(id)) {
+            const value = editorFrontier.value(target, String(recording.metadata?.synopsis ?? ''));
+            recording.metadata = { ...recording.metadata, synopsis: value };
+          }
+        } else {
+          recording[field] = editorFrontier.value(target, recording[field] ?? '');
+        }
+      }
+    }
     this.selectedRecording = recording;
   }
 
@@ -926,13 +955,16 @@ class RecordingsStore {
   /// the editor holds unsaved state for the recording (edit protection).
   handleRemoteUpdate(recordingId: string): void {
     const clobberSafe =
-      this.selectedRecording?.id === recordingId && !this.syncing && !this.editProtected.has(recordingId);
+      this.selectedRecording?.id === recordingId && !this.syncing && !this.editProtected.has(recordingId) && !editorFrontier.hasDraft(recordingId);
     if (clobberSafe) {
       // If the recording was remotely deleted, selectRecording will fail
       // (the row is now soft-deleted). Clear it so the editor doesn't
       // show a stale, now-deleted recording.
+      const selected = this.selectedRecording;
+      const snapshot = editorFrontier.capture(recordingId);
       selectRecording(recordingId).catch(() => {
-        this.selectedRecording = null;
+        // A rejected old read must not clear a new selection or accepted draft.
+        if (this.selectedRecording === selected && editorFrontier.matches(snapshot) && !editorFrontier.hasDraft(recordingId)) this.selectedRecording = null;
       });
     }
     if (this.remoteUpdateTimer) clearTimeout(this.remoteUpdateTimer);

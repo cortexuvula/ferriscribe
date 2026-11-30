@@ -120,12 +120,17 @@ async fn build_test_state_inner(
     // ── HTTP client ───────────────────────────────────────────────────────────
     let http_client = Arc::new(reqwest::Client::new());
 
+    let edit_coordinator = std::sync::Arc::new(crate::edit_coordinator::EditCoordinator::new(
+        Arc::clone(&db),
+    ));
     let state = AppState {
+        _data_dir_ownership: crate::state::AppState::test_data_dir_lease(),
         db,
         keys: Arc::new(keys),
         data_dir: std::path::PathBuf::from("/tmp/test-data"),
         recording_active: Arc::new(Mutex::new(false)),
         pending_edit: Arc::new(Mutex::new(None)),
+        edit_coordinator,
         ai_providers: Arc::new(Mutex::new(registry)),
         stt_providers: Arc::new(Mutex::new(None)),
         orchestrator,

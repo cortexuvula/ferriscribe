@@ -119,7 +119,7 @@ src/              — Svelte 5 frontend
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) 1.85+ (required by `edition = "2024"`)
+- [Rust](https://rustup.rs/) 1.89+ (required by `rusqlite` 0.42 / `libsqlite3-sys` 0.40 since 2026-11-29; `edition = "2024"` itself needs 1.85)
 - [Node.js](https://nodejs.org/) 20+
 - [CMake](https://cmake.org/) and Clang (for whisper.cpp and ONNX Runtime)
 - macOS: Xcode Command Line Tools

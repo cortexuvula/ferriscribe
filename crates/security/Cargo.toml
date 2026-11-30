@@ -3,6 +3,10 @@ name = "medical-security"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+synthetic-native = []
+
 [dependencies]
 medical-core = { path = "../core" }
 aes-gcm = "0.10"

@@ -80,6 +80,7 @@ fn sync_rec_as(
         file_size_bytes: None,
         stt_provider: None,
         ai_provider: None,
+        audio: None,
         fields: fields
             .into_iter()
             .map(|(name, value, ts)| (name.to_string(), field_value(value, ts)))

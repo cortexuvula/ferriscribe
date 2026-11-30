@@ -3,6 +3,10 @@ use std::sync::Arc;
 
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::recording::{ProcessingStatus, Recording, RecordingSummary};
+use medical_db::audio_artifacts::{
+    AudioArtifactsRepo, AudioObligation, AudioPlacement, EvidenceCategory,
+};
+use medical_db::ownership::{ArtifactAccess, try_acquire_artifact_guard};
 use medical_db::recordings::RecordingsRepo;
 use medical_db::search::SearchRepo;
 use medical_db::vectors::VectorsRepo;
@@ -398,7 +402,12 @@ pub struct TrashPurgePreview {
 /// preview + confirmation is needed), `cleanup_pending` means some audio
 /// removals did not complete in this call but have DURABLE COMMITTED
 /// cleanup intent — the boot/tick drain will finish them (crash, unlink
-/// failure, or ack-write failure all recover).
+/// failure, or ack-write failure all recover). `cleanup_blocked`
+/// (Stage10 C2) means some cleanup intents are NOT expected to complete
+/// automatically (surviving owner rebound the path, file
+/// object/generation no longer matches the immutable proof, a replacement
+/// occupies the locator, or the obligation is legacy-unbound with a
+/// present file): bounded count/flag only — no paths, PHI, or payloads.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrashPurgeResult {
@@ -406,6 +415,7 @@ pub struct TrashPurgeResult {
     pub protected: u32,
     pub changed: u32,
     pub cleanup_pending: bool,
+    pub cleanup_blocked: bool,
 }
 
 /// Validate + convert the wire candidates for [`purge_trash_now`]: a
@@ -505,20 +515,23 @@ pub async fn purge_trash_now(
 ) -> AppResult<TrashPurgeResult> {
     let snapshot = parse_trash_purge_candidates(candidates)?;
     let db = state.db.clone();
-    let outcome =
-        tokio::task::spawn_blocking(move || crate::sweeps::purge_trash_snapshot(&db, &snapshot))
-            .await
-            .map_err(join_err)?
-            // Scoped PHI-safe diagnostic (v0.85.0 field report: purge failures
-            // left NO log line — only the success path logged). Structured
-            // statics only — see `log_purge_failure_diagnostic`; the frontend
-            // toast stays sanitized (sanitizedErr).
-            .inspect_err(log_purge_failure_diagnostic)?;
+    let data_dir = state.data_dir.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::sweeps::purge_trash_snapshot(&db, &data_dir, &snapshot)
+    })
+    .await
+    .map_err(join_err)?
+    // Scoped PHI-safe diagnostic (v0.85.0 field report: purge failures
+    // left NO log line — only the success path logged). Structured
+    // statics only — see `log_purge_failure_diagnostic`; the frontend
+    // toast stays sanitized (sanitizedErr).
+    .inspect_err(log_purge_failure_diagnostic)?;
     tracing::info!(
         purged = outcome.purged.len(),
         protected = outcome.protected.len(),
         changed = outcome.changed.len(),
         cleanup_pending = outcome.cleanup_pending,
+        cleanup_blocked = outcome.cleanup_blocked,
         "Purge Now: manual Trash purge completed"
     );
     Ok(TrashPurgeResult {
@@ -526,6 +539,7 @@ pub async fn purge_trash_now(
         protected: outcome.protected.len() as u32,
         changed: outcome.changed.len() as u32,
         cleanup_pending: outcome.cleanup_pending,
+        cleanup_blocked: outcome.cleanup_blocked,
     })
 }
 
@@ -846,8 +860,10 @@ fn shred_partial_import(dest: &std::path::Path) {
 }
 
 /// Blocking core of [`import_audio_file`], extracted so the failed-import
-/// cleanup is unit-testable without `tauri::State`.
-fn import_audio_file_inner(
+/// cleanup is unit-testable without `tauri::State`. `pub(crate)` so the
+/// Stage03 G3 capture-contention integration test can drive the REAL
+/// publication producer from another module's tests.
+pub(crate) fn import_audio_file_inner(
     db: &Arc<medical_db::Database>,
     data_dir: &std::path::Path,
     file_path: &str,
@@ -934,62 +950,140 @@ fn import_audio_file_inner(
     recording.file_size_bytes = Some(file_size);
     recording.status = ProcessingStatus::Pending;
 
-    let insert_result: AppResult<()> = (|| {
+    let insert_result: AppResult<Option<String>> = (|| {
         let conn = db.conn()?;
         let should_encrypt = file_size > 0;
         if should_encrypt {
             conn.execute_batch("BEGIN")
                 .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
-            let result: medical_db::DbResult<()> = (|| {
+            let result: medical_db::DbResult<Option<String>> = (|| {
                 RecordingsRepo::insert(&conn, &recording)?;
                 conn.execute(
                     "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
                     [&recording_id.to_string()],
                 )
                 .map_err(medical_db::DbError::from)?;
-                Ok(())
+                // Stage02 B1a (Import): durable reservation INSIDE the
+                // insert transaction — the pending `import` reservation
+                // is committed atomically with the row, so a sidecar can
+                // see the obligation boundary before any sweep runs.
+                let reservation = AudioArtifactsRepo::reserve(
+                    &conn,
+                    &recording_id,
+                    AudioObligation::Required,
+                    AudioPlacement::RequiredHere,
+                    EvidenceCategory::Import,
+                    None,
+                )?;
+                Ok(Some(reservation.generation))
             })();
             match result {
-                Ok(()) => conn
-                    .execute_batch("COMMIT")
-                    .map_err(|e| AppError::from(medical_db::DbError::from(e)))?,
+                Ok(reservation) => {
+                    conn.execute_batch("COMMIT")
+                        .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
+                    Ok(reservation)
+                }
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK");
-                    return Err(AppError::from(e));
+                    Err(AppError::from(e))
                 }
             }
         } else {
             RecordingsRepo::insert(&conn, &recording)?;
+            Ok(None)
         }
-        Ok(())
     })();
-    if let Err(e) = insert_result {
-        // No row survived — nothing references the destination.
-        shred_partial_import(&recording.audio_path);
-        return Err(e);
-    }
+    let reservation_generation = match insert_result {
+        Ok(generation) => generation,
+        Err(e) => {
+            // No row survived — nothing references the destination.
+            shred_partial_import(&recording.audio_path);
+            return Err(e);
+        }
+    };
+
+    // Stage02 B1a (Import): publish the binding (location + pending
+    // evidence state atomically, consuming the reservation). The value
+    // written equals the row's inserted audio_path; a refusal here can
+    // only be a trashed-row race — release our reservation and surface
+    // the error (the committed row and file stay for the sweep to
+    // reconcile honestly; nothing is shredded behind a live row).
+    let binding_generation: Option<String> = match &reservation_generation {
+        Some(reservation) => {
+            let conn = db.conn()?;
+            match AudioArtifactsRepo::publish_binding(
+                &conn,
+                &recording_id,
+                &recording.audio_path,
+                Some(file_size),
+                reservation,
+                EvidenceCategory::Import,
+                None,
+            ) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    let _ = AudioArtifactsRepo::cancel_reservation(&conn, reservation);
+                    return Err(AppError::from(e));
+                }
+            }
+        }
+        None => None,
+    };
 
     if file_size > 0 {
-        match medical_security::file_crypto::encrypt_file_in_place(&recording.audio_path) {
-            Ok(()) => {
-                let conn = db.conn()?;
-                RecordingsRepo::set_encryption_done(&conn, &recording_id)?;
-            }
-            Err(e) => {
-                // Leave the flag set — the boot sweep retries, matching
-                // the capture path's failure semantics.
-                use medical_security::file_crypto::FileCryptoError;
-                match e {
-                    FileCryptoError::Keychain(e) => {
-                        tracing::warn!(error = %e, "import: could not encrypt (keychain unavailable); encryption_pending stays set for the boot sweep")
+        // Stage02 B1a: artifact mutation (in-place encryption) takes the
+        // shared mutation lease; Busy defers to the boot sweep instead of
+        // failing a row that already committed.
+        let guard = try_acquire_artifact_guard(data_dir, ArtifactAccess::Mutation);
+        match guard {
+            Ok(_guard) => {
+                match medical_security::file_crypto::encrypt_file_in_place(&recording.audio_path) {
+                    Ok(()) => {
+                        let conn = db.conn()?;
+                        // Full-AEAD verification gates the flag AND the
+                        // evidence finalization — an FE1 magic prefix
+                        // alone certifies nothing.
+                        if crate::commands::audio::verify_and_finalize_local(
+                            &conn,
+                            recording_id,
+                            &recording.audio_path,
+                            binding_generation
+                                .as_deref()
+                                .expect("nonzero import implies a binding generation"),
+                            EvidenceCategory::Import,
+                        ) {
+                            RecordingsRepo::set_encryption_done(&conn, &recording_id)?;
+                        } else {
+                            tracing::warn!(
+                                recording_id = %recording_id,
+                                "import: fresh ciphertext failed full AEAD verification; keeping encryption_pending"
+                            );
+                        }
                     }
-                    e => {
-                        // Id + error only — the import path embeds the
-                        // user's filename, which is PHI per the logging
-                        // rules (counts/lengths/ids, never paths).
-                        tracing::warn!(error = %e, recording_id = %recording_id, "import: could not encrypt; encryption_pending stays set for the boot sweep")
+                    Err(e) => {
+                        // Leave the flag set — the boot sweep retries, matching
+                        // the capture path's failure semantics.
+                        use medical_security::file_crypto::FileCryptoError;
+                        match e {
+                            FileCryptoError::Keychain(e) => {
+                                tracing::warn!(error = %e, "import: could not encrypt (keychain unavailable); encryption_pending stays set for the boot sweep")
+                            }
+                            e => {
+                                // Id + error only — the import path embeds the
+                                // user's filename, which is PHI per the logging
+                                // rules (counts/lengths/ids, never paths).
+                                tracing::warn!(error = %e, recording_id = %recording_id, "import: could not encrypt; encryption_pending stays set for the boot sweep")
+                            }
+                        }
                     }
                 }
+            }
+            Err(e) => {
+                tracing::info!(
+                    error = %e,
+                    recording_id = %recording_id,
+                    "import: artifact guard busy; deferring encryption to the boot sweep"
+                );
             }
         }
     }
@@ -1026,6 +1120,79 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "partial destination must be shredded on a failed conversion, found {leftovers:?}"
+        );
+    }
+
+    /// Stage02 B1a (Import): a successful import must leave FINALIZED
+    /// full-AEAD evidence (category `import`), clear `encryption_pending`
+    /// ONLY because the ciphertext verified, and leak no pending
+    /// reservation. Uses a real generated WAV and the global keychain
+    /// mock — no OS keychain, no clinical data.
+    #[test]
+    fn successful_import_finalizes_import_evidence() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("fixture.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&src, spec).expect("wav writer");
+        for i in 0..800i32 {
+            writer.write_sample((i % 256 - 128) as i16).expect("sample");
+        }
+        writer.finalize().expect("finalize wav");
+
+        let db = Arc::new(medical_db::Database::open_in_memory().expect("db"));
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xCEu8; 32]);
+        let id =
+            import_audio_file_inner(&db, tmp.path(), src.to_str().unwrap()).expect("import ok");
+        let rec = Uuid::parse_str(&id).expect("id is a uuid");
+        let conn = db.conn().expect("conn");
+
+        let pending: i64 = conn
+            .query_row(
+                "SELECT encryption_pending FROM recordings WHERE id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .expect("pending flag");
+        assert_eq!(
+            pending, 0,
+            "verified ciphertext must clear encryption_pending"
+        );
+
+        use medical_db::audio_artifacts::{
+            AudioArtifactsRepo, AudioLifecycle, AudioObligation, AudioPlacement,
+            EvidenceCategory as Cat,
+        };
+        let state = AudioArtifactsRepo::state(&conn, &rec)
+            .expect("state query")
+            .expect("import must leave evidence state");
+        assert_eq!(state.obligation, AudioObligation::Required);
+        assert_eq!(state.placement, AudioPlacement::RequiredHere);
+        assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+        assert_eq!(state.evidence_category, Cat::Import);
+        assert!(state.ciphertext_sha256.is_some(), "sha256 recorded");
+        assert!(
+            AudioArtifactsRepo::pending_reservations(&conn)
+                .expect("reservations query")
+                .is_empty(),
+            "no pending reservation may survive a successful import"
+        );
+
+        let path: String = conn
+            .query_row(
+                "SELECT audio_path FROM recordings WHERE id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .expect("audio path");
+        let bytes = std::fs::read(&path).expect("read artifact");
+        assert!(
+            bytes.starts_with(medical_security::file_crypto::MAGIC),
+            "imported artifact must be encrypted at rest"
         );
     }
 

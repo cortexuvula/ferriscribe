@@ -1,16 +1,18 @@
 //! `generate_referral` Tauri command — turns a recording's SOAP note into a referral.
 
-use medical_core::error::AppResult;
+use medical_core::error::{AppError, AppResult};
 use medical_core::types::PatientContext;
+use medical_db::content_identity::ContentField;
 use medical_processing::document_generator;
 
 use crate::state::AppState;
 
 use super::super::specialty::resolve_specialty_prompt;
+use super::e2_publish::{ProducerPublishOutcome, capture_start_snapshot};
 use super::helpers::{
     acquire_generation_lock, context_metadata_patch, ensure_prompt_within_cap,
     fold_structured_context, fresh_stats_patch, generate_from_soap, load_recording_and_settings,
-    persist_producer_patch, persist_provenance, run_generation_command, validate_patient_context,
+    run_generation_command, validate_patient_context,
 };
 
 use medical_processing::specialty::DocType as PackDocType;
@@ -31,7 +33,7 @@ pub async fn generate_referral(
     urgency: Option<String>,
     context: Option<String>,
     patient_context: Option<PatientContext>,
-) -> AppResult<String> {
+) -> AppResult<super::GenerationOutcome> {
     // One generation per recording at a time (see acquire_generation_lock).
     let _generation_lock = acquire_generation_lock(&state, &recording_id)?;
 
@@ -68,8 +70,16 @@ async fn generate_referral_inner(
     raw_context: Option<&str>,
     patient_context: Option<&PatientContext>,
     folded: Option<String>,
-) -> AppResult<String> {
-    let (mut recording, settings, config) =
+) -> AppResult<super::GenerationOutcome> {
+    // C2: reserve a bounded retry-capacity slot BEFORE any inference. A
+    // full pool refuses the new producer start cleanly here — never an
+    // eviction of an unpersisted draft later.
+    let retry_reservation = state
+        .edit_coordinator
+        .reserve_retry_capacity()
+        .map_err(AppError::Other)?;
+
+    let (recording, settings, config) =
         load_recording_and_settings(&state.db, recording_id).await?;
 
     // Same generation-time cap every custom prompt gets — covers configs
@@ -77,13 +87,29 @@ async fn generate_referral_inner(
     ensure_prompt_within_cap(settings.custom_referral_prompt.as_deref(), "referral")?;
     let specialty_body = resolve_specialty_prompt(state, &config, PackDocType::Referral).await?;
 
+    // ── Stage17 E2: capture pre-inference identity snapshot ────────
+    let referral_start = capture_start_snapshot(
+        &state.db,
+        &recording.id,
+        ContentField::Referral,
+        &[ContentField::Transcript, ContentField::SoapNote],
+        &settings.ai_provider,
+        &settings.model,
+        "referral",
+    )?;
+
+    // C1: prompts/stats read the COHERENT captured snapshot — never the
+    // earlier load (a clinician edit between load and capture must not
+    // feed stale text to inference).
+    let mut captured = referral_start.recording_snapshot.clone();
+
     let recipient = recipient_type.unwrap_or("Specialist").to_string();
     let urg = urgency.unwrap_or("routine").to_string();
     let ctx2 = folded.clone();
     let text = generate_from_soap(
         state,
         app,
-        &mut recording,
+        &mut captured,
         &settings,
         &config,
         medical_core::preflight::CommandKind::GenerateReferral,
@@ -105,47 +131,71 @@ async fn generate_referral_inner(
     )
     .await?;
 
-    // Column-scoped persist: the recording snapshot is stale by however
-    // long the LLM ran — a whole-row update would revert concurrent
-    // column writes (editor saves, another generator's output).
-    // F3: context + patient_context mirror with uniform null-clearing.
-    let mut metadata_patch = fresh_stats_patch(&recording, "referral");
+    // ── Stage17 E2: CAS publish-or-create-draft ────────────────────
+    let mut metadata_patch = fresh_stats_patch(&captured, "referral");
     metadata_patch.extend(context_metadata_patch(raw_context, patient_context));
-    persist_producer_patch(
-        state,
-        recording.id,
-        medical_db::recordings::ProducerPersist {
-            referral: Some(text.clone()),
-            metadata_patch,
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    // Freshness provenance (best-effort): effective input digest with the
-    // same fold the prompt used, plus the SOAP source binding —
-    // freshness compares it against digest(recordings.soap_note); the
-    // trimming digest keeps the write side normalized like the read.
-    let source_digest = super::freshness::text_digest(recording.soap_note.as_deref());
+    // C5: the bound payload carries the freshness digests so the
+    // in-transaction provenance row is written atomically on Applied (and
+    // on a later explicit draft apply). The SOAP source digest describes
+    // the CAPTURED soap note — the exact text the model consumed.
+    let source_digest = super::freshness::text_digest(captured.soap_note.as_deref());
     let input_digest = super::freshness::referral_input_digest(
         folded.as_deref(),
         recipient_type,
         urgency,
         &config,
     );
-    persist_provenance(
+    let output_digest = super::freshness::digest_str(text.trim());
+    let bound_metadata_json = serde_json::to_string(&serde_json::json!({
+        "metadata_patch": serde_json::to_value(&metadata_patch).unwrap_or(serde_json::json!([])),
+        "input_digest": input_digest,
+        "output_digest": output_digest,
+        "source_digest": source_digest,
+    }))
+    .unwrap_or_else(|_| "{}".into());
+
+    // C1/C2: coordinator-owned publish (rendezvous → shared admission →
+    // CAS → retry-memory conversion); dropping this future never orphans
+    // the output.
+    let cas_outcome = super::helpers::run_producer_publish(
         state,
-        recording.id,
-        "referral",
-        settings.ai_provider.clone(),
-        settings.model.clone(),
-        input_digest,
+        app,
+        referral_start.clone(),
         text.clone(),
-        source_digest,
+        bound_metadata_json.clone(),
+        metadata_patch,
+        Vec::new(), // metadata_remove
+        retry_reservation,
     )
     .await;
 
-    Ok(text)
+    match cas_outcome {
+        ProducerPublishOutcome::Applied { .. } => Ok(super::GenerationOutcome::applied(text)),
+
+        ProducerPublishOutcome::DraftRetained {
+            draft_id,
+            conflict_reason,
+            ..
+        } => Ok(super::GenerationOutcome::draft_retained(
+            text,
+            draft_id,
+            conflict_reason,
+        )),
+
+        ProducerPublishOutcome::PreservationFailed {
+            job_id,
+            conflict_reason,
+            ..
+        } => {
+            // The coordinator-owned task already stored the draft in
+            // bounded retry memory (result surfaced, never ignored).
+            Ok(super::GenerationOutcome::preservation_failed(
+                text,
+                job_id,
+                conflict_reason,
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +219,7 @@ pub(crate) async fn generate_referral_inner_for_test(
         folded,
     )
     .await
+    .map(|outcome| outcome.text)
 }
 
 #[cfg(test)]
@@ -261,7 +312,8 @@ mod stats_tests {
             fold_structured_context(Some(&pc), Some("Synthetic note")),
         )
         .await
-        .expect("referral generation succeeds");
+        .expect("referral generation succeeds")
+        .text;
         assert!(!text.is_empty());
 
         // Provenance row written with the folded-context input digest.

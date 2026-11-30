@@ -42,9 +42,13 @@ beforeEach(() => {
     if (command === 'get_generation_freshness') return { soap: { status: 'unknown', reasons: ['missing_provenance'] } };
     if (command === 'generate_soap') {
       saved = { ...saved, soap_note: 'Synthetic generated SOAP', metadata: { context: (args as { context: string }).context } };
-      return saved.soap_note;
+      // Stage17 E2 typed outcome wire shape (W1): the page distinguishes
+      // applied / draft_retained / preservation_failed.
+      return { outcome: 'applied', text: saved.soap_note };
     }
-    if (command.startsWith('generate_')) return 'Synthetic generated output';
+    if (command.startsWith('generate_')) {
+      return { outcome: 'applied', text: 'Synthetic generated output' };
+    }
     return [];
   });
 });

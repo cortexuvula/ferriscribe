@@ -34,6 +34,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::info;
 
+use crate::remote_retention::{
+    self, AgentQualificationConfig, MODE_CONSERVATIVE_NO_PRUNE, PROTOCOL_VERSION, RouteError,
+};
 use crate::snapshot::{MANIFEST_FILE, PAYLOAD_DIR, RECEIPT_FILE, SnapshotReceipt};
 
 /// Default total-bytes cap (1 TiB) — bounded growth for the append-only
@@ -73,7 +76,18 @@ pub struct AgentConfig {
     /// authority — the append credential has no say in deletion (the
     /// append-only property is untouched; a compromised source still
     /// cannot delete anything). `FERRISCRIBE_BACKUP_KEEP_N`.
+    ///
+    /// Stage05 B2a: keep_n NO LONGER prunes on commit. It applies only
+    /// AFTER durable verifier qualification (remote-managed roots) via
+    /// the qualified retention rules — a new binary must never retain
+    /// the old prune-on-commit behavior merely because KEEP_N is set.
     pub keep_n: Option<usize>,
+    /// Optional remote qualification/anchor protocol configuration
+    /// (Stage05 B2a). `None` is an EXPLICIT conservative append/read-only
+    /// mode: capability protocol 0, no automatic pruning, destructive
+    /// ops on managed roots refuse. Loaded only from the protected file
+    /// named by `FERRISCRIBE_BACKUP_QUALIFICATION_CONFIG`.
+    pub qualification: Option<AgentQualificationConfig>,
 }
 
 impl AgentConfig {
@@ -99,6 +113,8 @@ impl AgentConfig {
             Err(_) => DEFAULT_MAX_SNAPSHOTS,
         };
         let keep_n = parse_keep_n(std::env::var("FERRISCRIBE_BACKUP_KEEP_N").ok().as_deref())?;
+        let qualification = AgentQualificationConfig::load_from_env()
+            .map_err(|e| format!("qualification config: {e}"))?;
         Ok(Self {
             root,
             append_token,
@@ -106,8 +122,15 @@ impl AgentConfig {
             max_bytes,
             max_snapshots,
             keep_n,
+            qualification,
         })
     }
+}
+
+/// Constant-time bearer comparison (kept for parity with the digest
+/// fold below; used for cross-token distinctness checks).
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    constant_time_eq(a, b)
 }
 
 /// Actual on-disk usage: total bytes across ALL snapshot dirs (committed
@@ -221,17 +244,30 @@ fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     newest
 }
 
-/// What a request's bearer token is allowed to do.
+/// What a request's bearer token is allowed to do. Stage05 B2a adds the
+/// separate VERIFIER principal: read + challenge + qualification ONLY —
+/// never upload/commit/prune/enroll/revoke/config. The admin does NOT
+/// authenticate as the verifier at qualification routes (distinct
+/// tokens, checked pairwise at router construction).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Append,
     Admin,
+    Verifier,
 }
 
 fn auth_scope(headers: &HeaderMap, cfg: &AgentConfig, route: &'static str) -> Option<Scope> {
     let value = headers.get(axum::http::header::AUTHORIZATION)?;
     let raw = value.to_str().ok()?;
     let token = raw.strip_prefix("Bearer ")?;
+    // Pairwise-distinct tokens are validated at router construction, so
+    // the comparison order cannot authorize whichever branch compares
+    // first; each comparison is still constant-time over digests.
+    if let Some(q) = cfg.qualification.as_ref()
+        && constant_time_eq(token, &q.verifier_token)
+    {
+        return Some(Scope::Verifier);
+    }
     if constant_time_eq(token, &cfg.admin_token) {
         Some(Scope::Admin)
     } else if constant_time_eq(token, &cfg.append_token) {
@@ -262,19 +298,96 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 /// into a just-committed snapshot (verify still fails closed on restore,
 /// but a compromised source could weaponize the race to make snapshots
 /// unverifiable). One agent process ⇒ an in-process mutex suffices.
+///
+/// Stage05 B2a: the state additionally holds (a) the LIFETIME root
+/// owner (`.ferriscribe-agent.lock`, acquired BEFORE any startup sweep /
+/// GC / listener bind and held until process exit — a second
+/// cooperating owner of the same canonical root gets a typed Busy), and
+/// (b) the optional remote qualification engine. Lock ordering: remote
+/// root op guard BEFORE per-snapshot locks, never the reverse.
 #[derive(Clone)]
 pub struct AgentState {
     pub cfg: AgentConfig,
     locks: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     >,
+    /// Remote qualification engine (when configured). Owns the lifetime
+    /// root owner in that case.
+    remote: Option<std::sync::Arc<remote_retention::RemoteEngine>>,
+    /// Lifetime root owner when the engine is absent (conservative
+    /// mode still owns the root exclusively).
+    owner_only: Option<std::sync::Arc<remote_retention::RemoteRootOwner>>,
 }
 
 impl AgentState {
-    fn new(cfg: AgentConfig) -> Self {
-        Self {
+    /// Checked construction: token validity/pairwise distinctness, then
+    /// lifetime root ownership, then (when configured) engine
+    /// enrollment/validation. Fails BEFORE any relevant IO on invalid
+    /// enrollment — no silently continuing with invalid tokens/roots.
+    pub fn try_new(cfg: AgentConfig) -> crate::BackupResult<Self> {
+        if cfg.append_token.is_empty() || cfg.admin_token.is_empty() {
+            return Err(crate::BackupError::Setup(
+                "agent tokens must be non-empty".into(),
+            ));
+        }
+        if constant_time_eq_str(&cfg.append_token, &cfg.admin_token) {
+            return Err(crate::BackupError::Setup(
+                "append and admin tokens must be pairwise distinct".into(),
+            ));
+        }
+        let root = cfg.root.clone();
+        let (remote, owner_only) = match cfg.qualification.clone() {
+            Some(q) => {
+                if q.verifier_token.is_empty() {
+                    return Err(crate::BackupError::Setup(
+                        "verifier token must be non-empty".into(),
+                    ));
+                }
+                if constant_time_eq_str(&q.verifier_token, &cfg.append_token)
+                    || constant_time_eq_str(&q.verifier_token, &cfg.admin_token)
+                {
+                    return Err(crate::BackupError::Setup(
+                        "verifier token must be pairwise distinct from append/admin".into(),
+                    ));
+                }
+                let owner = remote_retention::acquire_lifetime_owner(&root)?;
+                let engine =
+                    remote_retention::RemoteEngine::new(q, owner, cfg.max_snapshots, cfg.keep_n)?;
+                (Some(std::sync::Arc::new(engine)), None)
+            }
+            None => {
+                let owner = remote_retention::acquire_lifetime_owner(&root)?;
+                (None, Some(std::sync::Arc::new(owner)))
+            }
+        };
+        Ok(Self {
             cfg,
             locks: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            remote,
+            owner_only,
+        })
+    }
+
+    /// Conservative read of the managed marker (no engine needed).
+    pub fn root_is_remote_managed(&self) -> bool {
+        self.cfg
+            .root
+            .join(remote_retention::REMOTE_MANAGED_MARKER)
+            .is_file()
+    }
+
+    /// The remote qualification engine, when configured.
+    pub fn remote_engine(&self) -> Option<std::sync::Arc<remote_retention::RemoteEngine>> {
+        self.remote.clone()
+    }
+
+    /// Revalidate the lifetime root owner (conservative mode holds it in
+    /// `owner_only`; the engine path revalidates through the engine).
+    pub fn revalidate_root_owner(&self) -> crate::BackupResult<()> {
+        match (&self.remote, &self.owner_only) {
+            (Some(engine), _) => engine.revalidate_owner().map_err(crate::BackupError::from),
+            (None, Some(owner)) => owner.revalidate().map_err(crate::BackupError::from),
+            (None, None) => Ok(()),
         }
     }
 
@@ -317,7 +430,16 @@ fn parse_keep_n(raw: Option<&str>) -> Result<Option<usize>, String> {
 }
 
 /// Build the agent router (public so tests can drive it in-process).
-pub fn router(cfg: AgentConfig) -> Router {
+/// Stage05 B2a: CHECKED construction — returns a typed error (including
+/// `BackupError::Busy` when another cooperating agent process owns the
+/// same canonical root) instead of silently continuing with invalid
+/// tokens/roots/enrollment.
+pub fn router(cfg: AgentConfig) -> crate::BackupResult<Router> {
+    let state = AgentState::try_new(cfg)?;
+    Ok(router_from_state(state))
+}
+
+fn router_from_state(state: AgentState) -> Router {
     Router::new()
         .route("/v1/snapshots", get(list_snapshots))
         .route("/v1/snapshots/{id}/file", get(get_file).put(put_file))
@@ -327,45 +449,104 @@ pub fn router(cfg: AgentConfig) -> Router {
             get(get_blob).put(put_blob).head(head_blob),
         )
         .route("/v1/admin/prune", post(prune))
-        .with_state(AgentState::new(cfg))
+        .route("/v1/retention/capabilities", get(retention_capabilities))
+        .route("/v1/retention/challenges", post(retention_create_challenge))
+        .route("/v1/retention/qualify", post(retention_qualify))
+        .route("/v1/retention/anchors", get(retention_anchors))
+        .route(
+            "/v1/retention/challenges/{challenge_id}/cancel",
+            post(retention_cancel_challenge),
+        )
+        // Stage06 B2b1: VERIFIER-only candidate discovery for the
+        // independently protected one-shot verifier worker.
+        .route("/v1/retention/candidates", get(retention_candidates))
+        // Stage06 B2b1: literal blobs.idx read for the verifier's
+        // target-copy envelope recomputation (hashes only — PHI-free).
+        .route("/v1/snapshots/{id}/blobs.idx", get(get_blobs_idx))
+        .with_state(state)
 }
 
 /// Serve until the process is stopped. Binds `addr` (typically a
 /// Tailscale IP — see the README deployment notes).
+///
+/// Stage05 B2a ordering/authority:
+/// 1. A qualification-enabled agent REFUSES an unprotected non-loopback
+///    bind — production serves on loopback for a trusted TLS terminator
+///    (the authenticated HTTPS termination/protected deployment contract
+///    is B2b operator work; no proxy is configured here).
+/// 2. The LIFETIME root owner is acquired (inside router construction)
+///    BEFORE any startup sweep/GC and before the listener binds.
+/// 3. On remote-managed roots, startup sweeps never erase
+///    pinned/incoming/managed state by age alone: the stale-incoming
+///    sweep is skipped (explicit admin maintenance is the documented
+///    path) and blob GC defers while any admitted incoming upload
+///    exists and refuses wholly on malformed survivor indexes.
 pub async fn serve(cfg: AgentConfig, addr: SocketAddr) -> Result<(), std::io::Error> {
-    // Housekeeping BEFORE binding: sweep crashed in-flight uploads so a
-    // dead push can't leak disk under the byte cap forever. Startup-only
-    // (no request can be in flight yet).
-    let swept = sweep_stale_incoming(
-        &cfg.root,
-        std::time::SystemTime::now()
-            .checked_sub(STALE_INCOMING_AFTER)
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-    );
-    if !swept.is_empty() {
-        info!(count = swept.len(), "swept stale in-flight snapshot dirs");
+    if cfg.qualification.is_some() && !addr.ip().is_loopback() {
+        return Err(std::io::Error::other(
+            "qualification-enabled agent refuses an unprotected non-loopback bind — serve on \
+             loopback behind a trusted TLS terminator (B2b operator contract)",
+        ));
     }
-    let temp_cutoff = std::time::SystemTime::now()
+    std::fs::create_dir_all(&cfg.root)?;
+    // Checked construction: lifetime owner acquired here, BEFORE the
+    // sweeps below and BEFORE the bind. A second cooperating owner of
+    // the same canonical root fails here with a typed Busy.
+    let state =
+        AgentState::try_new(cfg.clone()).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let cutoff = std::time::SystemTime::now()
         .checked_sub(STALE_INCOMING_AFTER)
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-    let swept_temps = sweep_stale_blob_temps(&cfg.root, temp_cutoff);
+    let managed = state.root_is_remote_managed();
+    if !managed {
+        // Housekeeping BEFORE binding: sweep crashed in-flight uploads
+        // so a dead push can't leak disk under the byte cap forever.
+        // Startup-only (no request can be in flight yet).
+        let swept = sweep_stale_incoming(&state.cfg.root, cutoff);
+        if !swept.is_empty() {
+            info!(count = swept.len(), "swept stale in-flight snapshot dirs");
+        }
+    } else {
+        info!(
+            "remote-managed root: startup stale-incoming sweep skipped (age alone never erases \
+             pinned/incoming/managed state; explicit admin maintenance is the documented path)"
+        );
+    }
+    // Crashed blob-upload temps are never referenced/pinned state; the
+    // age sweep is safe on both managed and unmanaged roots.
+    let swept_temps = sweep_stale_blob_temps(&state.cfg.root, cutoff);
     if swept_temps > 0 {
         info!(count = swept_temps, "swept stale blob upload temps");
     }
-    // Orphaned-blob collection (aged past the grace window, unreferenced
-    // by any committed snapshot): with KEEP_N unset there is no prune to
-    // trigger GC, so failed pushes would otherwise leak blobs into the
-    // byte cap forever. Startup-only, same as the other sweeps — a push
-    // in flight across an agent restart keeps its blobs (grace window).
-    match gc_blobs(&cfg.root) {
-        Ok(n) if n > 0 => info!(count = n, "collected aged orphaned blobs"),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(error = %e, "startup blob GC failed"),
+    match state.remote_engine() {
+        Some(engine) => match engine.managed_gc().await {
+            Ok(n) if n > 0 => info!(count = n, "collected aged orphaned blobs (managed)"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "startup managed blob GC refused/deferred"),
+        },
+        None => {
+            if !managed {
+                // Orphaned-blob collection (aged past the grace window,
+                // unreferenced by any committed snapshot): with KEEP_N
+                // unset there is no prune to trigger GC, so failed pushes
+                // would otherwise leak blobs into the byte cap forever.
+                // Startup-only, same as the other sweeps.
+                match gc_blobs(&state.cfg.root) {
+                    Ok(n) if n > 0 => info!(count = n, "collected aged orphaned blobs"),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "startup blob GC failed"),
+                }
+            } else {
+                tracing::warn!(
+                    "remote-managed root without a qualification config: destructive startup \
+                     GC disabled (conservative)"
+                );
+            }
+        }
     }
-    std::fs::create_dir_all(&cfg.root)?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    info!(%addr, max_bytes = cfg.max_bytes, max_snapshots = cfg.max_snapshots, "ferriscribe-backup agent listening");
-    axum::serve(listener, router(cfg)).await
+    info!(%addr, max_bytes = state.cfg.max_bytes, max_snapshots = state.cfg.max_snapshots, "ferriscribe-backup agent listening");
+    axum::serve(listener, router_from_state(state)).await
 }
 
 // ── handlers ─────────────────────────────────────────────────────────────
@@ -384,7 +565,10 @@ async fn put_file(
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = &state.cfg;
     let scope = auth_scope(&headers, cfg, "put_file").ok_or(unauthorized())?;
-    let _ = scope; // both scopes may upload
+    if scope == Scope::Verifier {
+        // The verifier is read + challenge + qualification ONLY.
+        return Err(forbidden("the verifier principal may not upload"));
+    }
     validate_snapshot_id(&id)?;
     let rel = validate_rel_path(&q.path)?;
 
@@ -426,6 +610,10 @@ async fn put_file(
 /// Commit body. Legacy (v2) clients send a bare `SnapshotReceipt` JSON —
 /// `serde(flatten)` + `#[serde(default)]` keeps that wire shape working
 /// while CAS (v3) clients additionally send the plaintext blob-hash list.
+/// v4 qualified-protocol commits (Stage05 B2a) may OPTIONALLY carry
+/// `qualification_context`; an omitted context (or a v2/v3 commit)
+/// stays legacy/unqualified — readable, never eligible for a v1
+/// challenge.
 #[derive(Deserialize)]
 struct CommitBody {
     #[serde(flatten)]
@@ -436,18 +624,35 @@ struct CommitBody {
     /// reachability; hashes are opaque and PHI-free.
     #[serde(default)]
     blobs: Vec<String>,
+    /// OPTIONAL v4 qualification context. When present it must match the
+    /// agent's trusted qualification config EXACTLY; a mismatch refuses.
+    #[serde(default)]
+    qualification_context: Option<remote_retention::QualificationContext>,
 }
 
 async fn commit_snapshot(
     State(state): State<AgentState>,
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
-    Json(body): Json<CommitBody>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+    body: axum::body::Bytes,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    // Role check BEFORE body parsing (I2): a Json<T> extractor would
+    // reject a malformed body with 422 before the bearer scope is
+    // known, leaking validation precedence over authorization. The
+    // verifier principal gets 403 whatever it sends.
+    let scope = auth_scope(&headers, &state.cfg, "commit_snapshot").ok_or(unauthorized())?;
+    if scope == Scope::Verifier {
+        return Err(forbidden("the verifier principal may not commit"));
+    }
+    validate_snapshot_id(&id)?;
+    let body: CommitBody = serde_json::from_slice(&body).map_err(|e| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("invalid commit body: {e}"),
+        )
+    })?;
     let receipt = body.receipt;
     let cfg = &state.cfg;
-    auth_scope(&headers, cfg, "commit_snapshot").ok_or(unauthorized())?;
-    validate_snapshot_id(&id)?;
     if receipt.snapshot_id != id {
         return Err(bad_request("receipt id does not match URL id"));
     }
@@ -463,6 +668,66 @@ async fn commit_snapshot(
     if receipt.version < 3 && !body.blobs.is_empty() {
         return Err(bad_request("legacy v2 commits do not carry a blob list"));
     }
+    // Stage05 B2a: qualification-context agreement. An omitted context is
+    // an explicit legacy/unqualified commit (readable, never challenged).
+    // A PRESENT context must exactly match the agent's trusted config.
+    let qualified_ctx: Option<remote_retention::QualificationContext> =
+        match body.qualification_context {
+            Some(ctx) => {
+                let Some(engine) = state.remote_engine() else {
+                    return Err(conflict(
+                        "commit carries qualification_context but the agent is not \
+                         qualification-configured",
+                    ));
+                };
+                if ctx.protocol_version != PROTOCOL_VERSION {
+                    return Err(bad_request(&format!(
+                        "unsupported qualification protocol_version {}",
+                        ctx.protocol_version
+                    )));
+                }
+                let trusted = engine.context_identity();
+                if ctx != trusted {
+                    return Err(conflict(
+                        "qualification_context does not match this target (receipt/commit \
+                         identity mismatch refuses)",
+                    ));
+                }
+                if receipt.version < 4 {
+                    return Err(bad_request(
+                        "qualification_context is only valid on v4 snapshots",
+                    ));
+                }
+                let Some(summary) = receipt.coverage_summary.as_ref() else {
+                    return Err(conflict(
+                        "qualified commits require the v4 coverage scope declaration",
+                    ));
+                };
+                if !engine.scope_allowed(&summary.scope) {
+                    return Err(conflict(&format!(
+                        "scope {} is not an allowed qualification scope on this target",
+                        summary.scope
+                    )));
+                }
+                Some(ctx)
+            }
+            None => None,
+        };
+
+    // Lock ordering (Stage05 B2a): remote-root op guard BEFORE the
+    // per-snapshot lock, never the reverse. A qualified commit holds
+    // both across validate→freeze→envelope→durable state (no network
+    // await happens under the guards).
+    let engine_for_commit: Option<std::sync::Arc<remote_retention::RemoteEngine>> =
+        qualified_ctx.as_ref().map(|_| {
+            state
+                .remote_engine()
+                .expect("qualified context implies engine")
+        });
+    let _remote_guard = match engine_for_commit.as_ref() {
+        Some(e) => Some(e.op_guard().await),
+        None => None,
+    };
 
     // Hold the SAME per-snapshot lock as put_file across the entire
     // validate→freeze window — no upload can slip past the envelope
@@ -471,8 +736,73 @@ async fn commit_snapshot(
     let _guard = snapshot_lock.lock().await;
 
     let snap_dir = cfg.root.join(&id);
+    let receipt_bytes =
+        serde_json::to_vec_pretty(&receipt).map_err(|e| internal(std::io::Error::other(e)))?;
+    let incoming_idx: Option<Vec<u8>> = if body.blobs.is_empty() {
+        None
+    } else {
+        // Uniqueness is a commit invariant (the GC reference index must
+        // never carry a duplicate pin).
+        let mut uniq = std::collections::HashSet::new();
+        for h in &body.blobs {
+            if !uniq.insert(h.clone()) {
+                return Err(bad_request("blob reference list carries a duplicate"));
+            }
+        }
+        Some(
+            serde_json::to_vec_pretty(&body.blobs)
+                .map_err(|e| internal(std::io::Error::other(e)))?,
+        )
+    };
+
     if is_committed(&snap_dir) {
-        return Err(conflict("snapshot already committed — append-only"));
+        // Idempotent exact-commit retry: the identical receipt bytes and
+        // blob reference list return the EXISTING durable result; any
+        // difference is a 409 (append-only — no overwriting committed
+        // bytes).
+        let stored_receipt = tokio::fs::read(snap_dir.join(RECEIPT_FILE))
+            .await
+            .map_err(internal)?;
+        if stored_receipt != receipt_bytes {
+            return Err(conflict(
+                "snapshot already committed with DIFFERENT bytes — refusing (append-only)",
+            ));
+        }
+        if let Some(idx) = &incoming_idx {
+            let stored_idx = tokio::fs::read(snap_dir.join(BLOBS_IDX_FILE))
+                .await
+                .map_err(internal)?;
+            if stored_idx != *idx {
+                return Err(conflict(
+                    "snapshot already committed with a DIFFERENT blob reference list",
+                ));
+            }
+        }
+        if let Some(_ctx) = qualified_ctx {
+            // The qualified protocol returns (or durably records) the
+            // envelope receipt — a state write that failed before the
+            // original ACK is completed here on retry, never by
+            // overwriting committed bytes. The op guard is ALREADY held
+            // above; calling the re-locking wrapper here would deadlock
+            // on the non-reentrant tokio mutex, so use the locked core.
+            let engine = state.remote_engine().expect("engine present");
+            let scope = receipt
+                .coverage_summary
+                .as_ref()
+                .map(|s| s.scope.clone())
+                .unwrap_or_default();
+            let guard_ref = _remote_guard.as_ref().expect("op guard held across commit");
+            let rec = engine
+                .record_qualified_commit_locked(guard_ref, &id, &scope)
+                .map_err(route_err)?;
+            let body =
+                serde_json::to_vec_pretty(&rec).map_err(|e| internal(std::io::Error::other(e)))?;
+            return Ok(json_response(StatusCode::OK, body));
+        }
+        return Ok(text_response(
+            StatusCode::OK,
+            format!("committed {id} (already committed — exact retry)"),
+        ));
     }
     if !snap_dir.is_dir() {
         return Err(bad_request("no files uploaded for this snapshot"));
@@ -567,15 +897,10 @@ async fn commit_snapshot(
 
     // Write the receipt, then freeze: mark everything read-only and lay
     // down the commit marker. Readers only ever list marker-bearing dirs.
-    let receipt_path = snap_dir.join(RECEIPT_FILE);
-    let bytes =
-        serde_json::to_vec_pretty(&receipt).map_err(|e| internal(std::io::Error::other(e)))?;
-    tokio::fs::write(&receipt_path, bytes)
+    tokio::fs::write(&snap_dir.join(RECEIPT_FILE), &receipt_bytes)
         .await
         .map_err(internal)?;
-    if let Some(blobs) = &cas_blobs {
-        let idx =
-            serde_json::to_vec_pretty(blobs).map_err(|e| internal(std::io::Error::other(e)))?;
+    if let Some(idx) = &incoming_idx {
         tokio::fs::write(snap_dir.join(BLOBS_IDX_FILE), idx)
             .await
             .map_err(internal)?;
@@ -586,24 +911,72 @@ async fn commit_snapshot(
         .map_err(internal)?;
     set_readonly_file(&snap_dir.join(COMMITTED_MARKER));
     set_readonly_dir(&snap_dir);
-    info!(snapshot_id = %id, cas = cas_blobs.is_some(), "snapshot committed (append-only)");
+    let _ = cas_blobs; // idx already written above
 
-    // Automatic retention (target-side authority): when KEEP_N is set,
-    // trim history to the newest N after every successful commit. The
-    // snapshot just committed is already durable — a prune failure here
-    // is logged, never fatal to the commit.
-    if let Some(keep) = cfg.keep_n {
-        match prune_to(&cfg.root, keep) {
-            Ok(pruned) if !pruned.is_empty() => {
-                info!(count = pruned.len(), keep, "auto-pruned old snapshots");
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, keep, "auto-prune after commit failed (snapshot is safe)");
-            }
-        }
+    if qualified_ctx.is_some() {
+        // Qualified-protocol commit: compute the immutable envelope over
+        // the STORED bytes (validating full blob hashes/content/length
+        // and index uniqueness) and durably record envelope + monotonic
+        // commit_sequence BEFORE the ACK. The commit publishes
+        // TRANSPORT_COMMITTED_UNQUALIFIED only — it NEVER prunes.
+        let engine = engine_for_commit.as_ref().expect("engine present").clone();
+        let scope = receipt
+            .coverage_summary
+            .as_ref()
+            .map(|s| s.scope.clone())
+            .unwrap_or_default();
+        // The op guard is already held above (remote-root→snapshot
+        // ordering); the locked core runs synchronously under it.
+        let guard_ref = _remote_guard.as_ref().expect("guard held");
+        let rec = engine
+            .record_qualified_commit_locked(guard_ref, &id, &scope)
+            .map_err(route_err)?;
+        info!(snapshot_id = %rec.snapshot_id, commit_sequence = rec.commit_sequence, "snapshot transport-committed (qualification pending verifier)");
+        let body =
+            serde_json::to_vec_pretty(&rec).map_err(|e| internal(std::io::Error::other(e)))?;
+        return Ok(json_response(StatusCode::CREATED, body));
     }
-    Ok((StatusCode::CREATED, format!("committed {id}")))
+
+    info!(snapshot_id = %id, cas = incoming_idx.is_some(), "snapshot committed (append-only)");
+    // Stage05 B2a: the historical KEEP_N auto-prune-on-commit is
+    // deliberately REMOVED. A new binary must not retain old
+    // prune-on-commit behavior merely because KEEP_N is configured;
+    // keep_n applies only after durable verifier qualification.
+    Ok(text_response(
+        StatusCode::CREATED,
+        format!("committed {id}"),
+    ))
+}
+
+/// Plain-text response helper.
+fn text_response(code: StatusCode, body: String) -> axum::response::Response {
+    (code, body).into_response()
+}
+
+/// JSON response helper.
+fn json_response(code: StatusCode, body: Vec<u8>) -> axum::response::Response {
+    (
+        code,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Map engine route errors onto HTTP responses.
+fn route_err(e: RouteError) -> (StatusCode, String) {
+    let code = match &e {
+        RouteError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        RouteError::Forbidden(_) => StatusCode::FORBIDDEN,
+        RouteError::NotFound(_) => StatusCode::NOT_FOUND,
+        RouteError::Conflict(_) => StatusCode::CONFLICT,
+        RouteError::TooManyChallenges => StatusCode::TOO_MANY_REQUESTS,
+        RouteError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (code, e.message())
 }
 
 async fn list_snapshots(
@@ -694,8 +1067,40 @@ async fn put_blob(
     use tokio::io::AsyncWriteExt;
 
     let cfg = &state.cfg;
-    auth_scope(&headers, cfg, "put_blob").ok_or(unauthorized())?;
+    let scope = auth_scope(&headers, cfg, "put_blob").ok_or(unauthorized())?;
+    if scope == Scope::Verifier {
+        return Err(forbidden("the verifier principal may not upload blobs"));
+    }
     validate_blob_hash(&hash)?;
+
+    // Stage05 B2a, qualified mode: an orphan blob PUT with NO admitted
+    // incoming upload is refused — the CAS must never accumulate
+    // unreachable bytes from source-side uploads that never commit, and
+    // GC deferral while an incoming upload exists must correspond to a
+    // real admitted session (incoming creation, blob admission, commit,
+    // cancel and GC are all serialized under the remote op guard).
+    //
+    // Stage06 B2b1 transport hardening: the admission check now runs
+    // under the ACTUAL op guard (acquired and held across the check and
+    // the stream), closing the check-then-stream race the B2a review
+    // carried as a fail-closed residual. No per-snapshot lock is taken
+    // under this guard (root→snapshot ordering preserved); the cost is
+    // that qualified-mode blob uploads serialize against commits on the
+    // same root, which is the intended admission semantics.
+    let engine_opt = state.remote_engine();
+    let _remote_guard = match engine_opt.as_ref() {
+        Some(engine) => {
+            let guard = engine.op_guard().await;
+            if !engine.has_admitted_incoming() {
+                return Err(conflict(
+                    "qualified-mode blob PUT refused: no admitted incoming upload (upload the \
+                     snapshot manifest first)",
+                ));
+            }
+            Some(guard)
+        }
+        None => None,
+    };
 
     let final_path = blob_path(&cfg.root, &hash);
     if final_path.is_file() {
@@ -820,6 +1225,41 @@ async fn prune(
             "keep must be >= 1 (keep=0 would delete ALL committed snapshots)",
         ));
     }
+    // Stage05 B2a: on a remote-managed root, ordinary admin prune
+    // follows the SAME qualified-retention rules (anchors + outstanding
+    // candidates always survive; no created_at fallback when metadata
+    // is missing/corrupt) or refuses — there is no bypass route.
+    if state.root_is_remote_managed() {
+        match state.remote_engine() {
+            Some(engine) => {
+                let pruned = engine
+                    .managed_prune(q.keep)
+                    .await
+                    .map_err(|e| conflict(&e.to_string()))?;
+                info!(
+                    count = pruned.len(),
+                    keep = q.keep,
+                    "managed-pruned snapshots"
+                );
+                return Ok((
+                    StatusCode::OK,
+                    format!(
+                        "pruned {} snapshot(s) (managed retention rules)",
+                        pruned.len()
+                    ),
+                ));
+            }
+            None => {
+                return Err(conflict(
+                    "remote-managed root requires the qualification config to prune \
+                     (conservative refusal)",
+                ));
+            }
+        }
+    }
+    state
+        .revalidate_root_owner()
+        .map_err(|e| conflict(&e.to_string()))?;
     let pruned = prune_to(&cfg.root, q.keep).map_err(internal)?;
     info!(count = pruned.len(), keep = q.keep, "pruned old snapshots");
     Ok((
@@ -932,13 +1372,261 @@ fn gc_blobs(root: &Path) -> std::io::Result<usize> {
     Ok(removed)
 }
 
+// ── retention qualification routes (Stage05 B2a) ─────────────────────────
+
+/// GET /v1/retention/capabilities — append, verifier AND admin may read.
+/// Mode `QUALIFIED_V1` only when safely configured + initialized;
+/// `CONSERVATIVE_NO_PRUNE` (protocol 0) otherwise. No secrets.
+async fn retention_capabilities(
+    State(state): State<AgentState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    auth_scope(&headers, &state.cfg, "retention_capabilities").ok_or(unauthorized())?;
+    match state.remote_engine() {
+        Some(engine) => {
+            let caps = engine.capabilities().map_err(route_err)?;
+            let body =
+                serde_json::to_vec_pretty(&caps).map_err(|e| internal(std::io::Error::other(e)))?;
+            Ok((
+                StatusCode::OK,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                )],
+                body,
+            ))
+        }
+        None => {
+            // Explicit conservative mode: capability protocol 0, no
+            // automatic pruning, no anchor knowledge.
+            let caps = remote_retention::CapabilitiesResponse {
+                protocol_version: 0,
+                target_id: String::new(),
+                recovery_domain: String::new(),
+                key_epoch: 0,
+                verifier_epoch: None,
+                allowed_scopes: Vec::new(),
+                mode: MODE_CONSERVATIVE_NO_PRUNE.to_string(),
+                anchors: Vec::new(),
+            };
+            let body =
+                serde_json::to_vec_pretty(&caps).map_err(|e| internal(std::io::Error::other(e)))?;
+            Ok((
+                StatusCode::OK,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                )],
+                body,
+            ))
+        }
+    }
+}
+
+/// POST /v1/retention/challenges — VERIFIER ONLY (the admin token does
+/// NOT authenticate as the verifier here; a forged verifier_id/role in
+/// the body cannot override the bearer scope).
+async fn retention_create_challenge(
+    State(state): State<AgentState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    // Bearer role BEFORE body parsing (I2): authorization precedence over
+    // validation — a malformed body from a non-verifier principal still
+    // gets 403/401, never a 422 leak.
+    let scope =
+        auth_scope(&headers, &state.cfg, "retention_create_challenge").ok_or(unauthorized())?;
+    if scope != Scope::Verifier {
+        return Err(forbidden("challenge creation is verifier-only"));
+    }
+    let req: remote_retention::ChallengeRequest = serde_json::from_slice(&body).map_err(|e| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("invalid challenge request: {e}"),
+        )
+    })?;
+    let Some(engine) = state.remote_engine() else {
+        return Err(conflict(
+            "agent is not qualification-configured (conservative mode)",
+        ));
+    };
+    let resp = engine.create_challenge(&req).await.map_err(route_err)?;
+    let body = serde_json::to_vec_pretty(&resp).map_err(|e| internal(std::io::Error::other(e)))?;
+    Ok((
+        StatusCode::CREATED,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    ))
+}
+
+/// POST /v1/retention/qualify — VERIFIER ONLY.
+async fn retention_qualify(
+    State(state): State<AgentState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    // Bearer role BEFORE body parsing (I2) — same precedence rule as the
+    // challenge route.
+    let scope = auth_scope(&headers, &state.cfg, "retention_qualify").ok_or(unauthorized())?;
+    if scope != Scope::Verifier {
+        return Err(forbidden("qualification is verifier-only"));
+    }
+    let req: remote_retention::QualifyRequest = serde_json::from_slice(&body).map_err(|e| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("invalid qualify request: {e}"),
+        )
+    })?;
+    let Some(engine) = state.remote_engine() else {
+        return Err(conflict(
+            "agent is not qualification-configured (conservative mode)",
+        ));
+    };
+    let ack = engine.qualify(&req).await.map_err(route_err)?;
+    let body = serde_json::to_vec_pretty(&ack).map_err(|e| internal(std::io::Error::other(e)))?;
+    Ok((
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    ))
+}
+
+/// GET /v1/retention/anchors — all three read roles.
+async fn retention_anchors(
+    State(state): State<AgentState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    auth_scope(&headers, &state.cfg, "retention_anchors").ok_or(unauthorized())?;
+    let Some(engine) = state.remote_engine() else {
+        return Err(conflict(
+            "agent is not qualification-configured (conservative mode)",
+        ));
+    };
+    let resp = engine.anchors().map_err(route_err)?;
+    let body = serde_json::to_vec_pretty(&resp).map_err(|e| internal(std::io::Error::other(e)))?;
+    Ok((
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    ))
+}
+
+/// POST /v1/retention/challenges/{challenge_id}/cancel — the verifier
+/// owning the current challenge, or the admin. Releases ONLY that
+/// candidate pin, never any anchor; idempotent; no prune implied.
+async fn retention_cancel_challenge(
+    State(state): State<AgentState>,
+    headers: HeaderMap,
+    axum::extract::Path(challenge_id): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let scope =
+        auth_scope(&headers, &state.cfg, "retention_cancel_challenge").ok_or(unauthorized())?;
+    if scope == Scope::Append {
+        return Err(forbidden(
+            "cancellation is an explicit verifier/admin action — the append source has no \
+             authority",
+        ));
+    }
+    let Some(engine) = state.remote_engine() else {
+        return Err(conflict(
+            "agent is not qualification-configured (conservative mode)",
+        ));
+    };
+    engine
+        .cancel_challenge(&challenge_id, scope == Scope::Admin)
+        .await
+        .map_err(route_err)?;
+    Ok((
+        StatusCode::OK,
+        "challenge cancelled (candidate pin released)",
+    ))
+}
+
 // ── helpers ──────────────────────────────────────────────────────────────
+
+/// GET /v1/retention/candidates — VERIFIER ONLY (Stage06 B2b1): the
+/// independently protected worker's discovery surface. Append and admin
+/// both get 403 (real route denial, not an enum test), unauthenticated
+/// gets 401. Read-only; never challenges/promotes/prunes.
+async fn retention_candidates(
+    State(state): State<AgentState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    // Bearer role BEFORE anything else (same precedence rule as the
+    // other verifier-only routes).
+    let scope = auth_scope(&headers, &state.cfg, "retention_candidates").ok_or(unauthorized())?;
+    if scope != Scope::Verifier {
+        return Err(forbidden(
+            "candidate discovery is verifier-only — the append source and the admin cannot \\
+             drive verification",
+        ));
+    }
+    let Some(engine) = state.remote_engine() else {
+        return Err(conflict(
+            "agent is not qualification-configured (conservative mode)",
+        ));
+    };
+    let resp = engine.candidates().map_err(route_err)?;
+    let body = serde_json::to_vec_pretty(&resp).map_err(|e| internal(std::io::Error::other(e)))?;
+    Ok((
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    ))
+}
+
+/// GET /v1/snapshots/{id}/blobs.idx — literal stored reference index of
+/// a COMMITTED snapshot, for the verifier's exact target-bound envelope
+/// recomputation (the generic file route deliberately never serves
+/// commit-owned files). Any authenticated read role; the index is a
+/// list of opaque hashes — PHI-free.
+async fn get_blobs_idx(
+    State(state): State<AgentState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let cfg = &state.cfg;
+    auth_scope(&headers, cfg, "get_blobs_idx").ok_or(unauthorized())?;
+    validate_snapshot_id(&id)?;
+    let snap_dir = cfg.root.join(&id);
+    if !is_committed(&snap_dir) {
+        return Err(not_found("snapshot not found"));
+    }
+    let bytes = tokio::fs::read(snap_dir.join(BLOBS_IDX_FILE))
+        .await
+        .map_err(|_| not_found("blobs.idx not found"))?;
+    Ok((
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/octet-stream"),
+        )],
+        bytes,
+    ))
+}
 
 /// Commit marker shared with the folder store (`store.rs`) — layout parity.
 pub const COMMITTED_MARKER: &str = ".committed";
 
 fn is_committed(snap_dir: &Path) -> bool {
     snap_dir.join(COMMITTED_MARKER).exists()
+}
+
+/// Same check, crate-visible for the remote retention module.
+pub(crate) fn is_committed_marker_present(snap_dir: &Path) -> bool {
+    is_committed(snap_dir)
 }
 
 fn validate_snapshot_id(id: &str) -> Result<(), (StatusCode, String)> {

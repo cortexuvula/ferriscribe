@@ -219,49 +219,6 @@ pub(super) fn peer_input_digest(
 }
 
 // ---------------------------------------------------------------------------
-// Provenance write helper (called by generation commands, inside their lock)
-// ---------------------------------------------------------------------------
-
-/// Persist provenance for one output. Best-effort per spec — the spec's
-/// freshness guarantees are read-side; a failed provenance write must never
-/// fail an otherwise-successful generation, it just leaves that type
-/// `unknown` until the next regeneration.
-#[allow(clippy::too_many_arguments)] // flat args mirror the generation call sites
-pub(super) fn record_provenance(
-    conn: &rusqlite::Connection,
-    recording_id: Uuid,
-    doc_type: &'static str,
-    provider_name: &str,
-    model_name: &str,
-    input_digest: String,
-    output_text: &str,
-    source_digest: Option<String>,
-) {
-    let insert = medical_db::generation_provenance::ProvenanceInsert {
-        recording_id,
-        doc_type,
-        ai_provider: provider_name.to_string(),
-        ai_model: model_name.to_string(),
-        input_digest,
-        // Trimmed to mirror the read side (`text_digest`): an output whose
-        // stored column carries trailing whitespace would otherwise fail
-        // its own output binding the moment freshness reads it back.
-        output_digest: digest_str(output_text.trim()),
-        source_digest,
-    };
-    if let Err(e) =
-        medical_db::generation_provenance::GenerationProvenanceRepo::upsert(conn, &insert)
-    {
-        tracing::warn!(
-            error = %e,
-            recording_id = %recording_id,
-            doc_type,
-            "provenance write failed; freshness for this type will read unknown until regeneration"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Freshness read: wire types
 // ---------------------------------------------------------------------------
 

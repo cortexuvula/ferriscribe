@@ -61,15 +61,16 @@
      *  automatic retry — the user decides whether to re-transcribe. */
     onOpenAudioSettings?: () => void;
     placeholder?: string;
-    onChange?: (v: string) => void;
+    readonly?: boolean;
+    onChange?: (v: string) => boolean | void;
     /** Fires on every keystroke while editing (not debounced, not save-triggered).
      *  The parent uses this to track the current draft for Copy without waiting
      *  for doneEdit/save. Does NOT replace onChange — that still fires only on
      *  Done (save trigger). */
-    onDraftChange?: (v: string) => void;
+    onDraftChange?: (v: string) => boolean | void;
   }
 
-  const { value = '', segments, diarizationOutcome = 'unknown', skipReason, failReason, onOpenAudioSettings, placeholder = '', onChange = () => {}, onDraftChange = () => {} }: Props = $props();
+  const { value = '', segments, diarizationOutcome = 'unknown', skipReason, failReason, onOpenAudioSettings, placeholder = '', readonly = false, onChange = () => {}, onDraftChange = () => {} }: Props = $props();
 
   let editing = $state(false);
   // svelte-ignore state_referenced_locally
@@ -285,12 +286,13 @@
   }
 
   function startEdit() {
+    if (readonly) return;
     editText = value;
     editing = true;
   }
 
   function doneEdit() {
-    onChange(editText);
+    if (readonly || onChange(editText) === false) return;
     editing = false;
   }
 
@@ -299,10 +301,16 @@
   // when `editText` changes AND we are in editing mode — programmatic value
   // syncs (startEdit resetting editText) happen before `editing` is set, so
   // they don't trigger a spurious notification.
-  $effect(() => {
-    if (!editing) return;
-    onDraftChange(editText);
-  });
+  function inputText(event: Event) {
+    const input = event.currentTarget as HTMLTextAreaElement;
+    const next = input.value;
+    // Admission is synchronous, BEFORE accepting/displaying a draft.
+    if (readonly || onDraftChange(next) === false) {
+      input.value = editText;
+      return;
+    }
+    editText = next;
+  }
 </script>
 
 <div class="transcript-view">
@@ -353,16 +361,18 @@
        ('unknown') must be correctable exactly like any other. -->
   {#if editing}
     <div class="edit-toolbar">
-      <button class="btn-done" onclick={doneEdit}>Done</button>
+      <button class="btn-done" disabled={readonly} onclick={doneEdit}>Done</button>
     </div>
     <textarea
-      bind:value={editText}
+      value={editText}
+      oninput={inputText}
+      {readonly}
       {placeholder}
       class="editor-area"
     ></textarea>
   {:else}
     <div class="view-toolbar">
-      <button class="btn-edit" onclick={startEdit}>Edit</button>
+      <button class="btn-edit" disabled={readonly} onclick={startEdit}>Edit</button>
     </div>
     {#if showUnknownStatus}
       <!-- Honest 'unknown' rendering: metadata missing, no explicit labels in text.

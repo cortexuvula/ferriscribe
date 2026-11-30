@@ -2,6 +2,7 @@
 //! into a structured peer discussion note.
 
 use medical_core::error::{AppError, AppResult};
+use medical_db::content_identity::ContentField;
 use medical_processing::document_generator;
 use medical_processing::peer_discussion::{self, PeerDiscussionPromptConfig};
 use tracing::{debug, info};
@@ -9,11 +10,12 @@ use tracing::{debug, info};
 use crate::state::AppState;
 
 use super::super::specialty::resolve_specialty_prompt;
+use super::e2_publish::{ProducerPublishOutcome, capture_start_snapshot};
 use super::helpers::{
     acquire_generation_lock, build_completion_request, context_metadata_patch,
     ensure_nonempty_output, ensure_prompt_within_cap, fold_structured_context, fresh_stats_patch,
-    load_recording_and_settings, persist_producer_patch, persist_provenance, require_transcript,
-    resolve_provider, run_generation_command, stream_with_events, validate_patient_context,
+    load_recording_and_settings, require_transcript, resolve_provider, run_generation_command,
+    stream_with_events, validate_patient_context,
 };
 
 use medical_processing::specialty::DocType as PackDocType;
@@ -33,7 +35,7 @@ pub async fn generate_peer_discussion(
     reason: String,
     context: Option<String>,
     patient_context: Option<medical_core::types::PatientContext>,
-) -> AppResult<String> {
+) -> AppResult<super::GenerationOutcome> {
     // One generation per recording at a time (see acquire_generation_lock).
     let _generation_lock = acquire_generation_lock(&state, &recording_id)?;
 
@@ -87,8 +89,16 @@ async fn generate_peer_discussion_inner(
     context: Option<&str>,
     patient_context: Option<&medical_core::types::PatientContext>,
     raw_context: Option<&str>,
-) -> AppResult<String> {
-    let (mut recording, settings, config) =
+) -> AppResult<super::GenerationOutcome> {
+    // C2: reserve a bounded retry-capacity slot BEFORE any inference. A
+    // full pool refuses the new producer start cleanly here — never an
+    // eviction of an unpersisted draft later.
+    let retry_reservation = state
+        .edit_coordinator
+        .reserve_retry_capacity()
+        .map_err(AppError::Other)?;
+
+    let (recording, settings, config) =
         load_recording_and_settings(&state.db, recording_id).await?;
 
     // Same generation-time cap every custom prompt gets — covers configs
@@ -106,7 +116,23 @@ async fn generate_peer_discussion_inner(
 
     let provider = resolve_provider(state, &settings.ai_provider).await?;
 
-    let transcript = require_transcript(&recording)?;
+    // ── Stage17 E2: capture pre-inference identity snapshot ────────
+    let model_name = settings.model.clone();
+    let peer_start = capture_start_snapshot(
+        &state.db,
+        &recording.id,
+        ContentField::PeerDiscussion,
+        &[ContentField::Transcript],
+        &settings.ai_provider,
+        &model_name,
+        "peer_discussion",
+    )?;
+
+    // C1: prompts/stats read the COHERENT captured snapshot — never the
+    // earlier load.
+    let mut captured = peer_start.recording_snapshot.clone();
+
+    let transcript = require_transcript(&peer_start.recording_snapshot)?;
 
     // PHI guard: physician_name/specialty are provider PHI — log only
     // structural metadata (AGENTS.md line 6).
@@ -136,7 +162,6 @@ async fn generate_peer_discussion_inner(
         recording_id,
     );
 
-    let model_name = settings.model.clone();
     let request = build_completion_request(
         system_prompt,
         user_prompt,
@@ -159,7 +184,7 @@ async fn generate_peer_discussion_inner(
     // update on the stale snapshot would revert concurrent column writes
     // (editor saves, another generator's output).
     medical_core::types::recording::record_completion_stat(
-        &mut recording.metadata,
+        &mut captured.metadata,
         "peer_discussion",
         provider.name(),
         &model_name,
@@ -174,44 +199,70 @@ async fn generate_peer_discussion_inner(
             "reason": reason,
         }),
     )];
-    metadata_patch.extend(fresh_stats_patch(&recording, "peer_discussion"));
+    metadata_patch.extend(fresh_stats_patch(&captured, "peer_discussion"));
     // F3: context + patient_context mirror with uniform null-clearing.
     metadata_patch.extend(context_metadata_patch(raw_context, patient_context));
 
-    persist_producer_patch(
-        state,
-        recording.id,
-        medical_db::recordings::ProducerPersist {
-            peer_discussion: Some(discussion_text.clone()),
-            metadata_patch,
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    // Freshness provenance (best-effort): peer mirrors the transcript (its
-    // true input), so no SOAP source binding.
+    // ── Stage17 E2: CAS publish-or-create-draft ────────────────────
+    // C5: freshness digests ride the bound payload for the in-transaction
+    // provenance write. Peer mirrors the transcript (its true input), so
+    // no SOAP source binding.
     let input_digest = super::freshness::peer_input_digest(
-        &recording,
+        &captured,
         context,
         physician_name,
         specialty,
         reason,
         &config,
     );
-    persist_provenance(
+    let output_digest = super::freshness::digest_str(discussion_text.trim());
+    let bound_metadata_json = serde_json::to_string(&serde_json::json!({
+        "metadata_patch": serde_json::to_value(&metadata_patch).unwrap_or(serde_json::json!([])),
+        "input_digest": input_digest,
+        "output_digest": output_digest,
+    }))
+    .unwrap_or_else(|_| "{}".into());
+
+    // C1/C2: coordinator-owned publish (rendezvous → shared admission →
+    // CAS → retry-memory conversion); dropping this future never orphans
+    // the output.
+    let cas_outcome = super::helpers::run_producer_publish(
         state,
-        recording.id,
-        "peer_discussion",
-        provider.name().to_string(),
-        model_name,
-        input_digest,
+        app,
+        peer_start.clone(),
         discussion_text.clone(),
-        None,
+        bound_metadata_json.clone(),
+        metadata_patch,
+        Vec::new(), // metadata_remove
+        retry_reservation,
     )
     .await;
 
-    Ok(discussion_text)
+    match cas_outcome {
+        ProducerPublishOutcome::Applied { .. } => {
+            Ok(super::GenerationOutcome::applied(discussion_text))
+        }
+
+        ProducerPublishOutcome::DraftRetained {
+            draft_id,
+            conflict_reason,
+            ..
+        } => Ok(super::GenerationOutcome::draft_retained(
+            discussion_text,
+            draft_id,
+            conflict_reason,
+        )),
+
+        ProducerPublishOutcome::PreservationFailed {
+            job_id,
+            conflict_reason,
+            ..
+        } => Ok(super::GenerationOutcome::preservation_failed(
+            discussion_text,
+            job_id,
+            conflict_reason,
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -236,6 +287,7 @@ pub(crate) async fn generate_peer_discussion_inner_for_test(
         inputs.context.as_deref(),
     )
     .await
+    .map(|outcome| outcome.text)
 }
 
 #[cfg(test)]
@@ -310,7 +362,8 @@ mod stats_tests {
             None, // raw_context
         )
         .await
-        .expect("peer discussion generation succeeds");
+        .expect("peer discussion generation succeeds")
+        .text;
         assert!(!text.is_empty());
 
         let uuid = uuid::Uuid::parse_str(&recording_id).expect("uuid");
@@ -363,7 +416,8 @@ mod stats_tests {
             None, // raw_context
         )
         .await
-        .expect("peer discussion generation succeeds");
+        .expect("peer discussion generation succeeds")
+        .text;
         assert!(
             !text.contains("##"),
             "headings uppercased, not kept: {text}"

@@ -11,7 +11,20 @@ use medical_core::types::recording::{
     latest_tokens_per_second,
 };
 
+use crate::content_identity::{ContentField, ContentIdentityRepo};
 use crate::{DbError, DbResult};
+
+/// Read the logical synopsis target off a metadata JSON value using the
+/// same normalization as the product reader: a non-empty string under
+/// `synopsis`, otherwise absent. Shared by every writer that must decide
+/// whether a metadata write touched the synopsis TARGET (Stage14 E1a).
+pub(crate) fn synopsis_of_metadata(metadata: &serde_json::Value) -> Option<String> {
+    metadata
+        .get("synopsis")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
 
 /// Tombstone identity for the manual "Purge Now" flow: the recording id
 /// plus the RAW stored `deleted_at` string. Byte-equality on the stored
@@ -23,6 +36,28 @@ pub struct TrashPurgeSnapshotCandidate {
     pub id: Uuid,
     pub deleted_at: String,
 }
+
+/// Purge-transaction classification of an exact reviewed snapshot binding:
+/// (audio_path, generation, encryption_pending, lifecycle,
+/// ciphertext_sha256, ciphertext_len) captured BEFORE the cascade.
+pub type ClassifiedSnapshotBinding = (
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
+
+/// Purge-transaction read of a CURRENT eligible binding's evidence:
+/// (audio_path, generation, ciphertext_sha256, ciphertext_len, lifecycle).
+pub type CurrentEligibleBinding = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
 
 /// Outcome of the exact-set snapshot purge
 /// ([`RecordingsRepo::purge_soft_deleted_snapshot_with_ledger`]).
@@ -39,13 +74,311 @@ pub struct SnapshotPurgeOutcome {
     /// with a NEW deletion, or already gone). A purge of these requires a
     /// new preview + confirmation.
     pub changed: Vec<Uuid>,
-    /// Audio paths durably enqueued for cleanup in the SAME transaction as
-    /// the purge (transactional outbox). Every path here has committed
-    /// deletion intent in `pending_file_removals` — the caller may attempt
-    /// an immediate unlink, and if anything (crash, unlink failure, ack
+    /// Immutable cleanup intents durably enqueued in the SAME transaction
+    /// as the purge (transactional outbox, Stage10 C2 typed). Every
+    /// intent here has committed deletion identity in
+    /// `pending_file_removals` — the caller may attempt an immediate
+    /// qualified drain, and if anything (crash, unlink failure, ack
     /// failure) intervenes, the boot/tick drain finishes the job. Paths
     /// still referenced by a surviving row are NOT enqueued (live owner).
-    pub cleanup_enqueued: Vec<String>,
+    /// Includes intents for these paths that were ALREADY queued by a
+    /// prior purge's crash window (equivalent obligations) so the
+    /// immediate attempt covers them and completion is never claimed for
+    /// unfulfilled work.
+    pub cleanup_enqueued: Vec<crate::cleanup_intent::CleanupIntent>,
+}
+
+/// Project the richer shared outcome onto the original `Vec<Uuid>` returns
+/// of the first three public purge APIs (Stage08 C1): the ids of rows that
+/// were ACTUALLY purged, in input order. The durable intent behind those
+/// purges stays committed in `pending_file_removals` regardless.
+fn project_purged_ids(outcome: SnapshotPurgeOutcome) -> Vec<Uuid> {
+    outcome.purged.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Eligibility class selecting the predicate each public purge API
+/// rechecks INSIDE the shared deletion transaction (Stage08 C1: one
+/// transaction core for all four purge APIs, each preserving its exact
+/// eligibility/ledger contract).
+enum PurgeEligibility<'a> {
+    /// First three APIs: currently trashed, optional strict local-Trash
+    /// age cutoff (`local_deleted_at`/`deleted_at` clock), encryption
+    /// NULL/0. A row failing any clause is simply not purged.
+    Trashed { cutoff: Option<&'a str> },
+    /// Manual snapshot: the exact reviewed raw `(id, deleted_at)` identity.
+    Snapshot { deleted_at: &'a str },
+}
+
+impl PurgeEligibility<'_> {
+    /// `(SQL predicate fragment, bound values)` applied IDENTICALLY to the
+    /// current-binding read, the guarded FTS re-insert and the DELETE, so
+    /// a row cannot change class between statements of one transaction.
+    fn predicate(&self, id_str: &str) -> (String, Vec<rusqlite::types::Value>) {
+        use rusqlite::types::Value;
+        match self {
+            PurgeEligibility::Trashed { cutoff } => (
+                "id = ?1 AND deleted_at IS NOT NULL
+                   AND (?2 IS NULL OR datetime(COALESCE(local_deleted_at, deleted_at)) < datetime(?2))
+                   AND (encryption_pending IS NULL OR encryption_pending = 0)"
+                    .to_string(),
+                vec![
+                    Value::from(id_str.to_string()),
+                    cutoff.map(|c| Value::from(c.to_string())).unwrap_or(Value::Null),
+                ],
+            ),
+            PurgeEligibility::Snapshot { deleted_at } => (
+                "id = ?1 AND deleted_at IS NOT NULL AND deleted_at = ?2
+                   AND (encryption_pending IS NULL OR encryption_pending = 0)"
+                    .to_string(),
+                vec![Value::from(id_str.to_string()), Value::from((*deleted_at).to_string())],
+            ),
+        }
+    }
+}
+
+/// One row's guarded destructive sequence under the caller's eligibility
+/// predicate, inside the open purge transaction: re-insert the row into
+/// the external-content FTS index with its currently stored values so the
+/// delete-trigger matches, hard-DELETE under the same predicate, then —
+/// only if the row actually went away — delete the RAG chunks (same
+/// transaction: orphaned `document_chunks` stay searchable with no
+/// recordings join), purge audio-artifact state/reservations (Stage02
+/// B1a), and write the resurrection ledger when this API's contract has
+/// one. Any failure propagates and rolls the WHOLE purge back before any
+/// filesystem operation. Returns whether the row was actually deleted.
+fn purge_row_under_predicate(
+    tx: &rusqlite::Transaction<'_>,
+    fragment: &str,
+    values: Vec<rusqlite::types::Value>,
+    write_ledger: bool,
+    purged_at: &str,
+) -> DbResult<bool> {
+    let id_str = match values.first() {
+        Some(rusqlite::types::Value::Text(s)) => s.clone(),
+        _ => return Err(DbError::Migration("purge predicate lost its id".into())),
+    };
+    let values = &values;
+    tx.execute(
+        &format!(
+            "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
+             SELECT rowid, id, filename, transcript, soap_note, referral, letter, patient_name
+             FROM recordings WHERE {fragment}"
+        ),
+        rusqlite::params_from_iter(values.iter()),
+    )?;
+    // The delete trigger now finds matching indexed values, so the hard
+    // DELETE de-indexes cleanly instead of corrupting FTS.
+    let rows = tx.execute(
+        &format!("DELETE FROM recordings WHERE {fragment}"),
+        rusqlite::params_from_iter(values.iter()),
+    )?;
+    if rows == 0 {
+        return Ok(false);
+    }
+    // RAG chunks for the purged document go in the SAME transaction:
+    // orphaned document_chunks are queryable by the vector store with no
+    // recordings join, so a silent vector failure would leave consented
+    // PHI searchable. A failure here aborts the whole transaction — row,
+    // chunks, and ledger all roll back together and the error propagates
+    // before ANY artifact cleanup runs.
+    crate::vectors::VectorsRepo::delete_by_document(tx, &id_str)?;
+    // Audio evidence dies with its row (Stage02 B1a): state and
+    // reservations for the purged recording are removed in the SAME
+    // transaction as the row deletion.
+    let id = Uuid::parse_str(&id_str)
+        .map_err(|e| DbError::Migration(format!("purge id unparseable: {e}")))?;
+    crate::audio_artifacts::AudioArtifactsRepo::purge_state(tx, &id)?;
+    if write_ledger {
+        // Upsert keeps re-purges (and any replay of this batch) idempotent
+        // while refreshing the timestamp. Same transaction as the DELETE.
+        tx.execute(
+            "INSERT INTO purged_recordings (id, purged_at) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET purged_at = excluded.purged_at",
+            rusqlite::params![id_str, purged_at],
+        )?;
+    }
+    Ok(true)
+}
+
+/// Transactional-outbox merge shared by ALL four purge APIs (Stage08 C1 /
+/// DB-02): for every purged row's CURRENT audio path (captured in the
+/// deletion transaction, never a stale listing), record durable cleanup
+/// intent in `pending_file_removals` IN THIS TRANSACTION, BEFORE the
+/// commit. Once the commit lands, every needed unlink has durable intent
+/// even if the process dies before cleanup, the unlink fails, or the
+/// later ack write fails. A queue read/parse/write failure aborts the
+/// WHOLE purge (rows, chunks, FTS, ledger, and the queue itself roll back
+/// together) and NO artifact is touched. A corrupt queue is never reset.
+///
+/// Paths still referenced by a SURVIVING row (active or trashed — a
+/// shared-path collision or a synced copy) are skipped: the file belongs
+/// to that live owner. The QUEUE is deduped (one durable entry per path),
+/// but EVERY eligible intended path is reported — including paths already
+/// queued by a prior purge's crash window — so the immediate cleanup
+/// attempts them and the result can never claim completion for an
+/// unfulfilled intent (Codie R-A). A true no-audio purge does not parse
+/// the unrelated queue (existing semantic preserved).
+/// Transactional-outbox merge shared by ALL four purge APIs (Stage08 C1 /
+/// DB-02, typed Stage10 C2): for every purged row's CURRENT audio path
+/// AND generation (both captured in the deletion transaction, never a
+/// stale listing), record a durable IMMUTABLE cleanup intent in
+/// `pending_file_removals` IN THIS TRANSACTION, BEFORE the commit. Once
+/// the commit lands, every needed unlink has durable identity even if
+/// the process dies before cleanup, the unlink fails, or the later ack
+/// write fails. A queue read/parse/write failure aborts the WHOLE purge
+/// (rows, chunks, FTS, ledger, and the queue itself roll back together)
+/// and NO artifact is touched. A corrupt queue is never reset; a valid
+/// legacy path-array upgrades to the v2 typed form with EVERY legacy
+/// obligation preserved as an unbound intent.
+///
+/// Target binding: a purge API invoked WITHOUT preflight proofs (the
+/// original four public wrappers — usable with no filesystem/keychain
+/// IO) enqueues explicit UNBOUND intents: durable, visible, and carrying
+/// NO destructive authority. The qualified adapters pass proofs prepared
+/// by the production orchestration while it held the artifact mutation
+/// guard; a proof binds to the intent ONLY when the transaction
+/// revalidates it against this row's CURRENT binding — the exact
+/// recording id, the exact path string, and the exact audio-artifact
+/// generation observed at preflight. A proof for a superseded binding is
+/// refused (the row gets an unbound intent instead), never granted stale
+/// file authority.
+///
+/// Paths still referenced by a SURVIVING row (active or trashed — a
+/// shared-path collision or a synced copy) are skipped: the file belongs
+/// to that live owner. Dedup is per OBLIGATION (same path + generation +
+/// target proof), never per path string: a path reused for different
+/// bytes/generation is a different obligation and both stay.
+/// Per-purged-row binding evidence captured BEFORE the destructive
+/// cascade (Stage10 C2): the CURRENT path, the B publication generation,
+/// and — when the B row was FINALIZED with verified ciphertext evidence —
+/// the authorized bytes' SHA-256/length. An unbound intent carrying the
+/// authorized evidence can be qualified by the retry drain UNDER the
+/// guard (e.g. when the preflight guard was busy on a real capture),
+/// without ever blessing a legacy obligation with today's object.
+#[derive(Debug, Clone)]
+struct CapturedBinding {
+    id: Uuid,
+    path: String,
+    generation: Option<String>,
+    evidence: Option<crate::cleanup_intent::AuthorizedEvidence>,
+}
+
+/// Build the authorized-evidence capture from the B row's FINALIZED
+/// columns. Only `lifecycle = FINALIZED` rows whose evidence was written
+/// by the verified finalize path qualify; anything else is UNKNOWN and
+/// yields no authority.
+fn captured_evidence(
+    lifecycle: Option<String>,
+    ciphertext_sha256: Option<String>,
+    ciphertext_len: Option<i64>,
+) -> Option<crate::cleanup_intent::AuthorizedEvidence> {
+    if lifecycle.as_deref() != Some("FINALIZED") {
+        return None;
+    }
+    let sha = ciphertext_sha256?;
+    let len = ciphertext_len?;
+    if len <= 0
+        || sha.len() != 64
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    Some(crate::cleanup_intent::AuthorizedEvidence {
+        content_sha256: sha,
+        content_len: len as u64,
+        crypto_kind: crate::cleanup_intent::CryptoKind::FinalizedAead,
+    })
+}
+
+/// Merge the durable cleanup intents for the purged bindings into the
+/// queue, INSIDE the purge transaction (transactional outbox). The
+/// original public purge APIs (which must stay usable with no
+/// filesystem/keychain IO) enqueue explicit UNBOUND intents: durable,
+/// visible, and carrying NO destructive authority — except the AUTHORIZED
+/// PUBLICATION EVIDENCE captured above, which is DB-only and authorizes
+/// the drain to verify (not bless) the bound bytes later. The qualified
+/// adapters pass proofs prepared by the production orchestration while it
+/// held the artifact mutation guard; a proof binds to the intent ONLY
+/// when the transaction revalidates it against this row's CURRENT
+/// binding — the exact recording id, the exact path string, and the exact
+/// audio-artifact generation observed at preflight. A proof for a
+/// superseded binding is refused (the row gets an unbound intent
+/// instead), never granted stale file authority.
+///
+/// Paths still referenced by a SURVIVING row (active or trashed — a
+/// shared-path collision or a synced copy) are skipped: the file belongs
+/// to that live owner. Dedup is per OBLIGATION (same path + generation +
+/// target proof), never per path string: a path reused for different
+/// bytes/generation is a different obligation and both stay.
+fn merge_cleanup_intent(
+    tx: &rusqlite::Transaction<'_>,
+    purged: &[CapturedBinding],
+    proofs: &[crate::cleanup_intent::PreparedCleanupProof],
+) -> DbResult<Vec<crate::cleanup_intent::CleanupIntent>> {
+    use crate::cleanup_intent::{CleanupIntent, CleanupTarget, PreparedCleanupProof};
+    if purged.iter().all(|b| b.path.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let mut queue = crate::content_sync::ContentSyncRepo::get_pending_file_removals(tx)?;
+    let mut enqueued = Vec::new();
+    for binding in purged {
+        if binding.path.is_empty() {
+            continue;
+        }
+        // Ownership guard (post-delete, in-transaction): if any SURVIVING
+        // row still references this path, the file belongs to that live
+        // owner. Skip the intent; never unlink a live owner.
+        let owners: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM recordings WHERE audio_path = ?1",
+            rusqlite::params![binding.path],
+            |r| r.get(0),
+        )?;
+        if owners > 0 {
+            continue;
+        }
+        // Bind a prepared proof ONLY to its exact revalidated binding.
+        let matched: Option<&PreparedCleanupProof> = proofs.iter().find(|p| {
+            p.recording_id == binding.id
+                && p.path == binding.path
+                && p.generation == binding.generation
+        });
+        let (target, evidence) = match matched.map(|p| p.target.clone()) {
+            Some(target) => (target, None),
+            // Unqualified (busy guard / unverifiable): an explicit unbound
+            // obligation that may still carry the DB-only authorized
+            // publication evidence for the drain to verify later.
+            None => (CleanupTarget::Unbound, binding.evidence.clone()),
+        };
+        let intent = CleanupIntent {
+            intent_id: CleanupIntent::mint_intent_id(),
+            recording_id: Some(binding.id),
+            path: binding.path.clone(),
+            generation: binding.generation.clone(),
+            target,
+            authorized_evidence: evidence,
+        };
+        let already = queue
+            .iter_mut()
+            .find(|existing| existing.equivalent_to(&intent));
+        match already {
+            Some(existing) => {
+                // Keep the survivor's immutable identity; an equivalent
+                // obligation never loses captured evidence.
+                if existing.authorized_evidence.is_none() && intent.authorized_evidence.is_some() {
+                    existing.authorized_evidence = intent.authorized_evidence.clone();
+                }
+                enqueued.push(existing.clone());
+            }
+            None => {
+                queue.push(intent.clone());
+                enqueued.push(intent);
+            }
+        }
+    }
+    crate::content_sync::ContentSyncRepo::set_pending_file_removals(tx, &queue)?;
+    Ok(enqueued)
 }
 
 /// Repository for the `recordings` table -- the central entity of the app.
@@ -84,6 +417,15 @@ pub struct ProducerPersist {
 impl RecordingsRepo {
     /// Insert a new recording.  All JSON fields are serialised before storing.
     ///
+    /// Stage14 E1a: the insert also seeds the recording's durable content
+    /// identity (a fresh incarnation plus all seven fields at generation
+    /// 0, even when the content columns are NULL/empty) in the SAME atomic
+    /// unit. A SAVEPOINT nests inside a caller's already-open transaction
+    /// and acts as a transaction of its own in autocommit — atomic in both
+    /// cases, never a nested BEGIN. A failed seed rolls the recording row
+    /// back with it: a row without identity would make every later writer
+    /// fail closed.
+    ///
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on constraint
@@ -95,40 +437,55 @@ impl RecordingsRepo {
             .map_err(|e| DbError::Migration(e.to_string()))?;
         let metadata_json = recording.metadata.to_string();
 
-        conn.execute(
-            "INSERT INTO recordings (
-                id, filename, transcript, soap_note, referral, letter, peer_discussion, chat,
-                patient_name, audio_path, duration_seconds, file_size_bytes,
-                stt_provider, ai_provider, tags, processing_status, created_at, metadata,
-                updated_at
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15, ?16, ?17, ?18,
-                ?19
-             )",
-            rusqlite::params![
-                recording.id.to_string(),
-                recording.filename,
-                recording.transcript,
-                recording.soap_note,
-                recording.referral,
-                recording.letter,
-                recording.peer_discussion,
-                recording.chat,
-                recording.patient_name,
-                recording.audio_path.to_string_lossy().as_ref(),
-                recording.duration_seconds,
-                recording.file_size_bytes.map(|n| n as i64),
-                recording.stt_provider,
-                recording.ai_provider,
-                tags_json,
-                status_json,
-                recording.created_at.to_rfc3339(),
-                metadata_json,
-                recording.updated_at.unwrap_or_else(Utc::now).to_rfc3339(),
-            ],
-        )?;
+        conn.execute_batch("SAVEPOINT fs_insert_with_identity")?;
+        let outcome: DbResult<()> = (|| {
+            conn.execute(
+                "INSERT INTO recordings (
+                    id, filename, transcript, soap_note, referral, letter, peer_discussion, chat,
+                    patient_name, audio_path, duration_seconds, file_size_bytes,
+                    stt_provider, ai_provider, tags, processing_status, created_at, metadata,
+                    updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17, ?18,
+                    ?19
+                 )",
+                rusqlite::params![
+                    recording.id.to_string(),
+                    recording.filename,
+                    recording.transcript,
+                    recording.soap_note,
+                    recording.referral,
+                    recording.letter,
+                    recording.peer_discussion,
+                    recording.chat,
+                    recording.patient_name,
+                    recording.audio_path.to_string_lossy().as_ref(),
+                    recording.duration_seconds,
+                    recording.file_size_bytes.map(|n| n as i64),
+                    recording.stt_provider,
+                    recording.ai_provider,
+                    tags_json,
+                    status_json,
+                    recording.created_at.to_rfc3339(),
+                    metadata_json,
+                    recording.updated_at.unwrap_or_else(Utc::now).to_rfc3339(),
+                ],
+            )?;
+            ContentIdentityRepo::initialize_recording_in_tx(conn, &recording.id)?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                conn.execute_batch("RELEASE fs_insert_with_identity")?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK TO fs_insert_with_identity");
+                let _ = conn.execute_batch("RELEASE fs_insert_with_identity");
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -365,6 +722,17 @@ impl RecordingsRepo {
 
     /// Replace all mutable fields of an existing recording.
     ///
+    /// Stage14 E1a: this is an EXPLICIT whole-row mutation. It participates
+    /// in durable content identity atomically: every content column it
+    /// writes (transcript, soap_note, referral, letter, peer_discussion,
+    /// chat — unconditionally, since a whole-row update assigns them all,
+    /// even to identical values) and the logical synopsis target (when the
+    /// incoming metadata's synopsis differs from the row's current one —
+    /// set, change or removal) advance their generations inside the SAME
+    /// savepoint as the row write. Status, tags, audio and sibling
+    /// metadata never advance a text identity. Runtime status callers must
+    /// use [`Self::set_processing_status`] instead.
+    ///
     /// # Errors
     ///
     /// Returns [`DbError::NotFound`] if the recording does not exist.
@@ -377,50 +745,133 @@ impl RecordingsRepo {
 
         let now_rfc3339 = Utc::now().to_rfc3339();
 
-        let rows = conn.execute(
-            "UPDATE recordings SET
-                filename = ?1,
-                transcript = ?2,
-                soap_note = ?3,
-                referral = ?4,
-                letter = ?5,
-                peer_discussion = ?6,
-                chat = ?7,
-                patient_name = ?8,
-                audio_path = ?9,
-                duration_seconds = ?10,
-                file_size_bytes = ?11,
-                stt_provider = ?12,
-                ai_provider = ?13,
-                tags = ?14,
-                processing_status = ?15,
-                metadata = ?16,
-                updated_at = ?17
-             WHERE id = ?18 AND deleted_at IS NULL",
-            rusqlite::params![
-                recording.filename,
-                recording.transcript,
-                recording.soap_note,
-                recording.referral,
-                recording.letter,
-                recording.peer_discussion,
-                recording.chat,
-                recording.patient_name,
-                recording.audio_path.to_string_lossy().as_ref(),
-                recording.duration_seconds,
-                recording.file_size_bytes.map(|n| n as i64),
-                recording.stt_provider,
-                recording.ai_provider,
-                tags_json,
-                status_json,
-                metadata_json,
-                now_rfc3339,
-                recording.id.to_string(),
-            ],
-        )?;
+        // Stage02 B1a stale-binding guard: a whole-row update must not
+        // silently rebind a MANAGED audio binding (lifecycle PENDING or
+        // FINALIZED in audio_artifact_state). The condition is atomic in
+        // the UPDATE itself: the write proceeds only when the audio_path
+        // is UNCHANGED or the recording has no managed binding. Path
+        // changes on managed rows must go through
+        // AudioArtifactsRepo::publish_binding / relocate_binding, which
+        // rebind the evidence generation in the same transaction. This
+        // catches stale in-memory copies racing a concurrent binding
+        // publication (server PUT, download, import, relocation).
+        let incoming_path = recording.audio_path.to_string_lossy().into_owned();
 
-        if rows == 0 {
-            return Err(DbError::NotFound(format!("recording {}", recording.id)));
+        conn.execute_batch("SAVEPOINT fs_update_with_identity")?;
+        let outcome: DbResult<()> = (|| {
+            // Synopsis delta must be observed BEFORE the row write
+            // overwrites the metadata column.
+            let current_metadata_synopsis: Option<String> = conn
+                .query_row(
+                    "SELECT metadata FROM recordings WHERE id = ?1",
+                    [&recording.id.to_string()],
+                    |row| {
+                        let raw: Option<String> = row.get(0)?;
+                        Ok(raw
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                            .and_then(|md| synopsis_of_metadata(&md)))
+                    },
+                )
+                .unwrap_or(None);
+
+            let rows = conn.execute(
+                "UPDATE recordings SET
+                    filename = ?1,
+                    transcript = ?2,
+                    soap_note = ?3,
+                    referral = ?4,
+                    letter = ?5,
+                    peer_discussion = ?6,
+                    chat = ?7,
+                    patient_name = ?8,
+                    audio_path = ?9,
+                    duration_seconds = ?10,
+                    file_size_bytes = ?11,
+                    stt_provider = ?12,
+                    ai_provider = ?13,
+                    tags = ?14,
+                    processing_status = ?15,
+                    metadata = ?16,
+                    updated_at = ?17
+                 WHERE id = ?18 AND deleted_at IS NULL
+                   AND (
+                        ?9 = (SELECT audio_path FROM recordings WHERE id = ?18)
+                        OR NOT EXISTS (
+                            SELECT 1 FROM audio_artifact_state s
+                            WHERE s.recording_id = ?18
+                              AND s.lifecycle IN ('PENDING', 'FINALIZED')
+                        )
+                   )",
+                rusqlite::params![
+                    recording.filename,
+                    recording.transcript,
+                    recording.soap_note,
+                    recording.referral,
+                    recording.letter,
+                    recording.peer_discussion,
+                    recording.chat,
+                    recording.patient_name,
+                    incoming_path,
+                    recording.duration_seconds,
+                    recording.file_size_bytes.map(|n| n as i64),
+                    recording.stt_provider,
+                    recording.ai_provider,
+                    tags_json,
+                    status_json,
+                    metadata_json,
+                    now_rfc3339,
+                    recording.id.to_string(),
+                ],
+            )?;
+
+            if rows == 0 {
+                // Distinguish the two refusals: missing/trashed row vs a
+                // guarded binding change. The re-query is on the same
+                // connection after a failed conditional write.
+                let visible: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM recordings WHERE id = ?1 AND deleted_at IS NULL",
+                    [&recording.id.to_string()],
+                    |row| row.get(0),
+                )?;
+                if visible == 0 {
+                    return Err(DbError::NotFound(format!("recording {}", recording.id)));
+                }
+                return Err(DbError::Constraint(format!(
+                    "audio_path change on recording {} refused: a managed audio binding exists; \
+                     use publish_binding/relocate_binding",
+                    recording.id
+                )));
+            }
+
+            // Identity adoption (Stage14 E1a): the six content columns are
+            // assigned by every whole-row update — including assignments
+            // identical to the stored value (an accepted target
+            // assignment is a mutation). The synopsis target advances
+            // only when the whole-metadata write actually changed it.
+            for field in [
+                ContentField::Transcript,
+                ContentField::SoapNote,
+                ContentField::Referral,
+                ContentField::Letter,
+                ContentField::PeerDiscussion,
+                ContentField::Chat,
+            ] {
+                ContentIdentityRepo::advance_in_tx(conn, &recording.id, field)?;
+            }
+            if synopsis_of_metadata(&recording.metadata) != current_metadata_synopsis {
+                ContentIdentityRepo::advance_in_tx(conn, &recording.id, ContentField::Synopsis)?;
+            }
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                conn.execute_batch("RELEASE fs_update_with_identity")?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK TO fs_update_with_identity");
+                let _ = conn.execute_batch("RELEASE fs_update_with_identity");
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -452,11 +903,23 @@ impl RecordingsRepo {
         audio_path: &std::path::Path,
         file_size_bytes: Option<u64>,
     ) -> DbResult<()> {
+        // Stage02 B1a stale-binding guard (same rule as
+        // [`RecordingsRepo::update`]): an unguarded audio_path write must
+        // not rebind a MANAGED binding. Binding changes go through
+        // AudioArtifactsRepo::publish_binding / relocate_binding.
         let rows = conn.execute(
             "UPDATE recordings SET
                 audio_path = ?1,
                 file_size_bytes = ?2
-             WHERE id = ?3 AND deleted_at IS NULL",
+             WHERE id = ?3 AND deleted_at IS NULL
+               AND (
+                    ?1 = (SELECT audio_path FROM recordings WHERE id = ?3)
+                    OR NOT EXISTS (
+                        SELECT 1 FROM audio_artifact_state s
+                        WHERE s.recording_id = ?3
+                          AND s.lifecycle IN ('PENDING', 'FINALIZED')
+                    )
+               )",
             rusqlite::params![
                 audio_path.to_string_lossy().as_ref(),
                 file_size_bytes.map(|n| n as i64),
@@ -465,7 +928,18 @@ impl RecordingsRepo {
         )?;
 
         if rows == 0 {
-            return Err(DbError::NotFound(format!("recording {id}")));
+            let visible: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM recordings WHERE id = ?1 AND deleted_at IS NULL",
+                [&id.to_string()],
+                |row| row.get(0),
+            )?;
+            if visible == 0 {
+                return Err(DbError::NotFound(format!("recording {id}")));
+            }
+            return Err(DbError::Constraint(format!(
+                "audio_path change on recording {id} refused: a managed audio binding exists; \
+                 use publish_binding/relocate_binding"
+            )));
         }
         Ok(())
     }
@@ -651,6 +1125,81 @@ impl RecordingsRepo {
             )?;
         }
 
+        // Stage14 E1a identity adoption — same transaction as the content
+        // write and its LWW stamps: every text target this persist writes
+        // advances exactly once (including same-value accepted writes).
+        // The logical synopsis target advances only when the patch or the
+        // removal list EXPLICITLY names `synopsis` — sibling metadata
+        // (stats/format/context) never stamps a text identity. Status and
+        // audio stay identity-neutral by design.
+        for field in [
+            (update.transcript.is_some(), ContentField::Transcript),
+            (update.soap_note.is_some(), ContentField::SoapNote),
+            (update.referral.is_some(), ContentField::Referral),
+            (update.letter.is_some(), ContentField::Letter),
+            (
+                update.peer_discussion.is_some(),
+                ContentField::PeerDiscussion,
+            ),
+        ] {
+            if field.0 {
+                ContentIdentityRepo::advance_in_tx(&tx, id, field.1)?;
+            }
+        }
+        if update
+            .metadata_patch
+            .iter()
+            .any(|(key, _)| key == "synopsis")
+            || update.metadata_remove.iter().any(|key| key == "synopsis")
+        {
+            ContentIdentityRepo::advance_in_tx(&tx, id, ContentField::Synopsis)?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Narrow status-only mutation for runtime status transitions
+    /// (Stage14 E1a): writes `processing_status` (and the LWW-rider
+    /// `updated_at` bump the whole-row path always made) WITHOUT touching
+    /// any content column, and stamps the `processing_status` field
+    /// revision STRICTLY — inside the same IMMEDIATE transaction, so a
+    /// failed stamp fails the write instead of leaving committed status
+    /// with stale sync metadata.
+    ///
+    /// Status is not content: no text identity advances here. This is the
+    /// replacement for the whole-row [`Self::update`] the transcription
+    /// path used to mark Processing — that stale snapshot write could
+    /// revert a clinician's concurrent text edit column-by-column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::NotFound`] if the recording does not exist or is
+    /// soft-deleted.
+    pub fn set_processing_status(
+        conn: &Connection,
+        id: &Uuid,
+        status: &ProcessingStatus,
+    ) -> DbResult<()> {
+        let status_json =
+            serde_json::to_string(status).map_err(|e| DbError::Migration(e.to_string()))?;
+        let tx = crate::unchecked_transaction_immediate(conn)?;
+        let now_rfc3339 = Utc::now().to_rfc3339();
+        let rows = tx.execute(
+            "UPDATE recordings SET processing_status = ?1, updated_at = ?2
+             WHERE id = ?3 AND deleted_at IS NULL",
+            rusqlite::params![status_json, now_rfc3339, id.to_string()],
+        )?;
+        if rows == 0 {
+            return Err(DbError::NotFound(format!("recording {id}")));
+        }
+        crate::content_sync::ContentSyncRepo::upsert_revision(
+            &tx,
+            id,
+            "processing_status",
+            &now_rfc3339,
+            None,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1322,7 +1871,7 @@ impl RecordingsRepo {
     /// Returns [`DbError::Sqlite`] on any failure; the transaction is rolled
     /// back and no rows are removed.
     pub fn purge_soft_deleted(conn: &Connection, ids: &[Uuid]) -> DbResult<Vec<Uuid>> {
-        Self::purge_soft_deleted_impl(conn, ids, false, None)
+        Self::purge_soft_deleted_core(conn, ids, false, None, &[]).map(project_purged_ids)
     }
 
     /// [`RecordingsRepo::purge_soft_deleted`], plus a write to the
@@ -1347,7 +1896,7 @@ impl RecordingsRepo {
     /// Returns [`DbError::Sqlite`] on any failure; the transaction is rolled
     /// back, no rows are removed, and no ledger entries are written.
     pub fn purge_soft_deleted_with_ledger(conn: &Connection, ids: &[Uuid]) -> DbResult<Vec<Uuid>> {
-        Self::purge_soft_deleted_impl(conn, ids, true, None)
+        Self::purge_soft_deleted_core(conn, ids, true, None, &[]).map(project_purged_ids)
     }
 
     /// Retention-policy purge: recheck the age and encryption guards inside
@@ -1360,7 +1909,45 @@ impl RecordingsRepo {
         now: DateTime<Utc>,
     ) -> DbResult<Vec<Uuid>> {
         let cutoff = (now - chrono::TimeDelta::days(days as i64)).to_rfc3339();
-        Self::purge_soft_deleted_impl(conn, ids, true, Some(&cutoff))
+        Self::purge_soft_deleted_core(conn, ids, true, Some(&cutoff), &[]).map(project_purged_ids)
+    }
+
+    /// Age-qualified richer adapter (Stage08 C1): the SAME transaction as
+    /// [`RecordingsRepo::purge_soft_deleted_older_than_with_ledger`], but
+    /// returning the shared [`SnapshotPurgeOutcome`] so the automatic
+    /// retention caller consumes the CURRENT committed audio bindings and
+    /// the durable cleanup intent — never a stale listing's paths.
+    ///
+    /// `protected`/`changed` stay empty: those distinctions belong to the
+    /// manual snapshot contract; this API's eligibility (trash + strict
+    /// age + encryption, all rechecked in-transaction) simply does not
+    /// purge a row that fails the predicate.
+    pub fn purge_soft_deleted_older_than_with_ledger_outcome(
+        conn: &Connection,
+        ids: &[Uuid],
+        days: u32,
+        now: DateTime<Utc>,
+    ) -> DbResult<SnapshotPurgeOutcome> {
+        let cutoff = (now - chrono::TimeDelta::days(days as i64)).to_rfc3339();
+        Self::purge_soft_deleted_core(conn, ids, true, Some(&cutoff), &[])
+    }
+
+    /// Age-qualified richer adapter WITH qualified cleanup proofs
+    /// (Stage10 C2): the SAME transaction as
+    /// [`RecordingsRepo::purge_soft_deleted_older_than_with_ledger`],
+    /// but each purged row's immutable intent binds the file-object
+    /// identity prepared by the caller under the artifact mutation guard
+    /// — revalidated in this transaction against the row's CURRENT path
+    /// and B generation. Unmatched rows get explicit unbound intents.
+    pub fn purge_soft_deleted_older_than_with_ledger_outcome_qualified(
+        conn: &Connection,
+        ids: &[Uuid],
+        days: u32,
+        now: DateTime<Utc>,
+        proofs: &[crate::cleanup_intent::PreparedCleanupProof],
+    ) -> DbResult<SnapshotPurgeOutcome> {
+        let cutoff = (now - chrono::TimeDelta::days(days as i64)).to_rfc3339();
+        Self::purge_soft_deleted_core(conn, ids, true, Some(&cutoff), proofs)
     }
 
     /// Snapshot of EVERY purge-eligible tombstone in the database for the
@@ -1423,25 +2010,63 @@ impl RecordingsRepo {
         conn: &Connection,
         snapshot: &[TrashPurgeSnapshotCandidate],
     ) -> DbResult<SnapshotPurgeOutcome> {
+        Self::purge_soft_deleted_snapshot_with_ledger_qualified(conn, snapshot, &[])
+    }
+
+    /// The manual snapshot purge with QUALIFIED cleanup proofs (Stage10
+    /// C2): `proofs` were prepared by the production orchestration while
+    /// it held the artifact mutation guard, outside this transaction.
+    /// Inside the transaction the CURRENT binding (path AND the B
+    /// audio-artifact generation, captured BEFORE the destructive cascade
+    /// deletes `audio_artifact_state`) must match the proof exactly
+    /// before the proof's file identity binds to the immutable intent;
+    /// unmatched rows get explicit unbound intents (no destructive
+    /// authority) instead of stale file authority.
+    pub fn purge_soft_deleted_snapshot_with_ledger_qualified(
+        conn: &Connection,
+        snapshot: &[TrashPurgeSnapshotCandidate],
+        proofs: &[crate::cleanup_intent::PreparedCleanupProof],
+    ) -> DbResult<SnapshotPurgeOutcome> {
         use rusqlite::OptionalExtension;
 
         let tx = conn.unchecked_transaction()?;
         let purged_at = Utc::now().to_rfc3339();
         let mut outcome = SnapshotPurgeOutcome::default();
+        // Captured bindings (path + generation + authorized finalized
+        // evidence) for the outbox merge — the public `purged` pairs stay
+        // (id, path) per the reviewed C1 interface; the generation and
+        // evidence are internal capture-before-cascade.
+        let mut captured: Vec<CapturedBinding> = Vec::new();
         for cand in snapshot {
             let id_str = cand.id.to_string();
             // Classify under the reviewed identity, inside the transaction.
             // `deleted_at = ?2` string-compares the raw stored values, so
-            // only the exact reviewed deletion matches.
-            let classified: Option<(Option<String>, i64)> = tx
+            // only the exact reviewed deletion matches. The generation and
+            // the FINALIZED ciphertext evidence are captured HERE, before
+            // the cascade deletes the evidence row.
+            let classified: Option<ClassifiedSnapshotBinding> = tx
                 .query_row(
-                    "SELECT audio_path, COALESCE(encryption_pending, 0) FROM recordings
-                      WHERE id = ?1 AND deleted_at IS NOT NULL AND deleted_at = ?2",
+                    "SELECT r.audio_path, a.generation, COALESCE(r.encryption_pending, 0),
+                            a.lifecycle, a.ciphertext_sha256, a.ciphertext_len
+                     FROM recordings r
+                     LEFT JOIN audio_artifact_state a ON a.recording_id = r.id
+                     WHERE r.id = ?1 AND r.deleted_at IS NOT NULL AND r.deleted_at = ?2",
                     rusqlite::params![id_str, cand.deleted_at],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            let Some((audio_path, encryption_pending)) = classified else {
+            let Some((audio_path, generation, encryption_pending, lifecycle, ct_sha, ct_len)) =
+                classified
+            else {
                 outcome.changed.push(cand.id);
                 continue;
             };
@@ -1449,39 +2074,24 @@ impl RecordingsRepo {
                 outcome.protected.push(cand.id);
                 continue;
             }
-            // Same guarded re-index → DELETE → ledger sequence as the
-            // retention purge, with the identity predicate added: a row
-            // that stopped matching mid-batch is neither de-indexed,
-            // deleted, nor ledgered.
-            tx.execute(
-                "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
-                 SELECT rowid, id, filename, transcript, soap_note, referral, letter, patient_name
-                 FROM recordings WHERE id = ?1 AND deleted_at IS NOT NULL AND deleted_at = ?2
-                   AND (encryption_pending IS NULL OR encryption_pending = 0)",
-                rusqlite::params![id_str, cand.deleted_at],
-            )?;
-            let rows = tx.execute(
-                "DELETE FROM recordings WHERE id = ?1 AND deleted_at IS NOT NULL AND deleted_at = ?2
-                   AND (encryption_pending IS NULL OR encryption_pending = 0)",
-                rusqlite::params![id_str, cand.deleted_at],
-            )?;
-            if rows > 0 {
-                // RAG chunks for the purged document go in the SAME
-                // transaction (Codie C1): orphaned document_chunks are
-                // queryable by the vector store with no recordings join,
-                // so a silent vector failure would leave consented PHI
-                // searchable. A failure here aborts the whole transaction —
-                // row, chunks, and ledger all roll back together and the
-                // error propagates before ANY artifact cleanup runs.
-                crate::vectors::VectorsRepo::delete_by_document(&tx, &id_str)?;
-                tx.execute(
-                    "INSERT INTO purged_recordings (id, purged_at) VALUES (?1, ?2)
-                     ON CONFLICT(id) DO UPDATE SET purged_at = excluded.purged_at",
-                    rusqlite::params![id_str, purged_at],
-                )?;
-                outcome
-                    .purged
-                    .push((cand.id, audio_path.unwrap_or_default()));
+            // Same shared guarded re-index → DELETE → chunks → audio-state
+            // → ledger sequence as the retention purge (one transaction
+            // core for all four purge APIs — Stage08 C1), with the
+            // identity predicate added: a row that stopped matching
+            // mid-batch is neither de-indexed, deleted, nor ledgered.
+            let eligibility = PurgeEligibility::Snapshot {
+                deleted_at: &cand.deleted_at,
+            };
+            let (fragment, values) = eligibility.predicate(&id_str);
+            let bound_path = audio_path.unwrap_or_default();
+            if purge_row_under_predicate(&tx, &fragment, values, true, &purged_at)? {
+                captured.push(CapturedBinding {
+                    id: cand.id,
+                    evidence: captured_evidence(lifecycle, ct_sha, ct_len),
+                    path: bound_path.clone(),
+                    generation,
+                });
+                outcome.purged.push((cand.id, bound_path));
             } else {
                 // Unreachable given the classification above ran in this
                 // same transaction — defensive: never claim a purge on a
@@ -1490,49 +2100,10 @@ impl RecordingsRepo {
             }
         }
         // ── Transactional outbox (durable recovery, owner round 3) ──────
-        // Record cleanup intent for every purged row's audio path IN THIS
-        // TRANSACTION, BEFORE the commit: once the commit lands, every
-        // needed unlink has durable intent even if the process dies before
-        // cleanup, the unlink fails, or the later ack write fails. A
-        // queue read/parse/write failure aborts the WHOLE purge (rows,
-        // chunks, FTS, ledger, and the queue itself roll back together)
-        // and NO artifact is touched. A corrupt queue is never reset.
-        let candidate_paths: Vec<String> = outcome
-            .purged
-            .iter()
-            .map(|(_, path)| path.clone())
-            .filter(|p| !p.is_empty())
-            .collect();
-        if !candidate_paths.is_empty() {
-            let mut queue = crate::content_sync::ContentSyncRepo::get_pending_file_removals(&tx)?;
-            for path in candidate_paths {
-                // Ownership guard (post-delete, in-transaction): if any
-                // SURVIVING row still references this path — a shared-path
-                // collision or a synced copy — the file belongs to that
-                // live owner. Skip the intent; never unlink a live owner.
-                let owners: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM recordings WHERE audio_path = ?1",
-                    rusqlite::params![path],
-                    |r| r.get(0),
-                )?;
-                if owners > 0 {
-                    continue;
-                }
-                // Dedup the QUEUE (one durable entry per path), but report
-                // EVERY eligible intended path in the outcome — including
-                // paths already queued by a prior purge's crash window —
-                // so the immediate cleanup attempts them and the result
-                // can never claim completion for an unfulfilled intent
-                // (Codie R-A).
-                if !queue.contains(&path) {
-                    queue.push(path.clone());
-                }
-                if !outcome.cleanup_enqueued.contains(&path) {
-                    outcome.cleanup_enqueued.push(path);
-                }
-            }
-            crate::content_sync::ContentSyncRepo::set_pending_file_removals(&tx, &queue)?;
-        }
+        // Shared by ALL four purge APIs (Stage08 C1): record cleanup intent
+        // for every purged row's CURRENT audio path IN THIS TRANSACTION,
+        // BEFORE the commit.
+        outcome.cleanup_enqueued = merge_cleanup_intent(&tx, &captured, proofs)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -1540,57 +2111,84 @@ impl RecordingsRepo {
     /// Shared body of the purge entry points. See their docs; the flag
     /// selects whether purged ids are also written to the
     /// `purged_recordings` ledger.
-    fn purge_soft_deleted_impl(
+    fn purge_soft_deleted_core(
         conn: &Connection,
         ids: &[Uuid],
         write_ledger: bool,
         cutoff: Option<&str>,
-    ) -> DbResult<Vec<Uuid>> {
+        proofs: &[crate::cleanup_intent::PreparedCleanupProof],
+    ) -> DbResult<SnapshotPurgeOutcome> {
+        use rusqlite::OptionalExtension;
         // `unchecked_transaction` because repo methods receive `&Connection`
         // (the crate's established pattern — see migrations/mod.rs). If any
         // statement fails, the transaction's Drop rolls everything back.
         let tx = conn.unchecked_transaction()?;
         let purged_at = Utc::now().to_rfc3339();
-        let mut purged = Vec::new();
+        let mut outcome = SnapshotPurgeOutcome::default();
+        // Captured bindings (path + generation + authorized finalized
+        // evidence) for the outbox merge — generation/evidence are
+        // captured BEFORE the destructive cascade deletes the
+        // audio_artifact_state row (Stage10 C2: the intent must outlive
+        // the row with its publication generation and, when FINALIZED,
+        // its authorized ciphertext evidence).
+        let mut captured: Vec<CapturedBinding> = Vec::new();
         for id in ids {
             let id_str = id.to_string();
-            // Re-index the row with its currently stored values (the exact
-            // column list `restore` re-inserts / `soft_delete` deletes), but
-            // only while it still qualifies. Both statements use the same
-            // predicate inside this transaction: a stale listing must not touch
-            // the FTS index, delete the row, or ledger an ineligible candidate.
-            tx.execute(
-                "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
-                 SELECT rowid, id, filename, transcript, soap_note, referral, letter, patient_name
-                 FROM recordings WHERE id = ?1 AND deleted_at IS NOT NULL
-                   AND (?2 IS NULL OR datetime(COALESCE(local_deleted_at, deleted_at)) < datetime(?2))
-                   AND (encryption_pending IS NULL OR encryption_pending = 0)",
-                rusqlite::params![id_str, cutoff],
-            )?;
-            // The delete trigger now finds matching indexed values, so the
-            // hard DELETE de-indexes cleanly instead of corrupting FTS.
-            let rows = tx.execute(
-                "DELETE FROM recordings WHERE id = ?1 AND deleted_at IS NOT NULL
-                   AND (?2 IS NULL OR datetime(COALESCE(local_deleted_at, deleted_at)) < datetime(?2))
-                   AND (encryption_pending IS NULL OR encryption_pending = 0)",
-                rusqlite::params![id_str, cutoff],
-            )?;
-            if rows > 0 {
-                if write_ledger {
-                    // Upsert keeps re-purges (and any replay of this batch)
-                    // idempotent while refreshing the timestamp. Same
-                    // transaction as the DELETE above — atomic by design.
-                    tx.execute(
-                        "INSERT INTO purged_recordings (id, purged_at) VALUES (?1, ?2)
-                         ON CONFLICT(id) DO UPDATE SET purged_at = excluded.purged_at",
-                        rusqlite::params![id_str, purged_at],
-                    )?;
-                }
-                purged.push(*id);
+            let eligibility = PurgeEligibility::Trashed { cutoff };
+            // Read the CURRENT audio binding, B generation, and FINALIZED
+            // evidence under the SAME eligibility predicate used for the
+            // deletion, BEFORE the row goes away (Stage08 C1/DB-02 +
+            // Stage10 C2): the committed binding — never a stale listing's
+            // path — is the cleanup authority. A row that fails the
+            // predicate here (restored, re-deleted fresh, encrypting, too
+            // young, visible) is simply not purged.
+            let (fragment, values) = eligibility.predicate(&id_str);
+            let current: Option<CurrentEligibleBinding> = tx
+                .query_row(
+                    &format!(
+                        "SELECT r.audio_path, a.generation,
+                                a.ciphertext_sha256, a.ciphertext_len, a.lifecycle
+                         FROM recordings r
+                         LEFT JOIN audio_artifact_state a ON a.recording_id = r.id
+                         WHERE {fragment}"
+                    ),
+                    rusqlite::params_from_iter(values.iter()),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((current_path, generation, ct_sha, ct_len, lifecycle)) = current else {
+                continue;
+            };
+            // Guarded re-index with currently stored values, then the hard
+            // DELETE de-indexes cleanly instead of corrupting FTS; chunks,
+            // audio-state and (optionally) the ledger commit with the row.
+            if purge_row_under_predicate(&tx, &fragment, values, write_ledger, &purged_at)? {
+                let bound_path = current_path.unwrap_or_default();
+                captured.push(CapturedBinding {
+                    id: *id,
+                    evidence: captured_evidence(lifecycle, ct_sha, ct_len),
+                    path: bound_path.clone(),
+                    generation,
+                });
+                outcome.purged.push((*id, bound_path));
             }
         }
+        // Transactional outbox, shared by all four purge APIs (Stage08
+        // C1, typed Stage10 C2): durable immutable cleanup intent for
+        // every purged row's CURRENT path+generation merges BEFORE the
+        // commit; any queue read/parse/write failure rolls the whole
+        // purge back and no artifact is ever touched.
+        outcome.cleanup_enqueued = merge_cleanup_intent(&tx, &captured, proofs)?;
         tx.commit()?;
-        Ok(purged)
+        Ok(outcome)
     }
 
     /// Total number of recordings in the table.
@@ -1938,6 +2536,74 @@ mod tests {
         let id = Uuid::new_v4();
         let result = RecordingsRepo::get_by_id(&conn, &id);
         assert!(matches!(result, Err(DbError::NotFound(_))));
+    }
+
+    // Stage02 B1a: a whole-row update must never silently rebind a
+    // managed audio binding. Path changes on rows with a PENDING or
+    // FINALIZED audio_artifact_state are refused with a typed constraint
+    // error; unchanged paths and unmanaged rows keep working.
+    #[test]
+    fn update_refuses_silent_rebind_of_managed_binding() {
+        use crate::audio_artifacts::{
+            AudioArtifactsRepo, AudioObligation, AudioPlacement, EvidenceCategory,
+        };
+        let conn = migrated_conn();
+
+        // Managed row: insert + reserve + publish → PENDING binding.
+        let mut rec = new_rec();
+        rec.audio_path = std::path::PathBuf::from("/rec/managed.enc");
+        RecordingsRepo::insert(&conn, &rec).unwrap();
+        let reservation = AudioArtifactsRepo::reserve(
+            &conn,
+            &rec.id,
+            AudioObligation::Required,
+            AudioPlacement::RequiredHere,
+            EvidenceCategory::Download,
+            None,
+        )
+        .unwrap();
+        AudioArtifactsRepo::publish_binding(
+            &conn,
+            &rec.id,
+            &rec.audio_path,
+            Some(42),
+            &reservation.generation,
+            EvidenceCategory::Download,
+            None,
+        )
+        .unwrap();
+
+        // Same path + edited transcript: allowed (metadata-only update).
+        let mut edited = RecordingsRepo::get_by_id(&conn, &rec.id).unwrap();
+        edited.transcript = Some("edited".to_string());
+        RecordingsRepo::update(&conn, &edited).expect("unchanged path must update");
+
+        // Stale in-memory copy pointing elsewhere: refused, typed.
+        let mut stale = edited.clone();
+        stale.audio_path = std::path::PathBuf::from("/rec/other-location.enc");
+        let err = RecordingsRepo::update(&conn, &stale)
+            .expect_err("silent rebind of a managed binding must be refused");
+        assert!(
+            matches!(err, DbError::Constraint(_)),
+            "expected Constraint refusal, got: {err}"
+        );
+        // The binding's path is untouched.
+        let after = RecordingsRepo::get_by_id(&conn, &rec.id).unwrap();
+        assert_eq!(
+            after.audio_path,
+            std::path::PathBuf::from("/rec/managed.enc"),
+            "refused update must not change audio_path"
+        );
+
+        // Unmanaged row (no audio_artifact_state): a path change via
+        // whole-row update stays allowed (legacy/UNKNOWN rows are not
+        // blocked — no filesystem guessing, only managed bindings).
+        let mut legacy = new_rec();
+        legacy.audio_path = std::path::PathBuf::from("/rec/legacy.wav");
+        RecordingsRepo::insert(&conn, &legacy).unwrap();
+        let mut moved = RecordingsRepo::get_by_id(&conn, &legacy.id).unwrap();
+        moved.audio_path = std::path::PathBuf::from("/rec/legacy-moved.wav");
+        RecordingsRepo::update(&conn, &moved).expect("unmanaged rows are not guarded");
     }
 
     // Regression (2026-09-04 SOAP pipeline review): producer paths must
@@ -3553,11 +4219,16 @@ mod tests {
         RecordingsRepo::insert(&conn, &good).unwrap();
         RecordingsRepo::insert(&conn, &bad).unwrap();
         // Corrupt the id on disk so row_to_summary's UUID parse fails.
+        // Stage14 E1a: identity rows are children of recordings(id), so a
+        // parent-key rewrite is now (correctly) an FK violation — drop FK
+        // enforcement for this deliberate on-disk corruption step only.
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
         conn.execute(
             "UPDATE recordings SET id = 'not-a-uuid' WHERE id = ?1",
             rusqlite::params![bad.id.to_string()],
         )
         .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
 
         let result = RecordingsRepo::query(&conn, None, None, 50, 0);
         assert!(

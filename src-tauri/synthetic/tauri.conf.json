@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FerriScribe Stage19 Synthetic",
+  "version": "0.86.0",
+  "identifier": "com.ferriscribe.synthetic.db-safety.stage19",
+  "build": { "frontendDist": "../../dist" },
+  "app": {
+    "windows": [{ "label": "main", "title": "FerriScribe · Synthetic Stage19", "width": 1200, "height": 800, "incognito": true }],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: asset: https://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost; font-src 'self' data:",
+      "capabilities": [{
+        "identifier": "stage19-synthetic",
+        "windows": ["main", "screen-region-overlay"],
+        "permissions": ["core:default", "opener:default", "dialog:default", "clipboard-manager:allow-write-text", "process:default"]
+      }]
+    }
+  },
+  "bundle": { "active": false, "icon": ["../icons/icon.png"] }
+}

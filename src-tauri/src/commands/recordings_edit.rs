@@ -233,6 +233,47 @@ fn persist_edited_field(
     field: &str,
     value: Option<&str>,
 ) -> AppResult<()> {
+    // IMMEDIATE: the transcript arm's metadata read-modify-write must
+    // serialize against concurrent metadata writers — the same discipline
+    // `persist_producer_update` uses for its patch merge. Stage15 E1b:
+    // the transaction is owned HERE (legacy wrapper); the new edit
+    // protocol composes the same in-transaction core
+    // ([`persist_edited_field_in_tx`]) inside the coordinator's
+    // caller-owned transaction, so the two paths share one production
+    // primitive — never a duplicated stronger replacement.
+    let tx = medical_db::unchecked_transaction_immediate(conn)?;
+    // E15-3 seam: the legacy wrapper stays on the LIVE clock.
+    let now = chrono::Utc::now().to_rfc3339();
+    persist_edited_field_in_tx(&tx, id, field, value, &now)?;
+    tx.commit().map_err(medical_db::DbError::from)?;
+    Ok(())
+}
+
+/// Caller-owned transaction core (Stage15 E1b, selected-e1-runtime-contract
+/// §3): the editor's column-scoped write, transcript metadata arm, LWW
+/// revision stamp and Stage14 identity advance, performed INSIDE the
+/// caller's already-open IMMEDIATE transaction. No BEGIN, no COMMIT —
+/// the caller (legacy wrapper or edit coordinator) owns the transaction
+/// so a receipt INSERT can join the same atomic commit.
+///
+/// Semantics are byte-identical to the legacy wrapper: the whitelist
+/// gate, transcript segment invalidation + fold evidence, `updated_at`
+/// bump, strict revision stamp and identity advance are the SAME code,
+/// extracted verbatim.
+///
+/// Stage15 closure E15-3 seam (FERRISCRIBE-STAGE15-CLOSE-20261112): the
+/// timestamp is a DEEP-BOUNDARY PARAMETER. Production callers pass a
+/// live `chrono::Utc::now().to_rfc3339()` value; the edit coordinator
+/// computes it from its own (default-live) clock delegate so the
+/// fixed-clock ABA oracle can freeze the persistence layer exactly. The
+/// stamp is used verbatim — never recomputed inside this function.
+pub(crate) fn persist_edited_field_in_tx(
+    tx: &Connection,
+    id: &Uuid,
+    field: &str,
+    value: Option<&str>,
+    now_rfc3339: &str,
+) -> AppResult<()> {
     // Column name comes from this closed mapping, never from the caller's
     // string (the field is whitelist-validated by the caller; this match is
     // the injection-safe second gate).
@@ -244,11 +285,6 @@ fn persist_edited_field(
             )));
         }
     };
-
-    // IMMEDIATE: the transcript arm's metadata read-modify-write must
-    // serialize against concurrent metadata writers — the same discipline
-    // `persist_producer_update` uses for its patch merge.
-    let tx = medical_db::unchecked_transaction_immediate(conn)?;
 
     let mut sets: Vec<String> = vec![format!("{column} = ?1")];
     let mut params: Vec<Box<dyn rusqlite::types::ToSql>> =
@@ -324,7 +360,8 @@ fn persist_edited_field(
 
     // Content change → row stamp moves (the changed-since delta query and
     // the wire builder's max(revision, row) rider both rely on it).
-    let now = chrono::Utc::now().to_rfc3339();
+    // E15-3 seam: the stamp comes from the deep-boundary parameter.
+    let now = now_rfc3339.to_string();
     sets.push(format!("updated_at = ?{next_idx}"));
     params.push(Box::new(now.clone()));
     next_idx += 1;
@@ -349,11 +386,93 @@ fn persist_edited_field(
     // Per-field LWW revision for content sync, stamped in the SAME
     // transaction as the write — a dropped stamp costs this edit its sync
     // priority. Field name only — no PHI.
-    if let Err(e) = medical_db::ContentSyncRepo::upsert_revision(&tx, id, field, &now, None) {
-        tracing::warn!(error = %e, field, "edit saved without a field revision stamp");
+    //
+    // Stage14 E1a (R1): STRICT. A failed revision stamp now fails the
+    // whole save — text, transcript-segment evidence, the revision itself
+    // and the local content identity all land together or all roll back.
+    // The previous warn-and-commit left committed text with no revision
+    // and no identity, silently costing the edit its LWW priority and
+    // corrupting identity-vs-content coherence.
+    medical_db::ContentSyncRepo::upsert_revision(tx, id, field, &now, None)?;
+
+    // Stage14 E1a: durable local identity for this accepted edit, in the
+    // same transaction. `field` is whitelist-validated to the six editable
+    // columns, every one of which has a ContentField mapping.
+    let content_field = medical_db::content_identity::ContentField::from_str_exact(field)
+        .ok_or_else(|| {
+            AppError::Other(format!("field '{field}' has no content identity mapping"))
+        })?;
+    medical_db::content_identity::ContentIdentityRepo::advance_in_tx(tx, id, content_field)?;
+
+    Ok(())
+}
+
+/// Logical-synopsis arm of the edit core (Stage15 E1b): the synopsis has
+/// no dedicated column — it lives at `metadata.synopsis`. This in-tx
+/// primitive reproduces the producer path's exact synopsis semantics
+/// (set as a plain string, clear by KEY REMOVAL) with the editor's
+/// strict LWW/identity discipline: metadata write, `updated_at` bump,
+/// `metadata` revision stamp and the Synopsis identity advance all land
+/// in the CALLER's open transaction, or all roll back. Sibling metadata
+/// keys are preserved (read-modify-write against the row's CURRENT
+/// metadata, never a stale snapshot).
+pub(crate) fn persist_synopsis_in_tx(
+    tx: &Connection,
+    id: &Uuid,
+    value: Option<&str>,
+    now_rfc3339: &str,
+) -> AppResult<()> {
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT metadata FROM recordings WHERE id = ?1 AND deleted_at IS NULL",
+            [&id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(medical_db::DbError::from)?;
+    let mut metadata: serde_json::Value = current
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    if !metadata.is_object() {
+        metadata = serde_json::json!({});
+    }
+    let obj = metadata.as_object_mut().expect("just made an object");
+    match value {
+        Some(text) => {
+            obj.insert(
+                "synopsis".into(),
+                serde_json::Value::String(text.to_owned()),
+            );
+        }
+        None => {
+            // Clear is KEY REMOVAL — matching the producer path's
+            // metadata_remove semantics (an explicit synopsis removal).
+            obj.remove("synopsis");
+        }
     }
 
-    tx.commit().map_err(medical_db::DbError::from)?;
+    let now = now_rfc3339.to_string();
+    let rows = tx
+        .execute(
+            "UPDATE recordings SET metadata = ?1, updated_at = ?2
+             WHERE id = ?3 AND deleted_at IS NULL",
+            rusqlite::params![metadata.to_string(), now.clone(), id.to_string()],
+        )
+        .map_err(medical_db::DbError::from)?;
+    if rows == 0 {
+        return Err(AppError::from(medical_db::DbError::NotFound(format!(
+            "recording {id}"
+        ))));
+    }
+
+    // The producer path stamps `metadata` (not a synopsis-specific
+    // revision row) for synopsis rides-metadata writes — keep that
+    // exact LWW shape.
+    medical_db::ContentSyncRepo::upsert_revision(tx, id, "metadata", &now, None)?;
+    medical_db::content_identity::ContentIdentityRepo::advance_in_tx(
+        tx,
+        id,
+        medical_db::content_identity::ContentField::Synopsis,
+    )?;
     Ok(())
 }
 
@@ -925,5 +1044,262 @@ mod tests {
             revisions.iter().any(|r| r.field == "transcript"),
             "editor save stamps the edited field's revision"
         );
+    }
+
+    /// Stage14 E1a helper: current generation for one identity field.
+    fn identity_generation(conn: &Connection, id: &uuid::Uuid, field: &str) -> i64 {
+        let snap =
+            medical_db::content_identity::ContentIdentityRepo::snapshot(conn, id).expect("snap");
+        snap.fields
+            .iter()
+            .find(|f| f.field.as_str() == field)
+            .unwrap_or_else(|| panic!("field {field} in snapshot"))
+            .generation
+    }
+
+    fn raw_metadata(conn: &Connection, id: &uuid::Uuid) -> serde_json::Value {
+        let s: String = conn
+            .query_row(
+                "SELECT metadata FROM recordings WHERE id = ?1",
+                [&id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&s).unwrap()
+    }
+
+    // ── Stage14 E1a R1: strict editor rollback ────────────────────
+    //
+    // Inject a failure ONLY in the editor's LWW revision write (a trigger
+    // on recording_field_revisions), while an ordinary text UPDATE still
+    // works — proving this is the real semantic defect, not a
+    // compile/no-table/setup RED. The candidate must REFUSE the save and
+    // restore text + metadata + revision + local identity together; a
+    // same-process retry after removing the fault must succeed with all
+    // four moving coherently.
+    #[test]
+    fn r1_revision_failure_rolls_back_text_metadata_revision_and_identity() {
+        let conn = in_memory_db();
+        let rec_id = insert_recording(&conn);
+
+        // Transcript text + stale diarization segments in metadata (the
+        // metadata arm of a transcript save: segments are cleared by key
+        // removal in the same transaction).
+        conn.execute(
+            "UPDATE recordings SET transcript = 'Original transcript.',
+                metadata = '{\"transcript_segments\":[{\"speaker\":\"A\"},{\"speaker\":null}]}'
+             WHERE id = ?1",
+            [&rec_id.to_string()],
+        )
+        .unwrap();
+
+        let pre_incarnation = {
+            let snap = medical_db::content_identity::ContentIdentityRepo::snapshot(&conn, &rec_id)
+                .unwrap();
+            snap.incarnation
+        };
+        let pre_transcript_gen = identity_generation(&conn, &rec_id, "transcript");
+
+        // Fault injection: ONLY the revision stamp fails.
+        conn.execute_batch(
+            "CREATE TRIGGER r1_fail_revision_ins BEFORE INSERT ON recording_field_revisions
+             BEGIN SELECT RAISE(ABORT, 'r1-injected'); END;
+             CREATE TRIGGER r1_fail_revision_upd BEFORE UPDATE ON recording_field_revisions
+             BEGIN SELECT RAISE(ABORT, 'r1-injected'); END;",
+        )
+        .unwrap();
+
+        // NOT a setup RED: an ordinary text UPDATE works under the fault.
+        let n = conn
+            .execute(
+                "UPDATE recordings SET soap_note = 'DirectWriteWorks' WHERE id = ?1",
+                [&rec_id.to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            n, 1,
+            "ordinary text UPDATE works while revision stamp fails"
+        );
+        conn.execute(
+            "UPDATE recordings SET soap_note = 'Original SOAP text.' WHERE id = ?1",
+            [&rec_id.to_string()],
+        )
+        .unwrap();
+
+        // The save must REFUSE — no warn-and-commit.
+        let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let outcome = save_recording_field_inner(
+            db,
+            &conn,
+            &rec_id.to_string(),
+            "transcript",
+            "Edited text that must NOT survive",
+            false,
+        );
+        assert!(outcome.is_err(), "strict rollback: the save must fail");
+
+        // Everything is restored: text, metadata, revision, identity.
+        let after = RecordingsRepo::get_by_id(&conn, &rec_id).unwrap();
+        assert_eq!(after.transcript.as_deref(), Some("Original transcript."));
+        let meta = raw_metadata(&conn, &rec_id);
+        assert!(
+            meta.get("transcript_segments").is_some(),
+            "metadata restored — segments still present: {meta}"
+        );
+        assert!(
+            meta.get("diarization_fold_evidence").is_none(),
+            "no fold-evidence stamp without a committed save"
+        );
+        let revs = medical_db::ContentSyncRepo::revisions_for(&conn, &rec_id).unwrap();
+        assert!(
+            revs.iter().all(|r| r.field != "transcript"),
+            "no revision row may leak from the refused save"
+        );
+        assert_eq!(
+            identity_generation(&conn, &rec_id, "transcript"),
+            pre_transcript_gen,
+            "identity rolled back with the text"
+        );
+        assert_eq!(
+            medical_db::content_identity::ContentIdentityRepo::snapshot(&conn, &rec_id)
+                .unwrap()
+                .incarnation,
+            pre_incarnation,
+            "incarnation is stable across a refused save"
+        );
+
+        // Same-process retry once the fault clears: all four move together.
+        conn.execute_batch("DROP TRIGGER r1_fail_revision_ins; DROP TRIGGER r1_fail_revision_upd;")
+            .unwrap();
+        let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
+        save_recording_field_inner(
+            db,
+            &conn,
+            &rec_id.to_string(),
+            "transcript",
+            "Edited transcript that survives.",
+            false,
+        )
+        .expect("retry succeeds");
+        let after = RecordingsRepo::get_by_id(&conn, &rec_id).unwrap();
+        assert_eq!(
+            after.transcript.as_deref(),
+            Some("Edited transcript that survives.")
+        );
+        let meta = raw_metadata(&conn, &rec_id);
+        assert!(
+            meta.get("transcript_segments").is_none(),
+            "segments cleared"
+        );
+        assert_eq!(
+            meta.get("diarization_fold_evidence")
+                .and_then(|v| v.as_str()),
+            Some("fold_possible"),
+            "fold evidence recorded on the committed save"
+        );
+        let revs = medical_db::ContentSyncRepo::revisions_for(&conn, &rec_id).unwrap();
+        assert!(revs.iter().any(|r| r.field == "transcript"));
+        assert_eq!(
+            identity_generation(&conn, &rec_id, "transcript"),
+            pre_transcript_gen + 1,
+            "identity advances exactly once on the committed retry"
+        );
+    }
+
+    // ── Stage14 E1a R4: runtime wrappers + producer synopsis ──────
+    //
+    // The editor save and the mobile column PUT share ONE runtime wrapper
+    // (save_recording_field_inner — see sharing_vocab_api/mobile.rs's
+    // document PUT), so this exercises BOTH families at their exact
+    // production core. The mobile synopsis PUT (persist_synopsis) routes
+    // every DB effect through RecordingsRepo::persist_producer_update with
+    // the exact patch shapes asserted here (synopsis set as a metadata
+    // string, clear as removal); an unrelated sibling metadata patch must
+    // NOT advance the synopsis identity.
+    #[test]
+    fn r4_runtime_wrapper_and_producer_synopsis_participate() {
+        let conn = in_memory_db();
+        let rec_id = insert_recording(&conn);
+        let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
+
+        // Editor/mobile column PUT via the runtime wrapper.
+        save_recording_field_inner(
+            db,
+            &conn,
+            &rec_id.to_string(),
+            "soap_note",
+            "Edited via the runtime wrapper.",
+            false,
+        )
+        .expect("wrapper save");
+        assert_eq!(identity_generation(&conn, &rec_id, "soap_note"), 1);
+        assert_eq!(
+            identity_generation(&conn, &rec_id, "chat"),
+            0,
+            "sibling untouched"
+        );
+
+        // Empty value → NULL clear is an accepted mutation too.
+        let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
+        save_recording_field_inner(db, &conn, &rec_id.to_string(), "soap_note", "", false)
+            .expect("clear save");
+        assert_eq!(
+            RecordingsRepo::get_by_id(&conn, &rec_id).unwrap().soap_note,
+            None,
+            "empty→NULL behavior preserved"
+        );
+        assert_eq!(identity_generation(&conn, &rec_id, "soap_note"), 2);
+
+        // Mobile synopsis PUT (persist_synopsis): set via producer patch.
+        RecordingsRepo::persist_producer_update(
+            &conn,
+            &rec_id,
+            &medical_db::recordings::ProducerPersist {
+                metadata_patch: vec![("synopsis".into(), serde_json::json!("A synopsis."))],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(identity_generation(&conn, &rec_id, "synopsis"), 1);
+        assert_eq!(
+            raw_metadata(&conn, &rec_id)
+                .get("synopsis")
+                .and_then(|v| v.as_str()),
+            Some("A synopsis.")
+        );
+
+        // Mobile synopsis clear: metadata_remove naming synopsis advances.
+        RecordingsRepo::persist_producer_update(
+            &conn,
+            &rec_id,
+            &medical_db::recordings::ProducerPersist {
+                metadata_remove: vec!["synopsis".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(identity_generation(&conn, &rec_id, "synopsis"), 2);
+        assert!(raw_metadata(&conn, &rec_id).get("synopsis").is_none());
+
+        // Unrelated sibling metadata (generation_stats) must NOT stamp
+        // the synopsis identity.
+        RecordingsRepo::persist_producer_update(
+            &conn,
+            &rec_id,
+            &medical_db::recordings::ProducerPersist {
+                metadata_patch: vec![(
+                    "generation_stats".into(),
+                    serde_json::json!({"soap": {"chars": 32}}),
+                )],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            identity_generation(&conn, &rec_id, "synopsis"),
+            2,
+            "unrelated metadata is identity-neutral"
+        );
+        assert_eq!(identity_generation(&conn, &rec_id, "transcript"), 0);
     }
 }

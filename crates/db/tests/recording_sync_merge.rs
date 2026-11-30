@@ -57,6 +57,7 @@ fn remote_for(id: Uuid, fields: HashMap<String, SyncFieldValue>) -> SyncRecordin
         file_size_bytes: None,
         stt_provider: None,
         ai_provider: None,
+        audio: None,
         fields,
     }
 }
@@ -250,6 +251,7 @@ fn merge_deletion_propagates() {
         file_size_bytes: None,
         stt_provider: None,
         ai_provider: None,
+        audio: None,
         fields: HashMap::new(),
     };
 
@@ -363,6 +365,7 @@ fn merge_both_deleted_reconciliation_is_fts_safe() {
         file_size_bytes: None,
         stt_provider: None,
         ai_provider: None,
+        audio: None,
         fields: HashMap::new(),
     };
     assert!(

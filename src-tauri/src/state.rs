@@ -14,6 +14,7 @@ use medical_ai_providers::omlx::OmlxProvider;
 
 use medical_core::types::RemoteEndpoint;
 use medical_core::types::settings::AppConfig;
+use medical_db::family_transition::TransitionSecretStore;
 
 use medical_agents::orchestrator::AgentOrchestrator;
 use medical_agents::tools::ToolRegistry;
@@ -299,6 +300,14 @@ pub struct AppState {
     /// SQLite database (optionally SQLCipher-encrypted). Shared across all
     /// commands and background tasks.
     pub db: Arc<Database>,
+    /// Exclusive data-directory ownership lease (A/DB07, DB-safety plan
+    /// 2026-11-05). Acquired by `run()` BEFORE this struct was built —
+    /// before keychain lookup/creation, migration, or any sweep — and held
+    /// for the whole process lifetime; dropped (released) only when the
+    /// app state itself goes away. `pub(crate)` only so test-helper struct
+    /// literals can satisfy it via [`state::test_data_dir_lease`];
+    /// production construction goes through `AppState::initialize`.
+    pub(crate) _data_dir_ownership: medical_db::ownership::DataDirLease,
     /// OS-keychain-backed API key store. Used for STT remote API keys and
     /// other secrets that shouldn't live in the settings JSON.
     pub keys: Arc<KeyStorage>,
@@ -315,6 +324,14 @@ pub struct AppState {
     /// relaunch. `None` when nothing is pending. Content is never logged
     /// (PHI) — only lengths.
     pub pending_edit: Arc<Mutex<Option<PendingEdit>>>,
+    /// Backend edit-protocol coordinator (Stage15 E1b): sessions bound
+    /// to the live app epoch + actual webview identity, the keyed
+    /// immutable operation registry, per-target admission ordering and
+    /// the cancellation-safe owned save/flush workers. The legacy
+    /// `pending_edit` slot above keeps its exact semantics until the
+    /// Stage16 frontend migration — the new protocol does not yet
+    /// claim the old callers are protected.
+    pub edit_coordinator: Arc<crate::edit_coordinator::EditCoordinator>,
     /// Registry of AI providers (Ollama, LM Studio). Commands resolve the
     /// active provider by name from this registry.
     pub ai_providers: Arc<Mutex<ProviderRegistry>>,
@@ -756,7 +773,200 @@ pub fn init_stt_providers_with_config(
     }
 }
 
+/// The canonical FerriScribe data directory.
+///
+/// Single source of truth shared by `AppState::initialize`, the startup
+/// ownership lease in `lib.rs::run`, and tests. Any data-directory-scoped
+/// operation must derive its path from here.
+/// Stage12 D2: adapter wrapping the OS keychain as a TransitionSecretStore.
+/// Used by `resolve_db_key` and the migration/recovery flow; routes through
+/// medical_security's global provider seam, which refuses key access outside
+/// a recognized test context (the same test sentinel discipline).
+pub(crate) struct KeychainSecretStore;
+
+impl TransitionSecretStore for KeychainSecretStore {
+    fn secret_get(&self, account: &str) -> Result<Option<[u8; 32]>, String> {
+        medical_security::keychain::get_secret(account).map_err(|e| format!("keychain get: {e}"))
+    }
+    fn secret_set(&self, account: &str, key: [u8; 32]) -> Result<(), String> {
+        medical_security::keychain::set_secret(account, key)
+            .map_err(|e| format!("keychain set: {e}"))
+    }
+    fn secret_delete(&self, account: &str) -> Result<(), String> {
+        medical_security::keychain::delete_secret(account)
+            .map_err(|e| format!("keychain delete: {e}"))
+    }
+}
+
+pub(crate) const PRIMARY_ACCOUNT: &str = medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT;
+
+pub fn canonical_data_dir() -> PathBuf {
+    #[cfg(feature = "synthetic-native")]
+    {
+        rust_medical_assistant_lib::synthetic_native::launch::data_dir()
+    }
+    #[cfg(not(feature = "synthetic-native"))]
+    {
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("rust-medical-assistant")
+    }
+}
+
+/// Decide the database key for startup from the on-disk state and the
+/// keychain lookup result (A/DB03, DB-safety plan 2026-11-05).
+///
+/// Extracted verbatim from `AppState::initialize` so the decision table —
+/// including the fresh-install fail-closed rule — is unit-testable under a
+/// synthetic keychain provider without touching the OS keychain or the
+/// real data directory.
+///
+/// Arms:
+/// - encrypted DB + key                          → `Ok(Some(key))`
+/// - encrypted DB, key missing/unreadable        → `Err(DatabaseRecoveryNeeded)`
+/// - plaintext DB + no key (legacy first-run)    → create key + encrypt migration
+/// - plaintext DB + key present (ambiguous)      → `Err(EncryptionUnavailable)`
+/// - plaintext DB, keychain access failed        → `Err(EncryptionUnavailable)`
+/// - no DB (fresh install) + keychain failure    → `Err(EncryptionUnavailable)` —
+///   a fresh install must not boot into a plaintext clinical store
+pub(crate) fn resolve_db_key(
+    db_path: &std::path::Path,
+    keychain_lookup: Result<Option<[u8; 32]>, medical_security::keychain::KeychainError>,
+    ownership_proof: &medical_db::ownership::DataDirLease,
+) -> Result<Option<[u8; 32]>, InitError> {
+    let plaintext_on_disk = medical_db::encryption::is_plaintext_db(db_path).unwrap_or(false);
+
+    let db_key: Option<[u8; 32]> = match (plaintext_on_disk, &keychain_lookup, db_path.exists()) {
+        // Encrypted DB exists, key found → normal start.
+        (false, Ok(Some(key)), true) => Some(*key),
+
+        // Encrypted DB exists but no key → attempt transition
+        // reconciliation first (Stage12 D2: crash mid-migration, key lost
+        // after install — the operation's protected reference may still
+        // hold the candidate key that opens this DB).
+        (false, Ok(None), true) => {
+            let secrets = KeychainSecretStore;
+            let recovered = medical_db::encryption::reconcile_pending_migration(
+                db_path,
+                &secrets,
+                PRIMARY_ACCOUNT,
+            );
+            if let Some(key) = recovered {
+                Some(key)
+            } else {
+                return Err(InitError::DatabaseRecoveryNeeded {
+                    reason: "encrypted database exists but no keychain entry was found; no reconcilable pending transition operation was found".into(),
+                });
+            }
+        }
+
+        // Encrypted DB exists, keychain access failed → recovery (user must intervene).
+        (false, Err(e), true) => {
+            return Err(InitError::DatabaseRecoveryNeeded {
+                reason: format!("keychain access failed: {e}"),
+            });
+        }
+
+        // Plaintext DB, no key yet → first-time encryption migration.
+        (true, Ok(None), _) => {
+            let secrets = KeychainSecretStore;
+            match medical_db::encryption::migrate_plaintext_to_encrypted(
+                db_path,
+                ownership_proof,
+                &secrets,
+                PRIMARY_ACCOUNT,
+            ) {
+                Ok(outcome) => {
+                    tracing::info!("Database encrypted on first launch (D2)");
+                    Some(outcome.db_key)
+                }
+                Err(e) => {
+                    // Migration failed with existing patient data — do NOT
+                    // silently fall back to plaintext. Surface the error so
+                    // the clinician can resolve it (free disk space, fix
+                    // permissions) rather than using an unencrypted DB.
+                    tracing::error!(error = %e, "DB encryption migration failed");
+                    return Err(InitError::EncryptionUnavailable {
+                        reason: format!(
+                            "could not encrypt the existing database: {e}. \
+                             The database contains patient data and must be encrypted \
+                             before FerriScribe can open it."
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Plaintext DB exists but a key is also present (user replaced the file?).
+        // This is ambiguous and potentially unsafe — surface it rather than
+        // silently opening plaintext.
+        (true, Ok(Some(_)), _) => {
+            tracing::error!(
+                "Plaintext DB found but a keychain key exists; refusing to open plaintext"
+            );
+            return Err(InitError::EncryptionUnavailable {
+                reason: "an unencrypted database was found alongside an existing encryption key. \
+                         This may indicate the database was replaced. Contact support before \
+                         proceeding — FerriScribe will not open patient data unencrypted."
+                    .into(),
+            });
+        }
+
+        // Plaintext DB but keychain access failed: existing patient data,
+        // can't encrypt — surface the error.
+        (true, Err(e), _) => {
+            tracing::error!(error = %e, "Keychain access failed while plaintext DB exists");
+            return Err(InitError::EncryptionUnavailable {
+                reason: format!(
+                    "could not access the OS keychain while an unencrypted database exists: {e}. \
+                     Grant keychain access so the database can be encrypted."
+                ),
+            });
+        }
+
+        // No DB at all (fresh install): generate key, store it; a fresh
+        // encrypted DB will be created. If the keychain is unavailable on
+        // a fresh install, the app FAILS CLOSED via the existing
+        // `EncryptionUnavailable` recovery-UI path: booting a plaintext
+        // clinical store "just this once" (the previous behavior) creates
+        // patient data that later needs a risky plaintext→encrypted
+        // migration and contradicts the no-plaintext-persistence safety
+        // contract. Once keychain access is granted, the next launch
+        // creates the store encrypted directly.
+        (_, _, false) => match medical_security::keychain::get_or_create_db_key() {
+            Ok(key) => Some(key),
+            Err(e) => {
+                tracing::error!(error = %e, "Fresh install: keychain unavailable; refusing to create an unencrypted clinical database");
+                return Err(InitError::EncryptionUnavailable {
+                    reason: format!(
+                        "could not store the database key in the OS keychain: {e}. \
+                         Grant FerriScribe keychain access so the database can be created \
+                         encrypted. FerriScribe will not create an unencrypted clinical database."
+                    ),
+                });
+            }
+        },
+    };
+
+    Ok(db_key)
+}
+
 impl AppState {
+    /// Test-only: a throwaway data-directory lease for `AppState` struct
+    /// literals in test helpers (A/DB07 made the ownership field
+    /// mandatory). Each call gets its own unique directory under the
+    /// test-runner's TMPDIR, so helper states never contend with each
+    /// other or with a real data directory.
+    #[cfg(test)]
+    pub(crate) fn test_data_dir_lease() -> medical_db::ownership::DataDirLease {
+        let dir = tempfile::tempdir().expect("tempdir for test lease").keep();
+        medical_db::ownership::try_acquire_exclusive(
+            &dir,
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("acquire throwaway test lease")
+    }
+
     /// Bootstrap all subsystems and return a ready-to-use `AppState`.
     ///
     /// Called once during app startup from `lib.rs::run()`. Opens the
@@ -771,10 +981,16 @@ impl AppState {
     ///   recovery mode without managing `AppState`.
     /// - `InitError::Other` -- any other fatal error (DB corruption, I/O
     ///   failure). The caller panics so the process exits with a clear message.
-    pub fn initialize() -> Result<Self, InitError> {
-        let data_dir = dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("rust-medical-assistant");
+    ///
+    /// # Ownership precondition (A/DB07)
+    ///
+    /// The caller MUST already hold the exclusive data-directory lease
+    /// (`medical_db::ownership::try_acquire_exclusive` with
+    /// `LeaseMode::AppOwner`); it is passed in and stored for the process
+    /// lifetime. Taking it here would be too late for `run()`'s
+    /// second-instance exclusion decision.
+    pub fn initialize(ownership: medical_db::ownership::DataDirLease) -> Result<Self, InitError> {
+        let data_dir = canonical_data_dir();
         std::fs::create_dir_all(&data_dir)?;
 
         let http_client = Arc::new(
@@ -791,108 +1007,10 @@ impl AppState {
         let db_path = data_dir.join("medical.db");
 
         // ── Database encryption setup ────────────────────────────────────
-        // Look up the existing keychain entry (if any) and detect whether
-        // the DB on disk is plaintext or encrypted.
+        // Look up the existing keychain entry (if any), then let the
+        // (unit-tested) decision table in `resolve_db_key` pick the arm.
         let keychain_lookup = medical_security::keychain::get_db_key();
-        let plaintext_on_disk = medical_db::encryption::is_plaintext_db(&db_path).unwrap_or(false);
-
-        let db_key: Option<[u8; 32]> = match (plaintext_on_disk, &keychain_lookup, db_path.exists())
-        {
-            // Encrypted DB exists, key found → normal start.
-            (false, Ok(Some(key)), true) => Some(*key),
-
-            // Encrypted DB exists but no key → recovery needed.
-            (false, Ok(None), true) => {
-                return Err(InitError::DatabaseRecoveryNeeded {
-                    reason: "encrypted database exists but no keychain entry was found".into(),
-                });
-            }
-
-            // Encrypted DB exists, keychain access failed → recovery (user must intervene).
-            (false, Err(e), true) => {
-                return Err(InitError::DatabaseRecoveryNeeded {
-                    reason: format!("keychain access failed: {e}"),
-                });
-            }
-
-            // Plaintext DB, no key yet → first-time encryption migration.
-            (true, Ok(None), _) => match medical_security::keychain::get_or_create_db_key() {
-                Ok(key) => {
-                    match medical_db::encryption::migrate_plaintext_to_encrypted(&db_path, &key) {
-                        Ok(_) => {
-                            tracing::info!("Database encrypted on first launch");
-                            Some(key)
-                        }
-                        Err(e) => {
-                            // Migration failed with existing patient data — do NOT
-                            // silently fall back to plaintext. Surface the error so
-                            // the clinician can resolve it (free disk space, fix
-                            // permissions) rather than using an unencrypted DB.
-                            tracing::error!(error = %e, "DB encryption migration failed");
-                            return Err(InitError::EncryptionUnavailable {
-                                reason: format!(
-                                    "could not encrypt the existing database: {e}. \
-                                     The database contains patient data and must be encrypted \
-                                     before FerriScribe can open it."
-                                ),
-                            });
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Keychain inaccessible with existing patient data — do NOT
-                    // silently fall back to plaintext.
-                    tracing::error!(error = %e, "Could not access OS keychain for DB key");
-                    return Err(InitError::EncryptionUnavailable {
-                        reason: format!(
-                            "could not access the OS keychain to store the database key: {e}. \
-                             Grant FerriScribe keychain access so the database can be encrypted."
-                        ),
-                    });
-                }
-            },
-
-            // Plaintext DB exists but a key is also present (user replaced the file?).
-            // This is ambiguous and potentially unsafe — surface it rather than
-            // silently opening plaintext.
-            (true, Ok(Some(_)), _) => {
-                tracing::error!(
-                    "Plaintext DB found but a keychain key exists; refusing to open plaintext"
-                );
-                return Err(InitError::EncryptionUnavailable {
-                    reason:
-                        "an unencrypted database was found alongside an existing encryption key. \
-                             This may indicate the database was replaced. Contact support before \
-                             proceeding — FerriScribe will not open patient data unencrypted."
-                            .into(),
-                });
-            }
-
-            // Plaintext DB but keychain access failed: existing patient data,
-            // can't encrypt — surface the error.
-            (true, Err(e), _) => {
-                tracing::error!(error = %e, "Keychain access failed while plaintext DB exists");
-                return Err(InitError::EncryptionUnavailable {
-                    reason: format!(
-                        "could not access the OS keychain while an unencrypted database exists: {e}. \
-                         Grant keychain access so the database can be encrypted."
-                    ),
-                });
-            }
-
-            // No DB at all (fresh install): generate key, store it; a fresh
-            // encrypted DB will be created. If the keychain is unavailable on
-            // a truly fresh install (no patient data yet), it's acceptable to
-            // proceed plaintext — there's nothing sensitive to protect. We
-            // retry encryption on the next launch once the keychain is fixed.
-            (_, _, false) => match medical_security::keychain::get_or_create_db_key() {
-                Ok(key) => Some(key),
-                Err(e) => {
-                    tracing::warn!(error = %e, "Fresh install: could not store DB key in keychain; using plaintext (no patient data yet)");
-                    None
-                }
-            },
-        };
+        let db_key = resolve_db_key(&db_path, keychain_lookup, &ownership)?;
 
         let db = Database::open(&db_path, db_key)?;
         let db = Arc::new(db);
@@ -903,20 +1021,20 @@ impl AppState {
         // retention/tombstone sweeper live in `sweeps.rs`, extracted from
         // here so they are unit-testable against an in-memory DB.
         crate::sweeps::fail_stuck_processing_sweep(&db);
-        crate::sweeps::encryption_pending_sweep(&db);
+        crate::sweeps::encryption_pending_sweep(&db, &data_dir);
         {
             let conn = db.conn();
             if let Ok(conn) = conn {
-                crate::sweeps::pending_file_removals_sweep(&conn);
+                crate::sweeps::pending_file_removals_sweep(&conn, &data_dir);
             }
         }
         if let Ok(dir) = crate::commands::resolve_recordings_dir(&db, &data_dir) {
-            crate::sweeps::orphaned_wav_sweep(&db, &dir);
-            crate::sweeps::orphaned_enc_sweep(&db, &dir);
+            crate::sweeps::orphaned_wav_sweep(&db, &dir, &data_dir);
+            crate::sweeps::orphaned_enc_sweep(&db, &dir, &data_dir);
         }
         crate::sweeps::translation_wav_sweep(&data_dir.join("translation"));
         crate::sweeps::capture_tmp_sweep(&data_dir);
-        crate::sweeps::spawn_retention_sweeper(Arc::clone(&db));
+        crate::sweeps::spawn_retention_sweeper(Arc::clone(&db), data_dir.clone());
 
         let config_dir = data_dir.join("config");
         let keys = KeyStorage::open(&config_dir)?;
@@ -1021,12 +1139,18 @@ impl AppState {
         let tool_registry = ToolRegistry::with_defaults();
         let orchestrator = AgentOrchestrator::new(tool_registry);
 
+        let edit_coordinator = Arc::new(crate::edit_coordinator::EditCoordinator::new(Arc::clone(
+            &db,
+        )));
+
         Ok(Self {
             db,
+            _data_dir_ownership: ownership,
             keys: Arc::new(keys),
             data_dir,
             recording_active: Arc::new(Mutex::new(false)),
             pending_edit: Arc::new(Mutex::new(None)),
+            edit_coordinator,
             ai_providers: Arc::new(Mutex::new(ai_handles.registry)),
             stt_providers: Arc::new(Mutex::new(stt_handles.provider)),
             orchestrator: Arc::new(orchestrator),
@@ -1059,6 +1183,317 @@ impl AppState {
 mod tests {
     use super::*;
     use medical_core::types::settings::AppConfig;
+
+    // ── A/DB03 (DB-safety plan 2026-11-05): fresh-install fail-closed and
+    // preserved startup paths, exercised through the real decision table
+    // (`resolve_db_key`) under synthetic keychain providers. Every test
+    // holds medical-security's cross-crate serialization lock for its whole
+    // body so global provider installs can't race other tests in this
+    // binary. No OS keychain access is possible: the sentinel provider
+    // panics if a bracket is missed.
+
+    /// Keychain provider that denies every access (simulates the user
+    /// refusing the keychain prompt / a locked keychain).
+    struct DenyAllProvider;
+
+    impl medical_security::keychain::SecretProvider for DenyAllProvider {
+        fn get_secret(
+            &self,
+            account: &str,
+        ) -> medical_security::keychain::KeychainResult<Option<[u8; 32]>> {
+            Err(medical_security::keychain::KeychainError::Access(format!(
+                "denied: {account}"
+            )))
+        }
+        fn set_secret(
+            &self,
+            account: &str,
+            _key: [u8; 32],
+        ) -> medical_security::keychain::KeychainResult<()> {
+            Err(medical_security::keychain::KeychainError::Access(format!(
+                "denied: {account}"
+            )))
+        }
+        fn delete_secret(&self, account: &str) -> medical_security::keychain::KeychainResult<()> {
+            Err(medical_security::keychain::KeychainError::Access(format!(
+                "denied: {account}"
+            )))
+        }
+    }
+
+    #[test]
+    fn fresh_install_denied_key_fails_closed() {
+        let _guard = medical_security::keychain::serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("medical.db");
+        // D1/Q2: resolve_db_key requires the caller's exclusive data-dir
+        // proof — tests acquire an AppOwner lease on the temp dir exactly
+        // like production startup admission.
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            dir.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("test AppOwner lease");
+
+        let result = medical_security::keychain::with_test_provider(DenyAllProvider, || {
+            let lookup = medical_security::keychain::get_db_key();
+            resolve_db_key(&db_path, lookup, &lease)
+        });
+
+        match result {
+            Err(InitError::EncryptionUnavailable { .. }) => {}
+            other => panic!(
+                "fresh install with a denied keychain must fail closed via \
+                 EncryptionUnavailable, got: {other:?}"
+            ),
+        }
+        assert!(
+            !db_path.exists(),
+            "no database file may be created while encryption is unavailable"
+        );
+    }
+
+    #[test]
+    fn fresh_install_healthy_keychain_creates_encrypted_store() {
+        let _guard = medical_security::keychain::serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("medical.db");
+        // D1/Q2: resolve_db_key requires the caller's exclusive data-dir
+        // proof — tests acquire an AppOwner lease on the temp dir exactly
+        // like production startup admission.
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            dir.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("test AppOwner lease");
+
+        let key = medical_security::keychain::with_test_provider(
+            medical_security::keychain::TestProvider::empty(),
+            || {
+                let lookup = medical_security::keychain::get_db_key();
+                resolve_db_key(&db_path, lookup, &lease).expect("healthy fresh install")
+            },
+        );
+        let key = key.expect("a key must be created");
+        let db = Database::open(&db_path, Some(key)).expect("open fresh encrypted store");
+        drop(db);
+        assert!(
+            !medical_db::encryption::is_plaintext_db(&db_path).unwrap(),
+            "the fresh clinical store must be encrypted on disk"
+        );
+    }
+
+    #[test]
+    fn keychain_recovery_after_refusal_never_leaves_plaintext_store() {
+        let _guard = medical_security::keychain::serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("medical.db");
+        // D1/Q2: resolve_db_key requires the caller's exclusive data-dir
+        // proof — tests acquire an AppOwner lease on the temp dir exactly
+        // like production startup admission.
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            dir.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("test AppOwner lease");
+
+        // First launch: denied → refusal, nothing created.
+        let first = medical_security::keychain::with_test_provider(DenyAllProvider, || {
+            let lookup = medical_security::keychain::get_db_key();
+            resolve_db_key(&db_path, lookup, &lease)
+        });
+        assert!(matches!(
+            first,
+            Err(InitError::EncryptionUnavailable { .. })
+        ));
+        assert!(!db_path.exists(), "refusal must not leave any store behind");
+
+        // Next launch with keychain access: encrypted startup succeeds
+        // directly, with no transient plaintext store ever created.
+        let key = medical_security::keychain::with_test_provider(
+            medical_security::keychain::TestProvider::empty(),
+            || {
+                let lookup = medical_security::keychain::get_db_key();
+                resolve_db_key(&db_path, lookup, &lease).expect("startup after keychain recovery")
+            },
+        );
+        let key = key.expect("encrypted startup must produce a key");
+        let db = Database::open(&db_path, Some(key)).expect("open encrypted store");
+        drop(db);
+        assert!(!medical_db::encryption::is_plaintext_db(&db_path).unwrap());
+    }
+
+    #[test]
+    fn legacy_plaintext_recovery_path_preserved() {
+        let _guard = medical_security::keychain::serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("medical.db");
+        // D1/Q2: resolve_db_key requires the caller's exclusive data-dir
+        // proof — tests acquire an AppOwner lease on the temp dir exactly
+        // like production startup admission.
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            dir.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("test AppOwner lease");
+
+        // Legacy store from an older release: plaintext with patient data.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+        assert!(medical_db::encryption::is_plaintext_db(&db_path).unwrap());
+
+        let key = medical_security::keychain::with_test_provider(
+            medical_security::keychain::TestProvider::empty(),
+            || {
+                let lookup = medical_security::keychain::get_db_key();
+                resolve_db_key(&db_path, lookup, &lease)
+                    .expect("legacy plaintext first-run must migrate, not fail")
+            },
+        );
+        let key = key.expect("legacy first-run must create a key");
+
+        assert!(
+            !medical_db::encryption::is_plaintext_db(&db_path).unwrap(),
+            "legacy plaintext store must be encrypted by the first-run migration"
+        );
+        let enc = rusqlite::Connection::open(&db_path).unwrap();
+        medical_db::encryption::apply_pragma_key(&enc, &key).unwrap();
+        let n: i64 = enc
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "legacy data must survive the encryption migration");
+    }
+
+    #[test]
+    fn healthy_encrypted_startup_preserved() {
+        let _guard = medical_security::keychain::serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("medical.db");
+        // D1/Q2: resolve_db_key requires the caller's exclusive data-dir
+        // proof — tests acquire an AppOwner lease on the temp dir exactly
+        // like production startup admission.
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            dir.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("test AppOwner lease");
+        let key = [0xA7u8; 32];
+
+        drop(Database::open(&db_path, Some(key)).expect("create encrypted fixture"));
+
+        let resolved = medical_security::keychain::with_test_provider(
+            medical_security::keychain::TestProvider::fixed_db_key(key),
+            || {
+                let lookup = medical_security::keychain::get_db_key();
+                resolve_db_key(&db_path, lookup, &lease)
+            },
+        );
+        assert_eq!(resolved.expect("healthy encrypted startup"), Some(key));
+    }
+
+    #[test]
+    fn encrypted_store_missing_key_demands_recovery() {
+        let _guard = medical_security::keychain::serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("medical.db");
+        // D1/Q2: resolve_db_key requires the caller's exclusive data-dir
+        // proof — tests acquire an AppOwner lease on the temp dir exactly
+        // like production startup admission.
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            dir.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("test AppOwner lease");
+        let key = [0xA9u8; 32];
+
+        drop(Database::open(&db_path, Some(key)).expect("create encrypted fixture"));
+
+        let resolved = medical_security::keychain::with_test_provider(
+            medical_security::keychain::TestProvider::empty(),
+            || {
+                let lookup = medical_security::keychain::get_db_key();
+                resolve_db_key(&db_path, lookup, &lease)
+            },
+        );
+        match resolved {
+            Err(InitError::DatabaseRecoveryNeeded { .. }) => {}
+            other => panic!("missing key with encrypted DB must demand recovery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn two_simultaneous_first_launch_actors_exactly_one_initializes() {
+        let _guard = medical_security::keychain::serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("medical.db");
+
+        // Both actors share the synthetic keychain (the global test
+        // provider) and race a genuine first launch: lease admission →
+        // keychain → key decision → store creation. This is the
+        // production admission order from `run()`, exercised without
+        // launching the app.
+        let results = medical_security::keychain::with_test_provider(
+            medical_security::keychain::TestProvider::empty(),
+            || {
+                let actor = |db_path: &std::path::Path| -> Result<(), String> {
+                    // Production admission: the exclusive data-dir lease
+                    // comes FIRST (A/DB07).
+                    let lease = medical_db::ownership::try_acquire_exclusive(
+                        db_path.parent().unwrap(),
+                        medical_db::ownership::LeaseMode::AppOwner,
+                    )
+                    .map_err(|e| format!("ownership: {e}"))?;
+                    let lookup = medical_security::keychain::get_db_key();
+                    let key = super::resolve_db_key(db_path, lookup, &lease)
+                        .map_err(|e| format!("resolve: {e}"))?
+                        .ok_or("no key")?;
+                    let db =
+                        Database::open(db_path, Some(key)).map_err(|e| format!("open: {e}"))?;
+                    drop(db);
+                    drop(lease);
+                    Ok(())
+                };
+
+                let a = std::thread::spawn({
+                    let p = db_path.clone();
+                    move || actor(&p)
+                });
+                let b = std::thread::spawn({
+                    let p = db_path.clone();
+                    move || actor(&p)
+                });
+                (a.join().expect("actor A"), b.join().expect("actor B"))
+            },
+        );
+
+        let successes = [&results.0, &results.1]
+            .iter()
+            .filter(|r| r.is_ok())
+            .count();
+        let refused = [&results.0, &results.1]
+            .iter()
+            .filter(|r| matches!(r, Err(e) if e.starts_with("ownership:")))
+            .count();
+        assert_eq!(
+            successes, 1,
+            "exactly one first-launch actor may initialize the store: {results:?}"
+        );
+        assert_eq!(
+            refused, 1,
+            "the other actor must be refused at ownership admission: {results:?}"
+        );
+        assert!(
+            !medical_db::encryption::is_plaintext_db(&db_path).unwrap(),
+            "the created store must be encrypted"
+        );
+        // Exactly one key was created: the shared provider holds a single
+        // db-key entry (a second get_or_create would still return the
+        // same value, but the refusal proves the second actor never
+        // reached keychain writes at all).
+    }
 
     #[test]
     fn init_ai_providers_uses_configured_ollama_host() {
