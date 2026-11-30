@@ -201,6 +201,9 @@ pub struct SharingService {
     /// `SharingStatus::pairing_ok` — previously a plain mirror of `running`
     /// that reported a dead pairing server as healthy.
     pairing_alive: Arc<std::sync::atomic::AtomicBool>,
+    // Unit fixtures retain the original sockets; clones go to the real servers.
+    #[cfg(test)]
+    test_listeners: HashMap<u16, std::net::TcpListener>,
 }
 
 /// One upstream's start-gate outcome: the pre-bound proxy listener, whether
@@ -214,29 +217,59 @@ struct GateOutcome {
     backend: String,
 }
 
-/// Pre-bind an OPTIONAL provider's proxy port (LM Studio, oMLX). Unlike the
-/// core proxies, a busy port is not fatal to Start sharing — the office
-/// server can still serve the other providers, and the ReadinessWatcher
-/// retries this bind on later passes once the port frees up.
-async fn bind_optional_listener(
-    port: u16,
-    provider_label: &str,
-) -> Option<tokio::net::TcpListener> {
-    match bind_proxy_listener(port).await {
-        Ok(l) => Some(l),
-        Err(e) => {
-            tracing::warn!(
-                port,
-                provider = provider_label,
-                error = %e,
-                "sharing: optional proxy port busy; skipping (ReadinessWatcher retries later)"
-            );
-            None
+impl SharingService {
+    /// Pre-bind an OPTIONAL provider's proxy port (LM Studio, oMLX). Unlike the
+    /// core proxies, a busy port is not fatal to Start sharing — the office
+    /// server can still serve the other providers, and the ReadinessWatcher
+    /// retries this bind on later passes once the port frees up.
+    async fn bind_optional_listener(
+        &self,
+        port: u16,
+        provider_label: &str,
+    ) -> Option<tokio::net::TcpListener> {
+        match self.bind_listener(port).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::warn!(
+                    port,
+                    provider = provider_label,
+                    error = %e,
+                    "sharing: optional proxy port busy; skipping (ReadinessWatcher retries later)"
+                );
+                None
+            }
         }
     }
-}
 
-impl SharingService {
+    async fn bind_listener(&self, port: u16) -> crate::Result<tokio::net::TcpListener> {
+        #[cfg(test)]
+        if let Some(listener) = self.test_listener(port)? {
+            return Ok(listener);
+        }
+        bind_proxy_listener(port).await
+    }
+
+    #[cfg(test)]
+    fn test_listener(&self, port: u16) -> crate::Result<Option<tokio::net::TcpListener>> {
+        self.test_listeners
+            .get(&port)
+            .map(|listener| {
+                listener
+                    .try_clone()
+                    .and_then(tokio::net::TcpListener::from_std)
+                    .map_err(|e| SharingError::AuthProxy(format!("fixture listener {port}: {e}")))
+            })
+            .transpose()
+    }
+
+    async fn spawn_proxy(&self, config: ProxyConfig) -> crate::Result<tokio::task::JoinHandle<()>> {
+        #[cfg(test)]
+        if let Some(listener) = self.test_listener(config.listen_port)? {
+            return spawn_auth_proxy_on_listener(listener, config, self.store.clone()).await;
+        }
+        spawn_auth_proxy(config, self.store.clone()).await
+    }
+
     /// Create a new sharing service from the given config.
     ///
     /// Opens (or creates) the token store database on disk. Does not start
@@ -318,6 +351,8 @@ impl SharingService {
             info: Arc::new(tokio::sync::RwLock::new(info)),
             readiness_tx,
             pairing_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            test_listeners: HashMap::new(),
         })
     }
 
@@ -400,17 +435,17 @@ impl SharingService {
         //    instead: a busy port is logged and skipped, and the
         //    ReadinessWatcher retries the bind on later passes once the port
         //    frees up.
-        let ollama_listener = bind_proxy_listener(self.config.ollama_proxy_port).await?;
-        let whisper_listener = bind_proxy_listener(self.config.whisper_proxy_port).await?;
+        let ollama_listener = self.bind_listener(self.config.ollama_proxy_port).await?;
+        let whisper_listener = self.bind_listener(self.config.whisper_proxy_port).await?;
         let lmstudio_listener = match (
             self.config.lmstudio_internal_port,
             self.config.lmstudio_proxy_port,
         ) {
-            (Some(_), Some(proxy)) => bind_optional_listener(proxy, "LM Studio").await,
+            (Some(_), Some(proxy)) => self.bind_optional_listener(proxy, "LM Studio").await,
             _ => None,
         };
         let omlx_listener = match (self.config.omlx_internal_port, self.config.omlx_proxy_port) {
-            (Some(_), Some(proxy)) => bind_optional_listener(proxy, "oMLX").await,
+            (Some(_), Some(proxy)) => self.bind_optional_listener(proxy, "oMLX").await,
             _ => None,
         };
 
@@ -567,6 +602,8 @@ impl SharingService {
         let pairing_alive = Arc::clone(&self.pairing_alive);
         let h3 = match spawn_pairing_service(
             self.config.pairing_port,
+            #[cfg(test)]
+            self.test_listener(self.config.pairing_port),
             self.pairing.clone(),
             self.store.clone(),
             self.info.clone(),
@@ -698,7 +735,7 @@ impl SharingService {
                 Some(cfg) => cfg,
                 None => continue,
             };
-            match spawn_auth_proxy(proxy_cfg, self.store.clone()).await {
+            match self.spawn_proxy(proxy_cfg).await {
                 Ok(h) => {
                     self.handles.lock().await.push(h);
                     let mut r = self.readiness.write().await;
@@ -1056,6 +1093,7 @@ pub(crate) fn build_pairing_router(
 
 async fn spawn_pairing_service(
     port: u16,
+    #[cfg(test)] reserved: crate::Result<Option<tokio::net::TcpListener>>,
     pairing: Arc<PairingState>,
     store: Arc<TokenStore>,
     info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
@@ -1064,9 +1102,16 @@ async fn spawn_pairing_service(
     use std::net::SocketAddr;
 
     let app = build_pairing_router(pairing, store, info);
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
-        .await
-        .map_err(|e| crate::SharingError::Pairing(format!("bind 0.0.0.0:{port}: {e}")))?;
+    #[cfg(test)]
+    let reserved = reserved?;
+    #[cfg(not(test))]
+    let reserved: Option<tokio::net::TcpListener> = None;
+    let listener = match reserved {
+        Some(listener) => listener,
+        None => tokio::net::TcpListener::bind(("0.0.0.0", port))
+            .await
+            .map_err(|e| crate::SharingError::Pairing(format!("bind 0.0.0.0:{port}: {e}")))?,
+    };
 
     Ok(tokio::spawn(async move {
         alive.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1573,15 +1618,107 @@ mod lifecycle_tests {
         assert_eq!(svc.info.read().await.ports.omlx, Some(8001));
     }
 
-    /// Bind to 127.0.0.1:0, capture the assigned port, drop the listener.
-    /// Returns a port that is almost certainly free for immediate reuse by
-    /// start_with_gate's bind_proxy_listener. (Rare race with another process
-    /// grabbing the port in the gap; acceptable for tests.)
-    async fn ephemeral_port() -> u16 {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let p = l.local_addr().unwrap().port();
-        drop(l);
-        p
+    /// Own every allocated port for the entire fixture lifetime, including
+    /// after the gate drops an unready proxy's clone. A reservation does NOT
+    /// mean a proxy is serving: readiness and HTTP assertions measure that.
+    #[derive(Default)]
+    struct TestPorts {
+        listeners: HashMap<u16, std::net::TcpListener>,
+        unavailable: Vec<tokio::net::TcpSocket>,
+    }
+
+    impl TestPorts {
+        fn listener_port(&mut self) -> u16 {
+            let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            self.listeners.insert(port, listener);
+            port
+        }
+
+        // Bound but NOT listening: connections cannot establish, while no other
+        // test/process can turn this deliberately unready upstream into a server.
+        fn unavailable_port(&mut self) -> u16 {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("0.0.0.0:0".parse().unwrap()).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            self.unavailable.push(socket);
+            port
+        }
+
+        fn install(&self, service: &mut SharingService) {
+            service.test_listeners = self
+                .listeners
+                .iter()
+                .map(|(&port, listener)| (port, listener.try_clone().unwrap()))
+                .collect();
+        }
+
+        async fn assert_owned(&self) {
+            let ports = self.listeners.keys().copied().chain(
+                self.unavailable
+                    .iter()
+                    .map(|socket| socket.local_addr().unwrap().port()),
+            );
+            for port in ports {
+                let stolen = tokio::net::TcpListener::bind(("0.0.0.0", port)).await;
+                assert!(
+                    matches!(stolen, Err(ref e) if e.kind() == std::io::ErrorKind::AddrInUse),
+                    "fixture must own port {port} continuously"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fixture_owns_port_before_service_start() {
+        let mut ports = TestPorts::default();
+        let port = ports.listener_port();
+        let stolen = tokio::net::TcpListener::bind(("0.0.0.0", port)).await;
+        assert!(
+            matches!(stolen, Err(ref e) if e.kind() == std::io::ErrorKind::AddrInUse),
+            "fixture must own the port continuously, not release it before start"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_fixture_port_cannot_be_stolen_or_connected() {
+        let mut ports = TestPorts::default();
+        let port = ports.unavailable_port();
+        ports.assert_owned().await;
+        // Darwin can drop the SYN rather than send RST for a bound but
+        // non-listening socket. Both timeout and refusal mean unavailable.
+        let connection = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await;
+        match connection {
+            Err(_) => {}
+            Ok(Err(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+                ) => {}
+            other => panic!("non-listening reservation must not connect: {other:?}"),
+        }
+    }
+
+    async fn assert_pairing_serves(svc: &SharingService) {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://127.0.0.1:{}/info", svc.config.pairing_port))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let info: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(info["ports"]["pairing"], svc.config.pairing_port);
+        assert_eq!(info["host"], svc.config.friendly_name);
     }
 
     /// Regression: a busy OPTIONAL proxy port (here: LM Studio's, held by a
@@ -1615,19 +1752,20 @@ mod lifecycle_tests {
         let busy_proxy = busy.local_addr().unwrap().port();
 
         let dir = tempdir().unwrap();
+        let mut ports = TestPorts::default();
         let c = SharingConfig {
             friendly_name: "busy-port-test".into(),
-            ollama_proxy_port: ephemeral_port().await,
-            whisper_proxy_port: ephemeral_port().await,
-            pairing_port: ephemeral_port().await,
-            // whisper_internal is a closed ephemeral port → whisper unready,
-            // keeping the test independent of a real whisper install.
-            whisper_internal_port: ephemeral_port().await,
+            ollama_proxy_port: ports.listener_port(),
+            whisper_proxy_port: ports.listener_port(),
+            pairing_port: ports.listener_port(),
+            // Bound but non-listening → whisper stays unready, and no other
+            // test can steal the upstream port and make it accidentally ready.
+            whisper_internal_port: ports.unavailable_port(),
             lmstudio_internal_port: Some(lmstudio_internal),
             lmstudio_proxy_port: Some(busy_proxy),
             omlx_internal_port: None,
             omlx_proxy_port: None,
-            vocab_port: ephemeral_port().await,
+            vocab_port: ports.unavailable_port(),
             token_store_path: dir.path().join("tokens.db"),
             token_store_key: [0u8; 32],
             binary_dir: PathBuf::from("/tmp"),
@@ -1635,11 +1773,16 @@ mod lifecycle_tests {
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
         };
-        let svc = SharingService::new(c).unwrap();
+        let mut svc = SharingService::new(c).unwrap();
+        ports.install(&mut svc);
+        ports.assert_owned().await;
 
         svc.start_with_gate(std::time::Duration::ZERO)
             .await
             .expect("start must survive a busy optional proxy port");
+
+        ports.assert_owned().await;
+        assert_pairing_serves(&svc).await;
 
         // Upstream answered, but the proxy couldn't bind → NOT reported bound.
         {
@@ -1660,7 +1803,7 @@ mod lifecycle_tests {
 
     /// Gate test: an unready upstream must NOT get its proxy bound. We use the
     /// whisper upstream for this because its internal port is configurable —
-    /// point it at an ephemeral port with nothing listening, and the gate probe
+    /// point it at an owned non-listening socket, and the gate probe
     /// will fail. (Ollama/LM Studio upstream URLs are host-fixed at 11434/1234,
     /// so we don't assert on them — a real Ollama on the dev box would make
     /// such an assertion flaky.) Uses ephemeral ports for all listeners to
@@ -1689,16 +1832,17 @@ mod lifecycle_tests {
             );
             return;
         }
-        let whisper_proxy = ephemeral_port().await;
-        let pairing = ephemeral_port().await;
-        // whisper_internal points at a closed ephemeral port → probe fails →
+        let mut ports = TestPorts::default();
+        let whisper_proxy = ports.listener_port();
+        let pairing = ports.listener_port();
+        // whisper_internal is reserved but non-listening → probe fails →
         // the whisper proxy must NOT be bound, and must be omitted from /info.
-        let whisper_internal = ephemeral_port().await;
+        let whisper_internal = ports.unavailable_port();
 
         let dir = tempdir().unwrap();
         let c = SharingConfig {
             friendly_name: "gate-test".into(),
-            ollama_proxy_port: ephemeral_port().await,
+            ollama_proxy_port: ports.listener_port(),
             whisper_proxy_port: whisper_proxy,
             pairing_port: pairing,
             whisper_internal_port: whisper_internal,
@@ -1706,7 +1850,7 @@ mod lifecycle_tests {
             lmstudio_proxy_port: None,
             omlx_internal_port: None,
             omlx_proxy_port: None,
-            vocab_port: ephemeral_port().await,
+            vocab_port: ports.unavailable_port(),
             token_store_path: dir.path().join("tokens.db"),
             token_store_key: [0u8; 32],
             binary_dir: PathBuf::from("/tmp"),
@@ -1714,7 +1858,9 @@ mod lifecycle_tests {
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
         };
-        let svc = SharingService::new(c).unwrap();
+        let mut svc = SharingService::new(c).unwrap();
+        ports.install(&mut svc);
+        ports.assert_owned().await;
 
         // Zero-length gate: probe once, move on. whisper_internal has nothing
         // listening, so whisper must be unready.
@@ -1722,6 +1868,10 @@ mod lifecycle_tests {
             .await
             .expect("start");
 
+        // The gate has dropped its unready clone, but the fixture still owns
+        // the number. No proxy is serving merely because it is reserved.
+        ports.assert_owned().await;
+        assert_pairing_serves(&svc).await;
         let r = svc.readiness.read().await;
         assert!(
             !r[&UpstreamKind::Whisper].proxy_bound,
@@ -1781,20 +1931,21 @@ mod lifecycle_tests {
             .and_then(|s| s.parse().ok())
             .expect("wiremock uri must end in :port");
 
-        let whisper_proxy = ephemeral_port().await;
+        let mut ports = TestPorts::default();
+        let whisper_proxy = ports.listener_port();
 
         let dir = tempdir().unwrap();
         let c = SharingConfig {
             friendly_name: "watcher-test".into(),
-            ollama_proxy_port: ephemeral_port().await,
+            ollama_proxy_port: ports.listener_port(),
             whisper_proxy_port: whisper_proxy,
-            pairing_port: ephemeral_port().await,
+            pairing_port: ports.listener_port(),
             whisper_internal_port: whisper_internal,
             lmstudio_internal_port: None,
             lmstudio_proxy_port: None,
             omlx_internal_port: None,
             omlx_proxy_port: None,
-            vocab_port: ephemeral_port().await,
+            vocab_port: ports.unavailable_port(),
             token_store_path: dir.path().join("tokens.db"),
             token_store_key: [0u8; 32],
             binary_dir: PathBuf::from("/tmp"),
@@ -1802,7 +1953,10 @@ mod lifecycle_tests {
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
         };
-        let svc = Arc::new(SharingService::new(c).unwrap());
+        let mut svc = SharingService::new(c).unwrap();
+        ports.install(&mut svc);
+        ports.assert_owned().await;
+        let svc = Arc::new(svc);
         // Whisper starts configured-but-unbound in new(); simulate "running"
         // so the watcher's loop guard would pass (not strictly needed for the
         // one-shot call, but mirrors reality).
@@ -1820,6 +1974,21 @@ mod lifecycle_tests {
             .build()
             .unwrap();
         svc.bind_ready_upstreams_once(&probe_client).await;
+        ports.assert_owned().await;
+
+        // An idle reservation would accept TCP but never serve this request.
+        // Exercise the real auth proxy, with a real token and upstream body.
+        let code = svc.pairing.issue_code().await;
+        let token = svc.pairing.enroll(&code, "watcher-client").await.unwrap();
+        let response = probe_client
+            .get(format!("http://127.0.0.1:{whisper_proxy}/health"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), r#"{"status":"ok"}"#);
 
         // The watch channel must have delivered a new state with whisper bound.
         let changed = tokio::time::timeout(std::time::Duration::from_secs(2), rx.changed()).await;
