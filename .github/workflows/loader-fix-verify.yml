@@ -95,7 +95,7 @@ jobs:
           $appexe = "target\debug\rust-medical-assistant.exe"
           if (Test-Path $appexe) {
             (Get-FileHash $appexe -Algorithm SHA256).Hash.ToLower() | Out-File diag\05-appbin-sha256.txt -Encoding utf8
-            Add-Content $env:GITHUB_ENV "APPBIN_PATH=$(Resolve-Path $appexe).Path"
+            Add-Content $env:GITHUB_ENV "APPBIN_PATH=$((Resolve-Path $appexe).Path)"
           } else { 'APPBIN_NOT_FOUND' | Out-File diag\05-appbin-build-exit.txt -Encoding utf8 -Append }
           exit 0
 
