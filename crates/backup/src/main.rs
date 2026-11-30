@@ -43,6 +43,17 @@ fn main() -> ExitCode {
     run_cli(&args)
 }
 
+// t_ca16766e gate proof (temporary; reverted by the next commit): a
+// BIN-ONLY #[cfg(not(unix))] type error in the sidecar binary target.
+// The --lib test step compiles neither this file nor any bin target;
+// the new cargo-check --all-targets step (placed before the sidecar
+// staging build) is where this must fail.
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn t_ca16766e_bin_only_break() {
+    let _refusal: String = "deliberate &str into String";
+}
+
 fn run_cli(args: &[String]) -> ExitCode {
     let (cmd, rest) = match args.split_first() {
         Some((cmd, rest)) => (cmd.as_str(), rest),
