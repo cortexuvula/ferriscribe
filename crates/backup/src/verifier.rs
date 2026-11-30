@@ -420,14 +420,16 @@ fn open_protected_file(_path: &Path, kind: &str) -> Result<std::fs::File, Verifi
     let _ = kind;
     Err(VerifierError::Refused(
         "file-backed verifier configuration is refused on this platform: no supported \
-         equivalent of Unix owner/mode/no-symlink protection (honest platform limit)",
+         equivalent of Unix owner/mode/no-symlink protection (honest platform limit)"
+            .into(),
     ))
 }
 
 #[cfg(not(unix))]
 fn check_protected_state_dir(_dir: &Path) -> Result<(), VerifierError> {
     Err(VerifierError::Refused(
-        "file-backed verifier configuration is refused on this platform (honest platform limit)",
+        "file-backed verifier configuration is refused on this platform (honest platform limit)"
+            .into(),
     ))
 }
 
