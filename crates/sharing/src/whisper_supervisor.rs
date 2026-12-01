@@ -489,6 +489,13 @@ impl WhisperSupervisor {
             .arg(INFERENCE_PATH)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        // The supervise loop takes the Child out of `self.child` and owns it
+        // for the process's lifetime, so `stop()` (which can only reach
+        // `self.child`) and `Drop` cannot kill it once the loop is running.
+        // Killing on drop makes whichever of them lets go of the handle the
+        // one that reaps the process, instead of leaving an orphaned
+        // whisper-server holding 2 GB after sharing is stopped.
+        cmd.kill_on_drop(true);
         let mut child = cmd.spawn()?;
         // Forward stderr to tracing so dynd errors, port conflicts, and
         // model-load failures surface in the app log instead of vanishing
@@ -1192,5 +1199,398 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         assert!(!serves_inference_path(port).await);
+    }
+
+    // ---------------------------------------------------------------------
+    // start() itself: the reuse / replace / reclaim decision.
+    //
+    // These drive the real spawn path with a compiled stand-in for
+    // whisper-server (see `FAKE_SERVER_C`). It parses
+    // `--host/--port/--inference-path` out of argv exactly like the real
+    // binary, answers `/health` and the path it was given, 404s everything
+    // else, and records each launch's PID and argv to a marker file so the
+    // test can prove what was spawned.
+    //
+    // ensure_binary() is short-circuited by writing the fake to
+    // `<binary_dir>/<binary_name>` plus a matching `.whisper-manifest-version`
+    // lock file, so no download happens.
+    // ---------------------------------------------------------------------
+    /// Minimal stand-in for whisper-server, compiled at fixture time with the
+    /// system C compiler. A *native* binary is used rather than a script so
+    /// the process carries the name `whisper-server` exactly as the real one
+    /// does -- `reclaim_port` selects candidates with
+    /// `lsof -c whisper-server`, which an interpreter does not match.
+    ///
+    /// It parses `--host/--port/--inference-path` out of argv like the real
+    /// binary, appends `pid<TAB>argv...` to `spawns.jsonl` next to itself,
+    /// then serves `GET /health` (status from `WHISPER_TEST_HEALTH`) and
+    /// `POST <inference-path>` (200 + JSON), 404ing every other route.
+    #[cfg(unix)]
+    const FAKE_SERVER_C: &str = r##"#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static const char *arg(int argc, char **argv, const char *name) {
+    for (int i = 1; i < argc - 1; i++)
+        if (!strcmp(argv[i], name)) return argv[i + 1];
+    return NULL;
+}
+
+static void record(int argc, char **argv, const char *self) {
+    char path[4096];
+    snprintf(path, sizeof path, "%s", self);
+    char *slash = strrchr(path, '/');
+    if (slash) strcpy(slash + 1, "spawns.jsonl"); else return;
+    FILE *fh = fopen(path, "a");
+    if (!fh) return;
+    fprintf(fh, "%d", (int)getpid());
+    for (int i = 1; i < argc; i++) fprintf(fh, "\t%s", argv[i]);
+    fputc('\n', fh);
+    fclose(fh);
+}
+
+int main(int argc, char **argv) {
+    const char *port_s = arg(argc, argv, "--port");
+    const char *route = arg(argc, argv, "--inference-path");
+    const char *health_s = getenv("WHISPER_TEST_HEALTH");
+    if (!port_s || !route) return 2;
+    int health = health_s ? atoi(health_s) : 200;
+    record(argc, argv, argv[0]);
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)atoi(port_s));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof addr)) { perror("bind"); return 1; }
+    if (listen(srv, 16)) return 1;
+
+    for (;;) {
+        int fd = accept(srv, NULL, NULL);
+        if (fd < 0) continue;
+        char buf[8192];
+        size_t got = 0;
+        for (;;) {
+            ssize_t n = read(fd, buf + got, sizeof buf - 1 - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+            buf[got] = 0;
+            if (strstr(buf, "\r\n\r\n")) break;
+            if (got > sizeof buf - 2) break;
+        }
+        buf[got] = 0;
+        int is_get = !strncmp(buf, "GET ", 4);
+        char *path = buf + (is_get ? 4 : 5);
+        char *space = strchr(path, ' ');
+        size_t plen = space ? (size_t)(space - path) : 0;
+        char route_copy[512];
+        snprintf(route_copy, sizeof route_copy, "%.*s", (int)plen, path);
+
+        int status;
+        if (is_get && !strcmp(route_copy, "/health")) status = health;
+        else if (!is_get && !strcmp(route_copy, route)) status = 200;
+        else status = 404;
+
+        const char *body_txt = "{\"text\":\"ok\"}";
+        const char *reason = status == 200 ? "OK" : status == 404 ? "Not Found" : "OK";
+        char resp[256];
+        int n = snprintf(resp, sizeof resp,
+            "HTTP/1.1 %d %s\r\ncontent-type: application/json\r\n"
+            "content-length: %zu\r\nconnection: close\r\n\r\n%s",
+            status, reason, strlen(body_txt), body_txt);
+        if (write(fd, resp, (size_t)n) < 0) { /* ignore */ }
+        /* Half-close, then drain whatever the client is still sending so the
+         * close does not RST the response away (reqwest uploads multipart
+         * bodies chunked, with no content-length to read up front). */
+        shutdown(fd, SHUT_WR);
+        char sink[4096];
+        while (read(fd, sink, sizeof sink) > 0) { /* discard */ }
+        close(fd);
+    }
+}
+"##;
+
+    /// A supervisor pointed at a temp dir holding the fake binary and a
+    /// matching manifest-version lock, on a fresh free port.
+    #[cfg(unix)]
+    struct Fixture {
+        sup: Arc<WhisperSupervisor>,
+        _dir: tempfile::TempDir,
+        bin: PathBuf,
+        port: u16,
+        marker: PathBuf,
+    }
+
+    /// `None` when the manifest has no entry for this platform, or when no
+    /// system C compiler is available to build the fake (so this never runs
+    /// on Windows).
+    #[cfg(unix)]
+    fn fixture() -> Option<Fixture> {
+        let manifest: Manifest = serde_json::from_str(MANIFEST).expect("manifest parses");
+        let entry = manifest.binaries.get(platform_key())?;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("fake.c");
+        std::fs::write(&source, FAKE_SERVER_C).expect("write fake source");
+        let bin = dir.path().join(&entry.binary_name);
+        let compiler = ["cc", "gcc", "clang"].into_iter().find(|cc| {
+            std::process::Command::new(cc)
+                .arg("--version")
+                .output()
+                .is_ok()
+        })?;
+        let built = std::process::Command::new(compiler)
+            .arg("-O0")
+            .arg("-o")
+            .arg(&bin)
+            .arg(&source)
+            .status()
+            .expect("run compiler");
+        if !built.success() {
+            return None;
+        }
+        // Short-circuit ensure_binary(): the binary exists and the lock file
+        // records the manifest version it claims to come from.
+        std::fs::write(
+            dir.path().join(".whisper-manifest-version"),
+            manifest.version.trim(),
+        )
+        .expect("write manifest version lock");
+        let marker = dir.path().join("spawns.jsonl");
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+            l.local_addr().expect("local addr").port()
+        };
+        let sup = Arc::new(WhisperSupervisor::new(
+            dir.path().to_path_buf(),
+            dir.path().join("model.bin"),
+            port,
+        ));
+        Some(Fixture {
+            sup,
+            _dir: dir,
+            bin,
+            port,
+            marker,
+        })
+    }
+
+    #[cfg(unix)]
+    fn spawn_fake(fx: &Fixture, inference_path: &str, health: &str) -> tokio::process::Child {
+        tokio::process::Command::new(&fx.bin)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &fx.port.to_string(),
+                "-m",
+                "model.bin",
+                "--inference-path",
+                inference_path,
+            ])
+            .env("WHISPER_TEST_HEALTH", health)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fake server")
+    }
+
+    #[cfg(unix)]
+    async fn status_of(port: u16, post: bool, path: &str) -> Option<u16> {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .ok()?;
+        let req = if post {
+            let part = reqwest::multipart::Part::bytes(silent_wav_pcm(1))
+                .file_name("probe.wav")
+                .mime_str("audio/wav")
+                .ok()?;
+            client
+                .post(&url)
+                .multipart(reqwest::multipart::Form::new().part("file", part))
+        } else {
+            client.get(&url)
+        };
+        req.send().await.ok().map(|r| r.status().as_u16())
+    }
+
+    /// Poll (bounded) until `port` answers `path` with `want`; panic on timeout
+    /// instead of sleeping a fixed amount.
+    #[cfg(unix)]
+    async fn wait_status(port: u16, post: bool, path: &str, want: u16) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if status_of(port, post, path).await == Some(want) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "port {port} never answered {} {path} with {want}",
+                if post { "POST" } else { "GET" }
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Poll (bounded) until nothing answers `path` on `port` any more.
+    #[cfg(unix)]
+    async fn wait_down(port: u16, path: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while status_of(port, false, path).await.is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "port {port} still answers {path} after the supervisor stopped"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Every fake-server launch recorded so far: `pid` plus its argv.
+    #[cfg(unix)]
+    fn spawns(marker: &Path) -> Vec<(u32, Vec<String>)> {
+        std::fs::read_to_string(marker)
+            .map(|s| {
+                s.lines()
+                    .filter_map(|l| {
+                        let mut parts = l.split('\t');
+                        let pid = parts.next()?.parse::<u32>().ok()?;
+                        Some((pid, parts.map(str::to_string).collect()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A healthy listener that already serves the inference path is reused:
+    /// same PID afterwards, no replacement spawn, `child` left empty.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_reuses_a_healthy_listener_serving_the_inference_path() {
+        let Some(fx) = fixture() else { return };
+        let mut squatter = spawn_fake(&fx, INFERENCE_PATH, "200");
+        wait_status(fx.port, false, "/health", 200).await;
+        wait_status(fx.port, true, INFERENCE_PATH, 200).await;
+        let pid_before = squatter.id().expect("squatter pid");
+
+        fx.sup.start().await.expect("start");
+
+        assert!(
+            fx.sup.child.lock().await.is_none(),
+            "reuse must not install a replacement child"
+        );
+        assert_eq!(
+            squatter.try_wait().expect("try_wait"),
+            None,
+            "the reused listener must still be running"
+        );
+        assert_eq!(squatter.id(), Some(pid_before), "PID must be unchanged");
+        assert_eq!(
+            spawns(&fx.marker).len(),
+            1,
+            "reuse must not spawn a second process"
+        );
+        assert_eq!(status_of(fx.port, false, "/health").await, Some(200));
+
+        // stop() must leave the unmanaged reused listener alone.
+        fx.sup.stop().await;
+        assert_eq!(
+            squatter.try_wait().expect("try_wait"),
+            None,
+            "stop() must not kill a reused (unowned) listener"
+        );
+
+        let _ = squatter.kill().await;
+    }
+
+    /// The defect this whole change exists for: `/health` answers but the
+    /// inference path 404s. start() must replace that listener with a child
+    /// spawned on the correct path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_replaces_a_listener_that_404s_the_inference_path() {
+        let Some(fx) = fixture() else { return };
+        let mut squatter = spawn_fake(&fx, "/inference", "200");
+        wait_status(fx.port, false, "/health", 200).await;
+        wait_status(fx.port, true, INFERENCE_PATH, 404).await;
+        let old_pid = squatter.id().expect("squatter pid");
+
+        fx.sup.start().await.expect("start");
+
+        let old_status = squatter.wait().await.expect("squatter reaped");
+        assert!(
+            !old_status.success(),
+            "the wrong-route listener must be killed, not kept"
+        );
+        let new_pid = fx
+            .sup
+            .child
+            .lock()
+            .await
+            .as_ref()
+            .and_then(Child::id)
+            .expect("start() must install a replacement child");
+        assert_ne!(new_pid, old_pid, "a new process must have been spawned");
+
+        wait_status(fx.port, false, "/health", 200).await;
+        wait_status(fx.port, true, INFERENCE_PATH, 200).await;
+
+        let recorded = spawns(&fx.marker);
+        assert_eq!(recorded.len(), 2, "exactly one replacement spawn expected");
+        assert_eq!(recorded[0].0, old_pid, "first launch was the squatter");
+        let argv = &recorded[1].1;
+        assert_eq!(recorded[1].0, new_pid, "second launch was the replacement");
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--inference-path", INFERENCE_PATH]),
+            "replacement was not pinned to {INFERENCE_PATH}: {argv:?}"
+        );
+
+        // stop() must actually take the child down, not orphan it: the
+        // supervise loop owns the Child once it is running.
+        fx.sup.stop().await;
+        wait_down(fx.port, "/health").await;
+    }
+
+    /// Nothing healthy on the port: whatever holds it is reclaimed and a
+    /// working child results.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_reclaims_an_unhealthy_squatter() {
+        let Some(fx) = fixture() else { return };
+        // Answers 404 to everything, including /health.
+        let mut squatter = spawn_fake(&fx, "/inference", "404");
+        wait_status(fx.port, false, "/health", 404).await;
+        let old_pid = squatter.id().expect("squatter pid");
+
+        fx.sup.start().await.expect("start");
+
+        let old_status = squatter.wait().await.expect("squatter reaped");
+        assert!(
+            !old_status.success(),
+            "the unhealthy squatter must be killed"
+        );
+        let new_pid = fx
+            .sup
+            .child
+            .lock()
+            .await
+            .as_ref()
+            .and_then(Child::id)
+            .expect("start() must install a child");
+        assert_ne!(new_pid, old_pid);
+        wait_status(fx.port, false, "/health", 200).await;
+        wait_status(fx.port, true, INFERENCE_PATH, 200).await;
+
+        fx.sup.stop().await;
+        wait_down(fx.port, "/health").await;
     }
 }
