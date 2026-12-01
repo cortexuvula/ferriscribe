@@ -9,6 +9,24 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.86.2] — 2026-12-01 — Whisper server no longer reused on the wrong route
+
+### Fixed
+
+- **Transcription no longer 404s after an app update** (`crates/sharing`). The
+  supervisor reused any listener that answered `GET /health`, including a
+  `whisper-server` orphan from an earlier session started without
+  `--inference-path`. `/health` is answered by whisper.cpp either way, so the
+  orphan was adopted on every restart and every transcription failed with
+  `File Not Found (/v1/audio/transcriptions)` — reinstalling could not clear it,
+  because the orphan outlived the app and the reuse check kept accepting it.
+  Reuse now also requires the inference path to answer: the probe posts one
+  second of silent WAV (whisper.cpp validates the body before routing, so a
+  decodable upload separates a present route from a 404), a timeout counts as
+  present so a cold model load is not mistaken for the wrong route, and a
+  healthy-but-wrong listener is reclaimed and replaced with a properly pinned
+  child. `reclaim_port` still only kills whisper-server processes.
+
 ## [0.86.1] — 2026-12-01 — Paired-client STT discovery fix
 
 ### Fixed
