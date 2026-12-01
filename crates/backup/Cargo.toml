@@ -67,6 +67,6 @@ tempfile = { workspace = true }
 keyring = { workspace = true }
 # Stage06 B2b1 J6: REAL TLS positive — synthetic CA/cert generation and
 # a rustls TLS terminator in front of the real agent router (test-only).
-rcgen = "0.13"
+rcgen = "0.14"
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
