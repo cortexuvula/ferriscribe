@@ -36,7 +36,7 @@ use axum::{
     Router,
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use medical_security::rate_limiter::RateLimiter;
@@ -75,9 +75,25 @@ pub struct ProxyConfig {
     /// Path prefix prepended to the forwarded request path. Currently always `"/"`.
     pub path_prefix: String,
     /// If `Some`, the proxy strips the client bearer and replaces it with
-    /// this static `Authorization: Bearer ...` header. Used to inject
+    /// this static `Authorization: Bearer *** header. Used to inject
     /// whisper.cpp's shared `--api-key` value.
     pub inject_api_key: Option<String>,
+    /// If `Some`, a 404 from the backend on `GET /v1/models` is replaced by a
+    /// synthetic OpenAI-shaped model listing naming these models.
+    ///
+    /// whisper-server implements only `/v1/audio/transcriptions` (and
+    /// `/health`), so the historical "does this look like an
+    /// OpenAI-compatible server?" check — Settings → Audio → Test
+    /// Connection, strictly `GET /v1/models` — always reported
+    /// `HTTP 404 Not Found: File Not Found (/v1/models)` on a perfectly
+    /// healthy whisper backend. The synthetic listing makes that check
+    /// meaningful without weakening it: the request is still forwarded, so a
+    /// dead upstream still yields 502 and a bad bearer still yields 401 —
+    /// only the missing discovery route is filled in.
+    ///
+    /// `None` for Ollama/LM Studio/oMLX, which answer `/v1/models` (or
+    /// `/api/tags`) natively and are passed through untouched.
+    pub synthetic_models: Option<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -352,6 +368,20 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
     };
 
     let status = upstream.status();
+    // Whisper's discovery gap: whisper-server has no `GET /v1/models`, so a
+    // healthy backend answers 404 to the one route paired clients probe to
+    // decide "is this an OpenAI-compatible server?". Substitute a synthetic
+    // listing naming the served model. Only on a real 404 — a dead upstream
+    // still returns 502 above, and a bad bearer 401 before that.
+    if status.as_u16() == 404
+        && parts.method == Method::GET
+        && parts.uri.path() == "/v1/models"
+        && let Some(models) = &state.config.synthetic_models
+    {
+        debug!("proxy: substituting synthetic /v1/models listing");
+        return Ok(synthetic_models_response(models));
+    }
+
     // RFC 7230 §6.1 for the response direction as well.
     let upstream_connection_named: Vec<String> = upstream
         .headers()
@@ -387,6 +417,28 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
     *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
     Ok(resp)
+}
+
+/// 200 response for the synthetic `/v1/models` listing that stands in for the
+/// discovery route whisper-server does not implement.
+fn synthetic_models_response(models: &[String]) -> Response {
+    let data: Vec<serde_json::Value> = models
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m,
+                "object": "model",
+                "owned_by": "whisper.cpp",
+            })
+        })
+        .collect();
+    let body = serde_json::json!({ "object": "list", "data": data });
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 /// Hop-by-hop (RFC 7230 §6.1) and payload-framing headers. These must never
@@ -497,6 +549,7 @@ mod tests {
             backend_url,
             path_prefix: "/".into(),
             inject_api_key,
+            synthetic_models: None,
         };
         let handle = spawn_auth_proxy_on_listener(listener, cfg, store)
             .await

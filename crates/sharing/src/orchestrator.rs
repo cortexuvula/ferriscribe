@@ -217,6 +217,19 @@ struct GateOutcome {
     backend: String,
 }
 
+/// Model id the whisper auth proxy reports on the synthetic `/v1/models`
+/// route. Derived from the model file name (`ggml-large-v3-turbo.bin` →
+/// `large-v3-turbo`) so the client's Test Connection names the model that is
+/// actually being served.
+fn whisper_model_label(model_path: &std::path::Path) -> String {
+    let name = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("whisper");
+    let name = name.strip_prefix("ggml-").unwrap_or(name);
+    name.strip_suffix(".bin").unwrap_or(name).to_string()
+}
+
 impl SharingService {
     /// Pre-bind an OPTIONAL provider's proxy port (LM Studio, oMLX). Unlike the
     /// core proxies, a busy port is not fatal to Start sharing — the office
@@ -830,11 +843,20 @@ impl SharingService {
             UpstreamKind::Whisper => Some(self.config.whisper_internal_api_key.clone()),
             _ => None,
         };
+        // whisper-server has no `GET /v1/models`; give paired clients'
+        // strict Test Connection a truthful listing instead of a 404.
+        let synthetic_models = match kind {
+            UpstreamKind::Whisper => {
+                Some(vec![whisper_model_label(&self.config.whisper_model_path)])
+            }
+            _ => None,
+        };
         Some(ProxyConfig {
             listen_port: proxy_port,
             backend_url: backend_url.to_string(),
             path_prefix: "/".to_string(),
             inject_api_key,
+            synthetic_models,
         })
     }
 
@@ -1496,6 +1518,42 @@ mod lifecycle_tests {
             !dbg.contains(api_key),
             "Debug must not contain literal api key"
         );
+    }
+
+    #[test]
+    fn whisper_model_label_strips_ggml_prefix_and_bin_suffix() {
+        assert_eq!(
+            whisper_model_label(std::path::Path::new("/models/ggml-large-v3-turbo.bin")),
+            "large-v3-turbo"
+        );
+        // Unusual shapes still yield something non-empty rather than "".
+        assert_eq!(
+            whisper_model_label(std::path::Path::new("/models/custom.bin")),
+            "custom"
+        );
+        assert_eq!(whisper_model_label(std::path::Path::new("/")), "whisper");
+    }
+
+    #[test]
+    fn whisper_proxy_config_carries_a_synthetic_model_listing() {
+        let dir = tempdir().unwrap();
+        let c = cfg_with_tokens_at(dir.path().join("tokens.db"), [0u8; 32], "k");
+        let svc = SharingService::new(c).unwrap();
+
+        let whisper = svc
+            .proxy_config_for(UpstreamKind::Whisper, "http://127.0.0.1:8080")
+            .expect("whisper proxy config");
+        assert_eq!(
+            whisper.synthetic_models.as_deref(),
+            Some(["model".to_string()].as_slice()),
+            "whisper proxy must answer /v1/models itself"
+        );
+
+        // Ollama answers /api/tags natively — leave its listing alone.
+        let ollama = svc
+            .proxy_config_for(UpstreamKind::Ollama, "http://127.0.0.1:11434")
+            .expect("ollama proxy config");
+        assert!(ollama.synthetic_models.is_none());
     }
 
     #[test]

@@ -92,6 +92,7 @@ async fn pair_and_proxy_round_trip() {
             backend_url: format!("http://127.0.0.1:{ollama_port}"),
             path_prefix: "/".to_string(),
             inject_api_key: None,
+            synthetic_models: None,
         },
         store.clone(),
     )
@@ -109,6 +110,9 @@ async fn pair_and_proxy_round_trip() {
             backend_url: format!("http://127.0.0.1:{whisper_port}"),
             path_prefix: "/".to_string(),
             inject_api_key: Some(whisper_api_key.clone()),
+            // Production shape: the whisper proxy always carries a synthetic
+            // listing, because whisper-server has no GET /v1/models.
+            synthetic_models: Some(vec!["large-v3-turbo".to_string()]),
         },
         store.clone(),
     )
@@ -143,6 +147,27 @@ async fn pair_and_proxy_round_trip() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "whisper:audio-bytes");
+
+    // 6b. The strict client-side discovery probe: the fake whisper backend
+    //     has no /v1/models, so it 404s and the proxy substitutes the
+    //     listing — 200 with the served model, not the 404 the paired
+    //     client's Test Connection used to report.
+    let resp = client
+        .get(format!("http://127.0.0.1:{whisper_proxy_port}/v1/models"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "discovery must not 404 on whisper");
+    assert!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("application/json")),
+        "synthetic listing must be served as JSON"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["data"][0]["id"], "large-v3-turbo");
 
     // 7. Revoke the client; subsequent calls should 401.
     let row = store.validate(&token).unwrap().expect("still valid");
