@@ -9,6 +9,21 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.86.1] — 2026-12-01 — Paired-client STT discovery fix
+
+### Fixed
+
+- **Whisper Test Connection no longer reports `HTTP 404 … (/v1/models)`
+  against a healthy office server** (`crates/sharing`). whisper-server
+  implements only `POST /v1/audio/transcriptions` and `GET /health`, so the
+  strict *Settings → Audio → Remote STT → Test Connection* probe always 404'd
+  even though transcription worked. The whisper auth proxy now answers
+  `GET /v1/models` with an OpenAI-shaped listing naming the served model when
+  the upstream 404s; the request is still forwarded, so a dead upstream still
+  reports `502` and an invalid bearer still `401`. Ollama, LM Studio and oMLX
+  proxies pass through unchanged. Server-side only — paired clients need no
+  update.
+
 ## [0.86.0] — 2026-11-29 — DB-safety release (Stages 17–18 accepted; Stage 19 dormant)
 
 Cut from `feat/db-safety-stage17-18` (off `master` @ v0.85.1, `299f1288`) by the
