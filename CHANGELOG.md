@@ -9,6 +9,27 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.86.3] — 2026-12-01 — Stopping sharing no longer orphans a 2 GB whisper-server
+
+### Fixed
+
+- **`stop()` and `Drop` can now kill the whisper server** (`crates/sharing`). The
+  supervise loop `take()`s the `Child` out of the supervisor and owns it for the
+  process lifetime, so `stop()` — which can only reach `self.child` — and `Drop`
+  had no handle to signal once the loop was running. Stopping sharing therefore
+  left a live ~2 GB `whisper-server` behind, unsupervised, until it was killed by
+  hand. `spawn_once_at` now sets `kill_on_drop(true)`, so whichever of the two
+  lets go of the handle reaps the process.
+
+### Tests
+
+- `start()` is now covered directly instead of only through its probe helper:
+  a listener already serving the inference path is reused with no second spawn; a
+  listener that answers `/health` but 404s the path is killed and replaced with a
+  properly pinned child; an unhealthy squatter is reclaimed. The fixture compiles
+  a tiny C server, because `reclaim_port` filters on `lsof -c whisper-server` and
+  an interpreter never matches that name.
+
 ## [0.86.2] — 2026-12-01 — Whisper server no longer reused on the wrong route
 
 ### Fixed
