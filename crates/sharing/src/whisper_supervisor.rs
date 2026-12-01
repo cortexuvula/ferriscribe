@@ -29,6 +29,11 @@ const MANIFEST: &str = include_str!("../whisper-manifest.json");
 /// shipped whisper-server binaries are well under this size.
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
+/// The one path our remote provider posts to, pinned onto the child with
+/// `--inference-path` and used by the start-time route probe, so the two can
+/// never drift apart.
+const INFERENCE_PATH: &str = "/v1/audio/transcriptions";
+
 #[derive(Debug, Deserialize)]
 struct Manifest {
     /// Cache-busting key. Stored alongside the installed binary in
@@ -481,7 +486,7 @@ impl WhisperSupervisor {
             // shapes (multipart file upload, verbose_json) are already
             // compatible.
             .arg("--inference-path")
-            .arg("/v1/audio/transcriptions")
+            .arg(INFERENCE_PATH)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
@@ -753,13 +758,18 @@ fn silent_wav_pcm(seconds: u32) -> Vec<u8> {
 ///
 /// whisper.cpp validates the request body before routing, so a probe must send
 /// a *decodable* upload to tell "route present" (any non-404 answer, including
-/// 400 for a rejected body) from "route missing" (404). Transport failures
-/// count as not serving.
+/// 400 for a rejected body) from "route missing" (404).
+///
+/// Transport failures are split: a timeout means the route is there but the
+/// inference is slow (a cold model load is the expected cause), so the server
+/// is kept; every other transport error means the request never landed, so the
+/// listener counts as not serving it. The timeout is deliberately short — this
+/// runs on the app-start path, ahead of proxy binding.
 async fn serves_inference_path(port: u16) -> bool {
-    let url = format!("http://127.0.0.1:{port}/v1/audio/transcriptions");
+    let url = format!("http://127.0.0.1:{port}{INFERENCE_PATH}");
     let Ok(client) = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(1))
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(5))
         .build()
     else {
         return false;
@@ -768,13 +778,14 @@ async fn serves_inference_path(port: u16) -> bool {
     let part = reqwest::multipart::Part::bytes(wav.clone())
         .file_name("probe.wav")
         .mime_str("audio/wav")
-        .unwrap_or_else(|_| reqwest::multipart::Part::bytes(wav));
+        .unwrap_or_else(|_| reqwest::multipart::Part::bytes(wav).file_name("probe.wav"));
     let form = reqwest::multipart::Form::new()
         .part("file", part)
         .text("model", "whisper")
         .text("response_format", "verbose_json");
     match client.post(&url).multipart(form).send().await {
         Ok(resp) => resp.status().as_u16() != 404,
+        Err(e) if e.is_timeout() => true,
         Err(_) => false,
     }
 }
@@ -1082,6 +1093,11 @@ mod tests {
         assert_eq!(data_len as usize, wav.len() - 44);
     }
 
+    /// First index of `needle` in `hay`, for header-terminator scanning.
+    fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
     /// Stub listener answering every request with a fixed status, so the probe
     /// can be exercised without a whisper binary.
     async fn stub_responder(status_line: &'static str) -> u16 {
@@ -1094,8 +1110,32 @@ mod tests {
                 };
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut buf = [0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
+                    // Read the headers, then exactly the declared body, so the
+                    // write never races an in-flight upload and keep-alive
+                    // does not stall the drain.
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let mut body_start: Option<usize> = None;
+                    loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                        if body_start.is_none() {
+                            body_start = find_bytes(&buf, b"\r\n\r\n").map(|p| p + 4);
+                        }
+                        if let Some(start) = body_start {
+                            let head = String::from_utf8_lossy(&buf[..start]).to_ascii_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if buf.len() >= start + len {
+                                break;
+                            }
+                        }
+                    }
                     let body = "{}";
                     let resp = format!(
                         "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1127,6 +1167,22 @@ mod tests {
     async fn inference_probe_false_when_route_404s() {
         let port = stub_responder("404 Not Found").await;
         assert!(!serves_inference_path(port).await);
+    }
+
+    /// A slow-but-alive server (cold model load) must not be replaced: a
+    /// timeout means the request landed and inference is grinding, so it counts
+    /// as serving. Costs one real client timeout.
+    #[tokio::test]
+    async fn inference_probe_true_when_server_accepts_but_stalls() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            // Accept, read nothing, never answer.
+            let (sock, _) = l.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            drop(sock);
+        });
+        assert!(serves_inference_path(port).await);
     }
 
     #[tokio::test]
