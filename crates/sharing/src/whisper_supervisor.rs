@@ -261,32 +261,44 @@ impl WhisperSupervisor {
     /// supervisor loop that restarts on crash.
     ///
     /// Before spawning, probes the configured port: if a healthy
-    /// whisper-server is already listening (e.g. a leftover from a previous
-    /// app session), it is **reused** and no new process is spawned — this
-    /// prevents the zombie accumulation where each app launch stacked another
-    /// 2 GB whisper-server. If something unhealthy holds the port, it is
-    /// killed first.
+    /// whisper-server already listening (e.g. a leftover from a previous
+    /// app session) **and** it serves our inference path, it is **reused** and
+    /// no new process is spawned — this prevents the zombie accumulation where
+    /// each app launch stacked another 2 GB whisper-server. If something
+    /// unhealthy *or wrong-bodied* holds the port, it is killed first.
     pub async fn start(self: &Arc<Self>) -> Result<()> {
         let bin = self.ensure_binary().await?;
 
-        // Probe the port before spawning. Three outcomes:
-        //  1. Healthy whisper-server already up → reuse it, skip spawn.
-        //  2. Something unhealthy on the port → kill it, then spawn.
-        //  3. Nothing on the port → spawn as usual.
+        // Probe the port before spawning. Four outcomes:
+        //  1. Healthy whisper-server already up AND serving our path → reuse.
+        //  2. Healthy but on whisper.cpp's default `/inference` path (a
+        //     leftover started without `--inference-path`) → kill, then spawn.
+        //  3. Something unhealthy on the port → kill it, then spawn.
+        //  4. Nothing on the port → spawn as usual.
         if self.is_port_healthy().await {
+            if self.serves_inference_path().await {
+                info!(
+                    port = self.port,
+                    "whisper-server already healthy on port; reusing, no spawn"
+                );
+                // We have no Child handle for a reused process, so we can't
+                // supervise/kill it later. That's acceptable: a reused instance
+                // is unmanaged and will be killed on next start's reclaim path
+                // if it becomes unhealthy. The supervisor loop is skipped.
+                //
+                // Mark stopped=true so a stale supervise() handle (if any)
+                // doesn't try to restart into a duplicate.
+                self.stopped.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            // Healthy but the route our provider posts to 404s: a leftover
+            // whisper-server started before the path was pinned. Reusing it
+            // makes every transcription fail with `File Not Found
+            // (/v1/audio/transcriptions)`, so replace it.
             info!(
                 port = self.port,
-                "whisper-server already healthy on port; reusing, no spawn"
+                "healthy listener does not serve the inference path; replacing it"
             );
-            // We have no Child handle for a reused process, so we can't
-            // supervise/kill it later. That's acceptable: a reused instance
-            // is unmanaged and will be killed on next start's reclaim path
-            // if it becomes unhealthy. The supervisor loop is skipped.
-            //
-            // Mark stopped=true so a stale supervise() handle (if any)
-            // doesn't try to restart into a duplicate.
-            self.stopped.store(true, Ordering::Relaxed);
-            return Ok(());
         }
         // Something may be holding the port but not healthy. Kill any
         // process bound to it so our spawn succeeds and we don't create
@@ -322,6 +334,20 @@ impl WhisperSupervisor {
                 .unwrap_or(false),
             Err(_) => false,
         }
+    }
+
+    /// True iff the *inference path* we post to is answered by the listener on
+    /// our port. `/health` alone is not enough: whisper.cpp's server answers
+    /// `/health` whether or not it was pinned to `--inference-path`, and a
+    /// leftover started without the flag 404s every transcription with
+    /// `File Not Found (/v1/audio/transcriptions)`.
+    ///
+    /// The probe posts one second of silent 16 kHz mono PCM as multipart —
+    /// whisper.cpp validates the body before routing, so only a *decodable*
+    /// upload distinguishes "route present" (2xx/4xx-but-not-404) from
+    /// "route missing" (404). Any transport error counts as not serving.
+    async fn serves_inference_path(&self) -> bool {
+        serves_inference_path(self.port).await
     }
 
     /// Kill any process bound to our port. Best-effort; uses `lsof` on Unix
@@ -692,6 +718,67 @@ async fn pids_on_port(port: u16) -> Vec<u32> {
     pids
 }
 
+/// One second of silence as a WAV byte buffer: 16 kHz, mono, 16-bit PCM.
+///
+/// Used only as an inference-path probe payload. Silent audio is enough for
+/// whisper.cpp to route and decode the upload; the transcript itself is
+/// discarded, so hallucinated filler text on silence is irrelevant.
+fn silent_wav_pcm(seconds: u32) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 16_000;
+    let samples = SAMPLE_RATE * seconds;
+    let data_len = samples * 2;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.resize(44 + data_len as usize, 0); // silence
+    out
+}
+
+/// True iff the listener on `port` answers the inference path we post to.
+///
+/// `/health` alone is not enough: whisper.cpp's server answers `/health`
+/// whether or not it was pinned to `--inference-path`, so a leftover started
+/// without the flag looks healthy while 404ing every transcription with
+/// `File Not Found (/v1/audio/transcriptions)`.
+///
+/// whisper.cpp validates the request body before routing, so a probe must send
+/// a *decodable* upload to tell "route present" (any non-404 answer, including
+/// 400 for a rejected body) from "route missing" (404). Transport failures
+/// count as not serving.
+async fn serves_inference_path(port: u16) -> bool {
+    let url = format!("http://127.0.0.1:{port}/v1/audio/transcriptions");
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .timeout(Duration::from_secs(15))
+        .build()
+    else {
+        return false;
+    };
+    let wav = silent_wav_pcm(1);
+    let part = reqwest::multipart::Part::bytes(wav.clone())
+        .file_name("probe.wav")
+        .mime_str("audio/wav")
+        .unwrap_or_else(|_| reqwest::multipart::Part::bytes(wav));
+    let form = reqwest::multipart::Form::new()
+        .part("file", part)
+        .text("model", "whisper")
+        .text("response_format", "verbose_json");
+    match client.post(&url).multipart(form).send().await {
+        Ok(resp) => resp.status().as_u16() != 404,
+        Err(_) => false,
+    }
+}
+
 /// Extract PIDs of processes LISTENING on exactly `port` from `netstat -ano`
 /// output. Strictly column-based: only the LOCAL address column's port is
 /// matched (exact string compare after the last `:`, so `:80` never matches
@@ -975,5 +1062,79 @@ mod tests {
         assert_eq!(parse_netstat_listening_pids(text, 80), vec![5150]);
         assert_eq!(parse_netstat_listening_pids(text, 8081), Vec::<u32>::new());
         let _ = crlf;
+    }
+
+    #[test]
+    fn silent_wav_pcm_builds_a_playable_header() {
+        let wav = silent_wav_pcm(1);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
+        // 16 kHz mono 16-bit for one second, plus the 44-byte header.
+        assert_eq!(wav.len(), 44 + 16_000 * 2);
+        // PCM payload is silence.
+        assert!(wav[44..].iter().all(|b| *b == 0));
+        // Declared sizes line up with the actual buffer (decoders trust these).
+        let riff_len = u32::from_le_bytes(wav[4..8].try_into().unwrap());
+        let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap());
+        assert_eq!(riff_len as usize, wav.len() - 8);
+        assert_eq!(data_len as usize, wav.len() - 44);
+    }
+
+    /// Stub listener answering every request with a fixed status, so the probe
+    /// can be exercised without a whisper binary.
+    async fn stub_responder(status_line: &'static str) -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = l.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "{}";
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn inference_probe_true_when_route_answers() {
+        let port = stub_responder("200 OK").await;
+        assert!(serves_inference_path(port).await);
+    }
+
+    /// whisper.cpp answers 400 for a body it cannot decode — that still proves
+    /// the route exists, so the probe must not read it as "missing".
+    #[tokio::test]
+    async fn inference_probe_true_on_non_404_rejection() {
+        let port = stub_responder("400 Bad Request").await;
+        assert!(serves_inference_path(port).await);
+    }
+
+    #[tokio::test]
+    async fn inference_probe_false_when_route_404s() {
+        let port = stub_responder("404 Not Found").await;
+        assert!(!serves_inference_path(port).await);
+    }
+
+    #[tokio::test]
+    async fn inference_probe_false_when_nothing_listens() {
+        let port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(!serves_inference_path(port).await);
     }
 }
