@@ -256,8 +256,15 @@ impl SttProvider for RemoteSttProvider {
         // are O(samples) CPU and previously ran inline on the async
         // runtime). The i16 samples come back for local diarization.
         let (wav_bytes, samples_i16) = tokio::task::spawn_blocking(move || {
-            let audio_16k_raw = audio_prep::to_16k_mono_f32(&audio);
-            let audio_16k = audio_prep::trim_trailing_silence(&audio_16k_raw, 0.01);
+            let mut audio_16k_raw = audio_prep::to_16k_mono_f32(&audio);
+            // Boost quiet input first: the silence gate below is absolute, so
+            // a low-level recording would otherwise be trimmed to a 0.5 s stub.
+            let gain = audio_prep::boost_quiet_audio(&mut audio_16k_raw);
+            if gain > 1.0 {
+                tracing::info!(gain, "boosted quiet recording before silence gate");
+            }
+            let audio_16k =
+                audio_prep::trim_trailing_silence(&audio_16k_raw, audio_prep::SILENCE_RMS);
             let samples_i16 = audio_prep::f32_to_i16(&audio_16k);
             let wav_bytes = audio_prep::write_pcm16_wav_bytes(&samples_i16, TARGET_SAMPLE_RATE);
             (wav_bytes, samples_i16)

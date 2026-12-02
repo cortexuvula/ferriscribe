@@ -87,6 +87,63 @@ pub fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
         .collect()
 }
 
+/// RMS gate below which a one-second window counts as silence (~-40 dBFS).
+///
+/// Callers must run [`boost_quiet_audio`] first: the gate is absolute, so a
+/// recording captured through a low-level input would otherwise read as
+/// silence end to end.
+pub const SILENCE_RMS: f32 = 0.01;
+
+/// RMS the loudest one-second window is boosted to when a recording is quiet.
+/// 0.02 ≈ -34 dBFS — twice the gate, so quiet speech survives it.
+const NORMALIZE_TARGET_RMS: f32 = 0.02;
+
+/// Ceiling on the boost (20 dB). A recording whose loudest window stays under
+/// `SILENCE_RMS / MAX_BOOST_GAIN` (~-60 dBFS) is treated as genuinely silent.
+const MAX_BOOST_GAIN: f32 = 10.0;
+
+/// Peak window RMS over `samples`, scanning in one-second windows.
+fn loudest_window_rms(samples: &[f32]) -> f32 {
+    const WINDOW: usize = 16_000; // 1 second at 16 kHz
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut loudest = 0.0_f32;
+    let mut pos = 0;
+    while pos < samples.len() {
+        let end = (pos + WINDOW).min(samples.len());
+        let window = &samples[pos..end];
+        let rms = (window.iter().map(|s| s * s).sum::<f32>() / window.len() as f32).sqrt();
+        loudest = loudest.max(rms);
+        pos = end;
+    }
+    loudest
+}
+
+/// Boost a quiet recording until its loudest one-second window reaches
+/// [`NORMALIZE_TARGET_RMS`], returning the gain applied (1.0 = untouched).
+///
+/// Microphones and virtual loopback devices can deliver speech around -56 dBFS
+/// RMS. Every window then sits below [`SILENCE_RMS`], so
+/// [`trim_trailing_silence`] treats the whole recording as silent and reduces
+/// an hour of speech to a 0.5 s stub. Boosting first also gives Whisper a
+/// healthier input level. Audio already at or above the target is left alone,
+/// and the gain is capped so digital near-silence isn't blown up into noise.
+pub fn boost_quiet_audio(samples: &mut [f32]) -> f32 {
+    if samples.is_empty() {
+        return 1.0;
+    }
+    let loudest = loudest_window_rms(samples);
+    if loudest >= NORMALIZE_TARGET_RMS || loudest <= 0.0 {
+        return 1.0;
+    }
+    let gain = (NORMALIZE_TARGET_RMS / loudest).min(MAX_BOOST_GAIN);
+    for s in samples.iter_mut() {
+        *s *= gain;
+    }
+    gain
+}
+
 /// Trim trailing silence from 16 kHz mono f32 audio.
 ///
 /// Scans backward from the end of the buffer in 1-second windows
@@ -367,6 +424,106 @@ mod tests {
         assert!(
             trimmed.len() <= 8_000,
             "all-silence should be trimmed to ~tail pad: got {}",
+            trimmed.len()
+        );
+    }
+
+    /// 1 kHz sine at `amplitude`, `secs` long, 16 kHz mono.
+    fn sine(amplitude: f32, secs: f32) -> Vec<f32> {
+        let n = (16_000.0 * secs) as usize;
+        (0..n)
+            .map(|i| amplitude * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 16_000.0).sin())
+            .collect()
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn boost_leaves_loud_audio_untouched() {
+        // -20 dBFS-ish speech: already well above the gate.
+        let mut samples = sine(0.3, 2.0);
+        let before = samples.clone();
+        let gain = boost_quiet_audio(&mut samples);
+        assert_eq!(gain, 1.0, "loud audio should not be boosted");
+        assert_eq!(samples, before, "loud audio must be byte-identical");
+    }
+
+    #[test]
+    fn boost_ignores_digital_silence() {
+        let mut samples = vec![0.0f32; 32_000];
+        let gain = boost_quiet_audio(&mut samples);
+        assert_eq!(gain, 1.0, "pure zeros must not be amplified");
+        assert!(samples.iter().all(|s| *s == 0.0), "no NaN from 0/0");
+        // Empty buffer is a no-op too.
+        let mut empty: Vec<f32> = Vec::new();
+        assert_eq!(boost_quiet_audio(&mut empty), 1.0);
+    }
+
+    #[test]
+    fn boost_caps_gain_on_near_silence() {
+        // ~ -74 dBFS room tone: gain must clamp at MAX_BOOST_GAIN.
+        let mut samples = sine(0.00028, 2.0);
+        let before = rms(&samples);
+        let gain = boost_quiet_audio(&mut samples);
+        assert!(gain <= MAX_BOOST_GAIN + 1e-6, "gain must be capped: {gain}");
+        assert!(
+            (rms(&samples) - before * gain).abs() < 1e-6,
+            "samples must be scaled by the returned gain"
+        );
+    }
+
+    #[test]
+    fn boost_lifts_quiet_speech_past_the_gate() {
+        // Field case (2026-12-02 visit): a virtual loopback device delivered
+        // speech whose loudest 1 s window measured 0.0098 RMS — 2% under the
+        // gate, so every window read as silence.
+        let mut samples = sine(0.0138, 3.0);
+        assert!(
+            loudest_window_rms(&samples) < SILENCE_RMS,
+            "fixture must sit under the gate"
+        );
+        let gain = boost_quiet_audio(&mut samples);
+        assert!(gain > 1.0, "quiet speech must be boosted");
+        assert!(
+            loudest_window_rms(&samples) >= SILENCE_RMS,
+            "boosted audio must clear the gate"
+        );
+        // No clipping: the whole point is a clean gain, not a limiter.
+        assert!(samples.iter().all(|s| s.abs() < 1.0), "boost must not clip");
+    }
+
+    #[test]
+    fn quiet_recording_survives_trim_after_boost() {
+        // The regression: boost + trim keeps all 3 s instead of stubbing it.
+        let mut quiet = sine(0.0138, 3.0);
+        let stubbed = trim_trailing_silence(&quiet, SILENCE_RMS);
+        assert!(
+            stubbed.len() <= 8_000,
+            "unboosted quiet audio collapses to the stub: got {}",
+            stubbed.len()
+        );
+
+        boost_quiet_audio(&mut quiet);
+        let kept = trim_trailing_silence(&quiet, SILENCE_RMS);
+        assert_eq!(
+            kept.len(),
+            quiet.len(),
+            "boosted quiet audio should keep every sample, got {}",
+            kept.len()
+        );
+    }
+
+    #[test]
+    fn boost_still_leaves_real_silence_a_stub() {
+        // Boost must not rescue a genuinely silent recording into a full pass.
+        let mut samples = sine(0.0001, 5.0); // -80 dBFS hiss
+        boost_quiet_audio(&mut samples);
+        let trimmed = trim_trailing_silence(&samples, SILENCE_RMS);
+        assert!(
+            trimmed.len() <= 8_000,
+            "near-silence should still trim to the stub, got {}",
             trimmed.len()
         );
     }
