@@ -6,7 +6,7 @@
 // Run: node --test scripts/audit-0429-guard.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { assessResidual } from './audit-0429-guard.mjs';
+import { assessResidual, REVIEW_BY } from './audit-0429-guard.mjs';
 
 // Minimal cargo-metadata-shaped fixture builder. `edges` maps a package id to
 // the ids of its resolved dependencies (all targets — cargo metadata's
@@ -50,7 +50,12 @@ const zip4 = ['zip', '4.6.1'];
 const zip8Dep = { 'docx-rs@0.4.22': ['zip@8.6.0'] };
 const zip9Dep = { 'medical-processing@0.1.0': ['zip@9.0.5'] };
 
-const WITHIN_WINDOW = new Date('2026-11-15T00:00:00Z');
+// Derived from REVIEW_BY so extending the review date does not need a test
+// edit (and cannot silently leave the expiry case asserting a past date).
+const DAY_MS = 86_400_000;
+const REVIEW_BY_MS = Date.parse(`${REVIEW_BY}T00:00:00Z`);
+const WITHIN_WINDOW = new Date(REVIEW_BY_MS - 2 * DAY_MS);
+const AFTER_WINDOW = new Date(REVIEW_BY_MS + 2 * DAY_MS);
 
 test('accepted residual: exactly zip 8.6.0 consumed only by docx-rs 0.4.22', () => {
   const m = fixture({
@@ -137,9 +142,9 @@ test('review window is enforced: past REVIEW_BY the gate fails even for the acce
     zips: [zip8, zip9],
     edges: { ...zip8Dep, ...zip9Dep },
   });
-  const v = assessResidual(m, new Date('2026-12-03T00:00:00Z'));
+  const v = assessResidual(m, AFTER_WINDOW);
   assert.equal(v.code, 3, v.message);
   assert.match(v.message, /expired/);
-  // ...but the day before the deadline it passes.
-  assert.equal(assessResidual(m, new Date('2026-12-02T00:00:00Z')).code, 0);
+  // ...but on the deadline day itself it passes.
+  assert.equal(assessResidual(m, new Date(REVIEW_BY_MS)).code, 0);
 });

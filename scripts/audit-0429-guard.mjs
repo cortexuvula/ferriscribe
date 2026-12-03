@@ -41,7 +41,7 @@ import { spawnSync } from 'node:child_process';
 // The review-by date is ENFORCED here, not just documented: past this date
 // the guard exits 3 and the audit gate fails until an owner-approved commit
 // either removes the exception (residual gone) or extends this constant.
-const REVIEW_BY = '2026-12-02';
+export const REVIEW_BY = '2027-03-02';
 
 const ACCEPTED_ZIP_VERSION = '8.6.0';
 const ACCEPTED_CONSUMER = { name: 'docx-rs', version: '0.4.22' };

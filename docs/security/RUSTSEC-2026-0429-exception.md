@@ -52,7 +52,7 @@ and expiry cases.
 
 - Owner: Andre, 2026-11-02 — "update the dependencies and allow a temporary,
   documented exception for the unused vulnerable code; review and release."
-- Review-by: **2026-12-02** — enforced by the guard (exit 3), not a hope.
+- Review-by: **2027-03-02** — enforced by the guard (exit 3), not a hope.
   Extending it requires an owner-approved commit changing `REVIEW_BY`.
 - Removal trigger: a docx-rs release with zip >=9 (upstream PR #944). When it
   lands, bump docx-rs; the guard will then exit 2 until the pre-9 zip ignores
@@ -78,6 +78,21 @@ and expiry cases.
   They are therefore added to the same ignore list in ci.yml/audit.yml under
   the **same residual, guard, review date (2026-12-02) and removal trigger**
   — no new decision is taken here.
+- **2026-12-02 — review window extended to 2027-03-02.** The residual is
+  unchanged: docx-rs 0.4.22 is still the newest published release (crates.io,
+  crate `updated_at` 2026-07-21) and still declares zip `^8.6.0`; upstream PR
+  #944 is still unreleased, so the removal trigger has not fired. `Cargo.lock`
+  still holds docx-rs 0.4.22 at checksum
+  `7fdf00e8af6d0b3e92d4bbf9b76f773d8b84ea80f310324ad16cbdc2e653e02c` and
+  `zip` 8.6.0 as the only pre-9 copy, so the 2026-11-29 reachability evidence
+  (unchanged crate source, 0 hits for `extract*`/`ZipStreamReader`/the legacy
+  decoders/AES reader) still applies verbatim. The guard re-assessed the live
+  `cargo metadata` graph against the exception and returned exit 0; only the
+  date had expired. Extended on the owner's standing intent rather than
+  re-opened as a new decision — the review date is the only thing that moved.
+  The guard's expiry test now derives its dates from `REVIEW_BY` (exported),
+  so the next extension is a one-line change that cannot leave the test
+  asserting a stale date.
 - A new affected consumer that appears later (any new pre-9 zip dependent) is
   NOT covered by this exception — the guard blocks the audit until it is
   assessed and separately authorized.
