@@ -299,10 +299,32 @@ fn bearer_from_enroll_response(v: &serde_json::Value) -> AppResult<String> {
 
 /// Phase 2b: persist the non-secret connection metadata next to the config.
 fn persist_connection_metadata(conn: &PairedConnection) -> AppResult<()> {
-    let json = serde_json::to_string(conn)?;
+    use std::io::Write;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let json = serde_json::to_vec(conn)?;
     let path = paired_connection_path()?;
-    std::fs::write(&path, json)?;
-    Ok(())
+    let temporary = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = (|| -> AppResult<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        // Rename is the commit point: no fallible operation follows it.
+        std::fs::rename(&temporary, &path)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&temporary);
+    result
 }
 
 /// Phase 3: load the pair-time config, build the office endpoints, and
@@ -695,6 +717,504 @@ pub async fn paired_endpoint() -> AppResult<Option<PairedConnection>> {
     Ok(Some(conn))
 }
 
+/// Poll the paired server's authenticated live ports. A transient outage or an
+/// older server leaves the saved pairing unchanged. Network work never holds
+/// the pair/unpair mutation lock; the snapshot is rechecked before publication.
+#[tauri::command]
+pub async fn refresh_paired_ports(app: tauri::AppHandle) -> AppResult<bool> {
+    // Complete publication independently of IPC cancellation; blocking writers
+    // additionally own the mutation guard so inner/test cancellation is safe.
+    tokio::spawn(async move {
+        use tauri::Manager;
+        let state = app.state::<AppState>();
+        refresh_paired_ports_inner(&state).await
+    })
+    .await
+    .map_err(crate::commands::join_err)?
+}
+
+pub(crate) async fn refresh_paired_ports_inner(state: &AppState) -> AppResult<bool> {
+    refresh_paired_ports_impl(
+        state,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+// Only endpoint ownership is retained; no credentials are cached here. The weak
+// database identity prevents a dropped/replaced AppState inheriting recovery.
+// Access and publication are serialized by cohere_settings_lock.
+#[derive(Clone)]
+struct PendingPortRefresh {
+    database: std::sync::Weak<medical_db::Database>,
+    original: PairedConnection,
+    // The actual prior save and the proposed save are both possible until
+    // metadata and live publication complete (including failed compensation).
+    targets: [Vec<(String, u16)>; 4],
+    bindings: [(String, u16); 4],
+    owned: [bool; 4],
+}
+
+static PENDING_PORT_REFRESHES: std::sync::Mutex<Vec<PendingPortRefresh>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn pending_port_refreshes() -> AppResult<std::sync::MutexGuard<'static, Vec<PendingPortRefresh>>> {
+    PENDING_PORT_REFRESHES
+        .lock()
+        .map_err(|_| AppError::Config("Cannot access paired port recovery".into()))
+}
+
+fn clear_pending_port_refresh(database: &std::sync::Arc<medical_db::Database>) -> AppResult<()> {
+    pending_port_refreshes()?.retain(|pending| {
+        pending
+            .database
+            .upgrade()
+            .is_some_and(|db| !std::sync::Arc::ptr_eq(&db, database))
+    });
+    Ok(())
+}
+
+const SERVICE_KEYS: [&str; 4] = [
+    "stt_remote_api_key",
+    "ollama_api_key",
+    "lmstudio_api_key",
+    "omlx_api_key",
+];
+
+fn service_mask(changed: &super::settings_helpers::RefreshedServices) -> [bool; 4] {
+    [changed.stt, changed.ollama, changed.lmstudio, changed.omlx]
+}
+
+fn service_bindings(config: &medical_core::types::settings::AppConfig) -> [(String, u16); 4] {
+    [
+        (config.stt_remote_host.clone(), config.stt_remote_port),
+        (config.ollama_host.clone(), config.ollama_port),
+        (config.lmstudio_host.clone(), config.lmstudio_port),
+        (config.omlx_host.clone(), config.omlx_port),
+    ]
+}
+
+fn recovering_services(
+    config: &medical_core::types::settings::AppConfig,
+    pending: Option<&PendingPortRefresh>,
+) -> [bool; 4] {
+    let bindings = service_bindings(config);
+    std::array::from_fn(|index| {
+        pending.is_some_and(|pending| {
+            pending.owned[index]
+                && (index != 0 || config.stt_mode == medical_core::types::settings::SttMode::Remote)
+                && (bindings[index] == pending.bindings[index]
+                    || pending.targets[index].contains(&bindings[index]))
+        })
+    })
+}
+
+/// Project every recognized saved state to the prior paired baseline. Credential
+/// ownership is checked separately before this projection can be committed.
+fn recovery_baseline(
+    config: &medical_core::types::settings::AppConfig,
+    pending: Option<&PendingPortRefresh>,
+    owns_key: impl Fn(&str) -> bool,
+) -> medical_core::types::settings::AppConfig {
+    let mut baseline = config.clone();
+    let recovering = recovering_services(config, pending);
+    if let Some(pending) = pending {
+        for (index, (host, port)) in [
+            (&mut baseline.stt_remote_host, &mut baseline.stt_remote_port),
+            (&mut baseline.ollama_host, &mut baseline.ollama_port),
+            (&mut baseline.lmstudio_host, &mut baseline.lmstudio_port),
+            (&mut baseline.omlx_host, &mut baseline.omlx_port),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if recovering[index] && owns_key(SERVICE_KEYS[index]) {
+                *host = pending.bindings[index].0.clone();
+                *port = pending.bindings[index].1;
+            }
+        }
+    }
+    baseline
+}
+
+#[cfg(test)]
+type MetadataWriter = std::sync::Arc<
+    dyn Fn(&PairedConnection, &medical_db::Connection) -> AppResult<()> + Send + Sync,
+>;
+
+async fn refresh_paired_ports_impl(
+    state: &AppState,
+    #[cfg(test)] before_write: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)] metadata_writer: Option<MetadataWriter>,
+) -> AppResult<bool> {
+    let (original, token, config) = {
+        // Pair metadata and the dedicated bearer form one identity snapshot.
+        // Pair/unpair cannot rotate just one half while it is being read.
+        let _snapshot = medical_stt_providers::models::cohere_settings_lock().await;
+        if state.sharing.read().await.is_some() {
+            return Ok(false);
+        }
+        let Some(original) = crate::state::load_paired_connection_offload().await else {
+            return Ok(false);
+        };
+        let Some(token) = crate::state::load_sharing_bearer_offload().await else {
+            return Ok(false);
+        };
+        let config = crate::commands::load_app_config(&state.db, "refresh paired ports").await?;
+        (original, token, config)
+    };
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|_| AppError::Other("Cannot build sharing client".into()))?;
+    let mut discovered = None;
+    for host in [original.lan.as_deref(), original.tailscale.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        medical_core::endpoint_policy::validate_local_endpoint(host, config.allow_public_endpoint)
+            .map_err(|e| AppError::invalid_endpoint_for(e, "sharing host"))?;
+        let url = format!(
+            "{}/ports",
+            medical_core::types::http_url(host, original.ports.pairing)
+        );
+        if let Ok(response) = client.get(url).bearer_auth(&token).send().await
+            && response.status().is_success()
+            && let Ok(ports) = response.json::<medical_sharing::mdns::ServerPorts>().await
+        {
+            discovered = Some((host.to_owned(), ports));
+            break;
+        }
+    }
+    let Some((host, ports)) = discovered else {
+        return Ok(false);
+    };
+    if [
+        ports.ollama,
+        ports.whisper,
+        ports.pairing,
+        ports.lmstudio,
+        ports.omlx,
+        ports.vocab,
+    ]
+    .contains(&Some(0))
+    {
+        return Ok(false);
+    }
+    let mut next = original.clone();
+    // Missing ports mean temporarily unready, never reset a paired endpoint to localhost.
+    if let Some(p) = ports.ollama {
+        next.ports.ollama = p;
+    }
+    if let Some(p) = ports.whisper {
+        next.ports.whisper = p;
+    }
+    if let Some(p) = ports.pairing {
+        next.ports.pairing = p;
+    }
+    next.ports.lmstudio = ports.lmstudio.or(next.ports.lmstudio);
+    next.ports.omlx = ports.omlx.or(next.ports.omlx);
+    next.ports.vocab = ports.vocab.or(next.ports.vocab);
+    let mutation = std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+    if state.sharing.read().await.is_some() {
+        return Ok(false);
+    }
+    let current = crate::state::load_paired_connection_offload().await;
+    if current.as_ref() != Some(&original)
+        || crate::state::load_sharing_bearer_offload().await.as_deref() != Some(token.as_str())
+    {
+        return Ok(false);
+    }
+    let pending = pending_port_refreshes()?
+        .iter()
+        .find(|pending| {
+            pending.original == original
+                && pending
+                    .database
+                    .upgrade()
+                    .is_some_and(|owner| std::sync::Arc::ptr_eq(&owner, &state.db))
+        })
+        .cloned();
+    if next.ports == original.ports && pending.is_none() {
+        return Ok(false);
+    }
+    let db = state.db.clone();
+    let keys = state.keys.clone();
+    let generation = state.stt_generation.clone();
+    let worker_mutation = mutation.clone();
+    let worker_next = next.clone();
+    let worker_token = token.clone();
+    let data_dir = state.data_dir.clone();
+    let (changed, mut ai, stt) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        // The worker owns the boundary even if the IPC/refresh future is aborted.
+        let _mutation = worker_mutation;
+        #[cfg(test)]
+        if let Some(hook) = before_write {
+            hook();
+        }
+        let conn = db.conn()?;
+        let mut config = medical_db::settings::SettingsRepo::load_config(&conn)?;
+        config.migrate();
+        medical_core::endpoint_policy::validate_local_endpoint(&host, config.allow_public_endpoint)
+            .map_err(|_| AppError::Config("Paired destination no longer permitted".into()))?;
+        let prior = config.clone();
+        let recovering = recovering_services(&config, pending.as_ref());
+        // First identify candidate services without changing the saved config.
+        // A failed credential read is not a confirmed custom override: abort
+        // before fencing generations or committing either store, so polling retries.
+        let mut candidates = recovery_baseline(&config, pending.as_ref(), |_| true);
+        let eligible = super::settings_helpers::refresh_paired_settings(
+            &mut candidates,
+            &original,
+            &worker_next.ports,
+            &host,
+            |_| true,
+        );
+        let mut owned_keys = [false; 4];
+        let mut service_credentials: [Option<String>; 4] = Default::default();
+        for (index, eligible) in service_mask(&eligible).into_iter().enumerate() {
+            if eligible || recovering[index] {
+                let value = keys.get_key(SERVICE_KEYS[index]).map_err(|_| {
+                    AppError::Config("Cannot establish paired credential ownership".into())
+                })?;
+                owned_keys[index] = value.as_deref().is_none_or(|value| value == worker_token);
+                service_credentials[index] = value;
+            }
+        }
+        let owns_key = |slot: &str| {
+            SERVICE_KEYS
+                .iter()
+                .position(|key| *key == slot)
+                .is_some_and(|index| owned_keys[index])
+        };
+        config = recovery_baseline(&config, pending.as_ref(), owns_key);
+        let baseline = config.clone();
+        let mut changed = super::settings_helpers::refresh_paired_settings(
+            &mut config,
+            &original,
+            &worker_next.ports,
+            &host,
+            owns_key,
+        );
+        // Recovery is independent of port-change eligibility: even a return
+        // to P needs a fenced save and live publication for still-owned services.
+        for (index, (changed, endpoint_host, port, advertised)) in [
+            (
+                &mut changed.stt,
+                &mut config.stt_remote_host,
+                &mut config.stt_remote_port,
+                Some(worker_next.ports.whisper),
+            ),
+            (
+                &mut changed.ollama,
+                &mut config.ollama_host,
+                &mut config.ollama_port,
+                Some(worker_next.ports.ollama),
+            ),
+            (
+                &mut changed.lmstudio,
+                &mut config.lmstudio_host,
+                &mut config.lmstudio_port,
+                worker_next.ports.lmstudio,
+            ),
+            (
+                &mut changed.omlx,
+                &mut config.omlx_host,
+                &mut config.omlx_port,
+                worker_next.ports.omlx,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if recovering[index] && owned_keys[index] {
+                let advertised = advertised.ok_or_else(|| {
+                    AppError::Config("Paired service recovery awaits an advertised port".into())
+                })?;
+                *changed = true;
+                *endpoint_host = host.clone();
+                *port = advertised;
+            }
+        }
+        let eps = super::paired_endpoints(&worker_next, Some(worker_token.clone()));
+        for (owned, endpoint) in [
+            (changed.stt, &eps.whisper),
+            (changed.ollama, &eps.ollama),
+            (changed.lmstudio, &eps.lmstudio),
+            (changed.omlx, &eps.omlx),
+        ] {
+            if owned && let Some(endpoint) = endpoint {
+                medical_core::endpoint_policy::validate_endpoint_pair(
+                    endpoint.lan.as_deref(),
+                    endpoint.tailscale.as_deref(),
+                    config.allow_public_endpoint,
+                )
+                .map_err(|_| AppError::Config("Paired endpoint preparation failed".into()))?;
+            }
+        }
+        // Build complete replacement bindings before metadata is consumed.
+        // Publication below only swaps prepared Arcs and cannot fail validation.
+        let ai = if changed.ollama || changed.lmstudio || changed.omlx {
+            let prepared =
+                crate::state::init_ai_providers(&config, eps.ollama, eps.lmstudio, eps.omlx);
+            if (changed.ollama && prepared.ollama.is_none())
+                || (changed.lmstudio && prepared.lmstudio.is_none())
+                || (changed.omlx && prepared.omlx.is_none())
+            {
+                return Err(AppError::Config(
+                    "Paired AI binding preparation failed".into(),
+                ));
+            }
+            Some(prepared)
+        } else {
+            None
+        };
+        let stt = if changed.stt {
+            let prepared =
+                crate::state::init_stt_providers_with_config(&data_dir, &config, eps.whisper);
+            if prepared.remote.is_none() {
+                return Err(AppError::Config(
+                    "Paired STT binding preparation failed".into(),
+                ));
+            }
+            Some(prepared)
+        } else {
+            None
+        };
+        // Readback established the actual saved prior state. Retain it AND
+        // the proposed state before any write, so failed R saves or successful
+        // compensation to Q cannot erase Q ownership. At most two targets per
+        // service are necessary: compensation can only restore this actual prior.
+        let prior_bindings = service_bindings(&prior);
+        let proposed_bindings = service_bindings(&config);
+        let record = PendingPortRefresh {
+            database: std::sync::Arc::downgrade(&db),
+            original: original.clone(),
+            targets: std::array::from_fn(|index| {
+                vec![
+                    prior_bindings[index].clone(),
+                    proposed_bindings[index].clone(),
+                ]
+            }),
+            bindings: service_bindings(&baseline),
+            owned: service_mask(&changed),
+        };
+        {
+            let mut records = pending_port_refreshes()?;
+            if let Some(existing) = records.iter_mut().find(|record| {
+                record
+                    .database
+                    .upgrade()
+                    .is_some_and(|owner| std::sync::Arc::ptr_eq(&owner, &db))
+            }) {
+                *existing = record;
+            } else {
+                records.retain(|record| record.database.strong_count() > 0);
+                records.push(record);
+            }
+        }
+        // Fence snapshots before ANY externally visible STT-input write,
+        // including credentials; failures must not make an old snapshot valid.
+        if changed.stt {
+            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut prior_keys = Vec::new();
+        let restore_keys = |prior_keys: &Vec<(&str, Option<String>)>| -> bool {
+            prior_keys.iter().fold(true, |success, (slot, value)| {
+                let restored = match value {
+                    Some(value) => keys.store_key(slot, value).is_ok(),
+                    None => keys.remove_key(slot).is_ok(),
+                };
+                restored && success
+            })
+        };
+        for (index, owned) in service_mask(&changed).into_iter().enumerate() {
+            if owned {
+                let slot = SERVICE_KEYS[index];
+                let value = service_credentials[index].clone();
+                if value.as_deref() != Some(worker_token.as_str()) {
+                    prior_keys.push((slot, value));
+                    if keys.store_key(slot, &worker_token).is_err() {
+                        if !restore_keys(&prior_keys) {
+                            tracing::error!("Paired credential rollback failed");
+                            return Err(AppError::Config(
+                                "Paired credential rollback failed".into(),
+                            ));
+                        }
+                        return Err(AppError::Config(
+                            "Cannot update paired service credential".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if medical_db::settings::SettingsRepo::save_config(&conn, &config).is_err() {
+            if !restore_keys(&prior_keys) {
+                tracing::error!("Paired credential rollback failed");
+                return Err(AppError::Config("Paired credential rollback failed".into()));
+            }
+            return Err(AppError::Config(
+                "Cannot save refreshed paired settings".into(),
+            ));
+        }
+        #[cfg(test)]
+        let persisted = match metadata_writer {
+            Some(writer) => writer(&worker_next, &conn),
+            None => persist_connection_metadata(&worker_next),
+        };
+        #[cfg(not(test))]
+        let persisted = persist_connection_metadata(&worker_next);
+        if persisted.is_err() {
+            let restored = medical_db::settings::SettingsRepo::save_config(&conn, &prior).is_ok();
+            let keys_restored = restore_keys(&prior_keys);
+            if !restored || !keys_restored {
+                tracing::error!("Paired port refresh rollback failed");
+                return Err(AppError::Config(
+                    "Paired port refresh rollback failed; settings and pairing need recovery"
+                        .into(),
+                ));
+            }
+            return Err(AppError::Config(
+                "Pairing metadata update failed; previous settings restored".into(),
+            ));
+        }
+        Ok((changed, ai, stt))
+    })
+    .await
+    .map_err(crate::commands::join_err)??;
+    if let Some(prepared) = ai.as_mut() {
+        let mut registry = state.ai_providers.lock().await;
+        if changed.ollama
+            && let Some(provider) = prepared.ollama.take()
+        {
+            registry.register(provider.clone());
+            *state.ollama_provider.write().await = Some(provider);
+        }
+        if changed.lmstudio
+            && let Some(provider) = prepared.lmstudio.take()
+        {
+            registry.register(provider.clone());
+            *state.lmstudio_provider.write().await = Some(provider);
+        }
+        if changed.omlx
+            && let Some(provider) = prepared.omlx.take()
+        {
+            registry.register(provider.clone());
+            *state.omlx_provider.write().await = Some(provider);
+        }
+    }
+    if let Some(prepared) = stt {
+        crate::commands::providers::publish_stt_locked(state, prepared, &mutation).await;
+    }
+    clear_pending_port_refresh(&state.db)?;
+    drop(mutation);
+    Ok(true)
+}
+
 /// Remove the keychain entry and the on-disk metadata. Idempotent.
 /// Also clears the per-service keychain slots and resets AppConfig fields
 /// the pair flow populated (Phase 3).
@@ -710,6 +1230,7 @@ pub async fn unpair(state: State<'_, AppState>) -> AppResult<()> {
 /// the real OS keychain.
 pub(crate) async fn unpair_inner(state: &AppState) -> AppResult<()> {
     let mutation = std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+    clear_pending_port_refresh(&state.db)?;
     state
         .stt_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -944,6 +1465,938 @@ mod tests {
             omlx,
             vocab: Some(11437),
         }
+    }
+
+    #[tokio::test]
+    async fn paired_client_refreshes_ports_without_repairing_or_changing_stt_mode() {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _serial = super::super::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.into(),
+                "pairing-token".into(),
+            )]),
+        );
+        let server = MockServer::start().await;
+        let config = medical_core::types::settings::AppConfig::default();
+        let (state, _) = build_test_state_with_recording(config.clone(), "synthetic").await;
+        let original = super::PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            label: "synthetic".into(),
+            ports: medical_sharing::qr::PairPorts {
+                pairing: server.address().port(),
+                ollama: 11435,
+                whisper: 8081,
+                ..Default::default()
+            },
+        };
+        super::persist_connection_metadata(&original).unwrap();
+        state
+            .keys
+            .store_key("stt_remote_api_key", "custom-stt-token")
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(path("/ports"))
+            .and(header("authorization", "Bearer pairing-token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"omlx":8001})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        assert!(super::refresh_paired_ports_inner(&state).await.unwrap());
+        assert_eq!(
+            state.keys.get_key("stt_remote_api_key").unwrap().as_deref(),
+            Some("custom-stt-token")
+        );
+        let paired = crate::state::load_paired_connection().unwrap();
+        assert_eq!(paired.ports.omlx, Some(8001));
+        assert_eq!(paired.ports.pairing, original.ports.pairing);
+        let updated = crate::commands::load_app_config(&state.db, "test")
+            .await
+            .unwrap();
+        assert_eq!(updated.omlx_port, 8001);
+        assert_eq!(updated.omlx_host, "127.0.0.1");
+        assert_eq!(
+            updated.stt_mode, config.stt_mode,
+            "refresh respects local recognition choice"
+        );
+        assert!(!super::refresh_paired_ports_inner(&state).await.unwrap());
+        std::fs::remove_file(super::paired_connection_path().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refreshed_stt_invalidates_a_paused_snapshot_and_requests_the_new_port() {
+        use medical_core::{
+            traits::SttProvider,
+            types::settings::{AppConfig, SttMode},
+        };
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _serial = super::super::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.into(),
+                "dedicated".into(),
+            )]),
+        );
+        let control = MockServer::start().await;
+        let target = MockServer::start().await;
+        let config = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: 8081,
+            ..Default::default()
+        };
+        let (state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                config,
+                "synthetic",
+            )
+            .await;
+        let state = std::sync::Arc::new(state);
+        let paired = super::PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            label: "synthetic".into(),
+            ports: medical_sharing::qr::PairPorts {
+                pairing: control.address().port(),
+                whisper: 8081,
+                ollama: 11435,
+                ..Default::default()
+            },
+        };
+        super::persist_connection_metadata(&paired).unwrap();
+        state
+            .keys
+            .store_key("stt_remote_api_key", "dedicated")
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(path("/ports"))
+            .and(header("authorization", "Bearer dedicated"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"whisper":target.address().port()})),
+            )
+            .mount(&control)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("authorization", "Bearer dedicated"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text":"synthetic","segments":[]})),
+            )
+            .expect(1)
+            .mount(&target)
+            .await;
+        let snapshot = crate::commands::providers::capture_provider_snapshot(&state)
+            .await
+            .unwrap();
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let worker_gate = gate.clone();
+        let worker_state = state.clone();
+        let stale = tokio::spawn(async move {
+            worker_gate.wait().await;
+            crate::commands::providers::publish_stt_snapshot(&worker_state, snapshot).await
+        });
+        super::refresh_paired_ports_inner(&state).await.unwrap();
+        gate.wait().await;
+        assert!(!stale.await.unwrap());
+        state
+            .remote_stt_provider
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .transcribe(
+                medical_core::types::AudioData {
+                    samples: vec![0.0; 16000],
+                    sample_rate: 16000,
+                    channels: 1,
+                },
+                medical_core::types::SttConfig::default(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        std::fs::remove_file(super::paired_connection_path().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_failure_after_save_rolls_back_and_invalidates_old_stt_snapshot_before_retry()
+    {
+        use medical_core::{
+            traits::SttProvider,
+            types::settings::{AppConfig, SttMode},
+        };
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _serial = super::super::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.into(),
+                "dedicated".into(),
+            )]),
+        );
+        let control = MockServer::start().await;
+        let target = MockServer::start().await;
+        let config = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: 8081,
+            ..Default::default()
+        };
+        let (state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                config,
+                "synthetic",
+            )
+            .await;
+        let state = std::sync::Arc::new(state);
+        let original = super::PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            label: "synthetic".into(),
+            ports: medical_sharing::qr::PairPorts {
+                pairing: control.address().port(),
+                whisper: 8081,
+                ollama: 11435,
+                ..Default::default()
+            },
+        };
+        super::persist_connection_metadata(&original).unwrap();
+        state
+            .keys
+            .store_key("stt_remote_api_key", "dedicated")
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(path("/ports"))
+            .and(header("authorization", "Bearer dedicated"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"whisper":target.address().port()})),
+            )
+            .expect(2)
+            .mount(&control)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("authorization", "Bearer dedicated"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text":"synthetic","segments":[]})),
+            )
+            .expect(1)
+            .mount(&target)
+            .await;
+        let snapshot = crate::commands::providers::capture_provider_snapshot(&state)
+            .await
+            .unwrap();
+        let generation = state
+            .stt_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let worker_gate = gate.clone();
+        let worker_state = state.clone();
+        let paused = tokio::spawn(async move {
+            worker_gate.wait().await;
+            crate::commands::providers::publish_stt_snapshot(&worker_state, snapshot).await
+        });
+        let attempted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = attempted.clone();
+        let error = super::refresh_paired_ports_impl(
+            &state,
+            None,
+            Some(std::sync::Arc::new(move |_, _| {
+                observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(medical_core::error::AppError::Config(
+                    "synthetic metadata persistence failure after save".into(),
+                ))
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(attempted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(error.to_string().contains("previous settings restored"));
+        assert!(
+            state
+                .stt_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > generation
+        );
+        assert_eq!(
+            crate::commands::load_app_config(&state.db, "test")
+                .await
+                .unwrap()
+                .stt_remote_port,
+            8081
+        );
+        assert_eq!(
+            crate::state::load_paired_connection().as_ref(),
+            Some(&original)
+        );
+        gate.wait().await;
+        assert!(!paused.await.unwrap());
+        assert!(super::refresh_paired_ports_inner(&state).await.unwrap());
+        assert_eq!(
+            crate::commands::load_app_config(&state.db, "test")
+                .await
+                .unwrap()
+                .stt_remote_port,
+            target.address().port()
+        );
+        assert_eq!(
+            crate::state::load_paired_connection()
+                .unwrap()
+                .ports
+                .whisper,
+            target.address().port()
+        );
+        state
+            .remote_stt_provider
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .transcribe(
+                medical_core::types::AudioData {
+                    samples: vec![0.0; 16000],
+                    sample_rate: 16000,
+                    channels: 1,
+                },
+                medical_core::types::SttConfig::default(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        std::fs::remove_file(super::paired_connection_path().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_lookup_failure_retries_without_consuming_ports_and_preserves_custom_keys() {
+        refresh_storage_fault_regression("read").await;
+        refresh_storage_fault_regression("custom").await;
+    }
+
+    #[tokio::test]
+    async fn failed_metadata_and_config_compensation_reconcile_owned_ports_on_retry() {
+        refresh_storage_fault_regression("double").await;
+    }
+
+    #[tokio::test]
+    async fn recovery_retains_q_when_the_next_r_save_fails() {
+        refresh_storage_fault_regression("r-save").await;
+    }
+
+    #[tokio::test]
+    async fn recovery_retains_q_when_r_metadata_failure_compensates_to_q() {
+        refresh_storage_fault_regression("r-metadata").await;
+    }
+
+    #[tokio::test]
+    async fn recovery_reconciles_a_return_to_unchanged_original_ports() {
+        refresh_storage_fault_regression("revert").await;
+    }
+
+    #[tokio::test]
+    async fn recovery_reconciles_reverted_stt_with_other_changes_then_stt_can_move_again() {
+        refresh_storage_fault_regression("mixed").await;
+    }
+
+    #[tokio::test]
+    async fn unpair_clears_failed_compensation_recovery_even_when_cleanup_fails() {
+        refresh_storage_fault_regression("unpair").await;
+        refresh_storage_fault_regression("unpair-cleanup").await;
+    }
+
+    #[tokio::test]
+    async fn recovery_respects_key_endpoint_and_local_edits_made_after_the_fault() {
+        for edit in ["edit-key", "edit-endpoint", "edit-local"] {
+            refresh_storage_fault_regression(edit).await;
+        }
+    }
+
+    async fn assert_current_stt_http(state: &crate::state::AppState) {
+        use medical_core::traits::SttProvider;
+        state
+            .remote_stt_provider
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .transcribe(
+                medical_core::types::AudioData {
+                    samples: vec![0.0; 16000],
+                    sample_rate: 16000,
+                    channels: 1,
+                },
+                medical_core::types::SttConfig::default(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn refresh_storage_fault_regression(fault: &str) {
+        use medical_core::{
+            traits::SttProvider,
+            types::settings::{AppConfig, SttMode},
+        };
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+        let _serial = super::super::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.into(),
+                "dedicated".into(),
+            )]),
+        );
+        let control = MockServer::start().await;
+        let target = MockServer::start().await;
+        let previous_target = MockServer::start().await;
+        let next_target = MockServer::start().await;
+        let p = previous_target.address().port();
+        let q = target.address().port();
+        let r = next_target.address().port();
+        let advertised = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(q));
+        let advertised_ai =
+            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(if fault == "revert" {
+                11435
+            } else {
+                31001
+            }));
+        let config = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: p,
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: 11435,
+            ..Default::default()
+        };
+        let (mut state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                config,
+                "synthetic",
+            )
+            .await;
+        let key_dir = tempfile::tempdir().unwrap();
+        state.keys = std::sync::Arc::new(
+            medical_security::key_storage::KeyStorage::open(key_dir.path()).unwrap(),
+        );
+        state
+            .keys
+            .store_key(
+                "stt_remote_api_key",
+                if fault == "custom" {
+                    "custom-stt"
+                } else {
+                    "dedicated"
+                },
+            )
+            .unwrap();
+        state.keys.store_key("ollama_api_key", "custom-ai").unwrap();
+        let original = super::PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            label: "synthetic".into(),
+            ports: medical_sharing::qr::PairPorts {
+                pairing: control.address().port(),
+                whisper: p,
+                ollama: 11435,
+                ..Default::default()
+            },
+        };
+        super::persist_connection_metadata(&original).unwrap();
+        let advertised_response = advertised.clone();
+        let advertised_ai_response = advertised_ai.clone();
+        Mock::given(method("GET"))
+            .and(path("/ports"))
+            .and(header("authorization", "Bearer dedicated"))
+            .respond_with(move |_: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "whisper":advertised_response.load(std::sync::atomic::Ordering::SeqCst),
+                    "ollama":advertised_ai_response.load(std::sync::atomic::Ordering::SeqCst)
+                }))
+            })
+            .mount(&control)
+            .await;
+        for (server, expected) in [
+            (
+                &target,
+                usize::from(matches!(fault, "read" | "double" | "mixed")),
+            ),
+            (
+                &previous_target,
+                usize::from(matches!(fault, "revert" | "mixed")),
+            ),
+            (
+                &next_target,
+                usize::from(matches!(fault, "r-save" | "r-metadata")),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .and(header("authorization", "Bearer dedicated"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"text":"synthetic","segments":[]})),
+                )
+                .expect(expected as u64)
+                .mount(server)
+                .await;
+        }
+        let initial = crate::commands::providers::capture_provider_snapshot(&state)
+            .await
+            .unwrap();
+        assert!(crate::commands::providers::publish_stt_snapshot(&state, initial).await);
+        let initial_config = crate::commands::load_app_config(&state.db, "test")
+            .await
+            .unwrap();
+        *state.ollama_provider.write().await =
+            crate::state::init_ai_providers(&initial_config, None, None, None).ollama;
+        let snapshot = crate::commands::providers::capture_provider_snapshot(&state)
+            .await
+            .unwrap();
+        let generation = state
+            .stt_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let old_stt = state.remote_stt_provider.read().await.clone().unwrap();
+        let old_ai = state.ollama_provider.read().await.clone().unwrap();
+        let key_path = key_dir.path().join("keys.json");
+        if fault == "read" {
+            let valid_keys = std::fs::read(&key_path).unwrap();
+            std::fs::write(&key_path, b"invalid JSON").unwrap();
+            let error = super::refresh_paired_ports_inner(&state).await.unwrap_err();
+            assert!(error.to_string().contains("credential ownership"));
+            assert_eq!(
+                state
+                    .stt_generation
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                generation
+            );
+            assert_eq!(
+                crate::commands::load_app_config(&state.db, "test")
+                    .await
+                    .unwrap()
+                    .stt_remote_port,
+                p
+            );
+            assert_eq!(
+                crate::state::load_paired_connection().as_ref(),
+                Some(&original)
+            );
+            assert!(std::sync::Arc::ptr_eq(
+                state.remote_stt_provider.read().await.as_ref().unwrap(),
+                &old_stt
+            ));
+            assert!(
+                !super::pending_port_refreshes()
+                    .unwrap()
+                    .iter()
+                    .any(|pending| pending
+                        .database
+                        .upgrade()
+                        .is_some_and(|db| std::sync::Arc::ptr_eq(&db, &state.db)))
+            );
+            std::fs::write(&key_path, valid_keys).unwrap();
+        } else if fault != "custom" {
+            let q = target.address().port();
+            let error = super::refresh_paired_ports_impl(&state,None,Some(std::sync::Arc::new(move |_, conn| {
+                assert_eq!(medical_db::settings::SettingsRepo::load_config(conn)?.stt_remote_port,q);
+                // Real SQLite failure of the compensating save, installed only
+                // after the Q write has succeeded, plus metadata publication failure.
+                conn.execute_batch("CREATE TRIGGER reject_refresh_compensation BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT, 'synthetic compensation failure'); END;")
+                    .map_err(|_| medical_core::error::AppError::Config("Cannot inject compensation fault".into()))?;
+                Err(medical_core::error::AppError::Config("synthetic metadata failure".into()))
+            }))).await.unwrap_err();
+            assert!(error.to_string().contains("rollback failed"));
+            assert_eq!(
+                crate::commands::load_app_config(&state.db, "test")
+                    .await
+                    .unwrap()
+                    .stt_remote_port,
+                q
+            );
+            assert_eq!(
+                crate::state::load_paired_connection().as_ref(),
+                Some(&original)
+            );
+            assert!(std::sync::Arc::ptr_eq(
+                state.remote_stt_provider.read().await.as_ref().unwrap(),
+                &old_stt
+            ));
+            assert!(
+                super::pending_port_refreshes()
+                    .unwrap()
+                    .iter()
+                    .any(|pending| pending
+                        .database
+                        .upgrade()
+                        .is_some_and(|db| std::sync::Arc::ptr_eq(&db, &state.db)))
+            );
+            state
+                .db
+                .conn()
+                .unwrap()
+                .execute_batch("DROP TRIGGER reject_refresh_compensation;")
+                .unwrap();
+        }
+        if !matches!(fault, "read" | "custom" | "double") {
+            let pending = || {
+                super::pending_port_refreshes()
+                    .unwrap()
+                    .iter()
+                    .find(|record| {
+                        record
+                            .database
+                            .upgrade()
+                            .is_some_and(|db| std::sync::Arc::ptr_eq(&db, &state.db))
+                    })
+                    .cloned()
+            };
+            if matches!(fault, "unpair" | "unpair-cleanup") {
+                let path = super::paired_connection_path().unwrap();
+                if fault == "unpair-cleanup" {
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                }
+                let result = super::unpair_inner(&state).await;
+                assert_eq!(result.is_err(), fault == "unpair-cleanup");
+                assert!(pending().is_none());
+                assert!(state.remote_stt_provider.read().await.is_none());
+                if fault == "unpair-cleanup" {
+                    std::fs::remove_dir(path).unwrap();
+                }
+                return;
+            }
+            if matches!(fault, "edit-key" | "edit-endpoint" | "edit-local") {
+                let mut edited = crate::commands::load_app_config(&state.db, "test")
+                    .await
+                    .unwrap();
+                if fault == "edit-key" {
+                    state
+                        .keys
+                        .store_key("stt_remote_api_key", "custom-after-fault")
+                        .unwrap();
+                }
+                if fault == "edit-endpoint" {
+                    edited.stt_remote_host = "localhost".into();
+                    edited.stt_remote_port = r;
+                }
+                if fault == "edit-local" {
+                    edited.stt_mode = SttMode::Local;
+                }
+                crate::commands::settings::save_settings_config(&state, &edited, None)
+                    .await
+                    .unwrap();
+                let edited_snapshot = crate::commands::providers::capture_provider_snapshot(&state)
+                    .await
+                    .unwrap();
+                assert!(
+                    crate::commands::providers::publish_stt_snapshot(&state, edited_snapshot).await
+                );
+                let edited_live = state.remote_stt_provider.read().await.clone();
+                assert!(super::refresh_paired_ports_inner(&state).await.unwrap());
+                let saved = crate::commands::load_app_config(&state.db, "test")
+                    .await
+                    .unwrap();
+                assert_eq!(saved.stt_remote_host, edited.stt_remote_host);
+                assert_eq!(saved.stt_remote_port, edited.stt_remote_port);
+                assert_eq!(saved.stt_mode, edited.stt_mode);
+                let live = state.remote_stt_provider.read().await.clone();
+                match (edited_live, live) {
+                    (Some(before), Some(after)) => assert!(std::sync::Arc::ptr_eq(&before, &after)),
+                    (None, None) => {}
+                    _ => panic!("refresh overwrote deliberate STT edit"),
+                }
+                if fault == "edit-key" {
+                    assert_eq!(
+                        state.keys.get_key("stt_remote_api_key").unwrap().as_deref(),
+                        Some("custom-after-fault")
+                    );
+                }
+                assert!(pending().is_none());
+            } else {
+                let desired = if matches!(fault, "r-save" | "r-metadata") {
+                    r
+                } else {
+                    p
+                };
+                advertised.store(desired, std::sync::atomic::Ordering::SeqCst);
+                if fault == "r-save" {
+                    state.db.conn().unwrap().execute_batch("CREATE TRIGGER reject_next_save BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT, 'synthetic next save failure'); END;").unwrap();
+                    assert!(super::refresh_paired_ports_inner(&state).await.is_err());
+                    state
+                        .db
+                        .conn()
+                        .unwrap()
+                        .execute_batch("DROP TRIGGER reject_next_save;")
+                        .unwrap();
+                } else if fault == "r-metadata" {
+                    let error = super::refresh_paired_ports_impl(
+                        &state,
+                        None,
+                        Some(std::sync::Arc::new(move |_, conn| {
+                            assert_eq!(
+                                medical_db::settings::SettingsRepo::load_config(conn)?
+                                    .stt_remote_port,
+                                r
+                            );
+                            Err(medical_core::error::AppError::Config(
+                                "synthetic second metadata failure".into(),
+                            ))
+                        })),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(error.to_string().contains("previous settings restored"));
+                }
+                if matches!(fault, "r-save" | "r-metadata") {
+                    assert_eq!(
+                        crate::commands::load_app_config(&state.db, "test")
+                            .await
+                            .unwrap()
+                            .stt_remote_port,
+                        q
+                    );
+                    assert_eq!(
+                        crate::state::load_paired_connection().as_ref(),
+                        Some(&original)
+                    );
+                    let record = pending().unwrap();
+                    assert!(record.targets[0].contains(&("127.0.0.1".into(), q)));
+                    assert!(record.targets[0].contains(&("127.0.0.1".into(), r)));
+                    assert!(std::sync::Arc::ptr_eq(
+                        state.remote_stt_provider.read().await.as_ref().unwrap(),
+                        &old_stt
+                    ));
+                }
+                assert!(super::refresh_paired_ports_inner(&state).await.unwrap());
+                assert_eq!(
+                    crate::commands::load_app_config(&state.db, "test")
+                        .await
+                        .unwrap()
+                        .stt_remote_port,
+                    desired
+                );
+                assert_eq!(
+                    crate::state::load_paired_connection()
+                        .unwrap()
+                        .ports
+                        .whisper,
+                    desired
+                );
+                assert!(pending().is_none());
+                assert_current_stt_http(&state).await;
+                if fault == "mixed" {
+                    // P STT recovery plus an unrelated advertised AI change must
+                    // not strand the later Q transition or consume custom AI.
+                    advertised.store(q, std::sync::atomic::Ordering::SeqCst);
+                    assert!(super::refresh_paired_ports_inner(&state).await.unwrap());
+                    assert_eq!(
+                        crate::commands::load_app_config(&state.db, "test")
+                            .await
+                            .unwrap()
+                            .stt_remote_port,
+                        q
+                    );
+                    assert_eq!(
+                        crate::state::load_paired_connection()
+                            .unwrap()
+                            .ports
+                            .whisper,
+                        q
+                    );
+                    assert!(pending().is_none());
+                    assert_current_stt_http(&state).await;
+                }
+                assert!(!crate::commands::providers::publish_stt_snapshot(&state, snapshot).await);
+            }
+            assert_eq!(
+                crate::commands::load_app_config(&state.db, "test")
+                    .await
+                    .unwrap()
+                    .ollama_port,
+                11435
+            );
+            assert_eq!(
+                state.keys.get_key("ollama_api_key").unwrap().as_deref(),
+                Some("custom-ai")
+            );
+            assert!(std::sync::Arc::ptr_eq(
+                state.ollama_provider.read().await.as_ref().unwrap(),
+                &old_ai
+            ));
+            std::fs::remove_file(super::paired_connection_path().unwrap()).unwrap();
+            return;
+        }
+        // Repeat the same Q advertisement after removing the fault. A confirmed
+        // custom key remains a deliberate override, unlike a failed lookup.
+        assert!(super::refresh_paired_ports_inner(&state).await.unwrap());
+        let saved = crate::commands::load_app_config(&state.db, "test")
+            .await
+            .unwrap();
+        assert_eq!(saved.ollama_port, 11435);
+        assert_eq!(
+            state.keys.get_key("ollama_api_key").unwrap().as_deref(),
+            Some("custom-ai")
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            state.ollama_provider.read().await.as_ref().unwrap(),
+            &old_ai
+        ));
+        assert_eq!(
+            crate::state::load_paired_connection()
+                .unwrap()
+                .ports
+                .whisper,
+            target.address().port()
+        );
+        assert!(
+            !super::pending_port_refreshes()
+                .unwrap()
+                .iter()
+                .any(|pending| pending
+                    .database
+                    .upgrade()
+                    .is_some_and(|db| std::sync::Arc::ptr_eq(&db, &state.db)))
+        );
+        if fault == "custom" {
+            assert_eq!(saved.stt_remote_port, p);
+            assert_eq!(
+                state
+                    .stt_generation
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                generation
+            );
+            assert_eq!(
+                state.keys.get_key("stt_remote_api_key").unwrap().as_deref(),
+                Some("custom-stt")
+            );
+            assert!(std::sync::Arc::ptr_eq(
+                state.remote_stt_provider.read().await.as_ref().unwrap(),
+                &old_stt
+            ));
+        } else {
+            assert_eq!(saved.stt_remote_port, target.address().port());
+            assert!(
+                state
+                    .stt_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    > generation
+            );
+            assert!(!crate::commands::providers::publish_stt_snapshot(&state, snapshot).await);
+            state
+                .remote_stt_provider
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .transcribe(
+                    medical_core::types::AudioData {
+                        samples: vec![0.0; 16000],
+                        sample_rate: 16000,
+                        channels: 1,
+                    },
+                    medical_core::types::SttConfig::default(),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+        std::fs::remove_file(super::paired_connection_path().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn aborted_refresh_worker_keeps_the_mutation_lock_until_its_write_finishes() {
+        use medical_core::types::settings::{AppConfig, SttMode};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _serial = super::super::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.into(),
+                "dedicated".into(),
+            )]),
+        );
+        let control = MockServer::start().await;
+        let config = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: 8081,
+            ..Default::default()
+        };
+        let (state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                config.clone(),
+                "synthetic",
+            )
+            .await;
+        let state = std::sync::Arc::new(state);
+        super::persist_connection_metadata(&super::PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            label: "synthetic".into(),
+            ports: medical_sharing::qr::PairPorts {
+                pairing: control.address().port(),
+                whisper: 8081,
+                ollama: 11435,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"whisper":8082})),
+            )
+            .mount(&control)
+            .await;
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = entered.clone();
+        let (release, receiver) = std::sync::mpsc::channel();
+        let receiver = std::sync::Mutex::new(receiver);
+        let worker_state = state.clone();
+        let refresh = tokio::spawn(async move {
+            super::refresh_paired_ports_impl(
+                &worker_state,
+                Some(std::sync::Arc::new(move || {
+                    signal.notify_one();
+                    receiver.lock().unwrap().recv().unwrap();
+                })),
+                None,
+            )
+            .await
+        });
+        entered.notified().await;
+        refresh.abort();
+        assert!(refresh.await.unwrap_err().is_cancelled());
+        let mut newer = config;
+        newer.stt_remote_port = 9090;
+        let save_state = state.clone();
+        let mut saving = tokio::spawn(async move {
+            crate::commands::settings::save_settings_config(&save_state, &newer, None).await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut saving)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        saving.await.unwrap().unwrap();
+        assert_eq!(
+            crate::commands::load_app_config(&state.db, "test")
+                .await
+                .unwrap()
+                .stt_remote_port,
+            9090
+        );
+        std::fs::remove_file(super::paired_connection_path().unwrap()).unwrap();
     }
 
     #[test]

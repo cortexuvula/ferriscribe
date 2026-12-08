@@ -485,7 +485,7 @@ where
     // Pre-flight: probe the remote AI endpoint before doing any work.
     // Skipped for loopback hosts; returns EndpointOffline on failure
     // without ever invoking the provider.
-    medical_core::preflight::preflight_for_command(command_kind, config).await?;
+    crate::commands::providers::preflight_for_command(state, command_kind, config).await?;
 
     let provider = resolve_provider(state, &settings.ai_provider).await?;
 

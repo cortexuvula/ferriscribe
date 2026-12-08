@@ -153,9 +153,24 @@ pub async fn save_settings(
     config: AppConfig,
     confirmed_trash_purge_count: Option<u32>,
 ) -> AppResult<()> {
-    save_settings_config(&state, &config, confirmed_trash_purge_count).await?;
-    super::screenshot_ocr::sync_hotkey_registration(&app, &config);
-    Ok(())
+    // Own the full operation independently of IPC cancellation, including rollback.
+    let _ = state;
+    let owner = app.clone();
+    tauri::async_runtime::spawn(async move {
+        use tauri::Manager;
+        let state = owner.state::<AppState>();
+        super::sharing::lifecycle::save_settings_with_sharing(
+            &state,
+            &config,
+            confirmed_trash_purge_count,
+            owner.clone(),
+        )
+        .await?;
+        super::screenshot_ocr::sync_hotkey_registration(&owner, &config);
+        Ok(())
+    })
+    .await
+    .map_err(|_| AppError::Config("Settings task failed".into()))?
 }
 
 pub(crate) fn stt_config_changed(a: &AppConfig, b: &AppConfig) -> bool {
@@ -180,10 +195,31 @@ pub(crate) fn stt_config_changed(a: &AppConfig, b: &AppConfig) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(crate) async fn save_settings_config(
     state: &AppState,
     config: &AppConfig,
     confirmed_trash_purge_count: Option<u32>,
+) -> AppResult<()> {
+    let _lifecycle = state.sharing_lifecycle.lock().await;
+    let mutation = Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+    if let Some(service) = state.sharing.read().await.as_ref() {
+        let previous = crate::commands::load_app_config(&state.db, "sharing settings").await?;
+        if super::sharing::lifecycle::sharing_stt_changed(&previous, config) {
+            let _ = service;
+            return Err(AppError::Config(
+                "Active Office Sharing changes require transactional settings save".into(),
+            ));
+        }
+    }
+    save_settings_config_locked(state, config, confirmed_trash_purge_count, mutation).await
+}
+
+pub(crate) async fn save_settings_config_locked(
+    state: &AppState,
+    config: &AppConfig,
+    confirmed_trash_purge_count: Option<u32>,
+    mutation: Arc<tokio::sync::MutexGuard<'static, ()>>,
 ) -> AppResult<()> {
     validate_prompt_overrides(config)?;
     validate_max_speakers(config)?;
@@ -195,7 +231,6 @@ pub(crate) async fn save_settings_config(
     // `config` stays available for the post-save hotkey re-registration.
     let mut config_to_save = config.clone();
     let generation = Arc::clone(&state.stt_generation);
-    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     tokio::task::spawn_blocking(move || -> AppResult<()> {
         // Keep the boundary held even if the IPC caller is cancelled.
         let _mutation = mutation;

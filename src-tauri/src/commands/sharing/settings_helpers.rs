@@ -25,6 +25,80 @@ pub fn apply_paired_settings(cfg: &mut AppConfig, host: &str, ports: &PairPorts)
     }
 }
 
+/// Services still owned by the pairing. Refresh never has explicit Pair's
+/// authority to overwrite a local/custom endpoint or a custom credential.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct RefreshedServices {
+    pub stt: bool,
+    pub ollama: bool,
+    pub lmstudio: bool,
+    pub omlx: bool,
+}
+
+pub(super) fn refresh_paired_settings(
+    cfg: &mut AppConfig,
+    old: &super::PairedConnection,
+    next: &PairPorts,
+    host: &str,
+    owns_key: impl Fn(&str) -> bool,
+) -> RefreshedServices {
+    let paired_host =
+        |h: &str| old.lan.as_deref() == Some(h) || old.tailscale.as_deref() == Some(h);
+    let bound = |h: &str, port: u16, previous: u16| paired_host(h) && port == previous;
+    let optional = |h: &str, port: u16, previous: Option<u16>, default_port: u16, active: bool| {
+        if let Some(previous) = previous {
+            return bound(h, port, previous);
+        }
+        !active && port == default_port && (h.is_empty() || h == "localhost" || paired_host(h))
+    };
+    let changed = RefreshedServices {
+        stt: next.whisper != old.ports.whisper
+            && cfg.stt_mode == SttMode::Remote
+            && bound(&cfg.stt_remote_host, cfg.stt_remote_port, old.ports.whisper)
+            && owns_key("stt_remote_api_key"),
+        ollama: next.ollama != old.ports.ollama
+            && bound(&cfg.ollama_host, cfg.ollama_port, old.ports.ollama)
+            && owns_key("ollama_api_key"),
+        lmstudio: next.lmstudio != old.ports.lmstudio
+            && next.lmstudio.is_some()
+            && optional(
+                &cfg.lmstudio_host,
+                cfg.lmstudio_port,
+                old.ports.lmstudio,
+                1234,
+                cfg.ai_provider == "lmstudio",
+            )
+            && owns_key("lmstudio_api_key"),
+        omlx: next.omlx != old.ports.omlx
+            && next.omlx.is_some()
+            && optional(
+                &cfg.omlx_host,
+                cfg.omlx_port,
+                old.ports.omlx,
+                8000,
+                cfg.ai_provider == "omlx",
+            )
+            && owns_key("omlx_api_key"),
+    };
+    if changed.stt {
+        cfg.stt_remote_host = host.into();
+        cfg.stt_remote_port = next.whisper;
+    }
+    if changed.ollama {
+        cfg.ollama_host = host.into();
+        cfg.ollama_port = next.ollama;
+    }
+    if changed.lmstudio {
+        cfg.lmstudio_host = host.into();
+        cfg.lmstudio_port = next.lmstudio.expect("advertised port");
+    }
+    if changed.omlx {
+        cfg.omlx_host = host.into();
+        cfg.omlx_port = next.omlx.expect("advertised port");
+    }
+    changed
+}
+
 /// Reset the AppConfig fields the pair flow populated, back to local defaults.
 /// Preserves `cfg.ai_provider`.
 pub fn reset_paired_settings(cfg: &mut AppConfig) {
@@ -57,6 +131,74 @@ mod tests {
             omlx,
             vocab: Some(11437),
         }
+    }
+
+    #[test]
+    fn background_refresh_preserves_independent_local_custom_and_vocab_only_choices() {
+        let old = super::super::PairedConnection {
+            lan: Some("192.168.1.2".into()),
+            tailscale: None,
+            label: "synthetic".into(),
+            ports: ports(None),
+        };
+        let mut next = old.ports.clone();
+        next.whisper = 8082;
+        next.ollama = 11438;
+        next.omlx = Some(8001);
+        for local_stt in [false, true] {
+            for custom_ai in ["localhost", "192.168.1.9"] {
+                let mut config = AppConfig {
+                    ai_provider: "lmstudio".into(),
+                    lmstudio_host: custom_ai.into(),
+                    stt_mode: if local_stt {
+                        SttMode::Local
+                    } else {
+                        SttMode::Remote
+                    },
+                    stt_remote_host: "192.168.1.2".into(),
+                    stt_remote_port: 8081,
+                    ..Default::default()
+                };
+                let changed =
+                    refresh_paired_settings(&mut config, &old, &next, "192.168.1.2", |_| true);
+                assert_eq!(config.lmstudio_host, custom_ai);
+                assert!(!changed.lmstudio);
+                assert!(!changed.ollama);
+                assert_eq!(changed.stt, !local_stt);
+                assert_eq!(config.stt_remote_port, if local_stt { 8081 } else { 8082 });
+                assert!(changed.omlx);
+                assert_eq!(config.omlx_port, 8001);
+            }
+        }
+        let mut config = AppConfig {
+            ai_provider: "omlx".into(),
+            ..Default::default()
+        };
+        assert!(
+            !refresh_paired_settings(&mut config, &old, &next, "192.168.1.2", |_| true).omlx,
+            "active local oMLX is an intentional choice"
+        );
+        config.ai_provider = "ollama".into();
+        config.omlx_host = "127.0.0.1".into();
+        assert!(
+            !refresh_paired_settings(&mut config, &old, &next, "192.168.1.2", |_| true).omlx,
+            "explicit loopback override is not an untouched default"
+        );
+        let before = serde_json::to_value(&config).unwrap();
+        let mut vocab = old.ports.clone();
+        vocab.vocab = Some(11439);
+        assert_eq!(
+            refresh_paired_settings(&mut config, &old, &vocab, "192.168.1.2", |_| true),
+            RefreshedServices::default()
+        );
+        assert_eq!(serde_json::to_value(&config).unwrap(), before);
+        config.stt_mode = SttMode::Remote;
+        config.stt_remote_host = "192.168.1.2".into();
+        config.stt_remote_port = 8081;
+        assert!(
+            !refresh_paired_settings(&mut config, &old, &next, "192.168.1.2", |_| false).stt,
+            "custom service credentials are not pairing-owned"
+        );
     }
 
     #[test]

@@ -17,14 +17,18 @@ pub async fn start_sharing(
     app_handle: tauri::AppHandle,
     friendly_name: String,
 ) -> AppResult<()> {
-    start_sharing_inner(&state, friendly_name.clone(), app_handle).await?;
-    // Persist after a successful start so a crash mid-start doesn't leave a
-    // stale config that would auto-resume into a half-built service.
-    write_server_config(&ServerConfig {
-        version: 1,
-        friendly_name,
-    })?;
-    Ok(())
+    let _ = state;
+    tokio::spawn(async move {
+        use tauri::Manager;
+        let state = app_handle.state::<AppState>();
+        start_sharing_inner(&state, friendly_name.clone(), app_handle.clone()).await?;
+        write_server_config(&ServerConfig {
+            version: 1,
+            friendly_name,
+        })
+    })
+    .await
+    .map_err(crate::commands::join_err)?
 }
 
 /// Body of the `start_sharing` command, factored out so the app-startup
@@ -48,14 +52,24 @@ pub async fn start_sharing_inner(
     // stopped. Holding this across start() only delays concurrent
     // lifecycle ops — status polling reads the sharing slot, never this.
     let _lifecycle = state.sharing_lifecycle.lock().await;
+    let _mutation = medical_stt_providers::models::cohere_settings_lock().await;
+    let settings = crate::commands::load_app_config(&state.db, "sharing start").await?;
+    let config = build_sharing_config(state, friendly_name, &settings).await?;
+    start_sharing_locked(state, config, app_handle, None).await
+}
+
+async fn start_sharing_locked(
+    state: &AppState,
+    cfg: SharingConfig,
+    app_handle: tauri::AppHandle,
+    model_start_timeout: Option<std::time::Duration>,
+) -> AppResult<()> {
     {
         let sharing_slot = state.sharing.read().await;
         if sharing_slot.is_some() {
             return Err(AppError::Other("sharing already running".into()));
         }
     }
-    let cfg = build_sharing_config(friendly_name).await?;
-    let service = Arc::new(SharingService::new(cfg).map_err(|e| AppError::Other(e.to_string()))?);
     // The ReadinessWatcher's probe client has no dependency on the started
     // service — build it before start() so its (rare) failure doesn't need
     // service cleanup.
@@ -64,13 +78,9 @@ pub async fn start_sharing_inner(
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .map_err(|e| AppError::Other(e.to_string()))?;
-    // Bind ports + start whisper here, BEFORE taking the write lock. On error,
-    // stop the service so the whisper child isn't orphaned.
-    if let Err(e) = service.start().await {
-        let _ = service.stop().await;
-        return Err(AppError::Other(e.to_string()));
-    }
-
+    let service =
+        start_prepared_sharing_service(cfg, std::time::Duration::from_secs(5), model_start_timeout)
+            .await?;
     // Spawn the vocab CRUD API on the configured port. Failures here are
     // logged but don't abort sharing — clients on older versions don't
     // expect a vocab API anyway, so they degrade gracefully. The app handle
@@ -121,6 +131,7 @@ pub async fn start_sharing_inner(
             // task and would leak otherwise.
             (v.detach)();
             v.server.abort();
+            let _ = v.server.await;
         }
         let _ = service.stop().await;
         return Err(e);
@@ -237,6 +248,10 @@ pub async fn stop_sharing_inner(state: &AppState) -> AppResult<()> {
     // cleanly stops it — instead of racing to an empty slot and returning
     // Ok while the start installs a running server behind us.
     let _lifecycle = state.sharing_lifecycle.lock().await;
+    stop_sharing_locked(state).await
+}
+
+async fn stop_sharing_locked(state: &AppState) -> AppResult<()> {
     // Stop the sharing service, but keep its error for the return: the
     // vocab API teardown below must run regardless — early-returning on a
     // service-stop failure would leave the HTTP API (and its event
@@ -254,6 +269,7 @@ pub async fn stop_sharing_inner(state: &AppState) -> AppResult<()> {
         // the app exits — accumulating two per stop→start cycle.
         (v.detach)();
         v.server.abort();
+        let _ = v.server.await;
     }
     if let Some(e) = service_stop_err {
         return Err(e);
@@ -311,6 +327,136 @@ pub async fn stop_sharing_inner(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
+pub(crate) fn sharing_stt_changed(
+    a: &medical_core::types::settings::AppConfig,
+    b: &medical_core::types::settings::AppConfig,
+) -> bool {
+    a.local_stt_engine != b.local_stt_engine
+        || match b.local_stt_engine {
+            medical_core::types::settings::LocalSttEngine::Cohere => {
+                a.cohere_model != b.cohere_model
+            }
+            medical_core::types::settings::LocalSttEngine::Whisper => {
+                a.whisper_model != b.whisper_model
+            }
+        }
+}
+
+/// Prebuild before committing settings. Start consumes that exact prepared
+/// configuration; any startup/save failure restores the previous service.
+pub(crate) async fn save_settings_with_sharing(
+    state: &AppState,
+    proposed: &medical_core::types::settings::AppConfig,
+    confirmation: Option<u32>,
+    app: tauri::AppHandle,
+) -> AppResult<()> {
+    let _lifecycle = state.sharing_lifecycle.lock().await;
+    let mutation = Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+    let previous = crate::commands::load_app_config(&state.db, "sharing settings").await?;
+    let current = state
+        .sharing
+        .read()
+        .await
+        .as_ref()
+        .map(|service| service.config().clone());
+    let Some(current) = current.filter(|_| sharing_stt_changed(&previous, proposed)) else {
+        return crate::commands::settings::save_settings_config_locked(
+            state,
+            proposed,
+            confirmation,
+            mutation,
+        )
+        .await;
+    };
+    let prepared = build_sharing_config(state, current.friendly_name.clone(), proposed).await?;
+    let proposed_identity = (
+        prepared.cohere_server_binary.clone(),
+        prepared.whisper_model_path.clone(),
+    );
+    apply_prepared_sharing_change(
+        current,
+        prepared,
+        |config| {
+            let check_ready = (
+                config.cohere_server_binary.clone(),
+                config.whisper_model_path.clone(),
+            ) == proposed_identity;
+            let app = app.clone();
+            Box::pin(async move {
+                start_sharing_locked(
+                    state,
+                    config,
+                    app,
+                    check_ready.then_some(std::time::Duration::from_secs(60)),
+                )
+                .await?;
+                Ok(())
+            })
+        },
+        || Box::pin(stop_sharing_locked(state)),
+        || {
+            Box::pin(crate::commands::settings::save_settings_config_locked(
+                state,
+                proposed,
+                confirmation,
+                mutation.clone(),
+            ))
+        },
+    )
+    .await
+}
+
+/// Shared by the production start path and process-level switch regressions.
+/// A slow model gets a separate deadline; any failed child is stopped/reaped.
+async fn start_prepared_sharing_service(
+    config: SharingConfig,
+    gate: std::time::Duration,
+    model_timeout: Option<std::time::Duration>,
+) -> AppResult<Arc<SharingService>> {
+    let service = Arc::new(
+        SharingService::new(config)
+            .map_err(|_| AppError::Config("Cannot prepare Office Sharing".into()))?,
+    );
+    let result = match service.start_with_gate(gate).await {
+        Ok(()) => match model_timeout {
+            Some(timeout) => service.wait_for_stt_ready(timeout).await,
+            None => Ok(()),
+        },
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        let _ = service.stop().await;
+        return Err(AppError::Config(error.to_string()));
+    }
+    Ok(service)
+}
+
+type SharingOperation<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<()>> + Send + 'a>>;
+
+/// Commit only after startup succeeds; rollback uses the original exact config.
+async fn apply_prepared_sharing_change<'a>(
+    previous: SharingConfig,
+    prepared: SharingConfig,
+    mut start: impl FnMut(SharingConfig) -> SharingOperation<'a>,
+    mut stop: impl FnMut() -> SharingOperation<'a>,
+    commit: impl FnOnce() -> SharingOperation<'a>,
+) -> AppResult<()> {
+    stop().await?;
+    let result = match start(prepared).await {
+        Ok(()) => commit().await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        let _ = stop().await;
+        if start(previous).await.is_err() {
+            return Err(AppError::Config("Settings unchanged; Office Sharing could not restart. Resolve the port/runtime error and start sharing again.".into()));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn sharing_status(state: State<'_, AppState>) -> AppResult<SharingStatusDto> {
     if let Some(s) = state.sharing.read().await.as_ref() {
@@ -320,6 +466,8 @@ pub async fn sharing_status(state: State<'_, AppState>) -> AppResult<SharingStat
             enabled: false,
             ollama_ok: false,
             whisper_ok: false,
+            stt_engine: String::new(),
+            stt_model: String::new(),
             lmstudio_ok: false,
             omlx_ok: false,
             mdns_ok: false,
@@ -329,7 +477,11 @@ pub async fn sharing_status(state: State<'_, AppState>) -> AppResult<SharingStat
     }
 }
 
-async fn build_sharing_config(friendly_name: String) -> AppResult<SharingConfig> {
+async fn build_sharing_config(
+    state: &AppState,
+    friendly_name: String,
+    settings: &medical_core::types::settings::AppConfig,
+) -> AppResult<SharingConfig> {
     use medical_security::keychain;
     use rand::RngCore;
 
@@ -344,7 +496,8 @@ async fn build_sharing_config(friendly_name: String) -> AppResult<SharingConfig>
             AppError::Other("FerriScribe's database hasn't been initialized yet. Restart the app and try again.".into())
         })?;
 
-    let app_data = super::app_data_dir()?;
+    let app_data = state.data_dir.clone();
+    let (cohere_server_binary, model_path) = prepare_sharing_stt(&app_data, settings).await?;
     let mut whisper_api = [0u8; 16];
     rand::rng().fill_bytes(&mut whisper_api);
     // LM Studio and oMLX are always candidates in office mode. The start()
@@ -365,10 +518,60 @@ async fn build_sharing_config(friendly_name: String) -> AppResult<SharingConfig>
         token_store_path: app_data.join("sharing.db"),
         token_store_key: key,
         binary_dir: app_data.join("bin"),
-        whisper_model_path: app_data.join("models/whisper/ggml-large-v3-turbo.bin"),
+        cohere_runtime_verifier: cohere_server_binary.as_ref().map(|_| {
+            let data = state.data_dir.clone();
+            Arc::new(move || medical_stt_providers::models::verified_cohere_server(&data).is_ok())
+                as medical_sharing::whisper_supervisor::RuntimeVerifier
+        }),
+        cohere_server_binary,
+        whisper_model_path: model_path,
         whisper_internal_api_key: hex::encode(whisper_api),
         version: env!("CARGO_PKG_VERSION").to_string(),
     })
+}
+
+async fn prepare_sharing_stt(
+    data_dir: &std::path::Path,
+    settings: &medical_core::types::settings::AppConfig,
+) -> AppResult<(
+    Option<(std::path::PathBuf, u64, String)>,
+    std::path::PathBuf,
+)> {
+    if settings.local_stt_engine == medical_core::types::settings::LocalSttEngine::Cohere {
+        use medical_stt_providers::models;
+        // Reject unsupported platforms before any model selection can be saved.
+        let _ = models::cohere_runtime_path(data_dir).map_err(|_| {
+            AppError::Config("Cohere Office Sharing is unsupported on this platform".into())
+        })?;
+        let data = data_dir.to_owned();
+        let model = settings.cohere_model.clone();
+        let ready = models::available_cohere_models(&data)
+            .iter()
+            .any(|m| m.id == model && m.downloaded);
+        if !ready {
+            return Err(AppError::Other(
+                "Download the selected Cohere model before starting Office Sharing".into(),
+            ));
+        }
+        let verified = tokio::task::spawn_blocking(move || models::verified_cohere_server(&data))
+            .await
+            .map_err(crate::commands::join_err)?
+            .map_err(|_| AppError::Other("Cohere server verification failed".into()))?;
+        Ok((
+            Some(verified),
+            models::cohere_model_path(data_dir, &model)
+                .map_err(|_| AppError::Other("Invalid Cohere model".into()))?,
+        ))
+    } else {
+        Ok((
+            None,
+            medical_stt_providers::models::whisper_model_path(
+                data_dir,
+                medical_stt_providers::models::whisper_model_filename(&settings.whisper_model)
+                    .ok_or_else(|| AppError::Other("Unknown Whisper model".into()))?,
+            ),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +580,384 @@ mod tests {
     use super::{ServerConfig, stop_sharing_inner, write_server_config};
     use crate::commands::generation::test_helpers::build_test_state_with_recording;
     use medical_core::types::settings::AppConfig;
+
+    /// Exercises the production service starter and transaction with native children,
+    /// including readiness later than the advertisement gate and rollback/reaping.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_model_start_wait_commits_late_ready_and_rolls_back_exit_or_timeout() {
+        let _serial = test_app_data_guard().await;
+        use medical_core::types::settings::LocalSttEngine;
+        use medical_db::settings::SettingsRepo;
+        use medical_sharing::SharingConfig;
+        use sha2::{Digest, Sha256};
+        use std::{sync::Arc, time::Duration};
+        let Some(compiler) = ["cc", "clang", "gcc"].into_iter().find(|cc| {
+            std::process::Command::new(cc)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }) else {
+            eprintln!("SKIP native lifecycle readiness test: no C compiler installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("server.c");
+        std::fs::write(&source, r#"
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+ int port=0; const char *mode="ready";
+ for(int i=1;i+1<argc;i++) {
+  if(!strcmp(argv[i],"--port")) port=atoi(argv[i+1]);
+  if(!strcmp(argv[i],"--model-dir") || !strcmp(argv[i],"-m")) mode=argv[i+1];
+ }
+ char log[4096]; snprintf(log,sizeof log,"%s",argv[0]);
+ char *slash=strrchr(log,'/'); if(!slash) return 2; strcpy(slash+1,"pids");
+ FILE *f=fopen(log,"a"); if(f) {fprintf(f,"%d %s\n",getpid(),mode);fclose(f);}
+ if(!strcmp(mode,"exit")) return 3;
+ if(!strcmp(mode,"never")) {for(;;) pause();}
+ if(!strcmp(mode,"delay")) usleep(250000);
+ int s=socket(AF_INET,SOCK_STREAM,0), one=1;
+ setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
+ struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_port=htons(port);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+ if(bind(s,(struct sockaddr*)&a,sizeof a)||listen(s,16)) return 4;
+ for(;;) {int c=accept(s,0,0); if(c<0)continue;char b[4096];read(c,b,sizeof b);
+ const char *r="HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+ write(c,r,strlen(r));close(c);}
+}
+"#).unwrap();
+        let whisper = dir.path().join("whisper-server");
+        assert!(
+            std::process::Command::new(compiler)
+                .arg(&source)
+                .arg("-o")
+                .arg(&whisper)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cohere = dir.path().join("transcribe-server");
+        std::fs::copy(&whisper, &cohere).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../crates/sharing/whisper-manifest.json"
+        ))
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".whisper-manifest-version"),
+            manifest["version"].as_str().unwrap(),
+        )
+        .unwrap();
+        let bytes = std::fs::read(&cohere).unwrap();
+        let identity = (
+            cohere,
+            bytes.len() as u64,
+            format!("{:x}", Sha256::digest(bytes)),
+        );
+        // Hold all allocations together so none of the selected ports alias.
+        let listeners: Vec<_> = (0..5)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let ports: Vec<_> = listeners
+            .iter()
+            .map(|l| l.local_addr().unwrap().port())
+            .collect();
+        drop(listeners);
+        let old = SharingConfig {
+            friendly_name: "native-readiness-test".into(),
+            binary_dir: dir.path().into(),
+            whisper_model_path: "ready".into(),
+            whisper_internal_port: ports[0],
+            whisper_proxy_port: ports[1],
+            ollama_proxy_port: ports[2],
+            pairing_port: ports[3],
+            vocab_port: ports[4],
+            token_store_path: dir.path().join("tokens.db"),
+            ..Default::default()
+        };
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        for mode in ["delay", "exit", "never"] {
+            SettingsRepo::save_config(&db.conn().unwrap(), &AppConfig::default()).unwrap();
+            let initial = super::start_prepared_sharing_service(
+                old.clone(),
+                Duration::from_millis(20),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+            let live = Arc::new(tokio::sync::Mutex::new(Some(initial)));
+            let mut next = old.clone();
+            next.cohere_server_binary = Some(identity.clone());
+            next.cohere_runtime_verifier = Some(Arc::new(|| true));
+            next.whisper_model_path = mode.into();
+            let start_live = live.clone();
+            let stop_live = live.clone();
+            let commit_db = db.clone();
+            let result = super::apply_prepared_sharing_change(
+                old.clone(),
+                next,
+                move |config| {
+                    let live = start_live.clone();
+                    Box::pin(async move {
+                        let service = super::start_prepared_sharing_service(
+                            config,
+                            Duration::from_millis(20),
+                            Some(Duration::from_secs(3)),
+                        )
+                        .await?;
+                        *live.lock().await = Some(service);
+                        Ok(())
+                    })
+                },
+                move || {
+                    let live = stop_live.clone();
+                    Box::pin(async move {
+                        if let Some(service) = live.lock().await.take() {
+                            service.stop().await.map_err(|_| {
+                                medical_core::error::AppError::Config("stop failed".into())
+                            })?;
+                        }
+                        Ok(())
+                    })
+                },
+                move || {
+                    Box::pin(async move {
+                        let conn = commit_db.conn()?;
+                        SettingsRepo::save_config(
+                            &conn,
+                            &AppConfig {
+                                local_stt_engine: LocalSttEngine::Cohere,
+                                ..Default::default()
+                            },
+                        )?;
+                        Ok(())
+                    })
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), mode == "delay", "{mode}: {result:?}");
+            let service = live.lock().await.take().unwrap();
+            let expected = if mode == "delay" { "cohere" } else { "whisper" };
+            assert_eq!(
+                SettingsRepo::load_config(&db.conn().unwrap())
+                    .unwrap()
+                    .local_stt_engine,
+                if mode == "delay" {
+                    LocalSttEngine::Cohere
+                } else {
+                    LocalSttEngine::Whisper
+                }
+            );
+            assert_eq!(
+                service.config().whisper_model_path,
+                std::path::PathBuf::from(if mode == "delay" { "delay" } else { "ready" })
+            );
+            let token = service.token_store().issue("synthetic").unwrap();
+            let response = reqwest::Client::new()
+                .get(format!("http://127.0.0.1:{}/v1/models", ports[1]))
+                .bearer_auth(token.token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.headers()["x-ferriscribe-stt-engine"], expected);
+            service.stop().await.unwrap();
+            for line in std::fs::read_to_string(dir.path().join("pids"))
+                .unwrap()
+                .lines()
+            {
+                let pid = line.split_whitespace().next().unwrap();
+                assert!(
+                    !std::process::Command::new("kill")
+                        .args(["-0", pid])
+                        .output()
+                        .unwrap()
+                        .status
+                        .success(),
+                    "child {pid} was not reaped"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_switch_commits_only_after_start_and_restores_old_config_on_failure() {
+        use medical_db::settings::SettingsRepo;
+        use medical_sharing::SharingConfig;
+        for failure in ["occupied", "startup", "readiness", "save", "none"] {
+            let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
+            let previous = AppConfig::default();
+            SettingsRepo::save_config(&db.conn().unwrap(), &previous).unwrap();
+            let mut proposed = previous.clone();
+            proposed.whisper_model = "small".into();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let busy = listener.local_addr().unwrap().port();
+            let old = SharingConfig {
+                friendly_name: "old".into(),
+                whisper_model_path: "old".into(),
+                ..Default::default()
+            };
+            let new = SharingConfig {
+                friendly_name: "new".into(),
+                whisper_model_path: "new".into(),
+                whisper_internal_port: busy,
+                ..Default::default()
+            };
+            let live = std::sync::Arc::new(std::sync::Mutex::new(Some(old.clone())));
+            let start_live = live.clone();
+            let stop_live = live.clone();
+            let commit_db = db.clone();
+            let proposed_for_commit = proposed.clone();
+            let result = super::apply_prepared_sharing_change(
+                old,
+                new,
+                move |config| {
+                    let live = start_live.clone();
+                    Box::pin(async move {
+                        if config.friendly_name == "new" {
+                            if failure == "startup" {
+                                return Err(medical_core::error::AppError::Config(
+                                    "synthetic startup failure".into(),
+                                ));
+                            }
+                            if failure == "occupied" {
+                                tokio::net::TcpListener::bind((
+                                    "127.0.0.1",
+                                    config.whisper_internal_port,
+                                ))
+                                .await
+                                .map_err(|_| {
+                                    medical_core::error::AppError::Config(
+                                        "occupied internal port".into(),
+                                    )
+                                })?;
+                            }
+                        }
+                        let new_identity = config.friendly_name == "new";
+                        *live.lock().unwrap() = Some(config);
+                        if new_identity && failure == "readiness" {
+                            return Err(medical_core::error::AppError::Config(
+                                "synthetic readiness failure after start".into(),
+                            ));
+                        }
+                        Ok(())
+                    })
+                },
+                move || {
+                    let live = stop_live.clone();
+                    Box::pin(async move {
+                        *live.lock().unwrap() = None;
+                        Ok(())
+                    })
+                },
+                move || {
+                    Box::pin(async move {
+                        if failure == "save" {
+                            return Err(medical_core::error::AppError::Config(
+                                "synthetic save failure".into(),
+                            ));
+                        }
+                        let conn = commit_db.conn()?;
+                        SettingsRepo::save_config(&conn, &proposed_for_commit)?;
+                        Ok(())
+                    })
+                },
+            )
+            .await;
+            let saved = SettingsRepo::load_config(&db.conn().unwrap()).unwrap();
+            let active = live.lock().unwrap().clone().unwrap();
+            if failure == "none" {
+                assert!(result.is_ok());
+                assert_eq!(saved.whisper_model, proposed.whisper_model);
+                assert_eq!(active.whisper_model_path, std::path::PathBuf::from("new"));
+            } else {
+                assert!(result.is_err());
+                assert_eq!(saved.whisper_model, previous.whisper_model);
+                assert_eq!(active.whisper_model_path, std::path::PathBuf::from("old"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_cohere_resources_are_rejected_during_prepare_without_saving() {
+        use medical_core::types::settings::LocalSttEngine;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = build_test_state_with_recording(AppConfig::default(), "synthetic").await;
+        let proposed = AppConfig {
+            local_stt_engine: LocalSttEngine::Cohere,
+            ..Default::default()
+        };
+        assert!(
+            super::prepare_sharing_stt(dir.path(), &proposed)
+                .await
+                .is_err()
+        );
+        assert!(medical_stt_providers::models::verified_cohere_server(dir.path()).is_err());
+        if medical_stt_providers::models::cohere_runtime_path(dir.path()).is_ok() {
+            let model = dir.path().join("models/cohere/cohere-transcribe-2.0");
+            std::fs::create_dir_all(&model).unwrap();
+            let mut receipts = Vec::new();
+            for (name, size, hash) in [
+                (
+                    "config.json",
+                    1938_u64,
+                    "ef82fbeab78cb16d616784ca68a0b718c1fefde75bb22de1703fb7a9fa006a68",
+                ),
+                (
+                    "processor_config.json",
+                    1187,
+                    "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773",
+                ),
+                (
+                    "tokenizer.json",
+                    1_816_684,
+                    "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+                ),
+                (
+                    "model.safetensors",
+                    4_294_823_566,
+                    "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30",
+                ),
+            ] {
+                let file = std::fs::File::create(model.join(name)).unwrap();
+                file.set_len(size).unwrap();
+                let stamp = file
+                    .metadata()
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap();
+                receipts.push(serde_json::json!({"name":name,"size":size,"sha256":hash,"mtime_secs":stamp.as_secs(),"mtime_nanos":stamp.subsec_nanos()}));
+            }
+            let receipt = model.join("verified-bundle.json");
+            std::fs::write(&receipt,serde_json::to_vec(&serde_json::json!({"revision":"48365bd792a8542f8a833ee468c261106a9dc80d","files":receipts})).unwrap()).unwrap();
+            std::fs::write(
+                receipt.with_extension("json.sha256"),
+                medical_core::net::file_sha256(&receipt).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                medical_stt_providers::models::available_cohere_models(dir.path())[0].downloaded
+            );
+            assert!(
+                super::prepare_sharing_stt(dir.path(), &proposed)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("verification"),
+                "a ready model cannot bypass missing runtime verification"
+            );
+        }
+
+        let saved = crate::commands::load_app_config(&state.db, "test")
+            .await
+            .unwrap();
+        assert_eq!(saved.local_stt_engine, LocalSttEngine::Whisper);
+    }
 
     /// The 2026-10-13 field bug: the window-close handler and the
     /// coordinated quit both ride `stop_sharing_inner` for whisper-child

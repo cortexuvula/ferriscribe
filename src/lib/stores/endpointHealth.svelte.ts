@@ -87,6 +87,7 @@ class EndpointHealthStore {
   /// Monotonic probe epoch — only the most recently STARTED probe may write
   /// state (see probeAll).
   private probeEpoch = 0;
+  private portsReloadPending = false;
 
   private probedKey(cfg: AppConfig): string {
     return [
@@ -162,6 +163,22 @@ class EndpointHealthStore {
   }
 
   private async probeAll(): Promise<void> {
+    const epoch = ++this.probeEpoch;
+    this.lastProbedKey = this.probedKey(settings.state);
+    this.primed = true;
+    // The pairing port remains reachable even before an optional model server starts.
+    // Refresh before probing so newly advertised proxies are wired without re-pairing.
+    try {
+      if (await invoke<boolean>('refresh_paired_ports') === true) this.portsReloadPending = true;
+      if (epoch === this.probeEpoch && this.portsReloadPending) {
+        const previous = settings.state;
+        await settings.load(
+          () => epoch === this.probeEpoch && settings.state === previous,
+          () => { this.portsReloadPending = false; },
+        );
+      }
+    } catch { /* Keep existing endpoints during an office-server outage. */ }
+    if (epoch !== this.probeEpoch) return;
     const cfg = settings.state;
     this.lastProbedKey = this.probedKey(cfg);
     this.primed = true;
@@ -170,7 +187,6 @@ class EndpointHealthStore {
     // takes seconds. Without the fence a STALE probe resolving last would
     // overwrite the newer probe's result — flashing a false "office server
     // offline" banner exactly when the user is deciding whether to record.
-    const epoch = ++this.probeEpoch;
     const [ai, stt] = await Promise.all([this.probeAi(cfg), this.probeStt(cfg)]);
     if (epoch !== this.probeEpoch) return; // superseded mid-flight
     const overall = computeOverall(ai, stt);
@@ -207,6 +223,7 @@ class EndpointHealthStore {
   }
 
   private stopPolling(): void {
+    ++this.probeEpoch;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     if (this.settingsUnsub) { this.settingsUnsub(); this.settingsUnsub = null; }
     if (this.visibilityHandler && typeof document !== 'undefined') {

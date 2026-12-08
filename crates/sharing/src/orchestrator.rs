@@ -64,6 +64,10 @@ pub struct SharingConfig {
     pub token_store_key: [u8; 32],
     /// Directory for whisper-server binary downloads.
     pub binary_dir: PathBuf,
+    /// Verified bundled Cohere server; None selects Whisper.
+    pub cohere_server_binary: Option<(PathBuf, u64, String)>,
+    /// Compiled-provenance verifier for every native runtime dependency.
+    pub cohere_runtime_verifier: Option<crate::whisper_supervisor::RuntimeVerifier>,
     /// Path to the whisper.cpp model file (`.bin`).
     pub whisper_model_path: PathBuf,
     /// Static API key injected into whisper-server requests as `Authorization: Bearer <key>`.
@@ -111,6 +115,8 @@ impl Default for SharingConfig {
             token_store_path: PathBuf::new(),
             token_store_key: [0u8; 32],
             binary_dir: PathBuf::new(),
+            cohere_server_binary: None,
+            cohere_runtime_verifier: None,
             whisper_model_path: PathBuf::new(),
             whisper_internal_api_key: String::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -131,6 +137,8 @@ pub struct SharingStatus {
     pub ollama_ok: bool,
     /// `true` when the whisper auth proxy and supervisor are running.
     pub whisper_ok: bool,
+    pub stt_engine: String,
+    pub stt_model: String,
     /// True only when LM Studio's local server was detected at Start sharing
     /// time and the auth proxy was wired up. False when LM Studio wasn't
     /// running at config time -- clients won't see LM Studio models in that
@@ -183,6 +191,12 @@ pub struct SharingService {
     mdns: Mutex<Option<MdnsAdvertiser>>,
     handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     running: Mutex<bool>,
+    watcher: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    watcher_stop: tokio::sync::watch::Sender<bool>,
+    watcher_pass: Mutex<()>,
+    #[cfg(test)]
+    before_watcher_bind:
+        std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// True only while `start_with_gate` is in progress. Held across the
     /// multi-second gate + probe awaits so a concurrent `start()` call is a
     /// no-op. Unlike `running`, this is NOT read by `status()`/the watcher, so
@@ -231,6 +245,14 @@ fn whisper_model_label(model_path: &std::path::Path) -> String {
 }
 
 impl SharingService {
+    fn stt_engine(&self) -> &'static str {
+        if self.config.cohere_server_binary.is_some() {
+            "cohere"
+        } else {
+            "whisper"
+        }
+    }
+
     /// Pre-bind an OPTIONAL provider's proxy port (LM Studio, oMLX). Unlike the
     /// core proxies, a busy port is not fatal to Start sharing — the office
     /// server can still serve the other providers, and the ReadinessWatcher
@@ -293,11 +315,24 @@ impl SharingService {
                 .map_err(|e| SharingError::TokenStore(e.to_string()))?,
         );
         let pairing = Arc::new(PairingState::new(store.clone()));
-        let whisper = Arc::new(WhisperSupervisor::new(
-            config.binary_dir.clone(),
-            config.whisper_model_path.clone(),
-            config.whisper_internal_port,
-        ));
+        let whisper = Arc::new(
+            if let Some((binary, size, hash)) = &config.cohere_server_binary {
+                WhisperSupervisor::cohere_verified(
+                    binary.clone(),
+                    *size,
+                    hash.clone(),
+                    config.whisper_model_path.clone(),
+                    config.whisper_internal_port,
+                    config.cohere_runtime_verifier.clone(),
+                )
+            } else {
+                WhisperSupervisor::new(
+                    config.binary_dir.clone(),
+                    config.whisper_model_path.clone(),
+                    config.whisper_internal_port,
+                )
+            },
+        );
         let mut readiness: ReadinessState = HashMap::new();
         readiness.insert(
             UpstreamKind::Ollama,
@@ -359,6 +394,11 @@ impl SharingService {
             mdns: Mutex::new(None),
             handles: Mutex::new(Vec::new()),
             running: Mutex::new(false),
+            watcher: std::sync::Mutex::new(None),
+            watcher_stop: tokio::sync::watch::channel(false).0,
+            watcher_pass: Mutex::new(()),
+            #[cfg(test)]
+            before_watcher_bind: std::sync::Mutex::new(None),
             starting: Mutex::new(false),
             readiness: tokio::sync::RwLock::new(readiness),
             info: Arc::new(tokio::sync::RwLock::new(info)),
@@ -708,20 +748,31 @@ impl SharingService {
     /// The task notices `running` flip to false on its next tick and exits.
     /// Aborted indirectly by `stop()` (which sets running=false).
     pub fn spawn_readiness_watcher(self: &Arc<Self>, http_client: reqwest::Client) {
+        let mut slot = self.watcher.lock().expect("watcher lock");
+        if slot.is_some() {
+            return;
+        }
+        self.watcher_stop.send_replace(false);
+        let mut cancel = self.watcher_stop.subscribe();
         let svc = Arc::clone(self);
-        tokio::spawn(async move {
-            // First tick fires immediately; skip it so we don't probe twice
-            // right after the gate.
+        *slot = Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
             interval.tick().await;
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.changed() => break,
+                    _ = interval.tick() => {}
+                }
                 if !*svc.running.lock().await {
                     break;
                 }
                 svc.bind_ready_upstreams_once(&http_client).await;
+                if *cancel.borrow() {
+                    break;
+                }
             }
-        });
+        }));
     }
 
     /// One pass of the watcher: probe every configured upstream that isn't
@@ -734,6 +785,10 @@ impl SharingService {
     /// self-heal, no per-request retry" design) — a bound upstream that fails
     /// keeps its proxy and 502s; `status()` reports `last_probe_ok=false`.
     pub async fn bind_ready_upstreams_once(&self, client: &reqwest::Client) {
+        let _pass = self.watcher_pass.lock().await;
+        if !*self.running.lock().await {
+            return;
+        }
         let targets: Vec<(UpstreamKind, UpstreamTarget)> = {
             let r = self.readiness.read().await;
             self.unbound_probe_targets(&r)
@@ -748,6 +803,20 @@ impl SharingService {
                 Some(cfg) => cfg,
                 None => continue,
             };
+            #[cfg(test)]
+            {
+                let pause = { self.before_watcher_bind.lock().unwrap().clone() };
+                if let Some((entered, release)) = pause {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            // Publish the listener while holding the running gate. Stop either
+            // wins first, or drains this listener after publication.
+            let running = self.running.lock().await;
+            if !*running {
+                return;
+            }
             match self.spawn_proxy(proxy_cfg).await {
                 Ok(h) => {
                     self.handles.lock().await.push(h);
@@ -777,7 +846,8 @@ impl SharingService {
             // flipped `running` to false (we stop the advertiser) or it
             // can't complete until after our reinsert (and will then stop
             // what it finds in the slot).
-            if let Some(m) = self.mdns.lock().await.take() {
+            let advertiser = { self.mdns.lock().await.take() };
+            if let Some(m) = advertiser {
                 let snapshot = self.info.read().await;
                 let ports = snapshot.ports.clone();
                 let ts = snapshot.tailscale.clone();
@@ -857,6 +927,7 @@ impl SharingService {
             path_prefix: "/".to_string(),
             inject_api_key,
             synthetic_models,
+            stt_engine: (kind == UpstreamKind::Whisper).then(|| self.stt_engine().to_string()),
         })
     }
 
@@ -920,6 +991,63 @@ impl SharingService {
         v
     }
 
+    /// The advertisement gate is deliberately short. A live model switch has
+    /// its own bounded initialization deadline and observes actual child exits.
+    pub async fn wait_for_stt_ready(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), SharingError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(100))
+            .timeout(timeout.min(std::time::Duration::from_millis(250)))
+            .build()
+            .map_err(|_| {
+                SharingError::WhisperSupervisor("Cannot build STT readiness probe".into())
+            })?;
+        let target = UpstreamTarget::new(
+            UpstreamKind::Whisper,
+            format!("http://127.0.0.1:{}", self.config.whisper_internal_port),
+        );
+        loop {
+            if self.whisper.startup_child_exited() {
+                return Err(SharingError::WhisperSupervisor(
+                    "STT child exited during model initialization".into(),
+                ));
+            }
+            if !*self.running.lock().await {
+                return Err(SharingError::WhisperSupervisor(
+                    "STT startup cancelled".into(),
+                ));
+            }
+            if probe_ready(&client, &target).await {
+                if self.whisper.startup_child_exited() {
+                    continue;
+                }
+                self.bind_ready_upstreams_once(&client).await;
+                if self
+                    .readiness
+                    .read()
+                    .await
+                    .get(&UpstreamKind::Whisper)
+                    .is_some_and(|p| p.proxy_bound && p.last_probe_ok)
+                {
+                    return Ok(());
+                }
+                return Err(SharingError::WhisperSupervisor(
+                    "STT proxy could not bind after model initialization".into(),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(SharingError::WhisperSupervisor(
+                    "STT model initialization timed out".into(),
+                ));
+            }
+            tokio::time::sleep(remaining.min(std::time::Duration::from_millis(50))).await;
+        }
+    }
+
     /// Stop all sharing subsystems.
     ///
     /// Unregisters mDNS, kills the whisper-server child, and aborts all
@@ -934,6 +1062,12 @@ impl SharingService {
         let was_running = *running;
         *running = false;
         drop(running);
+        self.watcher_stop.send_replace(true);
+        let watcher = { self.watcher.lock().expect("watcher lock").take() };
+        if let Some(watcher) = watcher {
+            let _ = watcher.await;
+        }
+        let _pass = self.watcher_pass.lock().await;
         *self.starting.lock().await = false;
         if !was_running {
             // Even if not fully running, a half-started service may have
@@ -944,6 +1078,7 @@ impl SharingService {
             self.whisper.stop().await;
             for h in self.handles.lock().await.drain(..) {
                 h.abort();
+                let _ = h.await;
             }
             return Ok(());
         }
@@ -953,6 +1088,7 @@ impl SharingService {
         self.whisper.stop().await;
         for h in self.handles.lock().await.drain(..) {
             h.abort();
+            let _ = h.await;
         }
         Ok(())
     }
@@ -974,6 +1110,8 @@ impl SharingService {
             enabled: running,
             ollama_ok: running && ollama.last_probe_ok,
             whisper_ok: running && whisper.last_probe_ok,
+            stt_engine: self.stt_engine().into(),
+            stt_model: whisper_model_label(&self.config.whisper_model_path),
             lmstudio_ok: running && lmstudio.configured && lmstudio.last_probe_ok,
             omlx_ok: running && omlx.configured && omlx.last_probe_ok,
             // Honest bits: an advertiser actually in the slot, a pairing
@@ -1027,6 +1165,8 @@ pub(crate) fn build_pairing_router(
         pairing: Arc<PairingState>,
         store: Arc<TokenStore>,
         info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
+        failures: Arc<std::sync::Mutex<medical_security::rate_limiter::RateLimiter>>,
+        validators: Arc<tokio::sync::Semaphore>,
     }
 
     #[derive(Deserialize)]
@@ -1100,16 +1240,71 @@ pub(crate) fn build_pairing_router(
         Json(st.info.read().await.clone())
     }
 
+    async fn ports_handler(
+        State(st): State<St>,
+        headers: axum::http::HeaderMap,
+    ) -> Result<Json<ServerPorts>, axum::http::StatusCode> {
+        use axum::http::StatusCode;
+        let failed = |st: &St| -> StatusCode {
+            match st.failures.lock() {
+                Ok(mut limiter) => {
+                    if limiter.try_acquire() {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::TOO_MANY_REQUESTS
+                    }
+                }
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        };
+        let bearer = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .filter(|h| {
+                !h.is_empty()
+                    && h.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-._~+/=".contains(&c))
+            });
+        let Some(bearer) = bearer else {
+            return Err(failed(&st));
+        };
+        let token = bearer.to_string();
+        let permit = st
+            .validators
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let store = st.store.clone();
+        let valid = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.validate(&token)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        match valid {
+            Ok(Some(_)) => Ok(Json(st.info.read().await.ports.clone())),
+            Ok(None) => Err(failed(&st)),
+            Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
     let st = St {
         pairing,
         store,
         info,
+        failures: Arc::new(std::sync::Mutex::new(
+            medical_security::rate_limiter::RateLimiter::new(30),
+        )),
+        validators: Arc::new(tokio::sync::Semaphore::new(8)),
     };
     Router::new()
         .route("/pair/enroll", post(enroll))
         .route("/pair/clients", get(list_clients))
         .route("/pair/revoke/{id}", post(revoke))
         .route("/info", get(info_handler))
+        .route("/ports", get(ports_handler))
         .with_state(st)
 }
 
@@ -1393,6 +1588,125 @@ mod pairing_router_tests {
     }
 
     #[tokio::test]
+    async fn ports_limits_all_failed_auth_but_never_valid_tokens_or_leaks_on_store_failure() {
+        for invalid in [
+            None,
+            Some("Bearer unknown"),
+            Some("invalid scheme"),
+            Some("Bearer "),
+        ] {
+            let (_dir, store, pairing) = fresh_store_and_pairing();
+            let token = store.issue("synthetic").unwrap();
+            let app = build_pairing_router(
+                pairing,
+                store.clone(),
+                Arc::new(tokio::sync::RwLock::new(sample_info())),
+            );
+            for n in 0..32 {
+                let mut request = Request::builder().uri("/ports");
+                if let Some(invalid) = invalid {
+                    request = request.header("authorization", invalid);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    if n < 30 {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::TOO_MANY_REQUESTS
+                    }
+                );
+            }
+            let valid = || {
+                Request::builder()
+                    .uri("/ports")
+                    .header("authorization", format!("Bearer {}", token.token))
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            assert_eq!(
+                app.clone().oneshot(valid()).await.unwrap().status(),
+                StatusCode::OK
+            );
+            store.revoke(token.id).unwrap();
+            assert_eq!(
+                app.clone().oneshot(valid()).await.unwrap().status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+            store.break_validation_for_test();
+            let response = app.oneshot(valid()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ports_requires_a_live_bearer_and_returns_newly_ready_ports() {
+        let (_dir, store, pairing) = fresh_store_and_pairing();
+        let code = pairing.issue_code().await;
+        let token = pairing.enroll(&code, "synthetic").await.unwrap();
+        let info = Arc::new(tokio::sync::RwLock::new(sample_info()));
+        let app = build_pairing_router(pairing, store.clone(), info.clone());
+        for bearer in [None, Some("unknown")] {
+            let mut request = Request::builder().uri("/ports");
+            if let Some(bearer) = bearer {
+                request = request.header("authorization", format!("Bearer {bearer}"));
+            }
+            assert_eq!(
+                app.clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        info.write().await.ports.omlx = Some(8001);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ports")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["omlx"],
+            8001
+        );
+        store.revoke(store.list().unwrap()[0].id).unwrap();
+        assert_eq!(
+            app.oneshot(
+                Request::builder()
+                    .uri("/ports")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
     async fn info_returns_snapshot_with_configured_ports() {
         let (_dir, store, pairing) = fresh_store_and_pairing();
         let app = build_pairing_router(
@@ -1460,6 +1774,8 @@ mod lifecycle_tests {
             vocab_port: 11437,
             token_store_path: path,
             token_store_key: key,
+            cohere_server_binary: None,
+            cohere_runtime_verifier: None,
             binary_dir: PathBuf::from("/tmp"),
             whisper_model_path: PathBuf::from("/tmp/model.bin"),
             whisper_internal_api_key: api_key.to_string(),
@@ -1557,6 +1873,24 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn cohere_proxy_reports_the_selected_model_and_engine() {
+        let dir = tempdir().unwrap();
+        let mut config = cfg_with_tokens_at(dir.path().join("tokens.db"), [0u8; 32], "k");
+        config.cohere_server_binary =
+            Some((dir.path().join("transcribe-server"), 1, "synthetic".into()));
+        config.whisper_model_path = dir.path().join("cohere-transcribe-2.0-nano");
+        let service = SharingService::new(config).unwrap();
+        let proxy = service
+            .proxy_config_for(UpstreamKind::Whisper, "http://127.0.0.1:8080")
+            .unwrap();
+        assert_eq!(proxy.stt_engine.as_deref(), Some("cohere"));
+        assert_eq!(
+            proxy.synthetic_models.unwrap(),
+            vec!["cohere-transcribe-2.0-nano"]
+        );
+    }
+
+    #[test]
     fn sharing_service_new_creates_token_store_on_disk() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("tokens.db");
@@ -1582,6 +1916,83 @@ mod lifecycle_tests {
                 "expected TokenStore variant, got {e:?}"
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn stopping_a_paused_watcher_prevents_old_listeners_on_engine_restart() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let backend = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&backend)
+            .await;
+        let dir = tempdir().unwrap();
+        let mut ports = TestPorts::default();
+        let proxy_port = ports.listener_port();
+        let config = SharingConfig {
+            token_store_path: dir.path().join("tokens.db"),
+            token_store_key: [7; 32],
+            whisper_internal_port: backend.address().port(),
+            whisper_proxy_port: proxy_port,
+            ..Default::default()
+        };
+        let mut old = SharingService::new(config.clone()).unwrap();
+        ports.install(&mut old);
+        let old = Arc::new(old);
+        *old.running.lock().await = true;
+        old.spawn_readiness_watcher(reqwest::Client::new());
+        assert!(old.watcher.lock().unwrap().is_some());
+        // Probe only STT, so the barrier is specifically on the listener being replaced.
+        old.readiness
+            .write()
+            .await
+            .retain(|kind, _| *kind == UpstreamKind::Whisper);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *old.before_watcher_bind.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let worker = old.clone();
+        let pass = tokio::spawn(async move {
+            worker
+                .bind_ready_upstreams_once(&reqwest::Client::new())
+                .await
+        });
+        entered.notified().await;
+        let stopping = old.clone();
+        let stop = tokio::spawn(async move { stopping.stop().await });
+        // Synchronize on stop's actual running gate, not a timed sleep.
+        loop {
+            if !*old.running.lock().await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+        pass.await.unwrap();
+        stop.await.unwrap().unwrap();
+        assert!(old.handles.lock().await.is_empty());
+        assert!(old.watcher.lock().unwrap().is_none());
+        assert!(!old.readiness.read().await[&UpstreamKind::Whisper].proxy_bound);
+        let mut next_config = config;
+        next_config.cohere_server_binary = Some((dir.path().join("server"), 1, "synthetic".into()));
+        let mut next = SharingService::new(next_config).unwrap();
+        ports.install(&mut next);
+        *next.running.lock().await = true;
+        next.readiness
+            .write()
+            .await
+            .retain(|kind, _| *kind == UpstreamKind::Whisper);
+        next.bind_ready_upstreams_once(&reqwest::Client::new())
+            .await;
+        let token = next.token_store().issue("synthetic").unwrap();
+        let response = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{proxy_port}/v1/models"))
+            .bearer_auth(token.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["x-ferriscribe-stt-engine"], "cohere");
+        next.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -1826,6 +2237,8 @@ mod lifecycle_tests {
             vocab_port: ports.unavailable_port(),
             token_store_path: dir.path().join("tokens.db"),
             token_store_key: [0u8; 32],
+            cohere_server_binary: None,
+            cohere_runtime_verifier: None,
             binary_dir: PathBuf::from("/tmp"),
             whisper_model_path: PathBuf::from("/tmp/model.bin"),
             whisper_internal_api_key: "k".into(),
@@ -1911,6 +2324,8 @@ mod lifecycle_tests {
             vocab_port: ports.unavailable_port(),
             token_store_path: dir.path().join("tokens.db"),
             token_store_key: [0u8; 32],
+            cohere_server_binary: None,
+            cohere_runtime_verifier: None,
             binary_dir: PathBuf::from("/tmp"),
             whisper_model_path: PathBuf::from("/tmp/model.bin"),
             whisper_internal_api_key: "k".into(),
@@ -2006,6 +2421,8 @@ mod lifecycle_tests {
             vocab_port: ports.unavailable_port(),
             token_store_path: dir.path().join("tokens.db"),
             token_store_key: [0u8; 32],
+            cohere_server_binary: None,
+            cohere_runtime_verifier: None,
             binary_dir: PathBuf::from("/tmp"),
             whisper_model_path: PathBuf::from("/tmp/model.bin"),
             whisper_internal_api_key: "k".into(),

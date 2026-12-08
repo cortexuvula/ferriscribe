@@ -66,7 +66,8 @@ pub(crate) async fn generate_synopsis_inner(
     // Pre-flight: probe the remote AI endpoint before doing any work.
     // Skipped for loopback hosts; returns EndpointOffline on failure
     // without ever invoking the provider.
-    medical_core::preflight::preflight_for_command(
+    crate::commands::providers::preflight_for_command(
+        state,
         medical_core::preflight::CommandKind::GenerateSynopsis,
         &config,
     )
@@ -209,6 +210,7 @@ mod preflight_tests {
         // the probe times out within PROBE_TIMEOUT (3s).
         let mut config = AppConfig::default();
         config.ai_provider = "ollama".to_string();
+        config.allow_public_endpoint = true; // Explicit opt-in for the reserved test destination.
         config.ollama_host = "192.0.2.1".to_string();
         config.ollama_port = 11434;
         config.ai_model = "llama3".to_string();

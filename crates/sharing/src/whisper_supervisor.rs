@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use serde::Deserialize;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -93,21 +94,26 @@ pub type Result<T> = std::result::Result<T, WhisperError>;
 /// Child process supervisor for whisper-server.
 ///
 /// Manages the full lifecycle: binary download (with SHA-256 verification),
-/// process spawning, stderr forwarding, and crash recovery with exponential
+/// process spawning, PHI-safe output suppression, and crash recovery with exponential
 /// backoff (1s -> 60s cap).
 ///
 /// The child always binds to `127.0.0.1` -- auth is enforced one layer up
 /// by the auth proxy.
+pub type RuntimeVerifier = Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub struct WhisperSupervisor {
     binary_dir: PathBuf,
+    cohere_binary: Option<(PathBuf, u64, String)>,
+    runtime_verifier: Option<RuntimeVerifier>,
     model_path: PathBuf,
     port: u16,
     child: Mutex<Option<Child>>,
     stop: Arc<tokio::sync::Notify>,
-    /// Set to `true` before `stop.notify_waiters()` so the supervisor loop
+    /// Set to `true` before `stop.notify_one()` so the supervisor loop
     /// sees the intent even if the notification is delivered before the
     /// `select!` future has registered a waiter.
     stopped: AtomicBool,
+    startup_exited: AtomicBool,
     /// Handle to the supervisor task so `stop()` can abort it as a safety net.
     supervisor_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -123,13 +129,53 @@ impl WhisperSupervisor {
     pub fn new(binary_dir: PathBuf, model_path: PathBuf, port: u16) -> Self {
         Self {
             binary_dir,
+            cohere_binary: None,
+            runtime_verifier: None,
             model_path,
             port,
             child: Mutex::new(None),
             stop: Arc::new(tokio::sync::Notify::new()),
             stopped: AtomicBool::new(false),
+            startup_exited: AtomicBool::new(false),
             supervisor_handle: Mutex::new(None),
         }
+    }
+
+    /// Use the bundled Cohere server, verified by the STT runtime receipt boundary.
+    #[cfg(test)]
+    pub fn cohere(
+        binary: PathBuf,
+        size: u64,
+        sha256: String,
+        model_dir: PathBuf,
+        port: u16,
+    ) -> Self {
+        Self::cohere_verified(
+            binary,
+            size,
+            sha256,
+            model_dir,
+            port,
+            Some(Arc::new(|| true)),
+        )
+    }
+
+    pub fn cohere_verified(
+        binary: PathBuf,
+        size: u64,
+        sha256: String,
+        model_dir: PathBuf,
+        port: u16,
+        verifier: Option<RuntimeVerifier>,
+    ) -> Self {
+        let mut supervisor = Self::new(
+            binary.parent().unwrap_or(Path::new("")).to_owned(),
+            model_dir,
+            port,
+        );
+        supervisor.cohere_binary = Some((binary, size, sha256));
+        supervisor.runtime_verifier = verifier;
+        supervisor
     }
 
     /// Download (or reuse cached) whisper-server binary for the current platform.
@@ -138,6 +184,9 @@ impl WhisperSupervisor {
     /// caches. Returns [`WhisperError::UnsupportedPlatform`] when no prebuilt
     /// binary exists for this OS/arch.
     pub async fn ensure_binary(&self) -> Result<PathBuf> {
+        if let Some((binary, _, _)) = &self.cohere_binary {
+            return Ok(binary.clone());
+        }
         let manifest: Manifest =
             serde_json::from_str(MANIFEST).map_err(|e| WhisperError::Manifest(e.to_string()))?;
         let key = platform_key();
@@ -262,58 +311,25 @@ impl WhisperSupervisor {
         }
     }
 
-    /// Ensure the binary exists, spawn the child process, and start the
-    /// supervisor loop that restarts on crash.
-    ///
-    /// Before spawning, probes the configured port: if a healthy
-    /// whisper-server already listening (e.g. a leftover from a previous
-    /// app session) **and** it serves our inference path, it is **reused** and
-    /// no new process is spawned — this prevents the zombie accumulation where
-    /// each app launch stacked another 2 GB whisper-server. If something
-    /// unhealthy *or wrong-bodied* holds the port, it is killed first.
+    /// Start an owned child for the selected engine/model. Known stale Whisper
+    /// processes are reclaimed; a foreign listener fails closed instead of
+    /// being reused with an unverifiable engine or model.
     pub async fn start(self: &Arc<Self>) -> Result<()> {
         let bin = self.ensure_binary().await?;
+        // stop() may have run before the previous supervisor began waiting.
+        // Discard its stored notification before starting a new child lifetime.
+        let _ = self.stop.notified().now_or_never();
 
-        // Probe the port before spawning. Four outcomes:
-        //  1. Healthy whisper-server already up AND serving our path → reuse.
-        //  2. Healthy but on whisper.cpp's default `/inference` path (a
-        //     leftover started without `--inference-path`) → kill, then spawn.
-        //  3. Something unhealthy on the port → kill it, then spawn.
-        //  4. Nothing on the port → spawn as usual.
-        if self.is_port_healthy().await {
-            if self.serves_inference_path().await {
-                info!(
-                    port = self.port,
-                    "whisper-server already healthy on port; reusing, no spawn"
-                );
-                // We have no Child handle for a reused process, so we can't
-                // supervise/kill it later. That's acceptable: a reused instance
-                // is unmanaged and will be killed on next start's reclaim path
-                // if it becomes unhealthy. The supervisor loop is skipped.
-                //
-                // Mark stopped=true so a stale supervise() handle (if any)
-                // doesn't try to restart into a duplicate.
-                self.stopped.store(true, Ordering::Relaxed);
-                return Ok(());
-            }
-            // Healthy but the route our provider posts to 404s: a leftover
-            // whisper-server started before the path was pinned. Reusing it
-            // makes every transcription fail with `File Not Found
-            // (/v1/audio/transcriptions)`, so replace it.
-            info!(
-                port = self.port,
-                "healthy listener does not serve the inference path; replacing it"
-            );
-        }
-        // Something may be holding the port but not healthy. Kill any
-        // process bound to it so our spawn succeeds and we don't create
-        // yet another zombie.
+        // Never reuse an unowned listener: its engine/model cannot be established by /health.
+        // Only reclaim known Whisper processes; a foreign listener fails closed.
         self.reclaim_port().await;
+        // Check the socket itself too: process enumeration tools may be absent.
+        let reservation = tokio::net::TcpListener::bind(("127.0.0.1", self.port)).await?;
+        drop(reservation);
 
+        self.startup_exited.store(false, Ordering::SeqCst);
         let child = self.spawn_once_at(&bin).await?;
         *self.child.lock().await = Some(child);
-        // Clear the stopped flag (it may have been set by a previous start()
-        // that reused an existing instance).
         self.stopped.store(false, Ordering::Relaxed);
         let me = Arc::clone(self);
         let handle = tokio::spawn(async move {
@@ -321,38 +337,6 @@ impl WhisperSupervisor {
         });
         *self.supervisor_handle.lock().await = Some(handle);
         Ok(())
-    }
-
-    /// True iff a healthy whisper-server answers GET /health on our port.
-    async fn is_port_healthy(&self) -> bool {
-        let url = format!("http://127.0.0.1:{}/health", self.port);
-        match reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(1))
-            .timeout(Duration::from_secs(2))
-            .build()
-        {
-            Ok(client) => client
-                .get(&url)
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false),
-            Err(_) => false,
-        }
-    }
-
-    /// True iff the *inference path* we post to is answered by the listener on
-    /// our port. `/health` alone is not enough: whisper.cpp's server answers
-    /// `/health` whether or not it was pinned to `--inference-path`, and a
-    /// leftover started without the flag 404s every transcription with
-    /// `File Not Found (/v1/audio/transcriptions)`.
-    ///
-    /// The probe posts one second of silent 16 kHz mono PCM as multipart —
-    /// whisper.cpp validates the body before routing, so only a *decodable*
-    /// upload distinguishes "route present" (2xx/4xx-but-not-404) from
-    /// "route missing" (404). Any transport error counts as not serving.
-    async fn serves_inference_path(&self) -> bool {
-        serves_inference_path(self.port).await
     }
 
     /// Kill any process bound to our port. Best-effort; uses `lsof` on Unix
@@ -400,6 +384,7 @@ impl WhisperSupervisor {
             drop(guard);
             tokio::select! {
                 _ = c.wait() => {
+                    self.startup_exited.store(true,Ordering::SeqCst);
                     info!("whisper-server exited; restarting in {:?}", backoff);
                     // Respawn with backoff. A failed respawn is logged and
                     // retried (backoff climbs to the 60 s cap) rather than
@@ -413,7 +398,7 @@ impl WhisperSupervisor {
                             _ = self.stop.notified() => { return; }
                         }
                         // Re-check `stopped` after the backoff sleep — stop() may have
-                        // been called while we were sleeping (notify_waiters was used
+                        // been called while we were sleeping (notify_one was used
                         // as a best-effort signal only).
                         if self.stopped.load(Ordering::Relaxed) {
                             return;
@@ -426,7 +411,7 @@ impl WhisperSupervisor {
                             );
                             continue;
                         }
-                        let bin = self.binary_dir.join(self.binary_name_for_platform());
+                        let bin = self.cohere_binary.as_ref().map(|(binary, _, _)| binary.clone()).unwrap_or_else(|| self.binary_dir.join(self.binary_name_for_platform()));
                         match self.spawn_once_at(&bin).await {
                             Ok(child) => {
                                 *self.child.lock().await = Some(child);
@@ -471,24 +456,47 @@ impl WhisperSupervisor {
         // auth. Auth is enforced one layer up by auth_proxy on
         // `whisper_proxy_port`; this child only listens on 127.0.0.1 so it is
         // unreachable from the LAN.
+        if let Some((_, size, hash)) = &self.cohere_binary {
+            let verifier = self
+                .runtime_verifier
+                .clone()
+                .ok_or_else(|| WhisperError::Manifest("Cohere runtime verifier missing".into()))?;
+            if !tokio::task::spawn_blocking(move || verifier())
+                .await
+                .unwrap_or(false)
+            {
+                return Err(WhisperError::Manifest(
+                    "Cohere runtime dependency verification failed".into(),
+                ));
+            }
+            let metadata = std::fs::symlink_metadata(bin)?;
+            if !metadata.is_file()
+                || metadata.len() != *size
+                || !medical_core::net::verified_file(bin, *size, hash)
+            {
+                return Err(WhisperError::Manifest(
+                    "Cohere server verification failed".into(),
+                ));
+            }
+        }
         let mut cmd = Command::new(bin);
         cmd.arg("--host")
             .arg("127.0.0.1")
             .arg("--port")
-            .arg(self.port.to_string())
-            .arg("-m")
-            .arg(&self.model_path)
-            // whisper.cpp's whisper-server defaults to `/inference` for its
-            // POST endpoint; our RemoteSttProvider sends to the OpenAI-
-            // compatible `/v1/audio/transcriptions` path. Pin the server to
-            // that path so the proxy → whisper-server → response chain
-            // works without per-deployment config. The request and response
-            // shapes (multipart file upload, verbose_json) are already
-            // compatible.
-            .arg("--inference-path")
-            .arg(INFERENCE_PATH)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .arg(self.port.to_string());
+        if self.cohere_binary.is_some() {
+            if let Some(directory) = bin.parent() {
+                cmd.current_dir(directory);
+            }
+            cmd.arg("--model-dir").arg(&self.model_path);
+        } else {
+            cmd.arg("-m")
+                .arg(&self.model_path)
+                .arg("--inference-path")
+                .arg(INFERENCE_PATH);
+        }
+        // Child output can contain recognized speech. Never forward it to logs.
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
         // The supervise loop takes the Child out of `self.child` and owns it
         // for the process's lifetime, so `stop()` (which can only reach
         // `self.child`) and `Drop` cannot kill it once the loop is running.
@@ -496,56 +504,13 @@ impl WhisperSupervisor {
         // one that reaps the process, instead of leaving an orphaned
         // whisper-server holding 2 GB after sharing is stopped.
         cmd.kill_on_drop(true);
-        let mut child = cmd.spawn()?;
-        // Forward stderr to tracing so dynd errors, port conflicts, and
-        // model-load failures surface in the app log instead of vanishing
-        // into a silent crashloop. PHI guard: only allowlist known-safe
-        // diagnostic prefixes are logged; whisper-server processes PHI audio
-        // and depending on build/version could emit recognized text to stderr,
-        // so we must not forward arbitrary lines verbatim (AGENTS.md line 6).
-        if let Some(stderr) = child.stderr.take() {
-            let stderr_task = tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let lower = line.to_ascii_lowercase();
-                    // Safe diagnostic prefixes: model loading, system info,
-                    // network/listen state. Anything else (which could include
-                    // transcribed segments) is dropped silently.
-                    let safe = lower.starts_with("ggml")
-                        || lower.starts_with("whisper")
-                        || lower.starts_with("load")
-                        || lower.starts_with("system_info")
-                        || lower.starts_with("server")
-                        || lower.starts_with("listening")
-                        || lower.starts_with("port")
-                        || lower.contains("model loaded")
-                        || lower.contains("error")
-                        || lower.contains("warning")
-                        || lower.contains("init");
-                    if safe {
-                        info!("whisper-server: {line}");
-                    } else {
-                        // Non-diagnostic line; log only its length, never content.
-                        tracing::debug!(
-                            len = line.len(),
-                            "whisper-server stderr line (not logged)"
-                        );
-                    }
-                }
-            });
-            tokio::spawn(async move {
-                match stderr_task.await {
-                    Ok(()) => tracing::debug!("whisper stderr-forwarding task exited normally"),
-                    Err(e) if e.is_cancelled() => tracing::debug!("whisper stderr task cancelled"),
-                    Err(e) if e.is_panic() => {
-                        tracing::error!(error = %e, "whisper stderr task panicked; stderr output lost")
-                    }
-                    Err(e) => tracing::error!(error = %e, "whisper stderr task failed"),
-                }
-            });
-        }
+        let child = cmd.spawn()?;
         Ok(child)
+    }
+
+    /// A model-start waiter must distinguish a slow initializer from an exited child.
+    pub fn startup_child_exited(&self) -> bool {
+        self.startup_exited.load(Ordering::SeqCst)
     }
 
     /// Kill the child process and stop the supervisor loop.
@@ -557,14 +522,19 @@ impl WhisperSupervisor {
         // Set the flag BEFORE notifying so the supervise() loop sees it even
         // if it polls stop.notified() after the waiters snapshot is taken.
         self.stopped.store(true, Ordering::Relaxed);
-        self.stop.notify_waiters();
+        self.stop.notify_one();
         if let Some(mut c) = self.child.lock().await.take() {
             let _ = c.kill().await;
         }
         // Belt-and-suspenders: abort the supervisor task so pathological cases
         // (e.g. stuck in spawn_once_at) can't leave it running.
-        if let Some(handle) = self.supervisor_handle.lock().await.take() {
+        if let Some(mut handle) = self.supervisor_handle.lock().await.take()
+            && tokio::time::timeout(Duration::from_secs(5), &mut handle)
+                .await
+                .is_err()
+        {
             handle.abort();
+            let _ = handle.await;
         }
     }
 }
@@ -735,6 +705,7 @@ async fn pids_on_port(port: u16) -> Vec<u32> {
 /// Used only as an inference-path probe payload. Silent audio is enough for
 /// whisper.cpp to route and decode the upload; the transcript itself is
 /// discarded, so hallucinated filler text on silence is irrelevant.
+#[cfg(test)]
 fn silent_wav_pcm(seconds: u32) -> Vec<u8> {
     const SAMPLE_RATE: u32 = 16_000;
     let samples = SAMPLE_RATE * seconds;
@@ -772,6 +743,7 @@ fn silent_wav_pcm(seconds: u32) -> Vec<u8> {
 /// is kept; every other transport error means the request never landed, so the
 /// listener counts as not serving it. The timeout is deliberately short — this
 /// runs on the app-start path, ahead of proxy binding.
+#[cfg(test)]
 async fn serves_inference_path(port: u16) -> bool {
     let url = format!("http://127.0.0.1:{port}{INFERENCE_PATH}");
     let Ok(client) = reqwest::Client::builder()
@@ -1258,6 +1230,7 @@ int main(int argc, char **argv) {
     const char *port_s = arg(argc, argv, "--port");
     const char *route = arg(argc, argv, "--inference-path");
     const char *health_s = getenv("WHISPER_TEST_HEALTH");
+    if (!route && arg(argc, argv, "--model-dir")) route = "/v1/audio/transcriptions";
     if (!port_s || !route) return 2;
     int health = health_s ? atoi(health_s) : 200;
     record(argc, argv, argv[0]);
@@ -1345,7 +1318,11 @@ int main(int argc, char **argv) {
                 .arg("--version")
                 .output()
                 .is_ok()
-        })?;
+        });
+        let Some(compiler) = compiler else {
+            eprintln!("SKIP native STT process tests: no C compiler installed");
+            return None;
+        };
         let built = std::process::Command::new(compiler)
             .arg("-O0")
             .arg("-o")
@@ -1470,45 +1447,147 @@ int main(int argc, char **argv) {
             .unwrap_or_default()
     }
 
-    /// A healthy listener that already serves the inference path is reused:
-    /// same PID afterwards, no replacement spawn, `child` left empty.
+    /// Health does not establish the loaded model. Replace even a healthy old listener.
     #[cfg(unix)]
     #[tokio::test]
-    async fn start_reuses_a_healthy_listener_serving_the_inference_path() {
+    async fn start_replaces_even_a_healthy_listener_to_apply_the_selected_model() {
         let Some(fx) = fixture() else { return };
         let mut squatter = spawn_fake(&fx, INFERENCE_PATH, "200");
         wait_status(fx.port, false, "/health", 200).await;
-        wait_status(fx.port, true, INFERENCE_PATH, 200).await;
-        let pid_before = squatter.id().expect("squatter pid");
-
         fx.sup.start().await.expect("start");
-
-        assert!(
-            fx.sup.child.lock().await.is_none(),
-            "reuse must not install a replacement child"
-        );
-        assert_eq!(
-            squatter.try_wait().expect("try_wait"),
-            None,
-            "the reused listener must still be running"
-        );
-        assert_eq!(squatter.id(), Some(pid_before), "PID must be unchanged");
-        assert_eq!(
-            spawns(&fx.marker).len(),
-            1,
-            "reuse must not spawn a second process"
-        );
-        assert_eq!(status_of(fx.port, false, "/health").await, Some(200));
-
-        // stop() must leave the unmanaged reused listener alone.
+        assert!(!squatter.wait().await.unwrap().success());
+        wait_status(fx.port, false, "/health", 200).await;
+        assert_eq!(spawns(&fx.marker).len(), 2);
         fx.sup.stop().await;
-        assert_eq!(
-            squatter.try_wait().expect("try_wait"),
-            None,
-            "stop() must not kill a reused (unowned) listener"
-        );
+        wait_down(fx.port, "/health").await;
+    }
 
-        let _ = squatter.kill().await;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn engines_alternate_on_one_port_reap_pids_and_refuse_foreign_listeners() {
+        let Some(fx) = fixture() else { return };
+        let binary = fx.sup.binary_dir.join("transcribe-server");
+        std::fs::copy(
+            fx.sup.binary_dir.join(fx.sup.binary_name_for_platform()),
+            &binary,
+        )
+        .unwrap();
+        let cohere = Arc::new(WhisperSupervisor::cohere(
+            binary.clone(),
+            std::fs::metadata(&binary).unwrap().len(),
+            medical_core::net::file_sha256(&binary).unwrap(),
+            PathBuf::from("/synthetic/model"),
+            fx.port,
+        ));
+        for supervisor in [&fx.sup, &cohere, &fx.sup, &cohere] {
+            supervisor.start().await.unwrap();
+            wait_status(fx.port, false, "/health", 200).await;
+            let pid = spawns(&fx.marker).last().unwrap().0;
+            supervisor.stop().await;
+            wait_down(fx.port, "/health").await;
+            assert!(
+                !tokio::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await
+                    .unwrap()
+                    .success(),
+                "child must be reaped before rebinding"
+            );
+        }
+        cohere.start().await.unwrap();
+        cohere.stop().await;
+        cohere.start().await.unwrap();
+        wait_status(fx.port, false, "/health", 200).await;
+        cohere.stop().await;
+        let foreign = tokio::net::TcpListener::bind(("127.0.0.1", fx.port))
+            .await
+            .unwrap();
+        assert!(cohere.start().await.is_err());
+        drop(foreign);
+        // Even a fully rewritten receipt cannot make a non-pinned executable spawn.
+        let forged = Arc::new(WhisperSupervisor::cohere(
+            binary,
+            23_794_320,
+            "3c51ad3120b8ad188157b1d802a5f72b59aea81b800922ccdf1a1b114a379c5b".into(),
+            PathBuf::from("/synthetic/model"),
+            fx.port,
+        ));
+        assert!(forged.start().await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cohere_uses_model_dir_reaps_on_stop_and_rejects_modified_binary() {
+        let Some(fx) = fixture() else { return };
+        let binary = fx.sup.binary_dir.join(fx.sup.binary_name_for_platform());
+        let hash = medical_core::net::file_sha256(&binary).unwrap();
+        let sup = Arc::new(WhisperSupervisor::cohere(
+            binary.clone(),
+            std::fs::metadata(&binary).unwrap().len(),
+            hash,
+            PathBuf::from("/synthetic/model"),
+            fx.port,
+        ));
+        sup.start().await.unwrap();
+        wait_status(fx.port, false, "/health", 200).await;
+        let recorded = spawns(&fx.marker);
+        assert!(
+            recorded[0]
+                .1
+                .windows(2)
+                .any(|w| w == ["--model-dir", "/synthetic/model"])
+        );
+        assert!(
+            !recorded[0]
+                .1
+                .iter()
+                .any(|a| a == "--inference-path" || a == "-m")
+        );
+        sup.stop().await;
+        wait_down(fx.port, "/health").await;
+        std::fs::write(binary, b"modified").unwrap();
+        assert!(sup.start().await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cohere_rechecks_native_dependency_closure_before_every_restart() {
+        let Some(fx) = fixture() else { return };
+        let original = fx.sup.binary_dir.join(fx.sup.binary_name_for_platform());
+        let binary = fx.sup.binary_dir.join("transcribe-server");
+        std::fs::copy(original, &binary).unwrap();
+        let companion = fx.sup.binary_dir.join("native-companion");
+        std::fs::write(&companion, b"verified").unwrap();
+        let verify_path = companion.clone();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verify_calls = calls.clone();
+        let sup = Arc::new(WhisperSupervisor::cohere_verified(
+            binary.clone(),
+            std::fs::metadata(&binary).unwrap().len(),
+            medical_core::net::file_sha256(&binary).unwrap(),
+            "/synthetic/model".into(),
+            fx.port,
+            Some(Arc::new(move || {
+                verify_calls.fetch_add(1, Ordering::SeqCst);
+                std::fs::read(&verify_path).is_ok_and(|bytes| bytes == b"verified")
+            })),
+        ));
+        sup.start().await.unwrap();
+        wait_status(fx.port, false, "/health", 200).await;
+        sup.stop().await;
+        std::fs::write(&companion, b"tampered").unwrap();
+        assert!(sup.start().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(spawns(&fx.marker).len(), 1);
+        std::fs::write(&companion, b"verified").unwrap();
+        sup.start().await.unwrap();
+        wait_status(fx.port, false, "/health", 200).await;
+        sup.stop().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(spawns(&fx.marker).len(), 2);
     }
 
     /// The defect this whole change exists for: `/health` answers but the

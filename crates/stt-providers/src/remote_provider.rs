@@ -46,6 +46,9 @@ use crate::whisper::WhisperSegment;
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(600);
 const TARGET_SAMPLE_RATE: u32 = 16_000;
 
+#[cfg(test)]
+type TestDiarizer = std::sync::Arc<dyn Fn() -> Vec<crate::diarization::SpeakerTurn> + Send + Sync>;
+
 /// Remote STT provider that sends audio to an OpenAI-compatible Whisper server.
 ///
 /// Implements [`medical_core::traits::SttProvider`] by POSTing WAV audio to
@@ -58,6 +61,8 @@ const TARGET_SAMPLE_RATE: u32 = 16_000;
 /// allows `set_endpoint()` to update configuration without `&mut self`.
 pub struct RemoteSttProvider {
     client: Client,
+    #[cfg(test)]
+    test_diarizer: Option<TestDiarizer>,
     /// Fallback static base URL used when no `endpoint` is configured.
     base_url: String,
     model: String,
@@ -106,6 +111,8 @@ impl RemoteSttProvider {
 
         Ok(Self {
             client,
+            #[cfg(test)]
+            test_diarizer: None,
             base_url,
             model: model.to_string(),
             api_key: RwLock::new(api_key),
@@ -155,6 +162,8 @@ impl RemoteSttProvider {
             .map_err(|e| AppError::stt_provider(format!("Failed to build HTTP client: {e}")))?;
         Ok(Self {
             client,
+            #[cfg(test)]
+            test_diarizer: None,
             base_url,
             model: model.to_string(),
             api_key: RwLock::new(api_key),
@@ -278,6 +287,22 @@ impl SttProvider for RemoteSttProvider {
             .await?;
 
         // Capture the server's full-text field (if any) before consuming `parsed.segments`.
+        let remote_engine = parsed.engine.clone();
+        let words: Vec<WhisperSegment> = parsed
+            .words
+            .into_iter()
+            .map(|w| WhisperSegment {
+                start: w.start,
+                end: w.end,
+                text: w.word,
+            })
+            .collect();
+        if words
+            .iter()
+            .any(|w| !w.start.is_finite() || !w.end.is_finite() || w.start < 0.0 || w.end < w.start)
+        {
+            return Err(AppError::stt_provider("Invalid remote word timestamps"));
+        }
         let server_text = parsed.text.clone();
         let server_language = parsed.language.clone();
 
@@ -301,6 +326,21 @@ impl SttProvider for RemoteSttProvider {
             })
             .collect();
 
+        let full_text = server_text.unwrap_or_else(|| {
+            let source = if words.is_empty() {
+                &whisper_segments
+            } else {
+                &words
+            };
+            source
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        let word_alignment_complete =
+            !words.is_empty() && merge::word_spans(&full_text, &words).is_some();
+
         // Stage 3: local diarization if requested and models present.
         // Track whether diarization was actually attempted (models present and
         // diarize requested) vs. skipped. An empty speaker_turns after a
@@ -308,12 +348,19 @@ impl SttProvider for RemoteSttProvider {
         // a failure and must not trigger a "models missing" warning.
         let (speaker_turns, diarization_attempted, diarization_failed) = if config.diarize
             && self.diarization_available()
+            && (words.is_empty() || word_alignment_complete)
         {
             let seg_path = self.segmentation_model_path.clone();
             let emb_path = self.embedding_model_path.clone();
             let audio_for_diarize = samples_i16;
             let max_speakers = config.num_speakers;
+            #[cfg(test)]
+            let test_diarizer = self.test_diarizer.clone();
             let (turns, failure) = match tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(diarizer) = test_diarizer {
+                    return Ok(diarizer());
+                }
                 let diarizer = SpeakerDiarizer::new(seg_path, emb_path);
                 diarizer.diarize(&audio_for_diarize, TARGET_SAMPLE_RATE, max_speakers)
             })
@@ -334,20 +381,27 @@ impl SttProvider for RemoteSttProvider {
             if config.diarize && !self.diarization_available() {
                 warn!("Diarization requested but pyannote models not found — skipping");
             }
-            (Vec::new(), false, None)
+            (
+                Vec::new(),
+                false,
+                if config.diarize && !words.is_empty() && !word_alignment_complete {
+                    Some("word_alignment_incomplete".to_string())
+                } else {
+                    None
+                },
+            )
         };
 
-        // Stage 4: merge speaker turns with whisper segments.
-        let merged: Vec<TranscriptSegment> =
-            merge::merge_segments_with_speakers(&whisper_segments, &speaker_turns);
-
-        let full_text = server_text.unwrap_or_else(|| {
-            merged
-                .iter()
-                .map(|s| s.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        });
+        // Word spans preserve the server's verbatim text, including untimed punctuation.
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let merged: Vec<TranscriptSegment> = if words.is_empty() {
+            merge::merge_segments_with_speakers(&whisper_segments, &speaker_turns)
+        } else {
+            // Incomplete alignment must never publish a partial transcript as labeled speech.
+            merge::merge_words_with_speakers(&full_text, &words, &speaker_turns).unwrap_or_default()
+        };
 
         info!(
             segments = merged.len(),
@@ -355,6 +409,7 @@ impl SttProvider for RemoteSttProvider {
             "Remote transcription complete"
         );
 
+        let diarization = merged.iter().any(|s| s.speaker.is_some());
         Ok(Transcript {
             text: full_text,
             segments: merged,
@@ -364,7 +419,9 @@ impl SttProvider for RemoteSttProvider {
             metadata: serde_json::json!({
                 "server": resolved_server,
                 "model": self.model,
-                "diarization": !speaker_turns.is_empty(),
+                "stt_engine": remote_engine,
+                "word_alignment_complete": word_alignment_complete,
+                "diarization": diarization,
                 // True when the diarization pipeline was actually invoked
                 // (models present, diarize requested). A false value here
                 // means diarization was skipped — models missing or not
@@ -489,6 +546,227 @@ mod tests {
         assert_eq!(transcript.segments.len(), 1);
         assert_eq!(transcript.segments[0].text, "Hello patient.");
         assert!(transcript.segments[0].speaker.is_none());
+    }
+
+    #[tokio::test]
+    async fn cohere_words_preserve_verbatim_text_and_engine_identity() {
+        let server = MockServer::start().await;
+        let text = "I,  I... 是的！";
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(|request: &wiremock::Request| {
+                String::from_utf8_lossy(&request.body)
+                    .contains("name=\"timestamp_granularities[]\"\r\n\r\nword\r\n")
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-ferriscribe-stt-engine", "cohere")
+                    .set_body_json(serde_json::json!({"text": text, "words": [
+                        {"start":0.0,"end":0.2,"word":"I"}, {"start":0.3,"end":0.4,"word":"I"},
+                        {"start":0.5,"end":0.9,"word":"是的"}
+                    ]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let transcript = provider_at(&server.uri(), None)
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(transcript.text, text);
+        assert_eq!(
+            transcript
+                .segments
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>(),
+            text
+        );
+        assert_eq!(transcript.metadata["stt_engine"], "cohere");
+        assert_eq!(transcript.metadata["word_alignment_complete"], true);
+    }
+
+    #[tokio::test]
+    async fn partial_word_alignment_never_drops_untimed_speech() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "text":"Keep all these words.", "words":[{"start":0.0,"end":0.2,"word":"Keep"}]
+            })))
+            .mount(&server)
+            .await;
+        let transcript = provider_at(&server.uri(), None)
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(transcript.text, "Keep all these words.");
+        assert!(transcript.segments.is_empty());
+        assert_eq!(transcript.metadata["word_alignment_complete"], false);
+    }
+
+    #[tokio::test]
+    async fn word_diarization_boundaries_are_lossless_and_partial_alignment_has_its_own_reason() {
+        use crate::diarization::SpeakerTurn;
+        for (text, tokens) in [
+            ("Yes,  yes! No.", vec!["Yes", "yes", "No"]),
+            ("你好！ 好，继续。", vec!["你好", "好", "继续"]),
+            ("A B C", vec!["A", "B", "C"]),
+        ] {
+            let server = MockServer::start().await;
+            let words: Vec<_> = tokens
+                .iter()
+                .enumerate()
+                .map(|(i, w)| serde_json::json!({"word":w,"start":i as f64,"end":i as f64+0.2}))
+                .collect();
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"text":text,"words":words})),
+                )
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut provider = provider_at(&server.uri(), None);
+            provider.segmentation_model_path = dir.path().join("seg");
+            provider.embedding_model_path = dir.path().join("emb");
+            std::fs::write(&provider.segmentation_model_path, b"synthetic").unwrap();
+            std::fs::write(&provider.embedding_model_path, b"synthetic").unwrap();
+            let overlap = text == "A B C";
+            provider.test_diarizer = Some(std::sync::Arc::new(move || {
+                if overlap {
+                    return vec![
+                        SpeakerTurn {
+                            start: 0.0,
+                            end: 3.0,
+                            speaker_id: 0,
+                        },
+                        SpeakerTurn {
+                            start: 0.9,
+                            end: 1.3,
+                            speaker_id: 1,
+                        },
+                    ];
+                }
+                vec![
+                    SpeakerTurn {
+                        start: 0.0,
+                        end: 0.8,
+                        speaker_id: 0,
+                    },
+                    SpeakerTurn {
+                        start: 0.8,
+                        end: 1.4,
+                        speaker_id: 1,
+                    },
+                    SpeakerTurn {
+                        start: 1.2,
+                        end: 3.0,
+                        speaker_id: 0,
+                    },
+                ]
+            }));
+            let transcript = provider
+                .transcribe(
+                    dummy_audio(),
+                    SttConfig {
+                        diarize: true,
+                        ..Default::default()
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                transcript
+                    .segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<String>(),
+                text
+            );
+            if overlap {
+                assert!(transcript.segments.iter().any(|s| s.speaker.is_none()));
+            } else {
+                assert!(
+                    transcript
+                        .segments
+                        .iter()
+                        .any(|s| s.speaker.as_deref() == Some("Speaker 2"))
+                );
+            }
+            assert_eq!(transcript.metadata["diarization_attempted"], true);
+            server.reset().await;
+            Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text":text,"words":[{"word":tokens[0],"start":0.0,"end":0.2}]}))).mount(&server).await;
+            let partial = provider
+                .transcribe(
+                    dummy_audio(),
+                    SttConfig {
+                        diarize: true,
+                        ..Default::default()
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(partial.text, text);
+            assert!(partial.segments.is_empty());
+            assert_eq!(partial.metadata["diarization_attempted"], false);
+            assert_eq!(
+                partial.metadata["diarization_failed"],
+                "word_alignment_incomplete"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_and_empty_words_use_segment_diarization() {
+        for words in [None, Some(serde_json::json!([]))] {
+            let server = MockServer::start().await;
+            let mut body = serde_json::json!({"text":"fallback","segments":[{"text":"fallback","start":0.0,"end":1.0}]});
+            if let Some(words) = words {
+                body["words"] = words;
+            }
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut provider = provider_at(&server.uri(), None);
+            provider.segmentation_model_path = dir.path().join("seg");
+            provider.embedding_model_path = dir.path().join("emb");
+            std::fs::write(&provider.segmentation_model_path, b"synthetic").unwrap();
+            std::fs::write(&provider.embedding_model_path, b"synthetic").unwrap();
+            provider.test_diarizer = Some(std::sync::Arc::new(|| {
+                vec![crate::diarization::SpeakerTurn {
+                    start: 0.0,
+                    end: 1.0,
+                    speaker_id: 0,
+                }]
+            }));
+            let transcript = provider
+                .transcribe(
+                    dummy_audio(),
+                    SttConfig {
+                        diarize: true,
+                        ..Default::default()
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(transcript.segments[0].speaker.as_deref(), Some("Speaker 1"));
+            assert_eq!(transcript.text, "fallback");
+            assert!(transcript.metadata["diarization_failed"].is_null());
+        }
     }
 
     #[test]

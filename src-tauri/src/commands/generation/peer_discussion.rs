@@ -108,7 +108,8 @@ async fn generate_peer_discussion_inner(
         "peer discussion",
     )?;
 
-    medical_core::preflight::preflight_for_command(
+    crate::commands::providers::preflight_for_command(
+        state,
         medical_core::preflight::CommandKind::GeneratePeerDiscussion,
         &config,
     )
@@ -300,6 +301,7 @@ mod preflight_tests {
     async fn generate_peer_discussion_returns_endpoint_offline_when_ai_unreachable() {
         let mut config = AppConfig::default();
         config.ai_provider = "ollama".to_string();
+        config.allow_public_endpoint = true; // Explicit opt-in for the reserved test destination.
         config.ollama_host = "192.0.2.1".to_string();
         config.ollama_port = 11434;
         config.ai_model = "llama3".to_string();

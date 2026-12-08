@@ -37,6 +37,14 @@ async fn spawn_proxy_with_synthetic_models(
     store: Arc<TokenStore>,
     synthetic_models: Option<Vec<String>>,
 ) -> u16 {
+    spawn_proxy_with_engine(store, synthetic_models, "whisper").await
+}
+
+async fn spawn_proxy_with_engine(
+    store: Arc<TokenStore>,
+    synthetic_models: Option<Vec<String>>,
+    engine: &str,
+) -> u16 {
     let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_port = backend_listener.local_addr().unwrap().port();
     tokio::spawn(fake_backend(backend_listener));
@@ -48,6 +56,7 @@ async fn spawn_proxy_with_synthetic_models(
         backend_url: format!("http://127.0.0.1:{backend_port}"),
         path_prefix: "/api".to_string(),
         inject_api_key: None,
+        stt_engine: Some(engine.into()),
         synthetic_models,
     };
     spawn_auth_proxy_on_listener(proxy_listener, cfg, store)
@@ -148,6 +157,7 @@ async fn spawn_auth_proxy_busy_port_is_a_typed_error_not_a_panic() {
         path_prefix: "/".to_string(),
         inject_api_key: None,
         synthetic_models: None,
+        stt_engine: None,
     };
     let err = spawn_auth_proxy(cfg, store)
         .await
@@ -247,6 +257,7 @@ async fn synthetic_models_do_not_mask_a_dead_upstream() {
         backend_url: format!("http://127.0.0.1:{dead_port}"),
         path_prefix: "/".to_string(),
         inject_api_key: None,
+        stt_engine: Some("whisper".into()),
         synthetic_models: Some(vec!["large-v3-turbo".to_string()]),
     };
     spawn_auth_proxy_on_listener(proxy_listener, cfg, store.clone())
@@ -261,4 +272,32 @@ async fn synthetic_models_do_not_mask_a_dead_upstream() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 502, "dead upstream must still be a 502");
+}
+
+#[tokio::test]
+async fn cohere_identity_survives_synthetic_and_forwarded_responses() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(TokenStore::open(tmp.path().join("t.db"), &[7u8; 32]).unwrap());
+    let token = store.issue("synthetic").unwrap();
+    let port = spawn_proxy_with_engine(
+        store,
+        Some(vec!["cohere-transcribe-2.0-nano".into()]),
+        "cohere",
+    )
+    .await;
+    let client = reqwest::Client::new();
+    for path in ["/v1/models", "/health"] {
+        let response = client
+            .get(format!("http://127.0.0.1:{port}{path}"))
+            .bearer_auth(&token.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["x-ferriscribe-stt-engine"], "cohere");
+        if path == "/v1/models" {
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["data"][0]["id"], "cohere-transcribe-2.0-nano");
+            assert_eq!(body["data"][0]["owned_by"], "cohere");
+        }
+    }
 }

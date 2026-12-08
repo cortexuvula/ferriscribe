@@ -250,7 +250,8 @@ async fn chat_send_inner(
     // Pre-flight: probe the remote AI endpoint before doing any work.
     // Skipped for loopback hosts; returns EndpointOffline on failure
     // without ever invoking the provider.
-    medical_core::preflight::preflight_for_command(
+    crate::commands::providers::preflight_for_command(
+        state,
         medical_core::preflight::CommandKind::Chat,
         &cfg,
     )
@@ -347,7 +348,8 @@ pub async fn chat_stream(
     // Pre-flight: probe the remote AI endpoint before doing any work.
     // Skipped for loopback hosts; returns EndpointOffline on failure
     // without ever invoking the provider.
-    medical_core::preflight::preflight_for_command(
+    crate::commands::providers::preflight_for_command(
+        &state,
         medical_core::preflight::CommandKind::Chat,
         &cfg,
     )
@@ -627,7 +629,8 @@ async fn chat_with_agent_inner(
     // Pre-flight: probe the remote AI endpoint before dispatching to the agent
     // orchestrator. Skipped for loopback hosts; returns EndpointOffline on
     // failure so the frontend dialog can fire.
-    medical_core::preflight::preflight_for_command(
+    crate::commands::providers::preflight_for_command(
+        state,
         medical_core::preflight::CommandKind::Chat,
         &cfg,
     )

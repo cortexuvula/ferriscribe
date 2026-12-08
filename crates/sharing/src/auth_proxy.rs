@@ -78,8 +78,8 @@ pub struct ProxyConfig {
     /// this static `Authorization: Bearer *** header. Used to inject
     /// whisper.cpp's shared `--api-key` value.
     pub inject_api_key: Option<String>,
-    /// If `Some`, a 404 from the backend on `GET /v1/models` is replaced by a
-    /// synthetic OpenAI-shaped model listing naming these models.
+    /// If `Some`, a successful or 404 backend response on `GET /v1/models`
+    /// is replaced by a listing naming the configured models.
     ///
     /// whisper-server implements only `/v1/audio/transcriptions` (and
     /// `/health`), so the historical "does this look like an
@@ -94,6 +94,8 @@ pub struct ProxyConfig {
     /// `None` for Ollama/LM Studio/oMLX, which answer `/v1/models` (or
     /// `/api/tags`) natively and are passed through untouched.
     pub synthetic_models: Option<Vec<String>>,
+    /// Authoritative engine identity for STT clients.
+    pub stt_engine: Option<String>,
 }
 
 #[derive(Clone)]
@@ -197,10 +199,18 @@ pub async fn spawn_auth_proxy_on_listener(
 }
 
 async fn handler(State(state): State<AppState>, req: Request) -> Response {
-    match handle_inner(state, req).await {
-        Ok(resp) => resp,
-        Err(resp) => resp,
+    let engine = state.config.stt_engine.clone();
+    let mut response = match handle_inner(state, req).await {
+        Ok(resp) | Err(resp) => resp,
+    };
+    if let Some(engine) = engine
+        && let Ok(value) = HeaderValue::from_str(&engine)
+    {
+        response
+            .headers_mut()
+            .insert("x-ferriscribe-stt-engine", value);
     }
+    response
 }
 
 fn unauthorized_with_reason(reason: &'static str) -> Response {
@@ -371,15 +381,18 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
     // Whisper's discovery gap: whisper-server has no `GET /v1/models`, so a
     // healthy backend answers 404 to the one route paired clients probe to
     // decide "is this an OpenAI-compatible server?". Substitute a synthetic
-    // listing naming the served model. Only on a real 404 — a dead upstream
-    // still returns 502 above, and a bad bearer 401 before that.
-    if status.as_u16() == 404
+    // listing naming the served model, even if the backend has a generic
+    // listing. A dead upstream still returns 502, and a bad bearer 401.
+    if (status.is_success() || status.as_u16() == 404)
         && parts.method == Method::GET
         && parts.uri.path() == "/v1/models"
         && let Some(models) = &state.config.synthetic_models
     {
         debug!("proxy: substituting synthetic /v1/models listing");
-        return Ok(synthetic_models_response(models));
+        return Ok(synthetic_models_response(
+            models,
+            state.config.stt_engine.as_deref(),
+        ));
     }
 
     // RFC 7230 §6.1 for the response direction as well.
@@ -398,7 +411,8 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
     for (k, v) in upstream.headers() {
         // Drop hop-by-hop + framing headers: the body is re-streamed
         // through axum, which sets its own framing.
-        if is_hop_by_hop(k.as_str())
+        if k.as_str() == "x-ferriscribe-stt-engine"
+            || is_hop_by_hop(k.as_str())
             || upstream_connection_named.contains(&k.as_str().to_ascii_lowercase())
         {
             continue;
@@ -421,14 +435,14 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
 
 /// 200 response for the synthetic `/v1/models` listing that stands in for the
 /// discovery route whisper-server does not implement.
-fn synthetic_models_response(models: &[String]) -> Response {
+fn synthetic_models_response(models: &[String], engine: Option<&str>) -> Response {
     let data: Vec<serde_json::Value> = models
         .iter()
         .map(|m| {
             serde_json::json!({
                 "id": m,
                 "object": "model",
-                "owned_by": "whisper.cpp",
+                "owned_by": if engine == Some("cohere") { "cohere" } else { "whisper.cpp" },
             })
         })
         .collect();
@@ -550,6 +564,7 @@ mod tests {
             path_prefix: "/".into(),
             inject_api_key,
             synthetic_models: None,
+            stt_engine: None,
         };
         let handle = spawn_auth_proxy_on_listener(listener, cfg, store)
             .await
@@ -583,6 +598,59 @@ mod tests {
     /// wildcard bind at that precise point — after the port is chosen,
     /// before the proxy task exists — and asserts it is refused; under a
     /// drop-and-rebind design the same bind succeeds and this test fails.
+    #[tokio::test]
+    async fn engine_identity_replaces_duplicate_hostile_headers_on_success_and_errors() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for engine in [None, Some("cohere"), Some("whisper")] {
+            for status in [200, 500] {
+                let backend = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(
+                        ResponseTemplate::new(status)
+                            .append_header("x-ferriscribe-stt-engine", "hostile")
+                            .append_header("x-ferriscribe-stt-engine", "contradictory"),
+                    )
+                    .mount(&backend)
+                    .await;
+                let (store, _dir) = fresh_store();
+                let token = store.issue("synthetic").unwrap();
+                let listener = test_proxy_listener().await;
+                let port = listener.local_addr().unwrap().port();
+                let handle = spawn_auth_proxy_on_listener(
+                    listener,
+                    ProxyConfig {
+                        listen_port: port,
+                        backend_url: backend.uri(),
+                        path_prefix: "/".into(),
+                        inject_api_key: None,
+                        synthetic_models: None,
+                        stt_engine: engine.map(str::to_string),
+                    },
+                    store,
+                )
+                .await
+                .unwrap();
+                let response = reqwest::Client::new()
+                    .post(format!("http://127.0.0.1:{port}/v1/audio/transcriptions"))
+                    .bearer_auth(token.token)
+                    .send()
+                    .await
+                    .unwrap();
+                let values: Vec<_> = response
+                    .headers()
+                    .get_all("x-ferriscribe-stt-engine")
+                    .iter()
+                    .map(|v| v.to_str().unwrap())
+                    .collect();
+                assert_eq!(values, engine.into_iter().collect::<Vec<_>>());
+                assert_eq!(response.status().as_u16(), status);
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_proxy_port_owned_from_allocation_through_serve() {
         let (store, _dir) = fresh_store();

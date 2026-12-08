@@ -151,7 +151,7 @@ async fn capture_provider_snapshot_locked(
     };
     let endpoints = paired
         .as_ref()
-        .map(|p| crate::commands::sharing::paired_endpoints(p, bearer))
+        .map(|p| crate::commands::sharing::owned_paired_endpoints(p, bearer, &config, &state.keys))
         .unwrap_or(crate::commands::sharing::PairedEndpoints {
             ollama: None,
             lmstudio: None,
@@ -501,6 +501,26 @@ pub async fn test_ollama_connection(
     .await
 }
 
+/// Keep secrets at the application boundary; core probes receive only this call's bearer.
+pub(crate) async fn preflight_for_command(
+    state: &AppState,
+    kind: medical_core::preflight::CommandKind,
+    config: &medical_core::types::settings::AppConfig,
+) -> AppResult<()> {
+    if !medical_core::preflight::remote_probe_needed(kind, config)? {
+        return Ok(());
+    }
+    let slot = match kind {
+        medical_core::preflight::CommandKind::Transcribe => "stt_remote_api_key".to_string(),
+        _ => format!("{}_api_key", config.ai_provider),
+    };
+    let bearer = state
+        .keys
+        .get_key(&slot)
+        .map_err(|_| AppError::Config("Cannot read preflight credential".into()))?;
+    medical_core::preflight::preflight_with_bearer(kind, config, bearer.as_deref()).await
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -511,6 +531,94 @@ mod tests {
     use medical_core::error::AppError;
 
     use super::{ProbeSpec, probe_endpoint_reachable_inner, test_models_endpoint};
+
+    #[tokio::test]
+    async fn local_preflight_never_opens_a_broken_key_store_but_remote_fails_closed() {
+        use medical_core::{
+            preflight::CommandKind,
+            types::settings::{AppConfig, LocalSttEngine, SttMode},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                AppConfig::default(),
+                "synthetic",
+            )
+            .await;
+        state.keys = std::sync::Arc::new(
+            medical_security::key_storage::KeyStorage::open(dir.path()).unwrap(),
+        );
+        std::fs::write(dir.path().join("keys.json"), b"invalid JSON").unwrap();
+        for engine in [LocalSttEngine::Whisper, LocalSttEngine::Cohere] {
+            let config = AppConfig {
+                local_stt_engine: engine,
+                ..Default::default()
+            };
+            super::preflight_for_command(&state, CommandKind::Transcribe, &config)
+                .await
+                .unwrap();
+            super::preflight_for_command(&state, CommandKind::Chat, &config)
+                .await
+                .unwrap();
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let config = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "localhost.".into(),
+            stt_remote_port: server.address().port(),
+            ..Default::default()
+        };
+        assert!(
+            super::preflight_for_command(&state, CommandKind::Transcribe, &config)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn command_preflight_reads_the_active_provider_bearer_from_keys() {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+        use medical_core::{
+            preflight::CommandKind,
+            types::settings::{AppConfig, SttMode},
+        };
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer synthetic"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let config = AppConfig {
+            ai_provider: "omlx".into(),
+            omlx_host: "localhost.".into(),
+            omlx_port: server.address().port(),
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "localhost.".into(),
+            stt_remote_port: server.address().port(),
+            ..Default::default()
+        };
+        let (state, _) = build_test_state_with_recording(config.clone(), "synthetic").await;
+        state.keys.store_key("omlx_api_key", "synthetic").unwrap();
+        state
+            .keys
+            .store_key("stt_remote_api_key", "synthetic")
+            .unwrap();
+        super::preflight_for_command(&state, CommandKind::Chat, &config)
+            .await
+            .unwrap();
+        super::preflight_for_command(&state, CommandKind::Transcribe, &config)
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn stt_download_does_not_skip_full_ai_reinitialization() {
@@ -615,6 +723,8 @@ mod tests {
         let (mut state, _) = build_test_state_with_recording(
             AppConfig {
                 stt_mode: SttMode::Remote,
+                stt_remote_host: "127.0.0.1".into(),
+                stt_remote_port: 18082,
                 ..AppConfig::default()
             },
             "synthetic",

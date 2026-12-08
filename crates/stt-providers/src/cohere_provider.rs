@@ -177,8 +177,6 @@ impl SttProvider for CohereLocalSttProvider {
             guard = models::COHERE_LOCK.lock() => guard,
         };
         let language = language_code(config.language.as_deref())?;
-        let runtime = models::cohere_runtime_info(&self.data_dir)
-            .map_err(|e| AppError::stt_provider(e.to_string()))?;
         let model_path = models::cohere_model_path(&self.data_dir, &self.model)
             .map_err(|e| AppError::stt_provider(e.to_string()))?;
         let data_dir = self.data_dir.clone();
@@ -187,7 +185,7 @@ impl SttProvider for CohereLocalSttProvider {
             tokio::task::spawn_blocking(move || models::cohere_model_ready(&data_dir, &model))
                 .await
                 .map_err(|_| AppError::stt_provider("Cohere model verification failed"))?;
-        if !runtime.downloaded || !model_ready {
+        if !model_ready {
             return Err(AppError::stt_provider(
                 "Download the Cohere runtime and selected model in Settings → Audio / STT",
             ));
@@ -204,8 +202,16 @@ impl SttProvider for CohereLocalSttProvider {
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        let executable = models::cohere_runtime_path(&self.data_dir)
-            .map_err(|e| AppError::stt_provider(e.to_string()))?;
+        let runtime_dir = self.data_dir.clone();
+        let executable =
+            tokio::task::spawn_blocking(move || models::verified_cohere_runtime(&runtime_dir))
+                .await
+                .map_err(|_| AppError::stt_provider("Cohere runtime verification failed"))?
+                .map_err(|_| {
+                    AppError::stt_provider(
+                        "Cohere runtime integrity verification failed; download the runtime again",
+                    )
+                })?;
         let output = run_cli(
             &executable,
             &model_path,

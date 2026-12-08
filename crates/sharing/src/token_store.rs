@@ -142,6 +142,15 @@ impl TokenStore {
         Ok(IssuedToken { id, token })
     }
 
+    #[cfg(test)]
+    pub(crate) fn break_validation_for_test(&self) {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE clients")
+            .unwrap();
+    }
+
     /// Validate a bearer token against the store.
     ///
     /// Hashes the presented token and looks it up by hash. Returns `Some(row)`

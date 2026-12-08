@@ -83,7 +83,32 @@ pub async fn probe_endpoint(
     probe_path: &str,
     bearer: Option<&str>,
 ) -> Result<(), AppError> {
+    probe_endpoint_with_policy(service, provider_name, base_url, probe_path, bearer, false).await
+}
+
+pub async fn probe_endpoint_with_policy(
+    service: ServiceKind,
+    provider_name: &str,
+    base_url: &str,
+    probe_path: &str,
+    bearer: Option<&str>,
+    allow_public: bool,
+) -> Result<(), AppError> {
+    let destination = reqwest::Url::parse(base_url)
+        .map_err(|_| AppError::Config("Invalid preflight destination".into()))?;
+    if !matches!(destination.scheme(), "http" | "https")
+        || !destination.username().is_empty()
+        || destination.password().is_some()
+    {
+        return Err(AppError::Config("Invalid preflight destination".into()));
+    }
+    crate::endpoint_policy::validate_local_endpoint(
+        destination.host_str().unwrap_or(""),
+        allow_public,
+    )
+    .map_err(|_| AppError::Config("Preflight destination blocked by endpoint policy".into()))?;
     let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(PROBE_TIMEOUT)
         .build()
         .map_err(|e| AppError::Config(format!("preflight client build failed: {e}")))?;
@@ -95,7 +120,17 @@ pub async fn probe_endpoint(
     );
     let mut req = client.get(&url);
     if let Some(b) = bearer {
-        req = req.header("Authorization", format!("Bearer {b}"));
+        if b.is_empty()
+            || !b
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._~+/=".contains(&c))
+        {
+            return Err(AppError::Config("Invalid preflight credential".into()));
+        }
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {b}"))
+            .map_err(|_| AppError::Config("Invalid preflight credential".into()))?;
+        value.set_sensitive(true);
+        req = req.header(reqwest::header::AUTHORIZATION, value);
     }
 
     let start = std::time::Instant::now();
@@ -171,6 +206,29 @@ pub enum CommandKind {
     Chat,
 }
 
+/// Validate the destination before the application reads a credential.
+pub fn remote_probe_needed(kind: CommandKind, settings: &AppConfig) -> Result<bool, AppError> {
+    let host = if kind == CommandKind::Transcribe {
+        if settings.stt_mode != crate::types::settings::SttMode::Remote {
+            return Ok(false);
+        }
+        &settings.stt_remote_host
+    } else {
+        match settings.ai_provider.as_str() {
+            "ollama" => &settings.ollama_host,
+            "lmstudio" => &settings.lmstudio_host,
+            "omlx" => &settings.omlx_host,
+            _ => return Ok(false),
+        }
+    };
+    if is_loopback_host(host) {
+        return Ok(false);
+    }
+    crate::endpoint_policy::validate_local_endpoint(host, settings.allow_public_endpoint)
+        .map_err(|_| AppError::Config("Preflight destination blocked by endpoint policy".into()))?;
+    Ok(true)
+}
+
 /// Inspect settings, decide which remote endpoints this command needs,
 /// probe each in parallel with a 3 s timeout, and return `Ok(())` if all
 /// are reachable (or skipped).
@@ -187,6 +245,18 @@ pub async fn preflight_for_command(
     kind: CommandKind,
     settings: &AppConfig,
 ) -> Result<(), AppError> {
+    preflight_with_bearer(kind, settings, None).await
+}
+
+/// Probe using the active provider's stored bearer, supplied by the app boundary.
+pub async fn preflight_with_bearer(
+    kind: CommandKind,
+    settings: &AppConfig,
+    bearer: Option<&str>,
+) -> Result<(), AppError> {
+    if !remote_probe_needed(kind, settings)? {
+        return Ok(());
+    }
     let mut futs: Vec<PreflightFuture> = Vec::new();
 
     let ai_needed = matches!(
@@ -200,10 +270,10 @@ pub async fn preflight_for_command(
     );
     let stt_needed = matches!(kind, CommandKind::Transcribe);
 
-    if ai_needed && let Some(probe) = build_ai_probe(settings) {
+    if ai_needed && let Some(probe) = build_ai_probe(settings, bearer) {
         futs.push(Box::pin(probe));
     }
-    if stt_needed && let Some(probe) = build_stt_probe(settings) {
+    if stt_needed && let Some(probe) = build_stt_probe(settings, bearer) {
         futs.push(Box::pin(probe));
     }
 
@@ -222,6 +292,7 @@ pub async fn preflight_for_command(
 /// host worth probing; `None` if it's local or empty.
 fn build_ai_probe(
     settings: &AppConfig,
+    bearer: Option<&str>,
 ) -> Option<impl std::future::Future<Output = Result<(), AppError>> + Send + 'static> {
     let (provider_name, host, port, probe_path) = match settings.ai_provider.as_str() {
         "ollama" => (
@@ -247,14 +318,17 @@ fn build_ai_probe(
     if is_loopback_host(&host) {
         return None;
     }
-    let base_url = format!("http://{host}:{port}");
+    let base_url = crate::types::http_url(&host, port);
+    let bearer = bearer.map(str::to_owned);
+    let allow_public = settings.allow_public_endpoint;
     Some(async move {
-        probe_endpoint(
+        probe_endpoint_with_policy(
             ServiceKind::AiProvider,
             provider_name,
             &base_url,
             probe_path,
-            None,
+            bearer.as_deref(),
+            allow_public,
         )
         .await
     })
@@ -264,6 +338,7 @@ fn build_ai_probe(
 /// endpoint (non-empty host); `None` if STT is fully local (default).
 fn build_stt_probe(
     settings: &AppConfig,
+    bearer: Option<&str>,
 ) -> Option<impl std::future::Future<Output = Result<(), AppError>> + Send + 'static> {
     if settings.stt_mode != crate::types::settings::SttMode::Remote {
         return None;
@@ -273,14 +348,17 @@ fn build_stt_probe(
         return None;
     }
     let port = settings.stt_remote_port;
-    let base_url = format!("http://{host}:{port}");
+    let base_url = crate::types::http_url(&host, port);
+    let bearer = bearer.map(str::to_owned);
+    let allow_public = settings.allow_public_endpoint;
     Some(async move {
-        probe_endpoint(
+        probe_endpoint_with_policy(
             ServiceKind::RemoteStt,
-            "Whisper STT",
+            "Remote STT",
             &base_url,
             "/v1/models",
-            None,
+            bearer.as_deref(),
+            allow_public,
         )
         .await
     })
@@ -331,6 +409,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preflight_forwards_the_callers_bearer_for_every_remote_provider() {
+        for provider in ["ollama", "lmstudio", "omlx", "stt"] {
+            let server = MockServer::start().await;
+            let path = if provider == "ollama" {
+                "/api/tags"
+            } else {
+                "/v1/models"
+            };
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path(path))
+                .and(wiremock::matchers::header(
+                    "authorization",
+                    "Bearer synthetic",
+                ))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let port = server.address().port();
+            // localhost. is deliberately outside the string-only loopback skip.
+            let mut config = settings_pointing_at(
+                if provider == "stt" {
+                    "ollama"
+                } else {
+                    provider
+                },
+                "localhost.",
+                port,
+            );
+            let kind = if provider == "stt" {
+                config.stt_mode = crate::types::settings::SttMode::Remote;
+                config.stt_remote_host = "localhost.".into();
+                config.stt_remote_port = port;
+                CommandKind::Transcribe
+            } else {
+                CommandKind::Chat
+            };
+            preflight_with_bearer(kind, &config, Some("synthetic"))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_credentials_and_redirects_are_checked_before_forwarding() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        assert!(
+            probe_endpoint(
+                ServiceKind::AiProvider,
+                "local",
+                &server.uri(),
+                "/",
+                Some("secret\r\ninjected")
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            probe_endpoint(
+                ServiceKind::AiProvider,
+                "local",
+                "http://8.8.8.8",
+                "/",
+                Some("synthetic")
+            )
+            .await
+            .is_err()
+        );
+        let mut config = AppConfig {
+            ollama_host: "8.8.8.8".into(),
+            ai_provider: "ollama".into(),
+            ..Default::default()
+        };
+        assert!(remote_probe_needed(CommandKind::Chat, &config).is_err());
+        config.allow_public_endpoint = true;
+        assert!(remote_probe_needed(CommandKind::Chat, &config).unwrap());
+        let redirect = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", server.uri()))
+            .expect(1)
+            .mount(&redirect)
+            .await;
+        probe_endpoint(
+            ServiceKind::AiProvider,
+            "local",
+            &redirect.uri(),
+            "/",
+            Some("synthetic"),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn preflight_skips_loopback_ollama() {
         // 127.0.0.1:1 is definitely unreachable; if preflight tried to probe it
         // we'd see EndpointOffline. The skip rule means it never tries, so we
@@ -366,6 +543,7 @@ mod tests {
     async fn preflight_returns_endpoint_offline_for_unreachable_remote_ollama() {
         let mut cfg = AppConfig::default();
         cfg.ai_provider = "ollama".into();
+        cfg.allow_public_endpoint = true;
         cfg.ollama_host = "192.0.2.1".into(); // RFC 5737 TEST-NET-1 — guaranteed unroutable
         cfg.ollama_port = 11434;
 
@@ -395,14 +573,14 @@ mod tests {
                 stt_remote_host: "192.0.2.1".into(),
                 ..AppConfig::default()
             };
-            assert!(build_stt_probe(&config).is_none());
+            assert!(build_stt_probe(&config, None).is_none());
             assert!(
                 preflight_for_command(CommandKind::Transcribe, &config)
                     .await
                     .is_ok()
             );
             config.stt_mode = SttMode::Remote;
-            assert!(build_stt_probe(&config).is_some());
+            assert!(build_stt_probe(&config, None).is_some());
         }
     }
 
@@ -536,12 +714,13 @@ mod tests {
     #[tokio::test]
     async fn probe_returns_dns_failure_for_nonexistent_host() {
         // .invalid is reserved by RFC 2606 to always fail DNS.
-        let result = probe_endpoint(
+        let result = probe_endpoint_with_policy(
             ServiceKind::AiProvider,
             "Ollama",
             "http://nonexistent.invalid:11434",
             "/api/tags",
             None,
+            true,
         )
         .await;
 
@@ -587,33 +766,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_returns_other_for_non_connectivity_error() {
-        // Pass a malformed URL — reqwest fails at the builder stage with an
-        // error that is neither is_timeout() nor is_connect(), so
-        // classify_reqwest_error returns None and probe_endpoint should
-        // surface this as AppError::Other rather than misleadingly claim
-        // the server is refusing connections.
-        let result = probe_endpoint(
+    async fn malformed_destination_is_rejected_without_exposing_credentials() {
+        let err = probe_endpoint(
             ServiceKind::AiProvider,
-            "Ollama",
-            "not://a valid url with spaces",
-            "/api/tags",
-            None,
+            "local",
+            "not://invalid url",
+            "/",
+            Some("synthetic"),
         )
-        .await;
-
-        let err = result.expect_err("malformed URL must error");
-        match err {
-            AppError::Other(msg) => {
-                assert!(
-                    msg.contains("Unexpected probe error"),
-                    "message should signal unexpected, not connectivity; got: {msg}"
-                );
-            }
-            AppError::EndpointOffline { .. } => {
-                panic!("non-connectivity error must NOT be reported as EndpointOffline");
-            }
-            other => panic!("expected AppError::Other, got {other:?}"),
-        }
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Config(_)));
+        assert!(!err.to_string().contains("synthetic"));
     }
 }

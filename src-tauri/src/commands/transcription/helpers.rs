@@ -104,11 +104,22 @@ fn try_collapse_pattern(tokens: &[&str], pattern_len: usize) -> Option<String> {
     None
 }
 
+/// Cohere verbatim output must bypass Whisper-specific cleanup and retries.
+pub(super) fn is_cohere_transcript(transcript: &medical_core::types::stt::Transcript) -> bool {
+    transcript.provider == "cohere-local"
+        || (transcript.provider == "remote"
+            && transcript
+                .metadata
+                .get("stt_engine")
+                .and_then(|v| v.as_str())
+                == Some("cohere"))
+}
+
 /// Apply repetition-loop collapse to each segment of a transcript, returning
 /// a new transcript text. Called after whisper transcription but before
 /// formatting/storage.
 pub(super) fn filter_segment_repetitions(transcript: &mut medical_core::types::stt::Transcript) {
-    if transcript.provider == "cohere-local" {
+    if is_cohere_transcript(transcript) {
         return;
     }
     let mut changed = false;
@@ -153,7 +164,7 @@ pub(super) fn filter_segment_repetitions(transcript: &mut medical_core::types::s
 pub(super) fn filter_cross_segment_repetitions(
     transcript: &mut medical_core::types::stt::Transcript,
 ) {
-    if transcript.provider == "cohere-local" {
+    if is_cohere_transcript(transcript) {
         return;
     }
     const MIN_RUN_LEN: usize = 3;
@@ -1039,6 +1050,23 @@ mod tests {
             provider: "test".into(),
             metadata: serde_json::Value::Null,
         }
+    }
+
+    #[test]
+    fn remote_cohere_bypasses_both_whisper_repetition_filters() {
+        let mut t = mk_transcript(vec![
+            seg("yes yes yes yes yes yes", 0.0),
+            seg("so", 1.0),
+            seg("so", 2.0),
+            seg("so", 3.0),
+        ]);
+        t.provider = "remote".into();
+        t.metadata = serde_json::json!({"stt_engine":"cohere"});
+        let before = t.text.clone();
+        filter_segment_repetitions(&mut t);
+        filter_cross_segment_repetitions(&mut t);
+        assert_eq!(t.text, before);
+        assert_eq!(t.segments.len(), 4);
     }
 
     #[test]

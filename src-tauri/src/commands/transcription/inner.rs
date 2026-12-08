@@ -27,8 +27,9 @@ use crate::commands::unwrap_app_error_message;
 use crate::state::AppState;
 
 use super::helpers::{
-    filter_cross_segment_repetitions, filter_segment_repetitions, is_repeated_phrase_hallucination,
-    load_wav_to_audio_data, mark_recording_failed, mark_recording_failed_db_only,
+    filter_cross_segment_repetitions, filter_segment_repetitions, is_cohere_transcript,
+    is_repeated_phrase_hallucination, load_wav_to_audio_data, mark_recording_failed,
+    mark_recording_failed_db_only,
 };
 
 /// Outcome of the transcription persist step.
@@ -95,7 +96,8 @@ pub async fn transcribe_recording_inner(
     // this is a no-op. Placed BEFORE the Processing write so a failure leaves
     // the recording in its original (Pending) state instead of stuck in
     // Processing forever.
-    medical_core::preflight::preflight_for_command(
+    crate::commands::providers::preflight_for_command(
+        &state,
         medical_core::preflight::CommandKind::Transcribe,
         &app_config,
     )
@@ -429,7 +431,7 @@ pub async fn transcribe_recording_inner(
     // Guard: silent source + repeated-phrase output is a Whisper hallucination.
     // Rejecting here stops us from generating a bogus SOAP from nonsense like
     // "Thank you. Thank you. Thank you. ..." that Whisper emits on silence.
-    if transcript.provider != "cohere-local"
+    if !is_cohere_transcript(&transcript)
         && rms < 0.001
         && is_repeated_phrase_hallucination(&transcript.text)
     {
@@ -1048,7 +1050,7 @@ async fn retry_empty_first_pass_with_beam_search(
         return Ok(BeamSearchRetryOutcome::NotNeeded);
     }
 
-    if first_pass.provider == "cohere-local" {
+    if is_cohere_transcript(first_pass) {
         return Ok(BeamSearchRetryOutcome::StillEmpty {
             provider: first_pass.provider.clone(),
             segments: first_pass.segments.len(),
@@ -1125,7 +1127,7 @@ fn format_transcript_with_speakers(transcript: &medical_core::types::stt::Transc
     let mut result = String::new();
 
     for seg in &transcript.segments {
-        let text = if transcript.provider == "cohere-local" {
+        let text = if is_cohere_transcript(transcript) {
             seg.text.as_str()
         } else {
             seg.text.trim()
@@ -1242,6 +1244,14 @@ pub(crate) fn diarization_outcome(
         .get("diarization_attempted")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if transcript
+        .metadata
+        .get("diarization_failed")
+        .and_then(|v| v.as_str())
+        == Some("word_alignment_incomplete")
+    {
+        return DiarizationOutcome::Failed("word_alignment_incomplete".into());
+    }
     if !attempted {
         return DiarizationOutcome::Skipped;
     }
@@ -1289,7 +1299,7 @@ fn emit_diarization_outcome_warnings(
             tracing::error!(
                 recording_id = %recording_id,
                 error = %reason,
-                "Diarization was requested and attempted but FAILED — emitting diarization-failed"
+                "Diarization could not produce reliable labels — emitting diarization-failed"
             );
             let _ = app.emit("diarization-failed", recording_id);
         }
@@ -1334,6 +1344,9 @@ impl DiarizationOutcome {
         match self {
             DiarizationOutcome::NotRequested => None,
             DiarizationOutcome::Skipped => Some(REASON_MODELS_UNAVAILABLE),
+            DiarizationOutcome::Failed(reason) if reason == "word_alignment_incomplete" => {
+                Some("word_alignment_incomplete")
+            }
             DiarizationOutcome::Failed(_) => Some(REASON_PROVIDER_ERROR),
             DiarizationOutcome::SucceededNoSpeakers => None,
             DiarizationOutcome::Succeeded => None,
@@ -1380,6 +1393,21 @@ mod format_tests {
             speaker: speaker.map(Into::into),
             confidence: None,
         }
+    }
+
+    #[test]
+    fn incomplete_alignment_never_recommends_downloading_models() {
+        let transcript = medical_core::types::Transcript {
+            text: "synthetic".into(),
+            segments: vec![],
+            language: None,
+            duration_seconds: None,
+            provider: "remote".into(),
+            metadata: serde_json::json!({"diarization_attempted":false,"diarization_failed":"word_alignment_incomplete"}),
+        };
+        let outcome = super::diarization_outcome(&transcript, true);
+        assert_eq!(outcome.reason_code(), Some("word_alignment_incomplete"));
+        assert_ne!(outcome, super::DiarizationOutcome::Skipped);
     }
 
     #[test]
@@ -1849,6 +1877,7 @@ mod preflight_tests {
         // 192.0.2.1 is RFC 5737 TEST-NET-1 — guaranteed unrouteable.
         let mut config = AppConfig::default();
         config.stt_mode = medical_core::types::settings::SttMode::Remote;
+        config.allow_public_endpoint = true; // Explicit opt-in: exercise transport failure, not policy rejection.
         config.stt_remote_host = "192.0.2.1".to_string();
         config.stt_remote_port = 8080;
 
@@ -1923,6 +1952,7 @@ mod preflight_tests {
         // Configure an unrouteable STT host — pre-flight will return EndpointOffline.
         let mut config = AppConfig::default();
         config.stt_mode = medical_core::types::settings::SttMode::Remote;
+        config.allow_public_endpoint = true; // Explicit opt-in: exercise transport failure, not policy rejection.
         config.stt_remote_host = "192.0.2.1".to_string();
         config.stt_remote_port = 8080;
 

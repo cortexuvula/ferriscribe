@@ -24,6 +24,7 @@ vi.mock('../stores/settings.svelte', () => {
   function notify() { for (const cb of _subscribers) cb(_state); }
   const obj = {
     get state() { return _state; },
+    load: vi.fn().mockResolvedValue(undefined),
     set(next: any) { _state = next; notify(); },
     update(fn: (s: any) => any) { _state = fn(_state); notify(); },
     subscribe(cb: (v: any) => void) {
@@ -47,6 +48,8 @@ const settings = _settings as any;
 describe('endpointHealth store', () => {
   beforeEach(() => {
     invokeMock.mockReset();
+    settings.load.mockReset();
+    settings.load.mockImplementation(async (accept: () => boolean = () => true, applied?: () => void) => { if (accept()) applied?.(); });
     vi.useFakeTimers();
   });
 
@@ -72,6 +75,7 @@ describe('endpointHealth store', () => {
     } as any);
 
     // get_api_key (lmstudio_api_key) fires first, then the probe.
+    invokeMock.mockResolvedValueOnce(false); // no newly advertised ports
     invokeMock.mockResolvedValueOnce(null); // get_api_key → no key
     invokeMock.mockResolvedValueOnce('Connected — 3 models available');
 
@@ -107,6 +111,7 @@ describe('endpointHealth store', () => {
     } as any);
 
     // get_api_key (ollama_api_key) fires first, then the probe rejects.
+    invokeMock.mockResolvedValueOnce(false); // no newly advertised ports
     invokeMock.mockResolvedValueOnce(null); // get_api_key → no key
     invokeMock.mockRejectedValueOnce({
       kind: 'AiProvider',
@@ -171,7 +176,7 @@ describe('endpointHealth store', () => {
 
     await endpointHealth.probeNow();
 
-    expect(invokeMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.every(([cmd]) => cmd === 'refresh_paired_ports')).toBe(true);
     const state = endpointHealth.state;
     expect(state.ai).toBe('skipped');
     expect(state.stt).toBe('skipped');
@@ -192,12 +197,13 @@ describe('endpointHealth store', () => {
     } as any);
 
     // get_api_key (lmstudio_api_key) then test_lmstudio_connection. STT skipped (empty host).
+    invokeMock.mockResolvedValueOnce(false); // no newly advertised ports
     invokeMock.mockResolvedValueOnce(null); // get_api_key
     invokeMock.mockResolvedValueOnce('Connected'); // test_lmstudio_connection
 
     await endpointHealth.probeNow();
 
-    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock).toHaveBeenCalledTimes(3);
     expect(invokeMock).toHaveBeenCalledWith('probe_endpoint_reachable', expect.anything());
     const state = endpointHealth.state;
     expect(state.stt).toBe('skipped');
@@ -218,7 +224,7 @@ describe('endpointHealth store', () => {
 
     await endpointHealth.probeNow();
 
-    expect(invokeMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.every(([cmd]) => cmd === 'refresh_paired_ports')).toBe(true);
     const state = endpointHealth.state;
     expect(state.stt).toBe('skipped');
     expect(state.overall).toBe('hidden');
@@ -239,7 +245,7 @@ describe('endpointHealth store', () => {
 
     await endpointHealth.probeNow();
 
-    expect(invokeMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.every(([cmd]) => cmd === 'refresh_paired_ports')).toBe(true);
     const state = endpointHealth.state;
     expect(state.ai).toBe('skipped');
   });
@@ -260,14 +266,12 @@ describe('endpointHealth store', () => {
 
     const stop = endpointHealth.start();
     // First probe fires immediately on start: get_api_key + test_lmstudio_connection = 2 calls.
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(invokeMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invokeMock).toHaveBeenCalledTimes(3);
 
     // Second probe after 10 s tick: 2 more calls.
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(invokeMock).toHaveBeenCalledTimes(4);
+    expect(invokeMock).toHaveBeenCalledTimes(6);
 
     stop();
   });
@@ -287,9 +291,7 @@ describe('endpointHealth store', () => {
     invokeMock.mockResolvedValue('Connected');
 
     const stop = endpointHealth.start();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     const callsAfterSubscribe = invokeMock.mock.calls.length;
     stop();
 
@@ -315,16 +317,12 @@ describe('endpointHealth store', () => {
     });
 
     const stop = endpointHealth.start();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     const callsBefore = invokeMock.mock.calls.length;
 
     // Change a probed field.
     settings.update((s: any) => ({ ...s, ollama_host: '192.168.1.99' }));
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(invokeMock.mock.calls.length).toBeGreaterThan(callsBefore);
     expect(invokeMock).toHaveBeenLastCalledWith('probe_endpoint_reachable', {
@@ -524,7 +522,7 @@ describe('endpointHealth store', () => {
 
     await endpointHealth.probeNow();
 
-    expect(invokeMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.every(([cmd]) => cmd === 'refresh_paired_ports')).toBe(true);
     const state = endpointHealth.state;
     expect(state.ai).toBe('skipped');
     expect(state.overall).toBe('hidden');
@@ -601,9 +599,7 @@ describe('endpointHealth store', () => {
     invokeMock.mockResolvedValue('Connected');
 
     const stop = endpointHealth.start();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     const initialCalls = invokeMock.mock.calls.length;
 
     // Simulate visibility change to hidden.
@@ -617,9 +613,7 @@ describe('endpointHealth store', () => {
     // Simulate return to visible.
     currentVisibilityState = 'visible';
     for (const h of listeners['visibilitychange'] ?? []) h();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(invokeMock.mock.calls.length).toBeGreaterThan(initialCalls);
 
     stop();
@@ -631,4 +625,71 @@ describe('endpointHealth store', () => {
       writable: true,
     });
   });
+  it('reloads settings when the paired server advertises a new port', async () => {
+    settings.set({ ai_provider: 'omlx', omlx_host: 'localhost', omlx_port: 8000, stt_mode: 'local' });
+    settings.load.mockImplementationOnce(async (accept: () => boolean = () => true, applied?: () => void) => {
+      if (!accept()) return;
+      applied?.();
+      settings.set({ ...settings.state, omlx_host: '192.168.1.10', omlx_port: 8001 });
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'refresh_paired_ports') return true;
+      if (cmd === 'get_api_key') return 'synthetic';
+      return undefined;
+    });
+    await endpointHealth.probeNow();
+    expect(settings.load).toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith('probe_endpoint_reachable', expect.objectContaining({ host: '192.168.1.10', port: 8001 }));
+  });
+
+  it('subscription refresh is idempotent across true then false and a settings notification', async () => {
+    settings.set({ ai_provider: 'omlx', omlx_host: 'localhost', omlx_port: 8000, stt_mode: 'local' });
+    let first = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'refresh_paired_ports') { const value = first; first = false; return value; }
+      return null;
+    });
+    settings.load.mockImplementationOnce(async (accept: () => boolean, applied?: () => void) => {
+      if (accept()) { applied?.(); settings.set({ ...settings.state, omlx_host: '192.168.1.10', omlx_port: 8001 }); }
+    });
+    const stop = endpointHealth.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(settings.load).toHaveBeenCalledTimes(1);
+      expect(settings.state.omlx_port).toBe(8001);
+    } finally { stop(); }
+  });
+
+  it('stop during a pending refresh prevents a later settings load', async () => {
+    let resolve!: (value: boolean) => void;
+    const pending = new Promise<boolean>((done) => { resolve = done; });
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'refresh_paired_ports' ? pending : null);
+    const stop = endpointHealth.start();
+    stop();
+    resolve(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settings.load).not.toHaveBeenCalled();
+  });
+
+  it('settings notification supersedes a pending refresh without overwriting the new choice', async () => {
+    let resolve!: (value: boolean) => void;
+    const pending = new Promise<boolean>((done) => { resolve = done; });
+    let first = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'refresh_paired_ports') { if (first) { first = false; return pending; } return false; }
+      return null;
+    });
+    const stop = endpointHealth.start();
+    try {
+      settings.set({ ...settings.state, ai_provider: 'ollama', ollama_host: 'localhost', ollama_port: 11434 });
+      await vi.advanceTimersByTimeAsync(0);
+      const loads = settings.load.mock.calls.length;
+      resolve(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settings.load.mock.calls.length).toBe(loads);
+      expect(settings.state.ollama_host).toBe('localhost');
+    } finally { stop(); }
+  });
+
 });

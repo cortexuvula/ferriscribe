@@ -93,6 +93,7 @@ async fn pair_and_proxy_round_trip() {
             path_prefix: "/".to_string(),
             inject_api_key: None,
             synthetic_models: None,
+            stt_engine: None,
         },
         store.clone(),
     )
@@ -112,6 +113,7 @@ async fn pair_and_proxy_round_trip() {
             inject_api_key: Some(whisper_api_key.clone()),
             // Production shape: the whisper proxy always carries a synthetic
             // listing, because whisper-server has no GET /v1/models.
+            stt_engine: Some("whisper".into()),
             synthetic_models: Some(vec!["large-v3-turbo".to_string()]),
         },
         store.clone(),

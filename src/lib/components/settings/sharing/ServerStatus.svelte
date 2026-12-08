@@ -16,6 +16,8 @@
     enabled: boolean;
     ollama_ok: boolean;
     whisper_ok: boolean;
+    stt_engine: string;
+    stt_model: string;
     lmstudio_ok: boolean;
     omlx_ok: boolean;
     mdns_ok: boolean;
@@ -141,9 +143,9 @@
     };
   });
 
-  const checks: { key: keyof SharingStatus; label: string; offHint?: string }[] = [
+  const checks: { key: keyof SharingStatus; label: string; offHint?: string }[] = $derived([
     { key: 'ollama_ok', label: 'Ollama' },
-    { key: 'whisper_ok', label: 'Whisper' },
+    { key: 'whisper_ok', label: status?.stt_engine === 'cohere' ? 'Cohere Transcribe 2.0' : 'Whisper' },
     {
       key: 'lmstudio_ok',
       label: 'LM Studio',
@@ -156,7 +158,7 @@
     },
     { key: 'mdns_ok', label: 'mDNS' },
     { key: 'pairing_ok', label: 'Pairing' },
-  ];
+  ]);
 </script>
 
 <section>
@@ -167,7 +169,7 @@
       {@const ok = !!status?.[c.key]}
       <div class="status-row" class:ok class:fail={!ok} title={!ok && c.offHint ? c.offHint : ''}>
         <span class="status-icon" aria-hidden="true">{ok ? '✓' : '✗'}</span>
-        <span class="status-label">{c.label}</span>
+        <span class="status-label">{c.label}{#if c.key === 'whisper_ok' && status?.stt_model} · {status.stt_model}{/if}</span>
         <span class="status-state">{ok ? 'OK' : 'Not running'}</span>
       </div>
     {/each}

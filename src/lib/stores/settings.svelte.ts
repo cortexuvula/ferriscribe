@@ -128,20 +128,28 @@ class SettingsStore {
     for (const cb of this.subscribers) cb(this.state);
   }
 
-  async load(): Promise<void> {
+  private loadEpoch = 0;
+
+  async load(shouldApply: () => boolean = () => true, onApplied?: () => void): Promise<boolean> {
+    const epoch = ++this.loadEpoch;
     try {
       const config = await getSettings();
+      if (epoch !== this.loadEpoch || !shouldApply()) return false;
       this.state = config;
       this.serverState = config;
       this.loaded = true;
       this.loadError = false;
+      onApplied?.();
       this.notify();
+      return true;
     } catch (err) {
+      if (epoch !== this.loadEpoch || !shouldApply()) return false;
       console.error('Failed to load settings:', err);
       // Mark the failure so the UI can surface a retryable error instead of
       // rendering a permanent blank screen. `loaded` stays false — the real
       // config never arrived, so gating on it still withholds the app shell.
       this.loadError = true;
+      return false;
     }
   }
 

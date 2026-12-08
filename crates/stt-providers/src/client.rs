@@ -18,9 +18,21 @@ pub struct VerboseJson {
     #[serde(default)]
     pub segments: Vec<VerboseSegment>,
     #[serde(default)]
+    pub words: Vec<VerboseWord>,
+    #[serde(skip)]
+    pub engine: Option<String>,
+    #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
+}
+
+/// Word timestamps returned by Cohere and compatible servers.
+#[derive(Debug, Deserialize)]
+pub struct VerboseWord {
+    pub start: f64,
+    pub end: f64,
+    pub word: String,
 }
 
 /// Individual segment from Whisper API response.
@@ -62,6 +74,7 @@ pub async fn post_audio(
         )
         .text("model", model.to_string())
         .text("response_format", "verbose_json")
+        .text("timestamp_granularities[]", "word")
         // Anti-hallucination parameters matching the local whisper path.
         // The whisper.cpp HTTP server supports these as multipart form fields.
         .text("temperature", "0.0")
@@ -136,48 +149,46 @@ pub async fn post_audio(
     }
 
     if status.is_client_error() {
-        let body = medical_core::http_error_body::read_error_body(resp, 200).await;
         return Err(AppError::stt_provider(format!(
-            "Whisper server rejected request: {} {}",
-            status, body
+            "Whisper server rejected request: {}",
+            status
         )));
     }
 
     if status.is_server_error() {
         // The auth proxy (crates/sharing/src/auth_proxy.rs) tags its
         // backend-unreachable 502s with `x-proxy-reason: backend-unreachable`
-        // and a plain-text body that tells the operator to restart Sharing on
-        // the office machine. Surface that verbatim so the user gets an
-        // actionable hint instead of a cryptic "502 Bad Gateway". The header
-        // is a contract with the proxy; do not change without coordinating.
+        // Use a fixed diagnostic: backend bodies may contain recognized speech.
+        // The reason header is a contract with the Office Sharing proxy.
         if let Some(reason) = resp
             .headers()
             .get("x-proxy-reason")
             .and_then(|v| v.to_str().ok())
             && reason == "backend-unreachable"
         {
-            let body = medical_core::http_error_body::read_error_body(resp, 200).await;
-            let msg = if body.trim().is_empty() {
-                "Office Whisper server is down \u{2014} restart Sharing on the office machine (Settings \u{2192} Sharing \u{2192} Stop, then Start).".to_string()
-            } else {
-                body
-            };
+            let msg =
+                "Office STT server is down — restart Sharing on the office machine.".to_string();
             return Err(AppError::stt_provider(msg));
         }
-        let body = medical_core::http_error_body::read_error_body(resp, 200).await;
         return Err(AppError::stt_provider(format!(
-            "Whisper server internal error: {} {}",
-            status, body
+            "Whisper server internal error: {}",
+            status
         )));
     }
 
+    let engine = resp
+        .headers()
+        .get("x-ferriscribe-stt-engine")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| matches!(*v, "cohere" | "whisper"))
+        .map(str::to_owned);
     // Body parsing is also awaited under cancellation — large/slow responses
     // shouldn't pin the caller after they've asked to bail out.
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(AppError::Cancelled),
-        result = resp.json::<VerboseJson>() => result.map_err(|e| {
-            AppError::stt_provider(format!("Unexpected response from Whisper server: {}", e))
+        result = resp.json::<VerboseJson>() => result.map(|mut parsed| { parsed.engine = engine; parsed }).map_err(|_| {
+            AppError::stt_provider("Unexpected response from STT server")
         }),
     }
 }
@@ -412,7 +423,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_500_with_partial_body_includes_diagnostic_marker() {
+    async fn http_500_never_echoes_server_body() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/audio/transcriptions"))
@@ -437,9 +448,8 @@ mod tests {
         let err_msg = err.to_string();
         assert!(err_msg.contains("500"), "status code missing: {}", err_msg);
         assert!(
-            err_msg.contains("model load failed"),
-            "body missing: {}",
-            err_msg
+            !err_msg.contains("model load failed"),
+            "server body must stay private"
         );
     }
 

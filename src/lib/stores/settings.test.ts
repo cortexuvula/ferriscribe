@@ -29,6 +29,20 @@ describe('SettingsStore — subscribe / notify', () => {
     settings.loadError = false;
   });
 
+  it('discards an older settings load and a load whose owner stopped', async () => {
+    let first!: (config: AppConfig) => void;
+    let second!: (config: AppConfig) => void;
+    mockGetSettings.mockReturnValueOnce(new Promise<AppConfig>((resolve) => { first = resolve; }))
+      .mockReturnValueOnce(new Promise<AppConfig>((resolve) => { second = resolve; }));
+    const older = settings.load(); const newer = settings.load();
+    second({ ...sampleConfig, omlx_port: 8001 }); await newer;
+    first({ ...sampleConfig, omlx_port: 8000 }); await older;
+    expect(settings.state.omlx_port).toBe(8001);
+    mockGetSettings.mockResolvedValue({ ...sampleConfig, omlx_port: 9000 });
+    await settings.load(() => false);
+    expect(settings.state.omlx_port).toBe(8001);
+  });
+
   it('forwards the confirmed purge count through updateField to persistence', async () => {
     mockGetSettings.mockResolvedValue({ ...sampleConfig, trash_retention_days: 30 });
     await settings.load();

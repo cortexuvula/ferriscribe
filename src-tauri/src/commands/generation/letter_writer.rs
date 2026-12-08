@@ -102,7 +102,8 @@ async fn generate_letter_from_document_inner(
     // Pre-flight: probe the remote AI endpoint before doing any work.
     // Reuses the GenerateLetter variant — same AI provider/model tier — so no
     // new CommandKind is needed.
-    medical_core::preflight::preflight_for_command(
+    crate::commands::providers::preflight_for_command(
+        state,
         medical_core::preflight::CommandKind::GenerateLetter,
         &config,
     )

@@ -1079,7 +1079,7 @@ impl AppState {
         };
 
         let eps = if let Some(ref p) = paired {
-            crate::commands::sharing::paired_endpoints(p, bearer)
+            crate::commands::sharing::owned_paired_endpoints(p, bearer, &config_ref, &keys)
         } else {
             crate::commands::sharing::PairedEndpoints {
                 ollama: None,

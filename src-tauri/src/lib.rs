@@ -838,6 +838,7 @@ pub fn run() {
             commands::sharing::discovery::discover_via_tailscale,
             commands::sharing::pairing::pair_with_server,
             commands::sharing::pairing::paired_endpoint,
+            commands::sharing::pairing::refresh_paired_ports,
             commands::sharing::pairing::unpair,
             commands::training_corpus::training_corpus_counts,
             commands::training_corpus::training_corpus_list,

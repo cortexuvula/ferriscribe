@@ -28,6 +28,8 @@ pub struct SharingStatusDto {
     pub enabled: bool,
     pub ollama_ok: bool,
     pub whisper_ok: bool,
+    pub stt_engine: String,
+    pub stt_model: String,
     pub lmstudio_ok: bool,
     pub omlx_ok: bool,
     pub mdns_ok: bool,
@@ -41,6 +43,8 @@ impl From<SharingStatus> for SharingStatusDto {
             enabled: s.enabled,
             ollama_ok: s.ollama_ok,
             whisper_ok: s.whisper_ok,
+            stt_engine: s.stt_engine,
+            stt_model: s.stt_model,
             lmstudio_ok: s.lmstudio_ok,
             omlx_ok: s.omlx_ok,
             mdns_ok: s.mdns_ok,
@@ -51,7 +55,7 @@ impl From<SharingStatus> for SharingStatusDto {
 }
 
 /// Non-secret connection metadata persisted across restarts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairedConnection {
     pub lan: Option<String>,
     pub tailscale: Option<String>,
@@ -84,6 +88,62 @@ pub fn paired_endpoints(paired: &PairedConnection, bearer: Option<String>) -> Pa
         omlx: paired.ports.omlx.map(endpoint),
         whisper: Some(endpoint(paired.ports.whisper)),
     }
+}
+
+/// Reinitialization must preserve the same per-service ownership as background
+/// refresh; an old pairing is not authority over a later custom endpoint/key.
+pub(crate) fn owned_paired_endpoints(
+    paired: &PairedConnection,
+    bearer: Option<String>,
+    config: &medical_core::types::settings::AppConfig,
+    keys: &medical_security::key_storage::KeyStorage,
+) -> PairedEndpoints {
+    let mut endpoints = paired_endpoints(paired, bearer.clone());
+    let owned = |host: &str, port: u16, previous: u16, slot: &str| {
+        (paired.lan.as_deref() == Some(host) || paired.tailscale.as_deref() == Some(host))
+            && port == previous
+            && match keys.get_key(slot) {
+                Ok(Some(key)) => Some(key) == bearer,
+                Ok(None) => true,
+                Err(_) => false,
+            }
+    };
+    if !owned(
+        &config.ollama_host,
+        config.ollama_port,
+        paired.ports.ollama,
+        "ollama_api_key",
+    ) {
+        endpoints.ollama = None;
+    }
+    if !paired.ports.lmstudio.is_some_and(|p| {
+        owned(
+            &config.lmstudio_host,
+            config.lmstudio_port,
+            p,
+            "lmstudio_api_key",
+        )
+    }) {
+        endpoints.lmstudio = None;
+    }
+    if !paired
+        .ports
+        .omlx
+        .is_some_and(|p| owned(&config.omlx_host, config.omlx_port, p, "omlx_api_key"))
+    {
+        endpoints.omlx = None;
+    }
+    if config.stt_mode != medical_core::types::settings::SttMode::Remote
+        || !owned(
+            &config.stt_remote_host,
+            config.stt_remote_port,
+            paired.ports.whisper,
+            "stt_remote_api_key",
+        )
+    {
+        endpoints.whisper = None;
+    }
+    endpoints
 }
 
 /// The app's sharing persistence directory. Single source of truth —

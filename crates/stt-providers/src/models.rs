@@ -523,7 +523,14 @@ pub fn available_cohere_models(data_dir: &Path) -> Vec<ModelInfo> {
 }
 
 fn cohere_runtime_asset() -> Result<(&'static str, &'static str), SttError> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    cohere_runtime_asset_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn cohere_runtime_asset_for(
+    os: &str,
+    arch: &str,
+) -> Result<(&'static str, &'static str), SttError> {
+    match (os, arch) {
         ("macos", "aarch64") => Ok(("transcribe-macos-aarch64", "bfdb772a0c3eded878ea22bdd39fe885ea4047cd64e5876300e1f1c95138993d")),
         ("linux", "x86_64") => Ok(("transcribe-linux-x86_64", "6b42ca3894eeef6a0831e1f767883e66149f9c8370cd5c54ddaf0a1f89248927")),
         ("linux", "aarch64") => Ok(("transcribe-linux-aarch64", "dddd5056e8d91dabf21a12e99c5c6c751c41c0944049bff7fb01ed4e8b062a8a")),
@@ -531,9 +538,379 @@ fn cohere_runtime_asset() -> Result<(&'static str, &'static str), SttError> {
     }
 }
 
+/// Executable identities extracted from the SHA-pinned v2.0.0 release archives.
+/// Writable receipts are only caches; they never supply trusted digests.
+fn executable_pin(asset: &str, name: &str) -> Option<(u64, &'static str)> {
+    match (asset, name) {
+        ("transcribe-macos-aarch64", "transcribe") => Some((
+            22_253_488,
+            "07d5b17de3f477b7247f52e759249175ee81994ec5c5ff6dade6a4b357bb6686",
+        )),
+        ("transcribe-macos-aarch64", "transcribe-server") => Some((
+            23_794_320,
+            "3c51ad3120b8ad188157b1d802a5f72b59aea81b800922ccdf1a1b114a379c5b",
+        )),
+        ("transcribe-linux-x86_64", "transcribe") => Some((
+            9_155_488,
+            "6c15f16f61b5d944da3449cc66b5bec63adc84fab5af521e1c2f8f7a91f59532",
+        )),
+        ("transcribe-linux-x86_64", "transcribe-server") => Some((
+            10_396_584,
+            "7bc9620cbb95820bacb0ae648ca0813acbf5b9df9b33a19bab07b5bf9e7bbf0f",
+        )),
+        ("transcribe-linux-aarch64", "transcribe") => Some((
+            7_876_968,
+            "4acf54f1c0f5f51af1e5ba2f7f14e8e3dfa15b17070d6c4fc2cd46f20b49834e",
+        )),
+        ("transcribe-linux-aarch64", "transcribe-server") => Some((
+            9_057_520,
+            "561f8a2279aab6371a0f9dc2c96e3d0b5c5f59d19c472042dcedb946909fbd2b",
+        )),
+        _ => None,
+    }
+}
+
+// Native code/data loaded by the pinned launchers. This is also the exact
+// allowlist for libtorch/lib: extra entries cannot participate in loader lookup.
+fn companion_pins(asset: &str) -> &'static [(&'static str, u64, &'static str)] {
+    match asset {
+        "transcribe-macos-aarch64" => &[(
+            "mlx.metallib",
+            106982216,
+            "cfb7deac658337a275742d28d97510b7558ef4a1b45d089ec98df2b108f74d87",
+        )],
+        "transcribe-linux-x86_64" => &[
+            (
+                "libtorch/lib/libaoti_custom_ops.so",
+                319160,
+                "9688399a8a4d31833dbfcc09063cfca990f71542429e7d271f334d2677cf3825",
+            ),
+            (
+                "libtorch/lib/libbackend_with_compiler.so",
+                270208,
+                "2b1d5a76f77aa5e768bdc044c0af70e4c3345f47163ef3102804214d8affaf0b",
+            ),
+            (
+                "libtorch/lib/libc10.so",
+                1363872,
+                "1b90e7d8c60253f97909014c129b02151d2b3a543bb7e7efc4c2daaa7435f4bf",
+            ),
+            (
+                "libtorch/lib/libgomp.so.1",
+                253849,
+                "93c022323e04c6d9cd20a221d5d24a7504e30718f00d619b35e72d4c06547da4",
+            ),
+            (
+                "libtorch/lib/libjitbackend_test.so",
+                216840,
+                "2d39b7d01eb93508ff15abe754245824f378caa2ed9ae7336a3b287e4e57a556",
+            ),
+            (
+                "libtorch/lib/libshm.so",
+                36976,
+                "7416edf780936db936d1489eaed3741b597329686de0fccb879b5bdddb1bd0f3",
+            ),
+            (
+                "libtorch/lib/libtorch.so",
+                8032,
+                "6ec1772890c05dc8f4a4321946d1f0c5d3d8ec839dabbdb0a70a47efcbe7f0b5",
+            ),
+            (
+                "libtorch/lib/libtorch_cpu.so",
+                418117016,
+                "5d4a2afb0c94f8c2cb44eae9c7d303ebcb64700d49933ff8894b09eea61b3f1d",
+            ),
+            (
+                "libtorch/lib/libtorch_global_deps.so",
+                8264,
+                "49cf6fae66c04cd3dfe1eb98c7ecaa940e25fd8c9320b6bbd3f8122d6bba0c17",
+            ),
+            (
+                "libtorch/lib/libtorch_python.so",
+                25346240,
+                "a72d8e45aa91642a4c227f984a6e17b7a26156f373e716ed8ceeda8aadf9053f",
+            ),
+            (
+                "libtorch/lib/libtorchbind_test.so",
+                991184,
+                "a0234c7de188fbc8c7201984f74b65ed3c9e19dea0e94d9262c61791e281e85a",
+            ),
+        ],
+        "transcribe-linux-aarch64" => &[
+            (
+                "libtorch/lib/libarm_compute-e4273528.so",
+                18476169,
+                "0bd50a172dac23d4884fa1d8102b31e73d73ab6b79446d3d4022bf23ec627955",
+            ),
+            (
+                "libtorch/lib/libarm_compute_graph-17c2200a.so",
+                1431129,
+                "f374a47d0076d15cd3e1711f2104b391e6241e08ab6b60fb4519ca9e5a830498",
+            ),
+            (
+                "libtorch/lib/libc10.so",
+                1382416,
+                "34370e00fc38fe83b82685b113358b12afe6959286b8f5fc8125682ce9e0af10",
+            ),
+            (
+                "libtorch/lib/libgfortran-0b50f350.so.5.0.0",
+                1484433,
+                "6e85b148428f0eeb8445270806f25deb8a9e749086157d47a5955bed23189642",
+            ),
+            (
+                "libtorch/lib/libgomp-58a43326.so.1.0.0",
+                343345,
+                "6451ddab73a1ad6ab3b03bb94261511502d05ba70816413625441999783904dd",
+            ),
+            (
+                "libtorch/lib/libopenblasp-r0-1a7698bc.3.29.so",
+                23833145,
+                "6c49b71cca92eda560c81308193c6eafcc7f5ef18716bf800066b1d996f56e8f",
+            ),
+            (
+                "libtorch/lib/libshm.so",
+                135513,
+                "0f3cef29d8ca21eaa84e547ce55a7913bf504a9530f00307caa6535a7db1d2c1",
+            ),
+            (
+                "libtorch/lib/libtorch.so",
+                134633,
+                "340a49fc5a0ed13f02b67f08f62bc1a7e9636a0f277950ef00c8da0ff896a646",
+            ),
+            (
+                "libtorch/lib/libtorch_cpu.so",
+                249487721,
+                "cf825753f52374baf17e964438075966a13091bf9b9b5f6957dadd213be7fa25",
+            ),
+            (
+                "libtorch/lib/libtorch_global_deps.so",
+                70000,
+                "2cbf6ab7259b743b02eb75babb72548784b1503b280f934eeceefec0fb1816e4",
+            ),
+            (
+                "libtorch/lib/libtorch_python.so",
+                24024641,
+                "0f9c767525468c3b5954a817d0054ae3e85d5f4021b40d815396e679d5d7035b",
+            ),
+        ],
+        _ => &[],
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompanionReceipt {
+    asset: String,
+    files: Vec<FileReceipt>,
+}
+
+/// Check every path component without following links. Expected names must be
+/// relative normal components, never traversal or absolute paths.
+fn runtime_file(root: &Path, asset: &str, relative: &str) -> Option<PathBuf> {
+    let base = root.join(asset);
+    if !std::fs::symlink_metadata(&base).ok()?.file_type().is_dir() {
+        return None;
+    }
+    let mut path = base.clone();
+    for component in Path::new(relative).components() {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        path.push(name);
+        let kind = std::fs::symlink_metadata(&path).ok()?.file_type();
+        if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
+            return None;
+        }
+    }
+    (std::fs::symlink_metadata(&path).ok()?.file_type().is_file()
+        && path
+            .canonicalize()
+            .ok()?
+            .starts_with(base.canonicalize().ok()?))
+    .then_some(path)
+}
+
+fn companion_tree_valid(root: &Path, asset: &str) -> bool {
+    let directory = root.join(asset).join("libtorch/lib");
+    let expected: std::collections::HashSet<_> = companion_pins(asset)
+        .iter()
+        .filter_map(|(name, _, _)| name.strip_prefix("libtorch/lib/"))
+        .collect();
+    match std::fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return expected.is_empty(),
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => return false,
+    }
+    for relative in ["libtorch", "libtorch/lib"] {
+        if !std::fs::symlink_metadata(root.join(asset).join(relative))
+            .is_ok_and(|m| m.file_type().is_dir())
+        {
+            return false;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return false;
+    };
+    let mut actual = std::collections::HashSet::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            return false;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            return false;
+        };
+        if !expected.contains(name.as_str()) {
+            return false;
+        }
+        actual.insert(name);
+    }
+    actual.len() == expected.len()
+}
+
+fn verify_companions(root: &Path, asset: &str) -> Result<(), SttError> {
+    if companion_pins(asset).is_empty() || !companion_tree_valid(root, asset) {
+        return Err(unsafe_archive());
+    }
+    for (name, size, hash) in companion_pins(asset) {
+        let path = runtime_file(root, asset, name).ok_or_else(unsafe_archive)?;
+        let before = file_stamp(&path, *size, false).ok_or_else(unsafe_archive)?;
+        if !medical_core::net::verified_file(&path, *size, hash)
+            || file_stamp(&path, *size, false) != Some(before)
+        {
+            return Err(unsafe_archive());
+        }
+    }
+    Ok(())
+}
+
+fn cache_companions(root: &Path, asset: &str) -> Result<(), SttError> {
+    let mut files = Vec::new();
+    for (name, size, hash) in companion_pins(asset) {
+        let path = runtime_file(root, asset, name).ok_or_else(unsafe_archive)?;
+        let stamp = file_stamp(&path, *size, false).ok_or_else(unsafe_archive)?;
+        files.push(FileReceipt {
+            name: (*name).into(),
+            size: *size,
+            sha256: (*hash).into(),
+            mtime_secs: stamp.0,
+            mtime_nanos: stamp.1,
+        });
+    }
+    write_receipt(
+        &root.join("verified-companions.json"),
+        &CompanionReceipt {
+            asset: asset.into(),
+            files,
+        },
+    )
+}
+
+fn companions_ready(root: &Path, asset: &str) -> bool {
+    if !companion_tree_valid(root, asset) {
+        return false;
+    }
+    let Some(receipt) = read_receipt::<CompanionReceipt>(&root.join("verified-companions.json"))
+    else {
+        return false;
+    };
+    receipt.asset == asset
+        && receipt.files.len() == companion_pins(asset).len()
+        && receipt
+            .files
+            .iter()
+            .zip(companion_pins(asset))
+            .all(|(file, (name, size, hash))| {
+                file.name == *name
+                    && file.size == *size
+                    && file.sha256 == *hash
+                    && runtime_file(root, asset, name).is_some_and(|path| {
+                        file_stamp(&path, *size, false) == Some((file.mtime_secs, file.mtime_nanos))
+                    })
+            })
+}
+
+fn verify_executable(root: &Path, asset: &str, name: &str) -> Result<(PathBuf, String), SttError> {
+    let path = root.join(asset).join(name);
+    let (size, hash) = executable_pin(asset, name).ok_or_else(unsafe_archive)?;
+    let before = file_stamp(&path, size, true).ok_or_else(unsafe_archive)?;
+    if !executable_within(&path, root)
+        || !medical_core::net::verified_file(&path, size, hash)
+        || file_stamp(&path, size, true) != Some(before)
+    {
+        return Err(SttError::ModelDownload(
+            "Cohere executable verification failed".into(),
+        ));
+    }
+    Ok((path, hash.into()))
+}
+
+fn verify_full_runtime(root: &Path, asset: &str) -> Result<(), SttError> {
+    verify_companions(root, asset)?;
+    verify_executable(root, asset, "transcribe")?;
+    verify_executable(root, asset, "transcribe-server")?;
+    if !companion_tree_valid(root, asset) {
+        return Err(unsafe_archive());
+    }
+    Ok(())
+}
+
+fn cache_verified_runtime(root: &Path, asset: &str) -> Result<(), SttError> {
+    cache_companions(root, asset)?;
+    for (name, receipt_name) in [
+        ("transcribe", "verified-runtime.json"),
+        ("transcribe-server", "verified-server.json"),
+    ] {
+        let (size, hash) = executable_pin(asset, name).ok_or_else(unsafe_archive)?;
+        let stamp =
+            file_stamp(&root.join(asset).join(name), size, true).ok_or_else(unsafe_archive)?;
+        write_receipt(
+            &root.join(receipt_name),
+            &RuntimeReceipt {
+                version: "v2.0.0".into(),
+                asset: asset.into(),
+                archive_sha256: cohere_runtime_asset()?.1.into(),
+                size,
+                sha256: hash.into(),
+                mtime_secs: stamp.0,
+                mtime_nanos: stamp.1,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Recheck actual CLI bytes immediately before inference, against compiled provenance.
+pub fn verified_cohere_runtime(data_dir: &Path) -> Result<PathBuf, SttError> {
+    let (asset, _) = cohere_runtime_asset()?;
+    let root = data_dir.join("bin/cohere");
+    verify_full_runtime(&root, asset)?;
+    let verified = verify_executable(&root, asset, "transcribe")?;
+    let _ = cache_verified_runtime(&root, asset);
+    Ok(verified.0)
+}
+
 pub fn cohere_runtime_path(data_dir: &Path) -> Result<PathBuf, SttError> {
     let (asset, _) = cohere_runtime_asset()?;
     Ok(data_dir.join("bin/cohere").join(asset).join("transcribe"))
+}
+
+/// Existing installations need no server receipt: compiled provenance is authoritative.
+pub fn verified_cohere_server(data_dir: &Path) -> Result<(PathBuf, u64, String), SttError> {
+    let (asset, _) = cohere_runtime_asset()?;
+    let root = data_dir.join("bin/cohere");
+    verify_full_runtime(&root, asset)?;
+    let (path, hash) = verify_executable(&root, asset, "transcribe-server")?;
+    let _ = cache_verified_runtime(&root, asset);
+    Ok((
+        path,
+        executable_pin(asset, "transcribe-server")
+            .ok_or_else(unsafe_archive)?
+            .0,
+        hash,
+    ))
 }
 
 pub fn cohere_runtime_info(data_dir: &Path) -> Result<ModelInfo, SttError> {
@@ -592,49 +969,39 @@ fn runtime_ready(data_dir: &Path) -> bool {
         return false;
     };
     let root = data_dir.join("bin/cohere");
-    let executable = root.join(asset).join("transcribe");
-    if !executable_within(&executable, &root) {
-        return false;
-    }
-    let Some(receipt) = read_receipt::<RuntimeReceipt>(&root.join("verified-runtime.json")) else {
-        return false;
-    };
-    runtime_receipt_matches(&receipt, asset)
-        && file_stamp(&executable, receipt.size, true)
-            == Some((receipt.mtime_secs, receipt.mtime_nanos))
+    companions_ready(&root, asset)
+        && [
+            ("transcribe", "verified-runtime.json"),
+            ("transcribe-server", "verified-server.json"),
+        ]
+        .iter()
+        .all(|(name, receipt_name)| {
+            let executable = root.join(asset).join(name);
+            let Some(receipt) = read_receipt::<RuntimeReceipt>(&root.join(receipt_name)) else {
+                return false;
+            };
+            executable_within(&executable, &root)
+                && runtime_receipt_matches(&receipt, asset, name)
+                && file_stamp(&executable, receipt.size, true)
+                    == Some((receipt.mtime_secs, receipt.mtime_nanos))
+        })
 }
 
-fn runtime_receipt_matches(receipt: &RuntimeReceipt, asset: &str) -> bool {
+fn runtime_receipt_matches(receipt: &RuntimeReceipt, asset: &str, name: &str) -> bool {
     receipt.version == "v2.0.0"
         && receipt.asset == asset
         && cohere_runtime_asset().is_ok_and(|(_, hash)| receipt.archive_sha256 == hash)
-        && receipt.size > 0
-        && receipt.sha256.len() == 64
-        && receipt.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        && executable_pin(asset, name) == Some((receipt.size, receipt.sha256.as_str()))
 }
 
 // Called on EVERY runtime download/resume, even when fast readiness passed.
 fn reverify_runtime(data_dir: &Path) -> Result<bool, SttError> {
     let (asset, _) = cohere_runtime_asset()?;
     let root = data_dir.join("bin/cohere");
-    let executable = root.join(asset).join("transcribe");
-    let Some(mut receipt) = read_receipt::<RuntimeReceipt>(&root.join("verified-runtime.json"))
-    else {
-        return Ok(false);
-    };
-    if !runtime_receipt_matches(&receipt, asset) || !regular_within(&executable, &root) {
+    if verify_full_runtime(&root, asset).is_err() {
         return Ok(false);
     }
-    let Some(before) = file_stamp(&executable, receipt.size, true) else {
-        return Ok(false);
-    };
-    if !medical_core::net::verified_file(&executable, receipt.size, &receipt.sha256)
-        || file_stamp(&executable, receipt.size, true) != Some(before)
-    {
-        return Ok(false);
-    }
-    (receipt.mtime_secs, receipt.mtime_nanos) = before;
-    write_receipt(&root.join("verified-runtime.json"), &receipt)?;
+    cache_verified_runtime(&root, asset)?;
     Ok(true)
 }
 
@@ -692,6 +1059,8 @@ fn publish_runtime(root: &Path, asset: &str, staging: RemoveOnDrop) -> Result<()
     if !executable_within(&executable, &staging.0) {
         return Err(unsafe_archive());
     }
+    verify_companions(&staging.0, asset)?;
+    verify_executable(&staging.0, asset, "transcribe")?;
     let size = std::fs::symlink_metadata(&executable)
         .map_err(|e| SttError::ModelDownload(e.to_string()))?
         .len();
@@ -713,6 +1082,40 @@ fn publish_runtime(root: &Path, asset: &str, staging: RemoveOnDrop) -> Result<()
         return Err(unsafe_archive());
     }
     write_receipt(&receipt_path, &receipt)?;
+    let server = extracted.join("transcribe-server");
+    let server_receipt = if server.exists() {
+        if !regular_within(&server, &staging.0) {
+            return Err(unsafe_archive());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755))
+                .map_err(|_| unsafe_archive())?;
+        }
+        verify_executable(&staging.0, asset, "transcribe-server")?;
+        let size = std::fs::metadata(&server)
+            .map_err(|_| unsafe_archive())?
+            .len();
+        let stamp = file_stamp(&server, size, true).ok_or_else(unsafe_archive)?;
+        let sha256 = medical_core::net::file_sha256(&server).map_err(|_| unsafe_archive())?;
+        if !executable_within(&server, &staging.0) || file_stamp(&server, size, true) != Some(stamp)
+        {
+            return Err(unsafe_archive());
+        }
+        Some(RuntimeReceipt {
+            version: "v2.0.0".into(),
+            asset: asset.into(),
+            archive_sha256: cohere_runtime_asset()?.1.into(),
+            size,
+            sha256,
+            mtime_secs: stamp.0,
+            mtime_nanos: stamp.1,
+        })
+    } else {
+        None
+    };
+    verify_full_runtime(&staging.0, asset)?;
     let destination = root.join(asset);
     match std::fs::remove_dir_all(&destination) {
         Ok(()) => {}
@@ -731,9 +1134,17 @@ fn publish_runtime(root: &Path, asset: &str, staging: RemoveOnDrop) -> Result<()
         root.join("verified-runtime.json.sha256"),
     )
     .map_err(|e| SttError::ModelDownload(e.to_string()))?;
+    if let Some(receipt) = server_receipt {
+        write_receipt(&root.join("verified-server.json"), &receipt)?;
+    } else {
+        let _ = std::fs::remove_file(root.join("verified-server.json"));
+        let _ = std::fs::remove_file(root.join("verified-server.json.sha256"));
+    }
+    cache_companions(root, asset)?;
     Ok(())
 }
 
+#[cfg(test)]
 async fn install_runtime_archive(
     root: &Path,
     archive: &Path,
@@ -741,13 +1152,27 @@ async fn install_runtime_archive(
     program: &Path,
     timeout: std::time::Duration,
 ) -> Result<(), SttError> {
+    install_runtime_archive_guarded(root, archive, asset, program, timeout, None).await
+}
+
+async fn install_runtime_archive_guarded(
+    root: &Path,
+    archive: &Path,
+    asset: &str,
+    program: &Path,
+    timeout: std::time::Duration,
+    mutation: Option<std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>>,
+) -> Result<(), SttError> {
     let staging = private_staging(root)?;
     extract_runtime(archive, &staging.0, program, timeout).await?;
     let root = root.to_owned();
     let asset = asset.to_owned();
-    tokio::task::spawn_blocking(move || publish_runtime(&root, &asset, staging))
-        .await
-        .map_err(|_| SttError::ModelDownload("Cohere runtime publication failed".into()))?
+    tokio::task::spawn_blocking(move || {
+        let _mutation = mutation;
+        publish_runtime(&root, &asset, staging)
+    })
+    .await
+    .map_err(|_| SttError::ModelDownload("Cohere runtime publication failed".into()))?
 }
 
 fn unsafe_archive() -> SttError {
@@ -886,14 +1311,18 @@ pub async fn download_cohere<F>(data_dir: &Path, id: &str, on_progress: F) -> Re
 where
     F: Fn(u64, u64) + Send + Sync + 'static,
 {
-    let _guard = COHERE_LOCK.lock().await;
+    let _guard = std::sync::Arc::new(COHERE_LOCK.lock().await);
     if id == COHERE_RUNTIME_ID {
         let (asset, hash) = cohere_runtime_asset()?;
         let info = cohere_runtime_info(data_dir)?;
         let verify_dir = data_dir.to_owned();
-        if tokio::task::spawn_blocking(move || reverify_runtime(&verify_dir))
-            .await
-            .map_err(|_| SttError::ModelDownload("Cohere runtime verification failed".into()))??
+        let verify_guard = _guard.clone();
+        if tokio::task::spawn_blocking(move || {
+            let _guard = verify_guard;
+            reverify_runtime(&verify_dir)
+        })
+        .await
+        .map_err(|_| SttError::ModelDownload("Cohere runtime verification failed".into()))??
         {
             return Ok(());
         }
@@ -906,12 +1335,13 @@ where
         medical_core::net::download_file(&info.download_url, &archive, Some(hash), on_progress)
             .await
             .map_err(|e| SttError::ModelDownload(e.to_string()))?;
-        install_runtime_archive(
+        install_runtime_archive_guarded(
             &root,
             &archive,
             asset,
             Path::new("unzip"),
             std::time::Duration::from_secs(120),
+            Some(_guard.clone()),
         )
         .await?;
     } else {
@@ -1158,21 +1588,154 @@ mod cohere_model_tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// Executes byte-for-byte integrity checks against all three pinned release
+    /// archives without executing foreign-platform binaries or loading models.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires SHA-pinned release ZIPs in FERRISCRIBE_COHERE_ARCHIVE_DIR"]
+    fn complete_release_dependency_closures_reject_tamper_links_missing_and_extra_files() {
+        let archives = PathBuf::from(
+            std::env::var_os("FERRISCRIBE_COHERE_ARCHIVE_DIR").expect("archive fixture directory"),
+        );
+        for (os, arch) in [
+            ("macos", "aarch64"),
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+        ] {
+            let (asset, archive_hash) = cohere_runtime_asset_for(os, arch).unwrap();
+            let archive = archives.join(format!("{asset}.zip"));
+            assert!(medical_core::net::verified_file(
+                &archive,
+                std::fs::metadata(&archive).unwrap().len(),
+                archive_hash
+            ));
+            let root = tempfile::tempdir().unwrap();
+            assert!(
+                std::process::Command::new("unzip")
+                    .args(["-q"])
+                    .arg(&archive)
+                    .arg("-d")
+                    .arg(root.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            verify_full_runtime(root.path(), asset).unwrap();
+            cache_companions(root.path(), asset).unwrap();
+            assert!(companions_ready(root.path(), asset));
+            let (name, size, _) = companion_pins(asset)[0];
+            let companion = root.path().join(asset).join(name);
+            let saved = root.path().join("saved-companion");
+            std::fs::rename(&companion, &saved).unwrap();
+            std::fs::File::create(&companion)
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+            let stamp = file_stamp(&companion, size, false).unwrap();
+            let mut forged =
+                read_receipt::<CompanionReceipt>(&root.path().join("verified-companions.json"))
+                    .unwrap();
+            forged.files[0] = FileReceipt {
+                name: name.into(),
+                size,
+                sha256: medical_core::net::file_sha256(&companion).unwrap(),
+                mtime_secs: stamp.0,
+                mtime_nanos: stamp.1,
+            };
+            write_receipt(&root.path().join("verified-companions.json"), &forged).unwrap();
+            assert!(verify_executable(root.path(), asset, "transcribe").is_ok());
+            assert!(verify_executable(root.path(), asset, "transcribe-server").is_ok());
+            assert!(verify_full_runtime(root.path(), asset).is_err());
+            assert!(!companions_ready(root.path(), asset));
+            std::fs::remove_file(&companion).unwrap();
+            std::os::unix::fs::symlink(&saved, &companion).unwrap();
+            assert!(verify_full_runtime(root.path(), asset).is_err());
+            std::fs::remove_file(&companion).unwrap();
+            assert!(verify_full_runtime(root.path(), asset).is_err());
+            std::fs::rename(&saved, &companion).unwrap();
+            let extra = root.path().join(asset).join("libtorch/lib/unexpected.so");
+            std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
+            std::fs::write(&extra, b"untrusted native code").unwrap();
+            assert!(verify_full_runtime(root.path(), asset).is_err());
+            std::fs::remove_file(extra).unwrap();
+            if os == "macos" {
+                std::fs::remove_dir_all(root.path().join(asset).join("libtorch")).unwrap();
+            }
+            assert!(runtime_file(root.path(), asset, "../saved-companion").is_none());
+            verify_full_runtime(root.path(), asset).unwrap();
+            eprintln!(
+                "Verified complete pinned runtime, forged receipt rejection, symlink/missing rejection, and closed library allowlist: {asset}"
+            );
+        }
+    }
+
+    #[test]
+    fn executable_catalog_covers_supported_platforms_and_rejects_windows() {
+        assert!(cohere_runtime_asset_for("windows", "x86_64").is_err());
+        for (os, arch) in [
+            ("macos", "aarch64"),
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+        ] {
+            let (asset, _) = cohere_runtime_asset_for(os, arch).unwrap();
+            for name in ["transcribe", "transcribe-server"] {
+                let (size, hash) = executable_pin(asset, name).unwrap();
+                assert!(size > 1_000_000);
+                assert_eq!(hash.len(), 64);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forged_receipts_cannot_authorize_either_runtime_executable() {
+        let Ok((asset, archive_hash)) = cohere_runtime_asset() else {
+            return;
+        };
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("bin/cohere");
+        std::fs::create_dir_all(root.join(asset)).unwrap();
+        for (name, receipt_name) in [
+            ("transcribe", "verified-runtime.json"),
+            ("transcribe-server", "verified-server.json"),
+        ] {
+            let executable = root.join(asset).join(name);
+            script(&executable, "#!/bin/sh\nexit 0\n");
+            let size = std::fs::metadata(&executable).unwrap().len();
+            let stamp = file_stamp(&executable, size, true).unwrap();
+            // The attacker controls EVERY field and recomputes the sidecar.
+            write_receipt(
+                &root.join(receipt_name),
+                &RuntimeReceipt {
+                    version: "v2.0.0".into(),
+                    asset: asset.into(),
+                    archive_sha256: archive_hash.into(),
+                    size,
+                    sha256: medical_core::net::file_sha256(&executable).unwrap(),
+                    mtime_secs: stamp.0,
+                    mtime_nanos: stamp.1,
+                },
+            )
+            .unwrap();
+        }
+        assert!(verified_cohere_runtime(data.path()).is_err());
+        assert!(verified_cohere_server(data.path()).is_err());
+        assert!(!runtime_ready(data.path()));
+        assert!(!reverify_runtime(data.path()).unwrap());
+        // Receipt absence cannot weaken the compiled-in identity either.
+        std::fs::remove_file(root.join("verified-server.json")).unwrap();
+        assert!(verified_cohere_server(data.path()).is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn invalid_runtime_with_version_marker_is_repaired_and_receipt_detects_tampering() {
-        use std::os::unix::fs::PermissionsExt;
-        let data = tempfile::tempdir().unwrap();
+    async fn extraction_refuses_unpinned_executables_before_publication() {
         let Ok((asset, _)) = cohere_runtime_asset() else {
             return;
         };
+        let data = tempfile::tempdir().unwrap();
         let root = data.path().join("bin/cohere");
-        let executable = root.join(asset).join("transcribe");
-        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
-        std::fs::write(&executable, b"").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::write(root.join("installed-version"), b"v2.0.0").unwrap();
-        assert!(!cohere_runtime_info(data.path()).unwrap().downloaded);
+        std::fs::create_dir_all(&root).unwrap();
         let archive = data.path().join("fixture.zip");
         std::fs::write(
             &archive,
@@ -1186,62 +1749,18 @@ mod cohere_model_tests {
                 "#!/bin/sh\nmkdir -p \"$4/{asset}\"\nprintf 'abc' > \"$4/{asset}/transcribe\"\n"
             ),
         );
-        // The same installer used by the download repair branch replaces the
-        // invalid executable, then publishes a size/hash receipt.
-        install_runtime_archive(
-            &root,
-            &archive,
-            asset,
-            &extractor,
-            std::time::Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-        assert!(cohere_runtime_info(data.path()).unwrap().downloaded);
-        assert!(cohere_runtime_info(data.path()).unwrap().size_bytes > 40_000_000);
-        assert!(reverify_runtime(data.path()).unwrap());
-        std::fs::write(&executable, b"xyz").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&executable)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
-            .unwrap();
-        assert!(!cohere_runtime_info(data.path()).unwrap().downloaded);
-        assert!(!reverify_runtime(data.path()).unwrap());
-        std::fs::write(&executable, b"abc").unwrap();
-        assert!(reverify_runtime(data.path()).unwrap());
-        assert!(runtime_ready(data.path()));
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!cohere_runtime_info(data.path()).unwrap().downloaded);
-        assert!(!reverify_runtime(data.path()).unwrap());
-        std::fs::write(&executable, b"").unwrap();
-        assert!(!runtime_ready(data.path()));
-        std::fs::remove_file(&executable).unwrap();
-        let target = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(target.path(), b"abc").unwrap();
-        std::os::unix::fs::symlink(target.path(), &executable).unwrap();
-        assert!(!runtime_ready(data.path()));
-        assert!(!reverify_runtime(data.path()).unwrap());
-        std::fs::remove_file(&executable).unwrap();
-        // A fresh pinned-archive installation repairs both an invalid runtime
-        // and its receipt; a later edit to the receipt itself is rejected.
-        install_runtime_archive(
-            &root,
-            &archive,
-            asset,
-            &extractor,
-            std::time::Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-        assert!(runtime_ready(data.path()));
-        let receipt_path = root.join("verified-runtime.json");
-        let mut receipt = read_receipt::<RuntimeReceipt>(&receipt_path).unwrap();
-        receipt.sha256 = "0".repeat(64);
-        std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
-        assert!(!runtime_ready(data.path()));
-        assert!(!reverify_runtime(data.path()).unwrap());
+        assert!(
+            install_runtime_archive(
+                &root,
+                &archive,
+                asset,
+                &extractor,
+                std::time::Duration::from_secs(2)
+            )
+            .await
+            .is_err()
+        );
+        assert!(!root.join("verified-runtime.json").exists());
     }
 
     #[cfg(unix)]
@@ -1354,7 +1873,7 @@ mod cohere_model_tests {
     fn multigigabyte_bundle_and_runtime_readiness_use_metadata_in_under_one_ms() {
         use std::os::unix::fs::PermissionsExt;
         let data = tempfile::tempdir().unwrap();
-        let Ok((asset, archive_hash)) = cohere_runtime_asset() else {
+        let Ok((asset, _archive_hash)) = cohere_runtime_asset() else {
             return;
         };
         let root = data.path().join("models");
@@ -1393,27 +1912,19 @@ mod cohere_model_tests {
         )
         .unwrap();
         let runtime_root = data.path().join("bin/cohere");
-        let executable = runtime_root.join(asset).join("transcribe");
-        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
-        std::fs::File::create(&executable)
-            .unwrap()
-            .set_len(4_294_823_566)
-            .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let stamp = file_stamp(&executable, 4_294_823_566, true).unwrap();
-        write_receipt(
-            &runtime_root.join("verified-runtime.json"),
-            &RuntimeReceipt {
-                version: "v2.0.0".into(),
-                asset: asset.into(),
-                archive_sha256: archive_hash.into(),
-                size: 4_294_823_566,
-                sha256: "a".repeat(64),
-                mtime_secs: stamp.0,
-                mtime_nanos: stamp.1,
-            },
-        )
-        .unwrap();
+        for (name, size, _) in companion_pins(asset) {
+            let path = runtime_root.join(asset).join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(path).unwrap().set_len(*size).unwrap();
+        }
+        for name in ["transcribe", "transcribe-server"] {
+            let (size, _) = executable_pin(asset, name).unwrap();
+            let path = runtime_root.join(asset).join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        cache_verified_runtime(&runtime_root, asset).unwrap();
         // Take the best warmed sample to exclude unrelated scheduler pauses.
         let mut bundle_time = std::time::Duration::MAX;
         let mut runtime_time = std::time::Duration::MAX;
