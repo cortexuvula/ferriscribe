@@ -911,6 +911,7 @@ mod tests {
                 medical_ai_providers::ProviderRegistry::new(),
             )),
             stt_providers: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            stt_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             orchestrator,
             chat_doc_index: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             capture_handle: std::sync::Arc::new(std::sync::Mutex::new(

@@ -215,6 +215,33 @@ async fn cleanup_io(dest: &Path, e: std::io::Error) -> DownloadError {
     }
 }
 
+/// Validate an existing downloaded file without loading multi-GB model weights
+/// into memory. Symlinks and non-regular files are never accepted.
+pub fn verified_file(path: &Path, size: u64, expected_sha256: &str) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    metadata.file_type().is_file()
+        && metadata.len() == size
+        && file_sha256(path).is_ok_and(|hash| hash == expected_sha256)
+}
+
+/// Stream a local file's SHA-256, used for receipts derived from verified archives.
+pub fn file_sha256(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

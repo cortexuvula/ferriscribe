@@ -37,6 +37,8 @@ pub mod models;
 pub mod remote_provider;
 pub mod whisper;
 
+pub mod cohere_provider;
+pub use cohere_provider::CohereLocalSttProvider;
 pub use local_provider::LocalSttProvider;
 
 use thiserror::Error;

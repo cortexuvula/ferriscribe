@@ -21,6 +21,19 @@ pub enum SttMode {
     Remote,
 }
 
+/// Local speech recognition engine. Remote STT routing is independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalSttEngine {
+    #[default]
+    Whisper,
+    Cohere,
+}
+
+fn default_cohere_model() -> String {
+    "cohere-transcribe-2.0".into()
+}
+
 /// AI providers supported at runtime.
 ///
 /// Used by [`AppConfig::migrate`] to reject stale values left over from
@@ -571,6 +584,10 @@ pub struct AppConfig {
     // STT mode selection
     #[serde(default)]
     pub stt_mode: SttMode,
+    #[serde(default)]
+    pub local_stt_engine: LocalSttEngine,
+    #[serde(default = "default_cohere_model")]
+    pub cohere_model: String,
     // Remote Whisper server (when stt_mode == Remote)
     #[serde(default)]
     pub stt_remote_host: String,
@@ -1287,5 +1304,28 @@ mod tests {
             serde_json::from_str(json).expect("a null window must not fail the whole parse");
         assert_eq!(cfg.trash_retention_days, 30);
         assert_eq!(cfg.theme, Theme::Dark, "unrelated settings must survive");
+    }
+}
+
+#[cfg(test)]
+mod cohere_config_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_configs_keep_whisper_and_cohere_selection_round_trips() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"stt_mode":"remote"}"#).unwrap();
+        assert_eq!(legacy.stt_mode, SttMode::Remote);
+        assert_eq!(legacy.local_stt_engine, LocalSttEngine::Whisper);
+        assert_eq!(legacy.cohere_model, "cohere-transcribe-2.0");
+        let config = AppConfig {
+            local_stt_engine: LocalSttEngine::Cohere,
+            cohere_model: "cohere-transcribe-2.0-nano".into(),
+            ..AppConfig::default()
+        };
+        let saved: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(saved.local_stt_engine, LocalSttEngine::Cohere);
+        assert_eq!(saved.cohere_model, "cohere-transcribe-2.0-nano");
+        assert_eq!(saved.stt_mode, SttMode::Local);
     }
 }

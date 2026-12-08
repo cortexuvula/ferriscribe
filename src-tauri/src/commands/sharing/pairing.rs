@@ -182,6 +182,12 @@ pub(super) async fn pair_with_server_inner(
     .await?;
     let token = bearer_from_enroll_response(&v)?;
 
+    // Serialize metadata/bearer changes, config writes and live publication
+    // as one pairing operation, starting before either snapshot source changes.
+    let mutation = std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+    state
+        .stt_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // ── Phase 2: persist credentials + connection metadata ──
     store_sharing_bearer(&token)?;
     let conn = PairedConnection {
@@ -196,7 +202,7 @@ pub(super) async fn pair_with_server_inner(
     let (pair_cfg, eps) = wire_ai_provider_endpoints(state, &conn, &token).await?;
 
     // ── Phase 4: route STT through the office whisper proxy ──
-    switch_stt_to_remote(state, eps.whisper.clone()).await?;
+    switch_stt_to_remote_locked(state, eps.whisper.clone(), &mutation).await?;
 
     // ── Phase 5: availability-aware provider + model selection ──
     let (current_answers, chosen_provider) =
@@ -210,6 +216,7 @@ pub(super) async fn pair_with_server_inner(
     // ── Phase 6: mirror the bearer into per-service slots + persist AppConfig ──
     persist_pair_settings(
         state,
+        &mutation,
         &winning_host,
         &ports,
         &token,
@@ -344,14 +351,29 @@ async fn wire_ai_provider_endpoints(
 /// the STT providers so transcription routes through the office server's
 /// whisper proxy — otherwise the user hits "Whisper model not found"
 /// because the local provider is still the active one.
+#[cfg(test)]
 async fn switch_stt_to_remote(
     state: &AppState,
     whisper_ep: Option<medical_core::types::RemoteEndpoint>,
 ) -> AppResult<()> {
+    let mutation = std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+    state
+        .stt_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    switch_stt_to_remote_locked(state, whisper_ep, &mutation).await
+}
+
+async fn switch_stt_to_remote_locked(
+    state: &AppState,
+    whisper_ep: Option<medical_core::types::RemoteEndpoint>,
+    mutation: &std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>,
+) -> AppResult<()> {
     use medical_core::types::settings::SttMode;
+    let worker_mutation = std::sync::Arc::clone(mutation);
     let db = std::sync::Arc::clone(&state.db);
     let cfg = tokio::task::spawn_blocking(
         move || -> AppResult<medical_core::types::settings::AppConfig> {
+            let _mutation = worker_mutation;
             let conn = db.conn().map_err(|e| AppError::Other(e.to_string()))?;
             let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
                 .map_err(|e| AppError::Other(e.to_string()))?;
@@ -370,12 +392,7 @@ async fn switch_stt_to_remote(
 
     let stt_handles =
         crate::state::init_stt_providers_with_config(&state.data_dir, &cfg, whisper_ep);
-    {
-        let mut guard = state.stt_providers.lock().await;
-        *guard = stt_handles.provider;
-    }
-    *state.remote_stt_provider.write().await = stt_handles.remote;
-    *state.local_stt_provider.write().await = stt_handles.local;
+    crate::commands::providers::publish_stt_locked(state, stt_handles, mutation).await;
     Ok(())
 }
 
@@ -483,6 +500,7 @@ async fn refresh_model_choice(
 /// the served provider immediately (no reinit needed).
 async fn persist_pair_settings(
     state: &AppState,
+    mutation: &std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>,
     winning_host: &str,
     ports: &PairPorts,
     token: &str,
@@ -516,7 +534,9 @@ async fn persist_pair_settings(
     let ports_for_db = ports.clone();
     let provider_for_db = chosen_provider.map(str::to_string);
     let model_for_db = chosen_model.map(str::to_string);
+    let worker_mutation = std::sync::Arc::clone(mutation);
     tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let _mutation = worker_mutation;
         let conn = db.conn().map_err(|e| AppError::Other(e.to_string()))?;
         let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
             .map_err(|e| AppError::Other(e.to_string()))?;
@@ -689,6 +709,15 @@ pub async fn unpair(state: State<'_, AppState>) -> AppResult<()> {
 /// string-secret provider seam and lands in the installed mock, never
 /// the real OS keychain.
 pub(crate) async fn unpair_inner(state: &AppState) -> AppResult<()> {
+    let mutation = std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+    state
+        .stt_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Fail closed BEFORE any keychain, metadata or database work. On cleanup
+    // failure, later transcriptions must find no provider rather than an old bearer.
+    *state.stt_providers.lock().await = None;
+    *state.remote_stt_provider.write().await = None;
+    *state.local_stt_provider.write().await = None;
     // Remove the sharing-bearer keychain entry. Error semantics are
     // unchanged from the previous implementation: every keychain error
     // (including NoEntry) is ignored — unpair stays best-effort and
@@ -721,18 +750,27 @@ pub(crate) async fn unpair_inner(state: &AppState) -> AppResult<()> {
         }
 
         let db = std::sync::Arc::clone(&state.db);
-        tokio::task::spawn_blocking(move || -> AppResult<()> {
-            let conn = db.conn().map_err(|e| AppError::Other(e.to_string()))?;
-            let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
-                .map_err(|e| AppError::Other(e.to_string()))?;
-            cfg.migrate();
-            reset_paired_settings(&mut cfg);
-            medical_db::settings::SettingsRepo::save_config(&conn, &cfg)
-                .map_err(|e| AppError::Other(e.to_string()))?;
-            Ok(())
-        })
+        let worker_mutation = std::sync::Arc::clone(&mutation);
+        let config = tokio::task::spawn_blocking(
+            move || -> AppResult<medical_core::types::settings::AppConfig> {
+                let _mutation = worker_mutation;
+                let conn = db.conn().map_err(|e| AppError::Other(e.to_string()))?;
+                let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
+                    .map_err(|e| AppError::Other(e.to_string()))?;
+                cfg.migrate();
+                reset_paired_settings(&mut cfg);
+                medical_db::settings::SettingsRepo::save_config(&conn, &cfg)
+                    .map_err(|e| AppError::Other(e.to_string()))?;
+                Ok(cfg)
+            },
+        )
         .await
         .map_err(crate::commands::join_err)??;
+
+        // Replace all live handles after resetting persisted settings. No paired
+        // endpoint may survive a switch back to local recognition.
+        let handles = crate::state::init_stt_providers_with_config(&state.data_dir, &config, None);
+        crate::commands::providers::publish_stt_locked(state, handles, &mutation).await;
 
         tracing::info!("unpair: cleared per-service api_keys and reset AppConfig");
     }
@@ -1266,6 +1304,109 @@ mod command_tests {
             Some(FIXTURE_TOKEN.to_string()),
             "bearer must round-trip through the string-secret mock, not the OS keychain"
         );
+    }
+
+    async fn assert_failed_unpair_is_closed(fail_metadata: bool) {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (server, port) = office_server(&["Qwen-4B"]).await;
+        let state = client_state(port, "omlx", "default").await;
+        switch_stt_to_remote(
+            &state,
+            Some(medical_core::types::RemoteEndpoint {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                port,
+                bearer: Some("synthetic-token".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(state.remote_stt_provider.read().await.is_some());
+        let path = paired_connection_path().unwrap();
+        if fail_metadata {
+            if path.is_file() {
+                std::fs::remove_file(&path).unwrap();
+            }
+            std::fs::create_dir_all(&path).unwrap(); // remove_file must fail
+        } else {
+            std::fs::write(&path, b"{}").unwrap();
+            state.db.conn().unwrap().execute_batch(
+                "CREATE TRIGGER fail_unpair BEFORE UPDATE ON settings WHEN NEW.key = 'app_config' BEGIN SELECT RAISE(FAIL, 'synthetic DB fault'); END;"
+            ).unwrap();
+        }
+        let requests_before = server.received_requests().await.unwrap().len();
+        assert!(unpair_inner(&state).await.is_err());
+        assert!(state.stt_providers.lock().await.is_none());
+        assert!(state.remote_stt_provider.read().await.is_none());
+        assert!(state.local_stt_provider.read().await.is_none());
+        // Mirror subsequent transcription dispatch: no live provider can issue
+        // a request using the old endpoint or bearer after the partial failure.
+        let next = state.stt_providers.lock().await.clone();
+        if let Some(provider) = next {
+            let _ = provider
+                .transcribe(
+                    medical_core::types::AudioData {
+                        samples: vec![0.0; 16000],
+                        sample_rate: 16000,
+                        channels: 1,
+                    },
+                    medical_core::types::SttConfig::default(),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await;
+        }
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            requests_before
+        );
+        if fail_metadata {
+            std::fs::remove_dir(&path).unwrap(); // shared test app-data path
+        } else {
+            assert!(!path.exists(), "metadata was removed before DB failure");
+        }
+    }
+
+    #[tokio::test]
+    async fn unpair_metadata_removal_failure_disables_remote_dispatch() {
+        assert_failed_unpair_is_closed(true).await;
+    }
+
+    #[tokio::test]
+    async fn unpair_db_save_failure_disables_remote_dispatch() {
+        assert_failed_unpair_is_closed(false).await;
+    }
+
+    #[tokio::test]
+    async fn unpair_replaces_all_live_stt_handles_for_both_local_engines() {
+        use medical_core::types::settings::LocalSttEngine;
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (_server, srv_port) = office_server(&["Qwen-4B"]).await;
+        for engine in [LocalSttEngine::Whisper, LocalSttEngine::Cohere] {
+            let state = client_state(srv_port, "omlx", "default").await;
+            {
+                let conn = state.db.conn().unwrap();
+                let mut config = medical_db::settings::SettingsRepo::load_config(&conn).unwrap();
+                config.local_stt_engine = engine;
+                medical_db::settings::SettingsRepo::save_config(&conn, &config).unwrap();
+            }
+            switch_stt_to_remote(&state, None).await.unwrap();
+            assert!(state.remote_stt_provider.read().await.is_some());
+            assert!(state.local_stt_provider.read().await.is_none());
+            assert_eq!(
+                state.stt_providers.lock().await.as_ref().unwrap().name(),
+                "remote"
+            );
+            unpair_inner(&state).await.unwrap();
+            assert!(state.remote_stt_provider.read().await.is_none());
+            let whisper = engine == LocalSttEngine::Whisper;
+            assert_eq!(state.local_stt_provider.read().await.is_some(), whisper);
+            assert_eq!(
+                state.stt_providers.lock().await.as_ref().unwrap().name(),
+                if whisper { "local" } else { "cohere-local" }
+            );
+        }
     }
 
     /// Unpair deletes the bearer from the string-secret mock (never the

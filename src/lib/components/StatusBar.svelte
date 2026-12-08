@@ -77,7 +77,7 @@
     {/if}
     <span class="status-provider">AI: {settings.state.ai_provider}/{settings.state.ai_model}</span>
     <span class="status-sep">·</span>
-    <span class="status-provider">STT: {settings.state.whisper_model}</span>
+    <span class="status-provider">STT: {settings.state.stt_mode === 'remote' ? settings.state.stt_remote_model : settings.state.local_stt_engine === 'cohere' ? settings.state.cohere_model : settings.state.whisper_model}</span>
     <span class="status-sep">·</span>
     <span class="status-provider">OCR: {settings.state.ocr_model ?? settings.state.ai_model}</span>
   </div>

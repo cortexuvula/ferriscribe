@@ -39,7 +39,9 @@ pub fn load_config_sync(
 #[tauri::command]
 pub async fn get_settings(state: tauri::State<'_, AppState>) -> AppResult<AppConfig> {
     let db = state.db.clone();
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     tokio::task::spawn_blocking(move || {
+        let _mutation = mutation;
         let conn = db.conn()?;
         let onboarding_started = SettingsRepo::exists(&conn, "onboarding_started")?;
         let config_existed = SettingsRepo::exists(&conn, "app_config")?;
@@ -151,16 +153,52 @@ pub async fn save_settings(
     config: AppConfig,
     confirmed_trash_purge_count: Option<u32>,
 ) -> AppResult<()> {
-    validate_prompt_overrides(&config)?;
-    validate_max_speakers(&config)?;
-    super::screenshot_ocr::validate_hotkey(&config)?;
+    save_settings_config(&state, &config, confirmed_trash_purge_count).await?;
+    super::screenshot_ocr::sync_hotkey_registration(&app, &config);
+    Ok(())
+}
+
+pub(crate) fn stt_config_changed(a: &AppConfig, b: &AppConfig) -> bool {
+    (
+        a.stt_mode,
+        a.local_stt_engine,
+        &a.cohere_model,
+        &a.whisper_model,
+        &a.stt_remote_host,
+        a.stt_remote_port,
+        &a.stt_remote_model,
+        a.allow_public_endpoint,
+    ) != (
+        b.stt_mode,
+        b.local_stt_engine,
+        &b.cohere_model,
+        &b.whisper_model,
+        &b.stt_remote_host,
+        b.stt_remote_port,
+        &b.stt_remote_model,
+        b.allow_public_endpoint,
+    )
+}
+
+pub(crate) async fn save_settings_config(
+    state: &AppState,
+    config: &AppConfig,
+    confirmed_trash_purge_count: Option<u32>,
+) -> AppResult<()> {
+    validate_prompt_overrides(config)?;
+    validate_max_speakers(config)?;
+    super::screenshot_ocr::validate_hotkey(config)?;
     let db = state.db.clone();
     let data_dir = state.data_dir.clone();
     // Host validation may resolve DNS — blocking — so it rides along in the
     // same spawn_blocking as the save. The closure takes its own clone so
     // `config` stays available for the post-save hotkey re-registration.
-    let config_to_save = config.clone();
+    let mut config_to_save = config.clone();
+    let generation = Arc::clone(&state.stt_generation);
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     tokio::task::spawn_blocking(move || -> AppResult<()> {
+        // Keep the boundary held even if the IPC caller is cancelled.
+        let _mutation = mutation;
         // Reject public/unknown hosts unless the user has explicitly opted in.
         for (field, host) in [
             ("ollama_host", config_to_save.ollama_host.as_str()),
@@ -185,18 +223,24 @@ pub async fn save_settings(
         // (generation falls back to built-ins; the Prompts pane warns).
         let conn = db.conn()?;
         let previous = SettingsRepo::load_config(&conn)?;
+        // Templates have dedicated CRUD commands. A general Settings payload
+        // can predate a concurrent template edit; never overwrite that field.
+        config_to_save.custom_context_templates = previous.custom_context_templates.clone();
         super::specialty::validate_specialty_selection(
             previous.specialty.as_deref(),
             &config_to_save,
             &data_dir,
         )?;
 
-        save_config_with_trash_confirmation(&conn, &config_to_save, confirmed_trash_purge_count)
+        save_config_with_trash_confirmation(&conn, &config_to_save, confirmed_trash_purge_count)?;
+        if stt_config_changed(&previous, &config_to_save) {
+            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
     })
     .await
     .map_err(super::join_err)??;
 
-    super::screenshot_ocr::sync_hotkey_registration(&app, &config);
     Ok(())
 }
 
@@ -424,9 +468,16 @@ pub async fn set_api_key(
     key: String,
 ) -> AppResult<()> {
     let keys = Arc::clone(&state.keys);
+    let generation = Arc::clone(&state.stt_generation);
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     tokio::task::spawn_blocking(move || {
+        let _mutation = mutation;
         keys.store_key(&provider, &key)
-            .map_err(|e| AppError::security_with_source(e.to_string(), e))
+            .map_err(|e| AppError::security_with_source(e.to_string(), e))?;
+        if provider == "stt_remote_api_key" {
+            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
     })
     .await
     .map_err(|e| AppError::Other(format!("keychain task failed: {e}")))?

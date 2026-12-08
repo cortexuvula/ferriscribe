@@ -1,5 +1,8 @@
 <script lang="ts">
+  import { cohereSupportsLanguage } from '../../../types';
   import { settings } from '../../../stores/settings.svelte';
+
+  const cohere = $derived(settings.state.stt_mode === 'local' && settings.state.local_stt_engine === 'cohere');
 
   async function handleLanguageChange(e: Event) {
     const value = (e.target as HTMLSelectElement).value;
@@ -19,9 +22,18 @@
     <option value="pt-BR">Portuguese (Português)</option>
     <option value="ar-SA">Arabic (العربية)</option>
     <option value="ja-JP">Japanese (日本語)</option>
-    <option value="hi-IN">Hindi (हिन्दी)</option>
-    <option value="">Auto-detect (less reliable)</option>
+    <option value="el-GR">Greek (Ελληνικά)</option>
+    <option value="it-IT">Italian (Italiano)</option>
+    <option value="ko-KR">Korean (한국어)</option>
+    <option value="nl-NL">Dutch (Nederlands)</option>
+    <option value="pl-PL">Polish (Polski)</option>
+    <option value="vi-VN">Vietnamese (Tiếng Việt)</option>
+    <option value="hi-IN" disabled={cohere}>Hindi (हिन्दी)</option>
+    <option value="" disabled={cohere}>Auto-detect (less reliable)</option>
   </select>
+  {#if cohere}
+    <span class="form-hint" role={cohereSupportsLanguage(settings.state.language) ? undefined : 'alert'}>Cohere requires an explicit supported language. Auto-detect and Hindi are unavailable.{cohereSupportsLanguage(settings.state.language) ? '' : ' Select a supported language before transcribing.'}</span>
+  {/if}
   <span class="form-hint">Controls the language hint passed to the transcription engine. Affects every recording.</span>
 </div>
 

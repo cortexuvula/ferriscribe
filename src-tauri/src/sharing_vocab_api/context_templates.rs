@@ -78,9 +78,11 @@ pub(super) async fn templates_upsert_handler<R: tauri::Runtime>(
     // writers would silently drop one's change — or clobber unrelated
     // settings fields saved in the interleaving.
     let _merge_guard = state.merge_lock.lock().await;
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     let db = Arc::clone(&state.db);
     let entry = tokio::task::spawn_blocking(
         move || -> Result<ContextTemplate, medical_core::error::AppError> {
+            let _mutation = mutation;
             let conn = db.conn()?;
             let tx = conn
                 .unchecked_transaction()
@@ -130,9 +132,11 @@ pub(super) async fn templates_rename_handler<R: tauri::Runtime>(
     }
     let old_name = body.old_name;
     let _merge_guard = state.merge_lock.lock().await;
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     let db = Arc::clone(&state.db);
     let entry = tokio::task::spawn_blocking(
         move || -> Result<ContextTemplate, medical_core::error::AppError> {
+            let _mutation = mutation;
             let conn = db.conn()?;
             let tx = conn
                 .unchecked_transaction()
@@ -192,8 +196,10 @@ pub(super) async fn templates_delete_handler<R: tauri::Runtime>(
     let _ = authorize(&state, &headers)?;
     let name = body.name;
     let _merge_guard = state.merge_lock.lock().await;
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || -> Result<(), medical_core::error::AppError> {
+        let _mutation = mutation;
         let conn = db.conn()?;
         let tx = conn
             .unchecked_transaction()

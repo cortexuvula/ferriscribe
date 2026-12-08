@@ -5,10 +5,11 @@
   import { listWhisperModels, listPyannoteModels, downloadModel, deleteModel, type DownloadableModel as WhisperModelInfo } from '../../api/models';
   import { reinitProviders } from '../../api/chat';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-  import type { AudioDevice } from '../../types';
+  import { cohereSupportsLanguage, type AudioDevice } from '../../types';
   import TranscriptionLanguage from './sections/TranscriptionLanguage.svelte';
   import Callout from './Callout.svelte';
   import AudioInputSection from './AudioInputSection.svelte';
+  import CohereLocalSection from './CohereLocalSection.svelte';
   import WhisperLocalSection from './WhisperLocalSection.svelte';
   import SttRemoteSection from './SttRemoteSection.svelte';
   import DiarizationModelsSection from './DiarizationModelsSection.svelte';
@@ -47,6 +48,20 @@
     catch { sttMode = (settings.state.stt_mode as 'local' | 'remote') ?? 'local'; return; }
     try { await reinitProviders(); }
     catch (err) { modelActionError = `Could not apply transcription mode: ${formatError(err)}`; }
+  }
+
+  async function handleLocalEngineChange(e: Event) {
+    const engine = (e.target as HTMLSelectElement).value as 'whisper' | 'cohere';
+    if (engine === 'cohere' && !cohereSupportsLanguage(settings.state.language)) {
+      modelActionError = 'Choose a supported explicit transcription language before selecting Cohere. Auto-detect and Hindi are unavailable.';
+      (e.target as HTMLSelectElement).value = settings.state.local_stt_engine ?? 'whisper';
+      return;
+    }
+    modelActionError = '';
+    try { await settings.updateField('local_stt_engine', engine); }
+    catch { (e.target as HTMLSelectElement).value = settings.state.local_stt_engine ?? 'whisper'; return; }
+    try { await reinitProviders(); }
+    catch (err) { modelActionError = `Could not apply local engine: ${formatError(err)}`; }
   }
 
   async function fetchAudioDevices() {
@@ -246,6 +261,16 @@
   </fieldset>
 
   {#if sttMode === 'local'}
+    <div class="form-group">
+      <label for="local-stt-engine" class="form-label">Local transcription engine</label>
+      <select id="local-stt-engine" value={settings.state.local_stt_engine ?? 'whisper'} onchange={handleLocalEngineChange}>
+        <option value="whisper">Whisper (default)</option>
+        <option value="cohere">Cohere Transcribe 2.0</option>
+      </select>
+    </div>
+    {#if settings.state.local_stt_engine === 'cohere'}
+      <CohereLocalSection />
+    {:else}
     <WhisperLocalSection
       {whisperModels}
       {modelsRefreshing}
@@ -256,8 +281,13 @@
       onDelete={handleDeleteModel}
       {formatBytes}
     />
+    {/if}
   {:else}
     <SttRemoteSection />
+  {/if}
+
+  {#if sttMode !== 'local' || settings.state.local_stt_engine !== 'cohere'}
+    <CohereLocalSection cleanupOnly />
   {/if}
 
   {#if whisperError}<Callout kind="danger">{whisperError}</Callout>{/if}

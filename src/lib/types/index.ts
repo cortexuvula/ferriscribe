@@ -149,6 +149,8 @@ export interface AppConfig {
    *  `lmstudio_disable_thinking: bool` in crates/core/src/types/settings.rs. */
   lmstudio_disable_thinking: boolean;
   stt_mode: 'local' | 'remote';
+  local_stt_engine: 'whisper' | 'cohere';
+  cohere_model: string;
   stt_remote_host: string;
   stt_remote_port: number;
   stt_remote_model: string;
@@ -320,4 +322,10 @@ export interface AudioDevice {
   is_default: boolean;
   sample_rates: number[];
   channels: number;
+}
+
+/** Cohere Transcribe 2.0 requires an explicit language from this set. */
+export const COHERE_LANGUAGE_CODES = ['ar', 'de', 'el', 'en', 'es', 'fr', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'vi', 'zh'];
+export function cohereSupportsLanguage(language: string): boolean {
+  return COHERE_LANGUAGE_CODES.includes(language.toLowerCase().split(/[-_]/)[0]);
 }

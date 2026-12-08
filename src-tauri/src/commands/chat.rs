@@ -933,6 +933,7 @@ mod preflight_tests {
             pending_edit: Arc::new(Mutex::new(None)),
             ai_providers: Arc::new(Mutex::new(registry)),
             stt_providers: Arc::new(Mutex::new(None)),
+            stt_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             orchestrator,
             chat_doc_index: Arc::new(tokio::sync::Mutex::new(None)),
             capture_handle: Arc::new(std::sync::Mutex::new(crate::state::SendCaptureHandle(

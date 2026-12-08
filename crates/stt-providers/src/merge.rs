@@ -105,6 +105,158 @@ fn speaker_for_range(start: f64, end: f64, turns: &[SpeakerTurn]) -> Option<Stri
     }
 }
 
+/// Locate timed words in the original text. Untimed punctuation/symbols and
+/// whitespace remain in the source spans; missing spoken words fail alignment.
+pub(crate) fn word_spans(
+    text: &str,
+    words: &[WhisperSegment],
+) -> Option<Vec<std::ops::Range<usize>>> {
+    if words.is_empty() {
+        return text.is_empty().then(Vec::new);
+    }
+    let mut cursor = 0;
+    let mut starts = Vec::with_capacity(words.len());
+    for word in words {
+        if word.text.is_empty() {
+            return None;
+        }
+        let start = cursor + text[cursor..].find(&word.text)?;
+        if text[cursor..start].chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        starts.push(start);
+        cursor = start + word.text.len();
+    }
+    if text[cursor..].chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    starts[0] = 0; // retain any leading whitespace/punctuation too
+    Some(
+        starts
+            .iter()
+            .enumerate()
+            .map(|(i, &start)| start..starts.get(i + 1).copied().unwrap_or(text.len()))
+            .collect(),
+    )
+}
+
+/// Partition exact source spans at speaker changes. Concatenating the returned
+/// segment text reproduces the verbatim transcript byte for byte, including CJK.
+/// A failed alignment returns None so the caller can retain one unlabeled span.
+pub fn merge_words_with_speakers(
+    text: &str,
+    words: &[WhisperSegment],
+    turns: &[SpeakerTurn],
+) -> Option<Vec<TranscriptSegment>> {
+    let spans = word_spans(text, words)?;
+    let mut result: Vec<TranscriptSegment> = Vec::new();
+    for (word, span) in words.iter().zip(spans) {
+        let speaker = speaker_for_range(word.start, word.end, turns);
+        if let Some(previous) = result.last_mut().filter(|s| s.speaker == speaker) {
+            previous.text.push_str(&text[span]);
+            previous.end = word.end;
+        } else {
+            result.push(TranscriptSegment {
+                text: text[span].to_owned(),
+                start: word.start,
+                end: word.end,
+                speaker,
+                confidence: None,
+            });
+        }
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::*;
+    fn words(tokens: &[&str]) -> Vec<WhisperSegment> {
+        tokens
+            .iter()
+            .enumerate()
+            .map(|(i, text)| WhisperSegment {
+                text: (*text).into(),
+                start: i as f64,
+                end: i as f64 + 1.0,
+            })
+            .collect()
+    }
+    fn turns() -> Vec<SpeakerTurn> {
+        vec![
+            SpeakerTurn {
+                speaker_id: 0,
+                start: 0.0,
+                end: 2.0,
+            },
+            SpeakerTurn {
+                speaker_id: 1,
+                start: 2.0,
+                end: 10.0,
+            },
+        ]
+    }
+    #[test]
+    fn short_reply_splits_at_word_boundary() {
+        let result = merge_words_with_speakers(
+            "A continues Yes Next",
+            &words(&["A", "continues", "Yes", "Next"]),
+            &turns(),
+        )
+        .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].text, "A continues ");
+        assert_eq!(result[1].text, "Yes Next");
+        assert_eq!(result[1].speaker.as_deref(), Some("Speaker 2"));
+    }
+    #[test]
+    fn symbols_are_preserved_even_when_not_timed() {
+        for tokens in [
+            vec!["Dose:", "2", "×", "5", "mg."],
+            vec!["Dose:", "2", "5", "mg."],
+        ] {
+            let text = "Dose: 2 × 5 mg.";
+            let result = merge_words_with_speakers(text, &words(&tokens), &turns()).unwrap();
+            assert_eq!(
+                result.iter().map(|s| s.text.as_str()).collect::<String>(),
+                text
+            );
+            assert!(
+                result
+                    .iter()
+                    .any(|s| s.speaker.as_deref() == Some("Speaker 2"))
+            );
+        }
+    }
+    #[test]
+    fn cjk_and_original_spacing_are_lossless() {
+        for (text, tokens) in [
+            ("你好，世界。", vec!["你", "好", "世", "界"]),
+            ("  I,  I think.  ", vec!["I,", "I", "think."]),
+        ] {
+            let result = merge_words_with_speakers(text, &words(&tokens), &turns()).unwrap();
+            assert_eq!(
+                result.iter().map(|s| s.text.as_str()).collect::<String>(),
+                text
+            );
+        }
+    }
+    #[test]
+    fn missing_or_changed_words_fail_alignment() {
+        assert!(
+            merge_words_with_speakers(
+                "Do not take 5 mg.",
+                &words(&["Do", "take", "5", "mg."]),
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            merge_words_with_speakers("你好，世界。", &words(&["你好", "世间"]), &[]).is_none()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -108,6 +108,9 @@ fn try_collapse_pattern(tokens: &[&str], pattern_len: usize) -> Option<String> {
 /// a new transcript text. Called after whisper transcription but before
 /// formatting/storage.
 pub(super) fn filter_segment_repetitions(transcript: &mut medical_core::types::stt::Transcript) {
+    if transcript.provider == "cohere-local" {
+        return;
+    }
     let mut changed = false;
     for seg in &mut transcript.segments {
         let original = &seg.text;
@@ -150,6 +153,9 @@ pub(super) fn filter_segment_repetitions(transcript: &mut medical_core::types::s
 pub(super) fn filter_cross_segment_repetitions(
     transcript: &mut medical_core::types::stt::Transcript,
 ) {
+    if transcript.provider == "cohere-local" {
+        return;
+    }
     const MIN_RUN_LEN: usize = 3;
 
     let segments = &transcript.segments;

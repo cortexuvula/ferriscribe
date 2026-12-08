@@ -29,3 +29,7 @@ export async function downloadModel(modelId: string): Promise<void> {
 export async function deleteModel(modelId: string): Promise<void> {
   return invoke('delete_model', { modelId });
 }
+
+export async function listCohereModels(): Promise<DownloadableModel[]> {
+  return invoke('list_cohere_models');
+}

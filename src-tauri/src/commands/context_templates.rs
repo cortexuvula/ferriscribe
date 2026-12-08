@@ -154,19 +154,26 @@ async fn load_config(
     crate::commands::load_app_config(db, "context template").await
 }
 
-/// Save `AppConfig` to the DB inside `spawn_blocking`.
-async fn save_config(
+/// Hold the shared boundary from the fresh read through the synchronous write.
+/// The blocking worker owns the guard, including if the IPC caller is cancelled.
+pub(crate) async fn mutate_local_config<T, F>(
     db: &Arc<medical_db::Database>,
-    config: &medical_core::types::settings::AppConfig,
-) -> AppResult<()> {
-    // SettingsRepo::save_config is synchronous; clone the config into an
-    // owned Arc so the move closure can take it across the thread boundary
-    // without borrowing.
-    let config = Arc::new(config.clone());
+    edit: F,
+) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut medical_core::types::settings::AppConfig) -> AppResult<T> + Send + 'static,
+{
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     let db = Arc::clone(db);
-    tokio::task::spawn_blocking(move || -> AppResult<()> {
+    tokio::task::spawn_blocking(move || {
+        let _mutation = mutation;
         let conn = db.conn()?;
-        SettingsRepo::save_config(&conn, &config).map_err(AppError::from)
+        let mut config = SettingsRepo::load_config(&conn)?;
+        config.migrate();
+        let result = edit(&mut config)?;
+        SettingsRepo::save_config(&conn, &config)?;
+        Ok(result)
     })
     .await
     .map_err(crate::commands::join_err)?
@@ -215,9 +222,14 @@ pub async fn upsert_context_template(
         );
         return Ok(entry);
     }
-    let mut config = load_config(&state.db).await?;
-    let result = upsert_into(&mut config.custom_context_templates, name, body);
-    save_config(&state.db, &config).await?;
+    let result = mutate_local_config(&state.db, move |config| {
+        Ok(upsert_into(
+            &mut config.custom_context_templates,
+            name,
+            body,
+        ))
+    })
+    .await?;
     info!(
         name_len = result.name.chars().count(),
         "Upserted context template"
@@ -247,9 +259,10 @@ pub async fn rename_context_template(
         );
         return Ok(entry);
     }
-    let mut config = load_config(&state.db).await?;
-    let result = rename_in(&mut config.custom_context_templates, &old_name, new_name)?;
-    save_config(&state.db, &config).await?;
+    let result = mutate_local_config(&state.db, move |config| {
+        rename_in(&mut config.custom_context_templates, &old_name, new_name)
+    })
+    .await?;
     info!(
         name_len = result.name.chars().count(),
         "Renamed context template"
@@ -269,9 +282,10 @@ pub async fn delete_context_template(
         info!("Deleted context template (remote)");
         return Ok(());
     }
-    let mut config = load_config(&state.db).await?;
-    delete_in(&mut config.custom_context_templates, &name)?;
-    save_config(&state.db, &config).await?;
+    mutate_local_config(&state.db, move |config| {
+        delete_in(&mut config.custom_context_templates, &name)
+    })
+    .await?;
     info!("Deleted context template");
     Ok(())
 }
@@ -301,9 +315,10 @@ pub async fn import_context_templates_json(
         info!(count, path = %file_path.display(), "Imported context templates (remote)");
         return Ok(count);
     }
-    let mut config = load_config(&state.db).await?;
-    let count = apply_import(&mut config.custom_context_templates, imported);
-    save_config(&state.db, &config).await?;
+    let count = mutate_local_config(&state.db, move |config| {
+        Ok(apply_import(&mut config.custom_context_templates, imported))
+    })
+    .await?;
     info!(count, path = %file_path.display(), "Imported context templates");
     Ok(count)
 }
@@ -333,6 +348,81 @@ pub async fn export_context_templates_json(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn local_upsert_and_switch_delete_preserve_both_changes() {
+        use crate::commands::{
+            generation::test_helpers::build_test_state_with_recording, models::delete_cohere_model,
+            settings::save_settings_config,
+        };
+        use medical_core::types::settings::{AppConfig, LocalSttEngine};
+        let data = tempfile::tempdir().unwrap();
+        let config = AppConfig {
+            local_stt_engine: LocalSttEngine::Cohere,
+            ..AppConfig::default()
+        };
+        let (mut state, _) = build_test_state_with_recording(config.clone(), "synthetic").await;
+        state.data_dir = data.path().to_owned();
+        let state = std::sync::Arc::new(state);
+        let a = medical_stt_providers::models::cohere_model_path(data.path(), &config.cohere_model)
+            .unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        assert!(
+            delete_cohere_model(&state, &config.cohere_model)
+                .await
+                .is_err()
+        );
+        assert!(a.exists(), "selected A must not be deleted");
+        let (captured, ready) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let db = state.db.clone();
+        let upsert = tokio::spawn(async move {
+            super::mutate_local_config(&db, move |config| {
+                assert_eq!(config.cohere_model, "cohere-transcribe-2.0");
+                let entry = super::upsert_into(
+                    &mut config.custom_context_templates,
+                    "Synthetic".into(),
+                    "Synthetic body".into(),
+                );
+                captured.send(()).unwrap();
+                paused
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                Ok(entry)
+            })
+            .await
+        });
+        ready.await.unwrap(); // template writer has loaded A and holds the boundary
+        let mut b = config.clone();
+        b.cohere_model = "cohere-transcribe-2.0-nano".into();
+        let writer_state = state.clone();
+        let (attempt, attempted) = tokio::sync::oneshot::channel();
+        let switch = tokio::spawn(async move {
+            attempt.send(()).unwrap();
+            save_settings_config(&writer_state, &b, None).await.unwrap();
+            delete_cohere_model(&writer_state, "cohere-transcribe-2.0")
+                .await
+                .unwrap();
+        });
+        attempted.await.unwrap();
+        assert!(a.exists());
+        assert!(
+            !switch.is_finished(),
+            "model switch must wait for the template writer"
+        );
+        resume.send(()).unwrap();
+        upsert.await.unwrap().unwrap();
+        switch.await.unwrap();
+        let saved = super::load_config(&state.db).await.unwrap();
+        assert_eq!(saved.cohere_model, "cohere-transcribe-2.0-nano");
+        assert!(
+            saved
+                .custom_context_templates
+                .iter()
+                .any(|entry| entry.name == "Synthetic")
+        );
+        assert!(!a.exists());
+    }
+
     use super::*;
 
     fn sample() -> Vec<ContextTemplate> {

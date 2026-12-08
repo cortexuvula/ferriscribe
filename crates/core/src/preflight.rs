@@ -265,6 +265,9 @@ fn build_ai_probe(
 fn build_stt_probe(
     settings: &AppConfig,
 ) -> Option<impl std::future::Future<Output = Result<(), AppError>> + Send + 'static> {
+    if settings.stt_mode != crate::types::settings::SttMode::Remote {
+        return None;
+    }
     let host = settings.stt_remote_host.clone();
     if host.is_empty() || is_loopback_host(&host) {
         return None;
@@ -381,6 +384,26 @@ mod tests {
             result.is_ok(),
             "transcribe with no remote STT configured should skip preflight; got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn local_engines_ignore_stale_remote_stt_hosts() {
+        use crate::types::settings::{LocalSttEngine, SttMode};
+        for engine in [LocalSttEngine::Whisper, LocalSttEngine::Cohere] {
+            let mut config = AppConfig {
+                local_stt_engine: engine,
+                stt_remote_host: "192.0.2.1".into(),
+                ..AppConfig::default()
+            };
+            assert!(build_stt_probe(&config).is_none());
+            assert!(
+                preflight_for_command(CommandKind::Transcribe, &config)
+                    .await
+                    .is_ok()
+            );
+            config.stt_mode = SttMode::Remote;
+            assert!(build_stt_probe(&config).is_some());
+        }
     }
 
     #[test]

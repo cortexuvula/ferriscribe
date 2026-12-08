@@ -819,7 +819,9 @@ pub async fn backup_install_schedule(
         let url = url.clone();
         let token = token.clone();
         let dest_path = dest_path.clone();
+        let mutation = medical_stt_providers::models::cohere_settings_lock().await;
         tokio::task::spawn_blocking(move || -> AppResult<EffectiveDestination> {
+            let _mutation = mutation;
             let conn = db.conn()?;
             let mut config = SettingsRepo::load_config(&conn)?;
             config.migrate();
@@ -1287,7 +1289,9 @@ pub async fn backup_configure_agent(
     let token = token
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     tokio::task::spawn_blocking(move || -> AppResult<ConfigureAgentResultDto> {
+        let _mutation = mutation;
         let conn = db.conn()?;
         // URL-switch rule: a different target needs an explicit token —
         // never a silently reused credential.

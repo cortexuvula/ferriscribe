@@ -339,6 +339,9 @@ pub struct AppState {
     /// The inner `Arc<dyn SttProvider>` is either a `LocalSttProvider`
     /// (whisper.cpp) or `RemoteSttProvider` depending on user settings.
     pub stt_providers: Arc<Mutex<Option<Arc<dyn SttProvider + Send + Sync>>>>,
+    /// Monotonic STT snapshot revision. Accessed under cohere_settings_lock:
+    /// settings/pairing changes invalidate delayed rebuild publication.
+    pub stt_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Agent orchestrator for chat and agent-driven commands. Holds the
     /// tool registry (RAG search) and all agent definitions.
     pub orchestrator: Arc<AgentOrchestrator>,
@@ -690,6 +693,20 @@ pub fn init_stt_providers_with_config(
 
     match config.stt_mode {
         medical_core::types::settings::SttMode::Local => {
+            if config.local_stt_engine == medical_core::types::settings::LocalSttEngine::Cohere {
+                return SttProviderHandles {
+                    provider: Some(Arc::new(
+                        medical_stt_providers::CohereLocalSttProvider::new(
+                            data_dir.to_path_buf(),
+                            config.cohere_model.clone(),
+                            seg_path,
+                            emb_path,
+                        ),
+                    )),
+                    remote: None,
+                    local: None,
+                };
+            }
             let whisper_filename = stt_models::whisper_model_filename(&config.whisper_model)
                 .unwrap_or("ggml-large-v3-turbo.bin");
             let whisper_path = stt_models::whisper_model_path(data_dir, whisper_filename);
@@ -1153,6 +1170,7 @@ impl AppState {
             edit_coordinator,
             ai_providers: Arc::new(Mutex::new(ai_handles.registry)),
             stt_providers: Arc::new(Mutex::new(stt_handles.provider)),
+            stt_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             orchestrator: Arc::new(orchestrator),
             chat_doc_index: Arc::new(tokio::sync::Mutex::new(None)),
             capture_handle: Arc::new(std::sync::Mutex::new(SendCaptureHandle(None, None))),

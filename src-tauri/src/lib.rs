@@ -795,6 +795,7 @@ pub fn run() {
             commands::icd::get_icd9_code_set,
             commands::icd::get_icd9_descriptions,
             commands::models::list_whisper_models,
+            commands::models::list_cohere_models,
             commands::models::list_pyannote_models,
             commands::models::download_model,
             commands::models::delete_model,

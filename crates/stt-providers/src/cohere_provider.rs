@@ -1,0 +1,500 @@
+//! Opt-in local Cohere CLI inference. Audio travels over stdin; CLI output
+//! contains PHI and is captured in memory, never inherited by app logs.
+use std::{path::PathBuf, process::Stdio};
+
+use async_trait::async_trait;
+use futures_core::Stream;
+use medical_core::{
+    error::{AppError, AppResult},
+    traits::SttProvider,
+    types::{AudioData, AudioStream, SttConfig, Transcript, TranscriptChunk},
+};
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
+
+use crate::{audio_prep, diarization::SpeakerDiarizer, merge, models, whisper::WhisperSegment};
+
+pub struct CohereLocalSttProvider {
+    data_dir: PathBuf,
+    model: String,
+    segmentation: PathBuf,
+    embedding: PathBuf,
+}
+
+impl CohereLocalSttProvider {
+    pub fn new(
+        data_dir: PathBuf,
+        model: String,
+        segmentation: PathBuf,
+        embedding: PathBuf,
+    ) -> Self {
+        Self {
+            data_dir,
+            model,
+            segmentation,
+            embedding,
+        }
+    }
+}
+
+fn language_code(language: Option<&str>) -> AppResult<String> {
+    let code = language
+        .unwrap_or("")
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ![
+        "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+    ]
+    .contains(&code.as_str())
+    {
+        return Err(AppError::stt_provider(
+            "Cohere requires a supported explicit two-letter transcription language",
+        ));
+    }
+    Ok(code)
+}
+
+/// v2.0.0 prints one transcript line followed by `start end word` rows.
+/// Errors never include output, since it contains patient information.
+fn parse_output(output: &[u8]) -> AppResult<(String, Vec<WhisperSegment>)> {
+    let output = std::str::from_utf8(output)
+        .map_err(|_| AppError::stt_provider("Invalid Cohere output encoding"))?;
+    let mut lines = output.lines();
+    let text = lines.next().unwrap_or("").to_owned();
+    let mut words = Vec::new();
+    for line in lines.filter(|l| !l.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let invalid = || AppError::stt_provider("Invalid Cohere word timestamp output");
+        let start: f64 = fields
+            .next()
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())?;
+        let end: f64 = fields
+            .next()
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())?;
+        let word = fields.collect::<Vec<_>>().join(" ");
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start || word.is_empty() {
+            return Err(invalid());
+        }
+        words.push(WhisperSegment {
+            text: word,
+            start,
+            end,
+        });
+    }
+    Ok((text, words))
+}
+
+/// Bounded, cancellable child execution. Neither stream is ever included in errors.
+async fn run_cli(
+    executable: &std::path::Path,
+    model_path: &std::path::Path,
+    language: &str,
+    wav: Vec<u8>,
+    cancel: &CancellationToken,
+    timeout: std::time::Duration,
+) -> AppResult<std::process::Output> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let mut child = tokio::process::Command::new(executable)
+        .current_dir(
+            executable
+                .parent()
+                .ok_or_else(|| AppError::stt_provider("Invalid Cohere runtime path"))?,
+        )
+        .arg("--model-dir")
+        .arg(model_path)
+        .args([
+            "--transcript-mode",
+            "verbatim",
+            "--word-timestamps",
+            "-l",
+            language,
+            "/dev/stdin",
+        ])
+        .env("RUST_LOG", "off")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| AppError::stt_provider("Cannot launch Cohere runtime"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| AppError::stt_provider("Cannot open Cohere audio pipe"))?;
+    let execution = async move {
+        let write = async move {
+            stdin.write_all(&wav).await?;
+            stdin.shutdown().await
+        };
+        let (written, output) = tokio::join!(write, child.wait_with_output());
+        written.map_err(|_| AppError::stt_provider("Cannot send audio to Cohere runtime"))?;
+        output.map_err(|_| AppError::stt_provider("Cohere runtime failed"))
+    };
+    let output = tokio::select! {
+        _ = tokio::time::sleep(timeout) => return Err(AppError::stt_provider("Cohere transcription timed out")),
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        result = execution => result?,
+    };
+    if !output.status.success() {
+        return Err(AppError::stt_provider(
+            "Cohere transcription failed; check runtime, model and available memory",
+        ));
+    }
+    Ok(output)
+}
+
+#[async_trait]
+impl SttProvider for CohereLocalSttProvider {
+    fn name(&self) -> &str {
+        "cohere-local"
+    }
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+    fn supports_diarization(&self) -> bool {
+        self.segmentation.is_file() && self.embedding.is_file()
+    }
+
+    async fn transcribe(
+        &self,
+        audio: AudioData,
+        config: SttConfig,
+        cancel: CancellationToken,
+    ) -> AppResult<Transcript> {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let _guard = tokio::select! {
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            guard = models::COHERE_LOCK.lock() => guard,
+        };
+        let language = language_code(config.language.as_deref())?;
+        let runtime = models::cohere_runtime_info(&self.data_dir)
+            .map_err(|e| AppError::stt_provider(e.to_string()))?;
+        let model_path = models::cohere_model_path(&self.data_dir, &self.model)
+            .map_err(|e| AppError::stt_provider(e.to_string()))?;
+        let data_dir = self.data_dir.clone();
+        let model = self.model.clone();
+        let model_ready =
+            tokio::task::spawn_blocking(move || models::cohere_model_ready(&data_dir, &model))
+                .await
+                .map_err(|_| AppError::stt_provider("Cohere model verification failed"))?;
+        if !runtime.downloaded || !model_ready {
+            return Err(AppError::stt_provider(
+                "Download the Cohere runtime and selected model in Settings → Audio / STT",
+            ));
+        }
+        let duration = audio.duration_seconds();
+        let (samples, wav) = tokio::task::spawn_blocking(move || {
+            let samples = audio_prep::to_16k_mono_f32(&audio);
+            let pcm = audio_prep::f32_to_i16(&samples);
+            let wav = audio_prep::write_pcm16_wav_bytes(&pcm, 16000);
+            (pcm, wav)
+        })
+        .await
+        .map_err(|_| AppError::stt_provider("Cohere audio preparation failed"))?;
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let executable = models::cohere_runtime_path(&self.data_dir)
+            .map_err(|e| AppError::stt_provider(e.to_string()))?;
+        let output = run_cli(
+            &executable,
+            &model_path,
+            &language,
+            wav,
+            &cancel,
+            std::time::Duration::from_secs(1800),
+        )
+        .await?;
+        let (text, words) = parse_output(&output.stdout)?;
+        // Without complete alignment, retain the verbatim transcript rather
+        // than losing words by rebuilding text from the timed subset.
+        let alignment_complete = merge::word_spans(&text, &words).is_some();
+        let diarization_attempted = config.diarize
+            && self.supports_diarization()
+            && !words.is_empty()
+            && alignment_complete;
+        let (turns, diarization_failed) = if diarization_attempted {
+            let segmentation = self.segmentation.clone();
+            let embedding = self.embedding.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                SpeakerDiarizer::new(segmentation, embedding).diarize(
+                    &samples,
+                    16000,
+                    config.num_speakers,
+                )
+            })
+            .await;
+            match result {
+                Ok(Ok(turns)) => (turns, None),
+                _ => (vec![], Some("Cohere speaker diarization failed")),
+            }
+        } else {
+            (vec![], None)
+        };
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let mut segments =
+            merge::merge_words_with_speakers(&text, &words, &turns).unwrap_or_default();
+        if (!alignment_complete || segments.is_empty()) && !text.is_empty() {
+            segments.clear();
+            segments.push(medical_core::types::TranscriptSegment {
+                text: text.clone(),
+                start: 0.0,
+                end: duration,
+                speaker: None,
+                confidence: None,
+            });
+        }
+        Ok(Transcript {
+            text,
+            segments,
+            language: Some(language),
+            duration_seconds: Some(duration),
+            provider: "cohere-local".into(),
+            metadata: serde_json::json!({"local_stt_engine": "cohere", "cohere_model": self.model,
+                "diarization": !turns.is_empty(), "diarization_attempted": diarization_attempted,
+                "diarization_failed": diarization_failed, "word_alignment_complete": alignment_complete}),
+        })
+    }
+
+    async fn transcribe_stream(
+        &self,
+        _stream: AudioStream,
+        _config: SttConfig,
+    ) -> AppResult<Box<dyn Stream<Item = AppResult<TranscriptChunk>> + Send + Unpin>> {
+        Err(AppError::stt_provider(
+            "Cohere does not support streaming transcription",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_verbatim_text_and_timed_words() {
+        let (text, words) = parse_output(
+            b"I, I think.\n   0.10    0.20  I,\n   0.25    0.30  I\n   0.30    0.80  think.\n",
+        )
+        .unwrap();
+        assert_eq!(text, "I, I think.");
+        assert_eq!(words.len(), 3);
+        assert_eq!(words[0].text, "I,");
+        assert_eq!(words[2].end, 0.8);
+    }
+    #[test]
+    fn rejects_invalid_timestamps_without_echoing_output() {
+        for row in [
+            "NaN 1 sensitive",
+            "-1 1 sensitive",
+            "2 1 sensitive",
+            "0 inf sensitive",
+            "0 1",
+            "bad",
+        ] {
+            let err = parse_output(format!("Synthetic\n{row}\n").as_bytes()).unwrap_err();
+            assert!(!err.to_string().contains("sensitive"));
+        }
+        assert!(parse_output(b"\xff").is_err());
+        assert!(parse_output(b"\n").unwrap().1.is_empty());
+    }
+    #[test]
+    fn explicit_language_is_required_and_locale_is_normalized() {
+        assert_eq!(language_code(Some("fr-CA")).unwrap(), "fr");
+        assert!(language_code(None).is_err());
+        assert!(language_code(Some("")).is_err());
+        assert!(language_code(Some("hi-IN")).is_err());
+        assert!(language_code(Some("auto")).is_err());
+        assert!(language_code(Some("xx")).is_err());
+    }
+    #[cfg(unix)]
+    fn fake_runtime(script: &str) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("transcribe");
+        std::fs::write(&runtime, script).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, runtime)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_receives_verbatim_word_timestamps_language_and_audio_pipe() {
+        let (_dir, runtime) = fake_runtime(
+            r#"#!/bin/sh
+[ "$1" = '--model-dir' ] || exit 1
+[ "$3" = '--transcript-mode' ] && [ "$4" = 'verbatim' ] || exit 2
+[ "$5" = '--word-timestamps' ] && [ "$6" = '-l' ] && [ "$7" = 'fr' ] || exit 3
+[ "$8" = '/dev/stdin' ] || exit 4
+header=$(dd bs=1 count=4 2>/dev/null)
+[ "$header" = 'RIFF' ] || exit 5
+cat > /dev/null
+printf 'Synthetic test.\n 0.00 0.25 Synthetic\n 0.25 0.50 test.\n'
+"#,
+        );
+        let wav = audio_prep::write_pcm16_wav_bytes(&[0; 16000], 16000);
+        let output = run_cli(
+            &runtime,
+            _dir.path(),
+            "fr",
+            wav,
+            &CancellationToken::new(),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let (text, words) = parse_output(&output.stdout).unwrap();
+        assert_eq!(text, "Synthetic test.");
+        let segments = merge::merge_words_with_speakers(&text, &words, &[]).unwrap();
+        assert_eq!(segments[0].text, text);
+    }
+
+    #[test]
+    fn incomplete_alignment_cannot_be_attributed() {
+        let (text, words) =
+            parse_output(b"Synthetic complete text.\n 0.0 0.5 Synthetic\n").unwrap();
+        assert!(merge::merge_words_with_speakers(&text, &words, &[]).is_none());
+        assert_eq!(text, "Synthetic complete text.");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn early_exit_never_echoes_child_output() {
+        let (_dir, runtime) = fake_runtime(
+            "#!/bin/sh\nprintf 'sensitive transcript'\nprintf 'sensitive transcript' >&2\nexit 7\n",
+        );
+        let error = run_cli(
+            &runtime,
+            _dir.path(),
+            "en",
+            vec![0; 100000],
+            &CancellationToken::new(),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.to_string().contains("sensitive"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_stdout_is_drained_while_audio_write_waits_for_stdin() {
+        let (dir, runtime) = fake_runtime(
+            "#!/bin/sh\ndd if=/dev/zero bs=65536 count=16 2>/dev/null\ncat > /dev/null\n",
+        );
+        let output = run_cli(
+            &runtime,
+            dir.path(),
+            "en",
+            vec![0; 2 * 1024 * 1024],
+            &CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.stdout.len(), 1024 * 1024);
+    }
+
+    #[cfg(unix)]
+    async fn assert_child_exited(marker: &std::path::Path) {
+        let pid = std::fs::read_to_string(marker).expect("child launched");
+        for _ in 0..50 {
+            if !tokio::process::Command::new("kill")
+                .args(["-0", pid.trim()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .unwrap()
+                .success()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("Cohere child remained alive");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hung_child_timeout_kills_process() {
+        let (_dir, runtime) =
+            fake_runtime("#!/bin/sh\nprintf '%s' $$ > child.pid\nexec sleep 30\n");
+        let error = run_cli(
+            &runtime,
+            _dir.path(),
+            "en",
+            vec![],
+            &CancellationToken::new(),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert_child_exited(&_dir.path().join("child.pid")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_after_launch_with_blocked_stdin_kills_process() {
+        let (_dir, runtime) =
+            fake_runtime("#!/bin/sh\nprintf '%s' $$ > child.pid\nexec sleep 30\n");
+        let cancel = CancellationToken::new();
+        let marker = _dir.path().join("child.pid");
+        let cancelled = cancel.clone();
+        let signal = async {
+            while !marker.is_file() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            cancelled.cancel();
+        };
+        let (result, _) = tokio::join!(
+            run_cli(
+                &runtime,
+                _dir.path(),
+                "en",
+                vec![0; 8 * 1024 * 1024],
+                &cancel,
+                std::time::Duration::from_secs(2)
+            ),
+            signal
+        );
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert_child_exited(&marker).await;
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_does_not_launch_cli() {
+        let provider = CohereLocalSttProvider::new(
+            "/missing".into(),
+            "cohere-transcribe-2.0".into(),
+            "seg".into(),
+            "emb".into(),
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = provider
+            .transcribe(
+                AudioData {
+                    samples: vec![],
+                    sample_rate: 16000,
+                    channels: 1,
+                },
+                SttConfig::default(),
+                cancel,
+            )
+            .await;
+        assert!(matches!(result, Err(AppError::Cancelled)));
+    }
+}

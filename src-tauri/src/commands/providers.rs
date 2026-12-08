@@ -120,33 +120,116 @@ pub async fn probe_endpoint_reachable(
     probe_endpoint_reachable_inner(service, provider_name, host, port, probe_path, api_key).await
 }
 
-/// Rebuild AI + STT provider registries (e.g. after LM Studio host/port changes).
-///
-/// Returns the list of available AI provider names after reinitialization.
-#[tauri::command]
-pub async fn reinit_providers(state: tauri::State<'_, AppState>) -> AppResult<Vec<String>> {
-    // Load saved settings for provider config (host, port, active provider, whisper model).
-    let config = crate::commands::load_app_config(&state.db, "provider").await?;
+/// Captured under the same boundary as settings and pair/unpair. The revision
+/// lets publication reject work paused after this snapshot without blocking unpair.
+pub(crate) struct ProviderSnapshot {
+    pub config: medical_core::types::settings::AppConfig,
+    pub endpoints: crate::commands::sharing::PairedEndpoints,
+    generation: u64,
+}
 
-    // Re-load paired endpoint so reinit also re-wires endpoints. The
-    // pairing-file read and the keychain round trip are blocking (OS IPC) —
-    // offload them, the same as the hot async paths (state::load_*_offload).
+pub(crate) async fn capture_provider_snapshot(state: &AppState) -> AppResult<ProviderSnapshot> {
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+    let mut snapshot = capture_provider_snapshot_locked(state, &mutation).await?;
+    snapshot.generation = state
+        .stt_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    Ok(snapshot)
+}
+
+async fn capture_provider_snapshot_locked(
+    state: &AppState,
+    _mutation: &tokio::sync::MutexGuard<'static, ()>,
+) -> AppResult<ProviderSnapshot> {
+    let config = crate::commands::load_app_config(&state.db, "provider").await?;
     let paired = state::load_paired_connection_offload().await;
     let bearer = if paired.is_some() {
         state::load_sharing_bearer_offload().await
     } else {
         None
     };
-    let eps = if let Some(ref p) = paired {
-        crate::commands::sharing::paired_endpoints(p, bearer)
-    } else {
-        crate::commands::sharing::PairedEndpoints {
+    let endpoints = paired
+        .as_ref()
+        .map(|p| crate::commands::sharing::paired_endpoints(p, bearer))
+        .unwrap_or(crate::commands::sharing::PairedEndpoints {
             ollama: None,
             lmstudio: None,
             omlx: None,
             whisper: None,
-        }
-    };
+        });
+    let generation = state
+        .stt_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    Ok(ProviderSnapshot {
+        config,
+        endpoints,
+        generation,
+    })
+}
+
+pub(crate) async fn publish_stt_locked(
+    state: &AppState,
+    handles: state::SttProviderHandles,
+    _mutation: &tokio::sync::MutexGuard<'static, ()>,
+) {
+    // Acquire all three slots before changing any of them.
+    let mut dispatch = state.stt_providers.lock().await;
+    let mut remote = state.remote_stt_provider.write().await;
+    let mut local = state.local_stt_provider.write().await;
+    *dispatch = handles.provider;
+    *remote = handles.remote;
+    *local = handles.local;
+}
+
+pub(crate) async fn publish_stt_snapshot(state: &AppState, snapshot: ProviderSnapshot) -> bool {
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+    if snapshot.generation
+        != state
+            .stt_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return false;
+    }
+    let handles = state::init_stt_providers_with_config(
+        &state.data_dir,
+        &snapshot.config,
+        snapshot.endpoints.whisper,
+    );
+    publish_stt_locked(state, handles, &mutation).await;
+    true
+}
+
+/// Shared by the post-download path: never reuse a config loaded before download.
+pub(crate) async fn rebuild_stt_after_download(state: &AppState) -> AppResult<()> {
+    let snapshot = capture_provider_snapshot(state).await?;
+    publish_stt_snapshot(state, snapshot).await;
+    Ok(())
+}
+
+/// Rebuild AI + STT provider registries (e.g. after LM Studio host/port changes).
+///
+/// Returns the list of available AI provider names after reinitialization.
+#[tauri::command]
+pub async fn reinit_providers(state: tauri::State<'_, AppState>) -> AppResult<Vec<String>> {
+    let snapshot = capture_provider_snapshot(&state).await?;
+    reinit_from_snapshot(&state, snapshot).await
+}
+
+async fn reinit_from_snapshot(
+    state: &AppState,
+    snapshot: ProviderSnapshot,
+) -> AppResult<Vec<String>> {
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+    let publish_stt = snapshot.generation
+        == state
+            .stt_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+    // A full reinit must apply the latest saved AI configuration even when an
+    // STT-only request superseded it. This read does not supersede STT work.
+    let snapshot = capture_provider_snapshot_locked(state, &mutation).await?;
+    let config = snapshot.config;
+    let eps = snapshot.endpoints;
 
     // Rebuild AI providers with current config (includes LM Studio host/port).
     let mut ai_handles = state::init_ai_providers(&config, eps.ollama, eps.lmstudio, eps.omlx);
@@ -169,16 +252,13 @@ pub async fn reinit_providers(state: tauri::State<'_, AppState>) -> AppResult<Ve
         *guard = registry;
     }
 
-    // Rebuild STT provider based on current config (mode + whisper model + remote host/port/key).
-    let stt_handles = state::init_stt_providers_with_config(&state.data_dir, &config, eps.whisper);
-    let state::SttProviderHandles {
-        provider: new_stt_provider,
-        remote: new_remote_stt,
-        local: new_local_stt,
-    } = stt_handles;
-    {
-        let mut guard = state.stt_providers.lock().await;
-        *guard = new_stt_provider;
+    // A stale full snapshot must not undo a newer download rebuild, unpair
+    // (including fail-closed cleanup), or model switch. Only publish its STT
+    // portion when its original revision is still current.
+    if publish_stt {
+        let stt_handles =
+            state::init_stt_providers_with_config(&state.data_dir, &config, eps.whisper);
+        publish_stt_locked(state, stt_handles, &mutation).await;
     }
 
     // Replace the typed handles with the freshly built Arcs so the handles
@@ -189,8 +269,6 @@ pub async fn reinit_providers(state: tauri::State<'_, AppState>) -> AppResult<Ve
     *state.ollama_provider.write().await = new_ollama;
     *state.lmstudio_provider.write().await = new_lmstudio;
     *state.omlx_provider.write().await = new_omlx;
-    *state.remote_stt_provider.write().await = new_remote_stt;
-    *state.local_stt_provider.write().await = new_local_stt;
 
     info!(providers = ?available, "Providers reinitialized");
 
@@ -433,6 +511,211 @@ mod tests {
     use medical_core::error::AppError;
 
     use super::{ProbeSpec, probe_endpoint_reachable_inner, test_models_endpoint};
+
+    #[tokio::test]
+    async fn stt_download_does_not_skip_full_ai_reinitialization() {
+        use crate::commands::{
+            generation::test_helpers::build_test_state_with_recording,
+            settings::save_settings_config, sharing,
+        };
+        use medical_core::{
+            traits::AiProvider,
+            types::settings::{AppConfig, LocalSttEngine},
+        };
+        let _serial = sharing::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let paired_path = sharing::test_app_data_dir()
+            .unwrap()
+            .join("sharing-paired.json");
+        if paired_path.exists() {
+            std::fs::remove_file(paired_path).unwrap();
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "configured-model"}], "models": [{"name": "configured-model"}]
+            })))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let data = tempfile::tempdir().unwrap();
+        let old = AppConfig {
+            ai_provider: "ollama".into(),
+            ..AppConfig::default()
+        };
+        let (mut state, _) = build_test_state_with_recording(old.clone(), "synthetic").await;
+        state.data_dir = data.path().to_owned();
+        assert_eq!(
+            state.ai_providers.lock().await.active().unwrap().name(),
+            "ollama"
+        );
+        let mut config = old;
+        config.ai_provider = "omlx".into();
+        config.omlx_host = "127.0.0.1".into();
+        config.omlx_port = server.address().port();
+        config.ollama_host = "127.0.0.1".into();
+        config.ollama_port = server.address().port();
+        config.lmstudio_host = "127.0.0.1".into();
+        config.lmstudio_port = server.address().port();
+        config.local_stt_engine = LocalSttEngine::Cohere;
+        config.cohere_model = "cohere-transcribe-2.0-nano".into();
+        save_settings_config(&state, &config, None).await.unwrap();
+        // Pause the full command at its snapshot boundary, finish an STT-only
+        // download rebuild, then resume the SAME full-command implementation.
+        let paused_full = super::capture_provider_snapshot(&state).await.unwrap();
+        super::rebuild_stt_after_download(&state).await.unwrap();
+        let current_stt = state.stt_providers.lock().await.clone().unwrap();
+        let available = super::reinit_from_snapshot(&state, paused_full)
+            .await
+            .unwrap();
+        assert!(available.contains(&"omlx".to_string()));
+        assert!(std::sync::Arc::ptr_eq(
+            &current_stt,
+            state.stt_providers.lock().await.as_ref().unwrap()
+        ));
+        let dispatch = state.ai_providers.lock().await.get_active_arc().unwrap();
+        assert_eq!(dispatch.name(), "omlx");
+        assert_eq!(
+            dispatch.available_models().await.unwrap()[0].id,
+            "configured-model"
+        );
+        let omlx = state.omlx_provider.read().await.clone().unwrap();
+        let ollama = state.ollama_provider.read().await.clone().unwrap();
+        let lmstudio = state.lmstudio_provider.read().await.clone().unwrap();
+        assert_eq!(
+            omlx.available_models().await.unwrap()[0].id,
+            "configured-model"
+        );
+        assert_eq!(
+            ollama.available_models().await.unwrap()[0].id,
+            "configured-model"
+        );
+        assert_eq!(
+            lmstudio.available_models().await.unwrap()[0].id,
+            "configured-model"
+        );
+        let typed_dispatch: std::sync::Arc<dyn AiProvider> = omlx;
+        assert!(std::sync::Arc::ptr_eq(&dispatch, &typed_dispatch));
+        assert_eq!(
+            state.stt_providers.lock().await.as_ref().unwrap().name(),
+            "cohere-local"
+        );
+        assert!(state.remote_stt_provider.read().await.is_none());
+        assert!(state.local_stt_provider.read().await.is_none());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn remote_snapshot_cannot_publish_after_unpair_completes() {
+        use crate::commands::{generation::test_helpers::build_test_state_with_recording, sharing};
+        use medical_core::types::settings::{AppConfig, SttMode};
+        let _serial = sharing::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let data = tempfile::tempdir().unwrap();
+        let (mut state, _) = build_test_state_with_recording(
+            AppConfig {
+                stt_mode: SttMode::Remote,
+                ..AppConfig::default()
+            },
+            "synthetic",
+        )
+        .await;
+        state.data_dir = data.path().to_owned();
+        let paired = sharing::PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            label: "fixture".into(),
+            ports: medical_sharing::qr::PairPorts {
+                pairing: 18081,
+                whisper: 18082,
+                ollama: 18083,
+                lmstudio: None,
+                omlx: None,
+                vocab: None,
+            },
+        };
+        let path = sharing::test_app_data_dir()
+            .unwrap()
+            .join("sharing-paired.json");
+        std::fs::write(&path, serde_json::to_vec(&paired).unwrap()).unwrap();
+        medical_security::keychain::set_string_secret(
+            medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT,
+            "synthetic-bearer",
+        )
+        .unwrap();
+        let paused = super::capture_provider_snapshot(&state).await.unwrap();
+        assert_eq!(
+            paused.endpoints.whisper.as_ref().unwrap().bearer.as_deref(),
+            Some("synthetic-bearer")
+        );
+        sharing::pairing::unpair_inner(&state).await.unwrap();
+        assert!(!super::publish_stt_snapshot(&state, paused).await);
+        assert!(state.remote_stt_provider.read().await.is_none());
+        assert_eq!(
+            state.stt_providers.lock().await.as_ref().unwrap().name(),
+            "local"
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_model_a_and_post_download_snapshots_cannot_replace_b() {
+        use crate::commands::{
+            generation::test_helpers::build_test_state_with_recording, models::delete_cohere_model,
+            settings::save_settings_config, sharing,
+        };
+        use medical_core::types::settings::{AppConfig, LocalSttEngine};
+        let _serial = sharing::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let data = tempfile::tempdir().unwrap();
+        let config = AppConfig {
+            local_stt_engine: LocalSttEngine::Cohere,
+            ..AppConfig::default()
+        };
+        let (mut state, _) = build_test_state_with_recording(config.clone(), "synthetic").await;
+        state.data_dir = data.path().to_owned();
+        let a = medical_stt_providers::models::cohere_model_path(data.path(), &config.cohere_model)
+            .unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        let paused_a = super::capture_provider_snapshot(&state).await.unwrap();
+        let save_only_a = super::ProviderSnapshot {
+            config: paused_a.config.clone(),
+            endpoints: crate::commands::sharing::PairedEndpoints {
+                ollama: paused_a.endpoints.ollama.clone(),
+                lmstudio: paused_a.endpoints.lmstudio.clone(),
+                omlx: paused_a.endpoints.omlx.clone(),
+                whisper: paused_a.endpoints.whisper.clone(),
+            },
+            generation: paused_a.generation,
+        };
+        let mut b = config.clone();
+        b.cohere_model = "cohere-transcribe-2.0-nano".into();
+        save_settings_config(&state, &b, None).await.unwrap();
+        // Isolate save invalidation: no later capture/rebuild has advanced the revision.
+        assert!(!super::publish_stt_snapshot(&state, save_only_a).await);
+        super::rebuild_stt_after_download(&state).await.unwrap();
+        let live_b = state.stt_providers.lock().await.clone().unwrap();
+        delete_cohere_model(&state, &config.cohere_model)
+            .await
+            .unwrap();
+        assert!(!a.exists());
+        assert!(!super::publish_stt_snapshot(&state, paused_a).await);
+        assert!(std::sync::Arc::ptr_eq(
+            &live_b,
+            state.stt_providers.lock().await.as_ref().unwrap()
+        ));
+        assert!(state.remote_stt_provider.read().await.is_none());
+        // A delayed post-download request also captures the current B config,
+        // rather than reusing the selection from when its download began.
+        super::rebuild_stt_after_download(&state).await.unwrap();
+        assert_eq!(
+            crate::commands::load_app_config(&state.db, "test")
+                .await
+                .unwrap()
+                .cohere_model,
+            b.cohere_model
+        );
+        assert!(!a.exists());
+    }
 
     fn omlx_spec() -> ProbeSpec {
         ProbeSpec {

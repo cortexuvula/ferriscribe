@@ -27,6 +27,8 @@ const defaults: AppConfig = {
   lmstudio_port: 1234,
   lmstudio_disable_thinking: false,
   stt_mode: 'local',
+  local_stt_engine: 'whisper',
+  cohere_model: 'cohere-transcribe-2.0',
   stt_remote_host: '',
   stt_remote_port: 8080,
   stt_remote_model: 'whisper-1',

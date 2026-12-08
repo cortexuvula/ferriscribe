@@ -429,7 +429,10 @@ pub async fn transcribe_recording_inner(
     // Guard: silent source + repeated-phrase output is a Whisper hallucination.
     // Rejecting here stops us from generating a bogus SOAP from nonsense like
     // "Thank you. Thank you. Thank you. ..." that Whisper emits on silence.
-    if rms < 0.001 && is_repeated_phrase_hallucination(&transcript.text) {
+    if transcript.provider != "cohere-local"
+        && rms < 0.001
+        && is_repeated_phrase_hallucination(&transcript.text)
+    {
         let err_msg = format!(
             "Transcription rejected: the audio was effectively silent (rms={rms:.6}) and the model returned a repeated-phrase hallucination. Check your microphone or audio routing."
         );
@@ -1045,6 +1048,12 @@ async fn retry_empty_first_pass_with_beam_search(
         return Ok(BeamSearchRetryOutcome::NotNeeded);
     }
 
+    if first_pass.provider == "cohere-local" {
+        return Ok(BeamSearchRetryOutcome::StillEmpty {
+            provider: first_pass.provider.clone(),
+            segments: first_pass.segments.len(),
+        });
+    }
     // PHI guardrail: log structural metadata only — never transcript
     // content.
     tracing::warn!(
@@ -1116,7 +1125,11 @@ fn format_transcript_with_speakers(transcript: &medical_core::types::stt::Transc
     let mut result = String::new();
 
     for seg in &transcript.segments {
-        let text = seg.text.trim();
+        let text = if transcript.provider == "cohere-local" {
+            seg.text.as_str()
+        } else {
+            seg.text.trim()
+        };
         if text.is_empty() {
             continue;
         }
@@ -1835,6 +1848,7 @@ mod preflight_tests {
     async fn transcribe_preflight_returns_endpoint_offline_when_stt_unreachable() {
         // 192.0.2.1 is RFC 5737 TEST-NET-1 — guaranteed unrouteable.
         let mut config = AppConfig::default();
+        config.stt_mode = medical_core::types::settings::SttMode::Remote;
         config.stt_remote_host = "192.0.2.1".to_string();
         config.stt_remote_port = 8080;
 
@@ -1908,6 +1922,7 @@ mod preflight_tests {
 
         // Configure an unrouteable STT host — pre-flight will return EndpointOffline.
         let mut config = AppConfig::default();
+        config.stt_mode = medical_core::types::settings::SttMode::Remote;
         config.stt_remote_host = "192.0.2.1".to_string();
         config.stt_remote_port = 8080;
 
@@ -2251,5 +2266,129 @@ mod retry_tests {
             Ok(BeamSearchRetryOutcome::CancelledBeforeRetry)
         ));
         assert_eq!(provider.call_count(), 0, "no STT call once cancelled");
+    }
+}
+
+#[cfg(test)]
+mod cohere_persistence_tests {
+    use super::*;
+    use medical_core::types::TranscriptSegment;
+    use medical_stt_providers::{
+        diarization::SpeakerTurn, merge::merge_words_with_speakers, whisper::WhisperSegment,
+    };
+
+    #[test]
+    fn cohere_repeated_speech_survives_application_cleanup_and_stored_speaker_format() {
+        for (text, tokens) in [
+            ("Dose: 2 × 5 mg.", vec!["Dose:", "2", "5", "mg."]),
+            ("你好，世界。", vec!["你", "好", "世", "界"]),
+            (
+                "I can't I can't I can't",
+                vec!["I", "can't", "I", "can't", "I", "can't"],
+            ),
+        ] {
+            let words = tokens
+                .iter()
+                .enumerate()
+                .map(|(i, word)| WhisperSegment {
+                    text: (*word).into(),
+                    start: i as f64,
+                    end: i as f64 + 1.0,
+                })
+                .collect::<Vec<_>>();
+            let turns = [
+                SpeakerTurn {
+                    speaker_id: 0,
+                    start: 0.0,
+                    end: 2.0,
+                },
+                SpeakerTurn {
+                    speaker_id: 1,
+                    start: 2.0,
+                    end: 10.0,
+                },
+            ];
+            let mut transcript = Transcript {
+                text: text.into(),
+                segments: merge_words_with_speakers(text, &words, &turns).unwrap(),
+                provider: "cohere-local".into(),
+                language: None,
+                duration_seconds: None,
+                metadata: serde_json::Value::Null,
+            };
+            filter_segment_repetitions(&mut transcript);
+            filter_cross_segment_repetitions(&mut transcript);
+            assert_eq!(transcript.text, text);
+            assert_eq!(
+                transcript
+                    .segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<String>(),
+                text
+            );
+            let stored = format_transcript_with_speakers(&transcript);
+            let bodies = stored
+                .split("\n\n")
+                .map(|block| block.split_once('\n').unwrap().1)
+                .collect::<String>();
+            assert_eq!(bodies, text);
+            assert!(stored.contains("[Speaker 2]"));
+            // Exercise the production DB writer: both the attributed text and
+            // structured source spans must survive persistence unchanged.
+            let db = medical_db::Database::open_in_memory().unwrap();
+            let conn = db.conn().unwrap();
+            let recording = medical_core::types::recording::Recording::new(
+                "synthetic.wav",
+                std::path::PathBuf::from("synthetic.wav"),
+            );
+            RecordingsRepo::insert(&conn, &recording).unwrap();
+            RecordingsRepo::persist_producer_update(
+                &conn,
+                &recording.id,
+                &medical_db::recordings::ProducerPersist {
+                    transcript: Some(stored.clone()),
+                    stt_provider: Some(transcript.provider.clone()),
+                    metadata_patch: vec![(
+                        "transcript_segments".into(),
+                        serde_json::to_value(&transcript.segments).unwrap(),
+                    )],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let saved = RecordingsRepo::get_by_id(&conn, &recording.id).unwrap();
+            assert_eq!(saved.transcript.as_deref(), Some(stored.as_str()));
+            let saved_segments: Vec<TranscriptSegment> =
+                serde_json::from_value(saved.metadata["transcript_segments"].clone()).unwrap();
+            assert_eq!(
+                saved_segments
+                    .iter()
+                    .map(|segment| segment.text.as_str())
+                    .collect::<String>(),
+                text
+            );
+        }
+        let text = "I can't I can't I can't";
+        let mut transcript = Transcript {
+            text: text.into(),
+            segments: (0..3)
+                .map(|i| TranscriptSegment {
+                    text: text.into(),
+                    start: i as f64,
+                    end: i as f64 + 1.0,
+                    speaker: None,
+                    confidence: None,
+                })
+                .collect(),
+            provider: "cohere-local".into(),
+            language: None,
+            duration_seconds: None,
+            metadata: serde_json::Value::Null,
+        };
+        filter_segment_repetitions(&mut transcript);
+        filter_cross_segment_repetitions(&mut transcript);
+        assert_eq!(transcript.segments.len(), 3);
+        assert!(transcript.segments.iter().all(|s| s.text == text));
     }
 }
