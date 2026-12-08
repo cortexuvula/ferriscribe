@@ -20,7 +20,7 @@ base64 = "0.23"
 zip = "9"
 quick-xml = "0.42"
 # zip 9.x required: RUSTSEC-2026-0429/<9.0.0 (see docs/security/RUSTSEC-2026-0429-exception.md).
-calamine = "0.38"
+calamine = "0.40"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "tiff"] }
 pdfium-render = "0.9"
 # pdfium runtime download (fetched into the app data dir on first scanned-PDF OCR,
