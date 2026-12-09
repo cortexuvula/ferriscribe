@@ -2222,14 +2222,22 @@ mod lifecycle_tests {
 
         let dir = tempdir().unwrap();
         let mut ports = TestPorts::default();
+        // Free ephemeral loopback port: whisper_supervisor::start() performs a
+        // fail-closed bind check on 127.0.0.1:port (which collides with a
+        // non-listening 0.0.0.0 socket on Linux), while the missing model path
+        // keeps whisper-server unready.
+        let whisper_internal = {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            l.local_addr().unwrap().port()
+        };
         let c = SharingConfig {
             friendly_name: "busy-port-test".into(),
             ollama_proxy_port: ports.listener_port(),
             whisper_proxy_port: ports.listener_port(),
             pairing_port: ports.listener_port(),
-            // Bound but non-listening → whisper stays unready, and no other
-            // test can steal the upstream port and make it accidentally ready.
-            whisper_internal_port: ports.unavailable_port(),
+            whisper_internal_port: whisper_internal,
             lmstudio_internal_port: Some(lmstudio_internal),
             lmstudio_proxy_port: Some(busy_proxy),
             omlx_internal_port: None,
@@ -2240,7 +2248,7 @@ mod lifecycle_tests {
             cohere_server_binary: None,
             cohere_runtime_verifier: None,
             binary_dir: PathBuf::from("/tmp"),
-            whisper_model_path: PathBuf::from("/tmp/model.bin"),
+            whisper_model_path: dir.path().join("missing-model.bin"),
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
         };
@@ -2306,9 +2314,15 @@ mod lifecycle_tests {
         let mut ports = TestPorts::default();
         let whisper_proxy = ports.listener_port();
         let pairing = ports.listener_port();
-        // whisper_internal is reserved but non-listening → probe fails →
-        // the whisper proxy must NOT be bound, and must be omitted from /info.
-        let whisper_internal = ports.unavailable_port();
+        // Free ephemeral loopback port so whisper_supervisor::start()'s
+        // fail-closed bind check passes on Linux while the missing model keeps
+        // whisper unready → proxy must NOT be bound and must be omitted from /info.
+        let whisper_internal = {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            l.local_addr().unwrap().port()
+        };
 
         let dir = tempdir().unwrap();
         let c = SharingConfig {
@@ -2327,7 +2341,7 @@ mod lifecycle_tests {
             cohere_server_binary: None,
             cohere_runtime_verifier: None,
             binary_dir: PathBuf::from("/tmp"),
-            whisper_model_path: PathBuf::from("/tmp/model.bin"),
+            whisper_model_path: dir.path().join("missing-model.bin"),
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
         };
