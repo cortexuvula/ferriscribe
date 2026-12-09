@@ -1161,4 +1161,88 @@ mod offline_tests {
         assert!(msg.contains("oMLX"), "names the provider: {msg}");
         srv.verify().await;
     }
+
+    /// The field-reported oMLX `/v1/models` body (ids, types, and
+    /// alphabetical order exactly as served): the STT model is typed
+    /// `audio_stt` and must not be offered for generation, while the OCR
+    /// model — typed `vlm`, indistinguishable by type from the chat model —
+    /// stays listed so it remains selectable as the OCR / Vision override.
+    #[tokio::test]
+    async fn available_models_excludes_non_chat_types_but_keeps_ocr_vlms() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list",
+                "data": [
+                    { "id": "GLM-OCR-bf16", "object": "model", "created": 1796833422, "owned_by": "omlx", "model_type": "vlm", "max_model_len": 16384 },
+                    { "id": "Qwen4-35B-A3B-oQ4e-mtp", "object": "model", "created": 1796833422, "owned_by": "omlx", "model_type": "vlm", "max_model_len": 131072 },
+                    { "id": "mlx-community--parakeet-tdt-0.6b-v2", "object": "model", "created": 1796833422, "owned_by": "omlx", "model_type": "audio_stt", "max_model_len": 131072 },
+                ]
+            })))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let p = LocalOpenAiProvider::new(
+            &crate::omlx::META,
+            Some(srv.uri().as_str()),
+            false,
+            None,
+            RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            },
+        )
+        .expect("build");
+
+        let models = p.available_models().await.expect("models");
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["GLM-OCR-bf16", "Qwen4-35B-A3B-oQ4e-mtp"],
+            "the audio_stt entry is dropped; the OCR vlm and the chat vlm stay"
+        );
+        srv.verify().await;
+    }
+
+    /// A listing made only of non-chat models is the same "nothing to
+    /// generate with" state as an empty one — an actionable error, not an
+    /// STT model offered as the generation model.
+    #[tokio::test]
+    async fn available_models_errors_when_every_entry_is_non_chat() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list",
+                "data": [
+                    { "id": "mlx-community--parakeet-tdt-0.6b-v2", "model_type": "audio_stt" },
+                    { "id": "nomic-embed-text", "model_type": "embedding" },
+                ]
+            })))
+            .mount(&srv)
+            .await;
+
+        let p = LocalOpenAiProvider::new(
+            &crate::omlx::META,
+            Some(srv.uri().as_str()),
+            false,
+            None,
+            RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            },
+        )
+        .expect("build");
+
+        let err = p.available_models().await.unwrap_err();
+        assert!(err.to_string().contains("no models"), "got: {err}");
+    }
 }

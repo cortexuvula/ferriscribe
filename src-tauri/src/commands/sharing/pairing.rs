@@ -2,6 +2,8 @@
 //! client-side `pair_with_server` / `paired_endpoint` / `unpair` commands.
 
 use medical_core::error::{AppError, AppResult};
+use medical_core::types::is_specialized_model;
+use medical_sharing::orchestrator::ServerDefaults;
 use medical_sharing::qr::{PairPayload, PairPorts, encode};
 use tauri::State;
 
@@ -144,8 +146,11 @@ async fn try_pair_at_base(
 /// If the client's current `ai_provider` doesn't answer through the office
 /// server's proxies (e.g. a fresh install defaults to `"lmstudio"` but the
 /// office runs Ollama only), the pair flow probes each advertised provider
-/// proxy and switches to the first one that answers — pairing succeeds as
-/// long as ANY of Ollama, LM Studio, or oMLX is available.
+/// proxy — the server's own advertised provider first — and switches to the
+/// first one that answers: pairing succeeds as long as ANY of Ollama, LM
+/// Studio, or oMLX is available. The generation model is then validated
+/// against what that provider offers and must be a general-chat model,
+/// preferring the clinical LLM the server advertises.
 #[tauri::command]
 pub async fn pair_with_server(
     state: State<'_, AppState>,
@@ -181,6 +186,7 @@ pub(super) async fn pair_with_server_inner(
     )
     .await?;
     let token = bearer_from_enroll_response(&v)?;
+    let server_defaults = server_defaults_from_enroll_response(&v);
 
     // Serialize metadata/bearer changes, config writes and live publication
     // as one pairing operation, starting before either snapshot source changes.
@@ -205,13 +211,25 @@ pub(super) async fn pair_with_server_inner(
     switch_stt_to_remote_locked(state, eps.whisper.clone(), &mutation).await?;
 
     // ── Phase 5: availability-aware provider + model selection ──
-    let (current_answers, chosen_provider) =
-        select_served_provider(state, &pair_cfg.ai_provider, &ports, &winning_host, &token).await;
+    let (current_answers, chosen_provider) = select_served_provider(
+        state,
+        &pair_cfg.ai_provider,
+        &ports,
+        &winning_host,
+        &token,
+        server_defaults.default_ai_provider.as_deref(),
+    )
+    .await;
     let effective_provider = chosen_provider
         .clone()
         .or_else(|| current_answers.then(|| pair_cfg.ai_provider.clone()));
-    let chosen_model =
-        refresh_model_choice(state, effective_provider.as_deref(), &pair_cfg.ai_model).await;
+    let chosen_model = refresh_model_choice(
+        state,
+        effective_provider.as_deref(),
+        &pair_cfg.ai_model,
+        server_defaults.default_ai_model.as_deref(),
+    )
+    .await;
 
     // ── Phase 6: mirror the bearer into per-service slots + persist AppConfig ──
     persist_pair_settings(
@@ -295,6 +313,15 @@ fn bearer_from_enroll_response(v: &serde_json::Value) -> AppResult<String> {
         .filter(|t| !t.is_empty())
         .map(str::to_string)
         .ok_or_else(|| AppError::Other("server did not return a token".into()))
+}
+
+/// Read the clinical LLM the office server advertised on `/pair/enroll`.
+///
+/// Uses the server's own wire type, so the two sides cannot drift. An older
+/// server's token-only response — or one whose fields don't parse — reads
+/// as "nothing advertised" (`serde(default)`), never as a failed pair.
+fn server_defaults_from_enroll_response(v: &serde_json::Value) -> ServerDefaults {
+    serde_json::from_value(v.clone()).unwrap_or_default()
 }
 
 /// Phase 2b: persist the non-secret connection metadata next to the config.
@@ -431,8 +458,10 @@ async fn switch_stt_to_remote_locked(
 /// CURRENT provider is always probed through the just-established proxies
 /// — if it answers, it is kept (respects an explicit user choice). Only
 /// when it doesn't answer (or isn't advertised at all) are the other
-/// providers probed, switching to the first that answers. If nothing
-/// answers, the current setting stands and pairing still succeeds.
+/// providers probed, switching to the first that answers — the office
+/// server's own provider (`server_default_provider`, advertised on
+/// `/pair/enroll`) first, then the static preference. If nothing answers,
+/// the current setting stands and pairing still succeeds.
 ///
 /// Returns `(current_answers, chosen_switch)`.
 async fn select_served_provider(
@@ -441,6 +470,7 @@ async fn select_served_provider(
     ports: &PairPorts,
     winning_host: &str,
     token: &str,
+    server_default_provider: Option<&str>,
 ) -> (bool, Option<String>) {
     let current_answers = match provider_proxy_port(ports, current) {
         Some(port) => {
@@ -457,10 +487,7 @@ async fn select_served_provider(
         return (true, None);
     }
 
-    for cand in served_providers(ports) {
-        if cand == current {
-            continue; // already probed above and it didn't answer
-        }
+    for cand in switch_candidates(ports, current, server_default_provider) {
         let Some(proxy_port) = provider_proxy_port(ports, cand) else {
             continue;
         };
@@ -480,13 +507,17 @@ async fn select_served_provider(
 /// Phase 5b: best-effort model validation for whichever provider
 /// generation will use after this pair — switched OR kept. A kept provider
 /// can carry a stale model name (e.g. a placeholder saved by an older
-/// build whose model fetch failed); sending it to the server 404s every
-/// generation. Returns the replacement model when the saved one isn't
-/// offered.
+/// build whose model fetch failed, or another server's model); sending it
+/// to the server 404s every generation. A saved OCR / speech model is
+/// offered but cannot generate notes. Returns the replacement model when
+/// the saved one isn't an offered general-chat model (see
+/// [`refreshed_model`]), preferring the clinical LLM the office server
+/// advertised on `/pair/enroll` (`server_default_model`).
 async fn refresh_model_choice(
     state: &AppState,
     effective_provider: Option<&str>,
     saved_model: &str,
+    server_default_model: Option<&str>,
 ) -> Option<String> {
     let provider_id = effective_provider?;
     let arc = {
@@ -497,7 +528,7 @@ async fn refresh_model_choice(
     match provider.available_models().await {
         Ok(models) => {
             let ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
-            refreshed_model(saved_model, &ids)
+            refreshed_model(saved_model, &ids, server_default_model)
         }
         // The error carries the provider name and endpoint URL (no model
         // content) — worth a trace, since it means the model refresh was
@@ -572,11 +603,11 @@ async fn persist_pair_settings(
             cfg.ai_provider = p;
         }
         // Written independently of a provider switch: a kept provider can
-        // still need its stale/placeholder model corrected.
+        // still need its stale/placeholder/specialized model corrected.
         if let Some(m) = model_for_db {
             tracing::info!(
                 from = %cfg.ai_model, to = %m,
-                "pair: saved model not offered by the serving provider; replacing"
+                "pair: saved model is not an offered general-chat model; replacing"
             );
             cfg.ai_model = m;
         }
@@ -688,21 +719,64 @@ async fn probe_provider_proxy(
 }
 
 /// Decide whether the pair flow must replace the saved `ai_model` for the
-/// provider generation will use after pairing (switched OR kept): the model
-/// must actually be offered by that provider. Returns the replacement (first
-/// offered model) when a refresh is needed, else `None`.
+/// provider generation will use after pairing (switched OR kept). The saved
+/// model is kept only when the provider offers it AND it is a general-chat
+/// model; otherwise a replacement is returned, in this order of preference:
+///
+/// 1. the office server's advertised clinical LLM (`server_default`), when
+///    this provider offers it and it is a general-chat model;
+/// 2. the first offered general-chat model — never the alphabetically-first
+///    id, which on a server hosting an OCR model is the OCR model;
+/// 3. the first offered id, when EVERY offered model is specialized (the
+///    client must not keep a name the server doesn't have; Settings warns).
+///
+/// `None` means "keep the saved model".
 ///
 /// The list comes straight from the server (`available_models` errors rather
-/// than synthesizing ids), so any name it contains is real — including a
-/// model that happens to be called "llama3" or "default". Filtering by name
-/// here would shadow such a model and override a user's explicit choice.
-fn refreshed_model(saved: &str, offered: &[String]) -> Option<String> {
-    let first = offered.first()?;
-    if offered.iter().any(|id| id == saved) {
-        None // an explicitly chosen, offered model — respect it
-    } else {
-        Some(first.clone())
+/// than synthesizing ids and already drops models the server types as
+/// non-chat), so any name it contains is real — including a model that
+/// happens to be called "llama3" or "default". Only
+/// [`is_specialized_model`] narrows it: a specialized id cannot be an
+/// explicit choice for note generation.
+fn refreshed_model(
+    saved: &str,
+    offered: &[String],
+    server_default: Option<&str>,
+) -> Option<String> {
+    let is_offered_chat_model =
+        |id: &str| offered.iter().any(|o| o == id) && !is_specialized_model(id);
+    if is_offered_chat_model(saved) {
+        return None; // an explicitly chosen, offered general-chat model — respect it
     }
+    server_default
+        .filter(|d| is_offered_chat_model(d))
+        .or_else(|| {
+            offered
+                .iter()
+                .find(|id| !is_specialized_model(id))
+                .map(String::as_str)
+        })
+        .or_else(|| offered.first().map(String::as_str))
+        .map(str::to_string)
+}
+
+/// Providers to probe when the client's current one doesn't answer, in probe
+/// order. The office server's own provider — the operator's informed
+/// choice — goes first; the rest keep the static [`served_providers`]
+/// preference (Ollama → LM Studio → oMLX). A `preferred` value that is the
+/// current provider (already probed) or that the server doesn't serve is
+/// ignored. Stable sort: non-preferred candidates keep their order.
+fn switch_candidates(
+    ports: &PairPorts,
+    current: &str,
+    preferred: Option<&str>,
+) -> Vec<&'static str> {
+    let mut candidates: Vec<&'static str> = served_providers(ports)
+        .into_iter()
+        .filter(|c| *c != current)
+        .collect();
+    candidates.sort_by_key(|c| Some(*c) != preferred);
+    candidates
 }
 
 /// Returns the saved paired-connection metadata, or `None` if not paired.
@@ -2459,12 +2533,12 @@ mod tests {
         // Regression: a kept provider with a placeholder saved as ai_model
         // 404s every generation after re-pairing.
         assert_eq!(
-            refreshed_model("default", &offered),
+            refreshed_model("default", &offered, None),
             Some("mlx-community--Qwen2.5-0.5B-Instruct-4bit".to_string())
         );
         // A model left over from another server/provider isn't offered.
         assert_eq!(
-            refreshed_model("llama3:8b", &offered),
+            refreshed_model("llama3:8b", &offered, None),
             Some("mlx-community--Qwen2.5-0.5B-Instruct-4bit".to_string())
         );
     }
@@ -2475,7 +2549,7 @@ mod tests {
     #[test]
     fn refreshed_model_respects_offered_model_named_like_old_placeholder() {
         let offered = vec!["llama3".to_string(), "llama3.1:8b".to_string()];
-        assert_eq!(refreshed_model("llama3", &offered), None);
+        assert_eq!(refreshed_model("llama3", &offered, None), None);
     }
 
     #[test]
@@ -2485,7 +2559,7 @@ mod tests {
             "Ornith-1.5-35B-A3B-MLX-4bit".to_string(),
         ];
         assert_eq!(
-            refreshed_model("Ornith-1.5-35B-A3B-MLX-4bit", &offered),
+            refreshed_model("Ornith-1.5-35B-A3B-MLX-4bit", &offered, None),
             None,
             "an explicitly chosen offered model must be respected"
         );
@@ -2495,7 +2569,192 @@ mod tests {
     fn refreshed_model_no_ops_when_nothing_offered() {
         // Defensive: available_models errors on an empty list, so this only
         // guards the pure function's contract.
-        assert_eq!(refreshed_model("anything", &[]), None);
+        assert_eq!(refreshed_model("anything", &[], None), None);
+    }
+
+    /// The oMLX listing from the field report (Room-6 ↔ Mac office server),
+    /// in the server's own alphabetical order: the OCR model sorts first.
+    fn omlx_listing() -> Vec<String> {
+        [
+            "GLM-OCR-bf16",
+            "Qwen4-35B-A3B-oQ4e-mtp",
+            "mlx-community--parakeet-tdt-0.6b-v2",
+        ]
+        .map(str::to_string)
+        .to_vec()
+    }
+
+    /// Field bug: a client whose saved model the office server doesn't offer
+    /// was switched to `offered[0]` — oMLX's OCR model, which answered the
+    /// SOAP prompt with 9 KB of looping SRT timestamps. A replacement has
+    /// to be a general-chat model, even against an older server that
+    /// advertises no default.
+    #[test]
+    fn refreshed_model_never_replaces_with_a_specialized_model() {
+        let offered = omlx_listing();
+        assert_eq!(
+            refreshed_model("qwen3.6:35b-mlx", &offered, None).as_deref(),
+            Some("Qwen4-35B-A3B-oQ4e-mtp"),
+            "first GENERAL-chat model, not the alphabetically-first OCR model"
+        );
+        // The saved model is itself the OCR model. It IS offered, but it
+        // cannot generate notes: replaced, not kept.
+        assert_eq!(
+            refreshed_model("GLM-OCR-bf16", &offered, None).as_deref(),
+            Some("Qwen4-35B-A3B-oQ4e-mtp")
+        );
+        // A speech model is never a generation model either.
+        assert_eq!(
+            refreshed_model("mlx-community--parakeet-tdt-0.6b-v2", &offered, None).as_deref(),
+            Some("Qwen4-35B-A3B-oQ4e-mtp")
+        );
+    }
+
+    /// The office server's configured clinical LLM is the informed choice:
+    /// it beats alphabetical order among the general-chat models. An
+    /// explicit, offered, general-chat choice still beats the default.
+    #[test]
+    fn refreshed_model_prefers_the_servers_advertised_default() {
+        let offered = [
+            "GLM-OCR-bf16",
+            "mlx-community--Qwen2.5-0.5B-Instruct-4bit",
+            "Qwen4-35B-A3B-oQ4e-mtp",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        assert_eq!(
+            refreshed_model("qwen3.6:35b-mlx", &offered, Some("Qwen4-35B-A3B-oQ4e-mtp")).as_deref(),
+            Some("Qwen4-35B-A3B-oQ4e-mtp"),
+            "the server's clinical model beats the alphabetically-first chat model"
+        );
+        assert_eq!(
+            refreshed_model(
+                "mlx-community--Qwen2.5-0.5B-Instruct-4bit",
+                &offered,
+                Some("Qwen4-35B-A3B-oQ4e-mtp")
+            ),
+            None,
+            "an explicitly chosen offered general-chat model is kept"
+        );
+    }
+
+    /// The advertised default is a hint, not an order: a model the effective
+    /// provider doesn't offer (the client stayed on another provider), or
+    /// one that is itself specialized, is ignored.
+    #[test]
+    fn refreshed_model_ignores_an_unusable_server_default() {
+        let offered = omlx_listing();
+        assert_eq!(
+            refreshed_model("missing", &offered, Some("llama3:8b")).as_deref(),
+            Some("Qwen4-35B-A3B-oQ4e-mtp"),
+            "not offered by this provider"
+        );
+        assert_eq!(
+            refreshed_model("missing", &offered, Some("GLM-OCR-bf16")).as_deref(),
+            Some("Qwen4-35B-A3B-oQ4e-mtp"),
+            "specialized itself"
+        );
+        assert_eq!(
+            refreshed_model("missing", &[], Some("Qwen4-35B-A3B-oQ4e-mtp")),
+            None
+        );
+    }
+
+    /// A server hosting ONLY specialized models still yields a model id —
+    /// Settings then warns about it — rather than leaving the client on a
+    /// name the server doesn't have.
+    #[test]
+    fn refreshed_model_falls_back_to_the_first_offered_when_all_are_specialized() {
+        let offered = ["GLM-OCR-bf16", "nomic-embed-text"]
+            .map(str::to_string)
+            .to_vec();
+        assert_eq!(
+            refreshed_model("llama3", &offered, None),
+            Some("GLM-OCR-bf16".to_string())
+        );
+    }
+
+    /// Ollama and LM Studio listings are untyped, so an embedding model is
+    /// offered exactly like a chat model and only its id tells it apart.
+    /// The main embedding families carry no task word (`embed`, `whisper`,
+    /// …), so the classifier knows them by family.
+    #[test]
+    fn refreshed_model_skips_embedding_families_in_an_untyped_listing() {
+        for (embedding, chat) in [
+            ("all-minilm:latest", "llama3:8b"),
+            ("embeddinggemma:300m", "llama3:8b"),
+            ("all-MiniLM-L6-v2", "mistral"),
+            ("bge-m3", "qwen3:8b"),
+            ("intfloat/e5-base-v2", "mistral"),
+            ("thenlper/gte-base", "qwen3:8b"),
+        ] {
+            let offered = [embedding, chat].map(str::to_string).to_vec();
+            assert_eq!(
+                refreshed_model("stale-model", &offered, None).as_deref(),
+                Some(chat),
+                "{embedding} must never be the replacement"
+            );
+        }
+    }
+
+    /// Healing: a client already saved on an embedding model — which the
+    /// server offers, so the old offered-only rule kept it — is moved to a
+    /// chat model on the next pair.
+    #[test]
+    fn refreshed_model_heals_a_saved_embedding_model() {
+        let offered = ["all-minilm:latest", "embeddinggemma:300m", "llama3:8b"]
+            .map(str::to_string)
+            .to_vec();
+        for saved in ["all-minilm:latest", "embeddinggemma:300m"] {
+            assert_eq!(
+                refreshed_model(saved, &offered, None).as_deref(),
+                Some("llama3:8b"),
+                "saved {saved} must be healed"
+            );
+        }
+    }
+
+    /// A host that is itself misconfigured on an embedding model must not
+    /// propagate it: the advertised default is rejected when it is
+    /// specialized, exactly as when it is an OCR model.
+    #[test]
+    fn refreshed_model_rejects_an_advertised_embedding_model_as_default() {
+        for unsafe_default in ["all-minilm:latest", "embeddinggemma:300m"] {
+            let offered = [unsafe_default, "llama3:8b"].map(str::to_string).to_vec();
+            assert_eq!(
+                refreshed_model("stale-model", &offered, Some(unsafe_default)).as_deref(),
+                Some("llama3:8b"),
+                "an advertised embedding model must not be adopted"
+            );
+        }
+    }
+
+    /// When the client's provider isn't served, the office server's own
+    /// provider is the informed candidate: probed ahead of the static
+    /// Ollama → LM Studio → oMLX preference.
+    #[test]
+    fn switch_candidates_try_the_servers_default_provider_first() {
+        let all = ports(Some(1235), Some(8001));
+        assert_eq!(
+            switch_candidates(&all, "ollama", Some("omlx")),
+            vec!["omlx", "lmstudio"]
+        );
+        // No advertised default: the static preference.
+        assert_eq!(
+            switch_candidates(&all, "ollama", None),
+            vec!["lmstudio", "omlx"]
+        );
+        // The default is the current provider (already probed) or is not
+        // served by this server: it must not be probed twice or at all.
+        assert_eq!(
+            switch_candidates(&all, "omlx", Some("omlx")),
+            vec!["ollama", "lmstudio"]
+        );
+        assert_eq!(
+            switch_candidates(&all, "ollama", Some("vllm")),
+            vec!["lmstudio", "omlx"]
+        );
+        assert!(switch_candidates(&ports(None, None), "ollama", Some("omlx")).is_empty());
     }
 
     #[tokio::test]
@@ -2558,18 +2817,36 @@ mod command_tests {
     /// returned server alive for the duration of the test (a dropped
     /// MockServer can unmount its mocks mid-request).
     async fn office_server(models: &[&str]) -> (MockServer, u16) {
+        let entries: Vec<serde_json::Value> = models
+            .iter()
+            .map(|m| serde_json::json!({ "id": m }))
+            .collect();
+        office_server_advertising(serde_json::Value::Array(entries), serde_json::json!({})).await
+    }
+
+    /// Like [`office_server`], but `/v1/models` serves `models` verbatim
+    /// (entries may carry `model_type`) and `/pair/enroll` merges
+    /// `enroll_extra` into its response — how a server advertises the
+    /// clinical LLM it is configured to use (`default_ai_*`).
+    async fn office_server_advertising(
+        models: serde_json::Value,
+        enroll_extra: serde_json::Value,
+    ) -> (MockServer, u16) {
         let srv = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/pair/enroll"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "token": FIXTURE_TOKEN
-            })))
+            .respond_with(move |_: &wiremock::Request| {
+                let mut body = enroll_extra.clone();
+                body["token"] = serde_json::json!(FIXTURE_TOKEN);
+                ResponseTemplate::new(200).set_body_json(body)
+            })
             .mount(&srv)
             .await;
         Mock::given(method("GET"))
             .and(path("/v1/models"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": models.iter().map(|m| serde_json::json!({ "id": m })).collect::<Vec<_>>()
+                "object": "list",
+                "data": models
             })))
             .mount(&srv)
             .await;
@@ -2581,6 +2858,18 @@ mod command_tests {
             .expect("port");
         (srv, port)
     }
+
+    /// The oMLX `/v1/models` body from the field report: ids, types, and
+    /// alphabetical order exactly as the server serves them.
+    fn omlx_fixture() -> serde_json::Value {
+        serde_json::json!([
+            { "id": "GLM-OCR-bf16", "object": "model", "owned_by": "omlx", "model_type": "vlm", "max_model_len": 16384 },
+            { "id": "Qwen4-35B-A3B-oQ4e-mtp", "object": "model", "owned_by": "omlx", "model_type": "vlm", "max_model_len": 131072 },
+            { "id": "mlx-community--parakeet-tdt-0.6b-v2", "object": "model", "owned_by": "omlx", "model_type": "audio_stt", "max_model_len": 131072 },
+        ])
+    }
+
+    const OMLX_CLINICAL_MODEL: &str = "Qwen4-35B-A3B-oQ4e-mtp";
 
     fn ports(pairing: u16, lmstudio: Option<u16>, omlx: Option<u16>) -> PairPorts {
         PairPorts {
@@ -2730,6 +3019,156 @@ mod command_tests {
             cfg.ai_model, "default",
             "an offered model is respected, even one named like the old placeholder"
         );
+    }
+
+    /// Field bug (Room-6 ↔ Mac office server): oMLX lists `GLM-OCR-bf16`
+    /// first, so pairing replaced a saved model the server doesn't offer
+    /// with the OCR model — which answered the SOAP prompt with looping SRT
+    /// timestamps. Against an older server that advertises no default, the
+    /// replacement is the first GENERAL-chat model.
+    #[tokio::test]
+    async fn pair_never_replaces_a_stale_saved_model_with_the_ocr_model() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (_server, srv_port) =
+            office_server_advertising(omlx_fixture(), serde_json::json!({})).await;
+        let state = client_state(srv_port, "omlx", "qwen3.6:35b-mlx").await;
+
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-6".into(),
+        )
+        .await
+        .expect("pair succeeds");
+
+        assert_eq!(
+            load_cfg(&state).await.ai_model,
+            OMLX_CLINICAL_MODEL,
+            "a general-chat model, not the alphabetically-first OCR model"
+        );
+    }
+
+    /// The client adopts the clinical LLM the office server advertises — not
+    /// merely the first general-chat model in alphabetical order.
+    #[tokio::test]
+    async fn pair_adopts_the_servers_advertised_clinical_model() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (_server, srv_port) = office_server_advertising(
+            serde_json::json!([
+                { "id": "GLM-OCR-bf16", "model_type": "vlm" },
+                { "id": "mlx-community--Qwen2.5-0.5B-Instruct-4bit", "model_type": "llm" },
+                { "id": OMLX_CLINICAL_MODEL, "model_type": "vlm" },
+            ]),
+            serde_json::json!({
+                "default_ai_provider": "omlx",
+                "default_ai_model": OMLX_CLINICAL_MODEL,
+            }),
+        )
+        .await;
+        let state = client_state(srv_port, "omlx", "qwen3.6:35b-mlx").await;
+
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-6".into(),
+        )
+        .await
+        .expect("pair succeeds");
+
+        assert_eq!(
+            load_cfg(&state).await.ai_model,
+            OMLX_CLINICAL_MODEL,
+            "the server's configured clinical LLM, not the alphabetically-first chat model"
+        );
+    }
+
+    /// A saved generation model that is the OCR model is replaced even
+    /// though the server offers it — "offered" alone must not keep an OCR
+    /// model selected for note generation.
+    #[tokio::test]
+    async fn pair_replaces_a_saved_ocr_model_the_server_does_offer() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (_server, srv_port) =
+            office_server_advertising(omlx_fixture(), serde_json::json!({})).await;
+        let state = client_state(srv_port, "omlx", "GLM-OCR-bf16").await;
+
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-6".into(),
+        )
+        .await
+        .expect("pair succeeds");
+
+        assert_eq!(
+            load_cfg(&state).await.ai_model,
+            OMLX_CLINICAL_MODEL,
+            "an offered OCR model is still replaced"
+        );
+    }
+
+    /// When the client's provider isn't served, the office server's own
+    /// provider is tried first. Both optional proxies answer here, so only
+    /// the advertised default explains picking oMLX over the static
+    /// Ollama → LM Studio → oMLX preference.
+    #[tokio::test]
+    async fn pair_prefers_the_servers_advertised_provider_when_switching() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (_omlx, omlx_port) = office_server_advertising(
+            omlx_fixture(),
+            serde_json::json!({
+                "default_ai_provider": "omlx",
+                "default_ai_model": OMLX_CLINICAL_MODEL,
+            }),
+        )
+        .await;
+        // Stands in for the office LM Studio proxy: it answers its probe too.
+        let lmstudio = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "id": "lm-chat" }]
+            })))
+            .mount(&lmstudio)
+            .await;
+        let lm_port = lmstudio
+            .uri()
+            .parse::<reqwest::Url>()
+            .expect("url")
+            .port()
+            .expect("port");
+        let state = client_state(omlx_port, "ollama", "llama3:8b").await;
+
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(omlx_port, Some(lm_port), Some(omlx_port)),
+            "123456".into(),
+            "Room-6".into(),
+        )
+        .await
+        .expect("pair succeeds");
+
+        let cfg = load_cfg(&state).await;
+        assert_eq!(
+            cfg.ai_provider, "omlx",
+            "the server's advertised provider beats the static preference"
+        );
+        assert_eq!(cfg.ai_model, OMLX_CLINICAL_MODEL);
     }
 
     /// The bearer write lands in the installed string-secret mock, never

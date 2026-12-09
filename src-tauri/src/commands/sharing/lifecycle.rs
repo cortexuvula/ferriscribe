@@ -342,6 +342,21 @@ pub(crate) fn sharing_stt_changed(
         }
 }
 
+/// The config a failed transactional settings change rolls back to: the
+/// running service's start-time config, with the clinical-LLM defaults it
+/// advertises RIGHT NOW.
+///
+/// The advertised defaults are live — every settings save moves them
+/// ([`refresh_sharing_defaults`]) while `service.config()` keeps the
+/// start-time copy — so a rollback reseeded from the bare config would
+/// advertise the model the host had BEFORE its last change.
+async fn rollback_sharing_config(state: &AppState) -> Option<SharingConfig> {
+    let service = state.sharing.read().await.clone()?;
+    let mut config = service.config().clone();
+    config.defaults = service.default_ai().await;
+    Some(config)
+}
+
 /// Prebuild before committing settings. Start consumes that exact prepared
 /// configuration; any startup/save failure restores the previous service.
 pub(crate) async fn save_settings_with_sharing(
@@ -353,12 +368,7 @@ pub(crate) async fn save_settings_with_sharing(
     let _lifecycle = state.sharing_lifecycle.lock().await;
     let mutation = Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
     let previous = crate::commands::load_app_config(&state.db, "sharing settings").await?;
-    let current = state
-        .sharing
-        .read()
-        .await
-        .as_ref()
-        .map(|service| service.config().clone());
+    let current = rollback_sharing_config(state).await;
     let Some(current) = current.filter(|_| sharing_stt_changed(&previous, proposed)) else {
         return crate::commands::settings::save_settings_config_locked(
             state,
@@ -527,7 +537,35 @@ async fn build_sharing_config(
         whisper_model_path: model_path,
         whisper_internal_api_key: hex::encode(whisper_api),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        defaults: advertised_defaults(settings),
     })
+}
+
+/// The clinical LLM this office server advertises on `/pair/enroll`: its own
+/// configured provider and model. An empty value is omitted rather than
+/// advertised as an empty id.
+pub(crate) fn advertised_defaults(
+    settings: &medical_core::types::settings::AppConfig,
+) -> medical_sharing::orchestrator::ServerDefaults {
+    let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    medical_sharing::orchestrator::ServerDefaults {
+        default_ai_provider: non_empty(&settings.ai_provider),
+        default_ai_model: non_empty(&settings.ai_model),
+    }
+}
+
+/// Keep a running office server's `/pair/enroll` advertisement in step with
+/// the settings that were just saved: a server that stays up while its
+/// operator changes provider or model must advertise the new choice to the
+/// next client that pairs (no Stop + Start). No-op while sharing is off.
+pub(crate) async fn refresh_sharing_defaults(
+    state: &AppState,
+    settings: &medical_core::types::settings::AppConfig,
+) {
+    let running = state.sharing.read().await.clone();
+    if let Some(service) = running {
+        service.set_default_ai(advertised_defaults(settings)).await;
+    }
 }
 
 async fn prepare_sharing_stt(
@@ -957,6 +995,226 @@ int main(int argc, char **argv) {
             .await
             .unwrap();
         assert_eq!(saved.local_stt_engine, LocalSttEngine::Whisper);
+    }
+
+    /// The `/pair/enroll` advertisement is the host's OWN clinical LLM —
+    /// the operator's informed choice, which a freshly paired client adopts
+    /// instead of the alphabetically-first model id.
+    #[test]
+    fn advertised_defaults_are_the_hosts_own_provider_and_model() {
+        use medical_sharing::orchestrator::ServerDefaults;
+        let mut settings = AppConfig::default();
+        settings.ai_provider = "omlx".into();
+        settings.ai_model = "Qwen4-35B-A3B-oQ4e-mtp".into();
+        assert_eq!(
+            super::advertised_defaults(&settings),
+            ServerDefaults {
+                default_ai_provider: Some("omlx".into()),
+                default_ai_model: Some("Qwen4-35B-A3B-oQ4e-mtp".into()),
+            }
+        );
+        // An unset value is omitted, never advertised as an empty id.
+        settings.ai_provider.clear();
+        settings.ai_model.clear();
+        assert_eq!(
+            super::advertised_defaults(&settings),
+            ServerDefaults::default()
+        );
+    }
+
+    /// Source pin (same idiom as the marker test below, for a builder a unit
+    /// test can't call — it needs the real keychain DB key): the sharing
+    /// config built at Start, and at every transactional restart, carries
+    /// the host's advertised defaults.
+    #[test]
+    fn build_sharing_config_seeds_the_hosts_advertised_defaults() {
+        let code: String = include_str!("lifecycle.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let builder = code
+            .split("async fn build_sharing_config(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("build_sharing_config must exist");
+        assert!(
+            builder.contains("defaults: advertised_defaults(settings)"),
+            "the sharing config must advertise the host's own provider/model"
+        );
+    }
+
+    /// A server that keeps running while its operator changes provider or
+    /// model must advertise the new choice to the next client that pairs —
+    /// no Stop + Start. Rides the settings save every save path commits
+    /// through.
+    #[tokio::test]
+    async fn saving_settings_refreshes_the_running_servers_advertised_defaults() {
+        use medical_sharing::orchestrator::ServerDefaults;
+        use medical_sharing::{SharingConfig, SharingService};
+        let (state, _) = build_test_state_with_recording(AppConfig::default(), "synthetic").await;
+        let dir = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(
+            SharingService::new(SharingConfig {
+                token_store_path: dir.path().join("tokens.db"),
+                token_store_key: [7; 32],
+                defaults: ServerDefaults {
+                    default_ai_provider: Some("omlx".into()),
+                    default_ai_model: Some("GLM-OCR-bf16".into()),
+                },
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        *state.sharing.write().await = Some(service.clone());
+
+        let mut proposed = AppConfig::default();
+        proposed.ai_provider = "omlx".into();
+        proposed.ai_model = "Qwen4-35B-A3B-oQ4e-mtp".into();
+        crate::commands::settings::save_settings_config(&state, &proposed, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            service.default_ai().await,
+            super::advertised_defaults(&proposed),
+            "the next client must be offered the model the operator just saved"
+        );
+        assert_eq!(
+            service.config().defaults.default_ai_model.as_deref(),
+            Some("GLM-OCR-bf16"),
+            "the immutable start-time config is untouched; only the live advertisement moves"
+        );
+    }
+
+    /// A failed transactional STT switch rolls the office server back to the
+    /// config it was STARTED with — which must not resurrect the clinical
+    /// LLM it advertised back then. The advertised defaults move with every
+    /// settings save while sharing runs, so after a live `chat-A` →
+    /// `chat-B` change the rolled-back service has to keep advertising
+    /// `chat-B`, whichever step failed: the proposed service's start, its
+    /// readiness probe, or the settings commit.
+    #[tokio::test]
+    async fn failed_stt_switch_rolls_back_to_the_live_advertised_model() {
+        use medical_core::error::AppError;
+        use medical_sharing::orchestrator::ServerDefaults;
+        use medical_sharing::{SharingConfig, SharingService};
+        use std::sync::Arc;
+        let advertised = |model: &str| ServerDefaults {
+            default_ai_provider: Some("omlx".into()),
+            default_ai_model: Some(model.into()),
+        };
+        for failure in ["start", "readiness", "save"] {
+            let (state, _) =
+                build_test_state_with_recording(AppConfig::default(), "synthetic").await;
+            let dir = tempfile::tempdir().unwrap();
+            let running = Arc::new(
+                SharingService::new(SharingConfig {
+                    token_store_path: dir.path().join("tokens.db"),
+                    token_store_key: [7; 32],
+                    defaults: advertised("chat-A"),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            // The host moved to chat-B while sharing was running.
+            running.set_default_ai(advertised("chat-B")).await;
+            *state.sharing.write().await = Some(running);
+
+            // The snapshot `save_settings_with_sharing` takes for the
+            // rollback, and the transaction it drives. The proposed STT
+            // change advertises the proposed settings.
+            let rollback = super::rollback_sharing_config(&state)
+                .await
+                .expect("a running service has a rollback config");
+            let mut prepared = rollback.clone();
+            prepared.defaults = advertised("chat-C");
+
+            let live = Arc::new(tokio::sync::Mutex::new(None::<Arc<SharingService>>));
+            let start_live = Arc::clone(&live);
+            let stop_live = Arc::clone(&live);
+            let result = super::apply_prepared_sharing_change(
+                rollback,
+                prepared,
+                move |config| {
+                    let live = Arc::clone(&start_live);
+                    Box::pin(async move {
+                        let proposed = config.defaults == advertised("chat-C");
+                        if proposed && failure == "start" {
+                            return Err(AppError::Config("synthetic start failure".into()));
+                        }
+                        let service = Arc::new(SharingService::new(config).unwrap());
+                        *live.lock().await = Some(service);
+                        if proposed && failure == "readiness" {
+                            return Err(AppError::Config(
+                                "synthetic readiness failure after start".into(),
+                            ));
+                        }
+                        Ok(())
+                    })
+                },
+                move || {
+                    let live = Arc::clone(&stop_live);
+                    Box::pin(async move {
+                        *live.lock().await = None;
+                        Ok(())
+                    })
+                },
+                move || {
+                    Box::pin(async move {
+                        if failure == "save" {
+                            return Err(AppError::Config("synthetic save failure".into()));
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .await;
+            assert!(result.is_err(), "{failure}: the transaction must fail");
+
+            let restored = live
+                .lock()
+                .await
+                .clone()
+                .expect("rolled back to a running service");
+            assert_eq!(
+                restored.default_ai().await,
+                advertised("chat-B"),
+                "{failure}: the rolled-back server must keep advertising the host's latest model"
+            );
+        }
+    }
+
+    /// Source pin (the marker-test idiom): `save_settings_with_sharing`
+    /// can't run in a unit test — it builds the config from the real
+    /// keychain DB key — so pin that its rollback snapshot is the
+    /// live-defaults one, never a bare clone of the start-time config.
+    #[test]
+    fn transactional_settings_save_rolls_back_to_the_live_defaults_snapshot() {
+        let code: String = include_str!("lifecycle.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let save = code
+            .split("pub(crate) async fn save_settings_with_sharing(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("save_settings_with_sharing must exist");
+        assert!(
+            save.contains("rollback_sharing_config(state).await"),
+            "the rollback snapshot must come from rollback_sharing_config"
+        );
+        assert!(
+            !save.contains("service.config().clone()"),
+            "a bare config clone carries the stale start-time defaults"
+        );
     }
 
     /// The 2026-10-13 field bug: the window-close handler and the

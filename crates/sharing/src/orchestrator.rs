@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::SharingError;
@@ -22,6 +22,26 @@ use crate::pairing::PairingState;
 use crate::token_store::TokenStore;
 use crate::upstream::{UpstreamKind, UpstreamTarget, probe_ready, probe_with_backoff};
 use crate::whisper_supervisor::WhisperSupervisor;
+
+/// The clinical LLM an office server is itself configured to use, advertised
+/// on `/pair/enroll` so a freshly paired client adopts it instead of taking
+/// the alphabetically-first model the server offers — which, on a server
+/// hosting an OCR model, is the OCR model.
+///
+/// Optional on the wire in both directions: a server with nothing configured
+/// omits the fields, and a client reading an older server's token-only
+/// response reads them as "not advertised" instead of failing the pair.
+/// Older clients ignore the unknown keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerDefaults {
+    /// Provider id the server generates with (`"ollama"` / `"lmstudio"` /
+    /// `"omlx"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ai_provider: Option<String>,
+    /// Model id the server generates with, on that provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ai_model: Option<String>,
+}
 
 /// Top-level configuration for the sharing subsystem.
 ///
@@ -74,6 +94,10 @@ pub struct SharingConfig {
     pub whisper_internal_api_key: String,
     /// Crate version string, broadcast in mDNS TXT records and `/info` responses.
     pub version: String,
+    /// The server's own clinical LLM, seeded from the host's AppConfig and
+    /// advertised on `/pair/enroll`. Replaced at runtime through
+    /// [`SharingService::set_default_ai`] when the host's settings change.
+    pub defaults: ServerDefaults,
 }
 
 impl std::fmt::Debug for SharingConfig {
@@ -95,6 +119,7 @@ impl std::fmt::Debug for SharingConfig {
             .field("whisper_model_path", &self.whisper_model_path)
             .field("whisper_internal_api_key", &"<redacted>")
             .field("version", &self.version)
+            .field("defaults", &self.defaults)
             .finish()
     }
 }
@@ -120,6 +145,7 @@ impl Default for SharingConfig {
             whisper_model_path: PathBuf::new(),
             whisper_internal_api_key: String::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            defaults: ServerDefaults::default(),
         }
     }
 }
@@ -207,6 +233,10 @@ pub struct SharingService {
     /// Live snapshot served by `GET :11436/info`. Behind `Arc` so it can be
     /// cloned into the spawned pairing task (Tailscale discovery path).
     info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
+    /// Live `/pair/enroll` advertisement: the host's clinical LLM. Behind an
+    /// `Arc` like `info`, so the pairing task serves a refreshed value
+    /// without a restart.
+    defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
     /// Watch channel: a new `ReadinessState` is sent whenever the ready set
     /// changes. The Tauri layer forwards changes to a frontend event.
     readiness_tx: tokio::sync::watch::Sender<ReadinessState>,
@@ -386,6 +416,7 @@ impl SharingService {
             tailscale: None,
         };
         let (readiness_tx, _rx) = tokio::sync::watch::channel(readiness.clone());
+        let defaults = Arc::new(tokio::sync::RwLock::new(config.defaults.clone()));
         Ok(Self {
             config,
             store,
@@ -402,6 +433,7 @@ impl SharingService {
             starting: Mutex::new(false),
             readiness: tokio::sync::RwLock::new(readiness),
             info: Arc::new(tokio::sync::RwLock::new(info)),
+            defaults,
             readiness_tx,
             pairing_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -424,6 +456,20 @@ impl SharingService {
     /// Borrow the active config.
     pub fn config(&self) -> &SharingConfig {
         &self.config
+    }
+
+    /// The clinical-LLM defaults currently advertised on `/pair/enroll`.
+    pub async fn default_ai(&self) -> ServerDefaults {
+        self.defaults.read().await.clone()
+    }
+
+    /// Replace the clinical-LLM defaults advertised on `/pair/enroll`.
+    ///
+    /// The host's settings-save hook calls this, so a server that keeps
+    /// running while its operator changes provider or model advertises the
+    /// new choice to the next client that pairs — no Stop + Start needed.
+    pub async fn set_default_ai(&self, defaults: ServerDefaults) {
+        *self.defaults.write().await = defaults;
     }
 
     /// Subscribe to readiness changes. A new `ReadinessState` is sent whenever
@@ -660,6 +706,7 @@ impl SharingService {
             self.pairing.clone(),
             self.store.clone(),
             self.info.clone(),
+            self.defaults.clone(),
             pairing_alive,
         )
         .await
@@ -1147,10 +1194,19 @@ pub struct InfoSnapshot {
     pub tailscale: Option<String>,
 }
 
-pub(crate) fn build_pairing_router(
+/// Build the pairing HTTP service's router: `/pair/enroll`, the loopback-only
+/// `/pair/clients` + `/pair/revoke/{id}` admin routes, the public `/info`
+/// snapshot, and the bearer-gated `/ports`.
+///
+/// `defaults` is the live [`ServerDefaults`] cell read by `/pair/enroll`, so
+/// a [`SharingService::set_default_ai`] on the running service is served to
+/// the next enrolling client. Public for the crate's end-to-end test, which
+/// serves the production router on an ephemeral loopback port.
+pub fn build_pairing_router(
     pairing: Arc<PairingState>,
     store: Arc<TokenStore>,
     info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
+    defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
 ) -> axum::Router {
     use axum::{
         Json, Router,
@@ -1165,6 +1221,7 @@ pub(crate) fn build_pairing_router(
         pairing: Arc<PairingState>,
         store: Arc<TokenStore>,
         info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
+        defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
         failures: Arc<std::sync::Mutex<medical_security::rate_limiter::RateLimiter>>,
         validators: Arc<tokio::sync::Semaphore>,
     }
@@ -1174,9 +1231,13 @@ pub(crate) fn build_pairing_router(
         code: String,
         label: String,
     }
+    /// The token plus the server's advertised clinical LLM (omitted when the
+    /// server has none configured — see [`ServerDefaults`]).
     #[derive(Serialize)]
     struct EnrollResp {
         token: String,
+        #[serde(flatten)]
+        defaults: ServerDefaults,
     }
 
     async fn enroll(
@@ -1188,7 +1249,8 @@ pub(crate) fn build_pairing_router(
             .enroll(&req.code, &req.label)
             .await
             .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?;
-        Ok(Json(EnrollResp { token }))
+        let defaults = st.defaults.read().await.clone();
+        Ok(Json(EnrollResp { token, defaults }))
     }
 
     #[derive(Serialize)]
@@ -1294,6 +1356,7 @@ pub(crate) fn build_pairing_router(
         pairing,
         store,
         info,
+        defaults,
         failures: Arc::new(std::sync::Mutex::new(
             medical_security::rate_limiter::RateLimiter::new(30),
         )),
@@ -1314,11 +1377,12 @@ async fn spawn_pairing_service(
     pairing: Arc<PairingState>,
     store: Arc<TokenStore>,
     info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
+    defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
     alive: Arc<std::sync::atomic::AtomicBool>,
 ) -> crate::Result<tokio::task::JoinHandle<()>> {
     use std::net::SocketAddr;
 
-    let app = build_pairing_router(pairing, store, info);
+    let app = build_pairing_router(pairing, store, info, defaults);
     #[cfg(test)]
     let reserved = reserved?;
     #[cfg(not(test))]
@@ -1403,6 +1467,7 @@ mod pairing_router_tests {
             pairing.clone(),
             store.clone(),
             std::sync::Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
         );
 
         let req = Request::builder()
@@ -1428,6 +1493,7 @@ mod pairing_router_tests {
             pairing,
             store.clone(),
             std::sync::Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
         );
 
         let req = Request::builder()
@@ -1452,6 +1518,7 @@ mod pairing_router_tests {
             pairing.clone(),
             store.clone(),
             std::sync::Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
         );
 
         let req = Request::builder()
@@ -1470,6 +1537,116 @@ mod pairing_router_tests {
         assert_eq!(rows[0].label, "phone-1");
     }
 
+    fn omlx_defaults() -> ServerDefaults {
+        ServerDefaults {
+            default_ai_provider: Some("omlx".into()),
+            default_ai_model: Some("Qwen4-35B-A3B-oQ4e-mtp".into()),
+        }
+    }
+
+    /// A router with nothing advertised — the pre-defaults server shape.
+    fn sample_defaults() -> Arc<tokio::sync::RwLock<ServerDefaults>> {
+        Arc::new(tokio::sync::RwLock::new(ServerDefaults::default()))
+    }
+
+    async fn post_enroll(app: &axum::Router, pairing: &PairingState) -> serde_json::Value {
+        let code = pairing.issue_code().await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/enroll")
+            .header("content-type", "application/json")
+            .body(json_body(
+                &serde_json::json!({ "code": code, "label": "room-6" }),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// `/pair/enroll` advertises the office server's own clinical LLM so a
+    /// freshly paired client adopts it instead of the alphabetically-first
+    /// model id (on a server hosting an OCR model, that first id is the OCR
+    /// model). The router reads a live cell: a host that changes provider
+    /// or model while sharing keeps running advertises the new choice to
+    /// the next client with no restart.
+    #[tokio::test]
+    async fn enroll_advertises_the_default_ai_and_follows_refreshes() {
+        let (_dir, store, pairing) = fresh_store_and_pairing();
+        let defaults = Arc::new(tokio::sync::RwLock::new(omlx_defaults()));
+        let app = build_pairing_router(
+            pairing.clone(),
+            store,
+            Arc::new(tokio::sync::RwLock::new(sample_info())),
+            defaults.clone(),
+        );
+
+        let body = post_enroll(&app, &pairing).await;
+        assert!(body["token"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(body["default_ai_provider"], "omlx");
+        assert_eq!(body["default_ai_model"], "Qwen4-35B-A3B-oQ4e-mtp");
+
+        *defaults.write().await = ServerDefaults {
+            default_ai_provider: Some("ollama".into()),
+            default_ai_model: Some("llama3".into()),
+        };
+        let body = post_enroll(&app, &pairing).await;
+        assert_eq!(body["default_ai_provider"], "ollama");
+        assert_eq!(body["default_ai_model"], "llama3");
+    }
+
+    /// A server with nothing configured omits the fields entirely, so the
+    /// response stays the token-only shape older clients were built against
+    /// (and those clients ignore unknown keys anyway).
+    #[tokio::test]
+    async fn enroll_omits_unset_defaults() {
+        let (_dir, store, pairing) = fresh_store_and_pairing();
+        let app = build_pairing_router(
+            pairing.clone(),
+            store,
+            Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
+        );
+
+        let body = post_enroll(&app, &pairing).await;
+        let keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["token"], "token only: {body}");
+    }
+
+    /// A new client reading an OLDER server's token-only response sees
+    /// "nothing advertised" instead of a failed pair.
+    #[test]
+    fn server_defaults_default_when_an_older_server_omits_them() {
+        let defaults: ServerDefaults = serde_json::from_str(r#"{"token":"abc"}"#).unwrap();
+        assert_eq!(defaults, ServerDefaults::default());
+        let json = serde_json::to_value(ServerDefaults::default()).unwrap();
+        assert!(json.as_object().unwrap().is_empty());
+    }
+
+    /// `SharingService::new` seeds the advertisement from its config (the
+    /// Tauri layer builds that config from the host's AppConfig).
+    #[tokio::test]
+    async fn service_seeds_default_ai_from_config_and_replaces_it_on_set() {
+        let dir = tempdir().unwrap();
+        let config = SharingConfig {
+            token_store_path: dir.path().join("tokens.db"),
+            token_store_key: [7u8; 32],
+            defaults: omlx_defaults(),
+            ..Default::default()
+        };
+        let svc = SharingService::new(config).unwrap();
+        assert_eq!(svc.default_ai().await, omlx_defaults());
+
+        svc.set_default_ai(ServerDefaults::default()).await;
+        assert_eq!(svc.default_ai().await, ServerDefaults::default());
+    }
+
     #[tokio::test]
     async fn list_clients_from_loopback_returns_paired_clients() {
         let (_dir, store, pairing) = fresh_store_and_pairing();
@@ -1479,6 +1656,7 @@ mod pairing_router_tests {
             pairing,
             store,
             std::sync::Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
         );
 
         let req = Request::builder()
@@ -1506,6 +1684,7 @@ mod pairing_router_tests {
             pairing,
             store,
             std::sync::Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
         );
 
         let req = Request::builder()
@@ -1529,6 +1708,7 @@ mod pairing_router_tests {
             pairing,
             store.clone(),
             std::sync::Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
         );
 
         let req = Request::builder()
@@ -1553,6 +1733,7 @@ mod pairing_router_tests {
             pairing,
             store.clone(),
             std::sync::Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
         );
 
         let req = Request::builder()
@@ -1574,6 +1755,7 @@ mod pairing_router_tests {
             pairing,
             store,
             std::sync::Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
         );
 
         let req = Request::builder()
@@ -1601,6 +1783,7 @@ mod pairing_router_tests {
                 pairing,
                 store.clone(),
                 Arc::new(tokio::sync::RwLock::new(sample_info())),
+                sample_defaults(),
             );
             for n in 0..32 {
                 let mut request = Request::builder().uri("/ports");
@@ -1655,7 +1838,7 @@ mod pairing_router_tests {
         let code = pairing.issue_code().await;
         let token = pairing.enroll(&code, "synthetic").await.unwrap();
         let info = Arc::new(tokio::sync::RwLock::new(sample_info()));
-        let app = build_pairing_router(pairing, store.clone(), info.clone());
+        let app = build_pairing_router(pairing, store.clone(), info.clone(), sample_defaults());
         for bearer in [None, Some("unknown")] {
             let mut request = Request::builder().uri("/ports");
             if let Some(bearer) = bearer {
@@ -1713,6 +1896,7 @@ mod pairing_router_tests {
             pairing,
             store,
             std::sync::Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
         );
 
         let req = Request::builder()
@@ -1740,6 +1924,7 @@ mod pairing_router_tests {
             pairing,
             store,
             std::sync::Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
         );
 
         let req = Request::builder()
@@ -1780,6 +1965,7 @@ mod lifecycle_tests {
             whisper_model_path: PathBuf::from("/tmp/model.bin"),
             whisper_internal_api_key: api_key.to_string(),
             version: "9.9.9".into(),
+            defaults: ServerDefaults::default(),
         }
     }
 
@@ -2251,6 +2437,7 @@ mod lifecycle_tests {
             whisper_model_path: dir.path().join("missing-model.bin"),
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
+            defaults: ServerDefaults::default(),
         };
         let mut svc = SharingService::new(c).unwrap();
         ports.install(&mut svc);
@@ -2344,6 +2531,7 @@ mod lifecycle_tests {
             whisper_model_path: dir.path().join("missing-model.bin"),
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
+            defaults: ServerDefaults::default(),
         };
         let mut svc = SharingService::new(c).unwrap();
         ports.install(&mut svc);
@@ -2441,6 +2629,7 @@ mod lifecycle_tests {
             whisper_model_path: PathBuf::from("/tmp/model.bin"),
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
+            defaults: ServerDefaults::default(),
         };
         let mut svc = SharingService::new(c).unwrap();
         ports.install(&mut svc);

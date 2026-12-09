@@ -31,6 +31,65 @@ pub struct ModelInfo {
 /// rename.
 pub const REASONING_EFFORT_DISABLE: &str = "none";
 
+/// Id tokens that mark a model as built for a specialized task — OCR,
+/// embeddings, reranking, speech-to-text / TTS, safety classification —
+/// rather than chat generation. The trailing group names embedding-only
+/// families whose ids carry no task word (`minilm`, `embeddinggemma`, `bge`,
+/// `e5`, `gte`; `mxbai-embed` and `snowflake-arctic-embed` already carry
+/// `embed`) — untyped listings offer them next to the chat models.
+///
+/// Mirrored by `SPECIALIZED_MODEL_TOKENS` in
+/// `src/lib/utils/modelOverrides.ts` (a test pins the two lists together):
+/// the pair flow and Settings → Models must agree on which ids can generate
+/// clinical notes.
+pub const SPECIALIZED_MODEL_TOKENS: [&str; 20] = [
+    "ocr",
+    "embed",
+    "embedding",
+    "rerank",
+    "reranker",
+    "whisper",
+    "parakeet",
+    "tts",
+    "stt",
+    "asr",
+    "transcribe",
+    "diarize",
+    "vad",
+    "guard",
+    "moderation",
+    "minilm",
+    "embeddinggemma",
+    "bge",
+    "e5",
+    "gte",
+];
+
+/// Whether `id` names a specialized (non-generation) model: one of
+/// [`SPECIALIZED_MODEL_TOKENS`] appears as a whole id token, i.e. separated
+/// from its neighbours by a non-alphanumeric character (`-`, `_`, `.`, `:`,
+/// `/`). Case-insensitive.
+///
+/// Token boundaries matter: a token merely contained in a longer word does
+/// not match, so ordinary chat model ids are never flagged. A model a
+/// server explicitly types as non-chat is already excluded upstream by
+/// `OpenAiCompatibleClient::list_models`; this catches the models the type
+/// cannot — an OCR model an inference server reports as a plain `vlm`.
+///
+/// Tokenization order is part of the contract with the TypeScript mirror
+/// (`isSpecializedModelId`): split on non-ASCII-alphanumeric characters
+/// FIRST, fold ASCII case AFTER. Every Unicode letter is a separator here;
+/// the mirror must not lowercase before splitting, because JS folds some
+/// Unicode letters (U+212A `K`) into ASCII and would join tokens this side
+/// keeps apart. A shared parity table pins both.
+pub fn is_specialized_model(id: &str) -> bool {
+    id.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| {
+        SPECIALIZED_MODEL_TOKENS
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(token))
+    })
+}
+
 /// A request to generate a chat completion.
 ///
 /// Passed to [`AiProvider::complete`](crate::traits::AiProvider::complete)
@@ -351,6 +410,135 @@ mod tests {
         assert_eq!(json["reasoning_effort"], "none");
         let back: CompletionRequest = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back.reasoning_effort.as_deref(), Some("none"));
+    }
+
+    /// The pair flow and Settings → Models must agree on which ids are
+    /// generation models, so the token list has one source of truth per
+    /// language and this pin keeps the two from drifting.
+    #[test]
+    fn specialized_tokens_mirror_the_frontend_helper() {
+        let ts = include_str!("../../../../src/lib/utils/modelOverrides.ts");
+        let list = ts
+            .split("SPECIALIZED_MODEL_TOKENS = [")
+            .nth(1)
+            .and_then(|rest| rest.split("];").next())
+            .expect("TS token list");
+        let ts_tokens: Vec<&str> = list
+            .split(',')
+            .map(|t| t.trim().trim_matches(|c| c == '\'' || c == '"'))
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert_eq!(ts_tokens, SPECIALIZED_MODEL_TOKENS);
+    }
+
+    /// Field-reported shape: oMLX serves its OCR model and its STT model
+    /// alongside the clinical chat model, typed `vlm` / `audio_stt` / `vlm`
+    /// — only the id tells the OCR model apart from the chat model.
+    #[test]
+    fn specialized_model_ids_are_flagged_on_token_boundaries() {
+        for id in [
+            "GLM-OCR-bf16",
+            "mlx-community--parakeet-tdt-0.6b-v2",
+            "mlx-community/nomic-embed-text-v1.5",
+            "text-embedding-3-small",
+            "bge-reranker-v2-m3",
+            "whisper-large-v3-turbo",
+            "Kokoro_TTS",
+            "faster_stt",
+            "some_asr_model",
+            "cohere-transcribe-2.0",
+            "speaker-diarize",
+            "silero-vad",
+            "Llama-Prompt-Guard-2-86M",
+            "omlx-moderation",
+        ] {
+            assert!(is_specialized_model(id), "{id} must be flagged");
+        }
+    }
+
+    /// A chat model is never flagged: the tokens must sit on id-token
+    /// boundaries, so ordinary names — and words that merely contain a
+    /// token as a substring — stay general-chat models.
+    #[test]
+    fn chat_model_ids_are_not_flagged() {
+        for id in [
+            "",
+            "default",
+            "llama3",
+            "llama3:8b",
+            "qwen3:8b",
+            "Qwen4-35B-A3B-oQ4e-mtp",
+            "mlx-community--Qwen2.5-0.5B-Instruct-4bit",
+            "gpt-oss:20b",
+            "mistral",
+            "mistral-nemo",
+            "mistral-small-3.1-24b-instruct-2503",
+            "claude",
+            "medgemma",
+            "gemma-4-E2B-it-qat-4bit",
+            "Falcon-H1-Micro",
+            "xocrx-8b",
+            "asrdf",
+            "Translator",
+        ] {
+            assert!(!is_specialized_model(id), "{id} is a chat model");
+        }
+    }
+
+    /// Untyped listings (Ollama, LM Studio) offer embedding models next to
+    /// the chat models with nothing but the id to tell them apart, and the
+    /// main embedding families carry none of the task tokens. A family
+    /// token must still sit on a token boundary: `medgemma` and
+    /// `gemma-4-E2B-it-qat-4bit` are chat models.
+    #[test]
+    fn embedding_only_families_are_flagged() {
+        for id in [
+            "all-minilm:latest",
+            "all-MiniLM-L6-v2",
+            "embeddinggemma:300m",
+            "EmbeddingGemma-300m",
+            "mxbai-embed-large-v1",
+            "snowflake-arctic-embed-l",
+            "bge-small-en-v1.5",
+            "bge-base-en-v1.5",
+            "bge-large-en-v1.5",
+            "bge-m3",
+            "e5-small",
+            "intfloat/e5-base-v2",
+            "e5-large",
+            "thenlper/gte-small",
+            "gte-base",
+            "gte-large",
+        ] {
+            assert!(is_specialized_model(id), "{id} must be flagged");
+        }
+    }
+
+    /// One table, two languages. The vectors live in the vitest suite, which
+    /// asserts the TypeScript mirror against them; this test asserts the
+    /// Rust classifier against the very same rows. It pins the
+    /// tokenization ORDER as well as the tokens: JS folds U+212A (`K`,
+    /// KELVIN SIGN) to ASCII `k` when lowercased, so a TypeScript side that
+    /// lowercased BEFORE the ASCII split read `KOCR` as one unbroken token
+    /// while Rust — which splits first — saw `ocr`.
+    #[test]
+    fn specialized_model_ids_match_the_shared_parity_table() {
+        let ts = include_str!("../../../../src/lib/components/settings/Models.test.ts");
+        let table = ts
+            .split("SPECIALIZED_ID_PARITY_VECTORS")
+            .nth(1)
+            .and_then(|rest| rest.split("String.raw`").nth(1))
+            .and_then(|rest| rest.split('`').next())
+            .expect("parity table literal");
+        let vectors: Vec<(String, bool)> =
+            serde_json::from_str(table).expect("parity table is JSON");
+        assert!(
+            vectors.iter().any(|(id, _)| id.contains('\u{212A}')),
+            "the table must keep the Unicode rows that motivated it"
+        );
+        for (id, expected) in vectors {
+            assert_eq!(is_specialized_model(&id), expected, "{id:?}");
+        }
     }
 
     #[test]

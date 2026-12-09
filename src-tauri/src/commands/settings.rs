@@ -276,6 +276,10 @@ pub(crate) async fn save_settings_config_locked(
     .await
     .map_err(super::join_err)??;
 
+    // This machine may be the office server: keep the clinical LLM it
+    // advertises to pairing clients in step with the settings just saved.
+    super::sharing::lifecycle::refresh_sharing_defaults(state, config).await;
+
     Ok(())
 }
 

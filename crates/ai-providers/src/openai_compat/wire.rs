@@ -173,6 +173,40 @@ pub(super) struct ApiModelEntry {
     pub id: String,
     #[serde(default)]
     pub owned_by: Option<String>,
+    /// How the server classifies the model (oMLX: `"llm"`, `"vlm"`,
+    /// `"audio_stt"`, …). Ollama and LM Studio omit it, so it is optional —
+    /// an untyped entry is treated as a chat model.
+    #[serde(default)]
+    pub model_type: Option<String>,
+}
+
+/// Model types that describe anything but a chat model — speech, embeddings,
+/// reranking, images. Matched case-insensitively.
+const NON_CHAT_MODEL_TYPES: [&str; 11] = [
+    "audio_stt",
+    "stt",
+    "asr",
+    "tts",
+    "audio",
+    "embedding",
+    "embeddings",
+    "rerank",
+    "reranker",
+    "image",
+    "diffusion",
+];
+
+/// Whether a `/models` entry can be used for chat generation: `false` only
+/// for an explicitly non-chat `model_type`. `llm`, `vlm`, `chat`, `text`, and
+/// an absent type all pass — a vision model may well be the clinical model
+/// (and an OCR model typed `vlm` must stay listed for the OCR override), so
+/// the type is only trusted when it rules generation out.
+pub(super) fn is_chat_model_type(model_type: Option<&str>) -> bool {
+    !model_type.is_some_and(|t| {
+        NON_CHAT_MODEL_TYPES
+            .iter()
+            .any(|non_chat| non_chat.eq_ignore_ascii_case(t.trim()))
+    })
 }
 
 #[cfg(test)]
@@ -295,6 +329,49 @@ mod tests {
         assert_eq!(resp.data.len(), 2);
         assert_eq!(resp.data[0].owned_by.as_deref(), Some("meta"));
         assert_eq!(resp.data[1].owned_by, None); // #[serde(default)]
+    }
+
+    /// oMLX types every entry (`model_type`); Ollama and LM Studio omit the
+    /// field. It must stay optional so the untyped listings still parse.
+    #[test]
+    fn deserialize_models_list_carries_optional_model_type() {
+        let json = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "GLM-OCR-bf16", "object": "model", "owned_by": "omlx", "model_type": "vlm", "max_model_len": 16384 },
+                { "id": "mlx-community--parakeet-tdt-0.6b-v2", "model_type": "audio_stt" },
+                { "id": "llama3:8b", "owned_by": "meta" }
+            ]
+        });
+        let resp: ModelsListResponse = serde_json::from_value(json).expect("must deserialize");
+        assert_eq!(resp.data[0].model_type.as_deref(), Some("vlm"));
+        assert_eq!(resp.data[1].model_type.as_deref(), Some("audio_stt"));
+        assert_eq!(resp.data[2].model_type, None, "untyped listings must parse");
+    }
+
+    #[test]
+    fn chat_model_types_keep_chat_vision_and_untyped_entries() {
+        for kept in [None, Some("llm"), Some("VLM"), Some("chat"), Some("Text")] {
+            assert!(is_chat_model_type(kept), "{kept:?} must be kept");
+        }
+        for dropped in [
+            "audio_stt",
+            "STT",
+            "asr",
+            "TTS",
+            "audio",
+            "embedding",
+            "Embeddings",
+            "rerank",
+            "reranker",
+            "image",
+            "diffusion",
+        ] {
+            assert!(
+                !is_chat_model_type(Some(dropped)),
+                "{dropped} must be dropped"
+            );
+        }
     }
 
     #[test]

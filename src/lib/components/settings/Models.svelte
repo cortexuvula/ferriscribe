@@ -9,7 +9,11 @@
   import ProviderServerSection from './ProviderServerSection.svelte';
   import ModelOverrideSelect from './ModelOverrideSelect.svelte';
   import Callout from './Callout.svelte';
-  import { staleFeatureModelFields } from '../../utils/modelOverrides';
+  import {
+    isSpecializedModelId,
+    pickDefaultGenerationModel,
+    staleFeatureModelFields,
+  } from '../../utils/modelOverrides';
 
   const providerNames: Record<string, string> = { lmstudio: 'LM Studio', ollama: 'Ollama', omlx: 'oMLX' };
   const providerOrder = $derived([
@@ -21,6 +25,9 @@
     settings.state.translation_model ? `Translation: ${settings.state.translation_model}` : '',
     settings.state.temperature !== 0.2 ? `Temperature: ${settings.state.temperature.toFixed(1)}` : '',
   ].filter(Boolean).join(' · ') || 'Generation defaults');
+  /** The selected generation model is an OCR / speech / embedding model —
+   *  it cannot reliably write clinical notes. */
+  const generationModelIsSpecialized = $derived(isSpecializedModelId(settings.state.ai_model));
 
   /** Child sections own validation / connection state. Keep their existing
    * errors visible without changing those contracts or duplicating them.
@@ -55,6 +62,10 @@
    *  the most recent fetch may render its list (same discipline as the
    *  recordings store's load/search). */
   let modelFetchToken = 0;
+  /** True from a provider switch's entry to its exit. The refresh button is
+   *  disabled meanwhile: a refresh takes a newer fetch token, and the token
+   *  a switch claims at entry has to stay the newest until it finishes. */
+  let switchInFlight = $state(false);
 
   /** Which provider server sections are expanded. Only the ACTIVE
    *  provider's section auto-opens; the others stay collapsed (all three
@@ -66,8 +77,7 @@
     openSections = { lmstudio: provider === 'lmstudio', ollama: provider === 'ollama', omlx: provider === 'omlx' };
   });
 
-  async function fetchModelsForProvider(provider: string) {
-    const token = ++modelFetchToken;
+  async function fetchModelsForProvider(provider: string, token = ++modelFetchToken) {
     modelsLoading = true;
     modelsError = '';
     try {
@@ -93,6 +103,9 @@
       modelMemory[settings.state.ai_provider] = settings.state.ai_model;
     }
     isPaired = await isPairedWithServer().catch(() => false);
+    // A provider switch already in flight owns the fetch token and loads
+    // its own list; a mount-time fetch started now would supersede it.
+    if (switchInFlight) return;
     try {
       await fetchModelsForProvider(settings.state.ai_provider);
     } catch (e) {
@@ -102,26 +115,33 @@
 
   async function handleAiProviderChange(e: Event) {
     const newProvider = (e.target as HTMLSelectElement).value;
+    // A switch owns the fetch token from the moment the user makes it —
+    // before any await. The serialized settings saves resolve in order, but
+    // the provider-activation IPC does not: a switch that claimed its token
+    // only after those awaits could resume late, hold the NEWEST token, and
+    // overwrite the model — and clear the overrides — of a provider the
+    // user had already left. Every continuation below re-checks it.
+    const token = ++modelFetchToken;
+    const superseded = () => token !== modelFetchToken;
+    switchInFlight = true;
     const oldProvider = settings.state.ai_provider;
     if (oldProvider && settings.state.ai_model) {
       modelMemory[oldProvider] = settings.state.ai_model;
     }
     try {
     await settings.updateField('ai_provider', newProvider);
+    if (superseded()) return;
     await setActiveProvider(newProvider);
-    // Fence the whole post-fetch chain on the request token: fetch already
-    // discards superseded results, but the WRITES below used to run anyway —
-    // a slow stale chain resolving after a newer switch saw `models = []`
-    // and cleared ai_model/ocr_model that the newer chain had just set,
-    // breaking every subsequent generation while the dropdown looked fine.
-    const token = ++modelFetchToken;
-    const models = await fetchModelsForProvider(newProvider);
-    if (token !== modelFetchToken) return; // superseded mid-flight
+    if (superseded()) return;
+    const models = await fetchModelsForProvider(newProvider, token);
+    if (superseded()) return; // superseded mid-flight
     const remembered = modelMemory[newProvider];
-    if (remembered && models.some((m) => m.id === remembered)) {
+    if (remembered && !isSpecializedModelId(remembered) && models.some((m) => m.id === remembered)) {
       await settings.updateField('ai_model', remembered);
     } else if (models.length > 0) {
-      await settings.updateField('ai_model', models[0].id);
+      // Never the alphabetically-first id: an OCR / speech / embedding model
+      // can sort first and cannot write clinical notes.
+      await settings.updateField('ai_model', pickDefaultGenerationModel(models));
     } else {
       // No models on the new provider: leaving the OLD provider's model id
       // in place would send a foreign model name to every generation
@@ -129,13 +149,33 @@
       // tells the user why the dropdown is empty.
       await settings.updateField('ai_model', '');
     }
+    if (superseded()) return;
     // Per-feature overrides (OCR, translation) from the old provider's list
     // aren't offered by the new one and would silently 404 at request time.
+    // Re-checked before EACH clear: this list was computed for this
+    // switch's provider, and a later switch may already have moved to one
+    // that offers the override.
     for (const field of staleFeatureModelFields(models, settings.state)) {
+      if (superseded()) return;
       await settings.updateField(field, null);
     }
     } catch (err) {
-      if (!settings.saveError) modelsError = formatError(err);
+      // A superseded switch's failure (e.g. its save was rolled back) is
+      // not the user's to see: the provider they moved to is what matters.
+      if (!superseded() && !settings.saveError) modelsError = formatError(err);
+    } finally {
+      // The CURRENT switch owns the pane's loading state from the moment it
+      // claimed the fetch token: that claim invalidated whatever fetch was
+      // in flight, whose own cleanup now refuses to clear `modelsLoading`.
+      // So every exit of the current switch releases both flags — including
+      // a failed save or activation BEFORE its own fetch starts, which would
+      // otherwise strand the Model select and the Refresh button on
+      // "Loading models…" with the failure hidden behind the spinner.
+      // A superseded switch leaves both to the switch that superseded it.
+      if (token === modelFetchToken) {
+        switchInFlight = false;
+        modelsLoading = false;
+      }
     }
   }
 
@@ -196,12 +236,21 @@
       <button
         class="btn-refresh"
         onclick={() => fetchModelsForProvider(settings.state.ai_provider)}
-        disabled={modelsLoading}
+        disabled={modelsLoading || switchInFlight}
         title="Refresh model list"
       >
         {modelsLoading ? '…' : '↻'}
       </button>
     </div>
+    {#if generationModelIsSpecialized}
+      <Callout kind="warning">
+        <p class="generation-model-warning">
+          <strong>{settings.state.ai_model}</strong> is an OCR / specialized model, not a general
+          chat model — it cannot reliably write clinical notes. Choose a general chat model above.
+          To use it for document extraction, select it under Model options → OCR / Vision Model.
+        </p>
+      </Callout>
+    {/if}
     {#if modelsError && !modelsLoading}
       <Callout kind="warning">
         <p class="model-list-error-message">{modelsError}</p>
@@ -465,6 +514,10 @@
   }
 
   .model-list-error-message {
+    margin: 0;
+  }
+
+  .generation-model-warning {
     margin: 0;
   }
 

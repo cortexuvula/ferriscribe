@@ -184,3 +184,72 @@ async fn pair_and_proxy_round_trip() {
         .unwrap();
     assert_eq!(resp.status(), 401, "revoked bearer must be rejected");
 }
+
+/// End-to-end over real TCP: `/pair/enroll` hands a freshly paired client
+/// the office server's own clinical LLM next to the bearer, so the client
+/// adopts it instead of the alphabetically-first model id — which, on a
+/// server hosting an OCR model (oMLX lists `GLM-OCR-bf16` first), is the
+/// OCR model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enroll_response_carries_the_servers_default_ai() {
+    use medical_sharing::orchestrator::{InfoSnapshot, ServerDefaults, build_pairing_router};
+    use medical_sharing::pairing::PairingState;
+    use medical_sharing::token_store::TokenStore;
+    use std::net::SocketAddr;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(TokenStore::open(tmp.path().join("tokens.db"), &[0u8; 32]).unwrap());
+    let pairing = Arc::new(PairingState::new(store.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = build_pairing_router(
+        pairing.clone(),
+        store,
+        Arc::new(tokio::sync::RwLock::new(InfoSnapshot {
+            host: "office".into(),
+            version: "9.9.9".into(),
+            ports: Default::default(),
+            tailscale: None,
+        })),
+        Arc::new(tokio::sync::RwLock::new(ServerDefaults {
+            default_ai_provider: Some("omlx".into()),
+            default_ai_model: Some("Qwen4-35B-A3B-oQ4e-mtp".into()),
+        })),
+    );
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // The advertised model rides only the code-protected enroll response —
+    // never the public, unauthenticated /info snapshot.
+    let info: serde_json::Value = client
+        .get(format!("{base}/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(info.get("default_ai_model").is_none());
+
+    let code = pairing.issue_code().await;
+    let resp = client
+        .post(format!("{base}/pair/enroll"))
+        .json(&serde_json::json!({ "code": code, "label": "room-6" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["token"].as_str().is_some_and(|t| !t.is_empty()));
+    assert_eq!(body["default_ai_provider"], "omlx");
+    assert_eq!(body["default_ai_model"], "Qwen4-35B-A3B-oQ4e-mtp");
+}

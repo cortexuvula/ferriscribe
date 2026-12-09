@@ -19,7 +19,9 @@ use crate::sse::parse_sse_response;
 
 use super::client::OpenAiCompatibleClient;
 use super::think::{ThinkStripStream, strip_leading_think_block};
-use super::wire::{ApiTool, ApiToolDef, ChatResponse, ModelsListResponse, StreamOptions};
+use super::wire::{
+    ApiTool, ApiToolDef, ChatResponse, ModelsListResponse, StreamOptions, is_chat_model_type,
+};
 
 /// Hard ceiling for a single streamed generation. Long enough for a
 /// reasoning model to think + write; the meaningful limit is the
@@ -31,6 +33,11 @@ impl OpenAiCompatibleClient {
     ///
     /// Calls `GET {base_url}/models` and extracts the `id` field from each
     /// entry in the `data` array. The returned list is sorted alphabetically.
+    ///
+    /// Entries the server explicitly types as non-chat models (speech,
+    /// embeddings, reranking, image — see `is_chat_model_type`) are left
+    /// out: they cannot generate text, and listing them made them
+    /// candidates for the generation model.
     ///
     /// # Errors
     ///
@@ -53,7 +60,12 @@ impl OpenAiCompatibleClient {
             .await
             .map_err(|e| AppError::ai_provider_with_source(e.to_string(), e))?;
 
-        let mut ids: Vec<String> = resp.data.into_iter().map(|m| m.id).collect();
+        let mut ids: Vec<String> = resp
+            .data
+            .into_iter()
+            .filter(|m| is_chat_model_type(m.model_type.as_deref()))
+            .map(|m| m.id)
+            .collect();
         ids.sort();
         Ok(ids)
     }
@@ -570,5 +582,61 @@ mod tests {
                 && u.decode_tokens_per_second == Some(99.34)
         ));
         assert!(matches!(chunks[1], Ok(StreamChunk::Done)));
+    }
+
+    /// Field-reported oMLX listing: the OCR model, the clinical chat model,
+    /// and an STT model sit side by side. A server that TYPES an entry as
+    /// non-chat (speech, embeddings, reranking, image, …) is obeyed and the
+    /// entry is dropped; `vlm` / `llm` / untyped entries stay, because the
+    /// OCR model is typed `vlm` exactly like the chat model and must remain
+    /// selectable as the OCR / Vision override.
+    #[tokio::test]
+    async fn list_models_drops_entries_typed_as_non_chat_models() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list",
+                "data": [
+                    { "id": "GLM-OCR-bf16", "object": "model", "owned_by": "omlx", "model_type": "vlm", "max_model_len": 16384 },
+                    { "id": "Qwen4-35B-A3B-oQ4e-mtp", "object": "model", "owned_by": "omlx", "model_type": "vlm", "max_model_len": 131072 },
+                    { "id": "mlx-community--parakeet-tdt-0.6b-v2", "object": "model", "owned_by": "omlx", "model_type": "audio_stt", "max_model_len": 131072 },
+                    { "id": "nomic-embed-text", "model_type": "embedding" },
+                    { "id": "bge-reranker-v2-m3", "model_type": "Reranker" },
+                    { "id": "Kokoro-82M", "model_type": "tts" },
+                    { "id": "sdxl", "model_type": "image" },
+                    { "id": "flux", "model_type": "diffusion" },
+                    { "id": "silero", "model_type": "audio" },
+                    { "id": "x-asr", "model_type": "ASR" },
+                    { "id": "x-stt", "model_type": "stt" },
+                    { "id": "llama3:8b", "owned_by": "meta" },
+                    { "id": "qwen3", "model_type": "llm" },
+                    { "id": "gemma", "model_type": "chat" },
+                    { "id": "tiny", "model_type": "text" },
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = OpenAiCompatibleClient::new(
+            build_test_client(),
+            format!("{}/v1", server.uri()),
+            fast_policy(0),
+        );
+        let ids = client.list_models().await.expect("list models");
+        assert_eq!(
+            ids,
+            [
+                "GLM-OCR-bf16",
+                "Qwen4-35B-A3B-oQ4e-mtp",
+                "gemma",
+                "llama3:8b",
+                "qwen3",
+                "tiny",
+            ]
+        );
     }
 }
