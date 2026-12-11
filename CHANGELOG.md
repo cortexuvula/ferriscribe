@@ -9,6 +9,46 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.89.2] — 2026-12-11 — Light/dark theme overhaul, System mode, and WCAG AA contrast
+
+Adds System (OS-following) theme support with native Tauri window chrome sync,
+eliminates startup theme flash, fixes illegible light/dark surfaces across
+modals, editor, and Settings, and upgrades core design tokens to WCAG AA.
+
+### Added
+- **System theme mode (`Theme::System`):** Follows OS `prefers-color-scheme`
+  live with automatic cleanup, unified Rust/frontend defaults, and an accessible
+  3-option segmented card theme picker (`System` / `Light` / `Dark`) with
+  miniature preview swatches in Settings → General.
+- **Native window chrome & pre-paint hydration:** Syncs `set_theme` and
+  `set_background_color` on startup and settings save, starts the main window
+  hidden until theme is applied, and loads a CSP-safe `/theme-init.js` script
+  to prevent startup FOUC and fix recovery/fatal-error boot screens.
+- **Static theme & contrast guardrails (`themeAudit.test.ts`):** Verifies the
+  full `app.css` WCAG 2.1 contrast matrix, symmetric light/dark tokens,
+  Rust/TS default parity, and zero undefined CSS custom properties across `src/`.
+
+### Fixed
+- **Broken dark/light modals & surfaces:** Replaced undefined `--bg` in
+  `EndpointOfflineDialog` and `ExportDialog`, scoped isolated light/dark
+  palettes in `RsvpReader`, themed Training Corpus diff lines/chips/error
+  banners, fixed `LetterAudiences` Delete button hover contrast, migrated
+  semantic & accent filled buttons to `--*-solid` + `--text-inverse`, and
+  made `RichEditor` dark-mode Find & Replace highlights legible.
+- **WCAG AA & 1.4.11 contrast across both themes:** Retuned `--text-muted`,
+  dark `--text-secondary`, `--border-input`, `--scrollbar-thumb`, and
+  `<select>` chevrons; added `--success-text` and `--*-bg` tokens; added
+  `color-scheme: light/dark`, `select option` styling, `accent-color`, global
+  `:focus-visible`, range-slider reset, `prefers-reduced-motion`, and
+  `@media print` overrides; swept all 43 undefined CSS variable references.
+- **Clinical workflow & polish fixes:** Made `Waveform` repaint live on theme
+  change (with `dpr`-scaled hairline), fixed `RichEditor` spellcheck squiggle
+  to red (`--danger`) plus heading/blockquote/selection styling, fixed
+  light-mode spinner tracks, switched `TranscriptView` skipped-diarization rail
+  to amber (`--warning`), fixed 11 `<select>` chevron padding overrides,
+  framed `PairingQr` in a locked white quiet zone, and hardened `Sidebar`'s
+  theme toggle and active indicators.
+
 ## [0.89.1] — 2026-12-11 — Trash permanent-deletion pipeline hardening
 
 Hardens permanent deletion of recordings from Trash end-to-end across Windows
