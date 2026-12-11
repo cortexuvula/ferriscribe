@@ -75,6 +75,7 @@ describe('Stage13 T2 — meaningful Trash text/actions clear 4.5:1 on actual tok
     [trashPanelCss, '.trash-explain', 'retention explanation'],
     [trashPanelCss, '.trash-count', 'toolbar count'],
     [trashPanelCss, '.match-line', 'filtered match/total line'],
+    [trashPanelCss, '.trash-status', 'visible purge/restore status banner'],
     [trashPanelCss, '.state-msg', 'empty/error state copy'],
     [trashPanelCss, '.btn-retry', 'Retry action label'],
     [trashRowCss, '.btn-restore', 'row Restore action label'],

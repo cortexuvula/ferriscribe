@@ -2214,6 +2214,121 @@ mod audio_roundtrip_tests {
         };
         super::post_scope_probe::assert_decrypt_panics_in_child(&blob);
     }
+
+    /// #6-HIGH-4: `POST /v1/content/sync` accepts `purged: Vec<PurgedRef>`
+    /// from clients and tombstones matching live rows on the server so
+    /// offline-deleted-then-purged client recordings propagate cleanly.
+    #[tokio::test]
+    async fn content_sync_push_applies_client_purged_refs() {
+        let app = super::test_app().await;
+        let rec_id = uuid::Uuid::new_v4();
+        let rec = medical_core::types::recording::Recording::new(
+            "client-purged.wav",
+            std::path::PathBuf::from("/tmp/client-purged.wav"),
+        );
+        let mut rec = rec;
+        rec.id = rec_id;
+        rec.updated_at = Some(
+            chrono::DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        );
+        {
+            let conn = app.db.conn().expect("conn");
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert");
+        }
+
+        let (status, body) = super::req(
+            &app,
+            "POST",
+            "/v1/content/sync",
+            Some(&app.token),
+            Some(serde_json::json!({
+                "recordings": [],
+                "purged": [{
+                    "id": rec_id.to_string(),
+                    "purged_at": "2026-06-01T12:00:00+00:00"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "body: {body}");
+
+        let conn = app.db.conn().expect("conn");
+        assert!(
+            medical_db::recordings::RecordingsRepo::get_by_id_active(&conn, &rec_id).is_err(),
+            "server copy must be tombstoned by client purge ref"
+        );
+        let deleted_at: Option<String> = conn
+            .query_row(
+                "SELECT deleted_at FROM recordings WHERE id = ?1",
+                [rec_id.to_string()],
+                |r| r.get(0),
+            )
+            .expect("row exists as tombstone");
+        assert!(deleted_at.is_some(), "server row tombstoned");
+    }
+
+    /// #6-LOW-11: `GET /v1/content/audio/{id}` rejects trashed recordings
+    /// (404) and returns 503 while `ArtifactAccess::Mutation` is held so audio
+    /// reads never race with `shred_and_unlink`.
+    #[tokio::test]
+    async fn content_audio_get_rejects_trashed_and_respects_artifact_guard() {
+        let app = super::test_app().await;
+        let rec_dir = app.state.data_dir.join("recordings");
+        std::fs::create_dir_all(&rec_dir).expect("recordings dir");
+        let audio = rec_dir.join("served.wav");
+        std::fs::write(&audio, b"RIFF plaintext audio").expect("write audio");
+
+        let rec = medical_core::types::recording::Recording::new("served.wav", audio);
+        let rec_id = rec.id;
+        {
+            let conn = app.db.conn().expect("conn");
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert");
+        }
+
+        // 1. Holding exclusive Mutation guard returns 503 Service Unavailable.
+        {
+            let _guard = medical_db::ownership::try_acquire_artifact_guard(
+                &app.state.data_dir,
+                medical_db::ownership::ArtifactAccess::Mutation,
+            )
+            .expect("mutation guard");
+            let (status, _) = super::req(
+                &app,
+                "GET",
+                &format!("/v1/content/audio/{rec_id}"),
+                Some(&app.token),
+                None,
+            )
+            .await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "busy artifact guard must return 503"
+            );
+        }
+
+        // 2. Soft-deleted (trashed) recording returns 404 Not Found.
+        {
+            let conn = app.db.conn().expect("conn");
+            medical_db::recordings::RecordingsRepo::soft_delete(&conn, &rec_id)
+                .expect("soft delete");
+        }
+        let (status, _) = super::req(
+            &app,
+            "GET",
+            &format!("/v1/content/audio/{rec_id}"),
+            Some(&app.token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::NOT_FOUND,
+            "trashed recording must return 404 on audio GET"
+        );
+    }
 }
 
 /// Child-process leg of

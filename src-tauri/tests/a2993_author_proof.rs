@@ -16,6 +16,8 @@ mod corpus_export;
 mod edit_coordinator;
 #[path = "../src/job_stages.rs"]
 mod job_stages;
+#[path = "../src/phi_safe_log.rs"]
+mod phi_safe_log;
 #[path = "../src/screen_capture.rs"]
 mod screen_capture;
 #[path = "../src/sharing_vocab_api/mod.rs"]

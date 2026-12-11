@@ -48,8 +48,8 @@ pub use generations::{Generation, GenerationInsert, GenerationsRepo};
 pub mod user_dictionary;
 pub use condition_chips::ConditionChipsRepo;
 pub use content_sync::{
-    ContentSyncRepo, FieldRevision, MergeConflict, MergeResult, SyncCursor, SyncFieldValue,
-    SyncRecording,
+    ContentSyncRepo, FieldRevision, MergeConflict, MergeResult, PurgedRef, SyncCursor,
+    SyncFieldValue, SyncRecording,
 };
 pub use user_dictionary::UserDictionaryRepo;
 
@@ -123,7 +123,49 @@ pub enum DbError {
 /// Convenience result type for database operations.
 pub type DbResult<T> = Result<T, DbError>;
 
+/// PHI-safe classification of a [`rusqlite::Error`] (variant + SQLite primary
+/// error code only — never engine message strings, SQL fragments, filenames,
+/// or row values).
+pub fn sqlite_error_category(e: &rusqlite::Error) -> &'static str {
+    match e {
+        rusqlite::Error::SqliteFailure(f, _) => match f.code {
+            rusqlite::ErrorCode::DatabaseBusy => "sqlite_busy",
+            rusqlite::ErrorCode::DatabaseLocked => "sqlite_locked",
+            rusqlite::ErrorCode::ConstraintViolation => "sqlite_constraint",
+            rusqlite::ErrorCode::DatabaseCorrupt => "sqlite_corrupt",
+            rusqlite::ErrorCode::NotADatabase => "sqlite_not_a_db",
+            rusqlite::ErrorCode::DiskFull => "sqlite_disk_full",
+            rusqlite::ErrorCode::SystemIoFailure => "sqlite_io",
+            rusqlite::ErrorCode::ReadOnly => "sqlite_readonly",
+            _ => "sqlite_failure",
+        },
+        rusqlite::Error::QueryReturnedNoRows => "no_rows",
+        rusqlite::Error::FromSqlConversionFailure(_, _, _) => "from_sql_conversion",
+        rusqlite::Error::InvalidColumnType(_, _, _) => "invalid_column_type",
+        rusqlite::Error::InvalidColumnIndex(_) => "invalid_column_index",
+        rusqlite::Error::InvalidColumnName(_) => "invalid_column_name",
+        rusqlite::Error::InvalidParameterCount(_, _) => "invalid_param_count",
+        _ => "sqlite_other",
+    }
+}
+
 impl DbError {
+    /// PHI-safe error category for structured logs: returns a static label
+    /// without SQL text, row values, filenames, or filesystem paths.
+    pub fn phi_safe_category(&self) -> &'static str {
+        match self {
+            DbError::Sqlite(e) => sqlite_error_category(e),
+            DbError::Pool(_) => "pool",
+            DbError::Migration(_) => "migration",
+            DbError::NotFound(_) => "not_found",
+            DbError::Constraint(_) => "constraint",
+            DbError::UuidParse(_, _) => "uuid_parse",
+            DbError::Identity(_) => "content_identity",
+            DbError::Io(_) => "io",
+            DbError::Other(_) => "other",
+        }
+    }
+
     /// True when this is a SQLite `UNIQUE`-constraint violation — i.e. an
     /// insert (or update) hit a row that already exists under a unique key.
     /// Lets command handlers turn the raw constraint text into a plain,

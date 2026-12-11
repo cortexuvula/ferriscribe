@@ -235,35 +235,49 @@ impl GenerationsRepo {
         offset: u32,
     ) -> DbResult<(Vec<Generation>, u32)> {
         let limit = limit.min(200);
+        let tx = conn.unchecked_transaction()?;
 
-        let total: u32 = conn.query_row(
-            "SELECT count(*) FROM generations
-             WHERE corpus_status = ?
-               AND (corpus_status != 'candidate' OR final_text IS NOT NULL)",
+        let total: u32 = tx.query_row(
+            "SELECT count(*) FROM generations g
+             JOIN recordings r ON r.id = g.recording_id
+             WHERE g.corpus_status = ?
+               AND (g.corpus_status != 'candidate' OR g.final_text IS NOT NULL)
+               AND r.deleted_at IS NULL",
             params![status],
             |r| r.get(0),
         )?;
 
-        let mut stmt = conn.prepare(
-            "SELECT id, recording_id, output_type, created_at, finalized_at,
-                    ai_provider, ai_model, prompt_template_name,
-                    input_transcript, input_context_json,
-                    draft_text, final_text,
-                    corpus_status, corpus_curated_at,
-                    edit_distance, edit_ratio, regeneration_seq
-             FROM generations
-             WHERE corpus_status = ?
-               AND (corpus_status != 'candidate' OR final_text IS NOT NULL)
-             ORDER BY created_at DESC
-             LIMIT ? OFFSET ?",
-        )?;
-        let rows = stmt
-            .query_map(params![status, limit, offset], Self::row_to_generation)?
-            .filter_map(|r| {
-                r.map_err(|e| tracing::warn!(error = %e, "dropping unreadable row"))
+        let rows = {
+            let mut stmt = tx.prepare(
+                "SELECT g.id, g.recording_id, g.output_type, g.created_at, g.finalized_at,
+                        g.ai_provider, g.ai_model, g.prompt_template_name,
+                        g.input_transcript, g.input_context_json,
+                        g.draft_text, g.final_text,
+                        g.corpus_status, g.corpus_curated_at,
+                        g.edit_distance, g.edit_ratio, g.regeneration_seq
+                 FROM generations g
+                 JOIN recordings r ON r.id = g.recording_id
+                 WHERE g.corpus_status = ?
+                   AND (g.corpus_status != 'candidate' OR g.final_text IS NOT NULL)
+                   AND r.deleted_at IS NULL
+                 ORDER BY g.created_at DESC
+                 LIMIT ? OFFSET ?",
+            )?;
+            let rows: Vec<Generation> = stmt
+                .query_map(params![status, limit, offset], Self::row_to_generation)?
+                .filter_map(|r| {
+                    r.map_err(|e| {
+                        tracing::warn!(
+                            error_kind = crate::sqlite_error_category(&e),
+                            "dropping unreadable row"
+                        )
+                    })
                     .ok()
-            })
-            .collect();
+                })
+                .collect();
+            rows
+        };
+        tx.commit()?;
         Ok((rows, total))
     }
 
@@ -271,15 +285,17 @@ impl GenerationsRepo {
     ///
     /// Returns `(candidates, promoted, rejected, excluded)` in a single query.
     /// Candidate rows with NULL `final_text` are excluded from the candidate
-    /// count.
+    /// count. Generations belonging to soft-deleted recordings are excluded.
     pub fn count_by_status(conn: &Connection) -> DbResult<(u32, u32, u32, u32)> {
         let mut stmt = conn.prepare(
             "SELECT
-                SUM(CASE WHEN corpus_status='candidate' AND final_text IS NOT NULL THEN 1 ELSE 0 END) AS c,
-                SUM(CASE WHEN corpus_status='promoted'  THEN 1 ELSE 0 END) AS p,
-                SUM(CASE WHEN corpus_status='rejected'  THEN 1 ELSE 0 END) AS r,
-                SUM(CASE WHEN corpus_status='excluded'  THEN 1 ELSE 0 END) AS e
-             FROM generations",
+                SUM(CASE WHEN g.corpus_status='candidate' AND g.final_text IS NOT NULL THEN 1 ELSE 0 END) AS c,
+                SUM(CASE WHEN g.corpus_status='promoted'  THEN 1 ELSE 0 END) AS p,
+                SUM(CASE WHEN g.corpus_status='rejected'  THEN 1 ELSE 0 END) AS r,
+                SUM(CASE WHEN g.corpus_status='excluded'  THEN 1 ELSE 0 END) AS e
+             FROM generations g
+             JOIN recordings r ON r.id = g.recording_id
+             WHERE r.deleted_at IS NULL",
         )?;
         let (c, p, r, e) = stmt.query_row([], |row| {
             Ok((
@@ -807,5 +823,72 @@ mod tests {
 
         let (c, _p, _r, _e) = GenerationsRepo::count_by_status(&conn).unwrap();
         assert_eq!(c, 1, "candidate count must match list_by_status filtering");
+    }
+
+    #[test]
+    fn list_and_count_by_status_exclude_soft_deleted_recordings() {
+        use crate::recordings::RecordingsRepo;
+        use medical_core::types::recording::Recording;
+        use std::path::PathBuf;
+
+        let conn = migrated();
+        let active_rec = Recording::new("active.wav", PathBuf::from("/audio/active.wav"));
+        let trashed_rec = Recording::new("trashed.wav", PathBuf::from("/audio/trashed.wav"));
+        RecordingsRepo::insert(&conn, &active_rec).unwrap();
+        RecordingsRepo::insert(&conn, &trashed_rec).unwrap();
+
+        let g_active = GenerationsRepo::record_generation(
+            &conn,
+            GenerationInsert {
+                recording_id: active_rec.id,
+                output_type: "soap",
+                ai_provider: "ollama",
+                ai_model: "llama3",
+                prompt_template_name: None,
+                input_transcript: "active transcript",
+                input_context_json: None,
+                draft_text: "active draft",
+            },
+        )
+        .unwrap();
+        GenerationsRepo::update_final_text(&conn, active_rec.id, "soap", "active final").unwrap();
+
+        let g_trashed = GenerationsRepo::record_generation(
+            &conn,
+            GenerationInsert {
+                recording_id: trashed_rec.id,
+                output_type: "soap",
+                ai_provider: "ollama",
+                ai_model: "llama3",
+                prompt_template_name: None,
+                input_transcript: "trashed transcript",
+                input_context_json: None,
+                draft_text: "trashed draft",
+            },
+        )
+        .unwrap();
+        GenerationsRepo::update_final_text(&conn, trashed_rec.id, "soap", "trashed final").unwrap();
+        GenerationsRepo::set_corpus_status(&conn, g_trashed.id, "promoted").unwrap();
+
+        RecordingsRepo::soft_delete(&conn, &trashed_rec.id).unwrap();
+
+        let (c, p, r, e) = GenerationsRepo::count_by_status(&conn).unwrap();
+        assert_eq!((c, p, r, e), (1, 0, 0, 0));
+
+        let (promoted_rows, promoted_total) =
+            GenerationsRepo::list_by_status(&conn, "promoted", 10, 0).unwrap();
+        assert_eq!(promoted_total, 0);
+        assert!(promoted_rows.is_empty());
+
+        let (cand_rows, cand_total) =
+            GenerationsRepo::list_by_status(&conn, "candidate", 10, 0).unwrap();
+        assert_eq!(cand_total, 1);
+        assert_eq!(cand_rows.len(), 1);
+        assert_eq!(cand_rows[0].id, g_active.id);
+
+        // Restoring brings the generation back into curation views.
+        RecordingsRepo::restore(&conn, &trashed_rec.id).unwrap();
+        let (c2, p2, _, _) = GenerationsRepo::count_by_status(&conn).unwrap();
+        assert_eq!((c2, p2), (1, 1));
     }
 }

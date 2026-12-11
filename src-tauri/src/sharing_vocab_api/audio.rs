@@ -43,6 +43,9 @@ enum AudioGetError {
     FileNotFound,
     /// Path escaped the recordings dir — tampered DB value, client error.
     PathNotAllowed,
+    /// Artifact mutation guard is currently held (e.g. purge/encryption in
+    /// progress) — transient 503 so syncing clients retry.
+    Busy,
     /// Decrypt/read/canonicalize/internal failures — server error. The
     /// inner error exists for construction ergonomics; it's logged at the
     /// map site (status + context) rather than carried to the client.
@@ -55,6 +58,7 @@ impl AudioGetError {
             AudioGetError::InvalidId => StatusCode::BAD_REQUEST,
             AudioGetError::RecordingNotFound | AudioGetError::FileNotFound => StatusCode::NOT_FOUND,
             AudioGetError::PathNotAllowed => StatusCode::FORBIDDEN,
+            AudioGetError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             AudioGetError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -97,9 +101,20 @@ pub(super) async fn content_audio_get_handler<R: tauri::Runtime>(
     let data_dir = state.data_dir.clone();
 
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AudioGetError> {
-        let conn = db.conn().map_err(|e| AudioGetError::Internal(e.into()))?;
         let uuid = Uuid::parse_str(&recording_id).map_err(|_| AudioGetError::InvalidId)?;
-        let rec = RecordingsRepo::get_by_id(&conn, &uuid).map_err(AudioGetError::from)?;
+        // #6-LOW-11: hold shared Capture guard across the active check and
+        // audio byte read so we never race with `shred_and_unlink` during a
+        // concurrent purge.
+        let _capture_guard = try_acquire_artifact_guard(&data_dir, ArtifactAccess::Capture)
+            .map_err(|e| match e {
+                medical_db::ownership::ArtifactGuardError::Busy => AudioGetError::Busy,
+                other => {
+                    AudioGetError::Internal(medical_core::error::AppError::Other(other.to_string()))
+                }
+            })?;
+        let conn = db.conn().map_err(|e| AudioGetError::Internal(e.into()))?;
+        // Reject trashed recordings: only active rows may serve audio bytes.
+        let rec = RecordingsRepo::get_by_id_active(&conn, &uuid).map_err(AudioGetError::from)?;
         let path = &rec.audio_path;
         if path.as_os_str().is_empty() || !path.exists() {
             return Err(AudioGetError::FileNotFound);

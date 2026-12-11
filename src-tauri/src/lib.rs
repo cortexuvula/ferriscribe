@@ -51,6 +51,7 @@ mod edit_coordinator;
 #[cfg(test)]
 mod edit_coordinator_e1b_tests;
 mod job_stages;
+pub(crate) mod phi_safe_log;
 mod screen_capture;
 mod sharing_vocab_api;
 mod state;
@@ -369,6 +370,24 @@ pub fn run() {
                             crate::commands::content_sync::run_initial_sync(app_handle, db).await;
                     });
                 }
+            }
+
+            // Periodic retention + tombstone sweeper (5 min post-boot, then
+            // daily). Spawned here rather than in `AppState::initialize` so it
+            // carries the live `AppHandle` (to emit `recordings-retention-updated`),
+            // `EditCoordinator` + `pending_edit` (to evict purged drafts/edits),
+            // and `http_client` (to push purged refs to a paired server).
+            {
+                use tauri::Manager;
+                let state = app.state::<crate::state::AppState>();
+                crate::sweeps::spawn_retention_sweeper(
+                    Arc::clone(&state.db),
+                    state.data_dir.clone(),
+                    Some(app.handle().clone()),
+                    Some(Arc::clone(&state.edit_coordinator)),
+                    Some(Arc::clone(&state.pending_edit)),
+                    Some(Arc::clone(&state.http_client)),
+                );
             }
 
             // Coordinated window-CLOSE (2026-10-14 close-while-recording

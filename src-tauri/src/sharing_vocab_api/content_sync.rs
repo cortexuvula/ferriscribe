@@ -61,7 +61,14 @@ pub(super) struct ContentPullResponse {
 
 #[derive(Deserialize)]
 pub(super) struct ContentPushRequest {
-    recordings: Vec<SyncRecording>,
+    #[serde(default)]
+    pub(super) recordings: Vec<SyncRecording>,
+    /// Client-side permanent-purge notifications (#6-HIGH-4). Applied via
+    /// `ContentSyncRepo::apply_purged_refs` so offline client deletions that
+    /// were purged before syncing still propagate to the server and peers.
+    /// `#[serde(default)]` preserves wire compatibility with older clients.
+    #[serde(default)]
+    pub(super) purged: Vec<PurgedRef>,
 }
 
 #[derive(serde::Serialize)]
@@ -158,8 +165,14 @@ pub(super) fn load_sync_recordings(
         })
         .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?
         .filter_map(|r| {
-            r.map_err(|e| warn!(error = %e, "dropping unreadable sync row"))
-                .ok()
+            r.map_err(|e| {
+                warn!(
+                    error_kind = crate::phi_safe_log::rusqlite_error_kind(&e),
+                    sqlite_extended_code = crate::phi_safe_log::rusqlite_error_code(&e),
+                    "dropping unreadable sync row"
+                )
+            })
+            .ok()
         })
         .collect();
 
@@ -225,7 +238,11 @@ pub(super) async fn content_sync_pull_handler<R: tauri::Runtime>(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|e| {
-        warn!("content_sync pull failed: {e}");
+        warn!(
+            error_kind = crate::phi_safe_log::app_error_kind(&e),
+            sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
+            "content_sync pull failed"
+        );
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
@@ -260,6 +277,8 @@ pub(super) async fn content_sync_push_handler<R: tauri::Runtime>(
     let _ = authorize(&state, &headers)?;
     let db = Arc::clone(&state.db);
     let incoming_count = req.recordings.len();
+    let incoming_purged_count = req.purged.len();
+    let purged_ids_for_emit: Vec<String> = req.purged.iter().map(|p| p.id.clone()).collect();
 
     // Acquire the merge lock to serialize concurrent pushes. Without this,
     // two clients pushing simultaneously could interleave their
@@ -271,14 +290,23 @@ pub(super) async fn content_sync_push_handler<R: tauri::Runtime>(
     let result = tokio::task::spawn_blocking(
         move || -> Result<medical_db::content_sync::MergeResult, medical_core::error::AppError> {
             let conn = db.conn()?;
-            ContentSyncRepo::merge_incoming(&conn, &req.recordings)
-                .map_err(medical_core::error::AppError::from)
+            let merge_result = ContentSyncRepo::merge_incoming(&conn, &req.recordings)
+                .map_err(medical_core::error::AppError::from)?;
+            if !req.purged.is_empty() {
+                ContentSyncRepo::apply_purged_refs(&conn, &req.purged)
+                    .map_err(medical_core::error::AppError::from)?;
+            }
+            Ok(merge_result)
         },
     )
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|e| {
-        warn!("content_sync push failed: {e}");
+        warn!(
+            error_kind = crate::phi_safe_log::app_error_kind(&e),
+            sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
+            "content_sync push failed"
+        );
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
@@ -290,19 +318,26 @@ pub(super) async fn content_sync_push_handler<R: tauri::Runtime>(
     // receivers is not an error.
     let _ = state.content_changed_tx.send("*".to_string());
 
-    // Emit a `recording-updated` Tauri event for each changed recording so
-    // THIS server's own webview refreshes. Without this, the server's
-    // Recordings view never learns about rows a remote client just pushed
-    // (the broadcast above only notifies *other* clients over SSE). Mirrors
-    // what the client does after a pull in content_sync.rs.
+    // Emit a `recording-updated` Tauri event for each changed or purged
+    // recording so THIS server's own webview refreshes. Without this, the
+    // server's Recordings view never learns about rows a remote client just
+    // pushed (the broadcast above only notifies *other* clients over SSE).
     for id in &result.changed_recording_ids {
         let _ = state
             .app_handle
             .emit("recording-updated", serde_json::json!({ "id": id }));
     }
+    for id in &purged_ids_for_emit {
+        if !result.changed_recording_ids.contains(id) {
+            let _ = state
+                .app_handle
+                .emit("recording-updated", serde_json::json!({ "id": id }));
+        }
+    }
 
     info!(
         incoming_count,
+        incoming_purged_count,
         conflict_count = result.conflicts.len(),
         changed_count = result.changed_recording_ids.len(),
         "content_sync: push"
@@ -347,7 +382,11 @@ pub(super) async fn content_sync_meta_handler<R: tauri::Runtime>(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|e| {
-        warn!("content_sync meta failed: {e}");
+        warn!(
+            error_kind = crate::phi_safe_log::app_error_kind(&e),
+            sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
+            "content_sync meta failed"
+        );
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 

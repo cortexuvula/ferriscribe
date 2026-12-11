@@ -1649,13 +1649,46 @@ impl EditCoordinator {
         !self.inner.retry_drafts.lock().unwrap().is_empty()
     }
 
+    /// Evict any in-memory retry drafts belonging to permanently purged
+    /// recordings. Returns the number of evicted entries.
+    ///
+    /// Called immediately after permanent purge commits (`purge_trash_now`,
+    /// `retention_sweep_tick`) so purged PHI is not retained in RAM and
+    /// unpersisted drafts for gone recordings cannot deadlock close/quit/restart
+    /// barriers.
+    pub fn evict_purged_recordings(&self, purged_ids: &[Uuid]) -> usize {
+        if purged_ids.is_empty() {
+            return 0;
+        }
+        let mut mem = self.inner.retry_drafts.lock().unwrap();
+        let before = mem.len();
+        mem.retain(|_, draft| !purged_ids.contains(&draft.recording_id));
+        let evicted = before - mem.len();
+        if evicted > 0 {
+            tracing::info!(
+                evicted,
+                "edit_coordinator: evicted retry draft(s) for purged recordings"
+            );
+        }
+        evicted
+    }
+
     /// Retry preservation of an in-memory draft by job_id.
     /// On success, the draft is persisted to the DB and removed from memory.
-    /// On failure, the draft stays in memory and the error is returned.
+    /// If the target recording is confirmed permanently purged (absent from
+    /// `recordings` and recorded in `purged_recordings`), the draft is evicted
+    /// from memory rather than deadlocking close/quit/restart barriers forever.
+    /// On any other failure (including a purged-and-reinserted incarnation
+    /// mismatch), the draft stays in memory and the error is returned.
     /// C6: NEVER remove the entry before the await — cancellation during
     /// `spawn_blocking` would lose the only copy. Clone for the worker,
-    /// remove only after durable commit.
+    /// remove only after durable commit or confirmed permanent purge.
     pub async fn retry_preserve_draft(&self, job_id: Uuid) -> Result<(), String> {
+        enum RetryPersistOutcome {
+            Persisted,
+            EvictedPurged,
+        }
+
         let draft = {
             let mem = self.inner.retry_drafts.lock().unwrap();
             mem.get(&job_id)
@@ -1666,7 +1699,7 @@ impl EditCoordinator {
         let db = self.inner.db.clone();
         let draft_for_worker = draft.clone();
 
-        let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let result = tokio::task::spawn_blocking(move || -> Result<RetryPersistOutcome, String> {
             let conn = db.conn().map_err(|e| format!("DB pool: {e}"))?;
             let cr = ConflictReason::from_str_exact(&draft_for_worker.conflict_reason)
                 .unwrap_or(ConflictReason::TargetModifiedSinceStart);
@@ -1699,8 +1732,35 @@ impl EditCoordinator {
             // candidate to the replacement recording would later fail backup
             // verification. Refusal keeps the retry entry in memory (never
             // cleared on a stale binding).
-            let live = ContentIdentityRepo::snapshot(&tx, &new_draft.recording_id)
-                .map_err(|e| format!("identity read: {e}"))?;
+            //
+            // However, if the recording is CONFIRMED permanently purged
+            // (absent from `recordings` AND present in `purged_recordings`),
+            // it can never be persisted — evict it so it neither retains PHI
+            // in RAM nor deadlocks quit/close/restart barriers forever.
+            let live = match ContentIdentityRepo::snapshot(&tx, &new_draft.recording_id) {
+                Ok(live) => live,
+                Err(identity_err) => {
+                    let rec_id = new_draft.recording_id.to_string();
+                    let exists_in_recordings: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM recordings WHERE id = ?1)",
+                            [&rec_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(true);
+                    let exists_in_purged: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM purged_recordings WHERE id = ?1)",
+                            [&rec_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if !exists_in_recordings && exists_in_purged {
+                        return Ok(RetryPersistOutcome::EvictedPurged);
+                    }
+                    return Err(format!("identity read: {identity_err}"));
+                }
+            };
             if live.incarnation != new_draft.incarnation {
                 return Err(format!(
                     "recording {} was purged and reinserted — a new incarnation ({}) \
@@ -1714,14 +1774,22 @@ impl EditCoordinator {
                 .map_err(|e| format!("insert: {e}"))?;
 
             tx.commit().map_err(|e| format!("commit: {e}"))?;
-            Ok(())
+            Ok(RetryPersistOutcome::Persisted)
         })
         .await;
 
         match result {
-            Ok(Ok(())) => {
+            Ok(Ok(RetryPersistOutcome::Persisted)) => {
                 // Remove from memory only after durable commit.
                 self.inner.retry_drafts.lock().unwrap().remove(&job_id);
+                Ok(())
+            }
+            Ok(Ok(RetryPersistOutcome::EvictedPurged)) => {
+                self.inner.retry_drafts.lock().unwrap().remove(&job_id);
+                tracing::info!(
+                    recording_id = %draft.recording_id,
+                    "edit_coordinator: evicted retry draft for permanently purged recording"
+                );
                 Ok(())
             }
             Ok(Err(e)) => {
@@ -2334,5 +2402,142 @@ mod tests {
         let mut r = req("1", "0", &"x".repeat(50_000));
         r.field = ContentField::Synopsis;
         assert!(r.into_operation().is_ok());
+    }
+
+    /// #6-MED-8: `evict_purged_recordings` drops only retry drafts belonging
+    /// to purged recordings and preserves drafts for active recordings.
+    #[test]
+    fn evict_purged_recordings_drops_only_purged_drafts() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(db);
+        let purged_id = Uuid::new_v4();
+        let active_id = Uuid::new_v4();
+        let inc = Uuid::new_v4();
+
+        co.store_retry_draft(
+            Uuid::new_v4(),
+            purged_id,
+            inc,
+            ContentField::SoapNote,
+            "soap",
+            "PHI draft for purged recording",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "llama",
+            "target_modified_since_start",
+            "err",
+        )
+        .unwrap();
+        co.store_retry_draft(
+            Uuid::new_v4(),
+            active_id,
+            inc,
+            ContentField::SoapNote,
+            "soap",
+            "PHI draft for active recording",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "llama",
+            "target_modified_since_start",
+            "err",
+        )
+        .unwrap();
+        assert_eq!(co.retry_draft_count(), 2);
+
+        let evicted = co.evict_purged_recordings(&[purged_id]);
+        assert_eq!(evicted, 1);
+        assert_eq!(co.retry_draft_count(), 1);
+        assert_eq!(co.list_retry_drafts()[0].recording_id, active_id);
+    }
+
+    /// #6-MED-8: If a recording is confirmed permanently purged (gone from
+    /// `recordings` and recorded in `purged_recordings`), `retry_preserve_draft`
+    /// and `persist_all_retry_drafts` evict the stale retry draft instead of
+    /// deadlocking app quit/close/restart forever.
+    #[tokio::test]
+    async fn retry_preserve_draft_evicts_confirmed_permanently_purged_recording() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(Arc::clone(&db));
+        let rec = medical_core::types::recording::Recording::new(
+            "purged.wav",
+            std::path::PathBuf::from("/tmp/purged.wav"),
+        );
+        let inc = {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+            ContentIdentityRepo::snapshot(&conn, &rec.id)
+                .unwrap()
+                .incarnation
+        };
+        let job_id = Uuid::new_v4();
+        co.store_retry_draft(
+            job_id,
+            rec.id,
+            inc,
+            ContentField::SoapNote,
+            "soap",
+            "unpersisted PHI draft",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "llama",
+            "target_modified_since_start",
+            "db busy",
+        )
+        .unwrap();
+        assert_eq!(co.retry_draft_count(), 1);
+
+        // Permanently purge the recording with ledger entry (not reinserted).
+        {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
+            let (snapshot, _) =
+                medical_db::recordings::RecordingsRepo::list_soft_deleted_snapshot(&conn).unwrap();
+            medical_db::recordings::RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified(
+                &conn,
+                &snapshot,
+                &[],
+            )
+            .unwrap();
+        }
+
+        // Shutdown barrier calls persist_all_retry_drafts(); must evict and
+        // return 0 instead of deadlocking quit/restart forever.
+        let remaining = co.persist_all_retry_drafts().await;
+        assert_eq!(
+            remaining, 0,
+            "permanently purged recording's retry draft must be evicted, never deadlock exit"
+        );
+        assert_eq!(co.retry_draft_count(), 0);
+    }
+
+    /// #6-MED-8: `clear_pending_edit_for_purged` clears matching pending edit
+    /// and leaves unrelated recording's pending edit intact.
+    #[tokio::test]
+    async fn clear_pending_edit_for_purged_clears_only_matching() {
+        let purged_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let slot = tokio::sync::Mutex::new(Some(crate::state::PendingEdit {
+            recording_id: purged_id.to_string(),
+            field: "soap_note".into(),
+            value: "PHI text".into(),
+        }));
+
+        assert!(
+            !crate::state::clear_pending_edit_for_purged(&slot, &[other_id]).await,
+            "non-matching purge must not clear pending_edit"
+        );
+        assert!(slot.lock().await.is_some());
+
+        assert!(
+            crate::state::clear_pending_edit_for_purged(&slot, &[purged_id]).await,
+            "matching purge must clear pending_edit"
+        );
+        assert!(slot.lock().await.is_none());
     }
 }

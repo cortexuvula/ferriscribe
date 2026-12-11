@@ -25,6 +25,7 @@
   import { settingsNav } from './lib/stores/settingsNav.svelte';
   import type { ServiceKind } from './lib/api/invokeWithOfflineHandling';
   import { recordings, selectRecording, startBackgroundSync } from './lib/stores/recordings.svelte';
+  import type { RecordingsRetentionUpdatedPayload } from './lib/api/recordings';
   import { pipeline } from './lib/stores/pipeline.svelte';
   import { audio } from './lib/stores/audio.svelte';
   import { toasts } from './lib/stores/toasts.svelte';
@@ -153,6 +154,7 @@
   let pipelineFailedUnlisten: UnlistenFn | null = null;
   let contentChangedUnlisten: UnlistenFn | null = null;
   let recordingUpdatedUnlisten: UnlistenFn | null = null;
+  let retentionUpdatedUnlisten: UnlistenFn | null = null;
   let syncCompleteUnlisten: UnlistenFn | null = null;
   let userDictChangedUnlisten: UnlistenFn | null = null;
   let screenshotOcrUnlisten: UnlistenFn | null = null;
@@ -212,6 +214,7 @@
     pipelineFailedUnlisten?.();
     contentChangedUnlisten?.();
     recordingUpdatedUnlisten?.();
+    retentionUpdatedUnlisten?.();
     syncCompleteUnlisten?.();
     userDictChangedUnlisten?.();
     pipeline.destroy();
@@ -358,6 +361,12 @@
       const payload = e.payload as { id: string };
       recordings.handleRemoteUpdate(payload.id);
     });
+    retentionUpdatedUnlisten = await listen<RecordingsRetentionUpdatedPayload>(
+      'recordings-retention-updated',
+      (e) => {
+        recordings.handleRetentionUpdated(e.payload);
+      },
+    );
     syncCompleteUnlisten = await listen('content-sync-complete', () => {
       recordings.lastSyncedAt = new Date();
     });
@@ -414,6 +423,7 @@
     pipelineFailedUnlisten?.();
     contentChangedUnlisten?.();
     recordingUpdatedUnlisten?.();
+    retentionUpdatedUnlisten?.();
     syncCompleteUnlisten?.();
     userDictChangedUnlisten?.();
     screenshotOcrUnlisten?.();

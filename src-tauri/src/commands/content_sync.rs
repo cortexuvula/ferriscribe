@@ -42,7 +42,113 @@ use medical_db::ownership::{
 use medical_db::recordings::RecordingsRepo;
 
 use crate::commands::sharing::PairedConnection;
+use crate::phi_safe_log::{app_error_kind, app_error_sqlite_code, join_error_kind};
 use crate::state::{self, AppState};
+
+/// `sync_state` key tracking the newest `purged_at` timestamp already pushed
+/// to the paired server via `POST /v1/content/sync`.
+const PURGED_PUSH_CURSOR_KEY: &str = "content_purged_push_cursor";
+
+fn get_purged_push_cursor(conn: &medical_db::Connection) -> medical_db::DbResult<Option<String>> {
+    use rusqlite::OptionalExtension as _;
+    conn.query_row(
+        "SELECT value FROM sync_state WHERE key = ?1",
+        [PURGED_PUSH_CURSOR_KEY],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(medical_db::DbError::from)
+}
+
+fn set_purged_push_cursor(conn: &medical_db::Connection, cursor: &str) -> medical_db::DbResult<()> {
+    conn.execute(
+        "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![PURGED_PUSH_CURSOR_KEY, cursor],
+    )?;
+    Ok(())
+}
+
+/// Fire-and-forget best-effort push of permanently-purged recording IDs to
+/// the paired office server (#6-HIGH-4). Reads the committed `PurgedRef`
+/// entries from `purged_recordings` and sends them in `ContentPushRequest.purged`.
+/// Failure is acceptable because `run_sync` backstops it using
+/// `PURGED_PUSH_CURSOR_KEY`. Logs carry counts only — never PHI.
+pub(crate) fn spawn_purged_push(
+    parts: crate::commands::recordings::SyncPushParts,
+    db: Arc<Database>,
+    purged_ids: Vec<uuid::Uuid>,
+) {
+    if purged_ids.is_empty() {
+        return;
+    }
+    let Some((conn_paired, bearer, client)) = parts else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let Some(remote) =
+            crate::content_remote::ContentRemote::from(&conn_paired, Some(bearer), client)
+        else {
+            return;
+        };
+        let id_set: std::collections::HashSet<String> =
+            purged_ids.iter().map(|id| id.to_string()).collect();
+        let refs_result = tokio::task::spawn_blocking(
+            move || -> AppResult<Vec<medical_db::content_sync::PurgedRef>> {
+                let conn = db.conn()?;
+                let all = ContentSyncRepo::list_purged_refs(&conn).map_err(AppError::from)?;
+                Ok(all.into_iter().filter(|p| id_set.contains(&p.id)).collect())
+            },
+        )
+        .await;
+        match refs_result {
+            Ok(Ok(purged_refs)) if !purged_refs.is_empty() => {
+                let count = purged_refs.len();
+                if let Err(e) = remote.push_with_purged(Vec::new(), purged_refs).await {
+                    tracing::warn!(
+                        error_kind = app_error_kind(&e),
+                        count,
+                        "purged refs push failed (fire-and-forget; periodic sync will retry)"
+                    );
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(
+                error_kind = app_error_kind(&e),
+                sqlite_extended_code = app_error_sqlite_code(&e).unwrap_or(0),
+                "purged refs push: failed to load purged_recordings"
+            ),
+            Err(e) => tracing::warn!(
+                error_kind = join_error_kind(&e),
+                "purged refs push: load task failed"
+            ),
+        }
+    });
+}
+
+/// Resolve paired sync target on the blocking pool and trigger a best-effort
+/// purged-refs push (used by `spawn_retention_sweeper` after auto-purge).
+pub(crate) fn spawn_purged_push_if_paired(
+    db: Arc<Database>,
+    http_client: Arc<reqwest::Client>,
+    purged_ids: Vec<uuid::Uuid>,
+) {
+    if purged_ids.is_empty() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let db_for_target = Arc::clone(&db);
+        let parts = tokio::task::spawn_blocking(move || {
+            content_sync_target_parts(&db_for_target, http_client)
+        })
+        .await
+        .ok()
+        .flatten();
+        if parts.is_some() {
+            spawn_purged_push(parts, db, purged_ids);
+        }
+    });
+}
 
 /// Build the next composite keyset cursor from a batch boundary.
 ///
@@ -311,8 +417,15 @@ async fn persist_audio_queue(db: &Arc<Database>, ids: &[String]) {
     .await;
     match result {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::warn!(error = %e, "sync: persist audio queue failed"),
-        Err(e) => tracing::warn!(error = %e, "sync: persist audio queue task failed"),
+        Ok(Err(e)) => tracing::warn!(
+            error_kind = app_error_kind(&e),
+            sqlite_extended_code = app_error_sqlite_code(&e).unwrap_or(0),
+            "sync: persist audio queue failed"
+        ),
+        Err(e) => tracing::warn!(
+            error_kind = join_error_kind(&e),
+            "sync: persist audio queue task failed"
+        ),
     }
 }
 
@@ -497,11 +610,11 @@ fn prune_audio_fetch_skips(
 ///
 /// Returns a summary (counts only — never PHI). Errors are logged and
 /// propagated so the caller can decide whether to surface them.
-async fn run_sync(
+async fn run_sync<R: tauri::Runtime>(
     db: Arc<Database>,
     data_dir: &std::path::Path,
     remote: &crate::content_remote::ContentRemote<'_>,
-    app: &tauri::AppHandle,
+    app: &tauri::AppHandle<R>,
 ) -> AppResult<SyncSummary> {
     let mut summary = SyncSummary::default();
 
@@ -586,7 +699,8 @@ async fn run_sync(
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
-                    error = %e,
+                    error_kind = app_error_kind(&e),
+                    sqlite_extended_code = app_error_sqlite_code(&e).unwrap_or(0),
                     batch_count,
                     "sync: pull merge failed — NOT advancing cursor, will retry next cycle"
                 );
@@ -616,7 +730,8 @@ async fn run_sync(
             tracing::warn!(
                 purged_count = batch_purged_count,
                 batch_count,
-                error = %e,
+                error_kind = app_error_kind(&e),
+                sqlite_extended_code = app_error_sqlite_code(&e).unwrap_or(0),
                 "sync: failed to apply purge notifications — NOT advancing cursor, will retry next cycle"
             );
             break;
@@ -695,7 +810,8 @@ async fn run_sync(
                     Err(e) => {
                         tracing::warn!(
                             recording_id_len = id.len(),
-                            error = %e,
+                            error_kind = app_error_kind(&e),
+                            sqlite_extended_code = app_error_sqlite_code(&e).unwrap_or(0),
                             "content sync push: skipping unreadable recording"
                         );
                     }
@@ -742,7 +858,7 @@ async fn run_sync(
                 Ok(resp) => resp,
                 Err(e) => {
                     tracing::warn!(
-                        error = %e,
+                        error_kind = app_error_kind(&e),
                         batch_count = push_count,
                         "sync: push batch failed — NOT advancing cursor, will retry next cycle"
                     );
@@ -808,6 +924,53 @@ async fn run_sync(
         .await;
     }
 
+    // ── Push local permanent-purge notifications (#6-HIGH-4) ───────────
+    // Client-side purges (Purge Now or auto-purge) delete the row from
+    // `recordings`, so `changed_since` above cannot see them if the client
+    // was offline when the recording was soft-deleted and purged. Push any
+    // `purged_recordings` entries newer than `PURGED_PUSH_CURSOR_KEY` and
+    // advance the cursor ONLY after the server accepts them.
+    let pending_purged: Vec<medical_db::content_sync::PurgedRef> = {
+        let p_db = Arc::clone(&db);
+        tokio::task::spawn_blocking(
+            move || -> AppResult<Vec<medical_db::content_sync::PurgedRef>> {
+                let conn = p_db.conn()?;
+                let cursor = get_purged_push_cursor(&conn).map_err(AppError::from)?;
+                ContentSyncRepo::purged_since(&conn, cursor.as_deref()).map_err(AppError::from)
+            },
+        )
+        .await
+        .map_err(crate::commands::join_err)??
+    };
+    if !pending_purged.is_empty() {
+        let purged_count = pending_purged.len();
+        // `purged_since` returns entries sorted chronologically under
+        // `cmp_lww_timestamps`, so `.last()` is the newest timestamp even across
+        // mixed `Z` / `+00:00` / subsecond RFC 3339 formats.
+        let max_purged_at = pending_purged.last().map(|p| p.purged_at.clone());
+        match remote.push_with_purged(Vec::new(), pending_purged).await {
+            Ok(_) => {
+                if let Some(ts) = max_purged_at {
+                    let c_db = Arc::clone(&db);
+                    tokio::task::spawn_blocking(move || -> AppResult<()> {
+                        let conn = c_db.conn()?;
+                        set_purged_push_cursor(&conn, &ts).map_err(AppError::from)
+                    })
+                    .await
+                    .map_err(crate::commands::join_err)??;
+                }
+                tracing::info!(purged_count, "sync: pushed local purge notifications");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error_kind = app_error_kind(&e),
+                    purged_count,
+                    "sync: purge notifications push failed — NOT advancing cursor, will retry next cycle"
+                );
+            }
+        }
+    }
+
     Ok(summary)
 }
 
@@ -847,7 +1010,7 @@ async fn drain_audio_uploads<F, Fut>(
             // — keep the id.
             Err(e) => {
                 tracing::warn!(
-                    error = %e,
+                    error_kind = app_error_kind(&e),
                     recording_id = %rec_id,
                     "sync: audio read task failed — queued for retry"
                 );
@@ -860,7 +1023,7 @@ async fn drain_audio_uploads<F, Fut>(
                         }
                         Err(e) => {
                             tracing::debug!(
-                                error = %e,
+                                error_kind = app_error_kind(&e),
                                 recording_id = %rec_id,
                                 "sync: audio upload failed — queued for retry"
                             );
@@ -882,7 +1045,8 @@ async fn drain_audio_uploads<F, Fut>(
                     // next cycle (bounded: one attempt per cycle) and
                     // diagnosable via the warn.
                     tracing::warn!(
-                        error = %e,
+                        error_kind = app_error_kind(&e),
+                        sqlite_extended_code = app_error_sqlite_code(&e).unwrap_or(0),
                         recording_id = %rec_id,
                         "sync: audio upload deferred — local audio unreadable"
                     );
@@ -952,7 +1116,10 @@ async fn sync_fetch_missing_audio(
         match resolved {
             Ok(Ok(dir)) => Some(dir),
             Ok(Err(ref e)) | Err(ref e) => {
-                tracing::warn!(error = %e, "sync: recordings dir unavailable — skipping audio fetch (non-fatal)");
+                tracing::warn!(
+                    error_kind = app_error_kind(e),
+                    "sync: recordings dir unavailable — skipping audio fetch (non-fatal)"
+                );
                 None
             }
         }
@@ -1007,7 +1174,11 @@ async fn sync_fetch_missing_audio(
             match checked {
                 Ok(Ok(active)) => active,
                 Ok(Err(ref e)) | Err(ref e) => {
-                    tracing::warn!(error = %e, "sync: audio pre-check failed (non-fatal)");
+                    tracing::warn!(
+                        error_kind = app_error_kind(e),
+                        sqlite_extended_code = app_error_sqlite_code(e).unwrap_or(0),
+                        "sync: audio pre-check failed (non-fatal)"
+                    );
                     false
                 }
             }
@@ -1047,7 +1218,10 @@ async fn sync_fetch_missing_audio(
                         tracing::debug!(byte_count, "audio fetched and saved during sync");
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "sync: failed to save fetched audio (non-fatal)");
+                        tracing::warn!(
+                            error_kind = app_error_kind(&e),
+                            "sync: failed to save fetched audio (non-fatal)"
+                        );
                     }
                 }
             }
@@ -1064,7 +1238,10 @@ async fn sync_fetch_missing_audio(
                 );
             }
             Err(e) => {
-                tracing::debug!(error = %e, "sync: audio fetch failed (may not be available yet)");
+                tracing::debug!(
+                    error_kind = app_error_kind(&e),
+                    "sync: audio fetch failed (may not be available yet)"
+                );
             }
         }
     }
@@ -1079,8 +1256,15 @@ async fn sync_fetch_missing_audio(
         .await;
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(error = %e, "sync: persist audio fetch skips failed"),
-            Err(e) => tracing::warn!(error = %e, "sync: persist audio fetch skips task failed"),
+            Ok(Err(e)) => tracing::warn!(
+                error_kind = app_error_kind(&e),
+                sqlite_extended_code = app_error_sqlite_code(&e).unwrap_or(0),
+                "sync: persist audio fetch skips failed"
+            ),
+            Err(e) => tracing::warn!(
+                error_kind = join_error_kind(&e),
+                "sync: persist audio fetch skips task failed"
+            ),
         }
     }
     Ok(())
@@ -1220,7 +1404,11 @@ pub async fn run_initial_sync(app: tauri::AppHandle, db: Arc<Database>) {
             );
             let _ = app.emit("content-sync-complete", SyncSummaryPayload::from(summary));
         }
-        Err(e) => tracing::warn!(error = %e, "initial content sync failed (non-fatal)"),
+        Err(e) => tracing::warn!(
+            error_kind = app_error_kind(&e),
+            sqlite_extended_code = app_error_sqlite_code(&e).unwrap_or(0),
+            "initial content sync failed (non-fatal)"
+        ),
     }
 }
 
@@ -1351,11 +1539,8 @@ pub async fn subscribe_content_sync(
                             chunk = stream.next() => {
                                 let bytes = match chunk {
                                     Some(Ok(b)) => b,
-                                    Some(Err(e)) => {
-                                        tracing::warn!(
-                                            error = %e,
-                                            "content SSE chunk error"
-                                        );
+                                    Some(Err(_)) => {
+                                        tracing::warn!("content SSE chunk error");
                                         break;
                                     }
                                     None => break,
@@ -1384,7 +1569,7 @@ pub async fn subscribe_content_sync(
                     tracing::info!("content SSE stream ended, reconnecting");
                 }
                 Err(e) => tracing::warn!(
-                    error = %e,
+                    error_kind = app_error_kind(&e),
                     "content SSE subscription failed, reconnecting"
                 ),
             }
@@ -3051,5 +3236,139 @@ mod tests {
         let soap2 = &sync2.fields["soap_note"];
         assert_eq!(soap2.updated_at, newer_rev, "newer revision wins");
         assert_eq!(soap2.origin_device.as_deref(), Some("desk-a"));
+    }
+
+    /// #6-HIGH-4: Offline soft-delete → permanent purge on client → `run_sync`
+    /// pushes the `purged_recordings` ref to `POST /v1/content/sync`, advancing
+    /// `PURGED_PUSH_CURSOR_KEY` ONLY on 200 OK (and holding the cursor on
+    /// server error so the next sync cycle retries).
+    #[tokio::test]
+    async fn run_sync_pushes_local_purged_refs_and_holds_cursor_on_failure() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let purged_id = uuid::Uuid::new_v4();
+        {
+            let conn = db.conn().expect("conn");
+            let mut rec = medical_core::types::recording::Recording::new(
+                "offline-purged.wav",
+                tmp.path().join("offline-purged.wav"),
+            );
+            rec.id = purged_id;
+            RecordingsRepo::insert(&conn, &rec).expect("insert");
+            RecordingsRepo::soft_delete(&conn, &purged_id).expect("soft delete");
+            let (snapshot, _) = RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap");
+            RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified(
+                &conn,
+                &snapshot,
+                &[],
+            )
+            .expect("purge with ledger");
+        }
+
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let host_port = uri.trim_start_matches("http://");
+        let (host, port_str) = host_port.split_once(':').expect("host:port");
+        let port: u16 = port_str.parse().expect("port");
+        let paired = PairedConnection {
+            lan: None,
+            tailscale: Some(host.to_string()),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 0,
+                whisper: 0,
+                pairing: 0,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port),
+            },
+            label: "test-server".into(),
+        };
+        let client = Arc::new(reqwest::Client::new());
+        let remote =
+            crate::content_remote::ContentRemote::from(&paired, Some("test-token".into()), client)
+                .expect("remote");
+
+        // Pull returns empty batch.
+        Mock::given(method("GET"))
+            .and(path("/v1/content/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "recordings": [],
+                "server_time": "2026-06-01T12:00:00Z",
+                "has_more": false,
+                "purged": []
+            })))
+            .mount(&server)
+            .await;
+
+        // First push returns 500 -> cursor must NOT advance.
+        Mock::given(method("POST"))
+            .and(path("/v1/content/sync"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        // Second push returns 200 -> cursor advances.
+        Mock::given(method("POST"))
+            .and(path("/v1/content/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "conflicts": [],
+                "server_time": "2026-06-01T12:01:00Z"
+            })))
+            .mount(&server)
+            .await;
+
+        let app = tauri::test::mock_app();
+        // Round 1: POST fails with 500 — cursor must remain unset.
+        run_sync(Arc::clone(&db), tmp.path(), &remote, app.handle())
+            .await
+            .expect("sync round 1");
+        {
+            let conn = db.conn().expect("conn");
+            assert!(
+                get_purged_push_cursor(&conn).expect("cursor").is_none(),
+                "failed purged push must hold cursor for retry"
+            );
+        }
+
+        // Round 2: POST succeeds with 200 — cursor advances and body carried purged_id.
+        run_sync(Arc::clone(&db), tmp.path(), &remote, app.handle())
+            .await
+            .expect("sync round 2");
+        {
+            let conn = db.conn().expect("conn");
+            assert!(
+                get_purged_push_cursor(&conn).expect("cursor").is_some(),
+                "successful purged push must advance cursor"
+            );
+        }
+
+        let requests = server.received_requests().await.expect("requests");
+        let posts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v1/content/sync")
+            .collect();
+        assert_eq!(posts.len(), 2, "retried once after 500, succeeded on 2nd");
+        let body: serde_json::Value = serde_json::from_slice(&posts[1].body).expect("json body");
+        let purged_arr = body["purged"].as_array().expect("purged array present");
+        assert_eq!(purged_arr.len(), 1);
+        assert_eq!(purged_arr[0]["id"], purged_id.to_string());
+
+        // Round 3: steady state — no new purges, zero additional POSTs.
+        run_sync(Arc::clone(&db), tmp.path(), &remote, app.handle())
+            .await
+            .expect("sync round 3");
+        let requests_after = server.received_requests().await.expect("requests");
+        let posts_after = requests_after
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v1/content/sync")
+            .count();
+        assert_eq!(
+            posts_after, 2,
+            "steady state does not re-push synced purges"
+        );
     }
 }

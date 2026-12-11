@@ -208,10 +208,8 @@ fn get_active_recording(
     what: &str,
 ) -> Result<Recording, StatusCode> {
     require_active_recording(conn, uuid, what)?;
-    RecordingsRepo::get_by_id(conn, uuid).map_err(|e| match e {
-        // A missing row is a 404; any other DB failure is a 500 (the row
-        // was just verified active one statement earlier, so a query error
-        // here is a genuine database problem, not "not found").
+    RecordingsRepo::get_by_id_active(conn, uuid).map_err(|e| match e {
+        // A missing or trashed row is a 404; any other DB failure is a 500.
         medical_db::DbError::NotFound(_) => StatusCode::NOT_FOUND,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     })
@@ -1206,9 +1204,13 @@ pub(super) async fn validate_generate_request<R: tauri::Runtime>(
         require_active_recording(&conn, &uuid, "mobile: generate validation")?;
         if doc == DocType::Soap {
             // process_recording transcribes first — without audio it can
-            // only fail. Reject with 409 before queueing.
-            let rec = RecordingsRepo::get_by_id(&conn, &uuid)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            // only fail. Reject with 409 before queueing. Use get_by_id_active
+            // so trashed rows cannot slip in between require_active_recording
+            // and the row read (#6-LOW-11).
+            let rec = RecordingsRepo::get_by_id_active(&conn, &uuid).map_err(|e| match e {
+                medical_db::DbError::NotFound(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            })?;
             if rec.audio_path.as_os_str().is_empty() || !rec.audio_path.exists() {
                 warn!("mobile: soap generate rejected, no audio uploaded (409)");
                 return Err(StatusCode::CONFLICT);

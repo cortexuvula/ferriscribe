@@ -5,12 +5,16 @@
 //! identity strategy the cleanup drain uses to keep ONE file object
 //! pinned from classification through shred/unlink:
 //!
-//! 1. open the entry's PARENT directory with `O_DIRECTORY|O_NOFOLLOW`
-//!    (the pinned parent — all later name operations go through
-//!    `unlinkat(dir_fd, name)`, never through a re-resolved path);
-//! 2. `fstatat(.., AT_SYMLINK_NOFOLLOW)` the entry: a symlink is
-//!    reported as [`PinError::Symlink`] and NEVER followed or
-//!    destructively opened as though it were the authorized original;
+//! **Unix (`#[cfg(unix)]`):**
+//! 1. open the entry's PARENT directory with `O_DIRECTORY` (following
+//!    symlinks on the parent directory so a symlinked `storage_path`
+//!    directory works, while pinning that directory fd so all later name
+//!    operations go through `unlinkat(dir_fd, name)`, never through a
+//!    re-resolved path);
+//! 2. `fstatat(.., AT_SYMLINK_NOFOLLOW)` the entry: a symlink (or
+//!    non-regular entry) is reported as [`PinError::Symlink`] and NEVER
+//!    followed or destructively opened as though it were the authorized
+//!    original;
 //! 3. `openat(dir_fd, name, O_RDONLY|O_NOFOLLOW)` the file object and
 //!    `fstat` it — the returned handle IS the object whose identity
 //!    (volume/file ids, length, link count) the caller compares against
@@ -20,16 +24,32 @@
 //!    still-open handle verifies the link removed was the verified
 //!    object's.
 //!
+//! **Windows (`#[cfg(windows)]`):**
+//! 1. verify the parent directory exists (distinct [`PinError::ParentNotFound`]
+//!    when absent/unmounted or bare relative path with empty parent) and
+//!    canonicalize the parent directory;
+//! 2. inspect the target entry without following symlinks/reparse points
+//!    (`symlink_metadata` + `CreateFile`/OpenOptions with
+//!    `FILE_FLAG_OPEN_REPARSE_POINT`) and verify via
+//!    `GetFileInformationByHandle` that it is a regular non-reparse file;
+//! 3. expose volume serial number, 64-bit file index, link count, and
+//!    length via `GetFileInformationByHandle`;
+//! 4. on `unlink`/`shred_and_unlink`, re-open with `FILE_FLAG_OPEN_REPARSE_POINT`,
+//!    re-verify volume/file-index identity against the pinned handle,
+//!    optionally zero-fill + flush on the verified handle, and mark that
+//!    exact handle for deletion via `SetFileInformationByHandle(FileDispositionInfo)`.
+//!
 //! ## Threat boundary (documented, not claimed universal)
 //!
 //! The artifact guard excludes COOPERATING FerriScribe writers only.
 //! Against a hostile/foreign writer swapping the entry between our
-//! `fstatat` and `unlinkat` there is no atomic defense in POSIX; the
+//! `fstatat` and `unlinkat` on POSIX there is no atomic defense; the
 //! post-unlink link-count check detects the swap afterwards (bounded
 //! honest error) but cannot undo it. Advisory locks are not filesystem
-//! transactions; unsupported/ambiguous paths (symlinks, non-Unix
+//! transactions; unsupported/ambiguous paths (symlinks, non-Unix/Windows
 //! platforms, unresolvable aliases) fail CLOSED before destructive IO.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
@@ -40,6 +60,8 @@ use std::path::{Path, PathBuf};
 pub enum PinError {
     #[error("bound file object absent")]
     NotFound,
+    #[error("bound file's parent directory is absent or unmounted")]
+    ParentNotFound,
     #[error("bound path is a symlink — never followed for destruction")]
     Symlink,
     #[error("file-object identity unsupported on this platform")]
@@ -62,7 +84,8 @@ pub enum ByteClass {
 }
 
 /// OS file-object identity of a pinned file (Unix `st_dev`/`st_ino`,
-/// rendered as non-lossy decimal strings).
+/// Windows `dwVolumeSerialNumber`/`nFileIndex`, rendered as non-lossy
+/// decimal strings).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileObjectId {
     pub volume_id: String,
@@ -71,16 +94,84 @@ pub struct FileObjectId {
     pub len: u64,
 }
 
-/// One file object pinned behind its parent directory. Holds the parent
-/// directory handle and the open file handle; destruction consumes `self`
-/// so the handles cannot outlive the operation they authorized.
+/// One file object pinned behind its parent directory. Holds the open file
+/// handle (and on Unix, the pinned parent directory handle); destruction
+/// consumes `self` so the handles cannot outlive the operation they
+/// authorized.
 pub struct PinnedFile {
+    #[cfg(unix)]
     parent: File,
+    #[cfg(unix)]
     entry_c: CString,
+    #[cfg(windows)]
+    bound_path: PathBuf,
     entry_name: String,
     canonical_parent: PathBuf,
     handle: File,
     pre_nlink: u64,
+}
+
+#[cfg(any(unix, windows))]
+impl PinnedFile {
+    /// Read the pinned object's FULL bytes through the handle (the exact
+    /// object whose identity was verified — never a re-resolved path).
+    /// Used by the caller's full-AEAD authentication step.
+    pub fn read_all(&mut self) -> io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut buf = Vec::new();
+        self.handle
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| self.handle.read_to_end(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Stream the pinned object's bytes: SHA-256, length and the
+    /// first-bytes classification, all through the handle.
+    pub fn hash_and_classify(&mut self) -> io::Result<(String, u64, ByteClass)> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Seek, SeekFrom};
+        self.handle.seek(SeekFrom::Start(0))?;
+        let mut hasher = Sha256::new();
+        let mut first: Option<[u8; 3]> = None;
+        let mut prefix = [0u8; 3];
+        let mut have = 0usize;
+        let mut total = 0u64;
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = self.handle.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if have < 3 {
+                let take = (3 - have).min(n);
+                prefix[have..have + take].copy_from_slice(&chunk[..take]);
+                have += take;
+            }
+            hasher.update(&chunk[..n]);
+            total += n as u64;
+        }
+        if have == 3 {
+            first = Some(prefix);
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        let class = match first {
+            Some(f) if &f == b"FE1" => ByteClass::AeadCiphertext,
+            _ => ByteClass::Plaintext,
+        };
+        Ok((digest, total, class))
+    }
+
+    pub fn entry_name(&self) -> &str {
+        &self.entry_name
+    }
+
+    pub fn canonical_parent(&self) -> &Path {
+        &self.canonical_parent
+    }
+
+    pub fn pre_nlink(&self) -> u64 {
+        self.pre_nlink
+    }
 }
 
 #[cfg(unix)]
@@ -106,21 +197,29 @@ mod imp {
         /// must be a regular file — symlinks are refused, never followed.
         pub fn open(path: &Path) -> Result<super::PinnedFile, PinError> {
             let parent = path.parent().ok_or(PinError::NoParent)?;
+            if parent.as_os_str().is_empty() {
+                return Err(PinError::ParentNotFound);
+            }
             let entry = path.file_name().ok_or(PinError::NoParent)?;
             let entry_c =
                 CString::new(entry.as_encoded_bytes().to_vec()).map_err(|_| PinError::NoParent)?;
 
-            // 1. Pin the parent directory (no-follow on the final
-            //    component: a symlinked directory is not our data dir).
+            // 1. Pin the parent directory. Do NOT pass O_NOFOLLOW here so
+            //    symlinked storage_path directories work; O_DIRECTORY ensures
+            //    we pin a real directory, and O_NOFOLLOW is enforced strictly
+            //    on the target file entry via fstatat/openat below.
             let parent_file = std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .custom_flags(libc::O_DIRECTORY)
                 .open(parent)
                 .map_err(|e| match e.kind() {
-                    io::ErrorKind::NotFound => PinError::NotFound,
+                    io::ErrorKind::NotFound => PinError::ParentNotFound,
                     _ => PinError::Io(e),
                 })?;
-            let canonical_parent = std::fs::canonicalize(parent).map_err(PinError::Io)?;
+            let canonical_parent = std::fs::canonicalize(parent).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => PinError::ParentNotFound,
+                _ => PinError::Io(e),
+            })?;
 
             // 2. Classify the entry WITHOUT following it.
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -193,52 +292,6 @@ mod imp {
                 nlink: st.st_nlink as u64,
                 len: st.st_size as u64,
             })
-        }
-
-        /// Read the pinned object's FULL bytes through the handle (the
-        /// exact object whose identity was verified — never a re-resolved
-        /// path). Used by the caller's full-AEAD authentication step.
-        pub fn read_all(&mut self) -> io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            self.handle
-                .seek(std::io::SeekFrom::Start(0))
-                .and_then(|_| std::io::Read::read_to_end(&mut self.handle, &mut buf))?;
-            Ok(buf)
-        }
-
-        /// Stream the pinned object's bytes: SHA-256, length and the
-        /// first-bytes classification, all through the handle.
-        pub fn hash_and_classify(&mut self) -> io::Result<(String, u64, ByteClass)> {
-            use sha2::{Digest, Sha256};
-            self.handle.seek(std::io::SeekFrom::Start(0))?;
-            let mut hasher = Sha256::new();
-            let mut first: Option<[u8; 3]> = None;
-            let mut prefix = [0u8; 3];
-            let mut have = 0usize;
-            let mut total = 0u64;
-            let mut chunk = vec![0u8; 64 * 1024];
-            loop {
-                let n = std::io::Read::read(&mut self.handle, &mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                if have < 3 {
-                    let take = (3 - have).min(n);
-                    prefix[have..have + take].copy_from_slice(&chunk[..take]);
-                    have += take;
-                }
-                hasher.update(&chunk[..n]);
-                total += n as u64;
-            }
-            if have == 3 {
-                first = Some(prefix);
-            }
-            let digest = format!("{:x}", hasher.finalize());
-            let class = match first {
-                Some(f) if &f == b"FE1" => ByteClass::AeadCiphertext,
-                _ => ByteClass::Plaintext,
-            };
-            Ok((digest, total, class))
         }
 
         /// Remove the pinned entry through the pinned parent. After the
@@ -316,7 +369,7 @@ mod imp {
                 w.sync_all()
             });
             if let Err(e) = overwrite {
-                tracing::debug!(error = %e, "shred overwrite best-effort step failed");
+                tracing::debug!(io_kind = ?e.kind(), "shred overwrite best-effort step failed");
             }
             let rc = unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.entry_c.as_ptr(), 0) };
             if rc != 0 {
@@ -339,29 +392,215 @@ mod imp {
             }
             Ok(())
         }
+    }
+}
 
-        pub fn entry_name(&self) -> &str {
-            &self.entry_name
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, FileDispositionInfo,
+        GetFileInformationByHandle, SetFileInformationByHandle,
+    };
+
+    const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    fn get_file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `GetFileInformationByHandle` writes into `info`; the handle
+        // is owned by the live `File` for the duration of the call.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    fn same_object(a: &BY_HANDLE_FILE_INFORMATION, b: &BY_HANDLE_FILE_INFORMATION) -> bool {
+        a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+            && a.nFileIndexHigh == b.nFileIndexHigh
+            && a.nFileIndexLow == b.nFileIndexLow
+    }
+
+    fn is_regular_non_reparse(info: &BY_HANDLE_FILE_INFORMATION) -> bool {
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0
+    }
+
+    impl super::PinnedFile {
+        /// Pin `path`'s file object on Windows. Verifies the parent
+        /// directory exists (returning [`PinError::ParentNotFound`] when
+        /// absent/unmounted or bare relative path), opens the target with
+        /// `FILE_FLAG_OPEN_REPARSE_POINT`, and refuses symlinks/reparse
+        /// points and directories.
+        pub fn open(path: &Path) -> Result<super::PinnedFile, PinError> {
+            let parent = path.parent().ok_or(PinError::NoParent)?;
+            if parent.as_os_str().is_empty() {
+                return Err(PinError::ParentNotFound);
+            }
+            let entry = path.file_name().ok_or(PinError::NoParent)?;
+
+            // 1. Verify parent exists and is a directory (follows symlinks on
+            //    parent so symlinked storage_path directories work).
+            let parent_meta = std::fs::metadata(parent).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => PinError::ParentNotFound,
+                _ => PinError::Io(e),
+            })?;
+            if !parent_meta.is_dir() {
+                return Err(PinError::Io(io::Error::other(
+                    "bound path parent is not a directory",
+                )));
+            }
+            let canonical_parent = std::fs::canonicalize(parent).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => PinError::ParentNotFound,
+                _ => PinError::Io(e),
+            })?;
+            let bound_path = canonical_parent.join(entry);
+
+            // 2. Inspect entry without following symlinks/reparse points.
+            let meta = std::fs::symlink_metadata(&bound_path).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => PinError::NotFound,
+                _ => PinError::Io(e),
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(PinError::Symlink);
+            }
+
+            // 3. Open the entry without following reparse points and verify
+            //    attributes and identity via GetFileInformationByHandle.
+            let handle = std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_DATA | FILE_READ_ATTRIBUTES)
+                .share_mode(SHARE_ALL)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&bound_path)
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::NotFound => PinError::NotFound,
+                    _ => PinError::Io(e),
+                })?;
+            let info = get_file_info(&handle).map_err(PinError::Io)?;
+            if !is_regular_non_reparse(&info) {
+                return Err(PinError::Symlink);
+            }
+
+            Ok(super::PinnedFile {
+                bound_path,
+                entry_name: entry.to_string_lossy().into_owned(),
+                canonical_parent,
+                handle,
+                pre_nlink: info.nNumberOfLinks as u64,
+            })
         }
 
-        pub fn canonical_parent(&self) -> &Path {
-            &self.canonical_parent
+        /// The pinned object's OS identity via `GetFileInformationByHandle`.
+        pub fn identity(&self) -> io::Result<FileObjectId> {
+            let info = get_file_info(&self.handle)?;
+            let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+            let len = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+            Ok(FileObjectId {
+                volume_id: info.dwVolumeSerialNumber.to_string(),
+                file_id: file_index.to_string(),
+                nlink: info.nNumberOfLinks as u64,
+                len,
+            })
         }
 
-        pub fn pre_nlink(&self) -> u64 {
-            self.pre_nlink
+        /// Re-open the bound entry with WRITE access without following
+        /// reparse points, verifying that the writable handle resolves the
+        /// exact same volume + file index as the pinned read handle.
+        pub fn reopen_writable(&self) -> io::Result<File> {
+            let file = std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_DATA | FILE_READ_ATTRIBUTES)
+                .share_mode(SHARE_ALL)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.bound_path)?;
+            let mine = get_file_info(&self.handle)?;
+            let other = get_file_info(&file)?;
+            if !is_regular_non_reparse(&other) || !same_object(&mine, &other) {
+                return Err(io::Error::other(
+                    "writable re-open resolved a different object than the verified pin",
+                ));
+            }
+            Ok(file)
+        }
+
+        /// Delete the pinned file by re-opening with `DELETE` access without
+        /// following reparse points, re-verifying volume + file index
+        /// identity against `self.handle`, and setting `FileDispositionInfo`
+        /// directly on the verified handle.
+        pub fn unlink(self) -> io::Result<()> {
+            let del_handle = std::fs::OpenOptions::new()
+                .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+                .share_mode(SHARE_ALL)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.bound_path)?;
+            let mine = get_file_info(&self.handle)?;
+            let other = get_file_info(&del_handle)?;
+            if !is_regular_non_reparse(&other) || !same_object(&mine, &other) {
+                return Err(io::Error::other(
+                    "delete re-open resolved a different object than the verified pin",
+                ));
+            }
+            let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: `disp` is a valid `FILE_DISPOSITION_INFO` struct for the
+            // duration of the call and `del_handle` is a live `File` handle
+            // opened with `DELETE` access.
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    del_handle.as_raw_handle() as HANDLE,
+                    FileDispositionInfo,
+                    (&disp as *const FILE_DISPOSITION_INFO).cast(),
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Drop both handles before returning so the directory entry is
+            // removed before the caller checks filesystem state.
+            drop(del_handle);
+            drop(self.handle);
+            Ok(())
+        }
+
+        /// Best-effort zero-fill + flush on the verified writable handle,
+        /// then delete via handle-verified `unlink`.
+        pub fn shred_and_unlink(self) -> io::Result<()> {
+            let len = {
+                let info = get_file_info(&self.handle)?;
+                ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64)
+            };
+            let overwrite = self.reopen_writable().and_then(|mut w| -> io::Result<()> {
+                w.seek(SeekFrom::Start(0))?;
+                let zeros = vec![0u8; len.min(8 * 1024 * 1024) as usize];
+                let mut written = 0u64;
+                while written < len {
+                    let n = (len - written).min(zeros.len() as u64) as usize;
+                    w.write_all(&zeros[..n])?;
+                    written += n as u64;
+                }
+                w.sync_all()
+            });
+            if let Err(e) = overwrite {
+                tracing::debug!(io_kind = ?e.kind(), "shred overwrite best-effort step failed");
+            }
+            self.unlink()
         }
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::*;
 
     impl super::PinnedFile {
         pub fn open(_path: &Path) -> Result<super::PinnedFile, PinError> {
-            // Honest platform refusal: a Unix inode identity is never
-            // faked on another OS; the intent stays durable and pending.
+            // Honest platform refusal: never fake file-object identity on an
+            // unsupported OS; the intent stays durable and pending.
             Err(PinError::UnsupportedPlatform)
         }
         pub fn identity(&self) -> io::Result<FileObjectId> {
@@ -424,6 +663,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_refused_never_followed() {
         let dir = tmp();
@@ -436,13 +676,63 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"RIFF plaintext");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn missing_is_notfound() {
+    fn symlinked_parent_directory_is_allowed_while_target_symlink_is_refused() {
+        let dir = tmp();
+        let real_storage = dir.path().join("real_storage");
+        std::fs::create_dir(&real_storage).unwrap();
+        let linked_storage = dir.path().join("linked_storage");
+        std::os::unix::fs::symlink(&real_storage, &linked_storage).unwrap();
+
+        // Regular file inside a symlinked storage_path directory works.
+        let regular = real_storage.join("rec.wav");
+        std::fs::write(&regular, b"RIFF audio payload").unwrap();
+        let via_linked = linked_storage.join("rec.wav");
+        let pinned = PinnedFile::open(&via_linked).expect("symlinked parent dir must succeed");
+        assert_eq!(
+            pinned.canonical_parent(),
+            std::fs::canonicalize(&real_storage).unwrap()
+        );
+        pinned.shred_and_unlink().unwrap();
+        assert!(!regular.exists());
+
+        // A symlink target inside the symlinked parent directory is still refused.
+        let victim = dir.path().join("victim.wav");
+        std::fs::write(&victim, b"do not touch").unwrap();
+        let target_link = real_storage.join("bad.wav");
+        std::os::unix::fs::symlink(&victim, &target_link).unwrap();
+        assert!(matches!(
+            PinnedFile::open(&linked_storage.join("bad.wav")),
+            Err(PinError::Symlink)
+        ));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do not touch");
+    }
+
+    #[test]
+    fn missing_file_in_existing_parent_is_notfound() {
         let dir = tmp();
         assert!(matches!(
             PinnedFile::open(&dir.path().join("gone.enc")),
             Err(PinError::NotFound)
         ));
+    }
+
+    #[test]
+    fn missing_parent_and_bare_relative_path_are_parent_not_found() {
+        let dir = tmp();
+        let unmounted = dir.path().join("unmounted_volume").join("rec.wav");
+        assert!(
+            matches!(PinnedFile::open(&unmounted), Err(PinError::ParentNotFound)),
+            "missing/unmounted parent dir must return ParentNotFound, not NotFound"
+        );
+        assert!(
+            matches!(
+                PinnedFile::open(Path::new("bare_relative.wav")),
+                Err(PinError::ParentNotFound)
+            ),
+            "bare relative path with empty parent must return ParentNotFound"
+        );
     }
 
     #[test]

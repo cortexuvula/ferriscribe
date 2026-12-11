@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { trashRetentionLabel } from './trashRetention';
+import { formatTrashDateTime, trashRetentionLabel } from './trashRetention';
 
 const DAY = 86_400_000;
 const NOW = new Date('2026-10-06T12:00:00Z').getTime();
@@ -58,6 +58,22 @@ describe('trashRetentionLabel', () => {
       expect(trashRetentionLabel(deletedAgo(window - threshold), window, NOW).nearExpiry).toBe(false);
       expect(trashRetentionLabel(deletedAgo(window - threshold + 0.01), window, NOW).nearExpiry).toBe(true);
       expect(trashRetentionLabel(deletedAgo(window), window, NOW).text).toBe('Pending permanent deletion');
+    },
+  );
+
+  it.each(['', 'not-a-date', '2026-99-99T99:99:99Z'])(
+    'handles invalid/malformed deleted_at (%j) gracefully without NaN or Invalid Date',
+    (badIso) => {
+      const label = trashRetentionLabel(badIso, 30, NOW);
+      expect(label.text).toBe('Retention eligibility unavailable');
+      expect(label.nearExpiry).toBe(false);
+      expect(label.text).not.toContain('NaN');
+      expect(label.text).not.toContain('Invalid Date');
+
+      const formatted = formatTrashDateTime(badIso);
+      expect(formatted).toBe('Unknown date');
+      expect(formatted).not.toContain('NaN');
+      expect(formatted).not.toContain('Invalid Date');
     },
   );
 });

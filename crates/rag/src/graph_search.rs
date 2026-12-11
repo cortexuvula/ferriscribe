@@ -72,7 +72,16 @@ impl GraphSearch {
             CREATE INDEX IF NOT EXISTS idx_graph_relations_from
                 ON graph_relations(from_id);
             CREATE INDEX IF NOT EXISTS idx_graph_relations_to
-                ON graph_relations(to_id);",
+                ON graph_relations(to_id);
+
+            CREATE TABLE IF NOT EXISTS graph_entity_documents (
+                entity_id   TEXT NOT NULL,
+                document_id TEXT NOT NULL,
+                PRIMARY KEY (entity_id, document_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_graph_entity_documents_doc
+                ON graph_entity_documents(document_id);",
         )
         .map_err(|e| RagError::Database(format!("failed to create graph tables: {e}")))?;
 
@@ -96,12 +105,23 @@ impl GraphSearch {
             .map_err(|e| RagError::Database(e.to_string()))?;
         let pattern = format!("%{}%", query.to_lowercase());
 
-        // Step 1: Find entities matching the query by name
+        // Step 1: Find entities matching the query by name, excluding entities
+        // whose only provenance rows belong to soft-deleted recordings.
+        // Standalone entities (no provenance rows) and non-recording documents
+        // remain visible.
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, entity_type, properties
-                 FROM graph_entities
-                 WHERE LOWER(name) LIKE ?1
+                "SELECT e.id, e.name, e.entity_type, e.properties
+                 FROM graph_entities e
+                 WHERE LOWER(e.name) LIKE ?1
+                   AND (
+                       NOT EXISTS (SELECT 1 FROM graph_entity_documents d WHERE d.entity_id = e.id)
+                       OR EXISTS (
+                           SELECT 1 FROM graph_entity_documents d
+                           LEFT JOIN recordings r ON r.id = d.document_id
+                           WHERE d.entity_id = e.id AND r.deleted_at IS NULL
+                       )
+                   )
                  LIMIT ?2",
             )
             .map_err(|e| RagError::Database(e.to_string()))?;
@@ -148,6 +168,14 @@ impl GraphSearch {
                      FROM graph_relations r
                      JOIN graph_entities e ON e.id = r.to_id
                      WHERE r.from_id = ?1
+                       AND (
+                           NOT EXISTS (SELECT 1 FROM graph_entity_documents d WHERE d.entity_id = e.id)
+                           OR EXISTS (
+                               SELECT 1 FROM graph_entity_documents d
+                               LEFT JOIN recordings rec ON rec.id = d.document_id
+                               WHERE d.entity_id = e.id AND rec.deleted_at IS NULL
+                           )
+                       )
                      LIMIT ?2",
                 )
                 .map_err(|e| RagError::Database(e.to_string()))?;
@@ -195,6 +223,14 @@ impl GraphSearch {
                      FROM graph_relations r
                      JOIN graph_entities e ON e.id = r.from_id
                      WHERE r.to_id = ?1
+                       AND (
+                           NOT EXISTS (SELECT 1 FROM graph_entity_documents d WHERE d.entity_id = e.id)
+                           OR EXISTS (
+                               SELECT 1 FROM graph_entity_documents d
+                               LEFT JOIN recordings rec ON rec.id = d.document_id
+                               WHERE d.entity_id = e.id AND rec.deleted_at IS NULL
+                           )
+                       )
                      LIMIT ?2",
                 )
                 .map_err(|e| RagError::Database(e.to_string()))?;
@@ -271,6 +307,111 @@ impl GraphSearch {
         .map_err(|e| RagError::Database(e.to_string()))?;
 
         Ok(())
+    }
+
+    /// Persist a graph entity node and record its provenance link to `doc_id`.
+    ///
+    /// When `doc_id` is later deleted via [`delete_by_document`], this link is
+    /// removed; once an entity has no remaining document links it is pruned
+    /// along with any incident relations.
+    pub fn store_entity_for_document(
+        &self,
+        entity: &GraphEntity,
+        doc_id: Uuid,
+    ) -> Result<(), RagError> {
+        self.ensure_tables()?;
+
+        let conn = self
+            .db
+            .conn()
+            .map_err(|e| RagError::Database(e.to_string()))?;
+        let tx = medical_db::unchecked_transaction_immediate(&conn)
+            .map_err(|e| RagError::Database(e.to_string()))?;
+
+        let entity_type = format!("{:?}", entity.entity_type).to_lowercase();
+        let entity_id = entity.id.to_string();
+
+        tx.execute(
+            "INSERT OR REPLACE INTO graph_entities (id, name, entity_type, properties)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                &entity_id,
+                entity.name,
+                entity_type,
+                entity.properties.to_string(),
+            ],
+        )
+        .map_err(|e| RagError::Database(e.to_string()))?;
+
+        tx.execute(
+            "INSERT OR IGNORE INTO graph_entity_documents (entity_id, document_id)
+             VALUES (?1, ?2)",
+            rusqlite::params![&entity_id, doc_id.to_string()],
+        )
+        .map_err(|e| RagError::Database(e.to_string()))?;
+
+        tx.commit().map_err(|e| RagError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Remove provenance links for `doc_id` and prune any graph entities (and
+    /// incident relations) whose last provenance link was `doc_id`.
+    ///
+    /// Entities still referenced by another document — as well as standalone
+    /// entities stored via [`store_entity`] without provenance — are kept.
+    /// Returns the number of pruned entities.
+    pub fn delete_by_document(&self, doc_id: Uuid) -> Result<usize, RagError> {
+        self.ensure_tables()?;
+
+        let conn = self
+            .db
+            .conn()
+            .map_err(|e| RagError::Database(e.to_string()))?;
+        let tx = medical_db::unchecked_transaction_immediate(&conn)
+            .map_err(|e| RagError::Database(e.to_string()))?;
+
+        let doc_str = doc_id.to_string();
+        let candidates: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT entity_id FROM graph_entity_documents WHERE document_id = ?1")
+                .map_err(|e| RagError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([&doc_str], |row| row.get::<_, String>(0))
+                .map_err(|e| RagError::Database(e.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| RagError::Database(e.to_string()))?
+        };
+
+        tx.execute(
+            "DELETE FROM graph_entity_documents WHERE document_id = ?1",
+            [&doc_str],
+        )
+        .map_err(|e| RagError::Database(e.to_string()))?;
+
+        let mut pruned = 0usize;
+        for entity_id in &candidates {
+            let still_referenced: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM graph_entity_documents WHERE entity_id = ?1",
+                    [entity_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| RagError::Database(e.to_string()))?;
+            if still_referenced == 0 {
+                tx.execute(
+                    "DELETE FROM graph_relations WHERE from_id = ?1 OR to_id = ?1",
+                    [entity_id],
+                )
+                .map_err(|e| RagError::Database(e.to_string()))?;
+                let removed = tx
+                    .execute("DELETE FROM graph_entities WHERE id = ?1", [entity_id])
+                    .map_err(|e| RagError::Database(e.to_string()))?;
+                pruned += removed;
+            }
+        }
+
+        tx.commit().map_err(|e| RagError::Database(e.to_string()))?;
+        Ok(pruned)
     }
 
     /// Persist a directed relation between two graph entities.
@@ -512,5 +653,69 @@ mod tests {
             .filter(|r| r.content.contains("Headache"))
             .count();
         assert_eq!(headache_count, 1, "relation should not be duplicated");
+    }
+
+    #[test]
+    fn document_provenance_prunes_unshared_entities_and_keeps_shared_or_standalone() {
+        let db = make_db();
+        let graph = GraphSearch::new(db);
+
+        let doc_a = Uuid::new_v4();
+        let doc_b = Uuid::new_v4();
+
+        let only_a = make_entity(10, "Warfarin", EntityType::Drug);
+        let shared = make_entity(11, "Aspirin", EntityType::Drug);
+        let standalone = make_entity(12, "Lisinopril", EntityType::Drug);
+
+        graph.store_entity_for_document(&only_a, doc_a).unwrap();
+        graph.store_entity_for_document(&shared, doc_a).unwrap();
+        graph.store_entity_for_document(&shared, doc_b).unwrap();
+        graph.store_entity(&standalone).unwrap();
+        graph
+            .store_relation(&make_relation(10, 11, RelationType::Treats))
+            .unwrap();
+
+        // Deleting doc_a prunes Warfarin (and its relation), keeps Aspirin (still in doc_b)
+        // and keeps Lisinopril (standalone without provenance).
+        let pruned_a = graph.delete_by_document(doc_a).unwrap();
+        assert_eq!(pruned_a, 1);
+        assert!(graph.search("Warfarin", 10).unwrap().is_empty());
+        assert_eq!(graph.search("Aspirin", 10).unwrap().len(), 1);
+        assert_eq!(graph.search("Lisinopril", 10).unwrap().len(), 1);
+
+        // Deleting doc_b now prunes Aspirin; standalone Lisinopril still survives.
+        let pruned_b = graph.delete_by_document(doc_b).unwrap();
+        assert_eq!(pruned_b, 1);
+        assert!(graph.search("Aspirin", 10).unwrap().is_empty());
+        assert_eq!(graph.search("Lisinopril", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_excludes_entities_only_from_soft_deleted_recordings() {
+        use medical_core::types::recording::Recording;
+        use medical_db::recordings::RecordingsRepo;
+        use std::path::PathBuf;
+
+        let db = make_db();
+        let rec = Recording::new("graph-trash.wav", PathBuf::from("/audio/graph-trash.wav"));
+        {
+            let conn = db.conn().unwrap();
+            RecordingsRepo::insert(&conn, &rec).unwrap();
+        }
+
+        let graph = GraphSearch::new(Arc::clone(&db));
+        let entity = make_entity(20, "Metformin", EntityType::Drug);
+        graph.store_entity_for_document(&entity, rec.id).unwrap();
+
+        assert_eq!(graph.search("Metformin", 10).unwrap().len(), 1);
+
+        {
+            let conn = db.conn().unwrap();
+            RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
+        }
+        assert!(
+            graph.search("Metformin", 10).unwrap().is_empty(),
+            "soft-deleted recording's exclusive graph entities must be hidden from search"
+        );
     }
 }

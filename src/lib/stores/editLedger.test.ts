@@ -5,6 +5,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
 import { invoke } from '@tauri-apps/api/core';
 import { editLedger } from './editLedger.svelte';
+import { editorFrontier } from './editorFrontier';
 import type { ContentField, EditReceiptWire } from '../api/editOperations';
 
 const invokeMock = vi.mocked(invoke);
@@ -697,5 +698,101 @@ describe('freeze/resume participant interface (S16-7/8 frontend half)', () => {
     await bootAndEnsure();
     editLedger.freeze('attempt-uuid-A');
     await expect(editLedger.commit(TARGET_A, 'x')).rejects.toThrow(/frozen/i);
+  });
+});
+
+describe('purge eviction — close-barrier unblock & RAM PHI clearance', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    editorFrontier.resetForTests();
+  });
+
+  it('evictRecordings removes purged PHI entries + publication seals and unblocks close barrier while keeping other recordings', async () => {
+    await bootAndEnsure();
+    editLedger.ensureTarget({
+      ...TARGET_B,
+      sessionId: IDS.sessionId,
+      baseGeneration: '0',
+    });
+    editLedger.ensureTarget({
+      ...TARGET_OTHER_RECORDING,
+      sessionId: IDS.sessionId,
+      baseGeneration: '0',
+    });
+
+    // Leave unsettled dirty PHI on TARGET_A & TARGET_B (same recording) and saved text on TARGET_OTHER_RECORDING.
+    editLedger.acceptInput(TARGET_A, 'Patient John Doe private transcript');
+    editLedger.acceptInput(TARGET_B, 'Private SOAP note');
+    await editLedger.commit(TARGET_OTHER_RECORDING, 'other recording content');
+    editLedger.sealPublication('pub-nonce-1', [TARGET_A, TARGET_OTHER_RECORDING]);
+
+    // Before eviction: close barrier refuses because TARGET_A/B are unsettled.
+    editLedger.freeze('attempt-before-evict');
+    expect(editLedger.frozenReport('attempt-before-evict').hasUnsettledWork).toBe(true);
+    await expect(editLedger.acknowledgeFrozen('attempt-before-evict')).rejects.toThrow(/retained/);
+    editLedger.resume('attempt-before-evict');
+
+    // Evict the purged recording.
+    editLedger.evictRecordings([TARGET_A.recordingId]);
+
+    expect(editLedger.getLatest(TARGET_A)).toBeNull();
+    expect(editLedger.getLatest(TARGET_B)).toBeNull();
+    expect(editLedger.needsAttention(TARGET_A)).toBe(false);
+    expect(editLedger.needsAttention(TARGET_B)).toBe(false);
+    expect(editLedger.publicationSealed(TARGET_A)).toBe(false);
+    // Unrelated recording's text and publication seal remain intact.
+    expect(editLedger.getLatest(TARGET_OTHER_RECORDING)).toBe('other recording content');
+    expect(editLedger.publicationSealed(TARGET_OTHER_RECORDING)).toBe(true);
+
+    // After eviction: close barrier reports clean and acknowledges!
+    editLedger.freeze('attempt-after-evict');
+    expect(editLedger.frozenReport('attempt-after-evict').hasUnsettledWork).toBe(false);
+    await expect(editLedger.acknowledgeFrozen('attempt-after-evict')).resolves.toBeUndefined();
+    editLedger.resume('attempt-after-evict');
+  });
+
+  it('editorFrontier.evictRecordings cancels pending autosave timers and clears identities/tokens', async () => {
+    vi.useFakeTimers();
+    await bootAndEnsure();
+
+    const identityA = {
+      appEpoch: IDS.appEpoch,
+      sessionId: IDS.sessionId,
+      recordingId: TARGET_A.recordingId,
+      incarnation: TARGET_A.incarnation,
+      generations: {
+        transcript: '0',
+        soap_note: '0',
+        referral: '0',
+        letter: '0',
+        peer_discussion: '0',
+        chat: '0',
+        synopsis: '0',
+      },
+    };
+    const identityOther = {
+      ...identityA,
+      recordingId: TARGET_OTHER_RECORDING.recordingId,
+      incarnation: TARGET_OTHER_RECORDING.incarnation,
+    };
+
+    editorFrontier.adoptIdentity(identityA);
+    editorFrontier.adoptIdentity(identityOther);
+    editLedger.acceptInput(TARGET_A, 'pending autosave draft');
+    editorFrontier.schedule(TARGET_A, 'pending autosave draft');
+
+    const callsBefore = invokeMock.mock.calls.length;
+    editorFrontier.evictRecordings([TARGET_A.recordingId]);
+    editLedger.evictRecordings([TARGET_A.recordingId]);
+
+    expect(editorFrontier.identity(TARGET_A.recordingId)).toBeUndefined();
+    expect(editorFrontier.token(TARGET_A)).toBe(0);
+    expect(editorFrontier.hasDraft(TARGET_A.recordingId)).toBe(false);
+    // Unrelated recording remains tracked.
+    expect(editorFrontier.identity(TARGET_OTHER_RECORDING.recordingId)).toEqual(identityOther);
+
+    // Advancing past the 1000ms debounce must NOT fire register/save IPC for the evicted recording.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(invokeMock.mock.calls.length).toBe(callsBefore);
   });
 });

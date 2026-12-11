@@ -37,6 +37,11 @@ fs2 = "0.4"
 # workspace dependency (0.2.191); narrow OS helper only.
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# Windows file-object identity & handle-bound delete/shred for PinnedFile.
+# Already a locked workspace dependency (0.61.2 in Cargo.lock).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 # Test-only: pre_exec FD_CLOEXEC control in the inherited-description
 # release test (R1); production code releases via fs2 unlock.

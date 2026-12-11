@@ -109,9 +109,11 @@ impl VectorsRepo {
     /// pollute search results with a zero-similarity entry.
     pub fn get_all_embeddings(conn: &Connection) -> DbResult<Vec<EmbeddingRecord>> {
         let mut stmt = conn.prepare(
-            "SELECT id, document_id, content, embedding
-             FROM document_chunks
-             WHERE embedding IS NOT NULL",
+            "SELECT dc.id, dc.document_id, dc.content, dc.embedding
+             FROM document_chunks dc
+             LEFT JOIN recordings r ON r.id = dc.document_id
+             WHERE dc.embedding IS NOT NULL
+               AND r.deleted_at IS NULL",
         )?;
 
         // Read the raw columns first (real DB errors propagate via `?`),
@@ -163,9 +165,11 @@ impl VectorsRepo {
     /// [`get_all_embeddings`]).
     pub fn get_all_embedding_vectors(conn: &Connection) -> DbResult<Vec<EmbeddingVectorRecord>> {
         let mut stmt = conn.prepare(
-            "SELECT id, document_id, embedding
-             FROM document_chunks
-             WHERE embedding IS NOT NULL",
+            "SELECT dc.id, dc.document_id, dc.embedding
+             FROM document_chunks dc
+             LEFT JOIN recordings r ON r.id = dc.document_id
+             WHERE dc.embedding IS NOT NULL
+               AND r.deleted_at IS NULL",
         )?;
 
         let raw: Vec<(String, String, Vec<u8>)> = stmt
@@ -212,7 +216,13 @@ impl VectorsRepo {
             return Ok(HashMap::new());
         }
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT id, content FROM document_chunks WHERE id IN ({placeholders})");
+        let sql = format!(
+            "SELECT dc.id, dc.content
+             FROM document_chunks dc
+             LEFT JOIN recordings r ON r.id = dc.document_id
+             WHERE dc.id IN ({placeholders})
+               AND r.deleted_at IS NULL"
+        );
         let mut stmt = conn.prepare(&sql)?;
         let params: Vec<&dyn rusqlite::ToSql> =
             ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
@@ -290,7 +300,9 @@ impl VectorsRepo {
             "SELECT dc.id, dc.document_id, dc.content, f.rank
              FROM chunks_fts f
              JOIN document_chunks dc ON dc.rowid = f.rowid
+             LEFT JOIN recordings r ON r.id = dc.document_id
              WHERE chunks_fts MATCH ?1
+               AND r.deleted_at IS NULL
              ORDER BY f.rank
              LIMIT ?2",
         )?;
@@ -593,5 +605,84 @@ mod tests {
         let all = VectorsRepo::get_all_embeddings(&conn).unwrap();
         assert_eq!(all[0].content, "updated");
         assert_eq!(all[0].embedding, vec![2.0_f32]);
+    }
+
+    #[test]
+    fn queries_exclude_soft_deleted_recordings_but_keep_active_and_non_recording_docs() {
+        use crate::recordings::RecordingsRepo;
+        use medical_core::types::recording::Recording;
+        use std::path::PathBuf;
+
+        let conn = migrated_conn();
+        let active_rec = Recording::new("active.wav", PathBuf::from("/audio/active.wav"));
+        let trashed_rec = Recording::new("trashed.wav", PathBuf::from("/audio/trashed.wav"));
+        RecordingsRepo::insert(&conn, &active_rec).unwrap();
+        RecordingsRepo::insert(&conn, &trashed_rec).unwrap();
+
+        let emb = vec![1.0_f32, 0.0];
+        VectorsRepo::insert_chunk(
+            &conn,
+            "c-active",
+            &active_rec.id.to_string(),
+            "sharedclinicalterm active",
+            Some(&emb),
+            0,
+            "{}",
+        )
+        .unwrap();
+        VectorsRepo::insert_chunk(
+            &conn,
+            "c-trashed",
+            &trashed_rec.id.to_string(),
+            "sharedclinicalterm trashed",
+            Some(&emb),
+            0,
+            "{}",
+        )
+        .unwrap();
+        VectorsRepo::insert_chunk(
+            &conn,
+            "c-nonrec",
+            "standalone-guideline-doc",
+            "sharedclinicalterm guideline",
+            Some(&emb),
+            0,
+            "{}",
+        )
+        .unwrap();
+
+        RecordingsRepo::soft_delete(&conn, &trashed_rec.id).unwrap();
+
+        let all_emb = VectorsRepo::get_all_embeddings(&conn).unwrap();
+        let emb_ids: Vec<&str> = all_emb.iter().map(|r| r.id.as_str()).collect();
+        assert!(emb_ids.contains(&"c-active"));
+        assert!(emb_ids.contains(&"c-nonrec"));
+        assert!(!emb_ids.contains(&"c-trashed"));
+
+        let vecs = VectorsRepo::get_all_embedding_vectors(&conn).unwrap();
+        let vec_ids: Vec<&str> = vecs.iter().map(|r| r.id.as_str()).collect();
+        assert!(vec_ids.contains(&"c-active"));
+        assert!(vec_ids.contains(&"c-nonrec"));
+        assert!(!vec_ids.contains(&"c-trashed"));
+
+        let hydrated = VectorsRepo::get_content_by_ids(
+            &conn,
+            &["c-active".into(), "c-trashed".into(), "c-nonrec".into()],
+        )
+        .unwrap();
+        assert!(hydrated.contains_key("c-active"));
+        assert!(hydrated.contains_key("c-nonrec"));
+        assert!(!hydrated.contains_key("c-trashed"));
+
+        let fts = VectorsRepo::search_fts(&conn, "sharedclinicalterm", 10).unwrap();
+        let fts_ids: Vec<&str> = fts.iter().map(|r| r.id.as_str()).collect();
+        assert!(fts_ids.contains(&"c-active"));
+        assert!(fts_ids.contains(&"c-nonrec"));
+        assert!(!fts_ids.contains(&"c-trashed"));
+
+        // Restoring the recording makes its chunks queryable again.
+        RecordingsRepo::restore(&conn, &trashed_rec.id).unwrap();
+        let fts_after = VectorsRepo::search_fts(&conn, "sharedclinicalterm", 10).unwrap();
+        assert_eq!(fts_after.len(), 3);
     }
 }

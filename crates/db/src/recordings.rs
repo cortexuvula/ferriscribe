@@ -162,7 +162,11 @@ fn purge_row_under_predicate(
         &format!(
             "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
              SELECT rowid, id, filename, transcript, soap_note, referral, letter, patient_name
-             FROM recordings WHERE {fragment}"
+             FROM recordings
+             WHERE ({fragment})
+               AND NOT EXISTS (
+                   SELECT 1 FROM recordings_fts_docsize d WHERE d.id = recordings.rowid
+               )"
         ),
         rusqlite::params_from_iter(values.iter()),
     )?;
@@ -182,6 +186,9 @@ fn purge_row_under_predicate(
     // chunks, and ledger all roll back together and the error propagates
     // before ANY artifact cleanup runs.
     crate::vectors::VectorsRepo::delete_by_document(tx, &id_str)?;
+    // If the lazily-created RAG graph provenance table exists, prune links for
+    // this purged recording and remove entities exclusively sourced from it.
+    prune_graph_provenance_in_tx(tx, &id_str)?;
     // Audio evidence dies with its row (Stage02 B1a): state and
     // reservations for the purged recording are removed in the SAME
     // transaction as the row deletion.
@@ -198,6 +205,77 @@ fn purge_row_under_predicate(
         )?;
     }
     Ok(true)
+}
+
+/// Prune `graph_entity_documents` provenance for a purged recording and remove
+/// any `graph_entities`/`graph_relations` whose last provenance link was that
+/// recording. No-op when the lazily created RAG graph tables do not exist yet.
+fn prune_graph_provenance_in_tx(tx: &rusqlite::Transaction<'_>, doc_id: &str) -> DbResult<()> {
+    let has_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'graph_entity_documents')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(());
+    }
+    let candidates: Vec<String> = {
+        let mut stmt =
+            tx.prepare("SELECT entity_id FROM graph_entity_documents WHERE document_id = ?1")?;
+        let rows = stmt.query_map([doc_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    tx.execute(
+        "DELETE FROM graph_entity_documents WHERE document_id = ?1",
+        [doc_id],
+    )?;
+    for entity_id in &candidates {
+        let still_referenced: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM graph_entity_documents WHERE entity_id = ?1",
+            [entity_id],
+            |r| r.get(0),
+        )?;
+        if still_referenced == 0 {
+            tx.execute(
+                "DELETE FROM graph_relations WHERE from_id = ?1 OR to_id = ?1",
+                [entity_id],
+            )?;
+            tx.execute("DELETE FROM graph_entities WHERE id = ?1", [entity_id])?;
+        }
+    }
+    Ok(())
+}
+
+/// Merge all FTS5 LSM segments in `recordings_fts` and `chunks_fts` after a
+/// permanent purge so tombstone segments containing deleted PHI tokens are
+/// physically eliminated from `*_fts_data` (and never carried forward into
+/// `VACUUM INTO` backups). Runs inside the purge transaction so any rollback
+/// restores prior FTS state atomically.
+fn optimize_fts_after_purge(tx: &rusqlite::Transaction<'_>) -> DbResult<()> {
+    tx.execute(
+        "INSERT INTO recordings_fts(recordings_fts) VALUES('optimize')",
+        [],
+    )?;
+    tx.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')", [])?;
+    Ok(())
+}
+
+/// Best-effort `PRAGMA wal_checkpoint(TRUNCATE)` outside the purge transaction
+/// immediately after commit so pre-purge PHI frames do not linger in the WAL.
+/// Non-fatal when a concurrent reader holds the WAL or on an in-memory DB.
+fn checkpoint_wal_truncate_best_effort(conn: &Connection) {
+    if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        tracing::debug!(
+            error_kind = crate::sqlite_error_category(&e),
+            "post-purge WAL truncate checkpoint deferred"
+        );
+    }
 }
 
 /// Transactional-outbox merge shared by ALL four purge APIs (Stage08 C1 /
@@ -584,8 +662,13 @@ impl RecordingsRepo {
                 Self::row_to_recording(row)
             })?
             .filter_map(|r| {
-                r.map_err(|e| tracing::warn!(error = %e, "dropping unreadable row"))
-                    .ok()
+                r.map_err(|e| {
+                    tracing::warn!(
+                        error_kind = crate::sqlite_error_category(&e),
+                        "dropping unreadable row"
+                    )
+                })
+                .ok()
             })
             .map(|rec| RecordingSummary::from(&rec))
             .collect();
@@ -1204,16 +1287,36 @@ impl RecordingsRepo {
         Ok(())
     }
 
-    /// Delete a recording by ID.
+    /// Delete a recording by ID (test-only helper; production code must use
+    /// the soft-delete + ledgered/qualified purge pipeline).
     ///
     /// # Errors
     ///
     /// Returns [`DbError::NotFound`] if the recording does not exist.
+    #[cfg(test)]
     pub fn delete(conn: &Connection, id: &Uuid) -> DbResult<()> {
-        let rows = conn.execute("DELETE FROM recordings WHERE id = ?1", [id.to_string()])?;
+        let id_str = id.to_string();
+        let tx = crate::unchecked_transaction_immediate(conn)?;
+        tx.execute(
+            "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
+             SELECT rowid, id, filename, transcript, soap_note, referral, letter, patient_name
+             FROM recordings
+             WHERE id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM recordings_fts_docsize d WHERE d.id = recordings.rowid
+               )",
+            [&id_str],
+        )?;
+        let rows = tx.execute("DELETE FROM recordings WHERE id = ?1", [&id_str])?;
         if rows == 0 {
             return Err(DbError::NotFound(format!("recording {id}")));
         }
+        crate::vectors::VectorsRepo::delete_by_document(&tx, &id_str)?;
+        prune_graph_provenance_in_tx(&tx, &id_str)?;
+        crate::audio_artifacts::AudioArtifactsRepo::purge_state(&tx, id)?;
+        optimize_fts_after_purge(&tx)?;
+        tx.commit()?;
+        checkpoint_wal_truncate_best_effort(conn);
         Ok(())
     }
 
@@ -1229,9 +1332,10 @@ impl RecordingsRepo {
         // together. A crash between them leaves soft-deleted PHI still
         // searchable (disclosure), and a partial retry then fires the
         // trigger 'delete' against mismatched index state (SQLITE_CORRUPT).
-        // `unchecked_transaction` because repo methods receive `&Connection`
-        // (the crate's established pattern — see purge_soft_deleted_impl).
-        let tx = conn.unchecked_transaction()?;
+        // `unchecked_transaction_immediate` takes the WAL write lock up front
+        // so concurrent writers wait on `busy_timeout` instead of aborting
+        // with `SQLITE_BUSY_SNAPSHOT`.
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         let rows = tx.execute(
             "UPDATE recordings SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             rusqlite::params![now, id.to_string()],
@@ -1278,7 +1382,7 @@ impl RecordingsRepo {
     /// everything from a partner on the next pull.
     pub fn soft_delete_all(conn: &Connection) -> DbResult<Vec<Uuid>> {
         let now = chrono::Utc::now().to_rfc3339();
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         let id_strs: Vec<String> = {
             let mut stmt = tx.prepare("SELECT id FROM recordings WHERE deleted_at IS NULL")?;
             stmt.query_map([], |row| row.get::<_, String>(0))?
@@ -1350,7 +1454,7 @@ impl RecordingsRepo {
         end_iso: &str,
     ) -> DbResult<Vec<Uuid>> {
         let now = chrono::Utc::now().to_rfc3339();
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         let id_strs: Vec<String> = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT id FROM recordings WHERE {}",
@@ -1448,11 +1552,10 @@ impl RecordingsRepo {
     /// [`retention_soft_delete_older_than`](Self::retention_soft_delete_older_than)
     /// sweep.
     pub fn restore(conn: &Connection, id: &Uuid) -> DbResult<()> {
-        // Single transaction for the read + FTS insert + UPDATE: the FTS
-        // re-insert and the row UPDATE must land together, or a crash in
-        // between re-indexes a trashed row / untrashes an unindexed one and
-        // the next trigger 'delete' corrupts the index (SQLITE_CORRUPT).
-        let tx = conn.unchecked_transaction()?;
+        // Single IMMEDIATE transaction for the read + FTS insert + UPDATE:
+        // avoids WAL read-to-write snapshot upgrade failure and guarantees the
+        // FTS re-insert and row UPDATE land together.
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         Self::restore_row_within_tx(&tx, id)?;
         tx.commit()?;
         Ok(())
@@ -1528,7 +1631,10 @@ impl RecordingsRepo {
             Ok(true) => {}
             probe => {
                 if let Err(e) = probe {
-                    tracing::warn!(error = %e, "restore: FTS membership probe failed; re-indexing anyway");
+                    tracing::warn!(
+                        error_kind = e.phi_safe_category(),
+                        "restore: FTS membership probe failed; re-indexing anyway"
+                    );
                 }
                 tx.execute(
                     "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
@@ -1564,7 +1670,7 @@ impl RecordingsRepo {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         let mut restored = Vec::with_capacity(ids.len());
         for id in ids {
             match Self::restore_row_within_tx(&tx, id) {
@@ -1581,7 +1687,7 @@ impl RecordingsRepo {
     /// transaction, with the same per-row semantics as
     /// [`restore`](Self::restore). Returns the ids actually restored.
     pub fn restore_all(conn: &Connection) -> DbResult<Vec<Uuid>> {
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         let id_strs: Vec<String> = {
             let mut stmt = tx.prepare("SELECT id FROM recordings WHERE deleted_at IS NOT NULL")?;
             stmt.query_map([], |row| row.get::<_, String>(0))?
@@ -1622,7 +1728,7 @@ impl RecordingsRepo {
         start_iso: &str,
         end_iso: &str,
     ) -> DbResult<Vec<Uuid>> {
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         let id_strs: Vec<String> = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT id FROM recordings WHERE {}",
@@ -1680,23 +1786,38 @@ impl RecordingsRepo {
         limit: u32,
         offset: u32,
     ) -> DbResult<(Vec<TrashedRecordingSummary>, u32)> {
-        let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM recordings WHERE deleted_at IS NOT NULL",
+        // Read transaction keeps the total count and page query on the same
+        // snapshot. Both queries exclude rows with unparseable timestamps so
+        // `total` and page items stay consistent and chronological ordering
+        // handles mixed RFC3339 / SQLite datetime formats uniformly.
+        let tx = conn.unchecked_transaction()?;
+        let total: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM recordings
+             WHERE deleted_at IS NOT NULL
+               AND datetime(created_at) IS NOT NULL
+               AND datetime(COALESCE(local_deleted_at, deleted_at)) IS NOT NULL",
             [],
             |r| r.get(0),
         )?;
-        let mut stmt = conn.prepare(
-            "SELECT id, filename, patient_name, duration_seconds, created_at, COALESCE(local_deleted_at, deleted_at)
-             FROM recordings
-             WHERE deleted_at IS NOT NULL
-             ORDER BY COALESCE(local_deleted_at, deleted_at) DESC
-             LIMIT ?1 OFFSET ?2",
-        )?;
-        let rows = stmt
-            .query_map(rusqlite::params![limit, offset], |row| {
+        let (rows, dropped) = {
+            let mut stmt = tx.prepare(
+                "SELECT id, filename, patient_name, duration_seconds, created_at, COALESCE(local_deleted_at, deleted_at)
+                 FROM recordings
+                 WHERE deleted_at IS NOT NULL
+                   AND datetime(created_at) IS NOT NULL
+                   AND datetime(COALESCE(local_deleted_at, deleted_at)) IS NOT NULL
+                 ORDER BY datetime(COALESCE(local_deleted_at, deleted_at)) DESC, id ASC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
+            let mut rows = Vec::new();
+            let mut dropped = 0u32;
+            let iter = stmt.query_map(rusqlite::params![limit, offset], |row| {
                 let id_str: String = row.get(0)?;
                 let id = Uuid::parse_str(&id_str).map_err(|e| {
-                    tracing::warn!(error = %e, "unparseable recording id in trash listing");
+                    tracing::warn!(
+                        error_kind = "uuid_parse",
+                        "unparseable recording id in trash listing"
+                    );
                     rusqlite::Error::FromSqlConversionFailure(
                         0,
                         rusqlite::types::Type::Text,
@@ -1721,15 +1842,23 @@ impl RecordingsRepo {
                         "recordings.deleted_at",
                     )?,
                 })
-            })?
-            .filter_map(|r| {
-                r.map_err(
-                    |e| tracing::warn!(error = %e, "dropping unreadable row in trash listing"),
-                )
-                .ok()
-            })
-            .collect();
-        Ok((rows, total as u32))
+            })?;
+            for r in iter {
+                match r {
+                    Ok(item) => rows.push(item),
+                    Err(e) => {
+                        dropped += 1;
+                        tracing::warn!(
+                            error_kind = crate::sqlite_error_category(&e),
+                            "dropping unreadable row in trash listing"
+                        );
+                    }
+                }
+            }
+            (rows, dropped)
+        };
+        tx.commit()?;
+        Ok((rows, (total.max(0) as u32).saturating_sub(dropped)))
     }
 
     /// Retention sweep: soft-delete every visible recording older than the
@@ -1808,15 +1937,21 @@ impl RecordingsRepo {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
             })?
             .filter_map(|r| {
-                r.map_err(
-                    |e| tracing::warn!(error = %e, "dropping unreadable row in tombstone listing"),
-                )
+                r.map_err(|e| {
+                    tracing::warn!(
+                        error_kind = crate::sqlite_error_category(&e),
+                        "dropping unreadable row in tombstone listing"
+                    )
+                })
                 .ok()
             })
             .filter_map(|(id_str, path)| match Uuid::parse_str(&id_str) {
                 Ok(id) => Some((id, path.unwrap_or_default())),
-                Err(e) => {
-                    tracing::warn!(error = %e, "unparseable recording id in tombstone listing");
+                Err(_) => {
+                    tracing::warn!(
+                        error_kind = "uuid_parse",
+                        "unparseable recording id in tombstone listing"
+                    );
                     None
                 }
             })
@@ -1861,10 +1996,13 @@ impl RecordingsRepo {
     /// which SQLite reports as `SQLITE_CORRUPT` ("database disk image is
     /// malformed") — the raw `DELETE` this replaces never succeeded.
     ///
-    /// The server-side tombstone sweeper should call
-    /// [`RecordingsRepo::purge_soft_deleted_with_ledger`] instead, which
-    /// additionally records each purged id in the `purged_recordings`
-    /// resurrection-blocking ledger inside the same transaction.
+    /// **Production callers should use
+    /// [`RecordingsRepo::purge_soft_deleted_with_ledger`],
+    /// [`RecordingsRepo::purge_soft_deleted_older_than_with_ledger_outcome_qualified`],
+    /// or [`RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified`]**
+    /// so every permanent deletion writes the `purged_recordings` ledger that
+    /// prevents sync resurrection. This non-ledger variant is retained for
+    /// non-ledgered test fixtures.
     ///
     /// # Errors
     ///
@@ -1959,35 +2097,51 @@ impl RecordingsRepo {
     pub fn list_soft_deleted_snapshot(
         conn: &Connection,
     ) -> DbResult<(Vec<TrashPurgeSnapshotCandidate>, u32)> {
-        let mut stmt = conn.prepare(
-            "SELECT id, deleted_at FROM recordings
-              WHERE deleted_at IS NOT NULL
-                AND (encryption_pending IS NULL OR encryption_pending = 0)",
-        )?;
-        let candidates = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .filter_map(|r| {
-                r.map_err(
-                    |e| tracing::warn!(error = %e, "dropping unreadable row in trash snapshot"),
-                )
-                .ok()
-            })
-            .filter_map(|(id_str, deleted_at)| match Uuid::parse_str(&id_str) {
-                Ok(id) => Some(TrashPurgeSnapshotCandidate { id, deleted_at }),
-                Err(e) => {
-                    tracing::warn!(error = %e, "unparseable recording id in trash snapshot");
-                    None
-                }
-            })
-            .collect();
-        let protected: i64 = conn.query_row(
+        // Read transaction keeps the candidate list and protected count on
+        // the exact same snapshot so concurrent `set_encryption_done` cannot
+        // drop a row from both or double-count it.
+        let tx = conn.unchecked_transaction()?;
+        let candidates = {
+            let mut stmt = tx.prepare(
+                "SELECT id, deleted_at FROM recordings
+                  WHERE deleted_at IS NOT NULL
+                    AND (encryption_pending IS NULL OR encryption_pending = 0)",
+            )?;
+            let rows: Vec<TrashPurgeSnapshotCandidate> = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .filter_map(|r| {
+                    r.map_err(|e| {
+                        tracing::warn!(
+                            error_kind = crate::sqlite_error_category(&e),
+                            "dropping unreadable row in trash snapshot"
+                        )
+                    })
+                    .ok()
+                })
+                .filter_map(|(id_str, deleted_at)| match Uuid::parse_str(&id_str) {
+                    Ok(id) => Some(TrashPurgeSnapshotCandidate { id, deleted_at }),
+                    Err(_) => {
+                        tracing::warn!(
+                            error_kind = "uuid_parse",
+                            "unparseable recording id in trash snapshot"
+                        );
+                        None
+                    }
+                })
+                .collect();
+            rows
+        };
+        let protected: i64 = tx.query_row(
             "SELECT COUNT(*) FROM recordings
-              WHERE deleted_at IS NOT NULL AND encryption_pending = 1",
+              WHERE deleted_at IS NOT NULL
+                AND encryption_pending IS NOT NULL
+                AND encryption_pending != 0",
             [],
             |r| r.get(0),
         )?;
+        tx.commit()?;
         Ok((candidates, protected.max(0) as u32))
     }
 
@@ -2029,7 +2183,7 @@ impl RecordingsRepo {
     ) -> DbResult<SnapshotPurgeOutcome> {
         use rusqlite::OptionalExtension;
 
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         let purged_at = Utc::now().to_rfc3339();
         let mut outcome = SnapshotPurgeOutcome::default();
         // Captured bindings (path + generation + authorized finalized
@@ -2037,7 +2191,11 @@ impl RecordingsRepo {
         // (id, path) per the reviewed C1 interface; the generation and
         // evidence are internal capture-before-cascade.
         let mut captured: Vec<CapturedBinding> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::with_capacity(snapshot.len());
         for cand in snapshot {
+            if !seen_ids.insert(cand.id) {
+                continue;
+            }
             let id_str = cand.id.to_string();
             // Classify under the reviewed identity, inside the transaction.
             // `deleted_at = ?2` string-compares the raw stored values, so
@@ -2104,7 +2262,13 @@ impl RecordingsRepo {
         // for every purged row's CURRENT audio path IN THIS TRANSACTION,
         // BEFORE the commit.
         outcome.cleanup_enqueued = merge_cleanup_intent(&tx, &captured, proofs)?;
+        if !outcome.purged.is_empty() {
+            optimize_fts_after_purge(&tx)?;
+        }
         tx.commit()?;
+        if !outcome.purged.is_empty() {
+            checkpoint_wal_truncate_best_effort(conn);
+        }
         Ok(outcome)
     }
 
@@ -2119,10 +2283,10 @@ impl RecordingsRepo {
         proofs: &[crate::cleanup_intent::PreparedCleanupProof],
     ) -> DbResult<SnapshotPurgeOutcome> {
         use rusqlite::OptionalExtension;
-        // `unchecked_transaction` because repo methods receive `&Connection`
-        // (the crate's established pattern — see migrations/mod.rs). If any
-        // statement fails, the transaction's Drop rolls everything back.
-        let tx = conn.unchecked_transaction()?;
+        // IMMEDIATE acquires the WAL write lock before the SELECT phase so
+        // concurrent writers serialize cleanly instead of triggering
+        // `SQLITE_BUSY_SNAPSHOT`. If any statement fails, Drop rolls back.
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         let purged_at = Utc::now().to_rfc3339();
         let mut outcome = SnapshotPurgeOutcome::default();
         // Captured bindings (path + generation + authorized finalized
@@ -2132,7 +2296,11 @@ impl RecordingsRepo {
         // the row with its publication generation and, when FINALIZED,
         // its authorized ciphertext evidence).
         let mut captured: Vec<CapturedBinding> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::with_capacity(ids.len());
         for id in ids {
+            if !seen_ids.insert(*id) {
+                continue;
+            }
             let id_str = id.to_string();
             let eligibility = PurgeEligibility::Trashed { cutoff };
             // Read the CURRENT audio binding, B generation, and FINALIZED
@@ -2187,7 +2355,13 @@ impl RecordingsRepo {
         // commit; any queue read/parse/write failure rolls the whole
         // purge back and no artifact is ever touched.
         outcome.cleanup_enqueued = merge_cleanup_intent(&tx, &captured, proofs)?;
+        if !outcome.purged.is_empty() {
+            optimize_fts_after_purge(&tx)?;
+        }
         tx.commit()?;
+        if !outcome.purged.is_empty() {
+            checkpoint_wal_truncate_best_effort(conn);
+        }
         Ok(outcome)
     }
 
@@ -2242,51 +2416,67 @@ impl RecordingsRepo {
         // external-content `recordings_fts` table, but the UPDATE below
         // fires `recordings_fts_update` even though `encryption_pending`
         // isn't an indexed column — its 'delete' command would run against
-        // absent index state and fail with SQLITE_CORRUPT. Re-index the row
-        // first with the same guarded INSERT..SELECT `purge_soft_deleted`
-        // uses; for a visible row the `deleted_at IS NOT NULL` filter
-        // matches nothing and the index is untouched.
+        // absent index state and fail with SQLITE_CORRUPT.
         //
-        // Trashed recordings deliberately still reach this point (their
-        // audio must be encrypted at rest — better posture, and purge
-        // removes the file later). After the UPDATE a trashed row is
-        // indexed again but still hidden from queries (they filter
-        // `deleted_at`), and the purge path stays safe: its DELETE-trigger
-        // 'delete' then matches indexed state.
-        //
-        // Both statements in one transaction so the re-index and the flag
-        // UPDATE land together (same crash-consistency rationale as
-        // `soft_delete`/`restore`).
-        let tx = conn.unchecked_transaction()?;
+        // Inside ONE IMMEDIATE transaction:
+        // 1. Temporarily re-index a trashed row ONLY if it is not already in
+        //    `recordings_fts_docsize` (guards against double-insert / BM25
+        //    averages drift).
+        // 2. Run `UPDATE recordings SET encryption_pending = 0 WHERE id = ?1`.
+        // 3. Immediately de-index the trashed row again so trashed PHI is
+        //    NEVER left indexed in `recordings_fts`.
+        let id_str = id.to_string();
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         tx.execute(
             "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
              SELECT rowid, id, filename, transcript, soap_note, referral, letter, patient_name
-             FROM recordings WHERE id = ?1 AND deleted_at IS NOT NULL",
-            [&id.to_string()],
+             FROM recordings
+             WHERE id = ?1
+               AND deleted_at IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM recordings_fts_docsize d WHERE d.id = recordings.rowid
+               )",
+            [&id_str],
         )?;
         tx.execute(
             "UPDATE recordings SET encryption_pending = 0 WHERE id = ?1",
-            [&id.to_string()],
+            [&id_str],
+        )?;
+        tx.execute(
+            "INSERT INTO recordings_fts(recordings_fts, rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
+             SELECT 'delete', rowid, id, filename, transcript, soap_note, referral, letter, patient_name
+             FROM recordings
+             WHERE id = ?1
+               AND deleted_at IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM recordings_fts_docsize d WHERE d.id = recordings.rowid
+               )",
+            [&id_str],
         )?;
         tx.commit()?;
         Ok(())
     }
 
     /// Return the `(id, audio_path)` of every recording still flagged
-    /// `encryption_pending = 1`.
+    /// `encryption_pending != 0`.
     ///
     /// Used by the startup sweep to encrypt WAVs left plaintext by a crash
     /// or hard-quit mid-encryption. Rows with a missing/unparseable id or
     /// path are dropped (they can't be encrypted by name).
     pub fn list_encryption_pending(conn: &Connection) -> DbResult<Vec<(Uuid, PathBuf)>> {
-        let mut stmt =
-            conn.prepare("SELECT id, audio_path FROM recordings WHERE encryption_pending = 1")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, audio_path FROM recordings
+             WHERE encryption_pending IS NOT NULL AND encryption_pending != 0",
+        )?;
         let rows = stmt
             .query_map([], |row| {
                 let id_str: String = row.get(0)?;
                 let path: String = row.get(1)?;
                 let id = Uuid::parse_str(&id_str).map_err(|e| {
-                    tracing::error!(id_str = %id_str, error = %e, "corrupt recording id in encryption_pending");
+                    tracing::error!(
+                        error_kind = "uuid_parse",
+                        "corrupt recording id in encryption_pending"
+                    );
                     rusqlite::Error::FromSqlConversionFailure(
                         0,
                         rusqlite::types::Type::Text,
@@ -2325,8 +2515,13 @@ impl RecordingsRepo {
         let rows = stmt
             .query_map(params.as_slice(), Self::row_to_recording)?
             .filter_map(|r| {
-                r.map_err(|e| tracing::warn!(error = %e, "dropping unreadable row"))
-                    .ok()
+                r.map_err(|e| {
+                    tracing::warn!(
+                        error_kind = crate::sqlite_error_category(&e),
+                        "dropping unreadable row"
+                    )
+                })
+                .ok()
             })
             .collect();
         Ok(rows)
@@ -2344,7 +2539,7 @@ impl RecordingsRepo {
     fn row_to_summary(row: &Row) -> rusqlite::Result<RecordingSummary> {
         let id_str: String = row.get(0)?;
         let id = Uuid::parse_str(&id_str).map_err(|e| {
-            tracing::error!(error = %e, "corrupt recording id in DB");
+            tracing::error!(error_kind = "uuid_parse", "corrupt recording id in DB");
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?;
         let filename: String = row.get(1)?;
@@ -2390,7 +2585,7 @@ impl RecordingsRepo {
     pub fn row_to_recording(row: &Row) -> rusqlite::Result<Recording> {
         let id_str: String = row.get(0)?;
         let id = Uuid::parse_str(&id_str).map_err(|e| {
-            tracing::error!(id_str = %id_str, error = %e, "corrupt recording id in DB");
+            tracing::error!(error_kind = "uuid_parse", "corrupt recording id in DB");
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?;
 
@@ -2471,6 +2666,7 @@ mod tests {
 
     fn migrated_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         MigrationEngine::migrate(&conn).unwrap();
         conn
     }
@@ -2490,26 +2686,27 @@ mod tests {
         .unwrap()
     }
 
-    /// The tracked double-index bug (2026-08-17 review item 9), desktop
-    /// undo path: `set_encryption_done` re-indexes a tombstoned row, so a
-    /// later `restore` must probe membership instead of inserting again.
+    /// `set_encryption_done` on a trashed row must NOT leave it indexed in
+    /// `recordings_fts`, and a subsequent `restore` (including on a legacy
+    /// pre-indexed trashed row) must produce exactly one FTS entry.
     #[test]
     fn restore_after_set_encryption_done_does_not_double_index() {
         let conn = migrated_conn();
         let rec = new_rec();
         RecordingsRepo::insert(&conn, &rec).unwrap();
         RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
-        // The workaround path: encryption finishes after the trash.
+        // Encryption finishes after the trash: row must STAY de-indexed.
         RecordingsRepo::set_encryption_done(&conn, &rec.id).unwrap();
-        assert!(RecordingsRepo::fts_row_indexed(&conn, &rec.id.to_string()).unwrap());
+        assert!(
+            !RecordingsRepo::fts_row_indexed(&conn, &rec.id.to_string()).unwrap(),
+            "set_encryption_done must leave trashed rows de-indexed in FTS"
+        );
+        assert_eq!(fts_match_count_by_stem(&conn, "test"), 0);
+        // Calling set_encryption_done a second time is idempotent and stays de-indexed.
+        RecordingsRepo::set_encryption_done(&conn, &rec.id).unwrap();
+        assert!(!RecordingsRepo::fts_row_indexed(&conn, &rec.id.to_string()).unwrap());
+
         RecordingsRepo::restore(&conn, &rec.id).unwrap();
-        // Membership-guard invariants: exactly one searchable entry, and a
-        // LATER soft-delete must fully de-index the row (a leaked duplicate
-        // index entry would keep a tombstoned row findable). NB: on the
-        // bundled SQLite an identical FTS5 re-insert coalesces, so these
-        // assertions pin correct END-state rather than catching a
-        // duplicated doclist — the docsize probe itself is what prevents
-        // index drift.
         assert_eq!(fts_match_count_by_stem(&conn, "test"), 1);
         RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
         assert_eq!(
@@ -2517,6 +2714,23 @@ mod tests {
             0,
             "a later soft-delete must fully de-index the restored row"
         );
+        assert!(!RecordingsRepo::fts_row_indexed(&conn, &rec.id.to_string()).unwrap());
+
+        // Legacy compatibility: if a trashed row was ALREADY indexed (e.g. from
+        // an older app version), restore's membership probe still avoids
+        // double-indexing.
+        conn.execute(
+            "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
+             SELECT rowid, id, filename, transcript, soap_note, referral, letter, patient_name
+             FROM recordings WHERE id = ?1",
+            [rec.id.to_string()],
+        )
+        .unwrap();
+        assert!(RecordingsRepo::fts_row_indexed(&conn, &rec.id.to_string()).unwrap());
+        RecordingsRepo::restore(&conn, &rec.id).unwrap();
+        assert_eq!(fts_match_count_by_stem(&conn, "test"), 1);
+        RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
+        assert_eq!(fts_match_count_by_stem(&conn, "test"), 0);
         assert!(!RecordingsRepo::fts_row_indexed(&conn, &rec.id.to_string()).unwrap());
     }
 

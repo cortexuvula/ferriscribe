@@ -138,6 +138,10 @@ class SettingsStore {
   get trashRetentionDays(): number {
     return this.serverState?.trash_retention_days ?? 30;
   }
+  /** Persisted auto-move-to-Trash window (falls back to `state` before load). */
+  get retentionDays(): number | null {
+    return this.serverState ? this.serverState.retention_days : this.state.retention_days;
+  }
   /**
    * Svelte-store-compatible subscribers. We use an explicit Set + manual
    * notification instead of `$effect.root` so `subscribe()` is safe to call

@@ -285,6 +285,34 @@ pub struct PendingEdit {
     pub value: String,
 }
 
+/// Clear `pending_edit` if it references any of `purged_ids`.
+///
+/// Called immediately after permanent purge commits (`purge_trash_now`,
+/// `retention_sweep_tick`) so purged PHI is not retained in RAM and
+/// `ensure_safe_to_restart` cannot deadlock trying to flush an edit for a
+/// permanently deleted recording. Returns `true` if a matching pending edit
+/// was cleared.
+pub async fn clear_pending_edit_for_purged(
+    pending_edit: &Mutex<Option<PendingEdit>>,
+    purged_ids: &[uuid::Uuid],
+) -> bool {
+    if purged_ids.is_empty() {
+        return false;
+    }
+    let mut guard = pending_edit.lock().await;
+    let matches = guard
+        .as_ref()
+        .and_then(|p| uuid::Uuid::parse_str(&p.recording_id).ok())
+        .is_some_and(|id| purged_ids.contains(&id));
+    if matches {
+        *guard = None;
+        tracing::info!("cleared pending_edit for purged recording");
+        true
+    } else {
+        false
+    }
+}
+
 /// Shared application state.
 ///
 /// `AppState` lives for the duration of the Tauri app. Commands borrow it via
@@ -1072,7 +1100,7 @@ impl AppState {
         }
         crate::sweeps::translation_wav_sweep(&data_dir.join("translation"));
         crate::sweeps::capture_tmp_sweep(&data_dir);
-        crate::sweeps::spawn_retention_sweeper(Arc::clone(&db), data_dir.clone());
+        crate::sweeps::orphaned_transcripts_sweep(&db, &data_dir);
 
         let config_dir = data_dir.join("config");
         let keys = KeyStorage::open(&config_dir)?;

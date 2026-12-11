@@ -127,7 +127,7 @@
         },
       });
     } catch (err) {
-      console.error('Failed to move recording to Trash:', err);
+      console.error('Failed to move recording to Trash:', sanitizedErr(err));
       toasts.error(`Failed to move recording to Trash: ${sanitizedErr(err)}`);
     }
   }
@@ -152,16 +152,20 @@
         onAction: async () => {
           try {
             const restored = await recordings.undoMoveAll();
-            const restoredNoun = restored === 1 ? 'recording' : 'recordings';
-            toasts.success(`${restored} ${restoredNoun} restored to Active.`);
+            if (restored === 0) {
+              toasts.error('No recordings could be restored — they are no longer in Trash.');
+            } else {
+              const restoredNoun = restored === 1 ? 'recording' : 'recordings';
+              toasts.success(`${restored} ${restoredNoun} restored to Active.`);
+            }
           } catch (err) {
-            console.error('Failed to undo move-all:', err);
+            console.error('Failed to undo move-all:', sanitizedErr(err));
             toasts.error(`Could not restore: ${sanitizedErr(err)}`);
           }
         },
       });
     } catch (err) {
-      console.error('Failed to move all recordings to Trash:', err);
+      console.error('Failed to move all recordings to Trash:', sanitizedErr(err));
       toasts.error(`Failed to move recordings to Trash: ${sanitizedErr(err)}`);
     }
   }
@@ -192,10 +196,14 @@
       onAction: async () => {
         try {
           const restored = await recordings.undoMoveAll();
-          const restoredNoun = restored === 1 ? 'recording' : 'recordings';
-          toasts.success(`${restored} ${restoredNoun} restored to Active.`);
+          if (restored === 0) {
+            toasts.error('No recordings could be restored — they are no longer in Trash.');
+          } else {
+            const restoredNoun = restored === 1 ? 'recording' : 'recordings';
+            toasts.success(`${restored} ${restoredNoun} restored to Active.`);
+          }
         } catch (err) {
-          console.error('Failed to undo move-by-date:', err);
+          console.error('Failed to undo move-by-date:', sanitizedErr(err));
           toasts.error(`Could not restore: ${sanitizedErr(err)}`);
         }
       },

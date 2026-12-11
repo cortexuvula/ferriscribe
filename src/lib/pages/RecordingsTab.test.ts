@@ -38,7 +38,8 @@ const { store, settings, toasts } = vi.hoisted(() => ({
     availabilityError: null as string | null, availabilityLoaded: false,
     activeTotal: 4, trashedTotal: 0,
     trashedList: [] as never[], trashedLoading: false, trashedLoadingMore: false,
-    trashedHasMore: false, trashedError: null as string | null, restoring: false,
+    trashedHasMore: false, trashedError: null as string | null,
+    trashedLoadMoreError: null as string | null, restoring: false, purging: false,
     restoreTrashed: vi.fn(), restoreAllFromTrash: vi.fn(),
     countTrashedOnDate: vi.fn(), restoreTrashedOnDate: vi.fn(),
     countActiveInRange: vi.fn(), moveActiveRangeToTrash: vi.fn(),
@@ -101,7 +102,9 @@ beforeEach(() => {
   store.trashedLoadingMore = false;
   store.trashedHasMore = false;
   store.trashedError = null;
+  store.trashedLoadMoreError = null;
   store.restoring = false;
+  store.purging = false;
   store.removeAll.mockResolvedValue({ count: 4, ids: ['synthetic-recording'] });
 });
 afterEach(() => {
@@ -396,6 +399,22 @@ describe('RecordingsTab — Move by date range', () => {
     expect(store.undoMoveAll).toHaveBeenCalledTimes(1);
     await waitFor(() =>
       expect(toasts.success).toHaveBeenCalledWith('4 recordings restored to Active.'),
+    );
+  });
+
+  it('Move-all Undo returning 0 (e.g. after purge) shows an error toast instead of green "0 recordings restored"', async () => {
+    render(RecordingsTab);
+    await fireEvent.click(screen.getByRole('button', { name: 'Move all to Trash' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Move 4 recordings to Trash' }));
+    await waitFor(() => expect(toasts.add).toHaveBeenCalledTimes(1));
+
+    store.undoMoveAll.mockResolvedValueOnce(0);
+    const toast = toasts.add.mock.calls[0][0] as { onAction: () => Promise<void> };
+    await toast.onAction();
+
+    expect(toasts.success).not.toHaveBeenCalled();
+    expect(toasts.error).toHaveBeenCalledWith(
+      'No recordings could be restored — they are no longer in Trash.',
     );
   });
 });

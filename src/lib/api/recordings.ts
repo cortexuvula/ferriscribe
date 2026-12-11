@@ -199,7 +199,21 @@ export interface TrashPurgeResult {
   protected: number;
   changed: number;
   cleanupPending: boolean;
-  cleanupBlocked?: boolean;
+  cleanupBlocked: boolean;
+  /** Exact IDs permanently removed in this purge (used to evict in-memory
+   *  edit state and prune stale Trash rows on reload failure). Optional for
+   *  compatibility with mocks/older payloads. */
+  purgedIds?: string[];
+}
+
+/** Payload emitted by the backend `"recordings-retention-updated"` event
+ *  whenever the background retention sweeper purges expired Trash rows or
+ *  auto-moves aged Active recordings to Trash. Counts and opaque IDs only
+ *  (no PHI). */
+export interface RecordingsRetentionUpdatedPayload {
+  purgedCount: number;
+  trashedCount: number;
+  purgedIds: string[];
 }
 
 /** Preview the exact-set "Purge Now" candidate set from the backend. MUST

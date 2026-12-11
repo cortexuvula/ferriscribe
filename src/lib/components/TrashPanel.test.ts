@@ -35,6 +35,7 @@ const { fakeStore, mockRestoreTrashed, mockLoadTrashed, mockToastsError, mockPre
     trashedLoadingMore: false,
     trashedHasMore: false,
     trashedError: null as string | null,
+    trashedLoadMoreError: null as string | null,
     restoring: false,
     purging: false,
     loadTrashed: vi.fn(),
@@ -91,6 +92,7 @@ beforeEach(() => {
   fakeStore.trashedLoadingMore = false;
   fakeStore.trashedHasMore = false;
   fakeStore.trashedError = null;
+  fakeStore.trashedLoadMoreError = null;
   fakeStore.restoring = false;
   fakeStore.purging = false;
 });
@@ -553,7 +555,7 @@ describe('TrashPanel — Purge Now', () => {
     );
   });
 
-  it('cleanupBlocked (not expected to complete automatically) is announced honestly — no automatic-completion promise', async () => {
+  it('cleanupBlocked (not expected to complete automatically) renders a visible warning alert banner — no automatic-completion promise', async () => {
     fakeStore.trashedTotal = 2;
     mockPreviewTrashPurge.mockResolvedValueOnce({ candidates: purgeCandidates, protectedCount: 0 });
     mockPurgeTrashNow.mockImplementationOnce(async () => {
@@ -564,11 +566,14 @@ describe('TrashPanel — Purge Now', () => {
     render(TrashPanel);
     await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Purge 2 recordings now' }));
-    await waitFor(() =>
-      expect(screen.getByRole('status').textContent).toBe(
+    await waitFor(() => {
+      const alert = screen.getByRole('alert');
+      expect(alert.textContent).toBe(
         '2 recordings permanently deleted. Some audio cleanup continues in the background. Some audio cleanup could not continue automatically and needs attention.',
-      ),
-    );
+      );
+      expect(alert.classList.contains('sr-only')).toBe(false);
+      expect(alert.classList.contains('trash-status--warning')).toBe(true);
+    });
   });
 
   it('completion states the refreshed remaining Trash count; nothing invented when the refresh failed (S1)', async () => {
@@ -690,14 +695,173 @@ describe('TrashPanel — Purge Now', () => {
     mockPurgeTrashNow.mockImplementationOnce(async () => {
       fakeStore.trashedList = [];
       fakeStore.trashedTotal = 3; // nothing removed: 1 protected, 1 changed
-      return { purged: 0, protected: 1, changed: 1, cleanupPending: false };
+      return { purged: 0, protected: 1, changed: 1, cleanupPending: false, cleanupBlocked: false };
     });
     render(TrashPanel);
     await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Purge 2 recordings now' }));
-    await waitFor(() =>
-      expect(screen.getByRole('status').textContent).toBe(
+    await waitFor(() => {
+      const status = screen.getByRole('status');
+      expect(status.textContent).toBe(
         '0 recordings permanently deleted. 1 recording still encrypting was kept — try again later. 1 recording changed in Trash was left alone. 3 recordings remain in Trash.',
+      );
+      // Visible inline status banner — never hidden behind .sr-only.
+      expect(status.classList.contains('sr-only')).toBe(false);
+    });
+  });
+
+  it('re-announces consecutive identical outcomes by replacing the child DOM node in the live region', async () => {
+    fakeStore.trashedTotal = 2;
+    mockPreviewTrashPurge.mockResolvedValue({ candidates: [], protectedCount: 2 });
+    render(TrashPanel);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status').textContent).toMatch(/Nothing in Trash can be purged right now/),
+    );
+    const status = screen.getByRole('status');
+    expect(status.classList.contains('sr-only')).toBe(false);
+    const firstChild = status.firstElementChild;
+    expect(firstChild).toBeTruthy();
+
+    // Clicking Purge Now a second time with the exact same outcome replaces the child node.
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    await waitFor(() => {
+      expect(status.firstElementChild).not.toBe(firstChild);
+    });
+    expect(status.textContent).toMatch(/Nothing in Trash can be purged right now/);
+  });
+
+  it('unmounting TrashPanel mid-purge still surfaces cleanupBlocked via error toast', async () => {
+    fakeStore.trashedTotal = 2;
+    mockPreviewTrashPurge.mockResolvedValueOnce({ candidates: purgeCandidates, protectedCount: 0 });
+    const gate = deferred<{
+      purged: number;
+      protected: number;
+      changed: number;
+      cleanupPending: boolean;
+      cleanupBlocked: boolean;
+    }>();
+    mockPurgeTrashNow.mockReturnValueOnce(gate.promise);
+
+    const { unmount } = render(TrashPanel);
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge 2 recordings now' }));
+
+    // Clinician switches tabs while purge is awaiting.
+    unmount();
+    gate.resolve({
+      purged: 2,
+      protected: 0,
+      changed: 0,
+      cleanupPending: false,
+      cleanupBlocked: true,
+    });
+
+    await waitFor(() =>
+      expect(mockToastsError).toHaveBeenCalledWith(
+        expect.stringContaining('Some audio cleanup could not continue automatically and needs attention.'),
       ),
     );
+  });
+
+  it('empty preview (candidates: [], protectedCount: 0) refreshes Trash via loadTrashed()', async () => {
+    fakeStore.trashedTotal = 2;
+    fakeStore.trashedList = [makeTrashed('stale-1')];
+    mockPreviewTrashPurge.mockResolvedValueOnce({ candidates: [], protectedCount: 0 });
+    render(TrashPanel);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    await waitFor(() => expect(mockLoadTrashed).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      const status = screen.getByRole('status');
+      expect(status.textContent).toBe('Trash is already empty.');
+      expect(status.classList.contains('sr-only')).toBe(false);
+    });
+  });
+
+  it('symmetric busy guards disable Restore by date, Restore all, per-row Restore, and Load more during purge/preview/restore/load/error', async () => {
+    // 1) During store.purging === true
+    fakeStore.trashedTotal = 80;
+    fakeStore.trashedList = [makeTrashed('r1')];
+    fakeStore.trashedHasMore = true;
+    fakeStore.purging = true;
+    render(TrashPanel);
+    expect((screen.getByRole('button', { name: 'Restore by deletion date…' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Restore all…' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Restore' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Load more' }) as HTMLButtonElement).disabled).toBe(true);
+    cleanup();
+    fakeStore.purging = false;
+
+    // 2) During previewing (previewTrashPurge in flight)
+    const previewGate = deferred<{ candidates: typeof purgeCandidates; protectedCount: number }>();
+    mockPreviewTrashPurge.mockReturnValueOnce(previewGate.promise);
+    render(TrashPanel);
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    expect((screen.getByRole('button', { name: 'Restore by deletion date…' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Restore all…' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Restore' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Load more' }) as HTMLButtonElement).disabled).toBe(true);
+    previewGate.resolve({ candidates: [], protectedCount: 1 });
+    await waitFor(() =>
+      expect((screen.getByRole('button', { name: 'Restore all…' }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    cleanup();
+
+    // 3) During trashedError !== null (even when trashedTotal is nonzero)
+    fakeStore.trashedError = 'unexpected error';
+    render(TrashPanel);
+    expect((screen.getByRole('button', { name: 'Restore by deletion date…' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Restore all…' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Purge Now' }) as HTMLButtonElement).disabled).toBe(true);
+    cleanup();
+    fakeStore.trashedError = null;
+
+    // 4) During trashedLoading === true
+    fakeStore.trashedLoading = true;
+    render(TrashPanel);
+    expect((screen.getByRole('button', { name: 'Restore by deletion date…' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Restore all…' }) as HTMLButtonElement).disabled).toBe(true);
+    cleanup();
+    fakeStore.trashedLoading = false;
+
+    // 5) During restoring === true
+    fakeStore.restoring = true;
+    render(TrashPanel);
+    expect((screen.getByRole('button', { name: 'Restore by deletion date…' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Restore all…' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Restore' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Load more' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('trashedLoadMoreError renders inline error with Retry button', async () => {
+    fakeStore.trashedTotal = 80;
+    fakeStore.trashedList = [makeTrashed('r1')];
+    fakeStore.trashedHasMore = true;
+    fakeStore.trashedLoadMoreError = 'unexpected error';
+    render(TrashPanel);
+
+    expect(screen.getByRole('alert').textContent).toContain("Couldn't load more recordings from Trash.");
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(fakeStore.loadMoreTrashed).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs sanitized errors (never raw PHI filenames) to console.error on preview/purge/restore failure', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    fakeStore.trashedTotal = 2;
+    fakeStore.trashedList = [makeTrashed('r1')];
+
+    mockPreviewTrashPurge.mockRejectedValueOnce(new Error('cannot stat Smith_John_visit.wav'));
+    render(TrashPanel);
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    await waitFor(() => expect(errSpy).toHaveBeenCalledWith('Failed to preview Trash purge:', 'unexpected error'));
+
+    mockRestoreTrashed.mockRejectedValueOnce(new Error('cannot restore Doe_Jane_2026.wav'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+    await waitFor(() => expect(errSpy).toHaveBeenCalledWith('Failed to restore recording:', 'unexpected error'));
+
+    expect(errSpy.mock.calls.flat().join(' ')).not.toContain('Smith');
+    expect(errSpy.mock.calls.flat().join(' ')).not.toContain('Doe');
+    errSpy.mockRestore();
   });

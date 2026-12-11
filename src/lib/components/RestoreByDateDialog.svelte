@@ -1,6 +1,7 @@
 <script lang="ts">
   import { pushOverlay, isTopmostOverlay, trapTabWithin } from '../stores/overlay';
   import { recordings } from '../stores/recordings.svelte';
+  import { sanitizedErr } from '../utils/sanitizedErr';
 
   /// Restore-by-deletion-date (D6): ONE dialog — native date input, count
   /// preview from the DEDICATED count command (never derived from the
@@ -87,7 +88,7 @@
       phase = 'preview';
     } catch (err) {
       if (token !== previewRequestId) return;
-      console.error('Failed to count trashed recordings by date:', err);
+      console.error('Failed to count trashed recordings by date:', sanitizedErr(err));
       errorMsg = "Couldn't count recordings. Try again.";
       phase = 'idle';
     }
@@ -125,7 +126,7 @@
       );
       onClose();
     } catch (err) {
-      console.error('Failed to restore recordings by date:', err);
+      console.error('Failed to restore recordings by date:', sanitizedErr(err));
       // Keep the date + dialog — but the stored preview may be stale (the
       // purge that caused the mismatch may have happened before a retry),
       // so it is invalidated and re-queried here: the next Restore click

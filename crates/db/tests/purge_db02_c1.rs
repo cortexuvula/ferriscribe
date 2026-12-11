@@ -143,23 +143,30 @@ fn queue(conn: &rusqlite::Connection) -> Vec<String> {
 }
 
 fn assert_fts_healthy(conn: &rusqlite::Connection) {
-    // The cheap, trigger-independent integrity probe used across the
-    // crate: every visible recording has an FTS entry and every trashed
-    // recording has none (soft_delete de-indexes; purge re-indexes then
-    // deletes).
+    // Use `recordings_fts_docsize` (the FTS5 membership oracle) — querying
+    // external-content `recordings_fts` without MATCH reads `recordings`
+    // directly and can never detect missing or stray FTS entries.
     let broken: i64 = conn
         .query_row(
             "SELECT (SELECT COUNT(*) FROM recordings r
-                       LEFT JOIN recordings_fts f ON f.rowid = r.rowid
-                      WHERE r.deleted_at IS NULL AND f.rowid IS NULL)
+                       LEFT JOIN recordings_fts_docsize d ON d.id = r.rowid
+                      WHERE r.deleted_at IS NULL AND d.id IS NULL)
                   + (SELECT COUNT(*) FROM recordings r
-                       JOIN recordings_fts f ON f.rowid = r.rowid
-                      WHERE r.deleted_at IS NOT NULL)",
+                       JOIN recordings_fts_docsize d ON d.id = r.rowid
+                      WHERE r.deleted_at IS NOT NULL)
+                  + (SELECT COUNT(*) FROM recordings_fts_docsize d
+                       LEFT JOIN recordings r ON r.rowid = d.id
+                      WHERE r.rowid IS NULL)",
             [],
             |r| r.get(0),
         )
         .expect("fts health");
     assert_eq!(broken, 0, "recordings FTS index inconsistent");
+    conn.execute(
+        "INSERT INTO recordings_fts(recordings_fts) VALUES('integrity-check')",
+        [],
+    )
+    .expect("recordings_fts integrity-check must pass");
 }
 
 // -------------------------------------------------------------------------

@@ -55,15 +55,21 @@ vi.mock('../../../stores/confirm.svelte', async (importOriginal) => ({
   confirmDialog: vi.fn(async () => true),
 }));
 
+const mockToastsError = vi.fn();
+const mockSettingsTrashRetentionDays = vi.hoisted(() => ({ value: undefined as number | undefined }));
+
 vi.mock('../../../stores/settings.svelte', () => ({
   settings: {
     state: mockSettingsState,
+    get trashRetentionDays() {
+      return mockSettingsTrashRetentionDays.value ?? mockSettingsState.trash_retention_days ?? 30;
+    },
     updateField: (...args: unknown[]) => mockUpdateField(...(args as [])),
   },
 }));
 
 vi.mock('../../../stores/toasts.svelte', () => ({
-  toasts: { success: vi.fn(), error: vi.fn() },
+  toasts: { success: vi.fn(), error: (...args: unknown[]) => mockToastsError(...args) },
 }));
 
 const mockCtxTemplatesLoad = vi.fn();
@@ -95,6 +101,8 @@ function getRetentionSelect(): HTMLSelectElement {
 beforeEach(() => {
   confirmStore.settle(false);
   mockUpdateField.mockClear();
+  mockToastsError.mockClear();
+  mockSettingsTrashRetentionDays.value = undefined;
   vi.mocked(confirmDialog).mockReset().mockResolvedValue(true);
   mockUpdateField.mockResolvedValue(undefined);
   mockCtxTemplatesLoad.mockClear();
@@ -322,7 +330,7 @@ describe('DataManagement — Recording Retention', () => {
     expect(select.value).toBe('7');
     preview(1);
     await screen.findByRole('alertdialog');
-    expect(screen.getByRole('alertdialog').textContent).toContain('1 recording already exceed the new limit');
+    expect(screen.getByRole('alertdialog').textContent).toContain('1 recording already exceeds the new limit');
     expect(select.disabled).toBe(false);
     const cancel = screen.getByRole('button', { name: 'Keep 30 days' });
     expect(document.activeElement).toBe(cancel);
@@ -344,6 +352,48 @@ describe('DataManagement — Recording Retention', () => {
     select.focus();
     await fireEvent.change(select, { target: { value: String(days) } });
     await fireEvent.click(await screen.findByRole('button', { name: `Set ${days}-day window` }));
+    await waitFor(() => expect(select.value).toBe('30'));
+    expect(document.activeElement).toBe(select);
+  });
+
+  it('unmounting mid-preview cancels cleanly without opening a ghost confirmDialog or saving', async () => {
+    let resolvePreview!: (count: number) => void;
+    mockInvoke.mockReturnValueOnce(new Promise<number>((r) => { resolvePreview = r; }));
+    const { unmount } = render(DataManagement);
+    await fireEvent.change(getTrashSelect(), { target: { value: '7' } });
+
+    // User closes Settings while countSoftDeletedOlderThan is still awaiting.
+    unmount();
+    resolvePreview(4);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(confirmDialog).not.toHaveBeenCalled();
+    expect(mockUpdateField).not.toHaveBeenCalled();
+    expect(mockToastsError).not.toHaveBeenCalled();
+  });
+
+  it('reads persisted trashRetentionDays even when optimistic state.trash_retention_days diverged', async () => {
+    mockSettingsState.trash_retention_days = 7; // stale optimistic value
+    mockSettingsTrashRetentionDays.value = 30;  // persisted serverState value
+    mockUpdateField.mockRejectedValueOnce(new Error('save failed'));
+    renderSection();
+    const select = getTrashSelect();
+    expect(select.value).toBe('30');
+    await fireEvent.change(select, { target: { value: '14' } });
+    await waitFor(() => expect(mockToastsError).toHaveBeenCalled());
+    await waitFor(() => expect(select.value).toBe('30'));
+  });
+
+  it('handleRetentionChange catches save failures, shows an error toast, and reverts the select', async () => {
+    mockSettingsState.retention_days = 30;
+    mockUpdateField.mockRejectedValueOnce(new Error('write failed'));
+    renderSection();
+    const select = getRetentionSelect();
+    select.focus();
+    await fireEvent.change(select, { target: { value: '90' } });
+    await waitFor(() =>
+      expect(mockToastsError).toHaveBeenCalledWith('Could not save the automatic Trash window. Try again.'),
+    );
     await waitFor(() => expect(select.value).toBe('30'));
     expect(document.activeElement).toBe(select);
   });

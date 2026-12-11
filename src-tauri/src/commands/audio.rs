@@ -1047,17 +1047,12 @@ pub async fn check_recording_audio_levels(
         .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
 
     let db = Arc::clone(&state.db);
-    let recording = tokio::task::spawn_blocking(move || {
-        let conn = db.conn()?;
-        RecordingsRepo::get_by_id(&conn, &uuid).map_err(AppError::from)
+    let data_dir = state.data_dir.clone();
+    let levels = tokio::task::spawn_blocking(move || {
+        check_recording_audio_levels_inner(&db, &data_dir, &uuid)
     })
     .await
     .map_err(crate::commands::join_err)??;
-
-    let wav_path = recording.audio_path.clone();
-    let levels = tokio::task::spawn_blocking(move || compute_audio_levels(&wav_path))
-        .await
-        .map_err(crate::commands::join_err)??;
 
     if levels.is_silent {
         warn!(
@@ -1068,6 +1063,28 @@ pub async fn check_recording_audio_levels(
         );
     }
     Ok(levels)
+}
+
+/// Blocking core of [`check_recording_audio_levels`]: holds
+/// `ArtifactAccess::Capture` across the active-row check and WAV decode so
+/// audio reads never race with `shred_and_unlink`, and rejects trashed
+/// recordings via `get_by_id_active` (#6-LOW-11).
+pub(crate) fn check_recording_audio_levels_inner(
+    db: &Arc<medical_db::Database>,
+    data_dir: &std::path::Path,
+    uuid: &Uuid,
+) -> AppResult<RecordingAudioLevels> {
+    let _capture_guard =
+        try_acquire_artifact_guard(data_dir, ArtifactAccess::Capture).map_err(|e| match e {
+            medical_db::ownership::ArtifactGuardError::Busy => AppError::audio(
+                "Audio files are temporarily busy with maintenance — please try again in a moment."
+                    .to_string(),
+            ),
+            other => AppError::audio(format!("Cannot guard audio read: {other}")),
+        })?;
+    let conn = db.conn()?;
+    let recording = RecordingsRepo::get_by_id_active(&conn, uuid).map_err(AppError::from)?;
+    compute_audio_levels(&recording.audio_path)
 }
 
 /// Int-PCM full-scale for a WAV's `bits_per_sample`. The sibling of
@@ -1592,6 +1609,58 @@ mod tests {
         assert!(
             !wav_path.exists(),
             "discarded capture WAV shredded + unlinked"
+        );
+    }
+
+    /// #6-LOW-11: `check_recording_audio_levels_inner` rejects trashed
+    /// recordings and respects `ArtifactAccess::Capture` vs `Mutation`.
+    #[test]
+    fn check_recording_audio_levels_rejects_trashed_and_respects_guard() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("levels.wav");
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(&wav_path, spec).expect("wav");
+            for _ in 0..160 {
+                w.write_sample(1000i16).expect("sample");
+            }
+            w.finalize().expect("finalize");
+        }
+        let db = Arc::new(medical_db::Database::open_in_memory().expect("db"));
+        let rec = Recording::new("levels.wav", wav_path);
+        {
+            let conn = db.conn().expect("conn");
+            RecordingsRepo::insert(&conn, &rec).expect("insert");
+        }
+
+        // Active recording succeeds when guard is free.
+        let levels = check_recording_audio_levels_inner(&db, tmp.path(), &rec.id)
+            .expect("active recording levels");
+        assert!(!levels.is_silent);
+
+        // Mutation guard blocks concurrent audio level reads.
+        {
+            let _mut_guard =
+                try_acquire_artifact_guard(tmp.path(), ArtifactAccess::Mutation).expect("guard");
+            assert!(
+                check_recording_audio_levels_inner(&db, tmp.path(), &rec.id).is_err(),
+                "must not read audio while Mutation guard is held"
+            );
+        }
+
+        // Trashed recording is rejected.
+        {
+            let conn = db.conn().expect("conn");
+            RecordingsRepo::soft_delete(&conn, &rec.id).expect("soft delete");
+        }
+        assert!(
+            check_recording_audio_levels_inner(&db, tmp.path(), &rec.id).is_err(),
+            "trashed recording must be rejected"
         );
     }
 }

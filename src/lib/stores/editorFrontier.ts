@@ -14,6 +14,43 @@ class EditorFrontier {
   private tokens = new Map<string, number>();
   private key(t: EditTarget): string { return `${t.recordingId}|${t.incarnation}|${t.field}`; }
   private notify(): void { this.changes.set(++this.revision); }
+  /**
+   * Evict all frontier state (pending autosave timers, queued save promises,
+   * dirty tokens, and cached identities) for permanently purged recordings.
+   * Call alongside `editLedger.evictRecordings(ids)` so no timers fire or
+   * stale identities linger for deleted rows.
+   */
+  evictRecordings(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    const keyMatches = (key: string): boolean => idSet.has(key.split('|', 1)[0]);
+    let changed = false;
+    for (const [key, timer] of this.timers) {
+      if (keyMatches(key)) {
+        clearTimeout(timer);
+        this.timers.delete(key);
+        changed = true;
+      }
+    }
+    for (const key of [...this.saves.keys()]) {
+      if (keyMatches(key)) {
+        this.saves.delete(key);
+        changed = true;
+      }
+    }
+    for (const key of [...this.tokens.keys()]) {
+      if (keyMatches(key)) {
+        this.tokens.delete(key);
+        changed = true;
+      }
+    }
+    for (const id of idSet) {
+      if (this.identities.delete(id)) {
+        changed = true;
+      }
+    }
+    if (changed) this.notify();
+  }
   /** Test-only fixture reset; never called by product lifecycle. */
   resetForTests(): void {
     this.timers.forEach(clearTimeout);

@@ -47,7 +47,7 @@
 //!   symlink, unsupported platform, unbound-but-present legacy work).
 //!   These surface through bounded, PHI-safe categories/counts only.
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 use medical_db::cleanup_intent::{
     CleanupIntent, CleanupTarget, CryptoKind, FilePlatform, FileTarget, PreparedCleanupProof,
@@ -56,6 +56,160 @@ use medical_db::file_identity::{PinError, PinnedFile};
 use medical_db::ownership::{ArtifactAccess, ArtifactLease, try_acquire_artifact_guard};
 use medical_db::{Connection, ContentSyncRepo, DbResult};
 use uuid::Uuid;
+
+use crate::phi_safe_log::{
+    artifact_guard_error_kind, artifact_guard_io_kind, db_error_kind, db_error_sqlite_code,
+    file_crypto_error_kind, io_error_kind, pin_error_io_kind, pin_error_kind,
+};
+
+/// Allowed file extensions for audio artifacts eligible for cleanup
+/// qualification and destruction. Every recording capture and audio import
+/// produces `.wav`; content-sync audio artifacts produce `.enc`.
+const ALLOWED_AUDIO_EXTENSIONS: &[&str] = &["wav", "enc"];
+
+/// Sensitive dotfiles/directories that must never be targeted for cleanup.
+const BLOCKED_COMPONENTS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    "authorized_keys",
+];
+
+/// Returns true if `path` resides inside a protected OS system directory.
+///
+/// Allows temp directories (`/tmp`, `/private/tmp`, `/var/tmp`,
+/// `/private/var/tmp`, `/var/folders`, `/private/var/folders`) and all user /
+/// app-data / external-volume paths (including user-configured `storage_path`).
+fn is_in_protected_system_dir(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        // macOS `tempfile` and OS temp dirs live under `/var/folders` /
+        // `/private/var/folders` and `/var/tmp` / `/private/var/tmp`.
+        let var_allowed = [
+            "/var/folders",
+            "/private/var/folders",
+            "/var/tmp",
+            "/private/var/tmp",
+        ];
+        if var_allowed.iter().any(|allowed| path.starts_with(allowed)) {
+            return false;
+        }
+        let protected = [
+            "/etc",
+            "/private/etc",
+            "/var",
+            "/private/var",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/boot",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/root",
+            "/lib",
+            "/lib64",
+            "/System",
+            "/Library",
+        ];
+        if protected.iter().any(|dir| path.starts_with(dir)) {
+            return true;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_lowercase();
+        let protected = [
+            r"c:\windows",
+            r"c:\program files",
+            r"c:\program files (x86)",
+            r"c:\programdata",
+        ];
+        for dir in protected {
+            if normalized == dir
+                || normalized
+                    .strip_prefix(dir)
+                    .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Policy check for `audio_path` before qualification or destructive drain
+/// (#6-MED-6):
+///
+/// - Extension must be in [`ALLOWED_AUDIO_EXTENSIONS`] (`.wav` or `.enc`,
+///   ASCII case-insensitive).
+/// - Must not reference sensitive dot-paths (`.ssh`, `.bashrc`, etc.).
+/// - Must not reside inside a protected OS system directory (checked against
+///   both the lexical path and, when the parent exists, the canonicalized
+///   parent so symlinks or `..` traversals cannot escape into `/etc`, etc.).
+/// - Relative paths with a non-empty parent (e.g. `subdir/visit.wav` or
+///   `../etc/visit.wav`) are rejected fail-closed. Bare relative filenames
+///   (`parent == ""`) are allowed through here so `PinnedFile::open` reports
+///   `PinError::ParentNotFound` (`DrainStatus::Pending`, never acked and never
+///   destructive).
+pub(crate) fn validate_audio_cleanup_path(path: &Path) -> Result<(), &'static str> {
+    if path.as_os_str().is_empty() {
+        return Err("empty_path");
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if !ext
+        .as_deref()
+        .is_some_and(|e| ALLOWED_AUDIO_EXTENSIONS.contains(&e))
+    {
+        return Err("disallowed_extension");
+    }
+    for comp in path.components() {
+        if let Component::Normal(part) = comp
+            && let Some(s) = part.to_str()
+            && BLOCKED_COMPONENTS.contains(&s)
+        {
+            return Err("protected_component");
+        }
+    }
+    if !path.is_absolute() {
+        // Bare filename (`parent == ""` or `None`) is left to
+        // `PinnedFile::open` → `PinError::ParentNotFound` (Pending, never
+        // acked or destroyed); any other relative path is blocked outright.
+        let has_non_empty_parent = path.parent().is_some_and(|p| !p.as_os_str().is_empty());
+        if has_non_empty_parent {
+            return Err("relative_path");
+        }
+        return Ok(());
+    }
+    if is_in_protected_system_dir(path) {
+        return Err("protected_system_dir");
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
+    {
+        if is_in_protected_system_dir(&canonical_parent) {
+            return Err("protected_system_dir");
+        }
+        for comp in canonical_parent.components() {
+            if let Component::Normal(part) = comp
+                && let Some(s) = part.to_str()
+                && BLOCKED_COMPONENTS.contains(&s)
+            {
+                return Err("protected_component");
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Per-intent drain outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +232,7 @@ pub struct DrainSummary {
 
 impl DrainSummary {
     /// Outstanding retryable AND blocked obligations after a real drain.
+    #[allow(dead_code)]
     pub fn diagnostic(&self) -> Option<medical_db::diagnostics::DiagnosticRecord> {
         let count = (self.pending as u64).saturating_add(self.blocked as u64);
         (count > 0).then(|| {
@@ -88,6 +243,7 @@ impl DrainSummary {
         })
     }
 
+    #[allow(dead_code)]
     pub fn any_outstanding(&self) -> bool {
         self.diagnostic().is_some()
     }
@@ -99,7 +255,8 @@ fn mutation_guard(data_dir: &Path) -> Option<ArtifactLease> {
         Ok(guard) => Some(guard),
         Err(e) => {
             tracing::info!(
-                error = %e,
+                error_kind = artifact_guard_error_kind(&e),
+                io_kind = artifact_guard_io_kind(&e),
                 "cleanup drain: artifact guard busy/unavailable — deferring"
             );
             None
@@ -192,6 +349,17 @@ fn process_intent(
 ) -> DrainStatus {
     let intent = &queue[index];
 
+    // Path/extension confinement (#6-MED-6): fail closed BEFORE any
+    // filesystem operation or absence acknowledgment.
+    if let Err(reason) = validate_audio_cleanup_path(Path::new(&intent.path)) {
+        tracing::warn!(
+            category = "path_policy_blocked",
+            reason,
+            "cleanup drain: bound path violates audio cleanup policy — blocked"
+        );
+        return DrainStatus::Blocked;
+    }
+
     // ABA ordering: an older same-path intent with a different generation
     // must not act while a newer destructive obligation exists.
     if superseded_by_newer_intent(queue, index) {
@@ -215,7 +383,8 @@ fn process_intent(
         }
         Err(e) => {
             tracing::warn!(
-                error = %e,
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
                 category = "owner_read_failed",
                 "cleanup drain: ownership check failed — intent stays pending"
             );
@@ -238,15 +407,52 @@ fn process_intent(
             canonical_parent,
             entry_name,
         } => {
+            // #6-HIGH-3: verify parent is non-empty and exists as a directory
+            // before treating a missing entry as Resolved — an unmounted
+            // volume or bare relative path must stay Pending, never acked.
+            if canonical_parent.is_empty() || entry_name.is_empty() {
+                tracing::warn!(
+                    category = "parent_not_found",
+                    "cleanup drain: missing-target has empty parent or entry name — stays pending"
+                );
+                return DrainStatus::Pending;
+            }
             let parent = Path::new(canonical_parent);
             let entry = parent.join(entry_name);
+            if let Err(reason) = validate_audio_cleanup_path(&entry) {
+                tracing::warn!(
+                    category = "path_policy_blocked",
+                    reason,
+                    "cleanup drain: missing-target violates audio cleanup policy — blocked"
+                );
+                return DrainStatus::Blocked;
+            }
+            match std::fs::metadata(parent) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    tracing::warn!(
+                        category = "parent_not_dir",
+                        "cleanup drain: missing-target parent is not a directory — stays pending"
+                    );
+                    return DrainStatus::Pending;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        io_kind = io_error_kind(&e),
+                        category = "parent_not_found",
+                        "cleanup drain: missing-target parent unavailable — stays pending"
+                    );
+                    return DrainStatus::Pending;
+                }
+            }
             match std::fs::symlink_metadata(&entry) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     match ack_intent(conn, &intent.intent_id) {
                         Ok(()) => DrainStatus::Resolved,
                         Err(e) => {
                             tracing::warn!(
-                                error = %e,
+                                error_kind = db_error_kind(&e),
+                                sqlite_extended_code = db_error_sqlite_code(&e),
                                 category = "ack_failed",
                                 "cleanup drain: missing-target ack failed — stays queued"
                             );
@@ -254,10 +460,18 @@ fn process_intent(
                         }
                     }
                 }
+                Err(e) => {
+                    tracing::warn!(
+                        io_kind = io_error_kind(&e),
+                        category = "missing_stat_failed",
+                        "cleanup drain: missing-target stat failed — stays pending"
+                    );
+                    DrainStatus::Pending
+                }
                 // Present (file, symlink, anything): a later entry at the
                 // same name is a replacement — never adopted, never
                 // destroyed by a missing-target proof.
-                _ => {
+                Ok(_) => {
                     tracing::info!(
                         category = "missing_replaced",
                         "cleanup drain: missing-target locator now occupied — blocked"
@@ -281,13 +495,23 @@ fn drain_plain_unbound(conn: &Connection, intent: &CleanupIntent) -> DrainStatus
                 Ok(()) => DrainStatus::Resolved,
                 Err(e) => {
                     tracing::warn!(
-                        error = %e,
+                        error_kind = db_error_kind(&e),
+                        sqlite_extended_code = db_error_sqlite_code(&e),
                         category = "ack_failed",
                         "cleanup drain: absent-unbound ack failed — stays queued"
                     );
                     DrainStatus::Pending
                 }
             }
+        }
+        Err(PinError::ParentNotFound) => {
+            // #6-HIGH-3: parent directory missing/unmounted (or bare relative
+            // path) — absence of the file is NOT proven; stay Pending.
+            tracing::warn!(
+                category = "parent_not_found",
+                "cleanup drain: unbound parent directory unavailable — stays pending"
+            );
+            DrainStatus::Pending
         }
         Err(PinError::Symlink) => {
             tracing::info!(
@@ -298,7 +522,7 @@ fn drain_plain_unbound(conn: &Connection, intent: &CleanupIntent) -> DrainStatus
         }
         Err(PinError::Io(e)) => {
             tracing::warn!(
-                error = %e,
+                io_kind = io_error_kind(&e),
                 category = "unbound_read_failed",
                 "cleanup drain: unbound target unreadable — stays pending"
             );
@@ -306,7 +530,8 @@ fn drain_plain_unbound(conn: &Connection, intent: &CleanupIntent) -> DrainStatus
         }
         Err(e) => {
             tracing::info!(
-                error = %e,
+                error_kind = pin_error_kind(&e),
+                io_kind = pin_error_io_kind(&e),
                 category = "unbound_unresolvable",
                 "cleanup drain: unbound locator unresolvable — blocked"
             );
@@ -345,13 +570,22 @@ fn drain_authorized_evidence(
                 Ok(()) => DrainStatus::Resolved,
                 Err(e) => {
                     tracing::warn!(
-                        error = %e,
+                        error_kind = db_error_kind(&e),
+                        sqlite_extended_code = db_error_sqlite_code(&e),
                         category = "ack_failed",
                         "cleanup drain: absent-evidence ack failed — stays queued"
                     );
                     DrainStatus::Pending
                 }
             };
+        }
+        Err(PinError::ParentNotFound) => {
+            // #6-HIGH-3: unmounted/missing parent directory — never falsely ack.
+            tracing::warn!(
+                category = "parent_not_found",
+                "cleanup drain: evidence parent directory unavailable — stays pending"
+            );
+            return DrainStatus::Pending;
         }
         Err(PinError::Symlink) => {
             tracing::info!(
@@ -362,7 +596,7 @@ fn drain_authorized_evidence(
         }
         Err(PinError::Io(e)) => {
             tracing::warn!(
-                error = %e,
+                io_kind = io_error_kind(&e),
                 category = "open_failed",
                 "cleanup drain: evidence target open failed — stays pending"
             );
@@ -370,7 +604,8 @@ fn drain_authorized_evidence(
         }
         Err(e) => {
             tracing::info!(
-                error = %e,
+                error_kind = pin_error_kind(&e),
+                io_kind = pin_error_io_kind(&e),
                 category = "open_unsupported",
                 "cleanup drain: evidence target unopenable — blocked"
             );
@@ -381,7 +616,7 @@ fn drain_authorized_evidence(
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(
-                error = %e,
+                io_kind = io_error_kind(&e),
                 category = "bytes_read_failed",
                 "cleanup drain: evidence target unreadable — stays pending"
             );
@@ -420,7 +655,7 @@ fn drain_authorized_evidence(
     };
     if let Err(e) = destroy {
         tracing::warn!(
-            error = %e,
+            io_kind = io_error_kind(&e),
             category = "unlink_failed",
             "cleanup drain: destruction failed — exact intent stays durable"
         );
@@ -430,7 +665,8 @@ fn drain_authorized_evidence(
         Ok(()) => DrainStatus::Resolved,
         Err(e) => {
             tracing::warn!(
-                error = %e,
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
                 category = "ack_failed",
                 "cleanup drain: ack persist failed — exact intent stays durable for idempotent retry"
             );
@@ -451,6 +687,16 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
         );
         return DrainStatus::Blocked;
     }
+    if let Err(reason) =
+        validate_audio_cleanup_path(&Path::new(&proof.canonical_parent).join(&proof.entry_name))
+    {
+        tracing::warn!(
+            category = "path_policy_blocked",
+            reason,
+            "cleanup drain: file-target proof violates audio cleanup policy — blocked"
+        );
+        return DrainStatus::Blocked;
+    }
     let mut pinned = match PinnedFile::open(Path::new(&intent.path)) {
         Ok(p) => p,
         Err(PinError::NotFound) => {
@@ -461,13 +707,23 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
                 Ok(()) => DrainStatus::Resolved,
                 Err(e) => {
                     tracing::warn!(
-                        error = %e,
+                        error_kind = db_error_kind(&e),
+                        sqlite_extended_code = db_error_sqlite_code(&e),
                         category = "ack_failed",
                         "cleanup drain: absent-file ack failed — stays queued"
                     );
                     DrainStatus::Pending
                 }
             };
+        }
+        Err(PinError::ParentNotFound) => {
+            // #6-HIGH-3: unmounted/missing parent directory — stay Pending,
+            // never falsely ack.
+            tracing::warn!(
+                category = "parent_not_found",
+                "cleanup drain: bound file parent directory unavailable — stays pending"
+            );
+            return DrainStatus::Pending;
         }
         Err(PinError::Symlink) => {
             tracing::info!(
@@ -478,7 +734,7 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
         }
         Err(PinError::Io(e)) => {
             tracing::warn!(
-                error = %e,
+                io_kind = io_error_kind(&e),
                 category = "open_failed",
                 "cleanup drain: bound file open failed — stays pending"
             );
@@ -486,7 +742,8 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
         }
         Err(e) => {
             tracing::info!(
-                error = %e,
+                error_kind = pin_error_kind(&e),
+                io_kind = pin_error_io_kind(&e),
                 category = "open_unsupported",
                 "cleanup drain: bound file unopenable — blocked"
             );
@@ -499,7 +756,7 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
         Ok(id) => id,
         Err(e) => {
             tracing::warn!(
-                error = %e,
+                io_kind = io_error_kind(&e),
                 category = "identity_read_failed",
                 "cleanup drain: identity read failed — stays pending"
             );
@@ -521,7 +778,7 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(
-                error = %e,
+                io_kind = io_error_kind(&e),
                 category = "bytes_read_failed",
                 "cleanup drain: bound bytes unreadable — stays pending"
             );
@@ -567,7 +824,7 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
     };
     if let Err(e) = destroy {
         tracing::warn!(
-            error = %e,
+            io_kind = io_error_kind(&e),
             category = "unlink_failed",
             "cleanup drain: destruction failed — exact intent stays durable"
         );
@@ -577,7 +834,8 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
         Ok(()) => DrainStatus::Resolved,
         Err(e) => {
             tracing::warn!(
-                error = %e,
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
                 category = "ack_failed",
                 "cleanup drain: ack persist failed — exact intent stays durable for idempotent retry"
             );
@@ -588,40 +846,46 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
 
 /// Drain a batch of committed intents. Each intent takes its own mutation
 /// guard (per-intent granularity keeps a busy publisher from deferring
-/// the whole batch); the guard is held through owner read, identity
-/// qualification, destructive IO and the exact conditional ack — with NO
-/// DB write transaction held across any filesystem IO (the acks use their
-/// own short serialized RMW).
+/// the whole batch); the guard is held through queue re-read, owner read,
+/// identity qualification, destructive IO and the exact conditional ack —
+/// with NO DB write transaction held across any filesystem IO (the acks
+/// use their own short serialized RMW).
 pub fn drain_cleanup_intents(
     conn: &Connection,
     data_dir: &Path,
     intents: &[CleanupIntent],
 ) -> DrainSummary {
-    // Deterministic per-path ordering: full file proofs first, missing
-    // locators next, plain unbound last. Within one guard-holding batch
-    // this lets a qualified removal of a path settle the path's older
-    // unbound obligations by observed ABSENCE (never adoption) — an
-    // unbound entry never destroys anything, it only observes the final
-    // state left by the authorized legs.
+    // Deterministic per-path ordering (#6-LOW-9): full file proofs first,
+    // missing locators next, evidence-bearing unbound intents next, and
+    // plain unbound last. Within one guard-holding batch this lets a
+    // qualified or evidence-authorized removal of a path settle older
+    // plain-unbound obligations for the same path by observed ABSENCE
+    // (never adoption).
     let mut order: Vec<usize> = (0..intents.len()).collect();
-    order.sort_by_key(|&i| match intents[i].target {
+    order.sort_by_key(|&i| match &intents[i].target {
         CleanupTarget::File(_) => 0,
         CleanupTarget::Missing { .. } => 1,
-        CleanupTarget::Unbound => 2,
+        CleanupTarget::Unbound if intents[i].authorized_evidence.is_some() => 2,
+        CleanupTarget::Unbound => 3,
     });
     let mut summary = DrainSummary::default();
     let mut processed = 0usize;
     for &i in &order {
         processed += 1;
         let intent = &intents[i];
-        // The durable queue is the authority: re-read it fresh under each
-        // guard so a concurrently settled intent is not re-processed and
-        // the exact identity (not a path) drives everything.
+        // #6-LOW-9: Acquire the mutation guard FIRST, then re-read the
+        // durable queue UNDER the guard so `superseded_by_newer_intent`
+        // cannot observe a stale snapshot across a concurrent commit.
+        let Some(guard) = mutation_guard(data_dir) else {
+            summary.pending += 1;
+            continue;
+        };
         let queue = match ContentSyncRepo::get_pending_file_removals(conn) {
             Ok(q) => q,
             Err(e) => {
                 tracing::warn!(
-                    error = %e,
+                    error_kind = db_error_kind(&e),
+                    sqlite_extended_code = db_error_sqlite_code(&e),
                     category = "queue_read_failed",
                     "cleanup drain: queue read failed — batch defers"
                 );
@@ -635,10 +899,6 @@ pub fn drain_cleanup_intents(
             summary.resolved += 1;
             continue;
         };
-        let Some(guard) = mutation_guard(data_dir) else {
-            summary.pending += 1;
-            continue;
-        };
         match process_intent(conn, &guard, &queue, index) {
             DrainStatus::Resolved => summary.resolved += 1,
             DrainStatus::Pending => summary.pending += 1,
@@ -650,19 +910,43 @@ pub fn drain_cleanup_intents(
 
 // ─── Preflight qualification (production orchestration) ───────────────
 
+/// Result of preflight qualification for a batch of purge candidates.
+#[derive(Debug, Default)]
+pub struct QualifyBatch {
+    /// Prepared file/missing proofs for qualified candidates.
+    pub proofs: Vec<PreparedCleanupProof>,
+    /// Legacy FE1 candidates (lacking `Finalized` `audio_artifact_state`
+    /// evidence) whose AEAD verification failed solely due to a transient
+    /// keychain error (`FileCryptoError::Keychain`). Callers MUST defer/abort
+    /// purging these candidates rather than letting them downgrade into
+    /// permanently unrecoverable plain `Unbound` intents (#6-LOW-12).
+    pub deferred_keychain_ids: Vec<Uuid>,
+}
+
+/// Internal outcome of qualifying one candidate path.
+enum QualifyOneOutcome {
+    Qualified(CleanupTarget),
+    Unqualified,
+    TransientKeychainUnavailable,
+}
+
 /// Prepare deletion-identity proofs for CURRENT purge candidates while
 /// holding the artifact mutation guard, OUTSIDE any DB write
 /// transaction. For each candidate the CURRENT row binding (path + B
 /// audio-artifact generation) is re-read from the database; then the
 /// bound file object is qualified:
 ///
-/// - absent → a `missing` locator proof;
+/// - absent (with existing parent dir) → a `missing` locator proof;
 /// - present + FE1-magic + FULL AEAD authentication of the exact bytes
 ///   → a `finalizedAead` file proof;
 /// - present plaintext → a `legacyPlaintext` file proof;
-/// - symlink / unverifiable ciphertext / unreadable → NO proof (the
-///   purge transaction will enqueue an explicit unbound intent: durable,
-///   honest, no destructive authority, no false completion).
+/// - transient keychain failure on a legacy FE1 file (no finalized
+///   `audio_artifact_state`) → recorded in `deferred_keychain_ids` so
+///   the caller defers/aborts rather than stranding an unrecoverable
+///   plain `Unbound` intent (#6-LOW-12);
+/// - symlink / out-of-policy path / unverifiable ciphertext / unreadable
+///   → NO proof (the purge transaction will enqueue an explicit unbound
+///   intent: durable, honest, no destructive authority, no false completion).
 ///
 /// Guard acquisition uses a short bounded retry (preflight is rarely
 /// contended; a concurrent publisher must not fail the whole purge); on
@@ -671,72 +955,142 @@ pub fn qualify_cleanup_proofs(
     conn: &Connection,
     data_dir: &Path,
     candidates: &[Uuid],
-) -> Vec<PreparedCleanupProof> {
-    let mut proofs = Vec::with_capacity(candidates.len());
+) -> QualifyBatch {
+    let mut batch = QualifyBatch {
+        proofs: Vec::with_capacity(candidates.len()),
+        deferred_keychain_ids: Vec::new(),
+    };
     for id in candidates {
-        // Current binding + generation (the purge transaction revalidates
-        // eligibility; preflight only needs what WOULD be bound).
-        let binding: Option<(Option<String>, Option<String>)> = conn
+        // Current binding + generation + finalized evidence presence (the
+        // purge transaction revalidates eligibility; preflight only needs
+        // what WOULD be bound).
+        type PreflightRow = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        );
+        let binding: Option<PreflightRow> = conn
             .query_row(
-                "SELECT r.audio_path, a.generation
+                "SELECT r.audio_path, a.generation, a.lifecycle, a.ciphertext_sha256, a.ciphertext_len
                  FROM recordings r
                  LEFT JOIN audio_artifact_state a ON a.recording_id = r.id
                  WHERE r.id = ?1",
                 [&id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .ok();
-        let Some((Some(path), generation)) = binding else {
+        let Some((Some(path), generation, lifecycle, ct_sha, ct_len)) = binding else {
             continue; // no current binding → no-audio semantics preserved
         };
         if path.is_empty() {
             continue;
         }
-        let mut proof = None;
+        let has_finalized_evidence =
+            lifecycle.as_deref() == Some("finalized") && ct_sha.is_some() && ct_len.is_some();
+
+        let mut outcome = QualifyOneOutcome::Unqualified;
         for _ in 0..3 {
             if let Some(guard) = mutation_guard(data_dir) {
-                proof = qualify_one(&path, *id, generation.clone()).map(|target| {
-                    PreparedCleanupProof {
-                        recording_id: *id,
-                        path: path.clone(),
-                        generation,
-                        target,
-                    }
-                });
+                outcome = qualify_one(&path, *id, generation.clone());
                 drop(guard);
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        match proof {
-            Some(p) => proofs.push(p),
-            None => tracing::info!(
+        match outcome {
+            QualifyOneOutcome::Qualified(target) => batch.proofs.push(PreparedCleanupProof {
+                recording_id: *id,
+                path: path.clone(),
+                generation,
+                target,
+            }),
+            QualifyOneOutcome::TransientKeychainUnavailable => {
+                if has_finalized_evidence {
+                    // The purge tx will attach durable `authorized_evidence`
+                    // from `audio_artifact_state`, which drains via SHA-256
+                    // without needing the keychain.
+                    tracing::info!(
+                        category = "preflight_keychain_fallback_evidence",
+                        recording_id = %id,
+                        "cleanup preflight: keychain unavailable but finalized evidence exists — deferring to authorized-evidence drain"
+                    );
+                } else {
+                    tracing::warn!(
+                        category = "preflight_keychain_unavailable",
+                        recording_id = %id,
+                        "cleanup preflight: keychain unavailable for legacy encrypted audio — deferring candidate to avoid unrecoverable unbound intent"
+                    );
+                    batch.deferred_keychain_ids.push(*id);
+                }
+            }
+            QualifyOneOutcome::Unqualified => tracing::info!(
                 category = "preflight_unqualified",
                 recording_id = %id,
                 "cleanup preflight: candidate unqualified — will enqueue unbound (no destructive authority)"
             ),
         }
     }
-    proofs
+    batch
 }
 
 /// Qualify one bound path under an ALREADY-HELD mutation guard.
-fn qualify_one(
-    path: &str,
-    recording_id: Uuid,
-    generation: Option<String>,
-) -> Option<CleanupTarget> {
-    match PinnedFile::open(Path::new(path)) {
+fn qualify_one(path: &str, recording_id: Uuid, generation: Option<String>) -> QualifyOneOutcome {
+    let p = Path::new(path);
+    // #6-MED-6: out-of-policy or non-absolute paths are never qualified.
+    if !p.is_absolute() {
+        tracing::warn!(
+            category = "preflight_path_policy_blocked",
+            reason = "non_absolute_path",
+            recording_id = %recording_id,
+            "cleanup preflight: non-absolute path — unqualified"
+        );
+        return QualifyOneOutcome::Unqualified;
+    }
+    if let Err(reason) = validate_audio_cleanup_path(p) {
+        tracing::warn!(
+            category = "preflight_path_policy_blocked",
+            reason,
+            recording_id = %recording_id,
+            "cleanup preflight: path violates audio cleanup policy — unqualified"
+        );
+        return QualifyOneOutcome::Unqualified;
+    }
+
+    match PinnedFile::open(p) {
         Err(PinError::NotFound) => {
-            // Qualified absence: canonical parent must resolve; if even
-            // the parent is gone the locator is unqualifiable.
-            let parent = Path::new(path).parent()?;
-            let canonical = std::fs::canonicalize(parent).ok()?;
-            let entry = Path::new(path).file_name()?;
-            Some(CleanupTarget::Missing {
+            // Qualified absence: canonical parent must exist and resolve; if
+            // even the parent is gone the locator is unqualifiable.
+            let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+                return QualifyOneOutcome::Unqualified;
+            };
+            let Ok(canonical) = std::fs::canonicalize(parent) else {
+                return QualifyOneOutcome::Unqualified;
+            };
+            let Some(entry) = p.file_name() else {
+                return QualifyOneOutcome::Unqualified;
+            };
+            QualifyOneOutcome::Qualified(CleanupTarget::Missing {
                 canonical_parent: canonical.to_string_lossy().into_owned(),
                 entry_name: entry.to_string_lossy().into_owned(),
             })
+        }
+        Err(PinError::ParentNotFound) => {
+            tracing::warn!(
+                category = "preflight_parent_not_found",
+                recording_id = %recording_id,
+                "cleanup preflight: parent directory unavailable — unqualified"
+            );
+            QualifyOneOutcome::Unqualified
         }
         Err(PinError::Symlink) => {
             tracing::info!(
@@ -744,39 +1098,52 @@ fn qualify_one(
                 recording_id = %recording_id,
                 "cleanup preflight: bound path is a symlink — unqualified"
             );
-            None
+            QualifyOneOutcome::Unqualified
         }
         Err(e) => {
             tracing::warn!(
-                error = %e,
+                error_kind = pin_error_kind(&e),
+                io_kind = pin_error_io_kind(&e),
                 recording_id = %recording_id,
                 category = "preflight_open_failed",
                 "cleanup preflight: open failed — unqualified"
             );
-            None
+            QualifyOneOutcome::Unqualified
         }
         Ok(mut pinned) => {
-            let identity = pinned.identity().ok()?;
-            let (sha, len, class) = pinned.hash_and_classify().ok()?;
+            let Ok(identity) = pinned.identity() else {
+                return QualifyOneOutcome::Unqualified;
+            };
+            let Ok((sha, len, class)) = pinned.hash_and_classify() else {
+                return QualifyOneOutcome::Unqualified;
+            };
             let crypto_kind = match class {
                 medical_db::file_identity::ByteClass::AeadCiphertext => {
                     // Full AEAD authentication of the exact bound bytes —
                     // an FE1 magic prefix alone can NEVER qualify.
-                    let bytes = pinned.read_all().ok()?;
-                    if medical_security::file_crypto::decrypt_bytes(&bytes).is_err() {
-                        tracing::info!(
-                            category = "preflight_unverifiable_ciphertext",
-                            recording_id = %recording_id,
-                            "cleanup preflight: ciphertext failed full AEAD — unqualified"
-                        );
-                        return None;
+                    let Ok(bytes) = pinned.read_all() else {
+                        return QualifyOneOutcome::Unqualified;
+                    };
+                    match medical_security::file_crypto::decrypt_bytes(&bytes) {
+                        Ok(_) => CryptoKind::FinalizedAead,
+                        Err(medical_security::file_crypto::FileCryptoError::Keychain(_)) => {
+                            return QualifyOneOutcome::TransientKeychainUnavailable;
+                        }
+                        Err(e) => {
+                            tracing::info!(
+                                error_kind = file_crypto_error_kind(&e),
+                                category = "preflight_unverifiable_ciphertext",
+                                recording_id = %recording_id,
+                                "cleanup preflight: ciphertext failed full AEAD — unqualified"
+                            );
+                            return QualifyOneOutcome::Unqualified;
+                        }
                     }
-                    CryptoKind::FinalizedAead
                 }
                 medical_db::file_identity::ByteClass::Plaintext => CryptoKind::LegacyPlaintext,
             };
             let _ = generation;
-            Some(CleanupTarget::File(FileTarget {
+            QualifyOneOutcome::Qualified(CleanupTarget::File(FileTarget {
                 canonical_parent: pinned.canonical_parent().to_string_lossy().into_owned(),
                 entry_name: pinned.entry_name().to_string(),
                 platform: FilePlatform::current(),
@@ -1653,6 +2020,270 @@ mod stage10_tests {
         assert!(
             medical_security::file_crypto::is_encrypted(&plain),
             "publication completes after the drain window"
+        );
+    }
+
+    // ── Trash deletion pipeline audit fixes (#6-HIGH-3, #6-HIGH-5, #6-MED-6, #6-LOW-9) ──
+
+    /// #6-HIGH-3: Unmounted/missing parent directory or bare relative path
+    /// must stay `Pending` (NEVER falsely acked as `Resolved`) across ALL
+    /// four target legs: `File`, `Unbound` (plain), `Unbound` (evidence), and
+    /// `Missing`.
+    #[test]
+    fn unmounted_parent_and_bare_relative_path_stay_pending_never_acked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = medical_db::Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+
+        let unmounted_dir = tmp.path().join("unmounted-volume-xyz");
+        let unmounted_file = unmounted_dir.join("file-visit.wav");
+        let unmounted_unbound = unmounted_dir.join("unbound-visit.wav");
+        let unmounted_evidence = unmounted_dir.join("evidence-visit.wav");
+        let unmounted_missing = unmounted_dir.join("missing-visit.wav");
+
+        let file_target_intent = intent(
+            &unmounted_file,
+            Some("g1"),
+            CleanupTarget::File(FileTarget {
+                canonical_parent: unmounted_dir.to_string_lossy().into_owned(),
+                entry_name: "file-visit.wav".into(),
+                platform: FilePlatform::current(),
+                volume_id: "1".into(),
+                file_id: "2".into(),
+                content_sha256: "00".repeat(32),
+                content_len: 10,
+                crypto_kind: CryptoKind::LegacyPlaintext,
+            }),
+        );
+        let plain_unbound_unmounted = intent(&unmounted_unbound, None, CleanupTarget::Unbound);
+        let mut evidence_unbound_unmounted =
+            intent(&unmounted_evidence, Some("g2"), CleanupTarget::Unbound);
+        evidence_unbound_unmounted.authorized_evidence = Some(AuthorizedEvidence {
+            content_sha256: "11".repeat(32),
+            content_len: 10,
+            crypto_kind: CryptoKind::FinalizedAead,
+        });
+        let missing_unmounted = intent(
+            &unmounted_missing,
+            Some("g3"),
+            CleanupTarget::Missing {
+                canonical_parent: unmounted_dir.to_string_lossy().into_owned(),
+                entry_name: "missing-visit.wav".into(),
+            },
+        );
+        let bare_relative_unbound =
+            intent(Path::new("bare-relative.wav"), None, CleanupTarget::Unbound);
+
+        let intents = vec![
+            file_target_intent,
+            plain_unbound_unmounted,
+            evidence_unbound_unmounted,
+            missing_unmounted,
+            bare_relative_unbound,
+        ];
+        enqueue(&conn, &intents);
+
+        let summary = drain_cleanup_intents(&conn, tmp.path(), &intents);
+        assert_eq!(
+            summary.resolved, 0,
+            "missing parent / bare relative path must NEVER falsely ack"
+        );
+        assert_eq!(
+            summary.pending,
+            intents.len(),
+            "all unmounted-parent and bare-relative intents must stay Pending"
+        );
+        assert_eq!(
+            ContentSyncRepo::get_pending_file_removals(&conn)
+                .unwrap()
+                .len(),
+            intents.len(),
+            "all intents must remain durably queued"
+        );
+
+        // Also directly pin `process_intent` on a `Missing` target with an
+        // empty `canonical_parent` (defense-in-depth beyond queue validation).
+        let missing_empty_parent = intent(
+            Path::new("bare-relative.wav"),
+            Some("g4"),
+            CleanupTarget::Missing {
+                canonical_parent: String::new(),
+                entry_name: "bare-relative.wav".into(),
+            },
+        );
+        let guard = mutation_guard(tmp.path()).expect("guard");
+        assert_eq!(
+            process_intent(&conn, &guard, &[missing_empty_parent], 0),
+            DrainStatus::Pending,
+            "empty canonical_parent on Missing must stay Pending, never Resolved"
+        );
+    }
+
+    /// #6-MED-6: Out-of-policy paths (disallowed extensions, protected system
+    /// dirs, sensitive dot components, relative subdirs) fail closed in BOTH
+    /// `qualify_cleanup_proofs` and `drain_cleanup_intents`, leaving files
+    /// untouched on disk.
+    #[test]
+    fn path_and_extension_confinement_blocks_out_of_policy_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = medical_db::Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+
+        // Non-audio file in temp dir: must NEVER be qualified or destroyed.
+        let non_audio = tmp.path().join("clinical-notes.txt");
+        std::fs::write(&non_audio, b"important non-audio file").unwrap();
+        let rec = Recording::new("notes.txt", non_audio.clone());
+        medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+
+        let qualified = qualify_cleanup_proofs(&conn, tmp.path(), &[rec.id]);
+        assert!(
+            qualified.proofs.is_empty(),
+            "non-audio extension must never qualify"
+        );
+
+        // Even if a crafted intent targets the non-audio file directly, drain
+        // must block and preserve the file.
+        let crafted_txt = file_intent(&non_audio, Some("g1"));
+        let crafted_sys = intent(Path::new("/etc/passwd.wav"), None, CleanupTarget::Unbound);
+        let crafted_dot = intent(
+            &tmp.path().join(".ssh").join("id_rsa.wav"),
+            None,
+            CleanupTarget::Unbound,
+        );
+        let crafted_rel = intent(Path::new("subdir/visit.wav"), None, CleanupTarget::Unbound);
+
+        // Delete DB row so ownership doesn't mask policy check.
+        conn.execute("DELETE FROM recordings WHERE id = ?1", [rec.id.to_string()])
+            .unwrap();
+
+        let intents = vec![crafted_txt, crafted_sys, crafted_dot, crafted_rel];
+        enqueue(&conn, &intents);
+
+        let summary = drain_cleanup_intents(&conn, tmp.path(), &intents);
+        assert_eq!(summary.resolved, 0);
+        assert_eq!(summary.blocked, intents.len());
+        assert!(
+            non_audio.exists(),
+            "out-of-policy non-audio file must never be deleted"
+        );
+
+        // Positive control: `.wav` and `.enc` under a user/temp directory pass.
+        assert!(validate_audio_cleanup_path(&tmp.path().join("visit.wav")).is_ok());
+        assert!(validate_audio_cleanup_path(&tmp.path().join("visit.ENC")).is_ok());
+        assert!(validate_audio_cleanup_path(Path::new("/etc/visit.wav")).is_err());
+        assert!(validate_audio_cleanup_path(Path::new("/usr/bin/visit.wav")).is_err());
+        assert!(validate_audio_cleanup_path(&tmp.path().join("notes.pdf")).is_err());
+    }
+
+    /// #6-LOW-9: When a plain `Unbound` intent and an evidence-bearing
+    /// `Unbound` intent share the same path, drain sorts evidence-bearing
+    /// FIRST so it removes the file and the plain `Unbound` settles by
+    /// observed absence in a SINGLE pass (zero spurious `Blocked`).
+    #[test]
+    fn drain_orders_evidence_unbound_before_plain_unbound_same_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = medical_db::Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+
+        let audio = tmp.path().join("ev-sort.wav");
+        let bytes = b"RIFF evidence sort order test";
+        std::fs::write(&audio, bytes).unwrap();
+        let mut pinned = PinnedFile::open(&audio).unwrap();
+        let (sha, len, _) = pinned.hash_and_classify().unwrap();
+        drop(pinned);
+
+        // Plain unbound appears FIRST in the queue; evidence-bearing SECOND.
+        let plain_unbound = intent(&audio, None, CleanupTarget::Unbound);
+        let mut evidence_unbound = intent(&audio, Some("g-ev"), CleanupTarget::Unbound);
+        evidence_unbound.authorized_evidence = Some(AuthorizedEvidence {
+            content_sha256: sha,
+            content_len: len,
+            crypto_kind: CryptoKind::LegacyPlaintext,
+        });
+        let intents = vec![plain_unbound, evidence_unbound];
+        enqueue(&conn, &intents);
+
+        let summary = drain_cleanup_intents(&conn, tmp.path(), &intents);
+        assert_eq!(summary.resolved, 2, "both intents settle in one pass");
+        assert_eq!(summary.blocked, 0, "no spurious Blocked on plain unbound");
+        assert!(
+            !audio.exists(),
+            "authorized evidence removed the audio file"
+        );
+        assert!(
+            ContentSyncRepo::get_pending_file_removals(&conn)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// #6-HIGH-5: PHI-safe logging in `cleanup_drain` must never leak raw
+    /// `DbError` / SQLite trigger messages / `PathBuf`s / filenames into logs.
+    #[test]
+    fn cleanup_drain_phi_safe_logging_emits_no_raw_error_or_path() {
+        use std::sync::{Arc, Mutex};
+
+        const PHI_SENTINEL: &str = "PHI-SENTINEL-JaneDoe-2026-visit";
+
+        #[derive(Clone)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer_buf = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || BufWriter(Arc::clone(&writer_buf)))
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let phi_data_dir = tmp.path().join(format!("{PHI_SENTINEL}-missing-dir"));
+        let audio = tmp.path().join(format!("{PHI_SENTINEL}.wav"));
+        std::fs::write(&audio, b"RIFF phi log test").unwrap();
+
+        let db = medical_db::Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let target_intent = file_intent(&audio, Some("g1"));
+        enqueue(&conn, std::slice::from_ref(&target_intent));
+
+        // Trigger an ack DB error containing PHI_SENTINEL in the SQLite message.
+        conn.execute(
+            &format!(
+                "CREATE TRIGGER fail_ack_phi BEFORE INSERT ON sync_state
+                 WHEN NEW.key = 'pending_file_removals'
+                 BEGIN SELECT RAISE(ABORT, '{PHI_SENTINEL}-sqlite-error'); END"
+            ),
+            [],
+        )
+        .unwrap();
+
+        tracing::dispatcher::with_default(&dispatch, || {
+            // 1. ArtifactGuardError on nonexistent PHI-named data_dir.
+            let _ = mutation_guard(&phi_data_dir);
+            // 2. Drain triggers ack failure with PHI_SENTINEL in rusqlite error.
+            let summary =
+                drain_cleanup_intents(&conn, tmp.path(), std::slice::from_ref(&target_intent));
+            assert_eq!(summary.pending, 1);
+        });
+
+        let captured = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        assert!(
+            !captured.contains(PHI_SENTINEL),
+            "cleanup_drain logs must NEVER emit PHI paths or raw SQLite error strings, got:\n{captured}"
+        );
+        assert!(
+            captured.contains("error_kind="),
+            "PHI-safe error_kind discriminant must still be logged, got:\n{captured}"
         );
     }
 }

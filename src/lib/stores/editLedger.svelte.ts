@@ -663,6 +663,39 @@ class EditLedger {
     };
   }
 
+  /**
+   * Evict all in-memory edit entries and publication seals for recordings
+   * that have been permanently purged from the backend. Prevents purged PHI
+   * from lingering in heap memory and prevents unsettled drafts for deleted
+   * recordings from deadlocking the closing edit-frontier barrier.
+   */
+  evictRecordings(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    let changed = false;
+    for (const [key, entry] of this.entries) {
+      if (idSet.has(entry.recordingId)) {
+        entry.latestValue = null;
+        entry.frozenPendingValue = null;
+        entry.ops = [];
+        this.entries.delete(key);
+        changed = true;
+      }
+    }
+    for (const [nonce, targets] of this.publications) {
+      const remaining = targets.filter((t) => !idSet.has(t.recordingId));
+      if (remaining.length !== targets.length) {
+        changed = true;
+        if (remaining.length === 0) {
+          this.publications.delete(nonce);
+        } else {
+          this.publications.set(nonce, remaining);
+        }
+      }
+    }
+    if (changed) this.notify();
+  }
+
   /** Test-only: wipe all state between tests. Never called by product code. */
   resetForTests(): void {
     this.session = null;

@@ -25,17 +25,27 @@
   let showRestoreByDate = $state(false);
   const retentionDays = $derived(settings.trashRetentionDays);
   let now = $state(Date.now());
+  let mounted = true;
   // The panel is mounted only while Trash is open. One shared clock keeps
   // every row current, and its teardown prevents timers leaking on exit.
   onMount(() => {
     const timer = setInterval(() => { now = Date.now(); }, 60_000);
-    return () => clearInterval(timer);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
   });
 
-  /// The ONE polite live region for trash-local results (D9): per-row
-  /// restore completions land here — never ALSO as a toast (no double
-  /// announce). Actionable failures use toasts (role=alert after D9).
+  /// Visible inline status/warning banner for trash-local results: per-row
+  /// restore, zero-candidate preview, and purge outcomes land here visibly
+  /// (never hidden behind .sr-only when non-empty). `cleanupBlocked` elevates
+  /// to role="alert" with warning styling; everything else stays polite
+  /// role="status". `statusSeq` forces a child DOM node replacement on every
+  /// announcement so consecutive identical outcomes still re-announce to
+  /// assistive tech.
   let statusMessage = $state('');
+  let statusSeverity = $state<'polite' | 'warning'>('polite');
+  let statusSeq = $state(0);
 
   const filtered = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -47,8 +57,10 @@
     );
   });
 
-  function announce(msg: string) {
+  function announce(msg: string, severity: 'polite' | 'warning' = 'polite') {
+    statusSeverity = severity;
     statusMessage = msg;
+    statusSeq += 1;
   }
 
   async function retryLoad() {
@@ -65,17 +77,20 @@
   /// Restore button — or the Trash heading when it was the last row —
   /// never to document.body.
   async function restoreRow(id: string) {
+    if (restoreRowDisabled) return;
     // Pick the fallback BEFORE the await: the row may leave `filtered`.
     const ids = filtered.map((r) => r.id);
     const nextId = ids[ids.indexOf(id) + 1];
     try {
       const count = await recordings.restoreTrashed([id]);
+      if (!mounted) return;
       announce(
         count > 0
           ? 'Recording restored to Active.'
           : 'Recording was no longer in Trash.',
       );
       requestAnimationFrame(() => {
+        if (!mounted) return;
         const next =
           (nextId !== undefined
             ? document.querySelector(`[data-restore-btn="${nextId}"]`)
@@ -83,7 +98,7 @@
         (next as HTMLElement | null)?.focus();
       });
     } catch (err) {
-      console.error('Failed to restore recording:', err);
+      console.error('Failed to restore recording:', sanitizedErr(err));
       toasts.error(`Couldn't restore recording: ${sanitizedErr(err)}`);
     }
   }
@@ -103,9 +118,8 @@
   /// True while the NON-destructive preview fetch is in flight.
   let previewing = $state(false);
 
-  const purgeDisabled = $derived(
-    recordings.trashedTotal === 0 ||
-      recordings.trashedLoading ||
+  const trashBusy = $derived(
+    recordings.trashedLoading ||
       recordings.trashedError !== null ||
       recordings.restoring ||
       recordings.purging ||
@@ -113,12 +127,24 @@
       previewing,
   );
 
+  const purgeDisabled = $derived(recordings.trashedTotal === 0 || trashBusy);
+  const restoreBulkDisabled = $derived(recordings.trashedTotal === 0 || trashBusy);
+  const restoreRowDisabled = $derived(trashBusy);
+  const loadMoreDisabled = $derived(recordings.trashedLoadingMore || trashBusy);
+
   async function startPurge() {
     if (purgeDisabled) return;
     previewing = true;
     try {
       const preview = await recordings.previewTrashPurge();
+      if (!mounted) return;
       if (preview.candidates.length === 0) {
+        if (preview.protectedCount === 0) {
+          // Backend says Trash is empty — refresh so stale rows/counts clear
+          // instead of lingering beside "Trash is already empty.".
+          await recordings.loadTrashed();
+          if (!mounted) return;
+        }
         // Nothing eligible — never open a destructive dialog, never claim
         // an empty Trash while protected rows remain.
         announce(
@@ -131,7 +157,7 @@
       purgePreview = preview; // FROZEN — the dialog confirms exactly this set
       showPurge = true;
     } catch (err) {
-      console.error('Failed to preview Trash purge:', err);
+      console.error('Failed to preview Trash purge:', sanitizedErr(err));
       toasts.error(`Couldn't load the purge preview: ${sanitizedErr(err)}`);
     } finally {
       previewing = false;
@@ -186,18 +212,29 @@
           `${recordings.trashedTotal} ${noun(recordings.trashedTotal)} ${recordings.trashedTotal === 1 ? 'remains' : 'remain'} in Trash.`,
         );
       }
-      // ONE polite announcement (D9) — never also a toast.
-      announce(parts.join(' '));
+      const message = parts.join(' ');
+      if (!mounted) {
+        // If the clinician switched tabs mid-purge, never silently drop a
+        // blocked PHI cleanup warning — surface it globally via toast.
+        if (result.cleanupBlocked) {
+          toasts.error(message);
+        }
+        return;
+      }
+      // Visible inline banner (role="alert" warning on cleanupBlocked; polite
+      // role="status" otherwise) — never also a toast while mounted.
+      announce(message, result.cleanupBlocked ? 'warning' : 'polite');
     } catch (err) {
-      console.error('Failed to purge Trash:', err);
+      console.error('Failed to purge Trash:', sanitizedErr(err));
       toasts.error(`Couldn't purge Trash: ${sanitizedErr(err)}`);
     } finally {
       purgePreview = null;
       purgeBusy = false;
-      if (succeeded) {
+      if (succeeded && mounted) {
         // The purge button may now be disabled (Trash emptied) — focus()
         // on a disabled button is a no-op, so move focus to the heading.
         requestAnimationFrame(() => {
+          if (!mounted) return;
           (
             document.querySelector('[data-trash-heading]') as HTMLElement | null
           )?.focus();
@@ -214,10 +251,11 @@
     showRestoreAll = false;
     try {
       const count = await recordings.restoreAllFromTrash();
+      if (!mounted) return;
       const noun = count === 1 ? 'recording' : 'recordings';
       announce(`${count} ${noun} restored to Active.`);
     } catch (err) {
-      console.error('Failed to restore all recordings:', err);
+      console.error('Failed to restore all recordings:', sanitizedErr(err));
       toasts.error(`Couldn't restore recordings: ${sanitizedErr(err)}`);
     }
   }
@@ -245,14 +283,14 @@
       <button
         class="btn-restore-date"
         onclick={() => (showRestoreByDate = true)}
-        disabled={recordings.trashedTotal === 0}
+        disabled={restoreBulkDisabled}
       >
         Restore by deletion date…
       </button>
       <button
         class="btn-restore-all"
         onclick={() => (showRestoreAll = true)}
-        disabled={recordings.trashedTotal === 0}
+        disabled={restoreBulkDisabled}
       >
         Restore all…
       </button>
@@ -283,9 +321,19 @@
     </p>
   {/if}
 
-  <div class="trash-status sr-only" role="status" aria-live="polite">
-    {statusMessage}
-  </div>
+  <div
+    class="trash-status"
+    class:sr-only={statusMessage === '' || statusSeverity === 'warning'}
+    role="status"
+    aria-live="polite"
+  >{#if statusSeverity !== 'warning' && statusMessage !== ''}{#key statusSeq}<span>{statusMessage}</span>{/key}{/if}</div>
+  {#if statusSeverity === 'warning' && statusMessage !== ''}
+    <div
+      class="trash-status trash-status--warning"
+      role="alert"
+      aria-live="assertive"
+    >{#key statusSeq}<span>{statusMessage}</span>{/key}</div>
+  {/if}
 
   <div class="trash-list">
     {#if recordings.trashedLoading}
@@ -322,18 +370,33 @@
           {retentionDays}
           {now}
           onRestore={() => restoreRow(item.id)}
-          restoreDisabled={recordings.restoring}
+          restoreDisabled={restoreRowDisabled}
         />
       {/each}
-      {#if recordings.trashedHasMore}
+      {#if recordings.trashedHasMore || recordings.trashedLoadMoreError != null}
         <div class="load-more">
-          <button
-            class="btn-load-more"
-            onclick={() => recordings.loadMoreTrashed()}
-            disabled={recordings.trashedLoadingMore}
-          >
-            {recordings.trashedLoadingMore ? 'Loading…' : 'Load more'}
-          </button>
+          {#if recordings.trashedLoadMoreError != null}
+            <p class="load-more-error" role="alert">
+              Couldn't load more recordings from Trash.
+              <button
+                type="button"
+                class="btn-retry-inline"
+                onclick={() => void recordings.loadMoreTrashed()}
+                disabled={loadMoreDisabled}
+              >
+                Retry
+              </button>
+            </p>
+          {/if}
+          {#if recordings.trashedHasMore}
+            <button
+              class="btn-load-more"
+              onclick={() => void recordings.loadMoreTrashed()}
+              disabled={loadMoreDisabled}
+            >
+              {recordings.trashedLoadingMore ? 'Loading…' : 'Load more'}
+            </button>
+          {/if}
         </div>
       {/if}
     {/if}
@@ -502,6 +565,24 @@
     border-bottom: 1px solid var(--border);
   }
 
+  .trash-status {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    margin: 8px 12px 0;
+    padding: 8px 10px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .trash-status--warning {
+    background: color-mix(in srgb, var(--warning) 12%, transparent);
+    border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  }
+
   .trash-list {
     flex: 1;
     overflow-y: auto;
@@ -558,8 +639,42 @@
 
   .load-more {
     display: flex;
-    justify-content: center;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
     padding: 16px 12px;
+  }
+
+  .load-more-error {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-primary);
+    margin: 0;
+  }
+
+  .btn-retry-inline {
+    padding: 2px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+    background-color: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+
+  .btn-retry-inline:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: var(--accent);
+  }
+
+  .btn-retry-inline:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
 
   .btn-load-more {

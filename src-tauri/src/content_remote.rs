@@ -204,22 +204,42 @@ impl<'a> ContentRemote<'a> {
 
     /// `POST /v1/content/sync` — push local recordings (two-way merge).
     ///
-    /// The server applies per-field last-write-wins merge against its own
-    /// rows and returns the fields where the server's copy won. After a
-    /// successful merge the server broadcasts on its content-changed SSE
-    /// channel so other clients refresh.
+    /// Convenience wrapper over [`Self::push_with_purged`] with no purge refs.
     pub async fn push(&self, recordings: Vec<SyncRecording>) -> AppResult<PushResponse> {
+        self.push_with_purged(recordings, Vec::new()).await
+    }
+
+    /// `POST /v1/content/sync` — push local recordings and/or purge ledger
+    /// notifications (`purged`) to the office server (#6-HIGH-4).
+    ///
+    /// The server applies per-field last-write-wins merge against its own
+    /// rows, applies incoming `purged` refs via `apply_purged_refs`, and
+    /// returns the fields where the server's copy won. After a successful
+    /// merge the server broadcasts on its content-changed SSE channel so
+    /// other clients refresh.
+    ///
+    /// Wire compatibility: `purged` is omitted when empty so the body stays
+    /// byte-identical to `{ "recordings": [...] }` for older servers.
+    pub async fn push_with_purged(
+        &self,
+        recordings: Vec<SyncRecording>,
+        purged: Vec<PurgedRef>,
+    ) -> AppResult<PushResponse> {
+        #[derive(serde::Serialize)]
+        struct PushBody {
+            recordings: Vec<SyncRecording>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            purged: Vec<PurgedRef>,
+        }
+
         let base = self
             .base_url()
             .ok_or_else(|| AppError::Other("content remote has no tailscale base URL".into()))?;
         let url = format!("{base}/v1/content/sync");
-        // Log the count only — never the payload (PHI).
+        // Log counts only — never the payload (PHI).
         let count = recordings.len();
-        // Wrap in an object: the server expects { "recordings": [...] }, not a
-        // bare array. Sending a bare array caused HTTP 422 (deserialization
-        // failure) on every push — the client's recordings never reached the
-        // server.
-        let body = serde_json::json!({ "recordings": recordings });
+        let purged_count = purged.len();
+        let body = PushBody { recordings, purged };
         let resp = self
             .client
             .post(&url)
@@ -236,6 +256,7 @@ impl<'a> ContentRemote<'a> {
             .map_err(|e| AppError::Other(format!("content push parse: {e}")))?;
         tracing::debug!(
             pushed_count = count,
+            purged_count,
             conflict_count = parsed.conflicts.len(),
             "content push ok"
         );

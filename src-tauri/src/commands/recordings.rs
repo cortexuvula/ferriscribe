@@ -252,7 +252,9 @@ fn spawn_recordings_push(parts: SyncPushParts, db: Arc<medical_db::Database>, id
                     Ok(sync_rec) => out.push(sync_rec),
                     Err(e) => tracing::warn!(
                         recording_id_len = id.len(),
-                        error = %e,
+                        error_kind = crate::phi_safe_log::app_error_kind(&e),
+                        sqlite_extended_code =
+                            crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
                         "recordings push: skipping unreadable recording"
                     ),
                 }
@@ -265,14 +267,17 @@ fn spawn_recordings_push(parts: SyncPushParts, db: Arc<medical_db::Database>, id
                 let count = recordings.len();
                 if let Err(e) = remote.push(recordings).await {
                     tracing::warn!(
-                        error = %e,
+                        error_kind = crate::phi_safe_log::app_error_kind(&e),
                         count,
                         "recordings push failed (fire-and-forget; periodic sync will retry)"
                     );
                 }
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!(error = %e, "recordings push: build task failed"),
+            Err(e) => tracing::warn!(
+                error_kind = crate::phi_safe_log::join_error_kind(&e),
+                "recordings push: build task failed"
+            ),
         }
     });
 }
@@ -357,7 +362,8 @@ fn delete_rag_vectors_best_effort(conn: &medical_db::Connection, recording_id: &
     if let Err(e) = VectorsRepo::delete_by_document(conn, recording_id) {
         tracing::error!(
             recording_id = %recording_id,
-            error = %e,
+            error_kind = crate::phi_safe_log::db_error_kind(&e),
+            sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(&e),
             "Failed to delete RAG vectors during recording delete; vectors may be orphaned until a future cleanup pass"
         );
     }
@@ -416,6 +422,10 @@ pub struct TrashPurgeResult {
     pub changed: u32,
     pub cleanup_pending: bool,
     pub cleanup_blocked: bool,
+    /// Exact UUIDs confirmed permanently purged in this call (cross-layer
+    /// contract with frontend for `editLedger`/`editorFrontier` eviction and
+    /// stale-list pruning on refresh failure). IDs only — no PHI.
+    pub purged_ids: Vec<String>,
 }
 
 /// Validate + convert the wire candidates for [`purge_trash_now`]: a
@@ -481,33 +491,23 @@ pub async fn preview_trash_purge(
 fn log_purge_failure_diagnostic(err: &AppError) {
     tracing::warn!(
         operation = "purge_trash_now",
-        error_kind = err.kind_str(),
-        sqlite_extended_code = sqlite_extended_code(err).unwrap_or(0),
+        error_kind = crate::phi_safe_log::app_error_kind(err),
+        sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(err).unwrap_or(0),
         "Purge Now failed"
     );
-}
-
-/// Numeric SQLite extended result code buried in `err`'s source chain, if
-/// any (e.g. 267 = SQLITE_CORRUPT_VTAB). Pure number — no engine text.
-fn sqlite_extended_code(err: &AppError) -> Option<i32> {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(e) = current {
-        if let Some(rusqlite::Error::SqliteFailure(ffi, _)) = e.downcast_ref::<rusqlite::Error>() {
-            return Some(ffi.extended_code);
-        }
-        current = e.source();
-    }
-    None
 }
 
 /// Permanently purge EXACTLY the reviewed candidates ("Purge Now"). The
 /// frozen preview set travels verbatim; the backend re-verifies each
 /// tombstone identity plus the mid-encryption guard inside ONE deletion
 /// transaction (purge-first artifact cleanup follows only for confirmed
-/// ids — see `sweeps::purge_trash_snapshot`). No paired-server push: the
-/// tombstones already travelled at soft-delete time, and the
-/// `purged_recordings` ledger written in the same transaction blocks
-/// stale peer copies from resurrecting the rows.
+/// ids — see `sweeps::purge_trash_snapshot`). Immediately after commit:
+///
+/// 1. Evicts purged recording IDs from `edit_coordinator::retry_drafts` and
+///    `AppState::pending_edit` (#6-MED-8) so RAM retains no purged PHI and
+///    exit barriers cannot deadlock.
+/// 2. Triggers a best-effort sync push of the committed `purged_recordings`
+///    entries to the paired server (#6-HIGH-4), backstopped by periodic sync.
 #[tauri::command]
 pub async fn purge_trash_now(
     state: tauri::State<'_, AppState>,
@@ -526,8 +526,28 @@ pub async fn purge_trash_now(
     // statics only — see `log_purge_failure_diagnostic`; the frontend
     // toast stays sanitized (sanitizedErr).
     .inspect_err(log_purge_failure_diagnostic)?;
+
+    // #6-MED-8: evict in-memory retry drafts and pending_edit for confirmed
+    // purged recordings immediately after commit.
+    if !outcome.purged.is_empty() {
+        state
+            .edit_coordinator
+            .evict_purged_recordings(&outcome.purged);
+        crate::state::clear_pending_edit_for_purged(&state.pending_edit, &outcome.purged).await;
+
+        // #6-HIGH-4: best-effort push of purged refs to paired server so
+        // offline-deleted-then-purged recordings still propagate.
+        let parts = crate::commands::content_sync::content_sync_target(&state).await;
+        crate::commands::content_sync::spawn_purged_push(
+            parts,
+            state.db.clone(),
+            outcome.purged.clone(),
+        );
+    }
+
+    let purged_ids: Vec<String> = outcome.purged.iter().map(|id| id.to_string()).collect();
     tracing::info!(
-        purged = outcome.purged.len(),
+        purged = purged_ids.len(),
         protected = outcome.protected.len(),
         changed = outcome.changed.len(),
         cleanup_pending = outcome.cleanup_pending,
@@ -535,11 +555,12 @@ pub async fn purge_trash_now(
         "Purge Now: manual Trash purge completed"
     );
     Ok(TrashPurgeResult {
-        purged: outcome.purged.len() as u32,
+        purged: purged_ids.len() as u32,
         protected: outcome.protected.len() as u32,
         changed: outcome.changed.len() as u32,
         cleanup_pending: outcome.cleanup_pending,
         cleanup_blocked: outcome.cleanup_blocked,
+        purged_ids,
     })
 }
 
@@ -1426,9 +1447,29 @@ mod tests {
             None,
         ));
         let err = AppError::database_with_source(db_err.to_string(), db_err);
-        assert_eq!(sqlite_extended_code(&err), Some(267));
+        assert_eq!(crate::phi_safe_log::app_error_sqlite_code(&err), Some(267));
 
         let plain = AppError::Other("no chain".into());
-        assert_eq!(sqlite_extended_code(&plain), None);
+        assert_eq!(crate::phi_safe_log::app_error_sqlite_code(&plain), None);
+    }
+
+    /// Cross-layer contract: `TrashPurgeResult` serializes `purgedIds`
+    /// (camelCase) alongside `cleanupPending` and `cleanupBlocked`.
+    #[test]
+    fn trash_purge_result_serializes_purged_ids_camel_case() {
+        let id = Uuid::new_v4().to_string();
+        let res = TrashPurgeResult {
+            purged: 1,
+            protected: 0,
+            changed: 0,
+            cleanup_pending: false,
+            cleanup_blocked: true,
+            purged_ids: vec![id.clone()],
+        };
+        let v = serde_json::to_value(&res).expect("serialize");
+        assert_eq!(v["purged"], 1);
+        assert_eq!(v["cleanupPending"], false);
+        assert_eq!(v["cleanupBlocked"], true);
+        assert_eq!(v["purgedIds"], serde_json::json!([id]));
     }
 }

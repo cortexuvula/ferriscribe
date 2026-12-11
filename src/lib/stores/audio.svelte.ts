@@ -248,6 +248,27 @@ class AudioStore {
     this.state = { ...initialState };
   }
 
+  /** Clear `lastRecordingId` (and its health verdict) when that recording has
+   *  been trashed or permanently purged, so RecordTab never points "Process
+   *  Recording" at a recording that is no longer active. Never touches an
+   *  in-progress live capture (`recording` / `paused`). */
+  clearLastRecordingIf(ids: Iterable<string>): void {
+    const current = this.state.lastRecordingId;
+    if (!current || this.state.state === 'recording' || this.state.state === 'paused') {
+      return;
+    }
+    for (const id of ids) {
+      if (id === current) {
+        this.state = {
+          ...this.state,
+          lastRecordingId: null,
+          lastRecordingHealth: null,
+        };
+        return;
+      }
+    }
+  }
+
   pushWaveform(data: number[]) {
     this.state = {
       ...this.state,

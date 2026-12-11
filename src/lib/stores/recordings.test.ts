@@ -25,6 +25,7 @@ const mockCountCreatedBetween = vi.fn();
 const mockDeleteCreatedBetween = vi.fn();
 const mockPreviewTrashPurge = vi.fn();
 const mockPurgeTrashNow = vi.fn();
+const mockGetRecording = vi.fn();
 vi.mock('../api/recordings', () => ({
   queryRecordings: (...args: unknown[]) => mockQueryRecordings(...args),
   listRecordingCreationTimes: (...args: unknown[]) => mockListCreationTimes(...args),
@@ -41,7 +42,7 @@ vi.mock('../api/recordings', () => ({
   deleteRecordingsCreatedBetween: (...args: unknown[]) => mockDeleteCreatedBetween(...args),
   previewTrashPurge: (...args: unknown[]) => mockPreviewTrashPurge(...args),
   purgeTrashNow: (...args: unknown[]) => mockPurgeTrashNow(...args),
-  getRecording: vi.fn(),
+  getRecording: (...args: unknown[]) => mockGetRecording(...args),
 }));
 
 function makeSummary(id: string): RecordingSummary {
@@ -1287,15 +1288,19 @@ describe('RecordingsStore — Trash state + restore paths (D4/D8)', () => {
     expect(mockListTrashed).toHaveBeenCalledWith(2, 0);
   });
 
-  it('loadTrashed() failure sets trashedError — a load failure is never an empty trash', async () => {
-    mockListTrashed.mockRejectedValue(new Error('db busy'));
+  it('loadTrashed() failure sets sanitized trashedError — never an empty trash or raw PHI', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockListTrashed.mockRejectedValue(new Error('db busy reading Smith_John_visit.wav'));
     const { recordings } = await freshStore();
 
     await recordings.loadTrashed();
 
-    expect(recordings.trashedError).toBe('db busy');
+    expect(recordings.trashedError).toBe('unexpected error');
+    expect(recordings.trashedError).not.toContain('Smith');
+    expect(errSpy).toHaveBeenCalledWith('Failed to load Trash:', 'unexpected error');
     expect(recordings.trashedList).toHaveLength(0);
     expect(recordings.trashedLoading).toBe(false);
+    errSpy.mockRestore();
   });
 
   it('a stale trash load cannot clobber a fresh one (monotonic request id)', async () => {
@@ -1877,6 +1882,251 @@ describe('RecordingsStore — Purge Now (manual trash purge)', () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(recordings.trashedList).toEqual([]);
     expect(recordings.trashedTotal).toBe(0);
+  });
+
+  it('purgeTrashNow() evicts editLedger, editorFrontier, editProtected, lastDeleted/lastDeletedAllIds, and audio.lastRecordingId', async () => {
+    const idA = purgePreview.candidates[0].id;
+    const idB = purgePreview.candidates[1].id;
+    const idKept = '99999999-9999-4999-8999-999999999999';
+    mockPurgeTrashNow.mockResolvedValueOnce({
+      purged: 1,
+      protected: 1,
+      changed: 0,
+      cleanupPending: false,
+      cleanupBlocked: false,
+      purgedIds: [idA],
+    });
+    mockListTrashed.mockResolvedValueOnce({ items: [], total: 1 });
+
+    vi.resetModules();
+    const { recordings } = await import('./recordings.svelte');
+    const { editLedger } = await import('./editLedger.svelte');
+    const { editorFrontier } = await import('./editorFrontier');
+    const { audio } = await import('./audio.svelte');
+
+    // Seed editLedger + editorFrontier + editProtected + undo + audio state for idA and idB.
+    const targetA = { recordingId: idA, incarnation: 'inc-a', field: 'transcript' as const };
+    const targetB = { recordingId: idB, incarnation: 'inc-b', field: 'transcript' as const };
+    // Establish session via mocked invoke? Easier: spy on evictRecordings on both stores AND test real behavior!
+    const ledgerSpy = vi.spyOn(editLedger, 'evictRecordings');
+    const frontierSpy = vi.spyOn(editorFrontier, 'evictRecordings');
+
+    recordings.protectFromRemoteUpdate(idA);
+    recordings.protectFromRemoteUpdate(idB);
+    recordings.lastDeleted = makeSummary(idA);
+    recordings.lastDeletedAllIds = [idA, idKept];
+    audio.state.state = 'stopped';
+    audio.state.lastRecordingId = idA;
+
+    await recordings.purgeTrashNow(purgePreview.candidates);
+
+    expect(ledgerSpy).toHaveBeenCalledWith([idA]);
+    expect(frontierSpy).toHaveBeenCalledWith([idA]);
+    expect(recordings.isEditProtected(idA)).toBe(false);
+    expect(recordings.isEditProtected(idB)).toBe(true);
+    expect(recordings.lastDeleted).toBeNull();
+    expect(recordings.lastDeletedAllIds).toEqual([idKept]);
+    expect(audio.state.lastRecordingId).toBeNull();
+    expect(targetA.recordingId).toBe(idA);
+    expect(targetB.recordingId).toBe(idB);
+  });
+
+  it('post-purge loadTrashed() failure prunes purgedIds from trashedList and decrements trashedTotal', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const idA = purgePreview.candidates[0].id;
+    const idB = purgePreview.candidates[1].id;
+    const { recordings } = await freshStore();
+    recordings.trashedList = [
+      { id: idA, filename: 'a.wav', patient_name: null, duration_seconds: 60, created_at: '2026-11-01T00:00:00Z', deleted_at: '2026-11-02T00:00:00Z' },
+      { id: idB, filename: 'b.wav', patient_name: null, duration_seconds: 60, created_at: '2026-11-01T00:00:00Z', deleted_at: '2026-11-02T00:00:00Z' },
+    ];
+    recordings.trashedTotal = 5;
+
+    mockPurgeTrashNow.mockResolvedValueOnce({
+      purged: 1,
+      protected: 1,
+      changed: 0,
+      cleanupPending: false,
+      cleanupBlocked: false,
+      purgedIds: [idA],
+    });
+    mockListTrashed.mockRejectedValueOnce(new Error('db locked on Smith_John.wav'));
+
+    await recordings.purgeTrashNow(purgePreview.candidates);
+
+    expect(recordings.trashedError).toBe('unexpected error');
+    expect(recordings.trashedList.map((r) => r.id)).toEqual([idB]);
+    expect(recordings.trashedTotal).toBe(4);
+    expect(errSpy).toHaveBeenCalledWith('Failed to load Trash:', 'unexpected error');
+    errSpy.mockRestore();
+  });
+
+  it('symmetric busy guards reject concurrent purge vs restore operations', async () => {
+    const { recordings } = await freshStore();
+    recordings.lastDeletedAllIds = ['r1'];
+
+    // While purgeTrashNow is in flight, every restore path must reject and loadMoreTrashed is a no-op.
+    const purgeGate = deferred<unknown>();
+    mockPurgeTrashNow.mockReturnValueOnce(purgeGate.promise);
+    recordings.trashedHasMore = true;
+
+    const pPurge = recordings.purgeTrashNow(purgePreview.candidates);
+    await expect(recordings.restoreTrashed(['r1'])).rejects.toThrow(/purge is already in progress/i);
+    await expect(recordings.restoreAllFromTrash()).rejects.toThrow(/purge is already in progress/i);
+    await expect(recordings.restoreTrashedOnDate(new Date('2026-11-01T12:00:00Z'))).rejects.toThrow(/purge is already in progress/i);
+    await expect(recordings.undoMoveAll()).rejects.toThrow(/purge is already in progress/i);
+    await expect(recordings.restore('r1')).rejects.toThrow(/purge is already in progress/i);
+    await recordings.loadMoreTrashed();
+    expect(mockListTrashed).not.toHaveBeenCalled();
+
+    mockListTrashed.mockResolvedValueOnce({ items: [], total: 0 });
+    purgeGate.resolve({ purged: 0, protected: 0, changed: 0, cleanupPending: false, cleanupBlocked: false, purgedIds: [] });
+    await pPurge;
+
+    // While restore() is in flight, both purgeTrashNow() and a duplicate restore() reject.
+    const restoreGate = deferred<void>();
+    mockRestoreRecording.mockReturnValueOnce(restoreGate.promise);
+    const pRestore = recordings.restore('r1');
+    await expect(recordings.purgeTrashNow(purgePreview.candidates)).rejects.toThrow(/restore is already in progress/i);
+    await expect(recordings.restore('r2')).rejects.toThrow(/restore is already in progress/i);
+
+    mockQueryRecordings.mockResolvedValueOnce([]);
+    mockListTrashed.mockResolvedValueOnce({ items: [], total: 0 });
+    restoreGate.resolve();
+    await pRestore;
+    expect(recordings.restoring).toBe(false);
+  });
+
+  it('loadMoreTrashed() stops at exact-50 multiples, guards stale token on finally, and surfaces sanitized errors', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const mk = (id: string) => ({
+      id,
+      filename: `${id}.wav`,
+      patient_name: null,
+      duration_seconds: 60,
+      created_at: '2026-11-01T00:00:00Z',
+      deleted_at: '2026-11-02T00:00:00Z',
+    });
+    const page1 = Array.from({ length: 50 }, (_, i) => mk(`p1-${i}`));
+    const page2 = Array.from({ length: 50 }, (_, i) => mk(`p2-${i}`));
+    mockListTrashed
+      .mockResolvedValueOnce({ items: page1, total: 100 })
+      .mockResolvedValueOnce({ items: page2, total: 100 });
+
+    const { recordings } = await freshStore();
+    await recordings.loadTrashed();
+    expect(recordings.trashedHasMore).toBe(true);
+    await recordings.loadMoreTrashed();
+    expect(recordings.trashedList).toHaveLength(100);
+    // Exact-50 multiple: all 100 rows loaded -> trashedHasMore MUST be false.
+    expect(recordings.trashedHasMore).toBe(false);
+
+    // Error path sets sanitized trashedLoadMoreError and logs sanitized error.
+    mockListTrashed
+      .mockResolvedValueOnce({ items: page1, total: 120 })
+      .mockRejectedValueOnce(new Error('SQLITE_BUSY on Doe_Jane.wav'));
+    await recordings.loadTrashed();
+    await recordings.loadMoreTrashed();
+    expect(recordings.trashedLoadMoreError).toBe('unexpected error');
+    expect(errSpy).toHaveBeenCalledWith('Failed to load more Trash:', 'unexpected error');
+    expect(recordings.trashedLoadingMore).toBe(false);
+
+    // Token race: loadTrashed() resets trashedLoadingMore and stale loadMoreTrashed() finally does not clobber a newer loadMoreTrashed().
+    const staleMore = deferred<{ items: unknown[]; total: number }>();
+    const freshFirst = deferred<{ items: unknown[]; total: number }>();
+    const freshMore = deferred<{ items: unknown[]; total: number }>();
+    mockListTrashed
+      .mockImplementationOnce(() => staleMore.promise)
+      .mockImplementationOnce(() => freshFirst.promise)
+      .mockImplementationOnce(() => freshMore.promise);
+
+    const pStaleMore = recordings.loadMoreTrashed();
+    expect(recordings.trashedLoadingMore).toBe(true);
+    const pFreshFirst = recordings.loadTrashed();
+    expect(recordings.trashedLoadingMore).toBe(false);
+    freshFirst.resolve({ items: page1, total: 120 });
+    await pFreshFirst;
+
+    const pFreshMore = recordings.loadMoreTrashed();
+    expect(recordings.trashedLoadingMore).toBe(true);
+    // Stale load-more finishes now — its finally must NOT clear the active freshMore's loading flag.
+    staleMore.resolve({ items: [mk('stale')], total: 120 });
+    await pStaleMore;
+    expect(recordings.trashedLoadingMore).toBe(true);
+    freshMore.resolve({ items: page2, total: 120 });
+    await pFreshMore;
+    expect(recordings.trashedLoadingMore).toBe(false);
+    errSpy.mockRestore();
+  });
+
+  it('handleRetentionUpdated() evicts purgedIds, refreshes Trash, and refreshes Active/selection on auto-trash', async () => {
+    vi.resetModules();
+    const { recordings } = await import('./recordings.svelte');
+    const { editLedger } = await import('./editLedger.svelte');
+    const { editorFrontier } = await import('./editorFrontier');
+    const { audio } = await import('./audio.svelte');
+
+    const ledgerSpy = vi.spyOn(editLedger, 'evictRecordings');
+    const frontierSpy = vi.spyOn(editorFrontier, 'evictRecordings');
+
+    recordings.trashedTotal = 3;
+    recordings.protectFromRemoteUpdate('purged-1');
+    recordings.selectedRecording = { id: 'auto-trashed-1' } as unknown as Recording;
+    audio.state.state = 'stopped';
+    audio.state.lastRecordingId = 'purged-1';
+
+    mockListTrashed.mockResolvedValue({ items: [], total: 2 });
+    mockQueryRecordings.mockResolvedValue([]);
+    mockCountRecordings.mockResolvedValue(0);
+    mockListCreationTimes.mockResolvedValue([]);
+    // getRecording rejects for auto-trashed-1 -> selectedRecording must clear.
+    mockGetRecording.mockRejectedValueOnce(new Error('not found'));
+
+    recordings.handleRetentionUpdated({
+      purgedCount: 1,
+      trashedCount: 1,
+      purgedIds: ['purged-1'],
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(ledgerSpy).toHaveBeenCalledWith(['purged-1']);
+    expect(frontierSpy).toHaveBeenCalledWith(['purged-1']);
+    expect(recordings.isEditProtected('purged-1')).toBe(false);
+    expect(audio.state.lastRecordingId).toBeNull();
+    expect(recordings.selectedRecording).toBeNull();
+    expect(mockListTrashed).toHaveBeenCalledWith(50, 0);
+    expect(mockQueryRecordings).toHaveBeenCalled();
+  });
+
+  it('remove(), removeAll(), and moveActiveRangeToTrash() clear audio.state.lastRecordingId when matching', async () => {
+    vi.resetModules();
+    const { recordings } = await import('./recordings.svelte');
+    const { audio } = await import('./audio.svelte');
+
+    mockDeleteRecording.mockResolvedValue(undefined);
+    mockDeleteAllRecordings.mockResolvedValue({ count: 1, ids: ['rec-2'] });
+    mockDeleteCreatedBetween.mockResolvedValue({ count: 1, ids: ['rec-3'] });
+    mockCountRecordings.mockResolvedValue(0);
+    mockListCreationTimes.mockResolvedValue([]);
+    mockListTrashed.mockResolvedValue({ items: [], total: 0 });
+
+    audio.state.state = 'stopped';
+    audio.state.lastRecordingId = 'rec-1';
+    await recordings.remove('rec-1');
+    expect(audio.state.lastRecordingId).toBeNull();
+
+    audio.state.lastRecordingId = 'rec-2';
+    await recordings.removeAll();
+    expect(audio.state.lastRecordingId).toBeNull();
+
+    audio.state.lastRecordingId = 'rec-3';
+    await recordings.moveActiveRangeToTrash(new Date('2026-10-01'), new Date('2026-10-02'));
+    expect(audio.state.lastRecordingId).toBeNull();
+
+    // Unrelated recording stays intact.
+    audio.state.lastRecordingId = 'rec-keep';
+    await recordings.remove('rec-other');
+    expect(audio.state.lastRecordingId).toBe('rec-keep');
   });
 });
 

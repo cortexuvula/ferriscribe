@@ -25,7 +25,8 @@ fn apply_pragmas(conn: &Connection, policy: DurabilityPolicy) -> Result<(), rusq
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA foreign_keys=ON;
-         PRAGMA busy_timeout=5000;",
+         PRAGMA busy_timeout=5000;
+         PRAGMA secure_delete=ON;",
     )?;
     conn.pragma_update(None, "synchronous", policy.synchronous())
 }
@@ -41,6 +42,7 @@ fn apply_pragmas(conn: &Connection, policy: DurabilityPolicy) -> Result<(), rusq
 /// - `synchronous=NORMAL`
 /// - `foreign_keys=ON`
 /// - `busy_timeout=5000`
+/// - `secure_delete=ON`
 ///
 /// # Errors
 ///
@@ -212,5 +214,24 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .expect("journal_mode pragma");
         assert_eq!(mode, "wal", "journal mode must be WAL");
+    }
+
+    #[test]
+    fn secure_delete_enabled() {
+        let mem_pool = create_memory_pool().expect("memory pool");
+        let mem_conn = mem_pool.get().expect("mem conn");
+        let mem_sd: i64 = mem_conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .expect("pragma secure_delete");
+        assert_eq!(mem_sd, 1, "secure_delete must be ON for memory pools");
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("sd.db");
+        let file_pool = create_pool(&db_path, None).expect("file pool");
+        let file_conn = file_pool.get().expect("file conn");
+        let file_sd: i64 = file_conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .expect("pragma secure_delete");
+        assert_eq!(file_sd, 1, "secure_delete must be ON for file pools");
     }
 }

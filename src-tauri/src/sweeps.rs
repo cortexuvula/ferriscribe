@@ -13,10 +13,17 @@ use std::time::Duration;
 use medical_db::ContentSyncRepo;
 use medical_db::Database;
 use medical_db::audio_artifacts::{AudioArtifactsRepo, AudioLifecycle, VerifiedAeadEvidence};
+use medical_db::cleanup_intent::CleanupTarget;
 use medical_db::ownership::{ArtifactAccess, ArtifactLease, try_acquire_artifact_guard};
 use medical_db::recordings::RecordingsRepo;
 use tracing::info;
 use uuid::Uuid;
+
+use crate::phi_safe_log::{
+    artifact_guard_error_kind, artifact_guard_io_kind, db_error_kind, db_error_sqlite_code,
+    file_crypto_error_kind, file_crypto_io_kind, io_error_kind, join_error_kind,
+    rusqlite_error_code, rusqlite_error_kind, tauri_error_kind,
+};
 
 /// Acquire the EXCLUSIVE artifact guard on the canonical data directory for
 /// one artifact-mutating step (unlink/shred/replace/publish). Returns
@@ -29,7 +36,8 @@ fn artifact_mutation_guard(data_dir: &Path) -> Option<ArtifactLease> {
         Ok(guard) => Some(guard),
         Err(e) => {
             tracing::info!(
-                error = %e,
+                error_kind = artifact_guard_error_kind(&e),
+                io_kind = artifact_guard_io_kind(&e),
                 "sweep: artifact guard busy/unavailable — deferring this artifact step"
             );
             None
@@ -48,7 +56,11 @@ pub fn fail_stuck_processing_sweep(db: &Database) {
         ) {
             Ok(0) => {}
             Ok(n) => info!("Marked {n} stuck Processing recording(s) as Failed on boot"),
-            Err(e) => tracing::warn!("fail_stuck_processing on boot failed: {e}"),
+            Err(e) => tracing::warn!(
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
+                "fail_stuck_processing on boot failed"
+            ),
         }
     }
 }
@@ -63,7 +75,11 @@ pub fn encryption_pending_sweep(db: &Database, data_dir: &Path) {
         let pending = match RecordingsRepo::list_encryption_pending(&conn) {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!(error = %e, "encryption sweep: list_encryption_pending failed");
+                tracing::warn!(
+                    error_kind = db_error_kind(&e),
+                    sqlite_extended_code = db_error_sqlite_code(&e),
+                    "encryption sweep: list_encryption_pending failed"
+                );
                 Vec::new()
             }
         };
@@ -117,7 +133,8 @@ pub fn encryption_pending_sweep(db: &Database, data_dir: &Path) {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        error = %e,
+                        error_kind = file_crypto_error_kind(&e),
+                        io_kind = file_crypto_io_kind(&e),
                         recording_id = %id,
                         "Failed to encrypt pending recording"
                     );
@@ -141,13 +158,17 @@ fn verify_and_ensure_evidence(conn: &medical_db::Connection, id: &Uuid, path: &P
     let ciphertext = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) => {
-            tracing::warn!(error = %e, "encryption sweep: cannot read artifact for verification");
+            tracing::warn!(
+                io_kind = io_error_kind(&e),
+                recording_id = %id,
+                "encryption sweep: cannot read artifact for verification"
+            );
             return false;
         }
     };
     if let Err(e) = medical_security::file_crypto::decrypt_bytes(&ciphertext) {
         tracing::warn!(
-            error = %e,
+            error_kind = file_crypto_error_kind(&e),
             recording_id = %id,
             "encryption sweep: full AEAD verification failed"
         );
@@ -167,7 +188,8 @@ fn verify_and_ensure_evidence(conn: &medical_db::Connection, id: &Uuid, path: &P
             state.evidence_category,
         ) {
             tracing::warn!(
-                error = %e,
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
                 recording_id = %id,
                 "encryption sweep: evidence finalize refused"
             );
@@ -222,7 +244,10 @@ pub fn translation_wav_sweep(translation_dir: &Path) {
         match medical_security::file_crypto::shred_and_unlink(&path) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => removed += 1,
-            Err(e) => tracing::warn!(error = %e, "translation wav sweep: delete failed"),
+            Err(e) => tracing::warn!(
+                io_kind = io_error_kind(&e),
+                "translation wav sweep: delete failed"
+            ),
         }
     }
     if removed > 0 {
@@ -230,7 +255,26 @@ pub fn translation_wav_sweep(translation_dir: &Path) {
     }
 }
 
-/// Sweep: encrypt any WAV in the recordings dir with NO database row.
+/// Record a known path (both its basename and its canonicalized path/basename
+/// when resolvable) into the orphan-sweep exclusion sets.
+fn insert_known_audio_path(
+    path: &Path,
+    known_names: &mut std::collections::HashSet<String>,
+    known_canonical: &mut std::collections::HashSet<PathBuf>,
+) {
+    if let Some(name) = path.file_name() {
+        known_names.insert(name.to_string_lossy().into_owned());
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if let Some(name) = canon.file_name() {
+            known_names.insert(name.to_string_lossy().into_owned());
+        }
+        known_canonical.insert(canon);
+    }
+}
+
+/// Sweep: encrypt any WAV in the recordings dir with NO database row and NO
+/// active cleanup intent.
 ///
 /// The capture path creates the WAV the moment recording starts, but the
 /// DB row (and its `encryption_pending` flag) only exists after
@@ -238,7 +282,13 @@ pub fn translation_wav_sweep(translation_dir: &Path) {
 /// plaintext PHI file that `encryption_pending_sweep` can never see (it
 /// enumerates flagged ROWS). This sweep closes that window: every `.wav`
 /// in the recordings dir whose filename doesn't match any row's stored
-/// audio path gets encrypted in place.
+/// audio path or any queued cleanup intent gets encrypted in place.
+///
+/// Excludes `pending_file_removals` (#6-HIGH-2): if `pending_file_removals_sweep`
+/// deferred a purged legacy plaintext WAV (busy guard, transient IO, or unbound
+/// intent), encrypting it in place would replace its inode and bytes with FE1
+/// ciphertext and permanently block its cleanup intent. Fails closed if the
+/// pending-removals queue cannot be read.
 ///
 /// Age guard: files modified in the last 10 minutes are skipped — they
 /// may belong to a recording in progress (its row doesn't exist yet
@@ -252,39 +302,86 @@ pub fn orphaned_wav_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path)
     let dir = match std::fs::read_dir(recordings_dir) {
         Ok(d) => d,
         Err(e) => {
-            tracing::warn!(error = %e, "orphan wav sweep: cannot read recordings dir");
+            tracing::warn!(
+                io_kind = io_error_kind(&e),
+                "orphan wav sweep: cannot read recordings dir"
+            );
             return;
         }
     };
 
-    // Collect the audio paths the DB knows about (basename compare — the
-    // stored paths may be absolute while we list the dir directly).
-    let known: std::collections::HashSet<String> = {
+    // Collect every audio path owned by a DB row OR by an active cleanup
+    // intent (#6-HIGH-2). Compare both basenames and canonicalized paths so
+    // lexical aliases (e.g. `/tmp` vs `/private/tmp`) never miss.
+    let (known_names, known_canonical) = {
         let conn = match db.conn() {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!(error = %e, "orphan wav sweep: cannot open DB");
+                tracing::warn!(
+                    error_kind = db_error_kind(&e),
+                    sqlite_extended_code = db_error_sqlite_code(&e),
+                    "orphan wav sweep: cannot open DB"
+                );
                 return;
             }
         };
-        match conn
+        let mut names = std::collections::HashSet::new();
+        let mut canonicals = std::collections::HashSet::new();
+
+        let query_res = conn
             .prepare("SELECT audio_path FROM recordings")
             .and_then(|mut stmt| {
-                let mut out = std::collections::HashSet::new();
                 let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-                for path in rows.flatten() {
-                    if let Some(name) = std::path::Path::new(&path).file_name() {
-                        out.insert(name.to_string_lossy().into_owned());
-                    }
+                for row in rows {
+                    let path = row?;
+                    insert_known_audio_path(Path::new(&path), &mut names, &mut canonicals);
                 }
-                Ok(out)
-            }) {
-            Ok(set) => set,
+                Ok(())
+            });
+        if let Err(e) = query_res {
+            tracing::warn!(
+                error_kind = rusqlite_error_kind(&e),
+                sqlite_extended_code = rusqlite_error_code(&e),
+                "orphan wav sweep: audio_path query failed"
+            );
+            return;
+        }
+
+        // #6-HIGH-2: include all queued `pending_file_removals` paths (and
+        // canonicalized equivalents) so an in-flight/deferred cleanup intent
+        // is never mutated into FE1 ciphertext by the orphan sweep. Fail closed
+        // if the queue cannot be read.
+        let pending = match ContentSyncRepo::get_pending_file_removals(&conn) {
+            Ok(q) => q,
             Err(e) => {
-                tracing::warn!(error = %e, "orphan wav sweep: audio_path query failed");
+                tracing::warn!(
+                    error_kind = db_error_kind(&e),
+                    sqlite_extended_code = db_error_sqlite_code(&e),
+                    "orphan wav sweep: pending_file_removals read failed; skipping sweep"
+                );
                 return;
             }
+        };
+        for intent in &pending {
+            insert_known_audio_path(Path::new(&intent.path), &mut names, &mut canonicals);
+            match &intent.target {
+                CleanupTarget::File(proof) => {
+                    let target_path = Path::new(&proof.canonical_parent).join(&proof.entry_name);
+                    insert_known_audio_path(&target_path, &mut names, &mut canonicals);
+                }
+                CleanupTarget::Missing {
+                    canonical_parent,
+                    entry_name,
+                } => {
+                    if !canonical_parent.is_empty() && !entry_name.is_empty() {
+                        let target_path = Path::new(canonical_parent).join(entry_name);
+                        insert_known_audio_path(&target_path, &mut names, &mut canonicals);
+                    }
+                }
+                CleanupTarget::Unbound => {}
+            }
         }
+        (names, canonicals)
     };
 
     let now = std::time::SystemTime::now();
@@ -298,8 +395,13 @@ pub fn orphaned_wav_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path)
             Some(n) => n.to_string_lossy().into_owned(),
             None => continue,
         };
-        if known.contains(&name) {
-            continue; // row exists — encryption_pending_sweep owns it
+        if known_names.contains(&name) {
+            continue; // row or active cleanup intent owns it
+        }
+        if let Ok(canon) = std::fs::canonicalize(&path)
+            && known_canonical.contains(&canon)
+        {
+            continue;
         }
         // Age guard: skip possibly-in-progress captures.
         let mtime = entry.metadata().and_then(|m| m.modified()).ok();
@@ -319,12 +421,182 @@ pub fn orphaned_wav_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path)
         };
         match medical_security::file_crypto::encrypt_file_in_place(&path) {
             Ok(()) => encrypted += 1,
-            Err(e) => tracing::warn!(error = %e, "orphan wav sweep: encrypt failed"),
+            Err(e) => tracing::warn!(
+                error_kind = file_crypto_error_kind(&e),
+                io_kind = file_crypto_io_kind(&e),
+                "orphan wav sweep: encrypt failed"
+            ),
         }
     }
     if encrypted > 0 {
         info!(count = encrypted, "Encrypted orphaned WAVs with no DB row");
     }
+}
+
+/// Remove legacy `data_dir/orphaned_transcripts/{id}.enc` (unlink) and
+/// `{id}.txt` (shred + unlink) for confirmed permanently-purged recording IDs
+/// (#6-MED-7). Never follows symlinks. PHI-safe: logs counts and static IO
+/// error kinds only.
+pub fn cleanup_orphaned_transcripts_for_ids(data_dir: &Path, ids: &[Uuid]) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
+    let dir = data_dir.join("orphaned_transcripts");
+    if !dir.is_dir() {
+        return 0;
+    }
+    let mut removed = 0usize;
+    for id in ids {
+        let enc_path = dir.join(format!("{id}.enc"));
+        if let Ok(meta) = std::fs::symlink_metadata(&enc_path)
+            && meta.is_file()
+        {
+            match std::fs::remove_file(&enc_path) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    io_kind = io_error_kind(&e),
+                    recording_id = %id,
+                    "orphaned transcript cleanup: .enc unlink failed"
+                ),
+            }
+        }
+        let txt_path = dir.join(format!("{id}.txt"));
+        if let Ok(meta) = std::fs::symlink_metadata(&txt_path)
+            && meta.is_file()
+        {
+            match medical_security::file_crypto::shred_and_unlink(&txt_path) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    io_kind = io_error_kind(&e),
+                    recording_id = %id,
+                    "orphaned transcript cleanup: .txt shred failed"
+                ),
+            }
+        }
+    }
+    if removed > 0 {
+        info!(
+            count = removed,
+            "Removed legacy orphaned transcript file(s) for purged recordings"
+        );
+    }
+    removed
+}
+
+/// Boot sweep for legacy `data_dir/orphaned_transcripts/{uuid}.{enc,txt}`
+/// files whose recording ID is in `purged_recordings` (and no longer in
+/// `recordings`) (#6-MED-7). Encrypted `.enc` files are unlinked; plaintext
+/// `.txt` files are shredded + unlinked. Symlinks are never followed.
+/// PHI-safe: logs counts and static error kinds only.
+pub fn orphaned_transcripts_sweep(db: &Database, data_dir: &Path) -> usize {
+    let dir = data_dir.join("orphaned_transcripts");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(d) => d,
+        Err(_) => return 0,
+    };
+
+    let mut candidates: Vec<(Uuid, PathBuf, bool)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue; // skip symlinks and subdirectories
+        }
+        let is_txt = match path.extension().and_then(|e| e.to_str()) {
+            Some("enc") => false,
+            Some("txt") => true,
+            _ => continue,
+        };
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        candidates.push((id, path, is_txt));
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    let conn = match db.conn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
+                "orphaned transcripts sweep: cannot open DB"
+            );
+            return 0;
+        }
+    };
+
+    let mut removed = 0usize;
+    for (id, path, is_txt) in candidates {
+        let id_str = id.to_string();
+        let in_purged: bool = match conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM purged_recordings WHERE id = ?1)
+             AND NOT EXISTS(SELECT 1 FROM recordings WHERE id = ?1)",
+            [&id_str],
+            |r| r.get(0),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    error_kind = rusqlite_error_kind(&e),
+                    sqlite_extended_code = rusqlite_error_code(&e),
+                    "orphaned transcripts sweep: purged_recordings lookup failed"
+                );
+                return removed;
+            }
+        };
+        if !in_purged {
+            continue;
+        }
+        let res = if is_txt {
+            medical_security::file_crypto::shred_and_unlink(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match res {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                io_kind = io_error_kind(&e),
+                recording_id = %id,
+                "orphaned transcripts sweep: delete failed"
+            ),
+        }
+    }
+    if removed > 0 {
+        info!(
+            count = removed,
+            "Cleaned up legacy orphaned transcript file(s) for purged recordings on boot"
+        );
+    }
+    removed
+}
+
+/// Summary of one retention sweep tick (counts + purged IDs only; no PHI).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RetentionSweepOutcome {
+    pub purged_ids: Vec<Uuid>,
+    pub trashed_count: usize,
+}
+
+/// Wire payload for the `"recordings-retention-updated"` Tauri event emitted
+/// whenever a retention tick purges or trashes at least one recording.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingsRetentionUpdatedEvent {
+    pub purged_count: usize,
+    pub trashed_count: usize,
+    pub purged_ids: Vec<String>,
 }
 
 /// One tick of the daily retention sweeper. Two idempotent, PHI-safe phases
@@ -343,9 +615,31 @@ pub fn orphaned_wav_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path)
 /// 2. Retention sweep (per-machine): if the clinician configured a
 ///    retention window, move older visible recordings into the trash
 ///    (from which phase 1 will eventually purge them).
-pub fn retention_sweep_tick(db: &Database, data_dir: &Path) {
+///
+/// Emits `"recordings-retention-updated"` on `app_handle` whenever
+/// `purged_count > 0 || trashed_count > 0`.
+#[allow(dead_code)]
+pub fn retention_sweep_tick(
+    db: &Database,
+    data_dir: &Path,
+    app_handle: Option<&tauri::AppHandle>,
+) -> RetentionSweepOutcome {
+    retention_sweep_tick_with_hooks(db, data_dir, app_handle, None)
+}
+
+/// Runtime-generic core of [`retention_sweep_tick`], accepting optional
+/// `AppHandle<R>` (for event emission, testable with `tauri::test::mock_app`)
+/// and optional `EditCoordinator` (for immediate `retry_drafts` eviction on
+/// purge — #6-MED-8).
+pub fn retention_sweep_tick_with_hooks<R: tauri::Runtime>(
+    db: &Database,
+    data_dir: &Path,
+    app_handle: Option<&tauri::AppHandle<R>>,
+    edit_coordinator: Option<&crate::edit_coordinator::EditCoordinator>,
+) -> RetentionSweepOutcome {
+    let mut tick_outcome = RetentionSweepOutcome::default();
     let Ok(conn) = db.conn() else {
-        return;
+        return tick_outcome;
     };
 
     // Previously committed purges need no new policy authorization. Drain
@@ -360,10 +654,11 @@ pub fn retention_sweep_tick(db: &Database, data_dir: &Path) {
         Ok(cfg) => cfg,
         Err(e) => {
             tracing::warn!(
-                error = %e,
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
                 "retention sweep: failed to load settings; skipping this tick"
             );
-            return;
+            return tick_outcome;
         }
     };
     // Fail closed on an unsupported window (0, 8, a value from a future build,
@@ -384,12 +679,25 @@ pub fn retention_sweep_tick(db: &Database, data_dir: &Path) {
         match RecordingsRepo::list_soft_deleted_older_than(&conn, trash_days, chrono::Utc::now()) {
             Ok(rows) => rows,
             Err(e) => {
-                tracing::warn!(error = %e, "tombstone sweeper: list failed");
+                tracing::warn!(
+                    error_kind = db_error_kind(&e),
+                    sqlite_extended_code = db_error_sqlite_code(&e),
+                    "tombstone sweeper: list failed"
+                );
                 Vec::new()
             }
         };
     if !to_purge.is_empty() {
-        purge_tombstone_batch(&conn, &to_purge, trash_days, data_dir);
+        let purged_ids = purge_tombstone_batch(&conn, &to_purge, trash_days, data_dir);
+        if !purged_ids.is_empty() {
+            // #6-MED-8: immediately evict any in-memory retry drafts for
+            // purged recordings so PHI does not linger in RAM and exit
+            // barriers cannot deadlock.
+            if let Some(co) = edit_coordinator {
+                co.evict_purged_recordings(&purged_ids);
+            }
+            tick_outcome.purged_ids = purged_ids;
+        }
     }
 
     // ── Phase 2: per-machine retention sweep ───────────────────────────
@@ -399,15 +707,47 @@ pub fn retention_sweep_tick(db: &Database, data_dir: &Path) {
     if let Some(days) = cfg.retention_days.filter(|d| *d > 0) {
         match RecordingsRepo::retention_soft_delete_older_than(&conn, days, chrono::Utc::now()) {
             Ok(trashed) if !trashed.is_empty() => {
+                tick_outcome.trashed_count = trashed.len();
                 tracing::info!(
                     count = trashed.len(),
                     "retention sweep: moved recordings to trash"
                 );
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!(error = %e, "retention sweep failed"),
+            Err(e) => tracing::warn!(
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
+                "retention sweep failed"
+            ),
         }
     }
+
+    // Cross-layer contract: notify frontend whenever rows were purged or
+    // moved to Trash so TrashPanel, badges, and editLedger stay in sync.
+    let purged_count = tick_outcome.purged_ids.len();
+    let trashed_count = tick_outcome.trashed_count;
+    if (purged_count > 0 || trashed_count > 0)
+        && let Some(app) = app_handle
+    {
+        use tauri::Emitter as _;
+        let payload = RecordingsRetentionUpdatedEvent {
+            purged_count,
+            trashed_count,
+            purged_ids: tick_outcome
+                .purged_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect(),
+        };
+        if let Err(e) = app.emit("recordings-retention-updated", &payload) {
+            tracing::warn!(
+                error_kind = tauri_error_kind(&e),
+                "retention sweep: failed to emit recordings-retention-updated event"
+            );
+        }
+    }
+
+    tick_outcome
 }
 
 /// Build THIS invocation's drain batch: the intents the purge just
@@ -470,7 +810,20 @@ fn purge_tombstone_batch(
     // transaction. The purge transaction revalidates each proof against
     // the row's current binding before binding it to the immutable
     // intent; unqualified rows get explicit unbound intents.
-    let proofs = crate::cleanup_drain::qualify_cleanup_proofs(conn, data_dir, &ids);
+    let qualified = crate::cleanup_drain::qualify_cleanup_proofs(conn, data_dir, &ids);
+    // #6-LOW-12: defer legacy FE1 candidates that hit a transient keychain
+    // error so they stay in Trash for retry on the next tick instead of
+    // downgrading permanently into unrecoverable plain `Unbound` intents.
+    let eligible_ids: Vec<uuid::Uuid> = if qualified.deferred_keychain_ids.is_empty() {
+        ids
+    } else {
+        ids.into_iter()
+            .filter(|id| !qualified.deferred_keychain_ids.contains(id))
+            .collect()
+    };
+    if eligible_ids.is_empty() {
+        return Vec::new();
+    }
     // Permanently delete the rows FIRST. This must go through the repo: a
     // raw DELETE fires the FTS delete-trigger against rows that
     // soft_delete already de-indexed, which fails with SQLITE_CORRUPT.
@@ -482,17 +835,26 @@ fn purge_tombstone_batch(
     // listing.
     let outcome = match RecordingsRepo::purge_soft_deleted_older_than_with_ledger_outcome_qualified(
         conn,
-        &ids,
+        &eligible_ids,
         trash_days,
         chrono::Utc::now(),
-        &proofs,
+        &qualified.proofs,
     ) {
         Ok(outcome) => outcome,
         Err(e) => {
-            tracing::warn!(error = %e, "tombstone sweeper failed");
+            tracing::warn!(
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
+                "tombstone sweeper failed"
+            );
             return Vec::new();
         }
     };
+
+    let purged_ids: Vec<uuid::Uuid> = outcome.purged.iter().map(|(id, _)| *id).collect();
+    // #6-MED-7: clean up legacy `orphaned_transcripts/{id}.{enc,txt}` for
+    // confirmed purged IDs.
+    cleanup_orphaned_transcripts_for_ids(data_dir, &purged_ids);
 
     // Immediate cleanup of exactly the committed intents — the SAME
     // intent-qualified drain the manual Purge Now path and the boot/tick
@@ -504,17 +866,18 @@ fn purge_tombstone_batch(
     let batch = drain_batch_with_prequeued(conn, &outcome.cleanup_enqueued);
     let summary = crate::cleanup_drain::drain_cleanup_intents(conn, data_dir, &batch);
     tracing::info!(
-        purged = outcome.purged.len(),
+        purged = purged_ids.len(),
         audio_removed = summary.resolved,
         cleanup_pending = summary.pending > 0,
         cleanup_blocked = summary.blocked > 0,
         "tombstone sweeper purged soft-deleted recordings + RAG vectors + audio files"
     );
-    outcome.purged.into_iter().map(|(id, _)| id).collect()
+    purged_ids
 }
 
 /// Outcome of the manual, exact-set "Purge Now" purge: counts only —
 /// ids/timestamps never carry PHI content.
+#[derive(Debug)]
 pub struct TrashPurgeOutcome {
     /// Actually purged (rows hard-deleted + ledgered).
     pub purged: Vec<Uuid>,
@@ -527,7 +890,7 @@ pub struct TrashPurgeOutcome {
     /// Some audio removals did not complete in this call but have DURABLE
     /// committed intent in `pending_file_removals` and remain RETRYABLE —
     /// the boot/tick drain will finish them (unlink/ack IO failures,
-    /// crashes, busy guards).
+    /// crashes, busy guards). Strictly `summary.pending > 0` (#6-LOW-13).
     pub cleanup_pending: bool,
     /// Some cleanup intents are BLOCKED and not expected to complete
     /// automatically (Stage10 C2 honest bounded category): a surviving
@@ -537,6 +900,7 @@ pub struct TrashPurgeOutcome {
     /// categories/counts only — never paths, PHI, or error payloads.
     pub cleanup_blocked: bool,
 }
+
 /// Manual "Purge Now" (see the Trash panel): permanently delete the EXACT
 /// reviewed snapshot with TRANSACTIONAL-OUTBOX cleanup recovery.
 ///
@@ -565,18 +929,33 @@ pub fn purge_trash_snapshot(
     let conn = db.conn()?;
     // Stage10 C2 qualified preflight (guarded, outside the purge tx).
     let ids: Vec<Uuid> = snapshot.iter().map(|c| c.id).collect();
-    let proofs = crate::cleanup_drain::qualify_cleanup_proofs(&conn, data_dir, &ids);
+    let qualified = crate::cleanup_drain::qualify_cleanup_proofs(&conn, data_dir, &ids);
+    // #6-LOW-12: refuse to purge a legacy FE1 candidate when the keychain is
+    // temporarily unavailable, rather than permanently downgrading it to an
+    // unrecoverable plain `Unbound` intent.
+    if !qualified.deferred_keychain_ids.is_empty() {
+        return Err(medical_core::error::AppError::security(
+            "Keychain unavailable — cannot verify encrypted audio for purge. Please unlock your keychain and try again.".to_string(),
+        ));
+    }
     // Vectors + rows + ledger + FTS + durable immutable cleanup intents:
     // one tx.
     let outcome = RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified(
-        &conn, snapshot, &proofs,
+        &conn,
+        snapshot,
+        &qualified.proofs,
     )?;
+    let purged_ids: Vec<Uuid> = outcome.purged.iter().map(|(id, _)| *id).collect();
+    // #6-MED-7: clean up legacy `orphaned_transcripts/{id}.{enc,txt}` for
+    // confirmed purged IDs.
+    cleanup_orphaned_transcripts_for_ids(data_dir, &purged_ids);
+
     // Immediate cleanup of exactly the committed intents (plus this
     // invocation's pre-queued same-path obligations) — the shared
     // intent-qualified drain (the committed queue entry is the source of
-    // truth for recovery). cleanup_pending stays TRUE for ANY unresolved
-    // committed intent: retryable (busy/IO) AND blocked (owner/identity
-    // conflict/unbound-present) — never a false completion.
+    // truth for recovery). `cleanup_pending` is strictly `summary.pending > 0`
+    // (retryable work) while `cleanup_blocked` is `summary.blocked > 0`
+    // (#6-LOW-13).
     #[cfg(feature = "synthetic-native")]
     rust_medical_assistant_lib::synthetic_native::backup::after_purge_commit(
         &outcome.cleanup_enqueued,
@@ -585,7 +964,7 @@ pub fn purge_trash_snapshot(
     let batch = drain_batch_with_prequeued(&conn, &outcome.cleanup_enqueued);
     let summary = crate::cleanup_drain::drain_cleanup_intents(&conn, data_dir, &batch);
     tracing::info!(
-        purged = outcome.purged.len(),
+        purged = purged_ids.len(),
         protected = outcome.protected.len(),
         changed = outcome.changed.len(),
         cleanup_pending = summary.pending > 0,
@@ -593,10 +972,10 @@ pub fn purge_trash_snapshot(
         "manual Trash purge completed (Purge Now)"
     );
     Ok(TrashPurgeOutcome {
-        purged: outcome.purged.iter().map(|(id, _)| *id).collect(),
+        purged: purged_ids,
         protected: outcome.protected,
         changed: outcome.changed,
-        cleanup_pending: summary.any_outstanding(),
+        cleanup_pending: summary.pending > 0,
         cleanup_blocked: summary.blocked > 0,
     })
 }
@@ -615,7 +994,11 @@ pub fn pending_file_removals_sweep(conn: &medical_db::Connection, data_dir: &Pat
         Err(e) => {
             // Fail closed: a corrupt/unreadable queue is left untouched
             // (it may hold unfulfilled deletion intent).
-            tracing::warn!(error = %e, "file removal retry sweep: queue read failed — skipping");
+            tracing::warn!(
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
+                "file removal retry sweep: queue read failed — skipping"
+            );
             return;
         }
     };
@@ -669,7 +1052,11 @@ pub fn orphaned_enc_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path)
         let conn = match db.conn() {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!(error = %e, "orphan enc sweep: cannot open DB");
+                tracing::warn!(
+                    error_kind = db_error_kind(&e),
+                    sqlite_extended_code = db_error_sqlite_code(&e),
+                    "orphan enc sweep: cannot open DB"
+                );
                 return;
             }
         };
@@ -695,7 +1082,11 @@ pub fn orphaned_enc_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path)
             }) {
             Ok(set) => set,
             Err(e) => {
-                tracing::warn!(error = %e, "orphan enc sweep: ownership query failed; skipping sweep");
+                tracing::warn!(
+                    error_kind = rusqlite_error_kind(&e),
+                    sqlite_extended_code = rusqlite_error_code(&e),
+                    "orphan enc sweep: ownership query failed; skipping sweep"
+                );
                 return;
             }
         }
@@ -737,7 +1128,10 @@ pub fn orphaned_enc_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path)
         // guard the unlink; Busy defers this orphan to the next sweep.
         match artifact_mutation_guard(data_dir).map(|_guard| std::fs::remove_file(&path)) {
             Some(Ok(())) => removed += 1,
-            Some(Err(e)) => tracing::warn!(error = %e, "orphan enc sweep: delete failed"),
+            Some(Err(e)) => tracing::warn!(
+                io_kind = io_error_kind(&e),
+                "orphan enc sweep: delete failed"
+            ),
             None => tracing::info!("orphan enc sweep: artifact guard busy — deferred"),
         }
     }
@@ -794,7 +1188,10 @@ pub fn capture_tmp_sweep(data_dir: &Path) {
         match medical_security::file_crypto::shred_and_unlink(&path) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => removed += 1,
-            Err(e) => tracing::warn!(error = %e, "capture tmp sweep: delete failed"),
+            Err(e) => tracing::warn!(
+                io_kind = io_error_kind(&e),
+                "capture tmp sweep: delete failed"
+            ),
         }
     }
     if removed > 0 {
@@ -810,7 +1207,14 @@ pub fn capture_tmp_sweep(data_dir: &Path) {
 /// accumulate 24h of uptime, so sleeping a full day BEFORE the first tick
 /// meant the retention sweep never fired on them at all; the short initial
 /// delay catches every launch while keeping the daily cadence afterwards.
-pub fn spawn_retention_sweeper(db: Arc<Database>, data_dir: PathBuf) {
+pub fn spawn_retention_sweeper(
+    db: Arc<Database>,
+    data_dir: PathBuf,
+    app_handle: Option<tauri::AppHandle>,
+    edit_coordinator: Option<Arc<crate::edit_coordinator::EditCoordinator>>,
+    pending_edit: Option<Arc<tokio::sync::Mutex<Option<crate::state::PendingEdit>>>>,
+    http_client: Option<Arc<reqwest::Client>>,
+) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(300)).await;
         loop {
@@ -819,10 +1223,43 @@ pub fn spawn_retention_sweeper(db: Arc<Database>, data_dir: PathBuf) {
             // tick on the blocking pool, never on the async worker.
             let tick_db = Arc::clone(&db);
             let tick_dir = data_dir.clone();
-            if let Err(e) =
-                tokio::task::spawn_blocking(move || retention_sweep_tick(&tick_db, &tick_dir)).await
+            let tick_app = app_handle.clone();
+            let tick_co = edit_coordinator.clone();
+            match tokio::task::spawn_blocking(move || {
+                retention_sweep_tick_with_hooks(
+                    &tick_db,
+                    &tick_dir,
+                    tick_app.as_ref(),
+                    tick_co.as_deref(),
+                )
+            })
+            .await
             {
-                tracing::warn!(error = %e, "tombstone sweeper tick task failed");
+                Ok(outcome) => {
+                    if !outcome.purged_ids.is_empty() {
+                        // #6-MED-8: clear legacy pending_edit if it matches a
+                        // purged recording.
+                        if let Some(ref pe) = pending_edit {
+                            crate::state::clear_pending_edit_for_purged(pe, &outcome.purged_ids)
+                                .await;
+                        }
+                        // #6-HIGH-4: best-effort push of purged refs to paired
+                        // server so auto-purges propagate promptly.
+                        if let Some(ref http) = http_client {
+                            crate::commands::content_sync::spawn_purged_push_if_paired(
+                                Arc::clone(&db),
+                                Arc::clone(http),
+                                outcome.purged_ids,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error_kind = join_error_kind(&e),
+                        "tombstone sweeper tick task failed"
+                    );
+                }
             }
             // Daily cadence between sweeps after the boot-time first tick
             // (the 30-day window dwarfs the interval).
@@ -973,7 +1410,7 @@ mod tests {
         };
 
         // Client tick — no server anywhere; the purge runs regardless.
-        retention_sweep_tick(&db, tmp.path());
+        retention_sweep_tick(&db, tmp.path(), None);
 
         let conn = db.conn().expect("conn");
         assert!(
@@ -1022,7 +1459,7 @@ mod tests {
             (rec, visible)
         };
 
-        retention_sweep_tick(&db, tmp.path());
+        retention_sweep_tick(&db, tmp.path(), None);
 
         let conn = db.conn().expect("conn");
         assert!(!row_exists(&conn, rec.id), "old tombstone purged");
@@ -1185,7 +1622,7 @@ mod tests {
                 seed_aged_tombstone(&conn, &protected, effective - 1);
                 (expired, protected)
             };
-            retention_sweep_tick(&db, tmp.path());
+            retention_sweep_tick(&db, tmp.path(), None);
             let conn = db.conn().unwrap();
             assert!(!row_exists(&conn, expired.id), "expired with {json}");
             assert!(row_exists(&conn, protected.id), "protected with {json}");
@@ -1202,7 +1639,7 @@ mod tests {
             seed_days_old(&conn, 400, "ancient-visit.wav", "/audio/ancient.wav".into())
         };
 
-        retention_sweep_tick(&db, tmp.path());
+        retention_sweep_tick(&db, tmp.path(), None);
 
         let conn = db.conn().expect("conn");
         assert!(
@@ -1462,7 +1899,7 @@ mod tests {
         };
 
         // First tick: row purged, removal fails, path enqueued.
-        retention_sweep_tick(&db, tmp.path());
+        retention_sweep_tick(&db, tmp.path(), None);
         {
             let conn = db.conn().expect("conn");
             assert!(
@@ -1587,7 +2024,7 @@ mod tests {
             // The queue uses a separate table; only policy reads fail.
             conn.execute_batch("DROP TABLE settings;").unwrap();
         }
-        retention_sweep_tick(&db, tmp.path());
+        retention_sweep_tick(&db, tmp.path(), None);
         assert!(!audio.exists());
         let conn = db.conn().unwrap();
         assert!(
@@ -1918,8 +2355,12 @@ mod tests {
 
         assert_eq!(outcome.purged.len(), 1, "row purged despite file failure");
         assert!(
-            outcome.cleanup_pending,
-            "result must say cleanup is pending, not fully removed"
+            outcome.cleanup_blocked,
+            "directory-as-audio is blocked, not fully removed"
+        );
+        assert!(
+            !outcome.cleanup_pending,
+            "blocked-only outcome must not claim retryable cleanup_pending (#6-LOW-13)"
         );
         let conn = db.conn().expect("conn");
         let queue = ContentSyncRepo::get_pending_file_removals(&conn).expect("queue");
@@ -2326,13 +2767,15 @@ mod tests {
             // guarded preflight qualifies the file, the purge transaction
             // commits the durable immutable intent — then the process
             // "dies" the instant after COMMIT, before any drain runs.
-            let proofs = crate::cleanup_drain::qualify_cleanup_proofs(
+            let qualified = crate::cleanup_drain::qualify_cleanup_proofs(
                 &conn,
                 tmp.path(),
                 &snapshot.iter().map(|c| c.id).collect::<Vec<_>>(),
             );
             let outcome = RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified(
-                &conn, &snapshot, &proofs,
+                &conn,
+                &snapshot,
+                &qualified.proofs,
             )
             .expect("purge tx commits");
             assert_eq!(outcome.purged.len(), 1);
@@ -2398,7 +2841,14 @@ mod tests {
 
         let outcome = purge_trash_snapshot(&db, tmp.path(), &snapshot).expect("purge");
         assert_eq!(outcome.purged.len(), 3, "all three rows purged");
-        assert!(outcome.cleanup_pending, "stubborn file is durably pending");
+        assert!(
+            outcome.cleanup_blocked,
+            "stubborn directory target is durably blocked"
+        );
+        assert!(
+            !outcome.cleanup_pending,
+            "blocked-only outcome must not claim retryable cleanup_pending (#6-LOW-13)"
+        );
 
         let conn = db.conn().expect("conn");
         let queue = ContentSyncRepo::get_pending_file_removals(&conn).expect("queue");
@@ -2593,8 +3043,12 @@ mod tests {
 
         assert_eq!(outcome.purged.len(), 1);
         assert!(
-            outcome.cleanup_pending,
-            "pre-queued failed path must be reported pending — no false completion"
+            outcome.cleanup_blocked,
+            "pre-queued directory target must be reported blocked — no false completion"
+        );
+        assert!(
+            !outcome.cleanup_pending,
+            "blocked-only outcome must not claim retryable cleanup_pending (#6-LOW-13)"
         );
         assert!(stubborn.exists(), "stubborn file still on disk");
         let conn = db.conn().expect("conn");
@@ -2805,6 +3259,468 @@ mod tests {
                 .expect("queue")
                 .is_empty(),
             "drain acknowledged the completed removal"
+        );
+    }
+
+    // ── Trash deletion pipeline audit fixes (#6-HIGH-2, #6-HIGH-5, #6-MED-7, #6-MED-8, #6-LOW-12, Contract #9) ──
+
+    /// #6-HIGH-2: If `pending_file_removals_sweep` defers a purged legacy
+    /// plaintext WAV (e.g., busy guard), `orphaned_wav_sweep` must NOT
+    /// encrypt it in place — encrypting would replace the inode & bytes with
+    /// FE1 ciphertext and permanently block the cleanup intent.
+    #[test]
+    fn boot_sweep_race_orphaned_wav_sweep_skips_pending_file_removals() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xA5u8; 32]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let recordings_dir = tmp.path().join("recordings");
+        std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+
+        let queued_wav = recordings_dir.join("purged-deferred.wav");
+        let orphan_wav = recordings_dir.join("true-orphan.wav");
+        std::fs::write(&queued_wav, b"RIFF deferred purged plaintext").expect("write queued");
+        std::fs::write(&orphan_wav, b"RIFF genuine crash orphan").expect("write orphan");
+
+        // Age both WAVs past the 10-minute orphan sweep guard.
+        let one_hour_ago =
+            filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() - 3600, 0);
+        filetime::set_file_mtime(&queued_wav, one_hour_ago).expect("age queued");
+        filetime::set_file_mtime(&orphan_wav, one_hour_ago).expect("age orphan");
+
+        let db = Database::open_in_memory().expect("db");
+        {
+            let conn = db.conn().expect("conn");
+            seed_qualified_file_intent(&conn, &queued_wav);
+        }
+
+        // Run orphan sweep while the purged WAV has an active cleanup intent.
+        orphaned_wav_sweep(&db, &recordings_dir, tmp.path());
+
+        assert!(
+            !medical_security::file_crypto::is_encrypted(&queued_wav),
+            "queued purged WAV must NOT be encrypted by orphaned_wav_sweep"
+        );
+        assert!(
+            medical_security::file_crypto::is_encrypted(&orphan_wav),
+            "genuine rowless orphan WAV must still be encrypted"
+        );
+
+        // Now the deferred cleanup drain runs and succeeds cleanly!
+        let conn = db.conn().expect("conn");
+        pending_file_removals_sweep(&conn, tmp.path());
+        assert!(
+            !queued_wav.exists(),
+            "deferred cleanup intent completes cleanly because proof was not mutated"
+        );
+        assert!(
+            ContentSyncRepo::get_pending_file_removals(&conn)
+                .expect("queue")
+                .is_empty()
+        );
+    }
+
+    /// #6-HIGH-2 fail-closed: if `pending_file_removals` is corrupt/unreadable,
+    /// `orphaned_wav_sweep` skips encrypting rather than mutating unknown queued
+    /// files.
+    #[test]
+    fn orphaned_wav_sweep_fails_closed_on_corrupt_pending_file_removals() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xA6u8; 32]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav = tmp.path().join("maybe-queued.wav");
+        std::fs::write(&wav, b"RIFF plaintext").expect("write");
+        let old = filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() - 3600, 0);
+        filetime::set_file_mtime(&wav, old).expect("age");
+
+        let db = Database::open_in_memory().expect("db");
+        {
+            let conn = db.conn().expect("conn");
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('pending_file_removals', '{corrupt')",
+                [],
+            )
+            .expect("seed corrupt");
+        }
+
+        orphaned_wav_sweep(&db, tmp.path(), tmp.path());
+        assert!(
+            !medical_security::file_crypto::is_encrypted(&wav),
+            "corrupt queue must fail closed without encrypting candidates"
+        );
+    }
+
+    /// #6-MED-7: Permanent purge (`purge_trash_snapshot` and
+    /// `purge_tombstone_batch`) removes matching `orphaned_transcripts/{id}.enc`
+    /// and shreds+unlinks `{id}.txt`, and boot sweep `orphaned_transcripts_sweep`
+    /// cleans up legacy orphaned transcripts whose IDs are in `purged_recordings`.
+    #[test]
+    fn purge_and_boot_sweep_clean_up_orphaned_transcripts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let orphan_dir = tmp.path().join("orphaned_transcripts");
+        std::fs::create_dir_all(&orphan_dir).expect("orphan dir");
+
+        let db = Database::open_in_memory().expect("db");
+        let (manual_rec, auto_rec, keep_rec) = {
+            let conn = db.conn().expect("conn");
+            set_retention_days(&conn, None);
+            let manual_rec = seed_purge_now_row(&conn, "m.wav", tmp.path().join("m.wav"), 0);
+            let auto_rec = seed_days_old(&conn, 100, "a.wav", tmp.path().join("a.wav"));
+            seed_aged_tombstone(&conn, &auto_rec, 40);
+            let keep_rec = seed_days_old(&conn, 1, "k.wav", tmp.path().join("k.wav"));
+            (manual_rec, auto_rec, keep_rec)
+        };
+
+        // Seed orphaned_transcripts for all three recordings.
+        for id in [manual_rec.id, auto_rec.id, keep_rec.id] {
+            std::fs::write(orphan_dir.join(format!("{id}.enc")), b"FE1 enc transcript")
+                .expect("write enc");
+            std::fs::write(
+                orphan_dir.join(format!("{id}.txt")),
+                b"plaintext PHI transcript",
+            )
+            .expect("write txt");
+        }
+        // Plus a pre-existing purged recording's orphaned transcripts for boot sweep.
+        let boot_purged_id = Uuid::new_v4();
+        std::fs::write(
+            orphan_dir.join(format!("{boot_purged_id}.enc")),
+            b"FE1 boot enc",
+        )
+        .expect("write boot enc");
+        std::fs::write(
+            orphan_dir.join(format!("{boot_purged_id}.txt")),
+            b"boot plaintext PHI",
+        )
+        .expect("write boot txt");
+        // Non-UUID user file must be left alone.
+        let non_uuid = orphan_dir.join("notes.txt");
+        std::fs::write(&non_uuid, b"user note").expect("write non-uuid");
+
+        // 1. Manual purge cleans manual_rec's orphaned transcripts only.
+        let manual_snap = {
+            let conn = db.conn().expect("conn");
+            let (all, _) = RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap");
+            all.into_iter()
+                .filter(|c| c.id == manual_rec.id)
+                .collect::<Vec<_>>()
+        };
+        let outcome = purge_trash_snapshot(&db, tmp.path(), &manual_snap).expect("manual purge");
+        assert_eq!(outcome.purged, vec![manual_rec.id]);
+        assert!(!orphan_dir.join(format!("{}.enc", manual_rec.id)).exists());
+        assert!(!orphan_dir.join(format!("{}.txt", manual_rec.id)).exists());
+        assert!(orphan_dir.join(format!("{}.txt", keep_rec.id)).exists());
+
+        // 2. Auto-purge batch cleans auto_rec's orphaned transcripts.
+        {
+            let conn = db.conn().expect("conn");
+            let listing =
+                RecordingsRepo::list_soft_deleted_older_than(&conn, 30, chrono::Utc::now())
+                    .expect("list");
+            let purged = purge_tombstone_batch(&conn, &listing, 30, tmp.path());
+            assert_eq!(purged, vec![auto_rec.id]);
+        }
+        assert!(!orphan_dir.join(format!("{}.enc", auto_rec.id)).exists());
+        assert!(!orphan_dir.join(format!("{}.txt", auto_rec.id)).exists());
+
+        // 3. Boot sweep cleans boot_purged_id (in purged_recordings), keeps
+        //    keep_rec (live) and non-UUID files.
+        {
+            let conn = db.conn().expect("conn");
+            conn.execute(
+                "INSERT INTO purged_recordings (id, purged_at) VALUES (?1, ?2)",
+                rusqlite::params![boot_purged_id.to_string(), chrono::Utc::now().to_rfc3339()],
+            )
+            .expect("seed purged_recordings");
+        }
+        let swept = orphaned_transcripts_sweep(&db, tmp.path());
+        assert_eq!(swept, 2, "both .enc and .txt for purged id cleaned");
+        assert!(!orphan_dir.join(format!("{boot_purged_id}.enc")).exists());
+        assert!(!orphan_dir.join(format!("{boot_purged_id}.txt")).exists());
+        assert!(orphan_dir.join(format!("{}.enc", keep_rec.id)).exists());
+        assert!(orphan_dir.join(format!("{}.txt", keep_rec.id)).exists());
+        assert!(non_uuid.exists());
+    }
+
+    /// #6-MED-8 + Contract #9: `retention_sweep_tick_with_hooks` evicts purged
+    /// recordings' retry drafts from `EditCoordinator` AND emits the
+    /// `"recordings-retention-updated"` Tauri event with camelCase payload
+    /// `{ purgedCount, trashedCount, purgedIds }`.
+    #[test]
+    fn retention_sweep_tick_evicts_retry_drafts_and_emits_event() {
+        use std::sync::{Arc, Mutex};
+        use tauri::Listener as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let co = crate::edit_coordinator::EditCoordinator::new(Arc::clone(&db));
+
+        let (aged_trashed, old_active, fresh_active) = {
+            let conn = db.conn().expect("conn");
+            set_retention_days(&conn, Some(30));
+            let aged_trashed = seed_days_old(&conn, 100, "purged.wav", tmp.path().join("p.wav"));
+            seed_aged_tombstone(&conn, &aged_trashed, 40);
+            let old_active = seed_days_old(&conn, 60, "old.wav", tmp.path().join("o.wav"));
+            let fresh_active = seed_days_old(&conn, 1, "fresh.wav", tmp.path().join("f.wav"));
+            (aged_trashed, old_active, fresh_active)
+        };
+
+        // Store retry drafts for aged_trashed (will be purged) and fresh_active (kept).
+        let inc = Uuid::new_v4();
+        co.store_retry_draft(
+            Uuid::new_v4(),
+            aged_trashed.id,
+            inc,
+            medical_db::content_identity::ContentField::SoapNote,
+            "soap",
+            "purged draft PHI",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "llama",
+            "target_modified_since_start",
+            "err",
+        )
+        .unwrap();
+        co.store_retry_draft(
+            Uuid::new_v4(),
+            fresh_active.id,
+            inc,
+            medical_db::content_identity::ContentField::SoapNote,
+            "soap",
+            "active draft PHI",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "llama",
+            "target_modified_since_start",
+            "err",
+        )
+        .unwrap();
+        assert_eq!(co.retry_draft_count(), 2);
+
+        let app = tauri::test::mock_app();
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        app.listen("recordings-retention-updated", move |event| {
+            let val: serde_json::Value =
+                serde_json::from_str(event.payload()).expect("valid json payload");
+            captured_clone.lock().unwrap().push(val);
+        });
+
+        let outcome =
+            retention_sweep_tick_with_hooks(&db, tmp.path(), Some(app.handle()), Some(&co));
+        assert_eq!(outcome.purged_ids, vec![aged_trashed.id]);
+        assert_eq!(outcome.trashed_count, 1);
+
+        // Retry draft for purged recording evicted; active recording's draft kept.
+        assert_eq!(co.retry_draft_count(), 1);
+        assert_eq!(co.list_retry_drafts()[0].recording_id, fresh_active.id);
+
+        // Event payload matches cross-layer camelCase contract.
+        let events = captured.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["purgedCount"], 1);
+        assert_eq!(events[0]["trashedCount"], 1);
+        assert_eq!(
+            events[0]["purgedIds"],
+            serde_json::json!([aged_trashed.id.to_string()])
+        );
+        let _ = old_active;
+
+        // Second tick with zero purged & zero trashed emits NO event.
+        let outcome2 =
+            retention_sweep_tick_with_hooks(&db, tmp.path(), Some(app.handle()), Some(&co));
+        assert!(outcome2.purged_ids.is_empty());
+        assert_eq!(outcome2.trashed_count, 0);
+        assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    /// #6-LOW-12: Transient `FileCryptoError::Keychain` during `qualify_one`
+    /// must NOT permanently downgrade a legacy FE1 WAV (no `audio_artifact_state`)
+    /// into an unrecoverable plain `Unbound` intent.
+    #[test]
+    fn transient_keychain_error_defers_legacy_fe1_instead_of_stranding_unbound() {
+        struct DenyAllKeychain;
+        impl medical_security::keychain::SecretProvider for DenyAllKeychain {
+            fn get_secret(
+                &self,
+                account: &str,
+            ) -> medical_security::keychain::KeychainResult<Option<[u8; 32]>> {
+                Err(medical_security::keychain::KeychainError::Access(format!(
+                    "keychain locked: {account}"
+                )))
+            }
+            fn set_secret(
+                &self,
+                account: &str,
+                _key: [u8; 32],
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Err(medical_security::keychain::KeychainError::Access(format!(
+                    "keychain locked: {account}"
+                )))
+            }
+            fn delete_secret(
+                &self,
+                account: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Err(medical_security::keychain::KeychainError::Access(format!(
+                    "keychain locked: {account}"
+                )))
+            }
+        }
+
+        let _lock = medical_security::keychain::serial_test_lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fe1_audio = tmp.path().join("legacy-fe1.wav");
+        let plain_audio = tmp.path().join("sibling-plain.wav");
+
+        // Encrypt fe1_audio with a real key first, then lock the keychain.
+        medical_security::keychain::with_test_provider(
+            medical_security::keychain::TestProvider::fixed_db_key([0x77u8; 32]),
+            || {
+                medical_security::file_crypto::encrypt_file(&fe1_audio, b"RIFF encrypted PHI")
+                    .expect("encrypt legacy fe1");
+            },
+        );
+        std::fs::write(&plain_audio, b"RIFF sibling plaintext").expect("write plain");
+
+        let db = Database::open_in_memory().expect("db");
+        let (fe1_rec, plain_rec) = {
+            let conn = db.conn().expect("conn");
+            set_retention_days(&conn, None);
+            let fe1_rec = seed_days_old(&conn, 100, "legacy-fe1.wav", fe1_audio.clone());
+            seed_aged_tombstone(&conn, &fe1_rec, 40);
+            let plain_rec = seed_days_old(&conn, 100, "sibling-plain.wav", plain_audio.clone());
+            seed_aged_tombstone(&conn, &plain_rec, 40);
+            (fe1_rec, plain_rec)
+        };
+
+        // Under a locked/denied keychain:
+        medical_security::keychain::with_test_provider(DenyAllKeychain, || {
+            // 1. Manual purge_trash_snapshot aborts with Security error and
+            //    leaves the legacy FE1 row untouched (no Unbound intent!).
+            let fe1_snap = {
+                let conn = db.conn().expect("conn");
+                let (all, _) = RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap");
+                all.into_iter()
+                    .filter(|c| c.id == fe1_rec.id)
+                    .collect::<Vec<_>>()
+            };
+            let err = purge_trash_snapshot(&db, tmp.path(), &fe1_snap)
+                .expect_err("keychain-locked legacy FE1 must abort manual purge");
+            assert_eq!(err.kind_str(), "Security");
+
+            let conn = db.conn().expect("conn");
+            assert!(row_exists(&conn, fe1_rec.id), "FE1 row stayed in Trash");
+            assert!(fe1_audio.exists(), "FE1 audio untouched");
+            assert!(
+                ContentSyncRepo::get_pending_file_removals(&conn)
+                    .expect("queue")
+                    .is_empty(),
+                "zero unrecoverable Unbound intents enqueued"
+            );
+
+            // 2. Auto-purge batch defers FE1 candidate while still purging
+            //    sibling plaintext WAV cleanly.
+            let listing =
+                RecordingsRepo::list_soft_deleted_older_than(&conn, 30, chrono::Utc::now())
+                    .expect("list");
+            let purged = purge_tombstone_batch(&conn, &listing, 30, tmp.path());
+            assert_eq!(purged, vec![plain_rec.id]);
+            assert!(row_exists(&conn, fe1_rec.id), "FE1 row deferred in Trash");
+            assert!(!row_exists(&conn, plain_rec.id), "sibling plaintext purged");
+            assert!(!plain_audio.exists(), "sibling plaintext removed");
+            assert!(
+                ContentSyncRepo::get_pending_file_removals(&conn)
+                    .expect("queue")
+                    .is_empty(),
+                "still zero Unbound intents for deferred FE1"
+            );
+        });
+
+        // 3. Once keychain unlocks, manual purge succeeds and deletes FE1 cleanly!
+        medical_security::keychain::with_test_provider(
+            medical_security::keychain::TestProvider::fixed_db_key([0x77u8; 32]),
+            || {
+                let (snap, _) = {
+                    let conn = db.conn().expect("conn");
+                    RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap")
+                };
+                let outcome = purge_trash_snapshot(&db, tmp.path(), &snap).expect("purge unlocked");
+                assert_eq!(outcome.purged, vec![fe1_rec.id]);
+                assert!(!outcome.cleanup_pending);
+                assert!(!outcome.cleanup_blocked);
+                assert!(
+                    !fe1_audio.exists(),
+                    "FE1 audio cleanly unlinked once unlocked"
+                );
+            },
+        );
+    }
+
+    /// #6-HIGH-5: `sweeps.rs` must never emit raw `DbError` / SQLite messages,
+    /// `ArtifactGuardError` paths, or imported filenames into tracing logs.
+    #[test]
+    fn sweeps_phi_safe_logging_emits_no_raw_db_error_or_paths() {
+        use std::sync::{Arc, Mutex};
+
+        const PHI_SENTINEL: &str = "PHI-SWEEP-MARKER-JohnSmith-Cardiology";
+
+        #[derive(Clone)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer_buf = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || BufWriter(Arc::clone(&writer_buf)))
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let phi_data_dir = tmp.path().join(format!("{PHI_SENTINEL}-dir"));
+        let db = Database::open_in_memory().expect("db");
+        {
+            let conn = db.conn().expect("conn");
+            // Corrupt settings value containing PHI_SENTINEL so load_config
+            // fails with a DbError embedding PHI_SENTINEL.
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('app_config', ?1)",
+                [format!("not-json-{PHI_SENTINEL}")],
+            )
+            .expect("seed corrupt config");
+            // Corrupt pending_file_removals containing PHI_SENTINEL.
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('pending_file_removals', ?1)",
+                [format!("bad-json-{PHI_SENTINEL}")],
+            )
+            .expect("seed corrupt queue");
+        }
+
+        tracing::dispatcher::with_default(&dispatch, || {
+            let _ = artifact_mutation_guard(&phi_data_dir);
+            retention_sweep_tick(&db, tmp.path(), None);
+            orphaned_wav_sweep(&db, tmp.path(), tmp.path());
+        });
+
+        let captured = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        assert!(
+            !captured.contains(PHI_SENTINEL),
+            "sweeps.rs logs must NEVER emit PHI markers or raw error payloads, got:\n{captured}"
+        );
+        assert!(
+            captured.contains("error_kind="),
+            "PHI-safe error_kind discriminant must still be emitted, got:\n{captured}"
         );
     }
 }

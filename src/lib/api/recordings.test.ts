@@ -10,6 +10,7 @@ import {
   deleteRecording,
   deleteAllRecordings,
   countRecordings,
+  countSoftDeletedOlderThan,
   restoreRecordings,
   listTrashedRecordings,
   restoreAllTrashed,
@@ -196,13 +197,30 @@ describe('recordings api — Purge Now', () => {
     expect(invokeMock).toHaveBeenCalledWith('preview_trash_purge');
   });
 
-  it('purgeTrashNow forwards the EXACT reviewed candidate set', async () => {
-    invokeMock.mockResolvedValueOnce({ purged: 2, protected: 0, changed: 0, cleanupPending: false });
+  it('countSoftDeletedOlderThan invokes with days and returns count', async () => {
+    invokeMock.mockResolvedValueOnce(5);
+    await expect(countSoftDeletedOlderThan(7)).resolves.toBe(5);
+    expect(invokeMock).toHaveBeenCalledWith('count_soft_deleted_older_than', { days: 7 });
+  });
+
+  it('purgeTrashNow forwards the EXACT reviewed candidate set and returns cleanupBlocked + purgedIds', async () => {
+    const wireResult = {
+      purged: 2,
+      protected: 0,
+      changed: 0,
+      cleanupPending: false,
+      cleanupBlocked: true,
+      purgedIds: [
+        '3fa85f64-5717-4562-b3fc-2c963f66afa6',
+        '0c0f1a2b-3c4d-5e6f-7a8b-9c0d1e2f3a4b',
+      ],
+    };
+    invokeMock.mockResolvedValueOnce(wireResult);
     const candidates = [
       { id: '3fa85f64-5717-4562-b3fc-2c963f66afa6', deletedAt: '2026-11-01T00:00:00+00:00' },
       { id: '0c0f1a2b-3c4d-5e6f-7a8b-9c0d1e2f3a4b', deletedAt: '2026-11-02T00:00:00+00:00' },
     ];
-    await purgeTrashNow(candidates);
+    await expect(purgeTrashNow(candidates)).resolves.toEqual(wireResult);
     // The frozen preview travels verbatim — the backend re-verifies each
     // tombstone identity inside the purge transaction.
     expect(invokeMock).toHaveBeenCalledWith('purge_trash_now', { candidates });

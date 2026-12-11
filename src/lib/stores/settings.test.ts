@@ -254,6 +254,25 @@ describe('SettingsStore — updateField save-queue resurrection', () => {
     expect(payloadB.ollama_host).toBe('10.0.0.9');
     expect(payloadB.lmstudio_host).toBe('10.0.0.10');
   });
+
+  it('rolls back settings.state to serverState even when both saveSettings and fallback getSettings fail', async () => {
+    mockGetSettings.mockResolvedValueOnce({ ...sampleConfig, trash_retention_days: 30, retention_days: 90 });
+    await settings.load();
+
+    // Both saveSettings and the recovery getSettings fail.
+    mockSaveSettings.mockRejectedValueOnce(new Error('disk full'));
+    mockGetSettings.mockRejectedValueOnce(new Error('db locked'));
+    await expect(settings.updateField('trash_retention_days', 7, 2)).rejects.toThrow('disk full');
+    expect(settings.state.trash_retention_days).toBe(30);
+    expect(settings.trashRetentionDays).toBe(30);
+
+    // Same guarantee for retention_days double failure.
+    mockSaveSettings.mockRejectedValueOnce(new Error('disk full'));
+    mockGetSettings.mockRejectedValueOnce(new Error('db locked'));
+    await expect(settings.updateField('retention_days', 365)).rejects.toThrow('disk full');
+    expect(settings.state.retention_days).toBe(90);
+    expect(settings.retentionDays).toBe(90);
+  });
 });
 
 describe('SettingsStore — pendingSaves', () => {

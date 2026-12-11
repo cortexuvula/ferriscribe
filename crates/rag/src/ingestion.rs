@@ -71,10 +71,12 @@ impl IngestionPipeline {
                 .map_err(|e| AppError::rag(format!("Vector store: {e}")))?;
         }
 
-        // Extract medical entities and store in the knowledge graph
+        // Extract medical entities and store in the knowledge graph with
+        // document provenance so deleting the document prunes exclusive
+        // entities without affecting shared or standalone ones.
         let entities = extract_medical_entities(text);
         for entity in &entities {
-            if let Err(e) = self.graph_search.store_entity(entity) {
+            if let Err(e) = self.graph_search.store_entity_for_document(entity, doc_id) {
                 // PHI guardrail: log the entity type + name length only,
                 // never the name itself (it's medical text from the document).
                 tracing::warn!(
@@ -88,17 +90,18 @@ impl IngestionPipeline {
         Ok(total)
     }
 
-    /// Delete all indexed data for a document from the vector store.
+    /// Delete all indexed data for a document from the vector store and
+    /// prune any knowledge-graph entities whose sole provenance was `doc_id`.
     ///
-    /// Removes every chunk (and its embedding) that was stored under
-    /// `doc_id`. Knowledge-graph entities extracted from the document are
-    /// **not** removed, because entities are deduplicated across documents
-    /// via deterministic UUIDs and may still be referenced by other
-    /// documents.
+    /// Entities still referenced by other documents (or standalone entities
+    /// without provenance) are preserved.
     pub async fn delete_document(&self, doc_id: Uuid) -> AppResult<()> {
         self.vector_store
             .delete_document(&doc_id)
             .map_err(|e| AppError::rag(format!("Delete: {e}")))?;
+        self.graph_search
+            .delete_by_document(doc_id)
+            .map_err(|e| AppError::rag(format!("Delete graph provenance: {e}")))?;
         Ok(())
     }
 }

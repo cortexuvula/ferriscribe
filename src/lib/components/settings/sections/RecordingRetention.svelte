@@ -1,18 +1,28 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import Callout from '../Callout.svelte';
   import { settings } from '../../../stores/settings.svelte';
   import { countSoftDeletedOlderThan } from '../../../api/recordings';
   import { confirmDialog } from '../../../stores/confirm.svelte';
   import { toasts } from '../../../stores/toasts.svelte';
 
+  let mounted = true;
+  onDestroy(() => {
+    mounted = false;
+  });
+
   let savingTrashWindow = $state(false);
   let pendingTrashDays = $state<number | null>(null);
-  const trashDays = $derived(pendingTrashDays ?? settings.state.trash_retention_days ?? 30);
+  /// Read the persisted serverState window (never an optimistically mutated
+  /// draft in `settings.state.trash_retention_days`).
+  const persistedTrashDays = $derived(
+    settings.trashRetentionDays ?? settings.state.trash_retention_days ?? 30,
+  );
+  const trashDays = $derived(pendingTrashDays ?? persistedTrashDays);
 
   async function handleTrashRetentionChange(e: Event) {
     const select = e.currentTarget as HTMLSelectElement;
-    const previous = settings.state.trash_retention_days ?? 30;
+    const previous = persistedTrashDays;
     const days = Number(select.value);
     // Keep the invoker focusable while previewing/confirming. Ignore repeated
     // changes without letting the native select display an unsaved second value.
@@ -23,17 +33,20 @@
     if (days === previous) return;
     savingTrashWindow = true;
     pendingTrashDays = days;
+    let saveStarted = false;
     try {
       let confirmedCount: number | undefined;
       if (days < previous) {
         confirmedCount = await countSoftDeletedOlderThan(days);
+        if (!mounted) return;
         if (!Number.isInteger(confirmedCount) || confirmedCount < 0) {
           throw new Error('Invalid purge preview');
         }
         if (confirmedCount > 0 || days <= 7) {
           const noun = confirmedCount === 1 ? 'recording' : 'recordings';
+          const verb = confirmedCount === 1 ? 'exceeds' : 'exceed';
           const impact = confirmedCount > 0
-            ? `${confirmedCount} ${noun} already exceed the new limit and will be permanently deleted at the next cleanup.`
+            ? `${confirmedCount} ${noun} already ${verb} the new limit and will be permanently deleted at the next cleanup.`
             : `No recordings currently exceed the ${days}-day limit.`;
           // Capture the enabled invoker even if focus moved during the preview.
           select.focus();
@@ -44,34 +57,53 @@
             cancelLabel: `Keep ${previous} days`,
             danger: true,
           });
+          if (!mounted) return;
           if (!confirmed) {
             pendingTrashDays = null;
             select.value = String(previous);
             await tick();
-            select.focus();
+            if (mounted) select.focus();
             return;
           }
         }
       }
+      saveStarted = true;
       await settings.updateField('trash_retention_days', days, confirmedCount);
     } catch {
       // Includes a stale preview rejected at the shared persistence boundary.
       pendingTrashDays = null;
-      select.value = String(settings.state.trash_retention_days ?? 30);
+      if (!mounted && !saveStarted) return;
+      if (mounted) {
+        select.value = String(persistedTrashDays);
+      }
       toasts.error('Could not change the Trash window. Refresh and try again.');
-      await tick();
-      select.focus();
+      if (mounted) {
+        await tick();
+        if (mounted) select.focus();
+      }
     } finally {
       pendingTrashDays = null;
       savingTrashWindow = false;
     }
   }
   async function handleRetentionChange(e: Event) {
-    const days = Number((e.currentTarget as HTMLSelectElement).value);
+    const select = e.currentTarget as HTMLSelectElement;
+    const days = Number(select.value);
     // "Never automatically move to Trash" maps to null so old configs and
     // an explicit off switch serialize identically on the backend
     // (Option<u32>).
-    await settings.updateField('retention_days', days > 0 ? days : null);
+    try {
+      await settings.updateField('retention_days', days > 0 ? days : null);
+    } catch {
+      if (mounted) {
+        select.value = String(settings.state.retention_days ?? 0);
+      }
+      toasts.error('Could not save the automatic Trash window. Try again.');
+      if (mounted) {
+        await tick();
+        if (mounted) select.focus();
+      }
+    }
   }
 
 </script>

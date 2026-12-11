@@ -72,9 +72,12 @@ impl SearchRepo {
         };
 
         let mut stmt = conn.prepare(
-            "SELECT id FROM recordings_fts
+            "SELECT f.id
+             FROM recordings_fts f
+             JOIN recordings r ON r.rowid = f.rowid
              WHERE recordings_fts MATCH ?1
-             ORDER BY rank
+               AND r.deleted_at IS NULL
+             ORDER BY f.rank
              LIMIT ?2",
         )?;
 
@@ -84,8 +87,13 @@ impl SearchRepo {
                 Ok(id_str)
             })?
             .filter_map(|r| {
-                r.map_err(|e| tracing::warn!(error = %e, "dropping unreadable row"))
-                    .ok()
+                r.map_err(|e| {
+                    tracing::warn!(
+                        error_kind = crate::sqlite_error_category(&e),
+                        "dropping unreadable row"
+                    )
+                })
+                .ok()
             })
             .filter_map(|s| Uuid::parse_str(&s).ok())
             .collect();
@@ -330,6 +338,31 @@ mod tests {
             literal_phrase_match("\"\" \"\""),
             None,
             "quotes-only terms strip to nothing"
+        );
+    }
+
+    #[test]
+    fn search_excludes_soft_deleted_recordings_even_if_fts_indexed() {
+        let conn = migrated();
+        let trashed = new_rec_with("trashed.wav", Some("unique_clinical_token alpha"), None);
+        let active = new_rec_with("active.wav", Some("unique_clinical_token beta"), None);
+        RecordingsRepo::insert(&conn, &trashed).unwrap();
+        RecordingsRepo::insert(&conn, &active).unwrap();
+
+        // Mark `trashed` as soft-deleted WITHOUT de-indexing from FTS to
+        // prove `SearchRepo::search` itself enforces `deleted_at IS NULL` and
+        // does not leak trashed UUIDs or waste LIMIT slots.
+        conn.execute(
+            "UPDATE recordings SET deleted_at = '2026-06-01T00:00:00Z' WHERE id = ?1",
+            [trashed.id.to_string()],
+        )
+        .unwrap();
+
+        let results = SearchRepo::search(&conn, "unique_clinical_token", 1).unwrap();
+        assert_eq!(
+            results,
+            vec![active.id],
+            "trashed recording must never appear in SearchRepo::search or consume LIMIT"
         );
     }
 }

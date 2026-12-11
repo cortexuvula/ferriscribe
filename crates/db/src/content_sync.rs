@@ -70,7 +70,7 @@ impl Drop for QueueRmwRollbackGuard<'_> {
             && let Err(e) = self.conn.execute_batch("ROLLBACK")
         {
             tracing::warn!(
-                error = %e,
+                error_kind = crate::sqlite_error_category(&e),
                 "queue RMW rollback failed — connection transaction state needs recovery"
             );
         }
@@ -532,11 +532,14 @@ impl ContentSyncRepo {
         };
         match serde_json::from_str(&json) {
             Ok(ids) => Ok(ids),
-            Err(e) => {
+            Err(_) => {
                 // Reset rather than propagate: a corrupt queue must never
                 // block syncing (the push cursor still re-enqueues every
                 // newly pushed recording).
-                tracing::warn!(error = %e, "pending audio upload queue unreadable — resetting");
+                tracing::warn!(
+                    error_kind = "json_parse",
+                    "pending audio upload queue unreadable — resetting"
+                );
                 Ok(Vec::new())
             }
         }
@@ -686,10 +689,13 @@ impl ContentSyncRepo {
         };
         match serde_json::from_str(&json) {
             Ok(skips) => Ok(skips),
-            Err(e) => {
+            Err(_) => {
                 // Reset rather than propagate: a corrupt skip set must never
                 // block syncing (the cost is one redundant fetch attempt).
-                tracing::warn!(error = %e, "audio fetch skip set unreadable — resetting");
+                tracing::warn!(
+                    error_kind = "json_parse",
+                    "audio fetch skip set unreadable — resetting"
+                );
                 Ok(Vec::new())
             }
         }
@@ -805,32 +811,34 @@ impl ContentSyncRepo {
     /// survives it (space format) can only make the cursor compare as
     /// older — which over-selects.
     pub fn purged_since(conn: &Connection, since: Option<&str>) -> DbResult<Vec<PurgedRef>> {
-        let refs = if let Some(since) = since {
+        let mut stmt =
+            conn.prepare("SELECT id, purged_at FROM purged_recordings ORDER BY purged_at, id")?;
+        let mut refs: Vec<PurgedRef> = stmt
+            .query_map([], |r| {
+                Ok(PurgedRef {
+                    id: r.get(0)?,
+                    purged_at: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Sort chronologically across mixed timestamp formats (Z vs +00:00 vs
+        // space-separated) so peer-received PurgedRefs and local entries
+        // compare identically under `cmp_lww_timestamps`.
+        refs.sort_by(|a, b| {
+            cmp_lww_timestamps(&a.purged_at, &b.purged_at).then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some(since) = since {
             let (ts, _) = split_cursor(since);
-            let mut stmt = conn.prepare(
-                "SELECT id, purged_at FROM purged_recordings
-                 WHERE purged_at > ?1
-                 ORDER BY purged_at",
-            )?;
-            stmt.query_map([ts], |r| {
-                Ok(PurgedRef {
-                    id: r.get(0)?,
-                    purged_at: r.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            let mut stmt =
-                conn.prepare("SELECT id, purged_at FROM purged_recordings ORDER BY purged_at")?;
-            stmt.query_map([], |r| {
-                Ok(PurgedRef {
-                    id: r.get(0)?,
-                    purged_at: r.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+            refs.retain(|r| cmp_lww_timestamps(&r.purged_at, ts) == std::cmp::Ordering::Greater);
+        }
         Ok(refs)
+    }
+
+    /// Return all entries in the local `purged_recordings` ledger ordered
+    /// chronologically by `purged_at`, for client → server purge push
+    /// (`POST /v1/content/sync`).
+    pub fn list_purged_refs(conn: &Connection) -> DbResult<Vec<PurgedRef>> {
+        Self::purged_since(conn, None)
     }
 
     // -----------------------------------------------------------------
@@ -850,11 +858,10 @@ impl ContentSyncRepo {
         let mut conflicts: Vec<MergeConflict> = Vec::new();
         let mut changed: Vec<String> = Vec::new();
 
-        // Whole batch inside one transaction; a failure rolls back all writes
-        // so the local store is never left half-merged. `unchecked_transaction`
-        // rolls back on drop, and `Transaction` derefs to `Connection` so the
-        // merge body below uses `conn` unchanged.
-        let tx = conn.unchecked_transaction()?;
+        // Whole batch inside one IMMEDIATE transaction: acquires the WAL write
+        // lock up front (avoiding `SQLITE_BUSY_SNAPSHOT` on read-then-write
+        // upgrades) and rolls back all writes on any error.
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         let conn: &Connection = &tx;
         for remote in remotes {
             let id_str = &remote.id;
@@ -944,7 +951,7 @@ impl ContentSyncRepo {
                     // unless the purge ledger already records this id: the
                     // ledger row itself makes the deletion durable, and
                     // re-inserting would resurrect a purged recording's row.
-                    if Self::purge_ledger_refuses(conn, id_str) {
+                    if Self::purge_ledger_refuses(conn, id_str)? {
                         tracing::warn!(
                             recording_id = %id_str,
                             "sync: refused tombstone insert of purged recording"
@@ -959,7 +966,7 @@ impl ContentSyncRepo {
 
             // ----- New recording (no local row) → insert + all revisions -----
             if !local_exists {
-                if Self::purge_ledger_refuses(conn, id_str) {
+                if Self::purge_ledger_refuses(conn, id_str)? {
                     tracing::warn!(recording_id = %id_str,
                         "sync: refused re-insert of purged recording (stale copy from a machine that missed the deletion)");
                     continue;
@@ -983,7 +990,7 @@ impl ContentSyncRepo {
                 if let Err(e) = Self::stamp_synced_origin(conn, id_str, remote) {
                     tracing::warn!(
                         recording_id = %id_str,
-                        error = %e,
+                        error_kind = e.phi_safe_category(),
                         "sync: stamp_synced_origin failed (non-fatal, badge will be missing)"
                     );
                 }
@@ -1172,17 +1179,16 @@ impl ContentSyncRepo {
     /// always gets a NEW UUID, so same-UUID + a ledger hit is always a stale
     /// copy of a recording the practice deleted and the server purged.
     ///
-    /// COUNT always returns exactly one row, so the `unwrap_or(0)` below only
-    /// fires on a genuinely broken ledger read — which falls OPEN (allow the
-    /// insert): data availability wins over blocking sync on a ledger hiccup.
-    fn purge_ledger_refuses(conn: &Connection, id: &str) -> bool {
-        conn.query_row(
+    /// Fails CLOSED on any DB read error (propagates `DbError`) so a transient
+    /// SQLite failure can NEVER silently resurrect a permanently purged
+    /// recording.
+    fn purge_ledger_refuses(conn: &Connection, id: &str) -> DbResult<bool> {
+        let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM purged_recordings WHERE id = ?1",
             [id],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-            > 0
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     /// Stage14 E1a: advance LOCAL content identity for a remote field
@@ -1313,6 +1319,14 @@ impl ContentSyncRepo {
             .deleted_at
             .as_deref()
             .map(|_| chrono::Utc::now().to_rfc3339());
+        // HIPAA (#7-MED-2): when inserting a remote tombstone for a recording
+        // this device never owned, strip `patient_name` so PHI is not written
+        // to disk solely to hold a deletion tombstone.
+        let patient_name = if remote.deleted_at.is_some() {
+            None
+        } else {
+            remote.patient_name.as_deref()
+        };
         conn.execute(
             "INSERT INTO recordings (
                 id, filename, transcript, soap_note, referral, letter, peer_discussion, chat,
@@ -1328,7 +1342,7 @@ impl ContentSyncRepo {
             params![
                 remote.id,
                 remote.filename,
-                remote.patient_name,
+                patient_name,
                 "", // audio_path placeholder — real audio synced separately
                 remote.duration_seconds,
                 remote.file_size_bytes.map(|n| n as i64),
@@ -1346,26 +1360,17 @@ impl ContentSyncRepo {
 
         // The INSERT above fires `recordings_fts_insert` unconditionally, so
         // a row inserted AS a tombstone (the insert-as-tombstone path in
-        // `merge_incoming`) would otherwise sit indexed while tombstoned. A
-        // later `sync_restore` would re-index the already-indexed row and
-        // leave a duplicate posting — a single FTS 'delete' then removes
-        // only one copy. De-index immediately with the just-inserted values
-        // (exactly what the trigger indexed), mirroring `sync_tombstone`'s
-        // guarded de-index. Non-fatal to match its discipline: an FTS hiccup
-        // must not fail the whole sync batch.
-        if remote.deleted_at.is_some()
-            && let Err(e) = conn.execute(
+        // `merge_incoming`) would otherwise sit indexed while tombstoned.
+        // De-index immediately inside the caller's transaction and propagate
+        // any FTS failure so a tombstoned row can never commit while still
+        // indexed in `recordings_fts`.
+        if remote.deleted_at.is_some() {
+            conn.execute(
                 "INSERT INTO recordings_fts(recordings_fts, rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
                  SELECT 'delete', rowid, id, filename, transcript, soap_note, referral, letter, patient_name
                  FROM recordings WHERE id = ?1",
                 [&remote.id],
-            )
-        {
-            tracing::warn!(
-                recording_id = %remote.id,
-                error = %e,
-                "insert_remote_recording: failed to de-index inserted tombstone row"
-            );
+            )?;
         }
 
         // Stage14 E1a: seed durable content identity for the newly inserted
@@ -1486,9 +1491,22 @@ impl ContentSyncRepo {
     /// separate local undo clock after the caller accepts the peer deletion.
     /// Preserve the peer's timestamp for LWW and outgoing sync. Mirrors
     /// `RecordingsRepo::soft_delete`'s FTS discipline: UPDATE first, then
-    /// remove the FTS row with the *currently indexed* column values.
+    /// remove the FTS row with the *currently indexed* column values in ONE
+    /// transaction (opening an IMMEDIATE transaction when called standalone).
+    /// Errors from FTS de-indexing propagate and roll back the tombstone.
     /// Missing row / already-tombstoned → clean no-op.
     pub fn sync_tombstone(conn: &Connection, id: &str, deleted_at: &str) -> DbResult<()> {
+        if conn.is_autocommit() {
+            let tx = crate::unchecked_transaction_immediate(conn)?;
+            Self::sync_tombstone_in_tx(&tx, id, deleted_at)?;
+            tx.commit()?;
+            Ok(())
+        } else {
+            Self::sync_tombstone_in_tx(conn, id, deleted_at)
+        }
+    }
+
+    fn sync_tombstone_in_tx(conn: &Connection, id: &str, deleted_at: &str) -> DbResult<()> {
         let local_deleted_at = chrono::Utc::now().to_rfc3339();
         let changed = conn.execute(
             "UPDATE recordings SET deleted_at = ?1, updated_at = ?1, local_deleted_at = ?3
@@ -1499,66 +1517,104 @@ impl ContentSyncRepo {
         // `soft_delete` (which errors out on 0 rows and can therefore assume
         // it runs on live rows), the no-op case here must NOT fire the FTS
         // 'delete': the row was never indexed (missing) or is already
-        // de-indexed (tombstoned), and a 'delete' against absent index state
-        // corrupts the external-content index (SQLITE_CORRUPT on the next
-        // FTS operation).
-        if changed > 0
-            && let Err(e) = conn.execute(
+        // de-indexed (tombstoned). Propagate any FTS failure so the caller's
+        // transaction rolls back rather than committing an indexed tombstone.
+        if changed > 0 {
+            conn.execute(
                 "INSERT INTO recordings_fts(recordings_fts, rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
                  SELECT 'delete', rowid, id, filename, transcript, soap_note, referral, letter, patient_name
                  FROM recordings WHERE id = ?1",
                 [id],
-            )
-        {
-            tracing::warn!(error = %e, "sync_tombstone: failed to remove recording from FTS index");
+            )?;
         }
         Ok(())
     }
 
-    /// Apply purge notifications from a pull response: tombstone any LOCAL
-    /// LIVE copy (FTS-safe) so a machine that missed the practice-wide
-    /// deletion converges. A purge notification tombstones a live row only
-    /// when the row is NOT newer than the purge: a live row whose
-    /// `updated_at` beats `purged_at` is a restore that happened after the
-    /// server purged (the trash clock would also be reset by a blind
-    /// tombstone, silently reverting the user's restore) — it stays live and
-    /// continues to converge via the normal LWW paths. Already-tombstoned
-    /// and unknown ids are no-ops: the former keeps its own `deleted_at`
-    /// (the local policy sweeper finishes it), and the latter never existed
-    /// here (the ledger also refuses any later stale re-insert).
+    /// Record a received `PurgedRef` into the local `purged_recordings`
+    /// ledger inside an active transaction, keeping the newer timestamp on
+    /// conflict (idempotent — avoids sync ping-pong loops).
+    fn record_purged_ref_in_tx(conn: &Connection, id: &str, purged_at: &str) -> DbResult<()> {
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT purged_at FROM purged_recordings WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            None => {
+                conn.execute(
+                    "INSERT INTO purged_recordings (id, purged_at) VALUES (?1, ?2)",
+                    params![id, purged_at],
+                )?;
+            }
+            Some(cur) if cmp_lww_timestamps(purged_at, &cur) == std::cmp::Ordering::Greater => {
+                conn.execute(
+                    "UPDATE purged_recordings SET purged_at = ?2 WHERE id = ?1",
+                    params![id, purged_at],
+                )?;
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Apply purge notifications from a peer (pull response OR client push)
+    /// atomically inside ONE `BEGIN IMMEDIATE` transaction:
+    ///
+    /// - Live local row with `local_updated > p.purged_at`: restored/edited
+    ///   after the purge — kept live and NOT written to `purged_recordings`
+    ///   so LWW semantics remain consistent.
+    /// - Live local row with `local_updated <= p.purged_at`: tombstoned
+    ///   (FTS-safe, with local undo window) AND recorded in `purged_recordings`.
+    /// - Already-tombstoned or unknown id: existing tombstone (or absence in
+    ///   `recordings`) is preserved, AND the id is recorded in local
+    ///   `purged_recordings` so future stale re-inserts from other peers are
+    ///   refused and purge notifications propagate onward.
     pub fn apply_purged_refs(conn: &Connection, purged: &[PurgedRef]) -> DbResult<()> {
+        if purged.is_empty() {
+            return Ok(());
+        }
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         for p in purged {
-            // The live row's `updated_at`, if a live copy exists. EXISTS-style
-            // read: an error here is a genuine DB failure and is propagated
-            // (the caller treats the whole application as best-effort and
-            // warns, holding the sync cursor so the refs are re-delivered).
-            let local_updated: Option<String> = conn
+            let local_row: Option<(Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT updated_at FROM recordings
-                     WHERE id = ?1 AND deleted_at IS NULL",
+                    "SELECT deleted_at, updated_at FROM recordings WHERE id = ?1",
                     [&p.id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(local_updated) = local_updated else {
-                continue;
-            };
-            // `cmp_lww_timestamps`, not a raw compare: the two stored
-            // timestamp formats misorder as strings. Ties tombstone —
-            // deletions win ties, matching `merge_incoming`'s LWW rule.
-            if cmp_lww_timestamps(&local_updated, &p.purged_at) == std::cmp::Ordering::Greater {
-                tracing::info!(
-                    recording_id = %p.id,
-                    "sync: purge notification older than live row — keeping restored recording live"
-                );
-                continue;
+            match local_row {
+                Some((None, local_updated)) => {
+                    // Live copy exists locally. Compare timestamps with
+                    // `cmp_lww_timestamps` (handles mixed formats; ties
+                    // tombstone — deletions win ties).
+                    if cmp_lww_timestamps(local_updated.as_deref().unwrap_or(""), &p.purged_at)
+                        == std::cmp::Ordering::Greater
+                    {
+                        tracing::info!(
+                            recording_id = %p.id,
+                            "sync: purge notification older than live row — keeping restored recording live"
+                        );
+                        continue;
+                    }
+                    Self::sync_tombstone_in_tx(&tx, &p.id, &p.purged_at)?;
+                    Self::record_purged_ref_in_tx(&tx, &p.id, &p.purged_at)?;
+                    tracing::info!(
+                        recording_id = %p.id,
+                        "sync: tombstoned local copy of purged recording"
+                    );
+                }
+                Some((Some(_), _)) | None => {
+                    // Already tombstoned (keeps its own `deleted_at`) or
+                    // unseen locally (not inserted into `recordings`): record
+                    // in `purged_recordings` so stale copies cannot resurrect
+                    // it later and the purge propagates to other peers.
+                    Self::record_purged_ref_in_tx(&tx, &p.id, &p.purged_at)?;
+                }
             }
-            Self::sync_tombstone(conn, &p.id, &p.purged_at)?;
-            tracing::info!(
-                recording_id = %p.id,
-                "sync: tombstoned local copy of purged recording"
-            );
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1600,7 +1656,10 @@ impl ContentSyncRepo {
             Ok(true) => {}
             probe => {
                 if let Err(e) = probe {
-                    tracing::warn!(error = %e, "sync_restore: FTS membership probe failed; re-indexing anyway");
+                    tracing::warn!(
+                        error_kind = e.phi_safe_category(),
+                        "sync_restore: FTS membership probe failed; re-indexing anyway"
+                    );
                 }
                 conn.execute(
                     "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
@@ -1630,7 +1689,10 @@ impl ContentSyncRepo {
                 [id],
             )
         {
-            tracing::warn!(error = %e, "sync_restore: failed to roll back stray FTS re-index");
+            tracing::warn!(
+                error_kind = crate::sqlite_error_category(&e),
+                "sync_restore: failed to roll back stray FTS re-index"
+            );
         }
         Ok(())
     }
@@ -2368,12 +2430,9 @@ mod sync_tombstone_tests {
         assert_fts_healthy(&conn);
     }
 
-    /// The tracked double-index bug (2026-08-17 review item 9):
-    /// `set_encryption_done` re-indexes a tombstoned row (by design, the
-    /// trigger-corruption workaround), so a later `sync_restore` on that
-    /// row must PROBE index membership instead of inserting unconditionally
-    /// — the unconditional insert produced a duplicate index entry
-    /// (duplicate search results, index drift).
+    /// `set_encryption_done` on a trashed row must leave it DE-indexed, and
+    /// `sync_restore` must produce exactly one FTS entry (both after
+    /// `set_encryption_done` AND on a legacy pre-indexed trashed row).
     #[test]
     fn sync_restore_after_set_encryption_done_does_not_double_index() {
         let db = Database::open_in_memory().unwrap();
@@ -2381,22 +2440,37 @@ mod sync_tombstone_tests {
         let rec = seed(&conn, "dbidx.wav");
         RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
         assert!(!fts_row_present(&conn, "dbidx"));
-        // The workaround path: encryption finishes after the row was
-        // trashed — the row is deliberately re-indexed while tombstoned.
+        // Encryption finishes after the row was trashed — row stays de-indexed.
         RecordingsRepo::set_encryption_done(&conn, &rec.id).unwrap();
         assert!(
-            fts_row_present(&conn, "dbidx"),
-            "workaround re-indexes the trashed row"
+            !fts_row_present(&conn, "dbidx"),
+            "set_encryption_done must leave trashed rows de-indexed"
         );
-        assert_eq!(fts_match_count_by_stem(&conn, "dbidx"), 1);
-        // The restore must probe: exactly ONE entry after revival.
+        assert_eq!(fts_match_count_by_stem(&conn, "dbidx"), 0);
+        // Restore produces exactly ONE entry.
         ContentSyncRepo::sync_restore(&conn, &rec.id.to_string(), "2026-06-02T00:00:00Z").unwrap();
+        assert_eq!(fts_match_count_by_stem(&conn, "dbidx"), 1);
+        assert!(fts_row_present(&conn, "dbidx"), "row searchable once");
+        assert_fts_healthy(&conn);
+
+        // Legacy compatibility: if a trashed row was ALREADY indexed (from an
+        // older app version), sync_restore's membership probe still avoids
+        // double-indexing.
+        RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
+        conn.execute(
+            "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
+             SELECT rowid, id, filename, transcript, soap_note, referral, letter, patient_name
+             FROM recordings WHERE id = ?1",
+            [rec.id.to_string()],
+        )
+        .unwrap();
+        assert!(fts_row_present(&conn, "dbidx"));
+        ContentSyncRepo::sync_restore(&conn, &rec.id.to_string(), "2026-06-03T00:00:00Z").unwrap();
         assert_eq!(
             fts_match_count_by_stem(&conn, "dbidx"),
             1,
             "restore must not double-index an already-indexed tombstoned row"
         );
-        assert!(fts_row_present(&conn, "dbidx"), "row still searchable once");
         assert_fts_healthy(&conn);
     }
 

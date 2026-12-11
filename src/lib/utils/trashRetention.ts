@@ -2,7 +2,11 @@ const DAY_MS = 86_400_000;
 
 /// Date+time for trash rows ("Moved to Trash …", "Recorded …").
 export function formatTrashDateTime(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) {
+    return 'Unknown date';
+  }
+  return parsed.toLocaleString(undefined, {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
@@ -29,6 +33,9 @@ export function trashRetentionLabel(
   now: number = Date.now(),
 ): RetentionLabel {
   const deletedAt = new Date(deletedAtIso).getTime();
+  if (!Number.isFinite(deletedAt) || !Number.isFinite(retentionDays) || !Number.isFinite(now)) {
+    return { text: 'Retention eligibility unavailable', nearExpiry: false };
+  }
   const eligibleAt = deletedAt + retentionDays * DAY_MS;
   const remaining = eligibleAt - now;
   if (remaining <= 0) {

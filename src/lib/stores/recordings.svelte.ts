@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { CONTENT_FIELDS } from '../api/editOperations';
+import { audio } from './audio.svelte';
+import { editLedger } from './editLedger.svelte';
 import { editorFrontier } from './editorFrontier';
 import { editParticipant } from './editParticipant';
 import type { SyncSummary } from '../api/contentSync';
@@ -23,6 +25,7 @@ import {
   purgeTrashNow as purgeTrashNowApi,
   type DeleteAllResult,
   type QueryRecordingsOptions,
+  type RecordingsRetentionUpdatedPayload,
   type TrashPurgeCandidate,
   type TrashPurgePreview,
   type TrashPurgeResult,
@@ -132,6 +135,9 @@ class RecordingsStore {
   /// panel renders this as a retryable error state — never as an empty
   /// trash (a load failure must not look like "nothing to restore").
   trashedError = $state<string | null>(null);
+  /// Sanitized error message from the last failed Trash load-more page, or
+  /// null. Keeps already-loaded Trash rows visible and offers inline retry.
+  trashedLoadMoreError = $state<string | null>(null);
   /// Monotonic request id guarding trash-list writes (same discipline as
   /// `listRequestId`: a stale trash load must never clobber a fresh one).
   trashedRequestId = 0;
@@ -158,7 +164,7 @@ class RecordingsStore {
       }
       this.activeTotal = n;
     } catch (err) {
-      console.error('Failed to count recordings:', err);
+      console.error('Failed to count recordings:', sanitizedErr(err));
     }
   }
 
@@ -227,7 +233,7 @@ class RecordingsStore {
       this.nextRawOffset = offset + items.length;
       this.hasMore = items.length >= limit;
     } catch (err) {
-      console.error('Failed to load recordings:', err);
+      console.error('Failed to load recordings:', sanitizedErr(err));
       if (token === this.listRequestId) {
         // Keep the same-filter rows in store state, but do NOT claim they
         // are current: the UI intentionally hides them behind the
@@ -268,7 +274,7 @@ class RecordingsStore {
       this.nextRawOffset = offsetAtStart + items.length;
       this.hasMore = items.length >= PAGE_SIZE;
     } catch (err) {
-      console.error('Failed to load more recordings:', err);
+      console.error('Failed to load more recordings:', sanitizedErr(err));
       // Keep the already-valid rows; the error state offers retry.
       if (tokenAtStart === this.listRequestId) {
         this.loadMoreError = sanitizedErr(err);
@@ -342,7 +348,7 @@ class RecordingsStore {
       this.availabilityLoaded = true;
       this.maybeClearEmptiedSelectedDay(counts);
     } catch (err) {
-      console.error('Failed to load recording availability:', err);
+      console.error('Failed to load recording availability:', sanitizedErr(err));
       if (token === this.availabilityRequestId && generation === this.dataGeneration) {
         this.availabilityError = sanitizedErr(err);
       }
@@ -471,6 +477,7 @@ class RecordingsStore {
       if (this.selectedRecording?.id === id) {
         this.selectedRecording = null;
       }
+      audio.clearLastRecordingIf([id]);
       // A load that started mid-mutation was killed by the fence — the
       // surgery above patched the OLD filter's list, so if that load was
       // replacing the list (e.g. a filter change) reload under the
@@ -483,13 +490,16 @@ class RecordingsStore {
       void this.refreshAvailability();
       this.refreshTrashedAfterMutation();
     } catch (err) {
-      console.error('Failed to delete recording:', err);
+      console.error('Failed to delete recording:', sanitizedErr(err));
       this.lastDeleted = null;
       throw err;
     }
   }
 
   async restore(id: string): Promise<void> {
+    if (this.restoring) throw new Error('A restore is already in progress');
+    if (this.purging) throw new Error('A Trash purge is already in progress');
+    this.restoring = true;
     try {
       this.invalidateActiveQueries();
       await restoreRecording(id);
@@ -507,8 +517,10 @@ class RecordingsStore {
       // the badge must decrement.
       await this.refreshAfterMutation();
     } catch (err) {
-      console.error('Failed to restore recording:', err);
+      console.error('Failed to restore recording:', sanitizedErr(err));
       throw err;
+    } finally {
+      this.restoring = false;
     }
   }
 
@@ -538,6 +550,7 @@ class RecordingsStore {
       this.listFilterKey = this.currentFilterKey();
       this.selectedRecording = null;
       this.activeTotal = 0;
+      audio.clearLastRecordingIf(result.ids);
       // Everything just moved into Trash — keep its badge AND any loaded
       // trash page honest too.
       this.refreshTrashedAfterMutation();
@@ -549,7 +562,7 @@ class RecordingsStore {
       this.lastDeletedAllIds = result.ids;
       return result;
     } catch (err) {
-      console.error('Failed to move all recordings to Trash:', err);
+      console.error('Failed to move all recordings to Trash:', sanitizedErr(err));
       throw err;
     }
   }
@@ -567,6 +580,9 @@ class RecordingsStore {
     }
     if (this.restoring) {
       throw new Error('A restore is already in progress');
+    }
+    if (this.purging) {
+      throw new Error('A Trash purge is already in progress');
     }
     this.restoring = true;
     try {
@@ -590,29 +606,41 @@ class RecordingsStore {
   /// error — never as an empty trash).
   async loadTrashed(limit = PAGE_SIZE, offset = 0): Promise<void> {
     const token = ++this.trashedRequestId;
+    // A new first page supersedes any in-flight load-more (mirrors load()).
+    this.trashedLoadingMore = false;
     this.trashedLoading = true;
     this.trashedError = null;
+    this.trashedLoadMoreError = null;
     try {
       const { items, total } = await listTrashedRecordings(limit, offset);
       if (token !== this.trashedRequestId) return;
       this.trashedList = items;
       this.trashedTotal = total;
-      this.trashedHasMore = items.length >= limit && items.length < total;
+      this.trashedHasMore = items.length >= limit && this.trashedList.length < total;
     } catch (err) {
-      console.error('Failed to load Trash:', err);
+      console.error('Failed to load Trash:', sanitizedErr(err));
       if (token === this.trashedRequestId) {
-        this.trashedError = err instanceof Error ? err.message : String(err);
+        this.trashedError = sanitizedErr(err);
       }
     } finally {
       if (token === this.trashedRequestId) this.trashedLoading = false;
     }
   }
 
-  /// Fetch the next trash page and append it. No-op while a load is in
-  /// flight or when the previous fetch said no more results.
+  /// Fetch the next trash page and append it. No-op while a load or Trash
+  /// mutation is in flight or when the previous fetch said no more results.
   async loadMoreTrashed(): Promise<void> {
-    if (this.trashedLoadingMore || !this.trashedHasMore) return;
+    if (
+      this.trashedLoading ||
+      this.trashedLoadingMore ||
+      !this.trashedHasMore ||
+      this.purging ||
+      this.restoring
+    ) {
+      return;
+    }
     this.trashedLoadingMore = true;
+    this.trashedLoadMoreError = null;
     const tokenAtStart = this.trashedRequestId;
     try {
       const offset = this.trashedList.length;
@@ -622,14 +650,20 @@ class RecordingsStore {
       const fresh = items.filter((r) => !existing.has(r.id));
       this.trashedList = [...this.trashedList, ...fresh];
       this.trashedTotal = total;
-      // hasMore from the RAW page, exactly like loadTrashed — not the
-      // deduped slice: a full page that re-delivers already-listed rows
-      // (offsets shifted between fetches) still means more rows exist.
-      this.trashedHasMore = items.length >= PAGE_SIZE && items.length < total;
+      // hasMore requires both a full RAW page and fewer loaded items than the
+      // authoritative total (handles exact-50 multiples like 100 without a
+      // phantom Load more button, while still paging when a full page had
+      // duplicate overlap with an earlier page).
+      this.trashedHasMore = items.length >= PAGE_SIZE && this.trashedList.length < total;
     } catch (err) {
-      console.error('Failed to load more Trash:', err);
+      console.error('Failed to load more Trash:', sanitizedErr(err));
+      if (tokenAtStart === this.trashedRequestId) {
+        this.trashedLoadMoreError = sanitizedErr(err);
+      }
     } finally {
-      this.trashedLoadingMore = false;
+      if (tokenAtStart === this.trashedRequestId) {
+        this.trashedLoadingMore = false;
+      }
     }
   }
 
@@ -653,7 +687,7 @@ class RecordingsStore {
       }
       this.trashedTotal = total;
     } catch (err) {
-      console.error('Failed to refresh Trash total:', err);
+      console.error('Failed to refresh Trash total:', sanitizedErr(err));
     }
   }
 
@@ -687,6 +721,7 @@ class RecordingsStore {
   async restoreTrashed(ids: string[]): Promise<number> {
     if (ids.length === 0) return 0;
     if (this.restoring) throw new Error('A restore is already in progress');
+    if (this.purging) throw new Error('A Trash purge is already in progress');
     this.restoring = true;
     try {
       this.invalidateActiveQueries();
@@ -704,6 +739,7 @@ class RecordingsStore {
   /// loaded or what search filter is active.
   async restoreAllFromTrash(): Promise<number> {
     if (this.restoring) throw new Error('A restore is already in progress');
+    if (this.purging) throw new Error('A Trash purge is already in progress');
     this.restoring = true;
     try {
       this.invalidateActiveQueries();
@@ -767,6 +803,7 @@ class RecordingsStore {
       if (this.selectedRecording !== null && moved.has(this.selectedRecording.id)) {
         this.selectedRecording = null;
       }
+      audio.clearLastRecordingIf(moved);
       // The patched list is accurate FOR THE CURRENT filter — tag it so a
       // later same-filter refresh failure keeps showing this truth.
       this.listFilterKey = this.currentFilterKey();
@@ -792,6 +829,7 @@ class RecordingsStore {
   /// count, which may differ from the preview (purge race).
   async restoreTrashedOnDate(day: Date): Promise<number> {
     if (this.restoring) throw new Error('A restore is already in progress');
+    if (this.purging) throw new Error('A Trash purge is already in progress');
     const { startIso, endIso } = localDayIntervalUtc(day);
     this.restoring = true;
     try {
@@ -810,6 +848,53 @@ class RecordingsStore {
   /// a double-click is one purge, not two racing destructive calls).
   purging = $state<boolean>(false);
 
+  /// Resolve the exact IDs purged by a `purgeTrashNow` call. Uses the
+  /// backend's authoritative `purgedIds` list when present; falls back to
+  /// `candidates` only when every candidate was unconditionally purged
+  /// (compat with mocks/older payloads that omit `purgedIds`).
+  private resolvePurgedIds(
+    result: TrashPurgeResult,
+    candidates: TrashPurgeCandidate[],
+  ): string[] {
+    if (Array.isArray(result.purgedIds)) {
+      return result.purgedIds;
+    }
+    if (
+      result.purged > 0 &&
+      result.protected === 0 &&
+      result.changed === 0 &&
+      result.purged === candidates.length
+    ) {
+      return candidates.map((c) => c.id);
+    }
+    return [];
+  }
+
+  /// Evict all frontend in-memory state for permanently purged recordings:
+  /// editor frontier timers/tokens/identities, edit ledger PHI entries &
+  /// close-barrier blockers, remote-update protection, stale Undo targets,
+  /// audio's lastRecordingId, and any stale selection pointing at a purged ID.
+  private evictPurgedRecordings(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    editorFrontier.evictRecordings(ids);
+    editLedger.evictRecordings(ids);
+    for (const id of idSet) {
+      this.editProtected.delete(id);
+    }
+    if (this.lastDeleted !== null && idSet.has(this.lastDeleted.id)) {
+      this.lastDeleted = null;
+    }
+    if (this.lastDeletedAllIds !== null) {
+      const remaining = this.lastDeletedAllIds.filter((id) => !idSet.has(id));
+      this.lastDeletedAllIds = remaining.length > 0 ? remaining : null;
+    }
+    audio.clearLastRecordingIf(idSet);
+    if (this.selectedRecording !== null && idSet.has(this.selectedRecording.id)) {
+      this.selectedRecording = null;
+    }
+  }
+
   /// Backend preview for "Purge Now": the authoritative all-DB candidate
   /// set plus the protected (mid-encryption) count. Never derived from
   /// the loaded trash page or the badge.
@@ -821,22 +906,85 @@ class RecordingsStore {
   /// candidates — the frozen preview travels verbatim; the backend
   /// re-verifies each tombstone identity inside the deletion
   /// transaction, so records trashed while the dialog was open never
-  /// silently join. Refreshes the trash list + badge afterwards (the
-  /// reload's token bump also kills any in-flight stale trash read).
-  /// The active list, editor selection, and unsaved drafts are
-  /// untouched — purge only removes rows that were already in Trash.
+  /// silently join. Evicts in-memory edit/frontier/undo state for purged
+  /// IDs and refreshes the trash list + badge afterwards (the reload's
+  /// token bump also kills any in-flight stale trash read). If the
+  /// follow-up reload fails, known purged rows and counts are pruned so
+  /// stale Trash UI never lingers behind the error state.
   async purgeTrashNow(candidates: TrashPurgeCandidate[]): Promise<TrashPurgeResult> {
     if (this.purging) throw new Error('A Trash purge is already in progress');
+    if (this.restoring) throw new Error('A restore is already in progress');
     this.purging = true;
     try {
       this.invalidateActiveQueries();
       const result = await purgeTrashNowApi(candidates);
-      // COMMIT fence (RC-1) — before the refreshes below.
+      // COMMIT fence (RC-1) — before eviction and refreshes below.
       this.fenceMutationCompletion();
+      const purgedIds = this.resolvePurgedIds(result, candidates);
+      this.evictPurgedRecordings(purgedIds);
       await this.loadTrashed();
+      if (this.trashedError === null && this.trashedTotal === 0) {
+        this.lastDeleted = null;
+        this.lastDeletedAllIds = null;
+      } else if (this.trashedError !== null && (purgedIds.length > 0 || result.purged > 0)) {
+        // Post-purge refresh failed: prune known purged rows and decrement
+        // the pre-purge total so the toolbar/badge don't display stale counts
+        // while Trash is in the retryable error state.
+        if (purgedIds.length > 0) {
+          const purgedSet = new Set(purgedIds);
+          this.trashedList = this.trashedList.filter((r) => !purgedSet.has(r.id));
+        }
+        const decrement = purgedIds.length > 0 ? purgedIds.length : result.purged;
+        this.trashedTotal = Math.max(0, this.trashedTotal - decrement);
+        this.trashedHasMore = this.trashedList.length < this.trashedTotal;
+      }
       return result;
     } finally {
       this.purging = false;
+    }
+  }
+
+  /// Handle the backend `"recordings-retention-updated"` event emitted by
+  /// the background retention sweeper when it permanently purges expired
+  /// Trash rows and/or auto-moves aged Active recordings to Trash.
+  handleRetentionUpdated(payload: RecordingsRetentionUpdatedPayload): void {
+    const purgedIds = Array.isArray(payload?.purgedIds) ? payload.purgedIds : [];
+    const purgedCount = payload?.purgedCount ?? 0;
+    const trashedCount = payload?.trashedCount ?? 0;
+
+    if (purgedIds.length > 0) {
+      this.evictPurgedRecordings(purgedIds);
+    }
+
+    if (purgedCount > 0 || trashedCount > 0 || purgedIds.length > 0) {
+      this.dataGeneration++;
+      if (this.trashedList.length > 0 || this.trashedTotal > 0 || this.trashedError !== null) {
+        void this.loadTrashed();
+      } else {
+        void this.refreshTrashedTotal();
+      }
+    }
+
+    if (trashedCount > 0) {
+      const selected = this.selectedRecording;
+      if (
+        selected !== null &&
+        !this.editProtected.has(selected.id) &&
+        !editorFrontier.hasDraft(selected.id)
+      ) {
+        const snapshot = editorFrontier.capture(selected.id);
+        void getRecording(selected.id).catch(() => {
+          if (
+            this.selectedRecording === selected &&
+            editorFrontier.matches(snapshot) &&
+            !editorFrontier.hasDraft(selected.id)
+          ) {
+            this.selectedRecording = null;
+            audio.clearLastRecordingIf([selected.id]);
+          }
+        });
+      }
+      void this.load();
     }
   }
 
@@ -899,7 +1047,7 @@ class RecordingsStore {
       // propagating as unhandled promise rejections (Bug M4). Recorded on
       // lastSyncError so UI callers (Sync Now) can distinguish failure from
       // a queued sync — both return null.
-      console.error('Content sync failed:', err);
+      console.error('Content sync failed:', sanitizedErr(err));
       this.lastSyncError = err instanceof Error ? err.message : String(err);
     } finally {
       this.syncing = false;
@@ -910,7 +1058,7 @@ class RecordingsStore {
         this.syncPending = false;
         setTimeout(() => {
           this.syncNow().catch((err) =>
-            console.error('Replay content sync failed:', err),
+            console.error('Replay content sync failed:', sanitizedErr(err)),
           );
         }, 100);
       }
@@ -1004,7 +1152,7 @@ export function startBackgroundSync(): void {
         recordings.onBackgroundSyncMerged();
       }
     } catch (err) {
-      console.error('Background content sync failed:', err);
+      console.error('Background content sync failed:', sanitizedErr(err));
     }
   }, BG_SYNC_INTERVAL_MS);
   console.warn('Background content sync started (5 min interval)');
@@ -1022,7 +1170,7 @@ export async function selectRecording(id: string): Promise<void> {
   try {
     await recordings.select(id);
   } catch (err) {
-    console.error('Failed to select recording:', err);
+    console.error('Failed to select recording:', sanitizedErr(err));
     throw err;
   }
 }

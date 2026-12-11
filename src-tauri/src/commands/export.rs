@@ -20,7 +20,9 @@ fn load_recording_blocking(
     let uuid = Uuid::parse_str(recording_id)
         .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
     let conn = db.conn()?;
-    RecordingsRepo::get_by_id(&conn, &uuid).map_err(AppError::from)
+    // Reject trashed recordings (#6-LOW-11): soft-deleted rows must not be
+    // exported or read while eligible for permanent purge.
+    RecordingsRepo::get_by_id_active(&conn, &uuid).map_err(AppError::from)
 }
 
 #[tauri::command]
@@ -108,12 +110,42 @@ pub async fn export_audio(
     // exit path, including task panics.
     let _export = crate::commands::quit::track_file_export();
     let db = Arc::clone(&state.db);
+    let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || -> AppResult<()> {
-        let recording = load_recording_blocking(&db, &recording_id)?;
-        write_pcm16_wav_export(&recording, std::path::Path::new(&file_path))
+        export_audio_guarded(
+            &db,
+            &data_dir,
+            &recording_id,
+            std::path::Path::new(&file_path),
+        )
     })
     .await
     .map_err(|e| AppError::Other(format!("export task failed: {e}")))?
+}
+
+/// Blocking core of [`export_audio`]: acquires `ArtifactAccess::Capture` so
+/// reading/decrypting the audio file can never race with `shred_and_unlink`
+/// during a purge (#6-LOW-11), rejects trashed rows via `get_by_id_active`,
+/// and exports to `file_path`.
+pub(crate) fn export_audio_guarded(
+    db: &Arc<medical_db::Database>,
+    data_dir: &std::path::Path,
+    recording_id: &str,
+    file_path: &std::path::Path,
+) -> AppResult<()> {
+    let _capture_guard = medical_db::ownership::try_acquire_artifact_guard(
+        data_dir,
+        medical_db::ownership::ArtifactAccess::Capture,
+    )
+    .map_err(|e| match e {
+        medical_db::ownership::ArtifactGuardError::Busy => AppError::audio(
+            "Audio files are temporarily busy with maintenance — please try again in a moment."
+                .to_string(),
+        ),
+        other => AppError::audio(format!("Cannot guard audio export: {other}")),
+    })?;
+    let recording = load_recording_blocking(db, recording_id)?;
+    write_pcm16_wav_export(&recording, file_path)
 }
 
 /// Decode a recording's at-rest audio and re-encode it as a standard
@@ -277,5 +309,52 @@ mod tests {
         assert_eq!(reader.duration(), 100);
         assert_eq!(reader.spec().bits_per_sample, 16);
         assert_eq!(reader.spec().sample_format, hound::SampleFormat::Int);
+    }
+
+    /// #6-LOW-11: trashed recordings are rejected by `export_audio_guarded`
+    /// and `load_recording_blocking`, and holding `ArtifactAccess::Mutation`
+    /// blocks concurrent audio export rather than racing with `shred_and_unlink`.
+    #[test]
+    fn export_audio_rejects_trashed_and_respects_artifact_guard() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("active.wav");
+        std::fs::write(&src, sample_wav_bytes()).expect("write wav");
+        let out = tmp.path().join("out.wav");
+
+        let db = Arc::new(medical_db::Database::open_in_memory().expect("db"));
+        let rec = Recording::new("active.wav".to_string(), src);
+        {
+            let conn = db.conn().expect("conn");
+            RecordingsRepo::insert(&conn, &rec).expect("insert");
+        }
+
+        // Holding an exclusive Mutation guard blocks audio export cleanly.
+        {
+            let _mut_guard = medical_db::ownership::try_acquire_artifact_guard(
+                tmp.path(),
+                medical_db::ownership::ArtifactAccess::Mutation,
+            )
+            .expect("mutation guard");
+            let err = export_audio_guarded(&db, tmp.path(), &rec.id.to_string(), &out)
+                .expect_err("export must wait/fail when mutation guard is held");
+            assert!(
+                err.to_string().contains("busy"),
+                "expected busy guard message, got: {err}"
+            );
+        }
+
+        // Trashing the recording rejects export via get_by_id_active.
+        {
+            let conn = db.conn().expect("conn");
+            RecordingsRepo::soft_delete(&conn, &rec.id).expect("soft delete");
+        }
+        assert!(
+            export_audio_guarded(&db, tmp.path(), &rec.id.to_string(), &out).is_err(),
+            "trashed recording must be rejected from audio export"
+        );
+        assert!(
+            load_recording_blocking(&db, &rec.id.to_string()).is_err(),
+            "trashed recording must be rejected from document export"
+        );
     }
 }
