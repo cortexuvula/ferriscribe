@@ -154,6 +154,12 @@ export interface AppConfig {
   stt_remote_host: string;
   stt_remote_port: number;
   stt_remote_model: string;
+  /** Engine this client asks its paired office server for. `null`/absent
+   *  follows the server's active engine (no request header). Mirrors
+   *  `stt_remote_engine: Option<LocalSttEngine>` in
+   *  crates/core/src/types/settings.rs; optional because configs saved
+   *  before the field existed round-trip without it. */
+  stt_remote_engine?: 'whisper' | 'cohere' | null;
   ollama_host: string;
   ollama_port: number;
   /** Disable the reasoning/"thinking" phase for Ollama models — sends

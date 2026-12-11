@@ -32,6 +32,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use axum::{
     Router,
     body::Body,
@@ -39,8 +40,11 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use futures_util::Stream;
+use medical_core::types::settings::LocalSttEngine;
 use medical_security::rate_limiter::RateLimiter;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::token_store::TokenStore;
@@ -61,6 +65,143 @@ const FAILED_AUTH_PER_MINUTE: u32 = 30;
 /// be able to clone the buffered request body so the proxy can retry the
 /// upstream send after a transient connection failure.
 type BodyBytes = axum::body::Bytes;
+
+/// Request/response header naming the STT engine. A client sends it to ask
+/// for one of the host's installed engines; the proxy always answers with
+/// the engine that ACTUALLY served the request.
+const STT_ENGINE_HEADER: &str = "x-ferriscribe-stt-engine";
+
+/// Bearer-gated `GET /v1/stt/capabilities` path on the STT proxy.
+const STT_CAPABILITIES_PATH: &str = "/v1/stt/capabilities";
+
+/// The one route the engine header selects a backend for.
+const STT_TRANSCRIPTIONS_PATH: &str = "/v1/audio/transcriptions";
+
+/// One engine an office server can serve, as reported to paired clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SttEngineCapability {
+    /// `whisper` or `cohere`.
+    pub id: String,
+    /// Human-readable name for the client's picker.
+    pub label: String,
+    /// Model id the engine serves.
+    pub model: String,
+    /// Installed and verified on the host, so a client may select it.
+    pub available: bool,
+    /// The host's own primary engine — the one headerless requests get.
+    pub active: bool,
+    /// Its server process is currently up.
+    pub running: bool,
+}
+
+impl SttEngineCapability {
+    /// One engine's row. `model` is reported only for an installed engine,
+    /// so an unavailable one never leaks a model name.
+    pub fn new(
+        engine: LocalSttEngine,
+        model: &str,
+        available: bool,
+        active: bool,
+        running: bool,
+    ) -> Self {
+        let label = match engine {
+            LocalSttEngine::Whisper => "Whisper",
+            LocalSttEngine::Cohere => "Cohere Transcribe 2.0",
+        };
+        Self {
+            id: engine.as_str().into(),
+            label: label.into(),
+            model: if available {
+                model.into()
+            } else {
+                String::new()
+            },
+            available,
+            active,
+            running,
+        }
+    }
+}
+
+/// Body of `GET /v1/stt/capabilities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SttCapabilities {
+    pub active_engine: String,
+    pub engines: Vec<SttEngineCapability>,
+}
+
+/// A lazily started engine's record that one request is still using it. The
+/// proxy makes the response's body stream own it (see [`holding`]), so it is
+/// dropped — and the engine becomes evictable — exactly when the response
+/// has been written through or aborted.
+///
+/// It has exactly one owner and is not `Clone`: the release then runs
+/// exactly once, when that owner lets go. (Ref-counted handles could race —
+/// two final drops can each see the other and both skip the release.)
+pub struct InFlight(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl InFlight {
+    pub fn new(release: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self(Some(Box::new(release)))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release();
+        }
+    }
+}
+
+impl std::fmt::Debug for InFlight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InFlight")
+    }
+}
+
+/// Why the proxy could not serve a request through the requested engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SttRouteError {
+    /// The host does not have that engine installed.
+    Unavailable,
+    /// The engine is installed but its server failed to start.
+    StartFailed,
+}
+
+/// The backend chosen for one STT request.
+pub struct SttRoute {
+    /// Engine serving the request — the authoritative response header.
+    pub engine: &'static str,
+    /// Loopback base URL of that engine's server.
+    pub backend_url: String,
+    /// Held for the request's lifetime by a lazily started engine.
+    pub in_flight: Option<InFlight>,
+}
+
+impl std::fmt::Debug for SttRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SttRoute")
+            .field("engine", &self.engine)
+            .field("backend_url", &self.backend_url)
+            .field("in_flight", &self.in_flight.is_some())
+            .finish()
+    }
+}
+
+/// Per-request engine selection for the STT proxy, backed by the
+/// orchestrator's supervisors. Implementations start a secondary engine
+/// on demand; the proxy only ever sees a parsed closed enum.
+#[async_trait]
+pub trait SttRouter: std::fmt::Debug + Send + Sync {
+    /// `None` (no header) is the host's primary engine.
+    async fn route(&self, requested: Option<LocalSttEngine>) -> Result<SttRoute, SttRouteError>;
+    /// Served on `GET /v1/stt/capabilities`, behind the bearer gate.
+    fn capabilities(&self) -> SttCapabilities;
+    /// `(model id, owned_by)` of every installed engine, primary first —
+    /// the synthetic `/v1/models` listing.
+    fn model_listing(&self) -> Vec<(String, String)>;
+}
 
 /// Configuration for a single auth proxy instance.
 ///
@@ -96,6 +237,11 @@ pub struct ProxyConfig {
     pub synthetic_models: Option<Vec<String>>,
     /// Authoritative engine identity for STT clients.
     pub stt_engine: Option<String>,
+    /// Dual-engine STT routing: serves `GET /v1/stt/capabilities`, picks the
+    /// backend per request from the closed-enum `x-ferriscribe-stt-engine`
+    /// header (headerless = primary), and enriches `/v1/models`. `None`
+    /// leaves the proxy single-engine and byte-for-byte as before.
+    pub stt_router: Option<Arc<dyn SttRouter>>,
 }
 
 #[derive(Clone)]
@@ -206,9 +352,12 @@ async fn handler(State(state): State<AppState>, req: Request) -> Response {
     if let Some(engine) = engine
         && let Ok(value) = HeaderValue::from_str(&engine)
     {
+        // `or_insert`: a request routed to the secondary engine already
+        // carries the engine that actually served it.
         response
             .headers_mut()
-            .insert("x-ferriscribe-stt-engine", value);
+            .entry(STT_ENGINE_HEADER)
+            .or_insert(value);
     }
     response
 }
@@ -286,6 +435,16 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
 
     let (parts, body) = req.into_parts();
 
+    // Capability discovery is answered here — never forwarded to an engine
+    // — and only ever after the bearer gate above.
+    if parts.method == Method::GET
+        && parts.uri.path() == STT_CAPABILITIES_PATH
+        && let Some(router) = &state.config.stt_router
+    {
+        debug!("proxy: serving STT capabilities");
+        return Ok(json_response(&router.capabilities()));
+    }
+
     const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
     let body_bytes = axum::body::to_bytes(body, MAX_BODY_BYTES)
         .await
@@ -296,11 +455,37 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or("/");
-    let upstream_url = format!(
+    let mut upstream_url = format!(
         "{}{}",
         state.config.backend_url.trim_end_matches('/'),
         path_query
     );
+
+    // Engine selection: strictly a closed enum, and only on the one route
+    // that carries audio. The router's answer names the engine that serves.
+    let mut served_engine: Option<&'static str> = None;
+    let mut in_flight: Option<InFlight> = None;
+    if parts.method == Method::POST
+        && parts.uri.path() == STT_TRANSCRIPTIONS_PATH
+        && let Some(router) = &state.config.stt_router
+    {
+        let requested = match requested_engine(&parts.headers) {
+            Ok(requested) => requested,
+            Err(response) => return Err(response),
+        };
+        match router.route(requested).await {
+            Ok(route) => {
+                upstream_url = format!("{}{}", route.backend_url.trim_end_matches('/'), path_query);
+                served_engine = Some(route.engine);
+                in_flight = route.in_flight;
+            }
+            Err(SttRouteError::Unavailable) => return Err(engine_unavailable_response()),
+            Err(SttRouteError::StartFailed) => {
+                warn!("proxy: requested STT engine failed to start");
+                return Err(gateway_down_response());
+            }
+        }
+    }
 
     // RFC 7230 §6.1: any header named in `Connection:` is hop-by-hop too.
     let connection_named: Vec<String> = parts
@@ -329,6 +514,7 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
             // encoding — forwarding the originals produces conflicting
             // framing headers (the request-smuggling surface).
             if is_hop_by_hop(k.as_str())
+                || k.as_str() == STT_ENGINE_HEADER
                 || connection_named.contains(&k.as_str().to_ascii_lowercase())
             {
                 continue;
@@ -386,13 +572,18 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
     if (status.is_success() || status.as_u16() == 404)
         && parts.method == Method::GET
         && parts.uri.path() == "/v1/models"
-        && let Some(models) = &state.config.synthetic_models
     {
-        debug!("proxy: substituting synthetic /v1/models listing");
-        return Ok(synthetic_models_response(
-            models,
-            state.config.stt_engine.as_deref(),
-        ));
+        if let Some(router) = &state.config.stt_router {
+            debug!("proxy: substituting /v1/models listing for every installed engine");
+            return Ok(models_response(router.model_listing()));
+        }
+        if let Some(models) = &state.config.synthetic_models {
+            debug!("proxy: substituting synthetic /v1/models listing");
+            return Ok(synthetic_models_response(
+                models,
+                state.config.stt_engine.as_deref(),
+            ));
+        }
     }
 
     // RFC 7230 §6.1 for the response direction as well.
@@ -411,7 +602,7 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
     for (k, v) in upstream.headers() {
         // Drop hop-by-hop + framing headers: the body is re-streamed
         // through axum, which sets its own framing.
-        if k.as_str() == "x-ferriscribe-stt-engine"
+        if k.as_str() == STT_ENGINE_HEADER
             || is_hop_by_hop(k.as_str())
             || upstream_connection_named.contains(&k.as_str().to_ascii_lowercase())
         {
@@ -426,23 +617,101 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
 
     use futures_util::TryStreamExt;
     let stream = upstream.bytes_stream().map_err(std::io::Error::other);
-    let body = Body::from_stream(stream);
+    let body = Body::from_stream(holding(stream, in_flight));
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
+    if let Some(engine) = served_engine
+        && let Ok(value) = HeaderValue::from_str(engine)
+    {
+        resp.headers_mut().insert(STT_ENGINE_HEADER, value);
+    }
     Ok(resp)
+}
+
+/// Keep `in_flight` alive exactly as long as the body stream — until the
+/// response has been written through or aborted — by making the stream own
+/// it. (Response extensions are dropped as soon as the head is written, so
+/// they cannot carry it.)
+fn holding<S>(stream: S, in_flight: Option<InFlight>) -> impl Stream<Item = S::Item>
+where
+    S: Stream + Send + 'static,
+{
+    use futures_util::StreamExt as _;
+    stream.map(move |chunk| {
+        let _in_flight = &in_flight;
+        chunk
+    })
+}
+
+/// Parse the client's engine selection: absent, or exactly one closed-enum
+/// token. Anything else is a 400 — never a guess, and never a string that
+/// reaches an engine.
+// Same result_large_err allowance as `handle_inner`: the Err path is a
+// fully-formed response by design.
+#[allow(clippy::result_large_err)]
+fn requested_engine(headers: &HeaderMap) -> Result<Option<LocalSttEngine>, Response> {
+    let mut values = headers.get_all(STT_ENGINE_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let parsed = values
+        .next()
+        .is_none()
+        .then(|| value.to_str().ok())
+        .flatten()
+        .and_then(LocalSttEngine::from_wire);
+    parsed.map(Some).ok_or_else(|| {
+        warn!("proxy: 400 invalid-engine (header is not one closed-enum token)");
+        reason_response(StatusCode::BAD_REQUEST, "invalid-engine")
+    })
+}
+
+/// 400 for an engine the host does not have installed — the client's to fix.
+fn engine_unavailable_response() -> Response {
+    warn!("proxy: 400 engine-unavailable (requested STT engine is not installed)");
+    reason_response(StatusCode::BAD_REQUEST, "engine-unavailable")
+}
+
+fn reason_response(status: StatusCode, reason: &'static str) -> Response {
+    let mut resp = (status, "").into_response();
+    resp.headers_mut()
+        .insert("x-proxy-reason", HeaderValue::from_static(reason));
+    resp
+}
+
+fn json_response<T: Serialize>(value: &T) -> Response {
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        serde_json::to_string(value).unwrap_or_default(),
+    )
+        .into_response()
 }
 
 /// 200 response for the synthetic `/v1/models` listing that stands in for the
 /// discovery route whisper-server does not implement.
 fn synthetic_models_response(models: &[String], engine: Option<&str>) -> Response {
-    let data: Vec<serde_json::Value> = models
-        .iter()
-        .map(|m| {
+    let owned_by = if engine == Some("cohere") {
+        "cohere"
+    } else {
+        "whisper.cpp"
+    };
+    models_response(
+        models
+            .iter()
+            .map(|model| (model.clone(), owned_by.to_string())),
+    )
+}
+
+fn models_response(entries: impl IntoIterator<Item = (String, String)>) -> Response {
+    let data: Vec<serde_json::Value> = entries
+        .into_iter()
+        .map(|(id, owned_by)| {
             serde_json::json!({
-                "id": m,
+                "id": id,
                 "object": "model",
-                "owned_by": if engine == Some("cohere") { "cohere" } else { "whisper.cpp" },
+                "owned_by": owned_by,
             })
         })
         .collect();
@@ -565,6 +834,7 @@ mod tests {
             inject_api_key,
             synthetic_models: None,
             stt_engine: None,
+            stt_router: None,
         };
         let handle = spawn_auth_proxy_on_listener(listener, cfg, store)
             .await
@@ -626,6 +896,7 @@ mod tests {
                         inject_api_key: None,
                         synthetic_models: None,
                         stt_engine: engine.map(str::to_string),
+                        stt_router: None,
                     },
                     store,
                 )
@@ -1080,5 +1351,23 @@ mod tests {
         relay_handle.abort();
         let _ = relay_handle.await;
         let _ = handle.await;
+    }
+
+    /// The slot has exactly one owner and is released exactly once, when
+    /// that owner lets go — never skipped, never doubled.
+    #[test]
+    fn in_flight_releases_exactly_once_when_dropped() {
+        let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = {
+            let releases = Arc::clone(&releases);
+            InFlight::new(move || {
+                releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        drop(slot);
+
+        assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -10,8 +10,16 @@
 //! When a `RemoteEndpoint` is configured (LAN/Tailscale paired mode), the
 //! provider resolves the base URL via [`crate::endpoint::current_base_url()`]
 //! with a 30-second cache. Call [`RemoteSttProvider::set_endpoint()`] to
-//! switch endpoints at runtime — this also clears the URL cache and updates
-//! the bearer token.
+//! reroute at runtime — the destination, its bearer and the engine asked for
+//! change together, and the URL cache is cleared.
+//!
+//! # Bound dispatches
+//!
+//! A provider is rewired in place (Office Sharing starting or stopping on
+//! this machine). A pre-upload check must therefore not be about the
+//! provider, which can change before the upload: [`RemoteSttProvider::bound`]
+//! freezes its current routing into a [`BoundRemote`], and the check and the
+//! upload both go through that.
 //!
 //! # Cancellation
 //!
@@ -20,6 +28,7 @@
 //! the request future tears down the reqwest TCP connection.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -31,6 +40,7 @@ use tracing::{info, warn};
 
 use medical_core::error::{AppError, AppResult};
 use medical_core::traits::SttProvider;
+use medical_core::types::settings::LocalSttEngine;
 use medical_core::types::{
     AudioData, AudioStream, RemoteEndpoint, SttConfig, Transcript, TranscriptChunk,
     TranscriptSegment, http_url,
@@ -49,6 +59,107 @@ const TARGET_SAMPLE_RATE: u32 = 16_000;
 #[cfg(test)]
 type TestDiarizer = std::sync::Arc<dyn Fn() -> Vec<crate::diarization::SpeakerTurn> + Send + Sync>;
 
+/// Where the NEXT request from a [`RemoteSttProvider`] goes, and which engine
+/// it asks for.
+///
+/// Whatever decides on behalf of an upload — a language check, a routing
+/// hint — has to be about THIS. A provider is built once and settings can
+/// change underneath it, so saved configuration is not what will upload.
+#[derive(Debug)]
+pub struct DispatchTarget {
+    /// The engine this provider asks the server for. `None` sends no engine
+    /// header and follows the server's own engine.
+    pub engine: Option<LocalSttEngine>,
+    /// The endpoint the provider follows: the paired office server, or this
+    /// machine's own upstream while Office Sharing runs here. `None` for a
+    /// server the user typed in, whose engine is unknown and not assumed.
+    pub endpoint: Option<RemoteEndpoint>,
+}
+
+/// Everything a request needs to know about where it goes: the endpoint it
+/// follows (if any), the credential it presents, and the engine it asks for. Read and replaced as ONE unit, so a request never mixes two
+/// routings and a rewiring never leaves one of the three behind.
+#[derive(Clone)]
+struct Route {
+    endpoint: Option<RemoteEndpoint>,
+    api_key: Option<String>,
+    engine: Option<LocalSttEngine>,
+}
+
+/// The credential never reaches `Debug` output.
+impl std::fmt::Debug for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Route")
+            .field("endpoint", &self.endpoint)
+            .field("has_bearer", &self.api_key.is_some())
+            .field("engine", &self.engine)
+            .finish()
+    }
+}
+
+impl Route {
+    fn target(&self) -> DispatchTarget {
+        DispatchTarget {
+            engine: self.engine,
+            endpoint: self.endpoint.clone(),
+        }
+    }
+}
+
+/// The addresses a request can be sent to, before any credential.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Destination {
+    lan: Option<String>,
+    tailscale: Option<String>,
+    port: u16,
+}
+
+impl Destination {
+    fn of(endpoint: &RemoteEndpoint) -> Self {
+        Self {
+            lan: endpoint.lan.clone(),
+            tailscale: endpoint.tailscale.clone(),
+            port: endpoint.port,
+        }
+    }
+}
+
+/// The last URL a destination resolved to. Shared by a provider and every
+/// view bound from it, so binding a dispatch costs no extra probe. An entry
+/// is tagged with the destination it was resolved FOR: once a rewiring
+/// splits a provider from a view bound before it, neither may be handed the
+/// other's URL.
+#[derive(Default)]
+struct UrlCache(Mutex<Option<(Destination, endpoint::ResolvedCache)>>);
+
+impl UrlCache {
+    /// [`endpoint::current_base_url`], with the entry kept per destination.
+    async fn resolve(
+        &self,
+        endpoint: &Option<RemoteEndpoint>,
+        fallback: &str,
+    ) -> AppResult<String> {
+        let destination = endpoint.as_ref().map(Destination::of);
+        let mut slot = self.0.lock().await;
+        // Take the entry out: it is reused only if it is about THIS
+        // destination. The resolver keeps a fresh one and replaces an
+        // expired one.
+        let mut entry = match slot.take() {
+            Some((cached, entry)) => (destination.as_ref() == Some(&cached)).then_some(entry),
+            None => None,
+        };
+        let url = endpoint::current_base_url(endpoint, fallback, &mut entry).await?;
+        if let (Some(destination), Some(entry)) = (destination, entry) {
+            *slot = Some((destination, entry));
+        }
+        Ok(url)
+    }
+
+    async fn clear(&self) {
+        *self.0.lock().await = None;
+    }
+}
+
 /// Remote STT provider that sends audio to an OpenAI-compatible Whisper server.
 ///
 /// Implements [`medical_core::traits::SttProvider`] by POSTing WAV audio to
@@ -57,8 +168,9 @@ type TestDiarizer = std::sync::Arc<dyn Fn() -> Vec<crate::diarization::SpeakerTu
 ///
 /// # Thread Safety
 ///
-/// Interior mutability via `RwLock` (endpoint, api_key) and `Mutex` (url_cache)
-/// allows `set_endpoint()` to update configuration without `&mut self`.
+/// The routing (endpoint, credential, engine) sits behind one `RwLock` and is
+/// read as a unit; the URL cache behind a `Mutex`. Both allow
+/// [`set_endpoint()`](Self::set_endpoint) to reroute without `&mut self`.
 pub struct RemoteSttProvider {
     client: Client,
     #[cfg(test)]
@@ -66,17 +178,14 @@ pub struct RemoteSttProvider {
     /// Fallback static base URL used when no `endpoint` is configured.
     base_url: String,
     model: String,
-    /// Bearer token sent as `Authorization: Bearer <token>`. Semantically
-    /// this is a bearer credential (for the auth proxy in paired mode), not
-    /// a whisper.cpp `--api-key`. The field name `api_key` is preserved to
-    /// avoid churn at existing call sites.
-    api_key: RwLock<Option<String>>,
     segmentation_model_path: PathBuf,
     embedding_model_path: PathBuf,
-    /// Optional LAN/Tailscale endpoint. When set, `current_base_url()` resolves
-    /// the first reachable address with a 30-second cache.
-    endpoint: RwLock<Option<RemoteEndpoint>>,
-    url_cache: Mutex<Option<endpoint::ResolvedCache>>,
+    /// The resolved-URL cache, shared with the views bound from this
+    /// provider.
+    url_cache: Arc<UrlCache>,
+    /// Where requests go, how they authenticate and which engine they ask
+    /// for.
+    route: RwLock<Route>,
 }
 
 impl RemoteSttProvider {
@@ -115,11 +224,14 @@ impl RemoteSttProvider {
             test_diarizer: None,
             base_url,
             model: model.to_string(),
-            api_key: RwLock::new(api_key),
             segmentation_model_path,
             embedding_model_path,
-            endpoint: RwLock::new(None),
-            url_cache: Mutex::new(None),
+            url_cache: Arc::new(UrlCache::default()),
+            route: RwLock::new(Route {
+                endpoint: None,
+                api_key,
+                engine: None,
+            }),
         })
     }
 
@@ -166,17 +278,54 @@ impl RemoteSttProvider {
             test_diarizer: None,
             base_url,
             model: model.to_string(),
-            api_key: RwLock::new(api_key),
             segmentation_model_path,
             embedding_model_path,
-            endpoint: RwLock::new(ep),
-            url_cache: Mutex::new(None),
+            url_cache: Arc::new(UrlCache::default()),
+            route: RwLock::new(Route {
+                endpoint: ep,
+                api_key,
+                engine: None,
+            }),
         })
     }
 
-    /// Override the remote endpoint used for LAN/Tailscale resolution.
+    /// Pin the engine this provider asks the office server for on every
+    /// request (`x-ferriscribe-stt-engine`). `None` clears the preference.
+    pub fn with_engine(mut self, engine: Option<LocalSttEngine>) -> Self {
+        self.route.get_mut().engine = engine;
+        self
+    }
+
+    /// Bind the provider's CURRENT routing. Requests through the view go to
+    /// that destination, with that credential, asking for that engine — for
+    /// as long as the view lives, whatever is done to the provider.
+    pub async fn bound(&self) -> BoundRemote {
+        let route = self.route.read().await.clone();
+        BoundRemote {
+            client: self.client.clone(),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            segmentation_model_path: self.segmentation_model_path.clone(),
+            embedding_model_path: self.embedding_model_path.clone(),
+            url_cache: Arc::clone(&self.url_cache),
+            route,
+            #[cfg(test)]
+            test_diarizer: self.test_diarizer.clone(),
+        }
+    }
+
+    /// Reroute: where the provider sends requests from now on, and which
+    /// engine it asks for there.
+    ///
+    /// The three change together. An engine preference belongs to the server
+    /// it was chosen for: carried to a different destination it would ask a
+    /// server that never heard of it — or make a language check refuse on
+    /// behalf of an engine that is not the one serving. So `engine` is not
+    /// optional: whoever reroutes states which engine the new destination is
+    /// to be asked for (`None` leaves the choice to the server).
+    ///
     /// Invalidates the URL cache, replaces the endpoint, and propagates the
-    /// endpoint's bearer into `api_key` so subsequent transcribe requests
+    /// endpoint's bearer into the route so subsequent transcribe requests
     /// authenticate with the current token. Without the last step, an
     /// in-session Unpair → Pair leaves a stale bearer baked in at
     /// construction time — a 401 source if the office admin revoked the
@@ -184,6 +333,7 @@ impl RemoteSttProvider {
     pub async fn set_endpoint(
         &self,
         ep: Option<RemoteEndpoint>,
+        engine: Option<LocalSttEngine>,
         allow_public: bool,
     ) -> AppResult<()> {
         if let Some(ref e) = ep {
@@ -194,20 +344,97 @@ impl RemoteSttProvider {
             )
             .map_err(|err| AppError::invalid_endpoint_for(err, "stt_remote_host"))?;
         }
-        let new_bearer = ep.as_ref().and_then(|e| e.bearer.clone());
-        *self.url_cache.lock().await = None;
-        *self.endpoint.write().await = ep;
-        *self.api_key.write().await = new_bearer;
+        let api_key = ep.as_ref().and_then(|e| e.bearer.clone());
+        self.url_cache.clear().await;
+        *self.route.write().await = Route {
+            endpoint: ep,
+            api_key,
+            engine,
+        };
         Ok(())
     }
 
-    /// Resolve the current base URL (no trailing path).
-    /// If a RemoteEndpoint is configured, probe LAN then Tailscale with a 30s
-    /// cache.  Falls back to `self.base_url` when no endpoint is set.
+    fn diarization_available(&self) -> bool {
+        self.segmentation_model_path.exists() && self.embedding_model_path.exists()
+    }
+
+    /// What the next request from this provider will target — the identity
+    /// any pre-upload check has to be about. The provider can be rerouted
+    /// after this is read: a check that must hold for the upload goes
+    /// through [`Self::bound`] instead.
+    pub async fn dispatch_target(&self) -> DispatchTarget {
+        self.route.read().await.target()
+    }
+
+    /// Upload one recording asking for `engine`, whatever this provider's own
+    /// preference is — for a caller that resolved the engine to use just now
+    /// and wants THIS request bound to what it resolved. The engine the
+    /// server reports back remains authoritative for the transcript.
+    pub async fn transcribe_as(
+        &self,
+        audio: AudioData,
+        config: SttConfig,
+        cancel: CancellationToken,
+        engine: LocalSttEngine,
+    ) -> AppResult<Transcript> {
+        self.bound()
+            .await
+            .asking(engine)
+            .transcribe(audio, config, cancel)
+            .await
+    }
+}
+
+/// A [`RemoteSttProvider`] bound to ONE routing — destination, credential
+/// and engine — for the life of a checked dispatch.
+///
+/// The provider it came from stays live: settings, pairing and Office
+/// Sharing rewire it. None of that reaches this view. A language check made
+/// about a `BoundRemote` therefore stays true of the upload made through it,
+/// and that upload goes to the server that was checked.
+#[derive(Clone)]
+pub struct BoundRemote {
+    client: Client,
+    /// Fallback static base URL, for a server the user typed in.
+    base_url: String,
+    model: String,
+    segmentation_model_path: PathBuf,
+    embedding_model_path: PathBuf,
+    /// Shared with the provider this view was bound from.
+    url_cache: Arc<UrlCache>,
+    route: Route,
+    #[cfg(test)]
+    test_diarizer: Option<TestDiarizer>,
+}
+
+impl BoundRemote {
+    /// Where this view's requests go, and which engine they ask for.
+    pub fn target(&self) -> DispatchTarget {
+        self.route.target()
+    }
+
+    /// The same routing, asking for `engine` on every request — for a caller
+    /// that has just resolved which engine to use and wants its uploads
+    /// (retries included) bound to what it resolved.
+    pub fn asking(self, engine: LocalSttEngine) -> Self {
+        Self {
+            route: Route {
+                engine: Some(engine),
+                ..self.route
+            },
+            ..self
+        }
+    }
+
+    /// [`Self::asking`] as a plain [`SttProvider`].
+    pub fn pinned(&self, engine: LocalSttEngine) -> Arc<dyn SttProvider + Send + Sync> {
+        Arc::new(self.clone().asking(engine))
+    }
+
     async fn current_base_url(&self) -> AppResult<String> {
-        let ep_guard = self.endpoint.read().await;
-        let mut cache_guard = self.url_cache.lock().await;
-        endpoint::current_base_url(&ep_guard, &self.base_url, &mut cache_guard).await
+        self.url_cache
+            .resolve(&self.route.endpoint, &self.base_url)
+            .await
     }
 
     fn diarization_available(&self) -> bool {
@@ -216,40 +443,25 @@ impl RemoteSttProvider {
 
     async fn post_audio(
         &self,
+        base_url: &str,
         wav_bytes: Vec<u8>,
         language: Option<&str>,
         cancel: &CancellationToken,
     ) -> AppResult<client::VerboseJson> {
-        let base_url = self.current_base_url().await?;
-        let api_key = self.api_key.read().await.clone();
         client::post_audio(
             &self.client,
-            &base_url,
+            base_url,
             &self.model,
-            api_key.as_deref(),
+            self.route.api_key.as_deref(),
+            self.route.engine,
             wav_bytes,
             language,
             cancel,
         )
         .await
     }
-}
-
-#[async_trait]
-impl SttProvider for RemoteSttProvider {
-    fn name(&self) -> &str {
-        "remote"
-    }
-
-    fn supports_streaming(&self) -> bool {
-        false
-    }
-
-    fn supports_diarization(&self) -> bool {
-        self.diarization_available()
-    }
-
-    async fn transcribe(
+    /// The whole of a remote transcription, against this view's routing.
+    async fn transcribe_route(
         &self,
         audio: AudioData,
         config: SttConfig,
@@ -257,7 +469,8 @@ impl SttProvider for RemoteSttProvider {
     ) -> AppResult<Transcript> {
         let duration = audio.duration_seconds();
 
-        // Resolve the server URL once for this transcription (cached 30s).
+        // Resolve the server URL once for this transcription (cached 30s),
+        // and post to exactly that URL.
         let resolved_server = self.current_base_url().await?;
 
         // Stage 1: resample to 16 kHz mono f32, trim silence, convert to
@@ -283,7 +496,12 @@ impl SttProvider for RemoteSttProvider {
 
         // Stage 2: POST to the Whisper server (cancellable via tokio::select!).
         let parsed = self
-            .post_audio(wav_bytes, config.language.as_deref(), &cancel)
+            .post_audio(
+                &resolved_server,
+                wav_bytes,
+                config.language.as_deref(),
+                &cancel,
+            )
             .await?;
 
         // Capture the server's full-text field (if any) before consuming `parsed.segments`.
@@ -436,6 +654,66 @@ impl SttProvider for RemoteSttProvider {
             }),
         })
     }
+}
+
+#[async_trait]
+impl SttProvider for BoundRemote {
+    fn name(&self) -> &str {
+        "remote"
+    }
+
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+
+    fn supports_diarization(&self) -> bool {
+        self.diarization_available()
+    }
+
+    async fn transcribe(
+        &self,
+        audio: AudioData,
+        config: SttConfig,
+        cancel: CancellationToken,
+    ) -> AppResult<Transcript> {
+        self.transcribe_route(audio, config, cancel).await
+    }
+
+    async fn transcribe_stream(
+        &self,
+        _stream: AudioStream,
+        _config: SttConfig,
+    ) -> AppResult<Box<dyn Stream<Item = AppResult<TranscriptChunk>> + Send + Unpin>> {
+        Err(AppError::stt_provider(
+            "Remote provider does not support streaming transcription".to_owned(),
+        ))
+    }
+}
+
+#[async_trait]
+impl SttProvider for RemoteSttProvider {
+    fn name(&self) -> &str {
+        "remote"
+    }
+
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+
+    fn supports_diarization(&self) -> bool {
+        self.diarization_available()
+    }
+
+    /// The provider's routing as it is when the call starts, held for the
+    /// whole request.
+    async fn transcribe(
+        &self,
+        audio: AudioData,
+        config: SttConfig,
+        cancel: CancellationToken,
+    ) -> AppResult<Transcript> {
+        self.bound().await.transcribe(audio, config, cancel).await
+    }
 
     async fn transcribe_stream(
         &self,
@@ -452,7 +730,7 @@ impl SttProvider for RemoteSttProvider {
 mod tests {
     use super::*;
     use medical_core::types::{AudioData, RemoteEndpoint, SttConfig};
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{header, header_exists, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Regression: `new_with_endpoint` used to skip the lan/tailscale
@@ -586,6 +864,89 @@ mod tests {
                 .collect::<String>(),
             text
         );
+        assert_eq!(transcript.metadata["stt_engine"], "cohere");
+        assert_eq!(transcript.metadata["word_alignment_complete"], true);
+    }
+
+    /// `with_engine` pins the engine this client asks the office server for.
+    /// A provider without a preference stays headerless — the v0.88.x wire
+    /// shape, which an older server routes to its active engine.
+    #[tokio::test]
+    async fn provider_sends_the_configured_remote_engine_and_is_headerless_by_default() {
+        use medical_core::types::settings::LocalSttEngine;
+        for engine in [
+            None,
+            Some(LocalSttEngine::Whisper),
+            Some(LocalSttEngine::Cohere),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+                .mount(&server)
+                .await;
+
+            let transcript = provider_at(&server.uri(), None)
+                .with_engine(engine)
+                .transcribe(
+                    dummy_audio(),
+                    SttConfig::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(transcript.provider, "remote");
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0]
+                    .headers
+                    .get("x-ferriscribe-stt-engine")
+                    .and_then(|value| value.to_str().ok()),
+                engine.map(LocalSttEngine::as_str),
+                "{engine:?}"
+            );
+        }
+    }
+
+    /// Downstream behaviour (word-span diarization merge, Cohere repetition
+    /// bypass) keys on the engine the server REPORTS, never on the one the
+    /// client requested — a server may legitimately serve the other engine.
+    #[tokio::test]
+    async fn served_engine_identity_wins_over_the_requested_engine() {
+        use medical_core::types::settings::LocalSttEngine;
+        let server = MockServer::start().await;
+        let text = "I,  I... 是的！";
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header(
+                "x-ferriscribe-stt-engine",
+                LocalSttEngine::Whisper.as_str(),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-ferriscribe-stt-engine", "cohere")
+                    .set_body_json(serde_json::json!({"text": text, "words": [
+                        {"start":0.0,"end":0.2,"word":"I"}, {"start":0.3,"end":0.4,"word":"I"},
+                        {"start":0.5,"end":0.9,"word":"是的"}
+                    ]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let transcript = provider_at(&server.uri(), None)
+            .with_engine(Some(LocalSttEngine::Whisper))
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(transcript.text, text, "verbatim word spans survive");
         assert_eq!(transcript.metadata["stt_engine"], "cohere");
         assert_eq!(transcript.metadata["word_alignment_complete"], true);
     }
@@ -871,30 +1232,122 @@ mod tests {
         assert_eq!(transcript.segments[0].text, "Hello.");
     }
 
+    /// The resolved-URL cache is shared by a provider and the views bound
+    /// from it, and an entry only ever serves the destination it was
+    /// resolved for. A rewiring must not hand the new route — or a view
+    /// still on the old one — the other's URL.
     #[tokio::test]
-    async fn set_endpoint_clears_url_cache() {
-        let p = RemoteSttProvider::new(
+    async fn a_cached_url_never_serves_another_destination() {
+        use std::net::TcpListener;
+        fn paired(port: u16) -> RemoteEndpoint {
+            RemoteEndpoint {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                port,
+                bearer: None,
+            }
+        }
+        // A live server for the old destination, so its URL resolves.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let old_port = listener.local_addr().unwrap().port();
+        let p = RemoteSttProvider::new_with_endpoint(
             "localhost",
-            8080,
+            9,
             "whisper-1",
-            /* allow_public */ false,
+            false,
             None,
             PathBuf::from("/no/seg.onnx"),
             PathBuf::from("/no/emb.onnx"),
+            Some(paired(old_port)),
         )
         .expect("build");
 
-        // Seed the cache manually.
-        *p.url_cache.lock().await = Some(endpoint::ResolvedCache {
-            url: "http://stale:9999".to_string(),
-            resolved_at: std::time::Instant::now(),
-        });
-
-        p.set_endpoint(None, false).await.expect("clear endpoint");
-        assert!(
-            p.url_cache.lock().await.is_none(),
-            "cache must be cleared on set_endpoint"
+        // A view bound to the old destination, and the shared cache filled
+        // with that destination's URL.
+        let view = p.bound().await;
+        assert_eq!(
+            view.current_base_url().await.unwrap(),
+            format!("http://127.0.0.1:{old_port}")
         );
+
+        // The provider is rerouted to ANOTHER paired destination: the fresh
+        // cache entry for its old one is not served to it.
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        p.set_endpoint(Some(paired(other_port)), None, false)
+            .await
+            .expect("reroute");
+        assert_eq!(
+            p.bound().await.current_base_url().await.unwrap(),
+            format!("http://127.0.0.1:{other_port}"),
+            "the new destination gets its own URL, not the old one's"
+        );
+
+        // The view bound before the rewiring still resolves ITS destination.
+        assert_eq!(
+            view.current_base_url().await.unwrap(),
+            format!("http://127.0.0.1:{old_port}")
+        );
+
+        // And a typed-in server needs no resolution at all.
+        p.set_endpoint(None, None, false)
+            .await
+            .expect("clear endpoint");
+        assert_eq!(
+            p.bound().await.current_base_url().await.unwrap(),
+            "http://localhost:9"
+        );
+    }
+
+    /// A view reports the routing it was bound with — destination,
+    /// credential and engine — not the provider's current one.
+    #[tokio::test]
+    async fn a_bound_view_holds_the_routing_it_was_bound_with() {
+        use medical_core::types::settings::LocalSttEngine;
+        fn endpoint(port: u16, bearer: Option<&str>) -> RemoteEndpoint {
+            RemoteEndpoint {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                port,
+                bearer: bearer.map(str::to_owned),
+            }
+        }
+        let remote = Arc::new(
+            RemoteSttProvider::new_with_endpoint(
+                "localhost",
+                9,
+                "whisper-1",
+                false,
+                None,
+                PathBuf::new(),
+                PathBuf::new(),
+                Some(endpoint(8100, Some("first-token"))),
+            )
+            .expect("provider")
+            .with_engine(Some(LocalSttEngine::Cohere)),
+        );
+        let view = remote.bound().await;
+
+        remote
+            .set_endpoint(
+                Some(endpoint(8200, Some("second-token"))),
+                Some(LocalSttEngine::Whisper),
+                false,
+            )
+            .await
+            .expect("rewire");
+
+        let held = view.target();
+        assert_eq!(held.engine, Some(LocalSttEngine::Cohere));
+        assert_eq!(held.endpoint.as_ref().map(|ep| ep.port), Some(8100));
+        assert_eq!(
+            held.endpoint.and_then(|ep| ep.bearer).as_deref(),
+            Some("first-token")
+        );
+        // The provider itself reports the new routing, engine included.
+        let live = remote.dispatch_target().await;
+        assert_eq!(live.engine, Some(LocalSttEngine::Whisper));
+        assert_eq!(live.endpoint.as_ref().map(|ep| ep.port), Some(8200));
     }
 
     #[test]
@@ -980,7 +1433,7 @@ mod tests {
             port: 8080,
             bearer: None,
         };
-        let r = p.set_endpoint(Some(bad), false).await;
+        let r = p.set_endpoint(Some(bad), None, false).await;
         assert!(matches!(
             r,
             Err(medical_core::error::AppError::InvalidEndpoint { .. })
@@ -1005,7 +1458,242 @@ mod tests {
             port: 8080,
             bearer: None,
         };
-        assert!(p.set_endpoint(Some(good), false).await.is_ok());
+        assert!(p.set_endpoint(Some(good), None, false).await.is_ok());
+    }
+    /// Whatever decides on behalf of an upload — a language check, a routing
+    /// hint — must be about the provider that will really send it, not about
+    /// saved configuration.
+    #[tokio::test]
+    async fn dispatch_target_reports_where_the_next_request_really_goes() {
+        use medical_core::types::settings::LocalSttEngine;
+        let paired = RemoteSttProvider::new_with_endpoint(
+            "localhost",
+            8080,
+            "whisper-1",
+            false,
+            None,
+            PathBuf::new(),
+            PathBuf::new(),
+            Some(RemoteEndpoint {
+                lan: Some("127.0.0.1".into()),
+                tailscale: Some("100.64.0.9".into()),
+                port: 8081,
+                bearer: Some("pairing-token".into()),
+            }),
+        )
+        .expect("provider")
+        .with_engine(Some(LocalSttEngine::Cohere));
+
+        let target = paired.dispatch_target().await;
+
+        assert_eq!(target.engine, Some(LocalSttEngine::Cohere));
+        let endpoint = target.endpoint.as_ref().expect("the paired server");
+        assert_eq!(endpoint.port, 8081);
+        assert_eq!(endpoint.tailscale.as_deref(), Some("100.64.0.9"));
+        assert_eq!(endpoint.bearer.as_deref(), Some("pairing-token"));
+        assert!(
+            !format!("{target:?}").contains("pairing-token"),
+            "the bearer never reaches Debug output"
+        );
+
+        let custom =
+            provider_at("http://127.0.0.1:9", None).with_engine(Some(LocalSttEngine::Whisper));
+        let target = custom.dispatch_target().await;
+        assert_eq!(target.engine, Some(LocalSttEngine::Whisper));
+        assert!(
+            target.endpoint.is_none(),
+            "a server typed in by the user is not a paired one"
+        );
+    }
+
+    /// A check that has just resolved which engine to use can bind THIS
+    /// upload to it: the request names the engine on the wire, whatever the
+    /// provider's own preference is.
+    #[tokio::test]
+    async fn a_pinned_upload_names_the_checked_engine_on_the_wire() {
+        use medical_core::types::settings::LocalSttEngine;
+        let server = MockServer::start().await;
+        // The check resolved Whisper: a request naming it is accepted. It is
+        // the FIRST matching mock, so it wins over the catch-alls below.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("x-ferriscribe-stt-engine", "whisper"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Any OTHER engine selection is refused, so a request that did not
+        // name Whisper could not pass this test.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header_exists("x-ferriscribe-stt-engine"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        // The provider follows the server (no preference of its own): its
+        // ordinary request carries no engine header.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server.uri(), None);
+
+        let pinned = provider
+            .transcribe_as(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+                LocalSttEngine::Whisper,
+            )
+            .await
+            .expect("the pinned upload names the checked engine");
+
+        assert_eq!(pinned.text, "Hello patient.");
+        assert_eq!(pinned.provider, "remote");
+    }
+
+    /// Pinning the request does not make the client the authority: the
+    /// engine the server REPORTS is still what the transcript carries.
+    #[tokio::test]
+    async fn a_pinned_upload_still_takes_its_identity_from_the_response() {
+        use medical_core::types::settings::LocalSttEngine;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("x-ferriscribe-stt-engine", "whisper"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-ferriscribe-stt-engine", "cohere")
+                    .set_body_json(verbose_body()),
+            )
+            .mount(&server)
+            .await;
+
+        let transcript = provider_at(&server.uri(), None)
+            .transcribe_as(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+                LocalSttEngine::Whisper,
+            )
+            .await
+            .expect("upload");
+
+        assert_eq!(transcript.metadata["stt_engine"], "cohere");
+    }
+    /// A checked dispatch must upload to the server it was checked against.
+    /// Rewiring the provider it came from — Office Sharing starting or
+    /// stopping on this machine — moves the PROVIDER. It must not move a
+    /// dispatch already bound to the previous server: its destination,
+    /// credential and engine are what the check approved.
+    #[tokio::test]
+    async fn a_checked_upload_keeps_its_destination_when_the_provider_is_rewired() {
+        use medical_core::types::settings::LocalSttEngine;
+        fn endpoint(port: u16, bearer: Option<&str>) -> RemoteEndpoint {
+            RemoteEndpoint {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                port,
+                bearer: bearer.map(str::to_owned),
+            }
+        }
+        let checked = MockServer::start().await;
+        let local = MockServer::start().await;
+        // The checked server: a paired proxy, serving exactly the request
+        // the check approved — Whisper named, the pairing's bearer presented.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("x-ferriscribe-stt-engine", "whisper"))
+            .and(header("authorization", "Bearer pairing-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&checked)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&checked)
+            .await;
+        // The local upstream serves anything: an upload that followed the
+        // rewiring would succeed silently, so its count is what is asserted.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(0)
+            .mount(&local)
+            .await;
+
+        // Built the way the app builds it: the pairing's bearer is the
+        // credential the provider presents.
+        let remote = Arc::new(
+            RemoteSttProvider::new_with_endpoint(
+                "localhost",
+                9,
+                "whisper-1",
+                false,
+                Some("pairing-token".into()),
+                PathBuf::new(),
+                PathBuf::new(),
+                Some(endpoint(checked.address().port(), Some("pairing-token"))),
+            )
+            .expect("provider"),
+        );
+        let pinned = remote.bound().await.pinned(LocalSttEngine::Whisper);
+
+        // Office Sharing starts on this machine: the PROVIDER now follows the
+        // local upstream.
+        remote
+            .set_endpoint(Some(endpoint(local.address().port(), None)), None, false)
+            .await
+            .expect("rewire");
+
+        pinned
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("the checked upload");
+
+        checked.verify().await;
+        local.verify().await;
+    }
+
+    /// A pinned view is a plain `SttProvider`: whatever uploads through it —
+    /// a first pass or a retry — names the fixed engine every time.
+    #[tokio::test]
+    async fn a_pinned_view_names_its_fixed_engine_on_every_request() {
+        use medical_core::types::settings::LocalSttEngine;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("x-ferriscribe-stt-engine", "cohere"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let remote = Arc::new(provider_at(&server.uri(), None));
+        let pinned = remote.bound().await.pinned(LocalSttEngine::Cohere);
+
+        assert_eq!(pinned.name(), "remote");
+        assert!(!pinned.supports_streaming());
+        for _ in 0..2 {
+            pinned
+                .transcribe(
+                    dummy_audio(),
+                    SttConfig::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("every request through the view names the engine");
+        }
     }
 }
 

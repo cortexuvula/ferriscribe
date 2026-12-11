@@ -42,14 +42,23 @@ it('renders an actual failed save and restores the General control and theme', a
   expect(getSettings).toHaveBeenCalledTimes(2);
 });
 it('preserves rejection semantics and reports an unsuccessful reload truthfully', async () => {
+  const saved = settings.state.temperature;
   failSave();
   vi.mocked(getSettings).mockRejectedValueOnce(new Error('Synthetic reload failure'));
   await expect(settings.updateField('temperature', 0.8)).rejects.toThrow('Synthetic disk failure');
   expect(settings.saveError).toContain('could not reload');
+  // Nothing confirmed what is saved, so no restore is claimed: the message
+  // says what is on show and that it is unconfirmed.
   expect(settings.saveError).not.toContain('restored');
-  expect(settings.state.temperature).toBe(0.8);
+  expect(settings.saveError).toContain('out of date');
+  // A rejected edit is not left on show as though it were current — later
+  // saves would otherwise vouch for a value the backend never accepted. The
+  // last known saved value is back, and the user is told to check.
+  expect(settings.state.temperature).toBe(saved);
+  // The uncertainty outlives the START of the next write, and ends with it.
   await settings.updateField('temperature', 0.4);
   expect(settings.saveError).toBeNull();
+  expect(settings.state.temperature).toBe(0.4);
 });
 it.each([
   ['models', /Temperature/, '0.8', '0.2'],

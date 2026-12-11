@@ -33,3 +33,40 @@ export async function isPairedWithServer(): Promise<boolean> {
   const conn = await invoke<PairedConnectionInfo | null>('paired_endpoint');
   return conn !== null;
 }
+
+/** The saved pairing, or null when this machine is not paired. */
+export async function pairedConnection(): Promise<PairedConnectionInfo | null> {
+  return await invoke<PairedConnectionInfo | null>('paired_endpoint');
+}
+
+/** One STT engine an office server can transcribe with. Mirrors the Rust
+ *  `SttEngineCapability` (crates/sharing/src/auth_proxy.rs). */
+export interface RemoteSttEngine {
+  id: 'whisper' | 'cohere';
+  label: string;
+  model: string;
+  /** Installed on the server, so a client may select it. */
+  available: boolean;
+  /** The office machine's own engine — what a request with no preference gets. */
+  active: boolean;
+  /** Its server process is currently up. */
+  running: boolean;
+}
+
+/** Engines of the paired office server. Mirrors the Rust
+ *  `RemoteSttCapabilities` (src-tauri/src/commands/sharing/mod.rs). */
+export interface RemoteSttCapabilities {
+  /** False when the remote STT host/port/key are a custom override (or this
+   *  machine is not paired): nothing was fetched from the paired server. */
+  uses_paired_server: boolean;
+  /** The server predates engine choice: it serves exactly one engine. */
+  legacy_server: boolean;
+  active_engine: string;
+  engines: RemoteSttEngine[];
+}
+
+/** Which STT engines the paired office server has installed. Uses only the
+ *  pairing's own endpoint and stored bearer. */
+export async function getRemoteSttCapabilities(): Promise<RemoteSttCapabilities> {
+  return await invoke<RemoteSttCapabilities>('get_remote_stt_capabilities');
+}

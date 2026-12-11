@@ -22,6 +22,7 @@ use medical_processing::vocabulary_corrector;
 use crate::commands::generation::e2_publish::{
     ProducerPublishOutcome, ProducerStartSnapshot, capture_start_snapshot, publish_or_create_draft,
 };
+use crate::commands::providers::{Dispatch, capture_dispatch, language_guard};
 use crate::commands::resolve_recordings_dir;
 use crate::commands::unwrap_app_error_message;
 use crate::state::AppState;
@@ -60,6 +61,25 @@ pub struct TranscribeResult {
     pub conflict_reason: Option<String>,
 }
 
+/// Everything that must hold before a recording is marked Processing for
+/// transcription: the engine that will transcribe can handle the language,
+/// and the endpoint is reachable. Both run before any status write, so a
+/// refusal leaves the recording exactly as it was.
+pub(crate) async fn transcription_preflight(
+    state: &AppState,
+    dispatch: &mut Dispatch,
+    config: &medical_core::types::settings::AppConfig,
+    language: Option<&str>,
+) -> AppResult<()> {
+    language_guard(dispatch, config, language).await?;
+    crate::commands::providers::preflight_for_command(
+        state,
+        medical_core::preflight::CommandKind::Transcribe,
+        config,
+    )
+    .await
+}
+
 /// Inner implementation of [`super::transcribe_recording`] that accepts an
 /// optional cancel token. The token is forwarded into the STT provider's
 /// `transcribe` call so providers that support in-flight cancellation
@@ -91,17 +111,18 @@ pub async fn transcribe_recording_inner(
     // Step 1: Load AppConfig (needed for pre-flight; no recording mutation yet).
     let app_config = crate::commands::load_app_config(&state.db, "preflight").await?;
 
-    // Step 2: Pre-flight — probe the remote STT endpoint before mutating the
-    // recording's status. For local whisper users stt_remote_host is empty so
-    // this is a no-op. Placed BEFORE the Processing write so a failure leaves
-    // the recording in its original (Pending) state instead of stuck in
-    // Processing forever.
-    crate::commands::providers::preflight_for_command(
-        &state,
-        medical_core::preflight::CommandKind::Transcribe,
-        &app_config,
-    )
-    .await?;
+    // Step 2: Pre-flight — refuse a language the engine that will ACTUALLY
+    // upload cannot transcribe, then probe the STT endpoint, all before
+    // mutating the recording's status. For local whisper users stt_remote_host
+    // is empty so the probe is a no-op. Placed BEFORE the Processing write so
+    // a failure leaves the recording in its original (Pending) state instead
+    // of stuck in Processing forever.
+    //
+    // The providers are captured here, checked, and used for the upload
+    // itself: a settings save or a provider rebuild in between changes what
+    // LATER recordings use, never this one.
+    let mut dispatch = capture_dispatch(&state).await;
+    transcription_preflight(&state, &mut dispatch, &app_config, language.as_deref()).await?;
 
     // Step 3: Load the recording and mark as Processing — on a blocking thread.
     // Pre-flight passed, so it is now safe to advance the recording's status.
@@ -349,10 +370,10 @@ pub async fn transcribe_recording_inner(
     // --- emit: transcribing ---
     let _ = app.emit("transcription-progress", "transcribing");
 
+    // The provider captured at pre-flight — the one the checks described.
     let stt: Arc<dyn medical_core::traits::SttProvider + Send + Sync> = {
-        let guard = state.stt_providers.lock().await;
-        match guard.as_ref() {
-            Some(stt) => stt.clone(),
+        match dispatch.stt.clone() {
+            Some(stt) => stt,
             None => {
                 let err_msg = "No STT provider configured. Download a Whisper model in Settings → Audio / STT.".to_string();
                 tracing::error!("{err_msg}");
@@ -1864,6 +1885,936 @@ mod format_tests {
 /// pre-flight path in isolation: they call `preflight_for_command` directly
 /// with an `AppConfig` that matches what the inner function loads from the DB,
 /// confirming that the gate fires correctly for the Transcribe kind.
+/// The pre-upload language check is about the provider that will ACTUALLY
+/// upload — never about saved configuration — and an upload is bound to the
+/// engine the check resolved. Every test here asserts on the real outgoing
+/// request.
+#[cfg(test)]
+mod dispatch_guard_tests {
+    use super::transcription_preflight;
+    use crate::commands::generation::test_helpers::build_test_state_with_recording;
+    use crate::commands::providers::{Dispatch, capture_dispatch, language_guard};
+    use crate::commands::sharing::lifecycle::point_remote_stt_at_local_upstream;
+    use crate::commands::sharing::{stop_sharing_inner, test_app_data_guard};
+    use crate::state::AppState;
+    use medical_core::error::AppResult;
+    use medical_core::types::settings::{AppConfig, LocalSttEngine, SttMode};
+    use medical_core::types::stt::Transcript;
+    use medical_core::types::{AudioData, RemoteEndpoint, SttConfig};
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::{header, header_exists, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    struct Rig {
+        state: AppState,
+        server: MockServer,
+        _data: tempfile::TempDir,
+    }
+
+    /// A test state whose LIVE dispatch provider is a remote provider built
+    /// for `cfg` and following `endpoint`.
+    async fn state_with_remote(
+        cfg: AppConfig,
+        endpoint: Option<RemoteEndpoint>,
+    ) -> (AppState, tempfile::TempDir) {
+        let (mut state, _) = build_test_state_with_recording(cfg.clone(), "synthetic").await;
+        let data = tempfile::tempdir().expect("tempdir");
+        state.data_dir = data.path().to_owned();
+        let handles = crate::state::init_stt_providers_with_config(data.path(), &cfg, endpoint);
+        let mutation =
+            std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+        crate::commands::providers::publish_stt_locked(&state, handles, &mutation).await;
+        drop(mutation);
+        (state, data)
+    }
+
+    /// This machine's own upstream, as Office Sharing routes to it.
+    fn local_upstream(server: &MockServer) -> RemoteEndpoint {
+        RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: server.address().port(),
+            bearer: None,
+        }
+    }
+
+    /// A test state whose LIVE dispatch provider is a remote provider built
+    /// for a wiremock "office server" — `paired` makes that server the
+    /// pairing's own endpoint (authenticating with `bearer`); `engine` is the
+    /// preference it was built with.
+    async fn rig_with(paired: bool, engine: Option<LocalSttEngine>, bearer: Option<&str>) -> Rig {
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        let cfg = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: port,
+            stt_remote_engine: engine,
+            ..Default::default()
+        };
+        let endpoint = paired.then(|| RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port,
+            bearer: bearer.map(str::to_owned),
+        });
+        let (state, data) = state_with_remote(cfg, endpoint).await;
+        Rig {
+            state,
+            server,
+            _data: data,
+        }
+    }
+
+    async fn rig(paired: bool, engine: Option<LocalSttEngine>) -> Rig {
+        rig_with(paired, engine, None).await
+    }
+
+    /// What the settings on disk say.
+    fn saved(rig: &Rig, engine: Option<LocalSttEngine>) -> AppConfig {
+        saved_for(&rig.server, engine)
+    }
+
+    /// Settings that transcribe remotely on `server`, asking for `engine`.
+    fn saved_for(server: &MockServer, engine: Option<LocalSttEngine>) -> AppConfig {
+        AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: server.address().port(),
+            stt_remote_engine: engine,
+            ..Default::default()
+        }
+    }
+
+    fn ok() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "ok", "segments": []}))
+    }
+
+    /// What an office proxy does with an engine selection: a request naming
+    /// `accepted` is served; any other selection is refused.
+    async fn serve_only(server: &MockServer, accepted: Option<LocalSttEngine>) {
+        if let Some(engine) = accepted {
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .and(header("x-ferriscribe-stt-engine", engine.as_str()))
+                .respond_with(ok())
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header_exists("x-ferriscribe-stt-engine"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(server)
+            .await;
+        if accepted.is_none() {
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .respond_with(ok())
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// `GET /v1/stt/capabilities` on the mock server: the server's own
+    /// engine, or a failure status.
+    async fn advertise(server: &MockServer, reply: Result<&str, u16>) {
+        let response = match reply {
+            Ok(engine) => ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"active_engine": engine, "engines": []})),
+            Err(status) => ResponseTemplate::new(status),
+        };
+        Mock::given(method("GET"))
+            .and(path("/v1/stt/capabilities"))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// Nothing may even ask this server which engine it runs.
+    async fn forbid_discovery(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/v1/stt/capabilities"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
+    fn audio() -> AudioData {
+        AudioData {
+            samples: vec![0.0; 16_000],
+            sample_rate: 16_000,
+            channels: 1,
+        }
+    }
+
+    async fn uploads(server: &MockServer) -> Vec<Request> {
+        server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .into_iter()
+            .filter(|request| request.method == "POST")
+            .collect()
+    }
+
+    /// The engine selection one upload actually carried on the wire.
+    fn engine_header(request: &Request) -> Option<String> {
+        request
+            .headers
+            .get("x-ferriscribe-stt-engine")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    /// Check, then upload through the checked providers.
+    async fn checked_upload(
+        state: &AppState,
+        dispatch: &mut Dispatch,
+        config: &AppConfig,
+        language: Option<&str>,
+    ) -> AppResult<Transcript> {
+        transcription_preflight(state, dispatch, config, language).await?;
+        let stt_config = SttConfig {
+            language: language.map(str::to_owned),
+            ..SttConfig::default()
+        };
+        dispatch
+            .stt
+            .as_ref()
+            .expect("a dispatch provider")
+            .transcribe(audio(), stt_config, CancellationToken::new())
+            .await
+    }
+
+    const ACTIONABLE: &str = "Choose a supported explicit transcription language";
+
+    /// Settings are saved before the providers are rebuilt. Until the rebuild
+    /// lands the LIVE provider is still the one built before the save — and
+    /// it is the one that uploads. The check must follow it in both
+    /// directions: no Hindi to a provider still pinned to Cohere, and no
+    /// false refusal from a provider already on Whisper.
+    #[tokio::test]
+    async fn the_check_follows_the_provider_that_uploads_not_the_saved_settings() {
+        for (live, on_disk, refused) in [
+            (LocalSttEngine::Cohere, LocalSttEngine::Whisper, true),
+            (LocalSttEngine::Whisper, LocalSttEngine::Cohere, false),
+        ] {
+            let rig = rig(true, Some(live)).await;
+            serve_only(&rig.server, Some(live)).await;
+            forbid_discovery(&rig.server).await;
+            let mut dispatch = capture_dispatch(&rig.state).await;
+
+            let outcome = checked_upload(
+                &rig.state,
+                &mut dispatch,
+                &saved(&rig, Some(on_disk)),
+                Some("hi-IN"),
+            )
+            .await;
+
+            assert_eq!(
+                outcome.is_err(),
+                refused,
+                "live {live:?}, saved {on_disk:?}: {:?}",
+                outcome.as_ref().err()
+            );
+            let posts = uploads(&rig.server).await;
+            if refused {
+                let err = outcome.unwrap_err().to_string();
+                assert!(err.contains(ACTIONABLE), "the refusal is actionable: {err}");
+                assert!(posts.is_empty(), "refused before anything was uploaded");
+                continue;
+            }
+            // Allowed — and the upload names the LIVE provider's engine.
+            assert_eq!(posts.len(), 1, "one upload");
+            assert_eq!(
+                engine_header(&posts[0]).as_deref(),
+                Some(live.as_str()),
+                "the REAL outgoing engine header is the live provider's"
+            );
+        }
+    }
+
+    /// The shape of a failed rebuild: the snapshot built from the saved
+    /// settings never published, so the live provider is still the old one.
+    #[tokio::test]
+    async fn a_rebuild_that_did_not_land_cannot_make_the_check_vouch_for_another_engine() {
+        use crate::commands::providers::{capture_provider_snapshot, publish_stt_snapshot};
+        use crate::commands::sharing::test_app_data_guard;
+        use medical_db::settings::SettingsRepo;
+        let _serial = test_app_data_guard().await;
+        let rig = rig(true, Some(LocalSttEngine::Cohere)).await;
+        serve_only(&rig.server, Some(LocalSttEngine::Cohere)).await;
+
+        // Whisper is saved, and a rebuild is started from the saved settings…
+        let on_disk = saved(&rig, Some(LocalSttEngine::Whisper));
+        {
+            let conn = rig.state.db.conn().expect("conn");
+            SettingsRepo::save_config(&conn, &on_disk).expect("save");
+        }
+        let stale = capture_provider_snapshot(&rig.state)
+            .await
+            .expect("snapshot");
+        // …but a newer action supersedes it before it publishes.
+        rig.state
+            .stt_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !publish_stt_snapshot(&rig.state, stale).await,
+            "the rebuild does not land"
+        );
+        assert_eq!(
+            rig.state
+                .remote_stt_provider
+                .read()
+                .await
+                .as_ref()
+                .expect("remote handle")
+                .dispatch_target()
+                .await
+                .engine,
+            Some(LocalSttEngine::Cohere),
+            "the live provider is still the one built before the save"
+        );
+
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        let err = checked_upload(&rig.state, &mut dispatch, &on_disk, Some("hi-IN"))
+            .await
+            .expect_err("the upload would go to the live Cohere provider, whatever is saved");
+
+        assert!(err.to_string().contains(ACTIONABLE), "{err}");
+        assert!(uploads(&rig.server).await.is_empty());
+    }
+
+    /// Following the paired server, the engine is whatever the server runs
+    /// itself — and it can change between a check and an upload. The upload
+    /// is therefore bound to the engine the check resolved: it NAMES it on
+    /// the wire, so the server routes to what was checked or refuses outright.
+    #[tokio::test]
+    async fn a_followed_server_engine_resolved_by_the_check_is_what_the_upload_asks_for() {
+        let rig = rig(true, None).await;
+        advertise(&rig.server, Ok("whisper")).await;
+        // A headerless upload would be refused here: only one that names
+        // Whisper is served.
+        serve_only(&rig.server, Some(LocalSttEngine::Whisper)).await;
+
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        checked_upload(
+            &rig.state,
+            &mut dispatch,
+            &AppConfig::default(),
+            Some("hi-IN"),
+        )
+        .await
+        .expect("the server's engine is Whisper");
+
+        let posts = uploads(&rig.server).await;
+        assert_eq!(posts.len(), 1, "one upload");
+        assert_eq!(
+            engine_header(&posts[0]).as_deref(),
+            Some("whisper"),
+            "the upload is pinned to the engine the check resolved"
+        );
+    }
+
+    /// The pin is for the request whose check resolved it. A later request,
+    /// in a supported language, is not pinned — nothing was resolved for it,
+    /// and the earlier pin does not leak into it.
+    #[tokio::test]
+    async fn a_pin_only_ever_applies_to_the_upload_whose_check_resolved_it() {
+        let rig = rig(true, None).await;
+        advertise(&rig.server, Ok("whisper")).await;
+        // Hindi: the check resolves the server's engine, and the upload is
+        // pinned to it — only a request naming Whisper is served.
+        serve_only(&rig.server, Some(LocalSttEngine::Whisper)).await;
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        checked_upload(
+            &rig.state,
+            &mut dispatch,
+            &AppConfig::default(),
+            Some("hi-IN"),
+        )
+        .await
+        .expect("Hindi, on the server's Whisper");
+        assert_eq!(
+            engine_header(uploads(&rig.server).await.first().unwrap()).as_deref(),
+            Some("whisper"),
+            "the request whose check resolved the engine is pinned to it"
+        );
+
+        // A LATER request, on a fresh capture, in a supported language: no
+        // discovery, and no pin — it would be served even headerless.
+        rig.server.reset().await;
+        advertise(&rig.server, Ok("whisper")).await;
+        serve_only(&rig.server, None).await;
+        forbid_discovery(&rig.server).await;
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        checked_upload(
+            &rig.state,
+            &mut dispatch,
+            &AppConfig::default(),
+            Some("en-US"),
+        )
+        .await
+        .expect("nothing to check");
+        let posts = uploads(&rig.server).await;
+        assert_eq!(posts.len(), 1, "a fresh capture starts the count over");
+        assert_eq!(
+            engine_header(&posts[0]),
+            None,
+            "the earlier pin does not leak into a later request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_followed_cohere_server_is_refused_before_any_upload() {
+        let rig = rig(true, None).await;
+        advertise(&rig.server, Ok("cohere")).await;
+        serve_only(&rig.server, None).await;
+
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        let err = checked_upload(
+            &rig.state,
+            &mut dispatch,
+            &AppConfig::default(),
+            Some("hi-IN"),
+        )
+        .await
+        .expect_err("Hindi cannot be transcribed by the server's Cohere");
+
+        assert!(err.to_string().contains(ACTIONABLE), "{err}");
+        assert!(uploads(&rig.server).await.is_empty());
+    }
+
+    /// A paired engine that cannot be established is never treated as "no
+    /// Cohere evidence": the upload is refused, explicitly, with the reason.
+    #[tokio::test]
+    async fn an_unresolved_paired_engine_is_refused_explicitly() {
+        for (reply, reason) in [
+            (Err(503), "could not confirm"),
+            (Ok("some-other-engine"), "does not know"),
+        ] {
+            let rig = rig(true, None).await;
+            advertise(&rig.server, reply).await;
+            serve_only(&rig.server, None).await;
+
+            let mut dispatch = capture_dispatch(&rig.state).await;
+            let err = checked_upload(
+                &rig.state,
+                &mut dispatch,
+                &AppConfig::default(),
+                Some("hi-IN"),
+            )
+            .await
+            .expect_err("an unresolved engine must not pass silently");
+
+            assert!(err.to_string().contains(reason), "{reply:?}: {err}");
+            assert!(uploads(&rig.server).await.is_empty());
+        }
+    }
+
+    /// A language Cohere can transcribe needs no answer from the server: no
+    /// discovery round trip.
+    #[tokio::test]
+    async fn a_supported_language_asks_the_server_nothing() {
+        let rig = rig(true, None).await;
+        forbid_discovery(&rig.server).await;
+        serve_only(&rig.server, None).await;
+
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        checked_upload(
+            &rig.state,
+            &mut dispatch,
+            &AppConfig::default(),
+            Some("fr-CA"),
+        )
+        .await
+        .expect("nothing to check");
+
+        assert_eq!(uploads(&rig.server).await.len(), 1);
+    }
+
+    /// A preference chosen for the paired server is no evidence about a
+    /// server the user typed in: that server is asked nothing and assumed to
+    /// be nothing — Hindi and Auto-detect are allowed again.
+    #[tokio::test]
+    async fn a_custom_server_is_never_assumed_to_be_cohere_however_the_preference_reads() {
+        let rig = rig(false, Some(LocalSttEngine::Cohere)).await;
+        forbid_discovery(&rig.server).await;
+        serve_only(&rig.server, None).await;
+        let dispatch = capture_dispatch(&rig.state).await;
+        let target = dispatch.remote.expect("remote handle").target();
+        assert_eq!(
+            target.engine, None,
+            "the retained preference is not the custom server's to honour"
+        );
+        assert!(target.endpoint.is_none(), "and it is not a paired one");
+
+        let auto_detect = AppConfig {
+            language: String::new(),
+            ..AppConfig::default()
+        };
+        for (config, language) in [(AppConfig::default(), Some("hi-IN")), (auto_detect, None)] {
+            let mut dispatch = capture_dispatch(&rig.state).await;
+            checked_upload(&rig.state, &mut dispatch, &config, language)
+                .await
+                .expect("the guard never blocks a custom server");
+        }
+        let posts = uploads(&rig.server).await;
+        assert_eq!(posts.len(), 2, "both uploads went out");
+        assert!(
+            posts.iter().all(|post| engine_header(post).is_none()),
+            "and neither carried a stale engine"
+        );
+    }
+
+    /// A per-call language override is the language the run uses.
+    #[tokio::test]
+    async fn a_per_call_language_override_decides_and_the_upload_follows_it() {
+        let rig = rig(true, Some(LocalSttEngine::Cohere)).await;
+        forbid_discovery(&rig.server).await;
+        serve_only(&rig.server, Some(LocalSttEngine::Cohere)).await;
+
+        // The app is set to Hindi, this run says French: allowed, and the
+        // upload names the live provider's Cohere.
+        let hindi_app = AppConfig {
+            language: "hi-IN".into(),
+            ..AppConfig::default()
+        };
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        checked_upload(&rig.state, &mut dispatch, &hindi_app, Some("fr-CA"))
+            .await
+            .expect("the override is honoured");
+        assert_eq!(
+            engine_header(&uploads(&rig.server).await[0]).as_deref(),
+            Some("cohere")
+        );
+
+        // The other way round: English app, Hindi run.
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        assert!(
+            checked_upload(&rig.state, &mut dispatch, &AppConfig::default(), Some("hi"))
+                .await
+                .is_err()
+        );
+    }
+
+    /// Local recognition has no remote engine to reason about.
+    #[tokio::test]
+    async fn local_recognition_is_never_asked_anything() {
+        let (state, _) = build_test_state_with_recording(AppConfig::default(), "synthetic").await;
+        let mut dispatch = capture_dispatch(&state).await;
+        assert!(dispatch.remote.is_none());
+        language_guard(
+            &mut dispatch,
+            &AppConfig {
+                language: "hi-IN".into(),
+                ..AppConfig::default()
+            },
+            None,
+        )
+        .await
+        .expect("nothing to check for a local provider");
+    }
+
+    /// A dispatch is checked against ONE server and uploads to that same
+    /// one — destination, credential and engine — even when the provider it
+    /// was captured from is rewired while the audio is prepared (Office
+    /// Sharing starting or stopping on this machine).
+    #[tokio::test]
+    async fn a_checked_dispatch_uploads_to_the_server_it_was_checked_against() {
+        let rig = rig_with(true, None, Some("pairing-token")).await;
+        advertise(&rig.server, Ok("whisper")).await;
+        // The checked server: exactly the request the check approved is
+        // served — Whisper named, the pairing's bearer presented.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("x-ferriscribe-stt-engine", "whisper"))
+            .and(header("authorization", "Bearer pairing-token"))
+            .respond_with(ok())
+            .expect(1)
+            .mount(&rig.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&rig.server)
+            .await;
+        // The local upstream serves anything: an upload that followed the
+        // rewiring would succeed silently, so its count is what is asserted.
+        let local = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ok())
+            .expect(0)
+            .mount(&local)
+            .await;
+
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        language_guard(&mut dispatch, &AppConfig::default(), Some("hi-IN"))
+            .await
+            .expect("the check resolves Whisper on the paired server");
+
+        // Office Sharing starts on this machine while the audio is prepared:
+        // the LIVE provider is pointed at the local upstream.
+        point_remote_stt_at_local_upstream(
+            &rig.state,
+            local.address().port(),
+            LocalSttEngine::Whisper,
+            false,
+        )
+        .await
+        .expect("rewire");
+
+        dispatch
+            .stt
+            .as_ref()
+            .expect("a dispatch provider")
+            .transcribe(
+                audio(),
+                SttConfig {
+                    language: Some("hi-IN".into()),
+                    ..SttConfig::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("the checked upload");
+
+        let posts = uploads(&rig.server).await;
+        assert_eq!(
+            posts.len(),
+            1,
+            "one upload — to the server that was checked"
+        );
+        assert_eq!(engine_header(&posts[0]).as_deref(), Some("whisper"));
+        assert_eq!(
+            posts[0]
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer pairing-token"),
+            "with the credential the check approved"
+        );
+        local.verify().await;
+    }
+
+    /// Nothing was resolved for this dispatch — a supported language on a
+    /// custom server — so no pin replaced what was captured. What was
+    /// captured is the BOUND routing: rewiring the live provider afterwards
+    /// (Office Sharing starting here) moves the provider, not this upload.
+    #[tokio::test]
+    async fn an_unpinned_dispatch_uploads_to_the_server_it_was_captured_against() {
+        // A server the user typed in.
+        let rig = rig(false, None).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ok())
+            .expect(1)
+            .mount(&rig.server)
+            .await;
+        let local = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ok())
+            .expect(0)
+            .mount(&local)
+            .await;
+
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        transcription_preflight(
+            &rig.state,
+            &mut dispatch,
+            &AppConfig::default(),
+            Some("en-US"),
+        )
+        .await
+        .expect("nothing to check for a supported language");
+        assert!(
+            uploads(&rig.server).await.is_empty(),
+            "the check uploads nothing"
+        );
+
+        point_remote_stt_at_local_upstream(
+            &rig.state,
+            local.address().port(),
+            LocalSttEngine::Whisper,
+            false,
+        )
+        .await
+        .expect("rewire");
+
+        dispatch
+            .stt
+            .as_ref()
+            .expect("a dispatch provider")
+            .transcribe(
+                audio(),
+                SttConfig {
+                    language: Some("en-US".into()),
+                    ..SttConfig::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("the upload");
+
+        assert_eq!(
+            uploads(&rig.server).await.len(),
+            1,
+            "one upload — to the server the dispatch was captured against"
+        );
+        local.verify().await;
+    }
+
+    /// Starting Office Sharing on a machine that is ALSO paired elsewhere
+    /// rewires the provider to this machine's own upstream. The engine it
+    /// was built to ask the paired server for is not that server's to answer
+    /// for: the check must follow the routing to the engine that serves NOW.
+    /// Here that is Whisper, so Hindi is allowed.
+    #[tokio::test]
+    async fn starting_office_sharing_moves_the_check_to_this_machines_engine() {
+        // Built for a paired Cohere server.
+        let rig = rig(true, Some(LocalSttEngine::Cohere)).await;
+        let local = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ok())
+            .expect(1)
+            .mount(&local)
+            .await;
+        forbid_discovery(&local).await;
+        forbid_discovery(&rig.server).await;
+
+        // …then Office Sharing starts here, with Whisper as this machine's
+        // own engine.
+        point_remote_stt_at_local_upstream(
+            &rig.state,
+            local.address().port(),
+            LocalSttEngine::Whisper,
+            false,
+        )
+        .await
+        .expect("rewire");
+
+        let mut dispatch = capture_dispatch(&rig.state).await;
+        checked_upload(
+            &rig.state,
+            &mut dispatch,
+            &AppConfig::default(),
+            Some("hi-IN"),
+        )
+        .await
+        .expect("this machine's Whisper transcribes Hindi");
+
+        assert!(
+            uploads(&rig.server).await.is_empty(),
+            "nothing is asked of the server the provider no longer follows"
+        );
+        local.verify().await;
+    }
+
+    /// Office Sharing stops on a machine that is ALSO paired elsewhere while
+    /// a recording is in flight. The stop restores pre-sharing routing onto
+    /// the SAME provider object — which must not turn a custom server into
+    /// the paired one: not for later recordings (a pairing is not authority
+    /// over an endpoint the user typed in), and not for a dispatch already
+    /// checked against the custom server, whose Hindi exemption was about
+    /// THAT server and would upload headerless to a paired Cohere one.
+    #[tokio::test]
+    async fn stopping_office_sharing_never_hands_a_custom_dispatch_to_the_paired_server() {
+        use crate::commands::providers::tests::pair_whisper_to;
+        let _serial = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let custom = MockServer::start().await;
+        let paired = MockServer::start().await;
+        // The paired server runs Cohere and would accept a headerless
+        // upload: exactly what must not arrive.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ok())
+            .expect(0)
+            .mount(&paired)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ok())
+            .expect(1)
+            .mount(&custom)
+            .await;
+        let _paired = pair_whisper_to("127.0.0.1", paired.address().port());
+
+        // This client transcribes on a server it typed in — not the paired one.
+        let (state, _data) = state_with_remote(
+            AppConfig {
+                stt_mode: SttMode::Remote,
+                stt_remote_host: "127.0.0.1".into(),
+                stt_remote_port: custom.address().port(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        let mut dispatch = capture_dispatch(&state).await;
+        language_guard(&mut dispatch, &AppConfig::default(), Some("hi-IN"))
+            .await
+            .expect("a custom server is assumed nothing");
+
+        // Office Sharing stops mid-recording.
+        stop_sharing_inner(&state).await.expect("stop");
+
+        // The dispatch checked against the custom server uploads there.
+        dispatch
+            .stt
+            .as_ref()
+            .expect("a dispatch provider")
+            .transcribe(
+                audio(),
+                SttConfig {
+                    language: Some("hi-IN".into()),
+                    ..SttConfig::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("the checked upload");
+        let posts = uploads(&custom).await;
+        assert_eq!(posts.len(), 1, "one upload — to the custom server");
+        assert!(engine_header(&posts[0]).is_none());
+        paired.verify().await;
+
+        // And later recordings keep the custom server too.
+        let target = state
+            .remote_stt_provider
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .dispatch_target()
+            .await;
+        assert!(target.endpoint.is_none(), "still the user's own server");
+        assert_eq!(target.engine, None);
+    }
+
+    /// The other way round: a pairing this client still transcribes through
+    /// IS restored when Office Sharing stops — together with the engine
+    /// choice saved for it, which only that server answers for.
+    #[tokio::test]
+    async fn stopping_office_sharing_restores_a_pairing_this_client_still_uses() {
+        use crate::commands::providers::tests::pair_whisper_to;
+        let _serial = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let office = MockServer::start().await;
+        // The paired server serves exactly a request naming its Cohere.
+        serve_only(&office, Some(LocalSttEngine::Cohere)).await;
+        forbid_discovery(&office).await;
+        let _paired = pair_whisper_to("127.0.0.1", office.address().port());
+        // This machine's own upstream, once Office Sharing runs here: it is
+        // asked for the HOST's engine, like any routing is.
+        let local = MockServer::start().await;
+        serve_only(&local, Some(LocalSttEngine::Whisper)).await;
+
+        // Paired, with Cohere chosen for the paired server…
+        let (state, _data) = state_with_remote(
+            saved_for(&office, Some(LocalSttEngine::Cohere)),
+            Some(local_upstream(&office)),
+        )
+        .await;
+        // …then Office Sharing runs here, with Whisper as this machine's own
+        // engine, and the provider follows the local upstream.
+        point_remote_stt_at_local_upstream(
+            &state,
+            local.address().port(),
+            LocalSttEngine::Whisper,
+            false,
+        )
+        .await
+        .expect("rewire");
+        let moved = capture_dispatch(&state).await;
+        checked_upload(
+            &state,
+            &mut { moved },
+            &saved_for(&office, Some(LocalSttEngine::Cohere)),
+            Some("en-US"),
+        )
+        .await
+        .expect("while sharing, this machine's own Whisper serves");
+        assert!(uploads(&office).await.is_empty());
+        let here = uploads(&local).await;
+        assert_eq!(here.len(), 1);
+        assert_eq!(
+            engine_header(&here[0]).as_deref(),
+            Some("whisper"),
+            "the local upstream is asked for this machine's own engine"
+        );
+
+        stop_sharing_inner(&state).await.expect("stop");
+
+        let mut dispatch = capture_dispatch(&state).await;
+        checked_upload(
+            &state,
+            &mut dispatch,
+            &saved_for(&office, Some(LocalSttEngine::Cohere)),
+            Some("en-US"),
+        )
+        .await
+        .expect("the paired server is back, with the engine saved for it");
+
+        let posts = uploads(&office).await;
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            engine_header(&posts[0]).as_deref(),
+            Some("cohere"),
+            "the saved choice applies again to the server it was made for"
+        );
+        // …and nothing more goes to the upstream that sharing used.
+        assert_eq!(uploads(&local).await.len(), 1);
+    }
+
+    /// Source pin (`transcribe_recording_inner` needs a Tauri runtime): the
+    /// provider is CAPTURED before the check, and the upload uses that same
+    /// capture — never a provider picked up again afterwards — and all of it
+    /// precedes the Processing write.
+    #[test]
+    fn the_upload_uses_the_provider_the_check_was_about() {
+        let code: String = include_str!("inner.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = code
+            .split("pub async fn transcribe_recording_inner(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("transcribe_recording_inner must exist");
+        let capture = body
+            .find("capture_dispatch(&state).await")
+            .expect("the providers are captured first");
+        let check = body
+            .find("transcription_preflight(&state, &mut dispatch,")
+            .expect("the check runs on that capture");
+        let upload = body
+            .find("dispatch.stt.clone()")
+            .expect("the upload comes from that same capture");
+        let status_write = body
+            .find("RecordingsRepo::set_processing_status(")
+            .expect("the inner function marks the recording Processing");
+        assert!(
+            capture < check && check < status_write && status_write < upload,
+            "capture, check, (status write), upload — in that order"
+        );
+        assert!(
+            !body.contains("state.stt_providers.lock()"),
+            "the upload must not pick the provider up a second time"
+        );
+    }
+}
+
 #[cfg(test)]
 mod preflight_tests {
     use medical_core::error::{AppError, OfflineReason, ServiceKind};

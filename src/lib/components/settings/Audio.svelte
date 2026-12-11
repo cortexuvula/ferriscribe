@@ -6,6 +6,7 @@
   import { reinitProviders } from '../../api/chat';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { cohereSupportsLanguage, type AudioDevice } from '../../types';
+  import { remoteStt } from '../../stores/remoteStt.svelte';
   import TranscriptionLanguage from './sections/TranscriptionLanguage.svelte';
   import Callout from './Callout.svelte';
   import AudioInputSection from './AudioInputSection.svelte';
@@ -42,6 +43,20 @@
     pyannoteModels.length > 0 && pyannoteModels.every((model) => model.downloaded),
   );
   let progressUnlisten: UnlistenFn | null = null;
+
+  /** Whether the engine that will transcribe this room's recordings is
+   *  Cohere: locally, or remotely through the identity the remote section
+   *  publishes — an explicit choice (a Cohere one from the moment it is
+   *  made, before its save lands) or the paired server's own engine, and
+   *  only ever for the server that choice applies to (a saved preference
+   *  says nothing about a server the user typed in). Cohere cannot
+   *  transcribe every language, so the picker applies its rule to THIS, not
+   *  to the raw saved setting. */
+  const cohereTranscribes = $derived(
+    settings.state.stt_mode === 'local'
+      ? settings.state.local_stt_engine === 'cohere'
+      : remoteStt.effectiveEngine === 'cohere',
+  );
 
   async function handleSttModeChange() {
     try { await settings.updateField('stt_mode', sttMode); }
@@ -236,7 +251,7 @@
 
   <AudioInputSection {audioDevices} {devicesLoading} />
   {#if devicesError}<Callout kind="danger">{devicesError}</Callout>{/if}
-  <TranscriptionLanguage />
+  <TranscriptionLanguage remoteCohere={settings.state.stt_mode === 'remote' && cohereTranscribes} />
 
   <fieldset class="form-group radio-fieldset">
     <legend class="form-label">Transcription mode</legend>

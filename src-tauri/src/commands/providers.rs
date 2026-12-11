@@ -1,11 +1,15 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::info;
 
 use medical_core::error::{AppError, AppResult, OfflineReason, ServiceKind};
 use medical_core::preflight::classify_reqwest_error;
+use medical_core::traits::SttProvider;
+use medical_core::types::settings::LocalSttEngine;
 
 use crate::state::{self, AppState};
+use medical_stt_providers::remote_provider::BoundRemote;
 
 /// Validate that `host` is a local/LAN endpoint per the endpoint policy,
 /// unless the user has opted into public endpoints via `allow_public_endpoint`.
@@ -521,11 +525,156 @@ pub(crate) async fn preflight_for_command(
     medical_core::preflight::preflight_with_bearer(kind, config, bearer.as_deref()).await
 }
 
+/// The providers that will upload one recording — captured ONCE, before any
+/// check, and used for the upload itself.
+///
+/// Saving settings and rebuilding the providers are two steps. Between them
+/// — or when the rebuild fails — saved configuration and the live provider
+/// disagree about the engine. A check about saved configuration would then
+/// not describe the engine that receives the audio, so every pre-upload
+/// check here is about THIS, and the upload goes through it too.
+///
+/// The remote half is BOUND: a copy of the provider's routing — destination,
+/// credential and engine — that the provider's own rewiring (Office Sharing
+/// starting or stopping on this machine) cannot reach. A check made about it
+/// stays true of the upload made through it.
+pub(crate) struct Dispatch {
+    /// The provider every request for this recording goes through. For a
+    /// remote dispatch this is the bound routing, never the live provider.
+    pub stt: Option<Arc<dyn SttProvider + Send + Sync>>,
+    /// The same provider, typed and bound to the routing it was captured
+    /// with. `Some` only when the dispatch provider IS the remote one.
+    pub remote: Option<BoundRemote>,
+}
+
+/// Capture the providers that will upload. Both slots are read under the
+/// dispatch lock — which publication takes first — so the pair comes from a
+/// single publication, and the remote routing is bound before the lock is
+/// released.
+pub(crate) async fn capture_dispatch(state: &AppState) -> Dispatch {
+    let dispatch = state.stt_providers.lock().await;
+    let remote = state
+        .remote_stt_provider
+        .read()
+        .await
+        .clone()
+        .filter(|remote| {
+            dispatch.as_ref().is_some_and(|stt| {
+                Arc::ptr_eq(stt, &(remote.clone() as Arc<dyn SttProvider + Send + Sync>))
+            })
+        });
+    let Some(provider) = remote else {
+        return Dispatch {
+            stt: dispatch.clone(),
+            remote: None,
+        };
+    };
+    let bound = provider.bound().await;
+    Dispatch {
+        stt: Some(Arc::new(bound.clone()) as Arc<dyn SttProvider + Send + Sync>),
+        remote: Some(bound),
+    }
+}
+
+const COHERE_LANGUAGE_ERROR: &str = "Cohere cannot transcribe this language. \
+     Choose a supported explicit transcription language under \
+     Settings \u{2192} Audio (Auto-detect and Hindi are not \
+     available), or switch the remote engine.";
+
+const COHERE_LANGUAGE_UNRESOLVED: &str = "Cohere cannot transcribe this language, and FerriScribe \
+     could not confirm which engine the office server uses ({why}). Choose \
+     the engine explicitly under Settings \u{2192} Audio, or try again.";
+
+/// Whether the language this run uses — a per-call override, else the app's
+/// transcription language — is one Cohere cannot transcribe. Auto-detect (no
+/// language at all) counts as refused.
+fn cohere_refuses_language(app_language: &str, language: Option<&str>) -> bool {
+    use medical_core::types::settings::cohere_supports_language;
+    let effective = language
+        .map(str::to_owned)
+        .or_else(|| Some(app_language.to_owned()))
+        .filter(|language| !language.is_empty());
+    !effective.is_some_and(|language| cohere_supports_language(&language))
+}
+
+/// The engine one upload must ask for, decided on the provider that will
+/// send it: `Ok(None)` leaves the choice to the provider, `Ok(Some(engine))`
+/// binds this upload to `engine`, `Err` refuses the upload.
+async fn plan_upload(
+    remote: &BoundRemote,
+    config: &medical_core::types::settings::AppConfig,
+    language: Option<&str>,
+) -> AppResult<Option<LocalSttEngine>> {
+    // A language Cohere can transcribe needs no answer from anyone.
+    if !cohere_refuses_language(&config.language, language) {
+        return Ok(None);
+    }
+    let target = remote.target();
+    match target.engine {
+        // This request would be routed to Cohere.
+        Some(LocalSttEngine::Cohere) => Err(AppError::stt_provider(COHERE_LANGUAGE_ERROR)),
+        // This request already names Whisper.
+        Some(LocalSttEngine::Whisper) => Ok(None),
+        // Headerless: it gets whatever the server runs itself.
+        None => {
+            // A custom server's engine is unknown, and is not assumed.
+            let Some(endpoint) = target.endpoint else {
+                return Ok(None);
+            };
+            // Following the PAIRED server: establish which engine that is
+            // BEFORE a language Cohere refuses is uploaded, and bind this
+            // upload to the answer — the check and the upload must not be two
+            // separate observations of a server that can change in between.
+            let unresolved = |why: String| {
+                AppError::stt_provider(COHERE_LANGUAGE_UNRESOLVED.replace("{why}", &why))
+            };
+            let engine = match crate::commands::sharing::fetch_remote_stt_capabilities(
+                &endpoint,
+                config.allow_public_endpoint,
+            )
+            .await
+            {
+                Ok(answer) if answer.active_engine == LocalSttEngine::Whisper.as_str() => {
+                    LocalSttEngine::Whisper
+                }
+                Ok(answer) if answer.active_engine == LocalSttEngine::Cohere.as_str() => {
+                    return Err(AppError::stt_provider(COHERE_LANGUAGE_ERROR));
+                }
+                Ok(answer) => {
+                    return Err(unresolved(format!(
+                        "it reported an engine FerriScribe does not know ({})",
+                        answer.active_engine
+                    )));
+                }
+                Err(e) => return Err(unresolved(e.to_string())),
+            };
+            Ok(Some(engine))
+        }
+    }
+}
+
+/// Apply the engine/language rule to the providers that will upload. A
+/// refusal happens before anything is sent; a resolved engine binds the
+/// upload to it.
+pub(crate) async fn language_guard(
+    dispatch: &mut Dispatch,
+    config: &medical_core::types::settings::AppConfig,
+    language: Option<&str>,
+) -> AppResult<()> {
+    let Some(remote) = dispatch.remote.clone() else {
+        return Ok(());
+    };
+    if let Some(engine) = plan_upload(&remote, config, language).await? {
+        dispatch.stt = Some(remote.pinned(engine));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use medical_core::error::AppError;
@@ -618,6 +767,216 @@ mod tests {
         super::preflight_for_command(&state, CommandKind::Transcribe, &config)
             .await
             .unwrap();
+    }
+
+    /// A pairing fixture for this test process, removed again when dropped —
+    /// on a failed assertion too, so no later test inherits a pairing.
+    pub(crate) struct PairedFixture(std::path::PathBuf);
+
+    impl Drop for PairedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Pair this test process to `whisper_port` on `host`: the fixture the
+    /// provider rebuild reads to decide which server is "the paired one".
+    /// Callers hold `sharing::test_app_data_guard()` for as long as they
+    /// keep the returned fixture.
+    pub(crate) fn pair_whisper_to(host: &str, whisper_port: u16) -> PairedFixture {
+        let paired = crate::commands::sharing::PairedConnection {
+            lan: Some(host.into()),
+            tailscale: None,
+            label: "fixture".into(),
+            ports: medical_sharing::qr::PairPorts {
+                pairing: 18081,
+                whisper: whisper_port,
+                ollama: 18083,
+                lmstudio: None,
+                omlx: None,
+                vocab: None,
+            },
+        };
+        let path = crate::commands::sharing::test_app_data_dir()
+            .unwrap()
+            .join("sharing-paired.json");
+        std::fs::write(&path, serde_json::to_vec(&paired).unwrap()).unwrap();
+        PairedFixture(path)
+    }
+
+    /// The remote provider `reinit_from_snapshot` publishes for `config`,
+    /// built exactly as `reinit_providers` builds it — plus the scratch data
+    /// directory, which the caller keeps alive for as long as it uses the
+    /// provider.
+    async fn rebuilt_remote_provider(
+        config: medical_core::types::settings::AppConfig,
+    ) -> (
+        std::sync::Arc<medical_stt_providers::remote_provider::RemoteSttProvider>,
+        tempfile::TempDir,
+    ) {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+        let (mut state, _) = build_test_state_with_recording(config, "synthetic").await;
+        // A scratch data directory, never this machine's real one.
+        let data = tempfile::tempdir().unwrap();
+        state.data_dir = data.path().to_owned();
+        let snapshot = super::capture_provider_snapshot(&state).await.unwrap();
+        super::reinit_from_snapshot(&state, snapshot).await.unwrap();
+        let provider = state
+            .remote_stt_provider
+            .read()
+            .await
+            .clone()
+            .expect("remote provider rebuilt");
+        (provider, data)
+    }
+
+    /// One second of silence, as a recording's upload would carry it.
+    fn silence() -> (
+        medical_core::types::stt::AudioData,
+        medical_core::types::stt::SttConfig,
+    ) {
+        (
+            medical_core::types::stt::AudioData {
+                samples: vec![0.0; 16_000],
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            medical_core::types::stt::SttConfig::default(),
+        )
+    }
+
+    /// SC-5 (backend half): switching the remote engine is an ordinary
+    /// settings save followed by `reinit_providers` — the newly saved
+    /// `stt_remote_engine` must reach the provider that path builds, on the
+    /// wire, for the PAIRED server it was chosen for.
+    #[tokio::test]
+    async fn reinit_applies_the_saved_remote_engine_to_the_provider() {
+        use crate::commands::sharing;
+        use medical_core::traits::SttProvider;
+        use medical_core::types::settings::{AppConfig, LocalSttEngine, SttMode};
+        use tokio_util::sync::CancellationToken;
+        let _serial = sharing::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let office = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("x-ferriscribe-stt-engine", "cohere"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "ok", "segments": []})),
+            )
+            .expect(1)
+            .mount(&office)
+            .await;
+        // The paired office server IS this mock: an engine choice applies
+        // to that server alone.
+        let _paired = pair_whisper_to("127.0.0.1", office.address().port());
+
+        let (provider, _data_dir) = rebuilt_remote_provider(AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: office.address().port(),
+            stt_remote_engine: Some(LocalSttEngine::Cohere),
+            ..Default::default()
+        })
+        .await;
+
+        let (audio, stt_config) = silence();
+        provider
+            .transcribe(audio, stt_config, CancellationToken::new())
+            .await
+            .expect("transcribe with the saved engine");
+        office.verify().await;
+    }
+
+    /// W1.a (backend half, through the real rebuild): a Cohere choice made
+    /// for the paired server is RETAINED when transcription is pointed at a
+    /// different server — and must not be sent there. That server's engine
+    /// is unknown; deciding it from the stale choice is exactly the false
+    /// restriction (languages disabled, uploads refused) W1.a names.
+    #[tokio::test]
+    async fn a_retained_engine_choice_is_not_sent_to_a_custom_server() {
+        use crate::commands::sharing;
+        use medical_core::traits::SttProvider;
+        use medical_core::types::settings::{AppConfig, LocalSttEngine, SttMode};
+        use tokio_util::sync::CancellationToken;
+        let _serial = sharing::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let office = MockServer::start().await;
+        let custom = MockServer::start().await;
+        // Mounted FIRST, so an upload that still names Cohere is answered
+        // here — and fails the test.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("x-ferriscribe-stt-engine", "cohere"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&custom)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "ok", "segments": []})),
+            )
+            .expect(1)
+            .mount(&custom)
+            .await;
+        // Paired to one office server with Cohere chosen; transcription is
+        // then pointed at ANOTHER server, which keeps the saved choice.
+        let _paired = pair_whisper_to("127.0.0.1", office.address().port());
+
+        let (provider, _data_dir) = rebuilt_remote_provider(AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: custom.address().port(),
+            stt_remote_engine: Some(LocalSttEngine::Cohere),
+            ..Default::default()
+        })
+        .await;
+
+        let (audio, stt_config) = silence();
+        provider
+            .transcribe(audio, stt_config, CancellationToken::new())
+            .await
+            .expect("the custom server transcribes without the stale choice");
+        custom.verify().await;
+    }
+
+    /// A provider snapshot captured BEFORE an engine-only save is pinned to
+    /// the previous engine, so the save must retire it: it may no longer
+    /// publish over the engine the user just chose.
+    #[tokio::test]
+    async fn an_engine_only_save_retires_snapshots_captured_before_it() {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+        use crate::commands::{settings::save_settings_config, sharing};
+        use medical_core::types::settings::{AppConfig, LocalSttEngine, SttMode};
+        let _serial = sharing::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let paired_path = sharing::test_app_data_dir()
+            .unwrap()
+            .join("sharing-paired.json");
+        if paired_path.exists() {
+            std::fs::remove_file(paired_path).unwrap();
+        }
+        let before = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: 18082,
+            stt_remote_engine: Some(LocalSttEngine::Whisper),
+            ..Default::default()
+        };
+        let (state, _) = build_test_state_with_recording(before.clone(), "synthetic").await;
+        let stale = super::capture_provider_snapshot(&state).await.unwrap();
+
+        let mut after = before.clone();
+        after.stt_remote_engine = Some(LocalSttEngine::Cohere);
+        save_settings_config(&state, &after, None).await.unwrap();
+
+        assert!(
+            !super::publish_stt_snapshot(&state, stale).await,
+            "a snapshot captured before the save must no longer publish"
+        );
     }
 
     #[tokio::test]

@@ -609,6 +609,58 @@ impl CaptureStopResult {
     }
 }
 
+/// What the STT step of a capture stop produced: the utterance's text, or a
+/// refusal the user can act on — carried as a note, not an error.
+#[derive(Debug, PartialEq, Eq)]
+enum Utterance {
+    Transcript(String),
+    Refused(String),
+}
+
+/// The STT step of a capture stop. It goes to the same provider a
+/// recording's transcription goes to, so it gets the same pre-upload rule:
+/// the engine/language check runs on the provider that will ACTUALLY upload,
+/// with THIS session's language, and the upload then goes through that same
+/// provider.
+async fn transcribe_utterance(
+    state: &AppState,
+    speaker_language: &str,
+    audio: medical_core::types::stt::AudioData,
+) -> AppResult<Utterance> {
+    use crate::commands::providers::{capture_dispatch, language_guard};
+
+    let config = load_app_config(&state.db, "translation capture stop").await?;
+    let mut dispatch = capture_dispatch(state).await;
+    if let Err(AppError::SttProvider { message, .. }) =
+        language_guard(&mut dispatch, &config, Some(speaker_language)).await
+    {
+        return Ok(Utterance::Refused(message));
+    }
+    let stt_config = SttConfig {
+        language: Some(speaker_language.to_owned()),
+        // INVARIANT (speaker-labelling B7): the translation feature is keyed
+        // by Provider/Patient session speakers, NOT by diarization output.
+        // Diarization "Speaker N" labels must never flow into this store —
+        // an unverified-attribution label must not be conflated with the
+        // known conversation roles. Hard-coded false; do NOT wire this to
+        // AppConfig.diarize. See docs/design/speaker-labelling.md.
+        diarize: false,
+        ..SttConfig::default()
+    };
+    let transcript = dispatch
+        .stt
+        .as_ref()
+        .ok_or_else(|| {
+            AppError::stt_provider(
+                "No STT provider configured. Download a Whisper model in Settings → Audio / STT."
+                    .to_string(),
+            )
+        })?
+        .transcribe(audio, stt_config, CancellationToken::default())
+        .await?;
+    Ok(Utterance::Transcript(transcript.text.trim().to_string()))
+}
+
 /// Stop the in-flight capture, transcribe it, translate it, and return the
 /// recorded entry. The temp WAV is deleted as soon as its samples are read.
 #[tauri::command]
@@ -712,30 +764,13 @@ pub async fn translation_capture_stop(
 
     // ── transcribe ──
     let _ = app.emit("translation-progress", "transcribing");
-    let stt: Arc<dyn medical_core::traits::SttProvider + Send + Sync> = {
-        let guard = state.stt_providers.lock().await;
-        guard.as_ref().cloned().ok_or_else(|| {
-            AppError::stt_provider(
-                "No STT provider configured. Download a Whisper model in Settings → Audio / STT."
-                    .to_string(),
-            )
-        })?
+    let original = match transcribe_utterance(&state, &speaker_language, audio).await? {
+        Utterance::Transcript(text) => text,
+        Utterance::Refused(note) => {
+            info!("Utterance refused before upload");
+            return Ok(CaptureStopResult::note(&note));
+        }
     };
-    let config = SttConfig {
-        language: Some(speaker_language),
-        // INVARIANT (speaker-labelling B7): the translation feature is keyed
-        // by Provider/Patient session speakers, NOT by diarization output.
-        // Diarization "Speaker N" labels must never flow into this store —
-        // an unverified-attribution label must not be conflated with the
-        // known conversation roles. Hard-coded false; do NOT wire this to
-        // AppConfig.diarize. See docs/design/speaker-labelling.md.
-        diarize: false,
-        ..SttConfig::default()
-    };
-    let transcript = stt
-        .transcribe(audio, config, CancellationToken::default())
-        .await?;
-    let original = transcript.text.trim().to_string();
     info!(transcript_len = original.len(), "Utterance transcribed");
     if original.is_empty() {
         return Ok(CaptureStopResult::note(
@@ -1413,5 +1448,151 @@ mod tests {
             },
             _ => panic!("expected exactly one message"),
         }
+    }
+
+    /// A test state whose LIVE STT provider is a remote one in front of a
+    /// wiremock "office server".
+    async fn state_with_remote_stt(
+        paired: bool,
+        engine: Option<medical_core::types::settings::LocalSttEngine>,
+    ) -> (AppState, wiremock::MockServer, tempfile::TempDir) {
+        use medical_core::types::settings::{AppConfig, SttMode};
+        let server = wiremock::MockServer::start().await;
+        let port = server.address().port();
+        let (mut state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                AppConfig::default(),
+                "synthetic",
+            )
+            .await;
+        let data = tempfile::tempdir().expect("tempdir");
+        state.data_dir = data.path().to_owned();
+        let cfg = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: port,
+            stt_remote_engine: engine,
+            ..Default::default()
+        };
+        let endpoint = paired.then(|| medical_core::types::RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port,
+            bearer: None,
+        });
+        let handles = crate::state::init_stt_providers_with_config(data.path(), &cfg, endpoint);
+        let mutation =
+            std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+        crate::commands::providers::publish_stt_locked(&state, handles, &mutation).await;
+        drop(mutation);
+        (state, server, data)
+    }
+
+    fn speech() -> medical_core::types::stt::AudioData {
+        medical_core::types::stt::AudioData {
+            samples: vec![0.0; 16_000],
+            sample_rate: 16_000,
+            channels: 1,
+        }
+    }
+
+    async fn accept_uploads(server: &wiremock::MockServer) {
+        use wiremock::matchers::{method, path};
+        wiremock::Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "  hola  ", "segments": []})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// The Translate tab takes its own session language straight to the same
+    /// STT provider a recording uses — so it gets the same pre-upload rule,
+    /// with the same actionable refusal, on the provider that will upload.
+    #[tokio::test]
+    async fn translate_capture_refuses_remote_cohere_before_any_upload() {
+        use medical_core::types::settings::LocalSttEngine;
+        let (state, server, _data) =
+            state_with_remote_stt(true, Some(LocalSttEngine::Cohere)).await;
+        accept_uploads(&server).await;
+
+        let outcome = transcribe_utterance(&state, "hi-IN", speech())
+            .await
+            .expect("a refusal is an outcome, not an error");
+
+        let Utterance::Refused(note) = outcome else {
+            panic!("remote Cohere must refuse Hindi: {outcome:?}")
+        };
+        assert!(
+            note.contains("Choose a supported explicit transcription language"),
+            "the refusal is the same actionable one: {note}"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "refused before the audio left this machine"
+        );
+    }
+
+    /// A language Cohere can transcribe goes through, naming the live
+    /// provider's engine on the wire.
+    #[tokio::test]
+    async fn translate_capture_transcribes_a_supported_language_through_the_live_provider() {
+        use medical_core::types::settings::LocalSttEngine;
+        use wiremock::matchers::header;
+        let (state, server, _data) =
+            state_with_remote_stt(true, Some(LocalSttEngine::Cohere)).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/audio/transcriptions"))
+            .and(header(
+                "x-ferriscribe-stt-engine",
+                LocalSttEngine::Cohere.as_str(),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "hello", "segments": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = transcribe_utterance(&state, "en-US", speech())
+            .await
+            .expect("transcribed");
+
+        assert_eq!(outcome, Utterance::Transcript("hello".to_owned()));
+    }
+
+    /// Following a paired server whose own engine is Cohere is refused too:
+    /// the Translate path resolves the engine exactly as a recording does.
+    #[tokio::test]
+    async fn translate_capture_following_a_cohere_server_is_refused() {
+        use wiremock::matchers::{method, path};
+        let (state, server, _data) = state_with_remote_stt(true, None).await;
+        accept_uploads(&server).await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1/stt/capabilities"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"active_engine": "cohere", "engines": []})),
+            )
+            .mount(&server)
+            .await;
+
+        let outcome = transcribe_utterance(&state, "hi-IN", speech())
+            .await
+            .expect("a refusal is an outcome, not an error");
+
+        assert!(matches!(outcome, Utterance::Refused(_)));
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.method == "GET"),
+            "the server was asked its engine, and no audio was uploaded"
+        );
     }
 }

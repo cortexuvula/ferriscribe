@@ -41,4 +41,75 @@ describe('useTestConnection', () => {
     expect(t.status).toBe('idle');
     expect(t.message).toBe('');
   });
+
+  it('a run superseded while in flight cannot publish over the newer result', async () => {
+    const t = useTestConnection();
+    let finishOld!: (message: string) => void;
+    const old = t.run(() => new Promise<string>((resolve) => { finishOld = resolve; }));
+    expect(t.status).toBe('testing');
+
+    // The config changed under the old test: its answer no longer describes
+    // anything, and a newer test is run against the new one.
+    t.reset();
+    await t.run(async () => 'newer result');
+
+    finishOld('older result');
+    await old;
+
+    expect(t.status).toBe('success');
+    expect(t.message).toBe('newer result');
+  });
+
+  it('a superseded FAILURE cannot overwrite a newer success either', async () => {
+    const t = useTestConnection();
+    let failOld!: (reason: Error) => void;
+    const old = t.run(() => new Promise<string>((_resolve, reject) => { failOld = reject; }));
+    t.reset();
+    await t.run(async () => 'newer result');
+
+    failOld(new Error('older failure'));
+    await old;
+
+    expect(t.status).toBe('success');
+    expect(t.message).toBe('newer result');
+  });
+
+  it('reports whether its own result is the one on show', async () => {
+    const t = useTestConnection();
+    expect(await t.run(async () => 'mine')).toBe(true);
+
+    // Reset, then nothing newer: the old run settles into an idle status.
+    let finish!: (message: string) => void;
+    const superseded = t.run(() => new Promise<string>((resolve) => { finish = resolve; }));
+    t.reset();
+    finish('late');
+    expect(await superseded).toBe(false);
+    expect(t.status).toBe('idle');
+    expect(t.message).toBe('');
+  });
+
+  it('a discarded run returning null clears its own testing state without disturbing a newer run', async () => {
+    const t = useTestConnection();
+    // Still the owner when discarded: returns to idle and reports false.
+    expect(await t.run(async () => null)).toBe(false);
+    expect(t.status).toBe('idle');
+    expect(t.message).toBe('');
+
+    // Superseded before returning null: leaves the newer run's testing/result intact.
+    let finishOld!: (value: string | null) => void;
+    const old = t.run(() => new Promise<string | null>((resolve) => { finishOld = resolve; }));
+    t.reset();
+    let finishNew!: (value: string | null) => void;
+    const newer = t.run(() => new Promise<string | null>((resolve) => { finishNew = resolve; }));
+    expect(t.status).toBe('testing');
+
+    finishOld(null);
+    expect(await old).toBe(false);
+    expect(t.status).toBe('testing');
+
+    finishNew('newer connected');
+    expect(await newer).toBe(true);
+    expect(t.status).toBe('success');
+    expect(t.message).toBe('newer connected');
+  });
 });

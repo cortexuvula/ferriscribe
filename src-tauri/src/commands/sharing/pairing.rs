@@ -325,7 +325,7 @@ fn server_defaults_from_enroll_response(v: &serde_json::Value) -> ServerDefaults
 }
 
 /// Phase 2b: persist the non-secret connection metadata next to the config.
-fn persist_connection_metadata(conn: &PairedConnection) -> AppResult<()> {
+pub(super) fn persist_connection_metadata(conn: &PairedConnection) -> AppResult<()> {
     use std::io::Write;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let json = serde_json::to_vec(conn)?;
@@ -427,11 +427,24 @@ async fn switch_stt_to_remote_locked(
             let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
                 .map_err(|e| AppError::Other(e.to_string()))?;
             cfg.migrate();
+            let mut changed = false;
             if cfg.stt_mode != SttMode::Remote {
                 cfg.stt_mode = SttMode::Remote;
+                changed = true;
+                tracing::info!("pair: switched stt_mode to Remote");
+            }
+            if cfg.stt_remote_engine.is_some() {
+                // The engine choice belonged to the previously paired server.
+                // It is cleared HERE, before the provider is built from this
+                // config — the provider pins the engine at build time, so a
+                // later reset would leave it requesting a stale engine.
+                cfg.stt_remote_engine = None;
+                changed = true;
+                tracing::info!("pair: cleared the previous server's remote engine choice");
+            }
+            if changed {
                 medical_db::settings::SettingsRepo::save_config(&conn, &cfg)
                     .map_err(|e| AppError::Other(e.to_string()))?;
-                tracing::info!("pair: switched stt_mode to Remote");
             }
             Ok(cfg)
         },
@@ -1354,6 +1367,9 @@ pub(crate) async fn unpair_inner(state: &AppState) -> AppResult<()> {
                     .map_err(|e| AppError::Other(e.to_string()))?;
                 cfg.migrate();
                 reset_paired_settings(&mut cfg);
+                // No paired server: send no engine header to whatever the
+                // client points at next.
+                cfg.stt_remote_engine = None;
                 medical_db::settings::SettingsRepo::save_config(&conn, &cfg)
                     .map_err(|e| AppError::Other(e.to_string()))?;
                 Ok(cfg)
@@ -3299,6 +3315,135 @@ mod command_tests {
                 if whisper { "local" } else { "cohere-local" }
             );
         }
+    }
+
+    /// The remote engine choice belongs to the server it was made for.
+    /// Pairing (possibly to a different office) and unpairing both reset it,
+    /// so a stale `cohere` preference is never carried to a server that was
+    /// never asked what it has.
+    #[tokio::test]
+    async fn pair_and_unpair_reset_the_remote_engine_choice() {
+        use medical_core::types::settings::LocalSttEngine;
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (_server, srv_port) = office_server(&["Qwen-4B"]).await;
+        let state = client_state(srv_port, "omlx", "default").await;
+        let save_engine = |engine: Option<LocalSttEngine>| {
+            let conn = state.db.conn().unwrap();
+            let mut config = SettingsRepo::load_config(&conn).unwrap();
+            config.stt_remote_engine = engine;
+            SettingsRepo::save_config(&conn, &config).unwrap();
+        };
+
+        save_engine(Some(LocalSttEngine::Cohere));
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-6".into(),
+        )
+        .await
+        .expect("pair succeeds");
+        assert_eq!(
+            load_cfg(&state).await.stt_remote_engine,
+            None,
+            "a fresh pairing follows the newly paired server's own engine"
+        );
+
+        save_engine(Some(LocalSttEngine::Cohere));
+        unpair_inner(&state).await.expect("unpair succeeds");
+        assert_eq!(
+            load_cfg(&state).await.stt_remote_engine,
+            None,
+            "an unpaired client must not send an engine header anywhere"
+        );
+    }
+
+    /// The live provider must follow the pairing's reset preference — never
+    /// the engine saved for the previous server. It is built from the config
+    /// the pair flow publishes, so that config must already be the final one.
+    #[tokio::test]
+    async fn paired_provider_never_requests_the_previous_servers_engine() {
+        use medical_core::traits::SttProvider;
+        use medical_core::types::settings::LocalSttEngine;
+        use medical_core::types::stt::{AudioData, SttConfig};
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::header_exists;
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (_server, srv_port) = office_server(&["Qwen-4B"]).await;
+        // The office's STT proxy: any engine header is refused as the stale
+        // choice it would be; a headerless request succeeds.
+        let stt = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header_exists("x-ferriscribe-stt-engine"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&stt)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "ok", "segments": []})),
+            )
+            .expect(1)
+            .mount(&stt)
+            .await;
+        let state = client_state(srv_port, "omlx", "default").await;
+        {
+            let conn = state.db.conn().unwrap();
+            let mut config = SettingsRepo::load_config(&conn).unwrap();
+            config.stt_remote_engine = Some(LocalSttEngine::Cohere);
+            SettingsRepo::save_config(&conn, &config).unwrap();
+        }
+        let mut advertised = ports(srv_port, None, Some(srv_port));
+        advertised.whisper = stt.address().port();
+
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            advertised,
+            "123456".into(),
+            "Room-6".into(),
+        )
+        .await
+        .expect("pair succeeds");
+
+        assert_eq!(load_cfg(&state).await.stt_remote_engine, None);
+        let provider = state
+            .remote_stt_provider
+            .read()
+            .await
+            .clone()
+            .expect("remote provider published by pairing");
+        provider
+            .transcribe(
+                AudioData {
+                    samples: vec![0.0; 16_000],
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("the freshly paired provider sends no stale engine header");
+
+        // And directly on the wire: the one transcription request carried no
+        // engine selection at all.
+        let requests = stt.received_requests().await.expect("recorded requests");
+        let posted = requests
+            .iter()
+            .find(|request| request.url.path() == "/v1/audio/transcriptions")
+            .expect("the transcription request");
+        assert!(
+            !posted.headers.contains_key("x-ferriscribe-stt-engine"),
+            "a fresh pairing must not request the previous server's engine"
+        );
     }
 
     /// Unpair deletes the bearer from the string-secret mock (never the

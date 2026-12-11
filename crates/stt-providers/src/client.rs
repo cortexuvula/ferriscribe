@@ -8,6 +8,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use medical_core::error::{AppError, AppResult, ServiceKind};
+use medical_core::types::settings::LocalSttEngine;
 
 /// Response structure from Whisper API `verbose_json` format.
 ///
@@ -52,11 +53,18 @@ pub struct VerboseSegment {
 /// Post audio to Whisper API and return parsed transcription.
 ///
 /// Handles multipart form upload, authentication, error responses, and cancellation.
+///
+/// `engine` is the engine to ask an office server for (closed enum
+/// `x-ferriscribe-stt-engine` request header). `None` sends no header, so an
+/// older server routes to its active engine. Whichever engine the server
+/// REPORTS back is what lands in [`VerboseJson::engine`].
+#[allow(clippy::too_many_arguments)]
 pub async fn post_audio(
     client: &Client,
     base_url: &str,
     model: &str,
     api_key: Option<&str>,
+    engine: Option<LocalSttEngine>,
     wav_bytes: Vec<u8>,
     language: Option<&str>,
     cancel: &CancellationToken,
@@ -95,6 +103,9 @@ pub async fn post_audio(
     let mut req = client.post(&url).multipart(form);
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
         req = req.header("Authorization", format!("Bearer {}", key));
+    }
+    if let Some(engine) = engine {
+        req = req.header("x-ferriscribe-stt-engine", engine.as_str());
     }
 
     // Drive the HTTP send concurrently with the cancellation token.
@@ -149,6 +160,18 @@ pub async fn post_audio(
     }
 
     if status.is_client_error() {
+        // Contract with the office proxy: the engine this client saved is
+        // no longer installed there. Name the fix instead of a bare 400.
+        if resp
+            .headers()
+            .get("x-proxy-reason")
+            .and_then(|v| v.to_str().ok())
+            == Some("engine-unavailable")
+        {
+            return Err(AppError::stt_provider(
+                "The office server no longer offers the selected transcription engine \u{2014} choose another under Settings \u{2192} Audio.",
+            ));
+        }
         return Err(AppError::stt_provider(format!(
             "Whisper server rejected request: {}",
             status
@@ -197,7 +220,7 @@ pub async fn post_audio(
 mod tests {
     use super::*;
     use tokio_util::sync::CancellationToken;
-    use wiremock::matchers::{header_exists, method, path};
+    use wiremock::matchers::{header, header_exists, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn verbose_body() -> serde_json::Value {
@@ -227,6 +250,7 @@ mod tests {
             &server.uri(),
             "whisper-1",
             Some("sk-test"),
+            None,
             vec![0u8; 100],
             None,
             &CancellationToken::new(),
@@ -262,6 +286,7 @@ mod tests {
             &server.uri(),
             "whisper-1",
             None,
+            None,
             vec![0u8; 100],
             // The buggy code forwarded this verbatim; whisper.cpp then crashed.
             Some("en-US"),
@@ -291,6 +316,7 @@ mod tests {
             &client,
             &neg_server.uri(),
             "whisper-1",
+            None,
             None,
             vec![0u8; 100],
             Some("en-US"),
@@ -326,6 +352,7 @@ mod tests {
             &server.uri(),
             "whisper-1",
             None,
+            None,
             vec![0u8; 100],
             None,
             &CancellationToken::new(),
@@ -352,6 +379,7 @@ mod tests {
             &server.uri(),
             "whisper-1",
             Some("bad-key"),
+            None,
             vec![0u8; 100],
             None,
             &CancellationToken::new(),
@@ -379,6 +407,7 @@ mod tests {
             &server.uri(),
             "whisper-1",
             Some("bad-key"),
+            None,
             vec![0u8; 100],
             None,
             &CancellationToken::new(),
@@ -410,6 +439,7 @@ mod tests {
             &server.uri(),
             "whisper-1",
             None,
+            None,
             vec![0u8; 100],
             None,
             &CancellationToken::new(),
@@ -436,6 +466,7 @@ mod tests {
             &client,
             &server.uri(),
             "whisper-1",
+            None,
             None,
             vec![0u8; 100],
             None,
@@ -468,6 +499,7 @@ mod tests {
             &server.uri(),
             "whisper-1",
             None,
+            None,
             vec![0u8; 100],
             None,
             &CancellationToken::new(),
@@ -478,5 +510,145 @@ mod tests {
         let err = result.unwrap_err();
         let err_msg = err.to_string();
         assert!(err_msg.contains("Unexpected response"), "got: {}", err_msg);
+    }
+
+    /// The client's chosen engine rides `x-ferriscribe-stt-engine` so an
+    /// office server with two installed engines can route the request
+    /// without mutating its own active engine.
+    #[tokio::test]
+    async fn requested_engine_rides_the_stt_engine_header() {
+        use medical_core::types::settings::LocalSttEngine;
+        for engine in [LocalSttEngine::Whisper, LocalSttEngine::Cohere] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .and(header("x-ferriscribe-stt-engine", engine.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+                .mount(&server)
+                .await;
+
+            let client = Client::new();
+            let result = post_audio(
+                &client,
+                &server.uri(),
+                "whisper-1",
+                None,
+                Some(engine),
+                vec![0u8; 100],
+                None,
+                &CancellationToken::new(),
+            )
+            .await;
+
+            assert!(result.is_ok(), "{engine:?}: expected ok, got: {result:?}");
+        }
+    }
+
+    /// `None` = follow the server's active engine: no header at all, exactly
+    /// the v0.88.x wire shape an older server expects.
+    #[tokio::test]
+    async fn no_engine_header_when_none_requested() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header_exists("x-ferriscribe-stt-engine"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .mount(&server)
+            .await;
+
+        let client = Client::new();
+        let result = post_audio(
+            &client,
+            &server.uri(),
+            "whisper-1",
+            None,
+            None,
+            vec![0u8; 100],
+            None,
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert!(result.is_ok(), "expected ok, got: {:?}", result);
+    }
+
+    /// The office server has dropped the engine this client saved: say what
+    /// to do, instead of an opaque "rejected request: 400".
+    #[tokio::test]
+    async fn engine_unavailable_names_the_fix() {
+        use medical_core::types::settings::LocalSttEngine;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(400).insert_header("x-proxy-reason", "engine-unavailable"),
+            )
+            .mount(&server)
+            .await;
+
+        let err = post_audio(
+            &Client::new(),
+            &server.uri(),
+            "whisper-1",
+            None,
+            Some(LocalSttEngine::Cohere),
+            vec![0u8; 100],
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+        let msg = err.to_string();
+        assert!(msg.contains("no longer offers"), "got: {msg}");
+    }
+
+    /// The RESPONSE header stays authoritative: what the server actually
+    /// served decides word-span diarization and repetition bypass, never
+    /// what the client asked for.
+    #[tokio::test]
+    async fn response_engine_header_is_authoritative_over_the_request() {
+        use medical_core::types::settings::LocalSttEngine;
+        for (requested, served) in [
+            (LocalSttEngine::Cohere, "whisper"),
+            (LocalSttEngine::Whisper, "cohere"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .and(header("x-ferriscribe-stt-engine", requested.as_str()))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-ferriscribe-stt-engine", served)
+                        .set_body_json(verbose_body()),
+                )
+                .mount(&server)
+                .await;
+
+            let client = Client::new();
+            let parsed = post_audio(
+                &client,
+                &server.uri(),
+                "whisper-1",
+                None,
+                Some(requested),
+                vec![0u8; 100],
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                parsed.engine.as_deref(),
+                Some(served),
+                "requested {requested:?}"
+            );
+        }
     }
 }
