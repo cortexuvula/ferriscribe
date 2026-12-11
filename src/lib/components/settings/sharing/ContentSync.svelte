@@ -173,8 +173,8 @@
 <style>
   .content-sync-section { margin-top: 1rem; }
   .form-row { display: flex; gap: 10px; align-items: flex-start; }
-  .hint { color: var(--text-muted, #888); font-size: 0.8rem; margin: 4px 0 0 0; }
-  .hint-warn { color: var(--warning); }
+  .hint { color: var(--text-secondary); font-size: 0.8rem; margin: 4px 0 0 0; }
+  .hint-warn { color: var(--warning-text); }
 
   .sync-controls {
     display: flex;
@@ -188,17 +188,17 @@
     padding: 6px 16px;
     font-size: 0.85rem;
     font-weight: 500;
-    color: var(--text-secondary);
-    background-color: var(--bg-hover, rgba(255,255,255,0.05));
-    border: 1px solid var(--border, #333);
-    border-radius: var(--radius-sm, 4px);
+    color: var(--text-primary);
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
     cursor: pointer;
     transition: background-color 0.15s ease, border-color 0.15s ease;
   }
 
   .btn-sync-now:hover:not(:disabled) {
-    background-color: var(--bg-hover-strong, rgba(255,255,255,0.1));
-    border-color: var(--accent, #3b82f6);
+    background-color: var(--bg-active);
+    border-color: var(--accent);
   }
 
   .btn-sync-now:disabled {
@@ -210,8 +210,8 @@
     display: inline-block;
     width: 12px;
     height: 12px;
-    border: 2px solid var(--text-muted, #888);
-    border-top-color: transparent;
+    border: 2px solid var(--border);
+    border-top-color: var(--accent);
     border-radius: 50%;
     animation: sync-spin 0.6s linear infinite;
     vertical-align: middle;
@@ -224,6 +224,6 @@
 
   .last-synced {
     font-size: 0.75rem;
-    color: var(--text-muted, #888);
+    color: var(--text-secondary);
   }
 </style>

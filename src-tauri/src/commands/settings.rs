@@ -1,10 +1,62 @@
 use std::sync::Arc;
 
 use medical_core::error::{AppError, AppResult};
-use medical_core::types::settings::{AppConfig, effective_trash_retention_days};
+use medical_core::types::settings::{AppConfig, Theme, effective_trash_retention_days};
 use medical_db::settings::SettingsRepo;
 
 use crate::state::AppState;
+
+/// Main window background colors matching `--bg-primary` in `src/app.css`.
+const LIGHT_WINDOW_BG: tauri::window::Color = tauri::window::Color(255, 255, 255, 255);
+const DARK_WINDOW_BG: tauri::window::Color = tauri::window::Color(26, 27, 30, 255);
+
+/// Map an [`AppConfig`] theme preference (plus the resolved OS theme when in
+/// [`Theme::System`] mode) to the Tauri window theme override and matching
+/// `--bg-primary` background color.
+pub(crate) fn resolve_window_theme(
+    theme: Theme,
+    system_theme: Option<tauri::Theme>,
+) -> (Option<tauri::Theme>, Option<tauri::window::Color>) {
+    match theme {
+        Theme::Light => (Some(tauri::Theme::Light), Some(LIGHT_WINDOW_BG)),
+        Theme::Dark => (Some(tauri::Theme::Dark), Some(DARK_WINDOW_BG)),
+        Theme::System => {
+            let bg = match system_theme {
+                Some(tauri::Theme::Dark) => Some(DARK_WINDOW_BG),
+                Some(tauri::Theme::Light) => Some(LIGHT_WINDOW_BG),
+                _ => None,
+            };
+            (None, bg)
+        }
+    }
+}
+
+/// Synchronize the native `"main"` window chrome (titlebar theme + backing
+/// surface color) with `theme`. Best-effort: platform/headless failures are
+/// logged at `debug!` and never block boot or settings save.
+pub(crate) fn apply_window_theme(app: &tauri::AppHandle, theme: Theme) {
+    use tauri::Manager;
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let (target_theme, _) = resolve_window_theme(theme, None);
+    if let Err(e) = window.set_theme(target_theme) {
+        tracing::debug!(?theme, error = %e, "could not set main window theme");
+    }
+    // Read the resolved OS theme AFTER clearing any override so `System` picks
+    // the OS appearance instead of a previously forced light/dark override.
+    let system_theme = if theme == Theme::System {
+        window.theme().ok()
+    } else {
+        None
+    };
+    let (_, bg_color) = resolve_window_theme(theme, system_theme);
+    if let Some(color) = bg_color
+        && let Err(e) = window.set_background_color(Some(color))
+    {
+        tracing::debug!(?theme, error = %e, "could not set main window background color");
+    }
+}
 
 /// Synchronously load the app config (for use in non-async dispatch helpers).
 ///
@@ -166,6 +218,7 @@ pub async fn save_settings(
             owner.clone(),
         )
         .await?;
+        apply_window_theme(&owner, config.theme);
         super::screenshot_ocr::sync_hotkey_registration(&owner, &config);
         Ok(())
     })
@@ -494,6 +547,27 @@ mod tests {
                 "error must name the prompt type ({label}): {err}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_window_theme_maps_all_variants_to_native_chrome_and_bg() {
+        assert_eq!(
+            resolve_window_theme(Theme::Light, None),
+            (Some(tauri::Theme::Light), Some(LIGHT_WINDOW_BG))
+        );
+        assert_eq!(
+            resolve_window_theme(Theme::Dark, None),
+            (Some(tauri::Theme::Dark), Some(DARK_WINDOW_BG))
+        );
+        assert_eq!(
+            resolve_window_theme(Theme::System, Some(tauri::Theme::Light)),
+            (None, Some(LIGHT_WINDOW_BG))
+        );
+        assert_eq!(
+            resolve_window_theme(Theme::System, Some(tauri::Theme::Dark)),
+            (None, Some(DARK_WINDOW_BG))
+        );
+        assert_eq!(resolve_window_theme(Theme::System, None), (None, None));
     }
 }
 

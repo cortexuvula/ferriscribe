@@ -56,11 +56,11 @@
     gap: 12px;
     padding: 8px 12px;
     margin-bottom: 12px;
-    background-color: color-mix(in srgb, var(--warning) 10%, transparent);
+    background-color: var(--warning-bg);
     border: 1px solid var(--warning);
     border-radius: var(--radius-md);
     font-size: 13px;
-    color: var(--warning);
+    color: var(--warning-text);
   }
   .banner-text {
     flex: 1;
@@ -69,14 +69,15 @@
     padding: 2px 8px;
     border-radius: var(--radius-sm);
     font-size: 12px;
-    color: var(--warning);
+    color: var(--warning-text);
     border: 1px solid var(--warning);
     background: transparent;
     cursor: pointer;
   }
   .banner-action:hover {
-    background-color: var(--warning);
-    color: white;
+    background-color: var(--warning-solid);
+    border-color: var(--warning-solid);
+    color: var(--text-inverse);
   }
   .banner-action:focus-visible {
     outline: 2px solid var(--border-focus, #2563eb);

@@ -103,7 +103,7 @@
     align-items: center;
     justify-content: center;
     padding: 2rem;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .detail {
@@ -148,7 +148,7 @@
     align-items: center;
     gap: 0.5rem;
     font-size: 0.75rem;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     flex-wrap: wrap;
   }
 
@@ -157,8 +157,8 @@
   }
 
   .regen {
-    background: #3b2a0a;
-    color: #fbbf24;
+    background: var(--warning-bg);
+    color: var(--warning-text);
     padding: 0.05rem 0.4rem;
     border-radius: 3px;
     font-size: 0.7rem;
@@ -169,11 +169,16 @@
     padding: 0.05rem 0.45rem;
     border-radius: 9px;
   }
-  .chip-green  { background: #0a3b2a; color: #34d399; }
-  .chip-yellow { background: #3b2a0a; color: #fbbf24; }
-  .chip-orange { background: #3b1d0a; color: #fb923c; }
-  .chip-red    { background: #3b1d1d; color: #fca5a5; }
-  .chip-gray   { background: #1f2937; color: #9ca3af; }
+  .chip-green  { background: var(--success-bg); color: var(--success-text); }
+  .chip-yellow { background: var(--warning-bg); color: var(--warning-text); }
+  .chip-orange {
+    background: var(--warning-bg);
+    color: var(--warning-text);
+    border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+    font-weight: 600;
+  }
+  .chip-red    { background: var(--danger-bg); color: var(--danger-text); }
+  .chip-gray   { background: var(--bg-secondary); color: var(--text-secondary); border: 1px solid var(--border); }
 
   .actions {
     display: flex;
@@ -199,19 +204,32 @@
   }
 
   .btn.promote {
-    background: #059669;
-    color: white;
-    border-color: #059669;
+    background: var(--success-solid);
+    color: var(--text-inverse);
+    border-color: transparent;
+  }
+
+  .btn.promote:hover:not(:disabled) {
+    background: var(--success-solid-hover);
   }
 
   .btn.reject {
-    color: #dc2626;
-    border-color: #dc2626;
+    color: var(--danger-text);
+    border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+  }
+
+  .btn.reject:hover:not(:disabled) {
+    background: var(--danger-bg);
+    color: var(--danger-text);
   }
 
   .btn.neutral {
     color: var(--text-primary);
     border-color: var(--border);
+  }
+
+  .btn.neutral:hover:not(:disabled) {
+    background: var(--bg-hover);
   }
 
   .body {
@@ -229,8 +247,8 @@
   }
 
   .line-context { color: var(--text-primary); }
-  .line-add     { background: rgba(34, 197, 94, 0.10); color: #86efac; }
-  .line-remove  { background: rgba(239, 68, 68, 0.10); color: #fca5a5; }
+  .line-add     { background: var(--diff-add-bg); color: var(--diff-add-text); }
+  .line-remove  { background: var(--diff-remove-bg); color: var(--diff-remove-text); }
 
   .sign {
     display: inline-block;
@@ -253,7 +271,7 @@
     padding: 0.4rem 1rem;
     border-top: 1px solid var(--border);
     font-size: 0.72rem;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     background: var(--bg-tertiary);
   }
 </style>

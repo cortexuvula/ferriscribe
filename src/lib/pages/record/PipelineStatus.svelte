@@ -232,7 +232,7 @@
   }
 
   .stage.done {
-    color: var(--success);
+    color: var(--success-text);
   }
 
   .stage-arrow {
@@ -241,7 +241,7 @@
   }
 
   .stage-check {
-    color: var(--success);
+    color: var(--success-text);
     font-size: 14px;
   }
 
@@ -273,8 +273,8 @@
 
   .pipeline-warning {
     font-size: 13px;
-    color: var(--warning-text, #8a3c00);
-    background-color: rgba(217, 119, 6, 0.1);
+    color: var(--warning-text);
+    background-color: var(--warning-bg);
     padding: 6px 12px;
     border-radius: var(--radius-sm);
     margin-bottom: 8px;
@@ -335,7 +335,7 @@
     display: inline-block;
     width: 14px;
     height: 14px;
-    border: 2px solid rgba(255, 255, 255, 0.3);
+    border: 2px solid var(--border);
     border-top-color: var(--accent);
     border-radius: 50%;
     animation: spin 0.6s linear infinite;
@@ -349,8 +349,8 @@
     margin-top: 8px;
     padding: 8px 12px;
     border-radius: var(--radius-sm);
-    background-color: rgba(239, 68, 68, 0.1);
-    color: var(--danger-text, #b42318);
+    background-color: var(--danger-bg);
+    color: var(--danger-text);
     font-size: 13px;
   }
 

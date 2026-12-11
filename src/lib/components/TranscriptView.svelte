@@ -613,7 +613,7 @@
     margin: 0;
     padding: 10px 12px;
     background-color: var(--bg-secondary);
-    border-left: 3px solid var(--accent, #f59e0b);
+    border-left: 3px solid var(--warning, #f59e0b);
     border-radius: var(--radius-sm);
     display: flex;
     flex-direction: column;

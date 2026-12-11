@@ -124,26 +124,29 @@
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.4);
+    background: var(--scrim);
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 100;
   }
   .modal {
-    background: var(--bg, white);
-    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
     padding: 1.5rem;
     min-width: 32rem;
     max-width: 700px;
     display: flex;
     flex-direction: column;
     gap: 1rem;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+    box-shadow: var(--shadow-lg);
+    color: var(--text-primary);
   }
   h2 {
     margin: 0;
     font-size: 1.25rem;
+    color: var(--text-primary);
   }
   ul {
     margin: 0.5rem 0;
@@ -154,24 +157,34 @@
     justify-content: flex-end;
     gap: 0.5rem;
     padding-top: 0.5rem;
-    border-top: 1px solid var(--border, #ddd);
+    border-top: 1px solid var(--border);
   }
   button {
     padding: 0.4rem 1rem;
-    border: 1px solid var(--border, #ccc);
-    border-radius: 4px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
     cursor: pointer;
-    background: var(--bg, white);
-    color: inherit;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+  }
+  button:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   button.primary {
-    background: #0066cc;
-    color: white;
-    border: none;
+    background: var(--accent-solid);
+    color: var(--text-inverse);
+    border-color: transparent;
     cursor: pointer;
   }
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-solid-hover);
+  }
   button.primary:disabled {
-    background: #ccc;
+    opacity: 0.5;
     cursor: not-allowed;
   }
 </style>

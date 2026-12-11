@@ -53,21 +53,21 @@
 
 <style>
   h2 { font-size: 18px; font-weight: 600; margin: 0 0 4px; color: var(--text-primary); }
-  .hint { font-size: 13px; color: var(--text-muted); margin: 0 0 16px; line-height: 1.5; }
+  .hint { font-size: 13px; color: var(--text-secondary); margin: 0 0 16px; line-height: 1.5; }
   .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
   label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); }
   select {
-    height: 36px; padding: 0 10px; font-size: 13px; color: var(--text-primary);
+    height: 36px; padding: 0 28px 0 10px; font-size: 13px; color: var(--text-primary);
     background-color: var(--bg-primary, #1a1a1a); border: 1px solid var(--border, #333);
     border-radius: var(--radius-sm, 4px); cursor: pointer;
   }
   select:focus { outline: none; border-color: var(--accent, #3b82f6); }
   .actions { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; }
-  .btn-skip { padding: 6px 10px; font-size: 12px; color: var(--text-muted); background: none; border: none; cursor: pointer; text-decoration: underline; }
+  .btn-skip { padding: 6px 10px; font-size: 12px; color: var(--text-secondary); background: none; border: none; cursor: pointer; text-decoration: underline; }
   .btn-primary {
-    padding: 8px 20px; font-size: 13px; font-weight: 600; color: white;
-    background-color: var(--accent, #3b82f6); border: none;
+    padding: 8px 20px; font-size: 13px; font-weight: 600; color: var(--text-inverse);
+    background-color: var(--accent-solid); border: none;
     border-radius: var(--radius-sm, 4px); cursor: pointer;
   }
-  .btn-primary:hover { background-color: var(--accent-hover, #2563eb); }
+  .btn-primary:hover { background-color: var(--accent-solid-hover); }
 </style>

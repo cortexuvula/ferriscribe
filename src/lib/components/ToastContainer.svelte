@@ -77,7 +77,7 @@
     padding: 12px 16px;
     border-radius: var(--radius-md, 8px);
     font-size: 13px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+    box-shadow: var(--shadow-md);
     animation: slideIn 0.2s ease-out;
   }
 
@@ -118,12 +118,12 @@
   }
 
   .toast-btn-view {
-    background-color: var(--accent, #3b82f6);
-    color: white;
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
   }
 
   .toast-btn-view:hover {
-    background-color: var(--accent-hover, #2563eb);
+    background-color: var(--accent-solid-hover);
   }
 
   .toast-btn-dismiss {

@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import MasterRow from './MasterRow.svelte';
   import DetailPane from './DetailPane.svelte';
+  import Callout from '../Callout.svelte';
   import { formatError } from '../../../types/errors';
 
   type Generation = {
@@ -141,7 +142,7 @@
 
 <div class="layout">
   {#if error}
-    <div class="error">{error}</div>
+    <Callout kind="danger">{error}</Callout>
   {/if}
 
   {#if loading && items.length === 0}
@@ -200,16 +201,9 @@
     gap: 0.4rem;
   }
 
-  .error {
-    padding: 0.5rem;
-    background: var(--bg-input);
-    color: #991b1b;
-    border-radius: 4px;
-  }
-
   .empty {
     padding: 1rem;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .grid {
@@ -241,12 +235,20 @@
 
   .pagination button {
     padding: 0.25rem 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
     cursor: pointer;
+  }
+
+  .pagination button:hover:not(:disabled) {
+    background: var(--bg-hover);
   }
 
   .kbd-hint {
     font-size: 0.8rem;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     margin: 0.4rem 0 0 0;
   }
 

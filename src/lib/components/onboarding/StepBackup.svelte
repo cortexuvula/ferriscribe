@@ -64,7 +64,7 @@
     cursor: default;
   }
   .error {
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
     font-size: 0.85rem;
   }
 </style>

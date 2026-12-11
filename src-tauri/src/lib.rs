@@ -328,181 +328,196 @@ pub fn run() {
     // invoke back to the awaiting capture future (X11/Windows path).
     builder = builder.manage(screen_capture::OverlaySelection::default());
 
-    // Auto-resume office-server mode if the user enabled it in a previous
-    // session. We only consider this when AppState was successfully managed
-    // — there's nothing to start sharing on top of in recovery mode. Failures
-    // are logged and never block app startup.
-    if app_state_managed {
-        builder = builder.setup(|app| {
-            if let Some(cfg) = crate::state::load_server_config() {
-                tracing::info!("auto-resuming office-server mode from saved config");
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    use tauri::Manager;
-                    let state = app_handle.state::<crate::state::AppState>();
-                    if let Err(e) = crate::commands::sharing::start_sharing_inner(
-                        &state,
-                        cfg.friendly_name,
-                        app_handle.clone(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(error = %e, "auto-resume sharing failed");
-                    }
-                });
-            }
+    // Always register `setup` so native window theme/chrome is applied and the
+    // initially-hidden main window (`visible: false` in tauri.conf.json) is
+    // shown cleanly in both normal boot and recovery/fatal-error boot.
+    builder = builder.setup(move |app| {
+        use tauri::Manager;
 
-            // Content sync: initial pull on startup if enabled. The 3s delay
-            // lets the window finish rendering before the network round-trip;
-            // failures are logged inside `run_initial_sync` and never block
-            // boot — the app stays usable offline.
-            {
-                use tauri::Manager;
-                let app_handle = app.handle().clone();
-                let state = app_handle.state::<crate::state::AppState>();
-                let db = state.db.clone();
-                let config = crate::commands::settings::load_config_sync(&db).unwrap_or_default();
-                if config.sync_content {
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                        tracing::info!("starting initial content sync");
-                        let _ =
-                            crate::commands::content_sync::run_initial_sync(app_handle, db).await;
-                    });
-                }
-            }
-
-            // Periodic retention + tombstone sweeper (5 min post-boot, then
-            // daily). Spawned here rather than in `AppState::initialize` so it
-            // carries the live `AppHandle` (to emit `recordings-retention-updated`),
-            // `EditCoordinator` + `pending_edit` (to evict purged drafts/edits),
-            // and `http_client` (to push purged refs to a paired server).
-            {
-                use tauri::Manager;
-                let state = app.state::<crate::state::AppState>();
-                crate::sweeps::spawn_retention_sweeper(
-                    Arc::clone(&state.db),
-                    state.data_dir.clone(),
-                    Some(app.handle().clone()),
-                    Some(Arc::clone(&state.edit_coordinator)),
-                    Some(Arc::clone(&state.pending_edit)),
-                    Some(Arc::clone(&state.http_client)),
-                );
-            }
-
-            // Coordinated window-CLOSE (2026-10-14 close-while-recording
-            // fix): destroying the LAST window makes the runtime request
-            // exit, so the close path IS a quit for data-safety purposes
-            // and must run the same settle sequence as the Quit menu
-            // item — the old handler here did a best-effort
-            // stop-sharing-then-destroy that quit the app over a live
-            // recording (take never finalized) and dropped any
-            // debounced edit. `quit::on_close_requested` refuses while a
-            // recording or file export is in flight (window STAYS open,
-            // native dialog), flushes the pending edit, stops sharing
-            // awaited, then destroys through the flush → re-arm exit
-            // guard ordering. The persisted server config
-            // (`sharing-server.json`) survives — quit/close stops must
-            // not clear the auto-resume marker (only the explicit Stop
-            // sharing command does), or the "this machine is the office
-            // server" setting would be lost on every app quit.
-            //
-            // The close is PREVENTED and re-issued after the settle
-            // finishes: the spawned task races the run loop otherwise.
-            // destroy() (not close()) closes without re-firing
-            // CloseRequested, so this cannot re-enter, and a close that
-            // arrives while any exit is already committed is ignored by
-            // the shared idempotency gate.
-            use tauri::Manager;
-            let close_handle = app.handle().clone();
+        if !app_state_managed {
+            crate::commands::settings::apply_window_theme(
+                app.handle(),
+                medical_core::types::settings::Theme::System,
+            );
             if let Some(window) = app.get_webview_window("main") {
-                let close_window = window.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let handle = close_handle.clone();
-                        let window = close_window.clone();
-                        #[cfg(feature = "synthetic-native")]
-                        synthetic_native::shutdown::event(
-                            Some(synthetic_native::shutdown::Surface::Close),
-                            synthetic_native::shutdown::Phase::Entry,
-                            None,
-                        );
-                        let _shutdown_task = tauri::async_runtime::spawn(async move {
-                            crate::commands::quit::on_close_requested(&handle, &window).await;
-                        });
-                        #[cfg(feature = "synthetic-native")]
-                        synthetic_native::shutdown::track(
-                            synthetic_native::shutdown::Surface::Close,
-                            _shutdown_task.inner().abort_handle(),
-                        );
-                    }
-                });
+                let _ = window.show();
             }
+            return Ok(());
+        }
 
-            // Register the screenshot-OCR global hotkey (if enabled). Must
-            // run after ALL plugins initialize (the global-shortcut plugin
-            // registers in the plugin chain below while this setup hook runs
-            // after every plugin is ready). Failures degrade to a log line —
-            // under Wayland registration is impossible by design (X11-only
-            // plugin), and the in-app trigger still works everywhere.
-            {
-                let state = app.state::<crate::state::AppState>();
-                match crate::commands::settings::load_config_sync(&state.db) {
-                    Ok(config) => crate::commands::screenshot_ocr::sync_hotkey_registration(
-                        app.handle(),
-                        &config,
-                    ),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not load config for hotkey registration")
-                    }
+        // Load persisted config ONCE for startup theme, content sync, and
+        // global hotkey registration.
+        let initial_config = {
+            let state = app.state::<crate::state::AppState>();
+            crate::commands::settings::load_config_sync(&state.db)
+        };
+        let startup_theme = initial_config.as_ref().map(|c| c.theme).unwrap_or_default();
+        crate::commands::settings::apply_window_theme(app.handle(), startup_theme);
+
+        // Auto-resume office-server mode if the user enabled it in a previous
+        // session. Failures are logged and never block app startup.
+        if let Some(cfg) = crate::state::load_server_config() {
+            tracing::info!("auto-resuming office-server mode from saved config");
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app_handle.state::<crate::state::AppState>();
+                if let Err(e) = crate::commands::sharing::start_sharing_inner(
+                    &state,
+                    cfg.friendly_name,
+                    app_handle.clone(),
+                )
+                .await
+                {
+                    tracing::warn!(error = %e, "auto-resume sharing failed");
                 }
-            }
+            });
+        }
 
-            // Menu-bar / system-tray recording indicator. `init_tray` is
-            // best-effort — every failure inside logs and returns, so a
-            // tray problem never blocks boot. The ONE watcher task polls
-            // `recording_active` (~300 ms) instead of hooking the mutation
-            // sites, so future recording paths can't drift from the
-            // indicator. It runs even when the tray was skipped (Linux
-            // runtime library absent): `set_recording_state` no-ops
-            // without a tray handle.
-            #[cfg(desktop)]
-            {
-                crate::tray::init_tray(app.handle());
-                let app_handle = app.handle().clone();
-                let recording_active = app
-                    .state::<crate::state::AppState>()
-                    .recording_active
-                    .clone();
-                tauri::async_runtime::spawn(async move {
-                    // `None` initially, so the FIRST read always updates
-                    // the tray (idle init); after that, only real changes.
-                    let mut last: Option<bool> = None;
-                    loop {
-                        // Copy the flag out; the temporary guard drops at
-                        // this semicolon, BEFORE any tray call. The tray
-                        // setters block on the main thread, which also
-                        // takes this mutex elsewhere — updating while
-                        // still holding the guard would deadlock.
-                        let active = *recording_active.lock().await;
-                        if crate::tray::should_update(last, active) {
-                            crate::tray::set_recording_state(&app_handle, active);
-                            last = Some(active);
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Content sync: initial pull on startup if enabled. The 3s delay
+        // lets the window finish rendering before the network round-trip;
+        // failures are logged inside `run_initial_sync` and never block
+        // boot — the app stays usable offline.
+        if initial_config
+            .as_ref()
+            .map(|c| c.sync_content)
+            .unwrap_or(false)
+        {
+            let app_handle = app.handle().clone();
+            let db = app.state::<crate::state::AppState>().db.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                tracing::info!("starting initial content sync");
+                let _ = crate::commands::content_sync::run_initial_sync(app_handle, db).await;
+            });
+        }
+
+        // Periodic retention + tombstone sweeper (5 min post-boot, then
+        // daily). Spawned here rather than in `AppState::initialize` so it
+        // carries the live `AppHandle` (to emit `recordings-retention-updated`),
+        // `EditCoordinator` + `pending_edit` (to evict purged drafts/edits),
+        // and `http_client` (to push purged refs to a paired server).
+        {
+            let state = app.state::<crate::state::AppState>();
+            crate::sweeps::spawn_retention_sweeper(
+                Arc::clone(&state.db),
+                state.data_dir.clone(),
+                Some(app.handle().clone()),
+                Some(Arc::clone(&state.edit_coordinator)),
+                Some(Arc::clone(&state.pending_edit)),
+                Some(Arc::clone(&state.http_client)),
+            );
+        }
+
+        // Coordinated window-CLOSE (2026-10-14 close-while-recording
+        // fix): destroying the LAST window makes the runtime request
+        // exit, so the close path IS a quit for data-safety purposes
+        // and must run the same settle sequence as the Quit menu
+        // item — the old handler here did a best-effort
+        // stop-sharing-then-destroy that quit the app over a live
+        // recording (take never finalized) and dropped any
+        // debounced edit. `quit::on_close_requested` refuses while a
+        // recording or file export is in flight (window STAYS open,
+        // native dialog), flushes the pending edit, stops sharing
+        // awaited, then destroys through the flush → re-arm exit
+        // guard ordering. The persisted server config
+        // (`sharing-server.json`) survives — quit/close stops must
+        // not clear the auto-resume marker (only the explicit Stop
+        // sharing command does), or the "this machine is the office
+        // server" setting would be lost on every app quit.
+        //
+        // The close is PREVENTED and re-issued after the settle
+        // finishes: the spawned task races the run loop otherwise.
+        // destroy() (not close()) closes without re-firing
+        // CloseRequested, so this cannot re-enter, and a close that
+        // arrives while any exit is already committed is ignored by
+        // the shared idempotency gate.
+        let close_handle = app.handle().clone();
+        if let Some(window) = app.get_webview_window("main") {
+            let close_window = window.clone();
+            window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let handle = close_handle.clone();
+                    let window = close_window.clone();
+                    #[cfg(feature = "synthetic-native")]
+                    synthetic_native::shutdown::event(
+                        Some(synthetic_native::shutdown::Surface::Close),
+                        synthetic_native::shutdown::Phase::Entry,
+                        None,
+                    );
+                    let _shutdown_task = tauri::async_runtime::spawn(async move {
+                        crate::commands::quit::on_close_requested(&handle, &window).await;
+                    });
+                    #[cfg(feature = "synthetic-native")]
+                    synthetic_native::shutdown::track(
+                        synthetic_native::shutdown::Surface::Close,
+                        _shutdown_task.inner().abort_handle(),
+                    );
+                }
+            });
+            // Reveal the window after theme, background color, and close
+            // handler are in place so startup never flashes unthemed chrome.
+            let _ = window.show();
+        }
+
+        // Register the screenshot-OCR global hotkey (if enabled). Must
+        // run after ALL plugins initialize (the global-shortcut plugin
+        // registers in the plugin chain below while this setup hook runs
+        // after every plugin is ready). Failures degrade to a log line —
+        // under Wayland registration is impossible by design (X11-only
+        // plugin), and the in-app trigger still works everywhere.
+        match &initial_config {
+            Ok(config) => {
+                crate::commands::screenshot_ocr::sync_hotkey_registration(app.handle(), config)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not load config for hotkey registration")
+            }
+        }
+
+        // Menu-bar / system-tray recording indicator. `init_tray` is
+        // best-effort — every failure inside logs and returns, so a
+        // tray problem never blocks boot. The ONE watcher task polls
+        // `recording_active` (~300 ms) instead of hooking the mutation
+        // sites, so future recording paths can't drift from the
+        // indicator. It runs even when the tray was skipped (Linux
+        // runtime library absent): `set_recording_state` no-ops
+        // without a tray handle.
+        #[cfg(desktop)]
+        {
+            crate::tray::init_tray(app.handle());
+            let app_handle = app.handle().clone();
+            let recording_active = app
+                .state::<crate::state::AppState>()
+                .recording_active
+                .clone();
+            tauri::async_runtime::spawn(async move {
+                // `None` initially, so the FIRST read always updates
+                // the tray (idle init); after that, only real changes.
+                let mut last: Option<bool> = None;
+                loop {
+                    // Copy the flag out; the temporary guard drops at
+                    // this semicolon, BEFORE any tray call. The tray
+                    // setters block on the main thread, which also
+                    // takes this mutex elsewhere — updating while
+                    // still holding the guard would deadlock.
+                    let active = *recording_active.lock().await;
+                    if crate::tray::should_update(last, active) {
+                        crate::tray::set_recording_state(&app_handle, active);
+                        last = Some(active);
                     }
-                });
-            }
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+            });
+        }
 
-            // Note: the pdfium renderer for scanned-PDF OCR is initialized
-            // lazily by the `ocr_documents` command (it downloads the library
-            // into the app data dir on first use), so there's nothing to do
-            // here at startup.
+        // Note: the pdfium renderer for scanned-PDF OCR is initialized
+        // lazily by the `ocr_documents` command (it downloads the library
+        // into the app data dir on first use), so there's nothing to do
+        // here at startup.
 
-            Ok(())
-        });
-    }
+        Ok(())
+    });
 
     // App menu with an INTERCEPTED Quit item (2026-09-23 quit-time
     // SIGABRT fix, phase 2). macOS Cmd+Q / Apple-menu Quit drive

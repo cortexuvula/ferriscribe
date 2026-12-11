@@ -146,30 +146,34 @@
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.4);
+    background: var(--scrim);
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 100;
   }
   .modal {
-    background: var(--bg, white);
-    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
     padding: 1.5rem;
     min-width: 520px;
     max-width: 700px;
     display: flex;
     flex-direction: column;
     gap: 1rem;
+    box-shadow: var(--shadow-lg);
+    color: var(--text-primary);
   }
   fieldset {
-    border: 1px solid var(--border, #ddd);
+    border: 1px solid var(--border);
     border-radius: 6px;
     padding: 0.75rem;
   }
   legend {
     font-weight: 600;
     padding: 0 0.5rem;
+    color: var(--text-primary);
   }
   fieldset label {
     display: block;
@@ -182,35 +186,52 @@
   }
   .dir-row code {
     font-size: 0.85rem;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
   .hint {
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-size: 0.85rem;
   }
   .error {
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
-    color: var(--danger);
-    padding: 0.5rem;
-    border-radius: 4px;
+    background: var(--danger-bg);
+    color: var(--danger-text);
+    border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+    padding: 0.5rem 0.75rem;
+    border-radius: var(--radius-sm);
   }
   .modal-actions {
     display: flex;
     justify-content: flex-end;
     gap: 0.5rem;
     padding-top: 0.5rem;
-    border-top: 1px solid var(--border, #ddd);
+    border-top: 1px solid var(--border);
   }
-  button.primary {
-    background: #0066cc;
-    color: white;
+  button {
     padding: 0.4rem 1rem;
-    border-radius: 4px;
-    border: none;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
     cursor: pointer;
   }
+  button:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  button.primary {
+    background: var(--accent-solid);
+    color: var(--text-inverse);
+    border-color: transparent;
+    cursor: pointer;
+  }
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-solid-hover);
+  }
   button.primary:disabled {
-    background: #ccc;
+    opacity: 0.5;
     cursor: not-allowed;
   }
 </style>

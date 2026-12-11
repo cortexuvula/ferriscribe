@@ -87,7 +87,7 @@ describe('settings navigation and composition', () => {
 
   it('keeps General limited to everyday preferences', () => {
     render(SettingsContent);
-    expect(screen.getByLabelText('Theme')).toBeTruthy();
+    expect(screen.getByRole('radiogroup', { name: 'Theme' })).toBeTruthy();
     expect(screen.getByLabelText('Enable Autosave')).toBeTruthy();
     expect(screen.getByLabelText('Autosave Interval (seconds)')).toBeTruthy();
     expect(screen.getByLabelText('Play a sound when a SOAP note is generated')).toBeTruthy();

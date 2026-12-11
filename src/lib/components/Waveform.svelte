@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { audio } from '../stores/audio.svelte';
+  import { theme } from '../stores/theme.svelte';
 
   let canvas: HTMLCanvasElement | undefined = $state();
   let canvasWidth = $state(600);
@@ -17,11 +18,12 @@
     const data = audio.state.waveformData;
 
     const style = getComputedStyle(canvas);
+    const dpr = window.devicePixelRatio || 1;
     ctx.fillStyle = style.getPropertyValue('--bg-tertiary').trim() || '#2c2e33';
     ctx.fillRect(0, 0, w, h);
 
     ctx.strokeStyle = style.getPropertyValue('--border').trim() || '#373a40';
-    ctx.lineWidth = 1;
+    ctx.lineWidth = dpr;
     ctx.beginPath();
     ctx.moveTo(0, h / 2);
     ctx.lineTo(w, h / 2);
@@ -29,8 +31,19 @@
 
     if (data.length === 0) return;
 
-    const accent = style.getPropertyValue('--accent').trim() || '#5c7cfa';
-    ctx.fillStyle = accent;
+    const barToken =
+      audio.state.state === 'recording'
+        ? '--danger'
+        : audio.state.state === 'paused'
+          ? '--warning'
+          : '--accent';
+    const barFallback =
+      audio.state.state === 'recording'
+        ? '#ff6b6b'
+        : audio.state.state === 'paused'
+          ? '#fcc419'
+          : '#5c7cfa';
+    ctx.fillStyle = style.getPropertyValue(barToken).trim() || barFallback;
 
     const barCount = Math.min(data.length, 64);
     const startIdx = Math.max(0, data.length - barCount);
@@ -56,6 +69,10 @@
   }
 
   $effect(() => {
+    // Subscribe to resolved theme & audio state so the canvas repaints
+    // immediately on light/dark theme switches and recording state transitions.
+    void theme.current;
+    void audio.state.state;
     // draw() reads audio.state.waveformData internally, so calling it here is
     // what tracks that reactive dependency and re-runs this effect on change.
     draw();

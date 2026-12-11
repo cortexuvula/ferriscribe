@@ -106,29 +106,30 @@
   .recovery-overlay {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.55);
+    background: var(--scrim, rgba(0, 0, 0, 0.55));
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 9999;
   }
   .recovery-dialog {
-    background: var(--bg-primary, #fff);
-    color: var(--text-primary, #222);
+    background: var(--bg-card, #fff);
+    color: var(--text-primary, #212529);
+    border: 1px solid var(--border, #dee2e6);
     border-radius: 8px;
     padding: 24px;
     max-width: 540px;
     width: 90%;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
+    box-shadow: var(--shadow-lg, 0 20px 50px rgba(0, 0, 0, 0.3));
   }
   .reason-line {
     font-family: var(--font-mono, monospace);
     font-size: 0.85em;
-    color: var(--text-secondary, #555);
+    color: var(--text-secondary, #495057);
   }
   .error {
-    background: rgba(220, 53, 69, 0.1);
-    color: #b00020;
+    background: var(--danger-bg);
+    color: var(--danger-text);
     padding: 8px 12px;
     border-radius: 4px;
     margin-top: 12px;
@@ -145,11 +146,34 @@
     border: 1px solid var(--border, #ccc);
     cursor: pointer;
     font-size: 14px;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
   }
-  .btn-primary { background: var(--accent, #4c6ef5); color: white; border-color: var(--accent, #4c6ef5); }
-  .btn-danger { background: #dc3545; color: white; border-color: #dc3545; }
-  .btn-secondary { background: transparent; }
-  .btn-cancel { background: transparent; }
+  .btn-primary {
+    background: var(--accent-solid);
+    color: var(--text-inverse);
+    border-color: var(--accent-solid);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-solid-hover);
+    border-color: var(--accent-solid-hover);
+  }
+  .btn-danger {
+    background: var(--danger-solid);
+    color: var(--text-inverse);
+    border-color: var(--danger-solid);
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: var(--danger-solid-hover);
+    border-color: var(--danger-solid-hover);
+  }
+  .btn-secondary, .btn-cancel {
+    background: transparent;
+    color: var(--text-primary);
+  }
+  .btn-secondary:hover:not(:disabled),
+  .btn-cancel:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
   .wipe-confirm input {
     width: 100%;
     padding: 6px 10px;

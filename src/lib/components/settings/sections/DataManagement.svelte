@@ -219,12 +219,12 @@
     border-radius: var(--radius-sm);
     cursor: pointer;
     transition: background-color 0.15s ease;
-    background-color: var(--accent);
+    background-color: var(--accent-solid);
     color: var(--text-inverse);
   }
 
   .btn-browse:hover {
-    background-color: var(--accent-hover);
+    background-color: var(--accent-solid-hover);
   }
 
   /* Secondary actions (Import/Export) — one accent-primary per group. */

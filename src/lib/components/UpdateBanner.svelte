@@ -67,32 +67,34 @@
     justify-content: center;
     gap: 14px;
     padding: 8px 16px;
-    background-color: var(--bg-hover, #2a2a2a);
-    border-bottom: 1px solid var(--border, #333);
+    background-color: var(--bg-hover);
+    border-bottom: 1px solid var(--border);
     font-size: 13px;
     color: var(--text-primary);
     flex-shrink: 0;
   }
   .banner-text { white-space: nowrap; }
-  .banner-error { color: var(--danger, #ef4444); }
+  .banner-error { color: var(--danger-text); }
   .banner-actions { display: flex; gap: 8px; }
   .btn-install {
-    padding: 4px 14px; font-size: 12px; font-weight: 600; color: white;
-    background-color: var(--accent, #3b82f6); border: none;
-    border-radius: var(--radius-sm, 4px); cursor: pointer;
+    padding: 4px 14px; font-size: 12px; font-weight: 600; color: var(--text-inverse);
+    background-color: var(--accent-solid); border: none;
+    border-radius: var(--radius-sm); cursor: pointer;
   }
-  .btn-install:hover { background-color: var(--accent-hover, #2563eb); }
+  .btn-install:hover { background-color: var(--accent-solid-hover); }
+  .btn-install:focus-visible,
+  .btn-later:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .btn-later {
-    padding: 4px 10px; font-size: 12px; color: var(--text-muted);
+    padding: 4px 10px; font-size: 12px; color: var(--text-secondary);
     background: none; border: none; cursor: pointer; text-decoration: underline;
   }
-  .btn-later:hover { color: var(--text-secondary); }
+  .btn-later:hover { color: var(--text-primary); }
   .progress-bar {
-    flex: 1; max-width: 200px; height: 6px; background-color: var(--border, #333);
+    flex: 1; max-width: 200px; height: 6px; background-color: var(--border);
     border-radius: 3px; overflow: hidden;
   }
   .progress-fill {
-    height: 100%; background-color: var(--accent, #3b82f6);
+    height: 100%; background-color: var(--accent);
     transition: width 0.3s ease;
   }
   .installed-section {

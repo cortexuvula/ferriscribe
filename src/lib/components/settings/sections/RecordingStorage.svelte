@@ -65,12 +65,12 @@
   }
 
   .btn-browse {
-    background-color: var(--accent);
+    background-color: var(--accent-solid);
     color: var(--text-inverse);
   }
 
   .btn-browse:hover {
-    background-color: var(--accent-hover);
+    background-color: var(--accent-solid-hover);
   }
 
   .btn-reset {

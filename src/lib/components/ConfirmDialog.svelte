@@ -129,7 +129,7 @@
   .confirm-backdrop {
     position: fixed;
     inset: 0;
-    background-color: rgba(0, 0, 0, 0.6);
+    background-color: var(--scrim);
     display: flex;
     /* T1 (Stage11 sealed gate): a centered dialog taller than the viewport
        used to clip BOTH the header and the actions with no scroll path —
@@ -154,7 +154,7 @@
   }
 
   .confirm-dialog {
-    background-color: var(--bg-primary);
+    background-color: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-lg);
@@ -253,8 +253,8 @@
   }
 
   .confirm-icon.danger {
-    background-color: rgba(239, 68, 68, 0.1);
-    color: var(--danger, #ef4444);
+    background-color: var(--danger-bg);
+    color: var(--danger-text);
   }
 
   .confirm-title {
@@ -374,7 +374,7 @@
   }
 
   .btn-confirm.danger {
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
   }
 
   .btn-confirm:hover {

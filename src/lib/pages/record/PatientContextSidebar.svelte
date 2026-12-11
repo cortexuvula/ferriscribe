@@ -192,7 +192,7 @@
     border: none;
     border-bottom: 2px solid transparent;
     padding: 8px 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     cursor: pointer;
     font-size: 12px;
     margin-bottom: -1px;
@@ -213,7 +213,7 @@
 
   .dot {
     font-size: 8px;
-    color: #34d399;
+    color: var(--success-text);
     line-height: 1;
   }
 
@@ -275,7 +275,7 @@
 
   .rail-dot {
     font-size: 10px;
-    color: #34d399;
+    color: var(--success-text);
     line-height: 1;
   }
 

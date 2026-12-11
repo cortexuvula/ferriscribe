@@ -62,8 +62,8 @@
   .vocab-test {
     flex: 0 0 auto;
     padding: 12px 20px 16px;
-    border-top: 1px solid var(--border-color, #333);
-    background: var(--bg-primary, #111);
+    border-top: 1px solid var(--border);
+    background: var(--bg-secondary);
     max-height: 40vh;
     overflow-y: auto;
   }
@@ -71,10 +71,10 @@
   .vocab-test textarea {
     width: 100%;
     padding: 8px;
-    border-radius: 4px;
-    border: 1px solid var(--border-color, #444);
-    background: var(--bg-secondary, #1e1e1e);
-    color: var(--text-primary, #e0e0e0);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-primary);
     resize: vertical;
     font-family: inherit;
     font-size: 0.88rem;
@@ -83,35 +83,35 @@
   .btn-test {
     margin-top: 8px;
     padding: 6px 14px;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     border: none;
-    background: var(--accent-color, #4a9eff);
-    color: white;
+    background: var(--accent-solid);
+    color: var(--text-inverse);
     cursor: pointer;
     font-size: 0.88rem;
   }
   .btn-test:disabled { opacity: 0.5; cursor: not-allowed; }
-  .btn-test:not(:disabled):hover { filter: brightness(1.1); }
+  .btn-test:not(:disabled):hover { background: var(--accent-solid-hover); }
   .test-error {
     margin-top: 10px;
     padding: 8px 10px;
-    border-radius: 4px;
-    background: rgba(255, 107, 107, 0.1);
-    color: #ff6b6b;
+    border-radius: var(--radius-sm);
+    background: var(--danger-bg);
+    color: var(--danger-text);
     font-size: 0.85rem;
-    border: 1px solid rgba(255, 107, 107, 0.3);
+    border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
     word-wrap: break-word;
   }
   .test-result { margin-top: 10px; }
-  .test-result strong { font-size: 0.85rem; color: var(--accent-color, #4a9eff); }
+  .test-result strong { font-size: 0.85rem; color: var(--accent-solid); }
   .test-result pre {
-    background: var(--bg-secondary, #1e1e1e);
+    background: var(--bg-code);
     padding: 10px;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     white-space: pre-wrap;
     word-wrap: break-word;
     font-size: 0.85rem;
     margin-top: 6px;
-    border: 1px solid var(--border-color, #333);
+    border: 1px solid var(--border);
   }
 </style>

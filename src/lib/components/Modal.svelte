@@ -80,7 +80,7 @@
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    background-color: rgba(0, 0, 0, 0.6);
+    background-color: var(--scrim);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -92,7 +92,7 @@
   }
 
   .modal-container {
-    background-color: var(--bg-primary);
+    background-color: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-lg);
@@ -123,7 +123,7 @@
   .modal-close {
     font-size: 20px;
     line-height: 1;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     padding: 4px 8px;
     border-radius: var(--radius-sm);
     transition: color 0.15s ease, background-color 0.15s ease;
@@ -132,6 +132,11 @@
   .modal-close:hover {
     color: var(--text-primary);
     background-color: var(--bg-hover);
+  }
+
+  .modal-close:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .settings-shell {

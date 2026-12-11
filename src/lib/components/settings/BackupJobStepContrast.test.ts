@@ -108,13 +108,17 @@ describe('Stage11 P6: progress-step log contrast ≥4.5:1 on the tertiary surfac
     }
   });
 
-  it('the check is discriminating: the inherited --text-muted token still measures below 4.5:1 on --bg-tertiary in both themes', () => {
-    // Guards against a future token retune that would silently make the old
-    // rule pass; the regression threshold must actually separate the tokens.
+  it('contrast math rejects historical muted hexes while upgraded --text-muted clears 4.5:1 on --bg-tertiary', () => {
+    // Calibration: prove the WCAG math catches the historical failing pair
+    // (#868e96 on #e9ecef = 2.80:1 light; #5c5f66 on #2c2e33 = 2.12:1 dark).
+    expect(contrast('#868e96', '#e9ecef')).toBeLessThan(4.5);
+    expect(contrast('#5c5f66', '#2c2e33')).toBeLessThan(4.5);
+
+    // Upgraded --text-muted token now clears 4.5:1 even on --bg-tertiary.
     for (const theme of ['light', 'dark'] as const) {
       const muted = token(css, theme, 'text-muted');
       const tertiary = token(css, theme, 'bg-tertiary');
-      expect(contrast(muted, tertiary), `${theme}`).toBeLessThan(4.5);
+      expect(contrast(muted, tertiary), `${theme}`).toBeGreaterThanOrEqual(4.5);
     }
   });
 });

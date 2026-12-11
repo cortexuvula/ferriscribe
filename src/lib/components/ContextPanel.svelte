@@ -237,7 +237,7 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: var(--accent);
+    color: var(--accent-solid);
     background-color: color-mix(in srgb, var(--accent) 15%, transparent);
     border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
     border-radius: var(--radius-sm);
@@ -290,7 +290,7 @@
   }
 
   .template-chip.saved {
-    color: var(--accent);
+    color: var(--accent-solid);
     border-color: color-mix(in srgb, var(--accent) 40%, transparent);
     background-color: color-mix(in srgb, var(--accent) 8%, transparent);
   }
@@ -351,8 +351,8 @@
   }
 
   .context-clear:hover {
-    color: var(--danger, #ef4444);
-    border-color: var(--danger, #ef4444);
+    color: var(--danger-text);
+    border-color: var(--danger);
   }
 
   .char-counter {
@@ -362,10 +362,10 @@
   }
 
   .char-counter.warning {
-    color: var(--warning, #f59e0b);
+    color: var(--warning-text);
   }
 
   .char-counter.danger {
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
   }
 </style>

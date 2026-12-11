@@ -172,23 +172,24 @@
   .dict-overlay {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.5);
+    background: var(--scrim);
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 1000;
   }
   .dict-dialog {
-    background: var(--bg-secondary, #1e1e1e);
-    color: var(--text-primary, #e0e0e0);
-    border-radius: 8px;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
     width: 90vw;
     max-width: 560px;
     max-height: 80vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+    box-shadow: var(--shadow-lg);
   }
 
   .dict-header {
@@ -196,21 +197,21 @@
     justify-content: space-between;
     align-items: center;
     padding: 14px 20px;
-    border-bottom: 1px solid var(--border-color, #333);
+    border-bottom: 1px solid var(--border);
     flex: 0 0 auto;
   }
   .dict-header h2 { margin: 0; font-size: 1.1rem; font-weight: 600; }
   .btn-close {
     background: none;
     border: none;
-    color: var(--text-secondary, #aaa);
+    color: var(--text-secondary);
     font-size: 1.4rem;
     line-height: 1;
     padding: 4px 8px;
     cursor: pointer;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
   }
-  .btn-close:hover { background: rgba(255, 255, 255, 0.08); }
+  .btn-close:hover { background: var(--bg-hover); color: var(--text-primary); }
 
   .dict-add {
     display: flex;
@@ -222,44 +223,44 @@
     flex: 1 1 auto;
     min-width: 0;
     padding: 6px 10px;
-    border-radius: 4px;
-    border: 1px solid var(--border-color, #444);
-    background: var(--bg-primary, #111);
-    color: var(--text-primary, #e0e0e0);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-primary);
     font-size: 0.9rem;
   }
   .btn-add {
     flex: 0 0 auto;
     padding: 6px 14px;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     border: none;
-    background: var(--accent-color, #4a9eff);
-    color: white;
+    background: var(--accent-solid);
+    color: var(--text-inverse);
     cursor: pointer;
     white-space: nowrap;
     font-size: 0.9rem;
   }
   .btn-add:disabled { opacity: 0.5; cursor: not-allowed; }
-  .btn-add:not(:disabled):hover { filter: brightness(1.1); }
+  .btn-add:not(:disabled):hover { background: var(--accent-solid-hover); }
 
   .dict-error {
-    color: #ff6b6b;
+    color: var(--danger-text);
     padding: 0 20px 8px;
     font-size: 0.85rem;
   }
 
   .dict-toolbar {
     padding: 4px 20px 10px;
-    border-bottom: 1px solid var(--border-color, #333);
+    border-bottom: 1px solid var(--border);
     flex: 0 0 auto;
   }
   .search-input {
     width: 100%;
     padding: 6px 10px;
-    border-radius: 4px;
-    border: 1px solid var(--border-color, #444);
-    background: var(--bg-primary, #111);
-    color: var(--text-primary, #e0e0e0);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-primary);
     font-size: 0.9rem;
     box-sizing: border-box;
   }
@@ -272,7 +273,7 @@
   }
   .state-text {
     text-align: center;
-    color: var(--text-secondary, #888);
+    color: var(--text-secondary);
     padding: 24px 8px;
     font-size: 0.9rem;
   }
@@ -286,11 +287,11 @@
     justify-content: space-between;
     align-items: center;
     padding: 6px 4px;
-    border-bottom: 1px solid var(--border-color, #222);
+    border-bottom: 1px solid var(--border-light);
     gap: 12px;
   }
   .word {
-    font-family: 'SF Mono', Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 0.9rem;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -300,21 +301,21 @@
     flex: 0 0 auto;
     padding: 3px 10px;
     border-radius: 3px;
-    border: 1px solid #ff6b6b44;
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
     background: transparent;
-    color: #ff6b6b;
+    color: var(--danger-text);
     cursor: pointer;
     font-size: 0.78rem;
   }
-  .btn-remove:hover { background: rgba(255, 107, 107, 0.08); }
+  .btn-remove:hover { background: var(--danger-bg); color: var(--danger-text); }
 
   .dict-footer {
     padding: 10px 20px;
-    border-top: 1px solid var(--border-color, #333);
+    border-top: 1px solid var(--border);
     flex: 0 0 auto;
   }
   .footer-count {
     font-size: 0.82rem;
-    color: var(--text-secondary, #888);
+    color: var(--text-secondary);
   }
 </style>

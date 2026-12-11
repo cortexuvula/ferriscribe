@@ -127,9 +127,8 @@
 
   .item-use-when {
     font-size: 11px;
-    color: var(--accent);
+    color: var(--accent-solid);
     margin-top: 3px;
-    opacity: 0.85;
   }
 
   .item-action {
@@ -142,8 +141,8 @@
     align-items: center;
     gap: 8px;
     padding: 8px 16px;
-    background-color: var(--accent);
-    color: white;
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
     border-radius: var(--radius-sm);
     font-size: 13px;
     font-weight: 500;
@@ -151,7 +150,7 @@
   }
 
   .btn-generate:hover:not(:disabled) {
-    background-color: var(--accent-hover);
+    background-color: var(--accent-solid-hover);
   }
 
   .btn-generate:disabled {
@@ -163,8 +162,8 @@
     display: inline-block;
     width: 12px;
     height: 12px;
-    border: 2px solid rgba(255, 255, 255, 0.3);
-    border-top-color: white;
+    border: 2px solid color-mix(in srgb, var(--text-inverse) 30%, transparent);
+    border-top-color: var(--text-inverse);
     border-radius: 50%;
     animation: spin 0.6s linear infinite;
   }
@@ -191,14 +190,14 @@
     border-color: var(--warning);
   }
   .output-badge.current { border-color: var(--success); color: var(--text-primary); }
-  .failed-badge { border-color: var(--danger); color: var(--danger); }
+  .failed-badge { border-color: var(--danger); color: var(--danger-text); background: var(--danger-bg); }
   .stale-hint, .output-hint { font-size: 12px; color: var(--text-secondary); margin: 6px 0 0; }
 
   .btn-regenerate {
     padding: 6px 12px;
     font-size: 12px;
     font-weight: 500;
-    color: var(--accent);
+    color: var(--accent-solid);
     background-color: color-mix(in srgb, var(--accent) 10%, transparent);
     border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
     border-radius: var(--radius-sm);
@@ -234,9 +233,9 @@
   }
 
   .btn-copy.copied {
-    color: var(--success, #22c55e);
-    border-color: var(--success, #22c55e);
-    background-color: color-mix(in srgb, var(--success, #22c55e) 10%, transparent);
+    color: var(--success-text);
+    border-color: var(--success);
+    background-color: var(--success-bg);
   }
 
   .icd-list-row {

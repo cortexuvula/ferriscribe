@@ -114,8 +114,11 @@ export interface TrashedRecordingSummary {
 // max_retry_attempts, auto_generate_referral/letter, auto_index_rag). They round-
 // trip through this type without being modeled here; if the frontend ever reads
 // or writes one, add it here so the typo guard kicks in.
+export type ThemePreference = 'system' | 'light' | 'dark';
+export type ResolvedTheme = 'light' | 'dark';
+
 export interface AppConfig {
-  theme: 'dark' | 'light';
+  theme: ThemePreference;
   language: string;
   /** Physician's language for the Translate tab (BCP-47 base code, e.g.
    *  "en"). Mirrors `translation_provider_language` in

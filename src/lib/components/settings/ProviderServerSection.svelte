@@ -272,7 +272,7 @@
 
   .field-error {
     font-size: 11px;
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
   .form-group-divider {
@@ -289,7 +289,7 @@
 
   .subsection-hint {
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     margin: 0 0 12px;
     line-height: 1.5;
   }
@@ -334,11 +334,11 @@
   }
 
   .test-result.test-success {
-    color: var(--success);
+    color: var(--success-text);
   }
 
   .test-result.test-error {
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
   }
 
   .form-row {
@@ -350,7 +350,7 @@
 
   .form-hint {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     margin: 4px 0 0;
     line-height: 1.5;
   }

@@ -58,7 +58,7 @@
   .fatal-overlay {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.6);
+    background: var(--scrim, rgba(0, 0, 0, 0.6));
     display: flex;
     align-items: center;
     justify-content: center;
@@ -67,13 +67,14 @@
   }
 
   .fatal-dialog {
-    background: var(--bg-primary, #1a1a1a);
-    color: var(--text-primary, #e5e5e5);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
     border-radius: 8px;
     padding: 28px;
     max-width: 560px;
     width: 100%;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.4);
+    box-shadow: var(--shadow-lg);
     text-align: center;
   }
 
@@ -91,14 +92,15 @@
   p {
     font-size: 14px;
     line-height: 1.5;
-    color: var(--text-secondary, #a0a0a0);
+    color: var(--text-secondary);
     margin: 8px 0;
   }
 
   details {
     text-align: left;
     margin: 16px 0;
-    background: rgba(220, 38, 38, 0.08);
+    background: var(--danger-bg);
+    border: 1px solid var(--border);
     border-radius: 6px;
     padding: 10px 14px;
   }
@@ -107,15 +109,15 @@
     cursor: pointer;
     font-size: 13px;
     font-weight: 500;
-    color: var(--text-secondary, #a0a0a0);
+    color: var(--danger-text);
   }
 
   .error-detail {
     font-family: var(--font-mono, monospace);
     font-size: 12px;
     line-height: 1.5;
-    color: var(--text-primary, #e5e5e5);
-    background: rgba(0, 0, 0, 0.25);
+    color: var(--text-primary);
+    background: var(--bg-code);
     padding: 10px;
     border-radius: 4px;
     white-space: pre-wrap;
@@ -129,20 +131,21 @@
     font-size: 12px;
     padding: 4px 10px;
     background: none;
-    border: 1px solid var(--border, #444);
+    border: 1px solid var(--border);
     border-radius: 4px;
-    color: var(--text-secondary, #a0a0a0);
+    color: var(--text-secondary);
     cursor: pointer;
   }
 
   .btn-copy:hover {
-    color: var(--text-primary, #e5e5e5);
-    border-color: var(--accent, #3b82f6);
+    color: var(--text-primary);
+    border-color: var(--accent);
+    background: var(--bg-hover);
   }
 
   .hint {
     font-size: 12px;
-    color: var(--text-muted, #7a7a7a);
+    color: var(--text-muted);
     margin-top: 16px;
     line-height: 1.5;
   }
@@ -161,12 +164,12 @@
     cursor: pointer;
     font-size: 14px;
     font-weight: 500;
-    background-color: var(--accent, #3b82f6);
-    color: white;
-    transition: opacity 0.15s ease;
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
+    transition: background-color 0.15s ease;
   }
 
   .btn-primary:hover {
-    opacity: 0.9;
+    background-color: var(--accent-solid-hover);
   }
 </style>

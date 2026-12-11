@@ -525,8 +525,8 @@
   .specialty-select {
     width: 100%;
     min-height: 44px;
-    padding: 0.4rem 0.5rem;
-    background: var(--bg-input);
+    padding: 0.4rem 28px 0.4rem 0.5rem;
+    background-color: var(--bg-input);
     color: var(--text-primary);
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -559,7 +559,7 @@
   .specialty-warning {
     margin: 0;
     font-size: 0.85rem;
-    color: var(--warning);
+    color: var(--warning-text);
   }
 
   .prompts-layout {
@@ -622,13 +622,45 @@
   }
 
   .prompts-status .dirty-indicator {
-    color: var(--warning);
+    color: var(--warning-text);
   }
 
   .prompts-actions {
     display: flex;
     flex-wrap: wrap;
     gap: 0.5rem;
+  }
+
+  .btn {
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .btn-primary {
+    background: var(--accent-solid);
+    color: var(--text-inverse);
+    border-color: transparent;
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-solid-hover);
+    color: var(--text-inverse);
   }
 
   .prompts-loading {

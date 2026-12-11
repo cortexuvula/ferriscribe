@@ -74,8 +74,8 @@
   }
 
   .user .bubble {
-    background-color: var(--accent);
-    color: white;
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
     border-bottom-right-radius: 2px;
   }
 
@@ -98,12 +98,15 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    opacity: 0.7;
   }
 
   .time {
     font-size: 10px;
-    opacity: 0.5;
+  }
+
+  .assistant .role,
+  .assistant .time {
+    color: var(--text-secondary);
   }
 
   .copy-btn {
@@ -111,7 +114,7 @@
     padding: 1px 8px;
     font-size: 10px;
     line-height: 1.5;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     background: transparent;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm, 4px);
@@ -155,6 +158,6 @@
   .assistant .tool-badge {
     background-color: var(--bg-tertiary);
     border-color: var(--border);
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 </style>

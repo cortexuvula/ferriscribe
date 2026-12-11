@@ -323,8 +323,8 @@
   .send-btn {
     align-self: flex-end;
     padding: 8px 16px;
-    background-color: var(--accent);
-    color: white;
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
     border-radius: var(--radius-md);
     font-size: 13px;
     font-weight: 500;
@@ -333,7 +333,7 @@
   }
 
   .send-btn:hover:not(:disabled) {
-    background-color: var(--accent-hover);
+    background-color: var(--accent-solid-hover);
   }
 
   .send-btn:disabled {

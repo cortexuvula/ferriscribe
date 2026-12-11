@@ -174,7 +174,7 @@
 
   .hint {
     font-size: 13px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .lw-section {
@@ -207,7 +207,7 @@
 
   .field-label {
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .paste-divider {
@@ -238,6 +238,10 @@
     background-color: var(--bg-primary);
     color: var(--text-primary);
     font-family: inherit;
+  }
+
+  select {
+    padding-right: 28px;
   }
 
   textarea {
@@ -272,16 +276,16 @@
     padding: 10px 24px;
     font-size: 14px;
     font-weight: 500;
-    color: white;
-    background-color: var(--accent);
+    color: var(--text-inverse);
+    background-color: var(--accent-solid);
     border: none;
     border-radius: var(--radius-md);
     cursor: pointer;
-    transition: opacity 0.15s ease;
+    transition: background-color 0.15s ease;
   }
 
   .btn-primary:hover:not(:disabled) {
-    opacity: 0.9;
+    background-color: var(--accent-solid-hover);
   }
 
   .btn-primary:disabled {
@@ -330,10 +334,10 @@
     gap: 12px;
     padding: 10px 14px;
     margin-bottom: 20px;
-    background-color: rgba(239, 68, 68, 0.1);
-    border: 1px solid var(--danger, #ef4444);
+    background-color: var(--danger-bg);
+    border: 1px solid var(--danger);
     border-radius: var(--radius-sm);
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
     font-size: 13px;
   }
 

@@ -31,7 +31,7 @@
 
 <style>
   h2 { font-size: 18px; font-weight: 600; margin: 0 0 4px; color: var(--text-primary); }
-  .hint { font-size: 13px; color: var(--text-muted); margin: 0 0 16px; }
+  .hint { font-size: 13px; color: var(--text-secondary); margin: 0 0 16px; }
   .mode-cards { display: flex; flex-direction: column; gap: 12px; }
   .mode-card {
     display: flex; align-items: flex-start; gap: 14px; text-align: left;
@@ -43,11 +43,11 @@
   .mode-icon { font-size: 26px; line-height: 1; flex-shrink: 0; }
   .mode-info { display: flex; flex-direction: column; gap: 3px; }
   .mode-info strong { font-size: 14px; color: var(--text-primary); }
-  .mode-info span { font-size: 12px; color: var(--text-muted); line-height: 1.4; }
+  .mode-info span { font-size: 12px; color: var(--text-secondary); line-height: 1.4; }
   .btn-skip {
     margin-top: 16px; align-self: center; padding: 6px 14px; font-size: 12px;
-    color: var(--text-muted); background: none; border: none; cursor: pointer;
+    color: var(--text-secondary); background: none; border: none; cursor: pointer;
     text-decoration: underline;
   }
-  .btn-skip:hover { color: var(--text-secondary); }
+  .btn-skip:hover { color: var(--text-primary); }
 </style>

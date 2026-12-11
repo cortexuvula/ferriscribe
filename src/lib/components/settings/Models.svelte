@@ -484,7 +484,7 @@
   .value-display {
     font-size: 12px;
     font-weight: 600;
-    color: var(--accent);
+    color: var(--accent-solid);
     background-color: var(--accent-light);
     padding: 1px 6px;
     border-radius: var(--radius-sm);

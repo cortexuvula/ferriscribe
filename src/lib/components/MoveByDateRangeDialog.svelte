@@ -291,7 +291,7 @@
   .move-backdrop {
     position: fixed;
     inset: 0;
-    background-color: rgba(0, 0, 0, 0.6);
+    background-color: var(--scrim);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -303,7 +303,7 @@
   }
 
   .move-dialog {
-    background-color: var(--bg-primary);
+    background-color: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-lg);
@@ -360,7 +360,7 @@
   .move-helper {
     font-size: 12px;
     line-height: 1.5;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     margin: 0;
   }
 
@@ -372,13 +372,13 @@
 
   .move-sub {
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     margin: 0;
   }
 
   .move-error {
     font-size: 13px;
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
     margin: 0;
   }
 
@@ -405,7 +405,8 @@
   }
 
   .btn-confirm {
-    color: var(--accent);
+    color: var(--accent-solid);
+    font-weight: 600;
   }
 
   .btn-confirm:hover:not(:disabled) {

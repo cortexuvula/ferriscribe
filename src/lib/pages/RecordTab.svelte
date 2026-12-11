@@ -714,7 +714,7 @@
     margin-bottom: 10px;
     border: 1px solid var(--warning, #d97706);
     border-radius: var(--radius-md);
-    background: color-mix(in srgb, var(--warning) 8%, transparent);
+    background: var(--warning-bg);
     font-size: 13px;
     color: var(--text-primary);
   }
@@ -722,19 +722,22 @@
   .nudge-action {
     flex-shrink: 0;
     padding: 6px 14px;
-    background: var(--accent);
-    color: white;
+    background: var(--accent-solid);
+    color: var(--text-inverse);
     border: none;
     border-radius: var(--radius-sm);
     cursor: pointer;
     font-size: 12px;
     font-weight: 500;
   }
+  .nudge-action:hover {
+    background: var(--accent-solid-hover);
+  }
   .nudge-dismiss {
     flex-shrink: 0;
     background: none;
     border: none;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     cursor: pointer;
     font-size: 13px;
     padding: 2px 6px;

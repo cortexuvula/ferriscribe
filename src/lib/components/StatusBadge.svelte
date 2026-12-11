@@ -36,10 +36,10 @@
   });
 
   const color = $derived(
-    conn === 'lan' || conn === 'local' ? '#0a0' :
-    conn === 'tailscale' ? '#0a8' :
-    conn === 'reconnecting' ? '#fa0' :
-    '#c00'
+    conn === 'lan' || conn === 'local' ? 'var(--success)' :
+    conn === 'tailscale' ? 'var(--info)' :
+    conn === 'reconnecting' ? 'var(--warning)' :
+    'var(--danger)'
   );
 
   const label = $derived(

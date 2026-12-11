@@ -74,4 +74,11 @@
       opacity: 1;
     }
   }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ocr-progress,
+    .spinner {
+      animation: none;
+    }
+  }
 </style>

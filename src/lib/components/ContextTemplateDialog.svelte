@@ -228,50 +228,51 @@
   .ct-overlay {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.5);
+    background: var(--scrim);
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 1000;
   }
   .ct-dialog {
-    background: var(--bg-secondary, #1e1e1e);
-    color: var(--text-primary, #e0e0e0);
-    border-radius: 8px;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
     width: 90vw;
     max-width: 820px;
     max-height: 85vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+    box-shadow: var(--shadow-lg);
   }
   .ct-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
     padding: 14px 20px;
-    border-bottom: 1px solid var(--border-color, #333);
+    border-bottom: 1px solid var(--border);
     flex: 0 0 auto;
   }
   .ct-header h2 { margin: 0; font-size: 1.1rem; font-weight: 600; }
   .btn-close {
     background: none;
     border: none;
-    color: var(--text-secondary, #aaa);
+    color: var(--text-secondary);
     font-size: 1.4rem;
     line-height: 1;
     padding: 4px 8px;
     cursor: pointer;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
   }
-  .btn-close:hover { background: rgba(255, 255, 255, 0.08); }
+  .btn-close:hover { background: var(--bg-hover); color: var(--text-primary); }
 
   .ct-toolbar {
     display: flex;
     gap: 8px;
     padding: 10px 20px;
-    border-bottom: 1px solid var(--border-color, #333);
+    border-bottom: 1px solid var(--border);
     flex: 0 0 auto;
     align-items: center;
   }
@@ -279,98 +280,99 @@
     flex: 1 1 auto;
     min-width: 0;
     padding: 6px 10px;
-    border-radius: 4px;
-    border: 1px solid var(--border-color, #444);
-    background: var(--bg-primary, #111);
-    color: var(--text-primary, #e0e0e0);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-primary);
     font-size: 0.9rem;
   }
   .btn-add {
     flex: 0 0 auto;
     padding: 6px 14px;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     border: none;
-    background: var(--accent-color, #4a9eff);
-    color: white;
+    background: var(--accent-solid);
+    color: var(--text-inverse);
     cursor: pointer;
     white-space: nowrap;
     font-size: 0.9rem;
   }
-  .btn-add:hover { filter: brightness(1.1); }
+  .btn-add:hover { background: var(--accent-solid-hover); }
 
   .ct-body { flex: 1 1 auto; overflow-y: auto; min-height: 0; }
 
   .ct-form {
     padding: 14px 20px;
-    border-bottom: 1px solid var(--border-color, #333);
-    background: var(--bg-primary, #111);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-secondary);
   }
   .form-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
   .form-header h3 { margin: 0; font-size: 0.95rem; font-weight: 600; }
   .btn-close-form {
-    background: none; border: none; color: var(--text-secondary, #888);
+    background: none; border: none; color: var(--text-secondary);
     font-size: 1.2rem; line-height: 1; padding: 2px 6px; cursor: pointer; border-radius: 3px;
   }
-  .btn-close-form:hover { background: rgba(255, 255, 255, 0.08); }
+  .btn-close-form:hover { background: var(--bg-hover); color: var(--text-primary); }
   .form-error {
-    color: #ff6b6b; margin-bottom: 10px; font-size: 0.85rem;
-    padding: 6px 10px; background: rgba(255, 107, 107, 0.1); border-radius: 4px;
+    color: var(--danger-text); margin-bottom: 10px; font-size: 0.85rem;
+    padding: 6px 10px; background: var(--danger-bg); border-radius: var(--radius-sm);
+    border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
   }
-  .field { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; color: var(--text-secondary, #aaa); margin-bottom: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 10px; }
   .field span { font-weight: 500; }
   .field input, .field textarea {
     padding: 7px 10px;
-    border-radius: 4px;
-    border: 1px solid var(--border-color, #444);
-    background: var(--bg-secondary, #1e1e1e);
-    color: var(--text-primary, #e0e0e0);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-primary);
     font-size: 0.9rem;
     font-family: inherit;
   }
   .field textarea { resize: vertical; min-height: 80px; }
   .form-actions { display: flex; gap: 8px; }
   .btn-save {
-    padding: 7px 18px; border-radius: 4px; border: none;
-    background: var(--accent-color, #4a9eff); color: white; cursor: pointer; font-size: 0.9rem;
+    padding: 7px 18px; border-radius: var(--radius-sm); border: none;
+    background: var(--accent-solid); color: var(--text-inverse); cursor: pointer; font-size: 0.9rem;
   }
-  .btn-save:hover { filter: brightness(1.1); }
+  .btn-save:hover { background: var(--accent-solid-hover); }
   .btn-cancel {
-    padding: 7px 18px; border-radius: 4px;
-    border: 1px solid var(--border-color, #444); background: transparent;
-    color: var(--text-primary, #e0e0e0); cursor: pointer; font-size: 0.9rem;
+    padding: 7px 18px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border); background: transparent;
+    color: var(--text-primary); cursor: pointer; font-size: 0.9rem;
   }
-  .btn-cancel:hover { background: rgba(255, 255, 255, 0.05); }
+  .btn-cancel:hover { background: var(--bg-hover); }
 
   .ct-list-wrap { padding: 8px 20px 16px; }
-  .loading-text, .empty-text { text-align: center; color: var(--text-secondary, #888); padding: 32px; font-size: 0.9rem; }
+  .loading-text, .empty-text { text-align: center; color: var(--text-secondary); padding: 32px; font-size: 0.9rem; }
   .ct-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; table-layout: fixed; }
   .ct-table th {
-    text-align: left; padding: 8px; border-bottom: 1px solid var(--border-color, #333);
-    color: var(--text-secondary, #888); font-weight: 500; font-size: 0.8rem;
+    text-align: left; padding: 8px; border-bottom: 1px solid var(--border);
+    color: var(--text-secondary); font-weight: 500; font-size: 0.8rem;
     text-transform: uppercase; letter-spacing: 0.03em;
-    position: sticky; top: 0; background: var(--bg-secondary, #1e1e1e); z-index: 1;
+    position: sticky; top: 0; background: var(--bg-card); z-index: 1;
   }
   .ct-table td {
-    padding: 8px; border-bottom: 1px solid var(--border-color, #222);
+    padding: 8px; border-bottom: 1px solid var(--border-light);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .ct-table tr:hover td { background: rgba(255, 255, 255, 0.03); }
+  .ct-table tr:hover td { background: var(--bg-hover); }
   .name-cell { width: 200px; font-weight: 500; }
-  .body-cell { color: var(--text-secondary, #bbb); }
+  .body-cell { color: var(--text-secondary); }
   .truncate { max-width: 0; }
   .col-actions { width: 110px; }
   .actions { display: flex; gap: 4px; }
   .btn-edit, .btn-delete {
-    padding: 3px 10px; border-radius: 3px; border: 1px solid var(--border-color, #444);
-    background: transparent; color: var(--text-secondary, #bbb); cursor: pointer; font-size: 0.78rem;
+    padding: 3px 10px; border-radius: 3px; border: 1px solid var(--border);
+    background: transparent; color: var(--text-secondary); cursor: pointer; font-size: 0.78rem;
   }
-  .btn-edit:hover { background: rgba(255, 255, 255, 0.05); }
-  .btn-delete { color: #ff6b6b; border-color: #ff6b6b44; }
-  .btn-delete:hover { background: rgba(255, 107, 107, 0.08); }
+  .btn-edit:hover { background: var(--bg-hover); color: var(--text-primary); }
+  .btn-delete { color: var(--danger-text); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+  .btn-delete:hover { background: var(--danger-bg); color: var(--danger-text); }
 
   .ct-footer {
-    padding: 10px 20px; border-top: 1px solid var(--border-color, #333);
+    padding: 10px 20px; border-top: 1px solid var(--border);
     display: flex; justify-content: flex-end; align-items: center; flex: 0 0 auto;
   }
-  .footer-count { font-size: 0.82rem; color: var(--text-secondary, #888); }
+  .footer-count { font-size: 0.82rem; color: var(--text-secondary); }
 </style>

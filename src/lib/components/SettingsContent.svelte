@@ -147,7 +147,7 @@
   .settings-warning { flex-shrink: 0; padding: 12px 24px 0; }
   .settings-content { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 32px; container-type: inline-size; }
   .settings-page { max-width: 840px; margin: 0 auto; min-width: 0; }
-  .settings-back { min-height: 44px; color: var(--accent); margin-bottom: 12px; }
+  .settings-back { min-height: 44px; color: var(--settings-link); margin-bottom: 12px; }
   @media (max-width: 700px) {
     .settings-nav { width: 200px; padding: 12px 6px; }
     .settings-content { padding: 24px; }

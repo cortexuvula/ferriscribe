@@ -52,7 +52,7 @@
 
 <style>
   h2 { font-size: 18px; font-weight: 600; margin: 0 0 4px; color: var(--text-primary); }
-  .hint { font-size: 13px; color: var(--text-muted); margin: 0 0 16px; line-height: 1.5; }
+  .hint { font-size: 13px; color: var(--text-secondary); margin: 0 0 16px; line-height: 1.5; }
   .folder-row { display: flex; flex-direction: column; gap: 10px; margin-bottom: 20px; }
   .folder-path {
     font-size: 12px; font-family: ui-monospace, monospace; padding: 8px 10px;
@@ -68,12 +68,12 @@
   }
   .btn-secondary:hover { border-color: var(--accent, #3b82f6); }
   .btn-done {
-    width: 100%; padding: 12px; font-size: 14px; font-weight: 600; color: white;
-    background-color: var(--accent, #3b82f6); border: none;
+    width: 100%; padding: 12px; font-size: 14px; font-weight: 600; color: var(--text-inverse);
+    background-color: var(--accent-solid); border: none;
     border-radius: var(--radius-md, 8px); cursor: pointer;
     transition: background-color 0.15s ease;
   }
-  .btn-done:hover:not(:disabled) { background-color: var(--accent-hover, #2563eb); }
+  .btn-done:hover:not(:disabled) { background-color: var(--accent-solid-hover); }
   .btn-done:disabled { opacity: 0.6; cursor: not-allowed; }
-  .finish-error { font-size: 12px; color: var(--danger, #ef4444); margin: 0 0 8px; }
+  .finish-error { font-size: 12px; color: var(--danger-text); margin: 0 0 8px; }
 </style>

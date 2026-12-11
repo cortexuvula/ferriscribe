@@ -104,14 +104,14 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.6);
+    background: var(--scrim);
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 1500;
   }
   .dialog {
-    background: var(--bg-primary);
+    background: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     padding: 20px 24px;
@@ -199,14 +199,17 @@
     color: var(--text-primary);
   }
   .btn-start {
-    background: var(--accent);
-    color: white;
-    border-color: var(--accent);
+    background: var(--accent-solid);
+    color: var(--text-inverse);
+    border-color: var(--accent-solid);
   }
   .btn-start:disabled {
     opacity: 0.5;
     cursor: not-allowed;
   }
-  .btn-start:not(:disabled):hover { filter: brightness(1.1); }
+  .btn-start:not(:disabled):hover {
+    background: var(--accent-solid-hover);
+    border-color: var(--accent-solid-hover);
+  }
   .btn-cancel:hover { background: var(--bg-hover); }
 </style>

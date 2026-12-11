@@ -481,7 +481,7 @@
   .status-facts { margin: 0 0 10px 0; padding-left: 18px; font-size: 12px; color: var(--text-secondary); }
   .status-facts li { overflow-wrap: anywhere; }
   .status-facts code { font-size: 11px; overflow-wrap: anywhere; }
-  .fail-line { color: var(--danger, #ef4444); }
+  .fail-line { color: var(--danger-text); }
   .job-log {
     font-family: ui-monospace, monospace;
     font-size: 11px;
@@ -492,8 +492,8 @@
     overflow-y: auto;
     margin-bottom: 12px;
   }
-  .job-line.ok { color: var(--success, #22c55e); }
-  .job-line.fail { color: var(--danger, #ef4444); }
+  .job-line.ok { color: var(--success-text); }
+  .job-line.fail { color: var(--danger-text); }
   /* Stage11 P6: the inherited --text-muted step text measured 2.801:1 light
      / 2.124:1 dark on the .job-log --bg-tertiary surface (sealed Stage09
      rendered gate) — below the 4.5:1 WCAG AA floor for this meaningful 11px
@@ -502,8 +502,8 @@
      Background, size, layout and distinct ok/fail cues unchanged. */
   .job-line.step { color: var(--text-primary); }
   .message { overflow-wrap: anywhere; }
-  .message.ok { color: var(--success, #22c55e); font-size: 13px; margin: 8px 0; }
-  .message.error { color: var(--danger, #ef4444); font-size: 13px; margin: 8px 0; }
+  .message.ok { color: var(--success-text); font-size: 13px; margin: 8px 0; }
+  .message.error { color: var(--danger-text); font-size: 13px; margin: 8px 0; }
   .form-group-divider { border-top: 1px solid var(--border); margin: 20px 0 16px; }
   /* Stage04 finding 4 (Stage07 scoped fix): the inherited --text-muted
      hint measured 3.32:1 light / 2.69:1 dark at 12px — below the 4.5:1
@@ -521,6 +521,7 @@
     cursor: pointer;
   }
   .btn-secondary:disabled { opacity: 0.5; cursor: default; }
-  .btn-secondary.danger { border-color: var(--danger, #ef4444); color: var(--danger, #ef4444); }
+  .btn-secondary.danger { border-color: color-mix(in srgb, var(--danger) 45%, transparent); color: var(--danger-text); }
+  .btn-secondary.danger:hover:not(:disabled) { background: var(--danger-bg); }
   .callout-slot { margin-bottom: 10px; }
 </style>

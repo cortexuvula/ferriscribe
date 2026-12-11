@@ -481,7 +481,7 @@
     height: 24px;
     font-size: 16px;
     line-height: 1;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     background: transparent;
     border: none;
     border-radius: var(--radius-sm);
@@ -529,7 +529,7 @@
   .select-month {
     flex: 1 1 0;
     min-height: 28px;
-    padding: 2px 4px;
+    padding: 2px 28px 2px 6px;
     font-size: 12px;
     color: var(--text-primary);
     background-color: var(--bg-input);
@@ -549,7 +549,7 @@
     font-size: 10px;
     font-weight: 600;
     text-align: center;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .day {
@@ -582,12 +582,12 @@
 
   .sel-mark {
     margin-right: 2px;
-    color: var(--accent);
+    color: var(--accent-solid);
   }
 
   .day-count {
     font-size: 10px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .day-selected .day-count {
@@ -612,11 +612,11 @@
     margin-top: 4px;
     border-top: 1px solid var(--border-light);
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .status-error {
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
   .status-subtle {
@@ -627,7 +627,7 @@
     padding: 2px 12px;
     font-size: 12px;
     font-weight: 500;
-    color: var(--accent);
+    color: var(--accent-solid);
     background-color: transparent;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);

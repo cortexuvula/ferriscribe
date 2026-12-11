@@ -106,7 +106,7 @@
 <style>
   .training-corpus { display: flex; flex-direction: column; gap: 1rem; padding: 1rem; }
   .tc-header h2 { margin: 0 0 0.25rem 0; }
-  .tc-summary { color: var(--text-muted); margin: 0; }
+  .tc-summary { color: var(--text-secondary); margin: 0; }
   .tc-tabs { display: flex; gap: 0.5rem; border-bottom: 1px solid var(--border); }
   .tc-tabs button {
     background: none;
@@ -114,7 +114,7 @@
     padding: 0.5rem 1rem;
     cursor: pointer;
     border-bottom: 2px solid transparent;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
   .tc-tabs button.active { color: var(--text-primary); border-bottom-color: var(--accent); }
   .tc-view { flex: 1; overflow: auto; }

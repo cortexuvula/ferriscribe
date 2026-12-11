@@ -24,6 +24,15 @@
     { id: 'letter',         label: 'Letter',         icon: '✉' },
     { id: 'peer_discussion', label: 'Peer Discussion', icon: '👥' },
   ];
+
+  async function handleThemeToggle() {
+    const next = theme.toggle();
+    try {
+      await settings.updateField('theme', next);
+    } catch {
+      console.warn('Failed to persist theme preference');
+    }
+  }
 </script>
 
 <aside class="sidebar">
@@ -60,12 +69,23 @@
   </div>
 
   <div class="sidebar-footer">
-    <button class="footer-btn" onclick={() => { theme.toggle(); settings.updateField('theme', theme.current); }} title="Toggle theme">
-      <span>☀/🌙</span>
-      <span>Theme</span>
+    <button
+      class="footer-btn"
+      onclick={handleThemeToggle}
+      title={theme.current === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+      aria-label={theme.current === 'dark' ? 'Theme: Dark. Switch to light theme' : 'Theme: Light. Switch to dark theme'}
+    >
+      <span aria-hidden="true">{theme.current === 'dark' ? '🌙' : '☀'}</span>
+      <span>{theme.current === 'dark' ? 'Dark' : 'Light'}</span>
     </button>
-    <button class="footer-btn" onclick={() => (activeTab = 'settings')} title="Settings">
-      <span>⚙</span>
+    <button
+      class="footer-btn"
+      class:active={activeTab === 'settings'}
+      aria-current={activeTab === 'settings' ? 'page' : undefined}
+      onclick={() => (activeTab = 'settings')}
+      title="Settings"
+    >
+      <span aria-hidden="true">⚙</span>
       <span>Settings</span>
     </button>
   </div>
@@ -101,7 +121,7 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.08em;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     padding: 4px 8px 6px 8px;
   }
 
@@ -110,11 +130,12 @@
     align-items: center;
     gap: 10px;
     width: 100%;
-    padding: 7px 8px;
+    padding: 7px 8px 7px 5px;
+    border-left: 3px solid transparent;
     border-radius: var(--radius-sm);
     font-size: 13px;
     color: var(--text-secondary);
-    transition: background-color 0.12s ease, color 0.12s ease;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
     text-align: left;
   }
 
@@ -125,7 +146,8 @@
 
   .nav-item.active {
     background-color: var(--accent-light);
-    color: var(--accent);
+    border-left-color: var(--accent);
+    color: var(--text-primary);
     font-weight: 500;
   }
 
@@ -156,12 +178,18 @@
     padding: 6px 4px;
     border-radius: var(--radius-sm);
     font-size: 10px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     transition: background-color 0.12s ease, color 0.12s ease;
   }
 
   .footer-btn:hover {
     background-color: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .footer-btn.active {
+    background-color: var(--accent-light);
+    color: var(--text-primary);
+    font-weight: 500;
   }
 </style>

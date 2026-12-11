@@ -147,8 +147,8 @@
 </section>
 
 <style>
-  .error { color: var(--danger); margin-top: 0.5rem; }
-  .hint { color: var(--text-muted, #888); }
+  .error { color: var(--danger-text); margin-top: 0.5rem; }
+  .hint { color: var(--text-secondary); }
 
   .servers { list-style: none; padding: 0; margin: 0 0 0.5rem 0; }
   .servers li {
@@ -163,8 +163,8 @@
   .server-name { font-size: 1rem; }
   .server-host {
     font-size: 0.85rem;
-    color: var(--text-muted, #888);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
   }
 
   .label-row {
@@ -211,7 +211,7 @@
     align-items: center;
     justify-content: center;
     border-radius: 50%;
-    background: var(--success);
+    background: var(--success-solid);
     color: var(--text-inverse);
     font-weight: 700;
   }
@@ -222,7 +222,7 @@
     margin: 0 0 0.75rem 0;
     font-size: 0.92rem;
   }
-  .paired-details dt { color: var(--text-muted, #888); }
+  .paired-details dt { color: var(--text-secondary); }
   .paired-details dd { margin: 0; }
   .paired-details code {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -243,20 +243,22 @@
     border-color: var(--accent);
   }
   .btn-primary {
-    background: var(--accent);
-    border-color: var(--accent);
+    background: var(--accent-solid);
+    border-color: transparent;
     color: var(--text-inverse);
   }
   .btn-primary:hover:not(:disabled) {
-    background: var(--accent-hover);
-    border-color: var(--accent-hover);
+    background: var(--accent-solid-hover);
+    border-color: transparent;
+    color: var(--text-inverse);
   }
   .btn-danger {
-    border-color: var(--danger);
-    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+    color: var(--danger-text);
   }
   .btn-danger:hover:not(:disabled) {
-    background: var(--danger);
+    background: var(--danger-solid);
+    border-color: transparent;
     color: var(--text-inverse);
   }
 </style>

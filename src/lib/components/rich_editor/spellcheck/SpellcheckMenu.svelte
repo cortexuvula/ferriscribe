@@ -136,10 +136,10 @@
     position: fixed;
     z-index: 100;
     min-width: 200px;
-    background: var(--bg-secondary);
+    background: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: 6px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+    box-shadow: var(--shadow-lg);
     padding: 4px;
     display: flex;
     flex-direction: column;
@@ -161,7 +161,7 @@
   }
   .empty {
     padding: 6px 10px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-size: 13px;
     font-style: italic;
   }

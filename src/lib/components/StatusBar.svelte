@@ -93,7 +93,7 @@
     justify-content: space-between;
     padding: 0 12px;
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     flex-shrink: 0;
   }
 
@@ -115,11 +115,11 @@
   }
 
   .status-indicator.recording {
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
   .status-indicator.paused {
-    color: var(--warning);
+    color: var(--warning-text);
   }
 
   .status-indicator.stopped {
@@ -127,7 +127,7 @@
   }
 
   .status-indicator.ready {
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .status-timer {
@@ -155,14 +155,14 @@
     cursor: default;
   }
   .sharing-badge.server {
-    background: rgba(22, 163, 74, 0.15);
-    color: #16a34a;
-    border: 1px solid rgba(22, 163, 74, 0.35);
+    background: var(--success-bg);
+    color: var(--success-text);
+    border: 1px solid color-mix(in srgb, var(--success) 35%, transparent);
   }
   .sharing-badge.client {
-    background: rgba(37, 99, 235, 0.15);
-    color: #2563eb;
-    border: 1px solid rgba(37, 99, 235, 0.35);
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
+    color: var(--accent-solid);
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   }
   .sharing-badge .dot {
     width: 7px;

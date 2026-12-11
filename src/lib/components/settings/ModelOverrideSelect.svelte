@@ -60,7 +60,7 @@
 
   .form-hint {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     margin: 4px 0 0;
     line-height: 1.5;
   }

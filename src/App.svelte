@@ -137,9 +137,14 @@
     }
   });
 
-  // Keep theme in sync with the loaded settings state.
+  // Keep theme in sync with the loaded settings state. Gated on
+  // settings.loaded so pre-paint hydration (public/theme-init.js + cached
+  // localStorage preference) isn't overwritten by defaults before IPC
+  // resolves, and recovery/fatal boot screens preserve the user's theme.
   $effect(() => {
-    theme.set(settings.state.theme);
+    if (settings.loaded) {
+      theme.set(settings.state.theme);
+    }
   });
 
   // Keep the spellchecker's bundled-medical-wordlist flag in sync with
@@ -645,15 +650,15 @@
     padding: 10px 24px;
     font-size: 14px;
     font-weight: 500;
-    color: var(--text-primary, #e5e5e5);
-    background-color: var(--accent, #3b82f6);
+    color: var(--text-inverse);
+    background-color: var(--accent-solid);
     border: none;
     border-radius: 6px;
     cursor: pointer;
-    transition: opacity 0.15s ease;
+    transition: background-color 0.15s ease;
   }
 
   .settings-load-error button:hover {
-    opacity: 0.9;
+    background-color: var(--accent-solid-hover);
   }
 </style>

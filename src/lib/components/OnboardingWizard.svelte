@@ -156,7 +156,7 @@
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background-color: var(--border-strong, #444);
+    background-color: var(--border);
     transition: background-color 0.15s ease, width 0.15s ease;
   }
   .dot.active {

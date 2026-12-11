@@ -63,7 +63,7 @@
   }
   .loading-text, .empty-text {
     text-align: center;
-    color: var(--text-secondary, #888);
+    color: var(--text-secondary);
     padding: 32px;
     font-size: 0.9rem;
   }
@@ -76,29 +76,29 @@
   .vocab-table th {
     text-align: left;
     padding: 8px 8px;
-    border-bottom: 1px solid var(--border-color, #333);
-    color: var(--text-secondary, #888);
+    border-bottom: 1px solid var(--border);
+    color: var(--text-secondary);
     font-weight: 500;
     font-size: 0.8rem;
     text-transform: uppercase;
     letter-spacing: 0.03em;
     position: sticky;
     top: 0;
-    background: var(--bg-secondary, #1e1e1e);
+    background: var(--bg-card);
     z-index: 1;
   }
   .vocab-table td {
     padding: 8px;
-    border-bottom: 1px solid var(--border-color, #222);
+    border-bottom: 1px solid var(--border-light);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .vocab-table tr.disabled td { opacity: 0.45; }
-  .vocab-table tr:hover td { background: rgba(255, 255, 255, 0.03); }
-  .mono { font-family: 'SF Mono', Menlo, Consolas, monospace; color: var(--text-primary, #e0e0e0); }
+  .vocab-table tr:hover td { background: var(--bg-hover); }
+  .mono { font-family: var(--font-mono); color: var(--text-primary); }
   .truncate { max-width: 0; }
-  .col-category { width: 140px; color: var(--text-secondary, #aaa); }
+  .col-category { width: 140px; color: var(--text-secondary); }
   .col-enabled { width: 70px; text-align: center; }
   .col-enabled input { cursor: pointer; }
   .col-actions { width: 110px; }
@@ -106,15 +106,15 @@
   .btn-edit, .btn-delete {
     padding: 3px 10px;
     border-radius: 3px;
-    border: 1px solid var(--border-color, #444);
+    border: 1px solid var(--border);
     background: transparent;
-    color: var(--text-secondary, #bbb);
+    color: var(--text-secondary);
     cursor: pointer;
     font-size: 0.78rem;
   }
-  .btn-edit:hover { background: rgba(255, 255, 255, 0.05); }
-  .btn-delete { color: #ff6b6b; border-color: #ff6b6b44; }
-  .btn-delete:hover { background: rgba(255, 107, 107, 0.08); }
+  .btn-edit:hover { background: var(--bg-hover); color: var(--text-primary); }
+  .btn-delete { color: var(--danger-text); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+  .btn-delete:hover { background: var(--danger-bg); color: var(--danger-text); }
 
   /* Sizing override for the enabled-column checkbox — replaces the
      .vocab-dialog input[type="checkbox"] global override from the

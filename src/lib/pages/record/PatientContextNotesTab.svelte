@@ -145,7 +145,7 @@
   .template-picker {
     flex: 1 1 auto;
     min-width: 0;
-    padding: 6px 10px;
+    padding: 6px 28px 6px 10px;
     border-radius: 4px;
     border: 1px solid var(--border);
     background: var(--bg-primary);
@@ -205,7 +205,7 @@
   .save-modal-overlay {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.5);
+    background: var(--scrim);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -213,8 +213,9 @@
   }
 
   .save-modal {
-    background: var(--bg-secondary);
+    background: var(--bg-card);
     color: var(--text-primary);
+    border: 1px solid var(--border);
     border-radius: 8px;
     width: 90vw;
     max-width: 520px;
@@ -222,7 +223,7 @@
     display: flex;
     flex-direction: column;
     padding: 20px;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+    box-shadow: var(--shadow-lg);
   }
 
   .save-modal-header {
@@ -253,11 +254,12 @@
   }
 
   .save-modal-error {
-    color: #ff6b6b;
+    color: var(--danger-text);
     margin-bottom: 10px;
     font-size: 0.85rem;
     padding: 6px 10px;
-    background: rgba(255, 107, 107, 0.1);
+    background: var(--danger-bg);
+    border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
     border-radius: 4px;
   }
 
@@ -306,14 +308,14 @@
     padding: 7px 18px;
     border-radius: 4px;
     border: none;
-    background: var(--accent);
-    color: white;
+    background: var(--accent-solid);
+    color: var(--text-inverse);
     cursor: pointer;
     font-size: 0.9rem;
   }
 
   .save-modal .btn-save:hover {
-    filter: brightness(1.1);
+    background: var(--accent-solid-hover);
   }
 
   .save-modal .btn-cancel {

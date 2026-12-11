@@ -47,7 +47,7 @@
 <style>
   .section-desc {
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     margin-top: -8px;
   }
 
@@ -56,20 +56,20 @@
     padding: 4px 10px;
     border-radius: 4px;
     font-size: 13px;
-    background: var(--bg-tertiary, #f1f3f5);
-    color: var(--text-secondary, #495057);
-    border: 1px solid var(--border, #dee2e6);
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    border: 1px solid var(--border);
   }
 
   .status-pill.encrypted {
-    background: color-mix(in srgb, var(--success) 12%, transparent);
-    color: var(--success);
+    background: var(--success-bg);
+    color: var(--success-text);
     border-color: color-mix(in srgb, var(--success) 35%, transparent);
   }
 
   .status-pill.plaintext {
-    background: color-mix(in srgb, var(--warning) 12%, transparent);
-    color: var(--warning);
+    background: var(--warning-bg);
+    color: var(--warning-text);
     border-color: color-mix(in srgb, var(--warning) 35%, transparent);
   }
 </style>

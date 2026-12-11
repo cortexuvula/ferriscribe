@@ -647,7 +647,7 @@
 
   .form-hint {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .form-hint code {
@@ -687,7 +687,7 @@
 
   .field-error {
     font-size: 11px;
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
   .btn-test-connection {
@@ -719,11 +719,11 @@
   }
 
   .test-success {
-    color: var(--success);
+    color: var(--success-text);
   }
 
   .test-error {
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
   }
 
   .text-input {

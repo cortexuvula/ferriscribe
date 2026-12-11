@@ -484,7 +484,7 @@
     text-align: center;
     padding: 40px;
     gap: 8px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   h2 {
@@ -495,7 +495,7 @@
 
   p {
     font-size: 14px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   strong {
@@ -525,7 +525,7 @@
 
   .patient {
     font-size: 13px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .btn-goto-recordings {
@@ -533,16 +533,16 @@
     padding: 8px 20px;
     font-size: 14px;
     font-weight: 500;
-    color: white;
-    background-color: var(--accent);
+    color: var(--text-inverse);
+    background-color: var(--accent-solid);
     border: none;
     border-radius: var(--radius-md);
     cursor: pointer;
-    transition: opacity 0.15s ease;
+    transition: background-color 0.15s ease;
   }
 
   .btn-goto-recordings:hover {
-    opacity: 0.9;
+    background-color: var(--accent-solid-hover);
   }
   .workspace-step { font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 12px; }
   .context-summary { color: var(--text-secondary); font-size: 12px; margin-top: -8px; }

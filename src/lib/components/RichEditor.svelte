@@ -186,17 +186,69 @@
   :global(.rich-editor-area ul),
   :global(.rich-editor-area ol) { margin: 0 0 0.5em 1.5em; }
 
+  :global(.rich-editor-area h1) {
+    font-size: 1.5em;
+    font-weight: 700;
+    line-height: 1.3;
+    margin: 0.9em 0 0.45em 0;
+    color: var(--text-primary);
+  }
+  :global(.rich-editor-area h2) {
+    font-size: 1.25em;
+    font-weight: 600;
+    line-height: 1.35;
+    margin: 0.8em 0 0.4em 0;
+    color: var(--text-primary);
+  }
+  :global(.rich-editor-area h3) {
+    font-size: 1.1em;
+    font-weight: 600;
+    line-height: 1.4;
+    margin: 0.7em 0 0.35em 0;
+    color: var(--text-primary);
+  }
+  :global(.rich-editor-area h1:first-child),
+  :global(.rich-editor-area h2:first-child),
+  :global(.rich-editor-area h3:first-child) {
+    margin-top: 0;
+  }
+  :global(.rich-editor-area blockquote) {
+    margin: 0.6em 0;
+    padding: 8px 12px;
+    border-left: 3px solid var(--accent);
+    background-color: var(--bg-secondary);
+    color: var(--text-secondary);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  }
+  :global(.rich-editor-area hr) {
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 1em 0;
+  }
+  :global(.rich-editor-area ::selection) {
+    background-color: color-mix(in srgb, var(--accent) 30%, transparent);
+    color: var(--text-primary);
+  }
+
   /* Search & Replace highlight. The package adds the base class to every
      match and `<base>-current` to the currently-selected one. */
   :global(.rich-editor-search-hit) {
-    background-color: rgba(255, 215, 0, 0.4);
+    background-color: #fff3bf;
+    color: #1a1b1e;
+    border-radius: 2px;
+  }
+  :global([data-theme='dark'] .rich-editor-search-hit) {
+    background-color: rgba(255, 212, 59, 0.25);
+    color: #f8f9fa;
   }
   :global(.rich-editor-search-hit-current) {
-    background-color: rgba(255, 165, 0, 0.7);
+    background-color: #ffb703;
+    color: #1a1b1e;
+    border-radius: 2px;
   }
 
   :global(.spellcheck-misspelled) {
-    text-decoration: underline wavy var(--accent, #d33);
+    text-decoration: underline wavy var(--danger);
     text-decoration-skip-ink: none;
     text-underline-offset: 2px;
   }

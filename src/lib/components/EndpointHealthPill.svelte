@@ -97,18 +97,18 @@
     background: transparent;
   }
   .endpoint-pill.ok {
-    background: color-mix(in srgb, var(--success) 15%, transparent);
-    color: var(--success);
+    background: var(--success-bg);
+    color: var(--success-text);
     border: 1px solid color-mix(in srgb, var(--success) 35%, transparent);
   }
   .endpoint-pill.warn {
-    background: color-mix(in srgb, var(--warning) 15%, transparent);
-    color: var(--warning);
+    background: var(--warning-bg);
+    color: var(--warning-text);
     border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
   }
   .endpoint-pill.error {
-    background: color-mix(in srgb, var(--danger) 15%, transparent);
-    color: var(--danger);
+    background: var(--danger-bg);
+    color: var(--danger-text);
     border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
   }
   .endpoint-pill .dot {

@@ -58,6 +58,10 @@ describe('SettingsStore — subscribe / notify', () => {
     settings.loadError = false;
   });
 
+  it('defaults theme to system (matching Rust AppConfig::default)', () => {
+    expect(sampleConfig.theme).toBe('system');
+  });
+
   it('discards an older settings load and a load whose owner stopped', async () => {
     let first!: (config: AppConfig) => void;
     let second!: (config: AppConfig) => void;

@@ -239,7 +239,7 @@
     gap: 0.5rem;
     padding: 0.25rem 0;
   }
-  .hint { color: var(--text-muted, #888); }
+  .hint { color: var(--text-secondary); }
 
   .status-panel {
     display: grid;
@@ -266,11 +266,11 @@
     font-weight: 700;
     color: var(--text-inverse);
   }
-  .status-row.ok .status-icon { background: var(--success); }
-  .status-row.fail .status-icon { background: var(--danger); }
+  .status-row.ok .status-icon { background: var(--success-solid); }
+  .status-row.fail .status-icon { background: var(--danger-solid); }
   .status-label { font-weight: 600; }
-  .status-state { color: var(--text-muted, #888); margin-left: auto; }
-  .status-row.fail .status-state { color: var(--danger); }
+  .status-state { color: var(--text-secondary); margin-left: auto; }
+  .status-row.fail .status-state { color: var(--danger-text); }
 
   .btn {
     border: 1px solid var(--border);
@@ -288,11 +288,12 @@
   .btn-revoke { padding: 0.2rem 0.6rem; font-size: 0.85rem; }
   .btn-danger {
     margin-top: 1rem;
-    border-color: var(--danger);
-    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+    color: var(--danger-text);
   }
   .btn-danger:hover:not(:disabled) {
-    background: var(--danger);
+    background: var(--danger-solid);
+    border-color: transparent;
     color: var(--text-inverse);
   }
   .client-label { flex: 1; }
@@ -311,7 +312,7 @@
     line-height: 1;
   }
   .edit-error {
-    color: var(--danger);
+    color: var(--danger-text);
     font-size: 0.85rem;
     padding-left: 0.25rem;
   }

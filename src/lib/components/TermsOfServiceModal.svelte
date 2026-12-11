@@ -42,20 +42,23 @@
     font-size: 12px;
     color: var(--text-secondary);
   }
-  .accepted-line.pending { color: var(--text-muted); }
+  .accepted-line.pending { color: var(--text-secondary); }
   .tos-scroll {
     max-height: 60vh;
     overflow-y: auto;
-    border: 1px solid var(--border, #333);
-    border-radius: var(--radius-sm, 4px);
-    background-color: var(--bg-primary, #111);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background-color: var(--bg-primary);
     padding: 14px;
   }
   .tos-scroll pre {
     margin: 0;
+    padding: 0;
+    background: transparent;
+    border-radius: 0;
     white-space: pre-wrap;
     word-break: break-word;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--font-mono);
     font-size: 12px;
     line-height: 1.55;
     color: var(--text-primary);

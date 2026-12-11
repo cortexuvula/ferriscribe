@@ -131,13 +131,18 @@
 {/if}
 
 <style>
+  .field-error {
+    color: var(--danger-text);
+    font-size: 12px;
+  }
+
   .btn-capture {
     padding: 6px 12px;
     font-size: 12px;
     font-weight: 500;
     border-radius: var(--radius-sm);
     cursor: pointer;
-    background-color: var(--accent);
+    background-color: var(--accent-solid);
     color: var(--text-inverse);
   }
 
@@ -147,7 +152,7 @@
   }
 
   .btn-capture:not(:disabled):hover {
-    background-color: var(--accent-hover);
+    background-color: var(--accent-solid-hover);
   }
 
   .btn-copy {

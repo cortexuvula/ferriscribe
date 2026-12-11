@@ -482,7 +482,7 @@
     padding: 2px 8px;
     font-size: 11px;
     font-weight: 500;
-    color: var(--accent);
+    color: var(--accent-solid);
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
@@ -507,7 +507,7 @@
   .outside-date-note {
     padding: 6px 12px;
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     background-color: var(--bg-secondary);
     border-bottom: 1px solid var(--border-light);
   }
@@ -522,7 +522,7 @@
     padding: 6px 16px;
     font-size: 13px;
     font-weight: 500;
-    color: var(--accent);
+    color: var(--accent-solid);
     background-color: transparent;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
@@ -542,7 +542,7 @@
     padding: 40px 20px;
     min-height: 160px;
     text-align: center;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     gap: 6px;
   }
 
@@ -564,7 +564,7 @@
   }
 
   .btn-retry {
-    color: var(--accent);
+    color: var(--accent-solid);
   }
 
   p {
@@ -589,7 +589,7 @@
 
   .recording-count {
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .toolbar-actions {
@@ -631,14 +631,14 @@
     align-items: center;
     gap: 8px;
     font-size: 12px;
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
   .btn-retry-inline {
     padding: 2px 12px;
     font-size: 12px;
     font-weight: 500;
-    color: var(--accent);
+    color: var(--accent-solid);
     background-color: transparent;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);

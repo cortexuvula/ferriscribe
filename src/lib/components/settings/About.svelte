@@ -180,36 +180,36 @@
   .app-icon { font-size: 48px; }
   .version-info { display: flex; flex-direction: column; gap: 2px; }
   .version-info h2 { margin: 0; font-size: 22px; font-weight: 700; }
-  .version-num { font-size: 13px; color: var(--text-muted); }
+  .version-num { font-size: 13px; color: var(--text-secondary); }
   .form-group { display: flex; flex-direction: column; gap: 8px; }
   .checkbox-row { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; font-size: 13px; }
   .checkbox-row input { margin-top: 3px; flex-shrink: 0; }
-  .form-hint { font-size: 12px; color: var(--text-muted); }
+  .form-hint { font-size: 12px; color: var(--text-secondary); }
   .btn-check {
     align-self: flex-start; padding: 8px 16px; font-size: 13px; font-weight: 500;
     color: var(--text-primary); background-color: transparent;
-    border: 1px solid var(--border, #333); border-radius: var(--radius-sm, 4px); cursor: pointer;
+    border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer;
   }
-  .btn-check:hover:not(:disabled) { border-color: var(--accent, #3b82f6); }
+  .btn-check:hover:not(:disabled) { border-color: var(--accent); background-color: var(--bg-hover); }
   .btn-check:disabled { opacity: 0.6; cursor: not-allowed; }
-  .last-checked { font-size: 12px; color: var(--text-muted); }
+  .last-checked { font-size: 12px; color: var(--text-secondary); }
   .update-status {
-    padding: 12px; border-radius: var(--radius-md, 8px); font-size: 13px;
+    padding: 12px; border-radius: var(--radius-md); font-size: 13px;
     display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
   }
-  .update-status.available { background-color: color-mix(in srgb, var(--success, #22c55e) 10%, transparent); }
-  .update-status.downloading { background-color: color-mix(in srgb, var(--accent, #3b82f6) 10%, transparent); }
-  .update-status.installed { background-color: color-mix(in srgb, var(--success, #22c55e) 10%, transparent); }
-  .update-status.error { background-color: color-mix(in srgb, var(--danger, #ef4444) 10%, transparent); }
+  .update-status.available { background-color: var(--success-bg); }
+  .update-status.downloading { background-color: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .update-status.installed { background-color: var(--success-bg); }
+  .update-status.error { background-color: var(--danger-bg); }
   .btn-install {
-    padding: 4px 14px; font-size: 12px; font-weight: 600; color: white;
-    background-color: var(--accent, #3b82f6); border: none;
-    border-radius: var(--radius-sm, 4px); cursor: pointer;
+    padding: 4px 14px; font-size: 12px; font-weight: 600; color: var(--text-inverse);
+    background-color: var(--accent-solid); border: none;
+    border-radius: var(--radius-sm); cursor: pointer;
   }
-  .btn-install:hover { background-color: var(--accent-hover, #2563eb); }
-  .progress-bar { flex: 1; min-width: 100px; height: 6px; background-color: var(--border, #333); border-radius: 3px; overflow: hidden; }
-  .progress-fill { height: 100%; background-color: var(--accent, #3b82f6); transition: width 0.3s ease; }
-  .restart-error { width: 100%; color: var(--danger, #ef4444); font-size: 12px; }
-  .privacy-note { font-size: 11px; color: var(--text-muted); line-height: 1.5; margin: 0; }
-  .privacy-note code { font-family: ui-monospace, monospace; }
+  .btn-install:hover { background-color: var(--accent-solid-hover); }
+  .progress-bar { flex: 1; min-width: 100px; height: 6px; background-color: var(--border); border-radius: 3px; overflow: hidden; }
+  .progress-fill { height: 100%; background-color: var(--accent); transition: width 0.3s ease; }
+  .restart-error { width: 100%; color: var(--danger-text); font-size: 12px; }
+  .privacy-note { font-size: 11px; color: var(--text-secondary); line-height: 1.5; margin: 0; }
+  .privacy-note code { font-family: var(--font-mono); }
 </style>

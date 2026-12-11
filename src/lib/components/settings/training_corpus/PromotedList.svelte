@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import ReviewLayout from './ReviewLayout.svelte';
   import ExportDialog from './ExportDialog.svelte';
+  import Callout from '../Callout.svelte';
 
   type Generation = {
     id: string;
@@ -47,10 +48,14 @@
 
 <div class="promoted-wrap">
   <div class="promoted-toolbar">
-    <button onclick={() => (showExport = true)} disabled={total === 0}>
+    <button type="button" class="btn-export" onclick={() => (showExport = true)} disabled={total === 0}>
       Export training corpus…
     </button>
-    {#if successMessage}<span class="success">{successMessage}</span>{/if}
+    {#if successMessage}
+      <div class="success-banner">
+        <Callout kind="success" role="status">{successMessage}</Callout>
+      </div>
+    {/if}
   </div>
 
   <ReviewLayout mode="promoted" onchange={onChildChange} />
@@ -72,6 +77,17 @@
 
 <style>
   .promoted-wrap { display: flex; flex-direction: column; gap: 0.5rem; }
-  .promoted-toolbar { display: flex; align-items: center; gap: 0.75rem; padding: 0.25rem 0; }
-  .success { font-size: 0.85rem; color: #166534; background: #dcfce7; padding: 0.3rem 0.6rem; border-radius: 4px; flex: 1; }
+  .promoted-toolbar { display: flex; align-items: center; gap: 0.75rem; padding: 0.25rem 0; flex-wrap: wrap; }
+  .btn-export {
+    padding: 0.4rem 0.9rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+  .btn-export:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+  .success-banner { flex: 1; min-width: 240px; }
 </style>

@@ -116,8 +116,8 @@
 <style>
   .vocab-form {
     padding: 14px 20px;
-    border-bottom: 1px solid var(--border-color, #333);
-    background: var(--bg-primary, #111);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-secondary);
   }
   .form-header {
     display: flex;
@@ -129,21 +129,22 @@
   .btn-close-form {
     background: none;
     border: none;
-    color: var(--text-secondary, #888);
+    color: var(--text-secondary);
     font-size: 1.2rem;
     line-height: 1;
     padding: 2px 6px;
     cursor: pointer;
     border-radius: 3px;
   }
-  .btn-close-form:hover { background: rgba(255, 255, 255, 0.08); }
+  .btn-close-form:hover { background: var(--bg-hover); color: var(--text-primary); }
   .form-error {
-    color: #ff6b6b;
+    color: var(--danger-text);
     margin-bottom: 10px;
     font-size: 0.85rem;
     padding: 6px 10px;
-    background: rgba(255, 107, 107, 0.1);
-    border-radius: 4px;
+    background: var(--danger-bg);
+    border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+    border-radius: var(--radius-sm);
   }
   .form-grid {
     display: grid;
@@ -156,17 +157,20 @@
     flex-direction: column;
     gap: 4px;
     font-size: 0.8rem;
-    color: var(--text-secondary, #aaa);
+    color: var(--text-secondary);
   }
   .field span { font-weight: 500; }
   .field input,
   .field select {
     padding: 7px 10px;
-    border-radius: 4px;
-    border: 1px solid var(--border-color, #444);
-    background: var(--bg-secondary, #1e1e1e);
-    color: var(--text-primary, #e0e0e0);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background-color: var(--bg-input);
+    color: var(--text-primary);
     font-size: 0.9rem;
+  }
+  .field select {
+    padding-right: 28px;
   }
   .form-toggles {
     display: flex;
@@ -186,7 +190,7 @@
     cursor: pointer;
     user-select: none;
     white-space: nowrap;
-    color: var(--text-primary, #e0e0e0);
+    color: var(--text-primary);
   }
   .vocab-toggle input[type="checkbox"] {
     flex: 0 0 auto;
@@ -204,22 +208,22 @@
   .form-actions { display: flex; gap: 8px; }
   .btn-save {
     padding: 7px 18px;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     border: none;
-    background: var(--accent-color, #4a9eff);
-    color: white;
+    background: var(--accent-solid);
+    color: var(--text-inverse);
     cursor: pointer;
     font-size: 0.9rem;
   }
-  .btn-save:hover { filter: brightness(1.1); }
+  .btn-save:hover { background: var(--accent-solid-hover); }
   .btn-cancel {
     padding: 7px 18px;
-    border-radius: 4px;
-    border: 1px solid var(--border-color, #444);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
     background: transparent;
-    color: var(--text-primary, #e0e0e0);
+    color: var(--text-primary);
     cursor: pointer;
     font-size: 0.9rem;
   }
-  .btn-cancel:hover { background: rgba(255, 255, 255, 0.05); }
+  .btn-cancel:hover { background: var(--bg-hover); }
 </style>

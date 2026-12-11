@@ -96,12 +96,12 @@ pub const SUPPORTED_TTS_PROVIDERS: &[&str] = &["local"];
 // ---------------------------------------------------------------------------
 
 /// UI theme preference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum Theme {
-    Dark,
     #[default]
+    System,
+    Dark,
     Light,
 }
 
@@ -975,7 +975,7 @@ mod tests {
     #[test]
     fn default_config_values() {
         let config = AppConfig::default();
-        assert_eq!(config.theme, Theme::Light);
+        assert_eq!(config.theme, Theme::System);
         assert_eq!(config.language, "en-US");
         assert_eq!(config.sample_rate, 44100);
         assert_eq!(config.channels, 1);
@@ -1048,12 +1048,23 @@ mod tests {
 
     #[test]
     fn theme_serialization() {
+        let system = Theme::System;
+        assert_eq!(serde_json::to_value(system).unwrap(), "system");
+        assert_eq!(
+            serde_json::from_str::<Theme>("\"system\"").unwrap(),
+            Theme::System
+        );
+
         let dark = Theme::Dark;
-        let json = serde_json::to_value(&dark).unwrap();
+        let json = serde_json::to_value(dark).unwrap();
         assert_eq!(json, "dark");
 
         let light: Theme = serde_json::from_str("\"light\"").unwrap();
         assert_eq!(light, Theme::Light);
+
+        // Missing theme key in older/partial config defaults to System.
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.theme, Theme::System);
     }
 
     #[test]

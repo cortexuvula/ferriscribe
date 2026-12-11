@@ -340,36 +340,36 @@
     align-items: center;
     max-width: 100%;
     border-radius: 12px;
-    background-color: color-mix(in srgb, var(--success, #22c55e) 10%, transparent);
-    border: 1px solid color-mix(in srgb, var(--success, #22c55e) 30%, transparent);
+    background-color: var(--success-bg);
+    border: 1px solid color-mix(in srgb, var(--success) 30%, transparent);
     overflow: hidden;
     user-select: none;
     -webkit-user-select: none;
   }
 
   .condition-chip-wrapper:hover {
-    background-color: color-mix(in srgb, var(--success, #22c55e) 18%, transparent);
-    border-color: color-mix(in srgb, var(--success, #22c55e) 45%, transparent);
+    background-color: color-mix(in srgb, var(--success) 18%, transparent);
+    border-color: color-mix(in srgb, var(--success) 45%, transparent);
   }
 
   /* Selected (active) state: the condition is already in the list, so the
      chip fills solid green with a ✓ to make "it worked" obvious at the
      point of click — no need to scroll down to the textarea to confirm. */
   .condition-chip-wrapper.selected {
-    background-color: color-mix(in srgb, var(--success, #22c55e) 85%, transparent);
-    border-color: var(--success, #22c55e);
+    background-color: var(--success-solid);
+    border-color: var(--success-solid);
   }
 
   .condition-chip-wrapper.selected .condition-chip,
   .condition-chip-wrapper.selected .chip-remove,
   .condition-chip-wrapper.selected .chip-check {
     /* --text-inverse is #fff on light, #1a1b1e on dark — correct legible
-       text color against the filled --success background in both themes. */
-    color: var(--text-inverse, #ffffff);
+       text color against the filled --success-solid background in both themes. */
+    color: var(--text-inverse);
   }
 
   .condition-chip-wrapper.selected:hover {
-    background-color: var(--success, #22c55e);
+    background-color: var(--success-solid-hover);
   }
 
   /* The ✓ that prefixes an active chip's label. Sits tightly before the
@@ -387,7 +387,7 @@
     font-size: 12px;
     font-weight: 500;
     line-height: 1.4;
-    color: var(--success, #22c55e);
+    color: var(--success-text);
     background: none;
     border: none;
     cursor: pointer;
@@ -401,11 +401,11 @@
     padding: 4px 7px 4px 4px;
     font-size: 13px;
     line-height: 1;
-    color: var(--success, #22c55e);
+    color: var(--success-text);
     background: none;
     border: none;
     cursor: pointer;
-    opacity: 0.45;
+    opacity: 0.65;
     transition: opacity 0.15s ease, color 0.15s ease;
   }
 
@@ -414,24 +414,24 @@
   }
 
   .chip-remove:hover {
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
   }
 
   .chip-add {
     padding: 3px 12px;
     font-size: 14px;
     font-weight: 600;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     background: none;
-    border: 1px dashed var(--border, #444);
+    border: 1px dashed var(--border);
     border-radius: 12px;
     cursor: pointer;
     transition: color 0.15s ease, border-color 0.15s ease;
   }
 
   .chip-add:hover {
-    color: var(--success, #22c55e);
-    border-color: var(--success, #22c55e);
+    color: var(--success-text);
+    border-color: var(--success);
   }
 
   /* "+N more" / "Show less" toggle for the collapsible tray. Visually
@@ -441,17 +441,17 @@
     padding: 4px 10px;
     font-size: 12px;
     font-weight: 500;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     background: none;
-    border: 1px dashed var(--border, #444);
+    border: 1px dashed var(--border);
     border-radius: 12px;
     cursor: pointer;
     transition: color 0.15s ease, border-color 0.15s ease;
   }
 
   .chip-toggle:hover {
-    color: var(--accent, #3b82f6);
-    border-color: var(--accent, #3b82f6);
+    color: var(--accent-solid);
+    border-color: var(--accent);
   }
 
   .chip-input {

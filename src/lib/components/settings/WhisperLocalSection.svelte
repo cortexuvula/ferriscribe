@@ -75,6 +75,6 @@
 
   .form-hint {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 </style>

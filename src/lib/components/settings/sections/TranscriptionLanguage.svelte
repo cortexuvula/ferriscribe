@@ -60,5 +60,5 @@
 
 <style>
   .form-hint { color: var(--text-secondary); }
-  .field-error { font-size: 11px; color: var(--danger); }
+  .field-error { font-size: 11px; color: var(--danger-text); }
 </style>

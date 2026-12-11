@@ -538,7 +538,7 @@
 
   .patient-name {
     font-size: 13px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .save-status {
@@ -549,16 +549,16 @@
   }
 
   .save-status.saving {
-    color: var(--text-muted, #888);
+    color: var(--text-secondary);
   }
 
   .save-status.saved {
-    color: #059669;
-    background-color: color-mix(in srgb, #059669 10%, transparent);
+    color: var(--success-text);
+    background-color: var(--success-bg);
   }
 
   .save-status.error {
-    color: #dc2626;
+    color: var(--danger-text);
     cursor: help;
   }
 
@@ -583,8 +583,8 @@
   /* Keep the complete explanation below the wrapping controls. Squeezing it
      between buttons can clip Export Audio and consume the editing viewport. */
   .btn-copy.copy-blocked {
-    border-color: var(--danger, #c0392b);
-    color: var(--danger, #c0392b);
+    border-color: var(--danger);
+    color: var(--danger-text);
   }
 
   .copy-block-message {
@@ -610,9 +610,9 @@
   }
 
   .btn-copy.copied {
-    color: var(--success, #22c55e);
-    border-color: var(--success, #22c55e);
-    background-color: color-mix(in srgb, var(--success, #22c55e) 10%, transparent);
+    color: var(--success-text);
+    border-color: var(--success);
+    background-color: var(--success-bg);
   }
 
   .empty-state {
@@ -624,7 +624,7 @@
     text-align: center;
     padding: 40px;
     gap: 8px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .empty-icon {
@@ -656,15 +656,15 @@
 
   .icd-validation-notice {
     font-size: 11px;
-    color: var(--warning);
-    background: color-mix(in srgb, var(--warning) 12%, transparent);
-    border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
+    color: var(--warning-text);
+    background: var(--warning-bg);
+    border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
     border-radius: var(--radius-sm, 4px);
     padding: 2px 8px;
     cursor: pointer;
     margin-left: 4px;
   }
   .icd-validation-notice:hover {
-    background: color-mix(in srgb, var(--warning) 20%, transparent);
+    background: color-mix(in srgb, var(--warning) 22%, transparent);
   }
 </style>

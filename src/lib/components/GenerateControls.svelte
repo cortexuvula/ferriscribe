@@ -206,19 +206,20 @@
   button:hover:not(:disabled) { border-color: var(--accent); background: var(--bg-hover); }
   button:disabled { opacity: 0.6; cursor: not-allowed; }
   button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-  .primary { color: white; background: var(--accent); border-color: var(--accent); font-weight: 600; }
-  .primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .primary { color: var(--text-inverse); background: var(--accent-solid); border-color: var(--accent-solid); font-weight: 600; }
+  .primary:hover:not(:disabled) { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); }
   .soap-primary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px; background: var(--accent-light); border: 1px solid var(--accent); border-radius: var(--radius-md); }
   .document-choice { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
-  .document-choice button[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-light); color: var(--accent); }
+  .document-choice button[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-light); color: var(--text-primary); font-weight: 600; }
   .document-configuration { margin-top: 16px; padding: 16px; border-left: 2px solid var(--border); background: var(--bg-card); }
   .document-configuration > button { margin-top: 16px; }
   .document-fields { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
   label { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--text-secondary); }
   input, select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 10px; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  select { padding-right: 28px; }
   .output-list { display: flex; flex-direction: column; gap: 12px; }
   .empty-output { padding: 20px 0; }
-  .error-banner { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; padding: 12px; margin-bottom: 16px; border: 1px solid var(--danger); border-radius: var(--radius-md); color: var(--danger); overflow-wrap: anywhere; }
+  .error-banner { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; padding: 12px; margin-bottom: 16px; background: var(--danger-bg); border: 1px solid var(--danger); border-radius: var(--radius-md); color: var(--danger-text); overflow-wrap: anywhere; }
   .error-actions { display: flex; flex-wrap: wrap; gap: 8px; }
   @media (max-width: 600px) { .soap-primary { align-items: stretch; flex-direction: column; } }
 </style>

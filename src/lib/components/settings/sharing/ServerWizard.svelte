@@ -47,7 +47,7 @@
 </section>
 
 <style>
-  .error { color: var(--danger); margin-top: 0.5rem; }
+  .error { color: var(--danger-text); margin-top: 0.5rem; }
   .steps { padding-left: 1.2rem; }
   .btn {
     border: 1px solid var(--border);
@@ -64,12 +64,13 @@
     border-color: var(--accent);
   }
   .btn-primary {
-    background: var(--accent);
-    border-color: var(--accent);
+    background: var(--accent-solid);
+    border-color: transparent;
     color: var(--text-inverse);
   }
   .btn-primary:hover:not(:disabled) {
-    background: var(--accent-hover);
-    border-color: var(--accent-hover);
+    background: var(--accent-solid-hover);
+    border-color: transparent;
+    color: var(--text-inverse);
   }
 </style>

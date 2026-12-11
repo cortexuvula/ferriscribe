@@ -28,10 +28,10 @@
   .points li { font-size: 13px; color: var(--text-secondary); line-height: 1.5; }
   .points strong { color: var(--text-primary); }
   .btn-primary {
-    margin-top: 8px; padding: 10px 24px; background-color: var(--accent, #3b82f6);
-    color: white; border: none; border-radius: var(--radius-md, 8px);
+    margin-top: 8px; padding: 10px 24px; background-color: var(--accent-solid);
+    color: var(--text-inverse); border: none; border-radius: var(--radius-md, 8px);
     font-size: 14px; font-weight: 600; cursor: pointer;
     transition: background-color 0.15s ease;
   }
-  .btn-primary:hover { background-color: var(--accent-hover, #2563eb); }
+  .btn-primary:hover { background-color: var(--accent-solid-hover); }
 </style>

@@ -23,10 +23,10 @@
 
   function statusColor(status: RecordingSummary['status']): string {
     switch (status.status) {
-      case 'completed':  return 'var(--success)';
-      case 'processing': return 'var(--warning)';
-      case 'failed':     return 'var(--danger)';
-      default:           return 'var(--text-muted)';
+      case 'completed':  return 'var(--success-text)';
+      case 'processing': return 'var(--warning-text)';
+      case 'failed':     return 'var(--danger-text)';
+      default:           return 'var(--text-secondary)';
     }
   }
 
@@ -180,7 +180,7 @@
 
   .card-meta {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     display: flex;
     gap: 4px;
   }
@@ -206,14 +206,26 @@
     font-size: 10px;
     font-weight: 700;
     background-color: var(--accent-light);
-    color: var(--accent);
-    border: 1px solid var(--accent);
+    color: var(--accent-solid);
+    border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  }
+
+  .recording-card.selected .badge {
+    background-color: var(--bg-card);
+    color: var(--text-primary);
+    border-color: var(--accent);
   }
 
   .badge-remote {
-    background-color: rgba(59, 130, 246, 0.15);
-    color: #3b82f6;
-    border-color: #3b82f6;
+    background-color: color-mix(in srgb, var(--info) 15%, transparent);
+    color: var(--accent-solid);
+    border-color: var(--info);
+  }
+
+  .recording-card.selected .badge-remote {
+    background-color: var(--bg-card);
+    color: var(--accent-solid);
+    border-color: var(--info);
   }
 
   .btn-delete {
@@ -237,8 +249,8 @@
   }
 
   .btn-delete:hover {
-    color: var(--danger, #ef4444);
-    background-color: rgba(239, 68, 68, 0.1);
+    color: var(--danger-text);
+    background-color: var(--danger-bg);
   }
 
   .btn-retry {

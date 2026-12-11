@@ -100,15 +100,20 @@ describe('Stage13 T2 — meaningful Trash text/actions clear 4.5:1 on actual tok
     }
   });
 
-  it('the historical failing tokens still fail, so this test cannot pass vacuously', () => {
-    // calibration: --text-muted on bg-primary is the measured 3.321:1 light /
-    // 2.693:1 dark failure; --accent on bg-primary light is the measured
-    // 4.324:1 Restore failure. If these ever PASS, the assertions above
-    // stopped meaning anything.
-    expect(contrast(light['text-muted'], light['bg-primary'])).toBeLessThan(4.5);
-    expect(contrast(dark['text-muted'], dark['bg-primary'])).toBeLessThan(4.5);
-    expect(contrast(light['accent'], light['bg-primary'])).toBeLessThan(4.5);
-    expect(contrast(dark['text-muted'], dark['bg-secondary'])).toBeLessThan(4.5);
+  it('contrast math rejects historical failing hexes while upgraded AA tokens clear 4.5:1', () => {
+    // Calibration: prove the WCAG luminance helper still catches the historical
+    // pre-upgrade failures (#868e96 / #5c5f66 / #4c6ef5), so assertions cannot
+    // pass vacuously.
+    expect(contrast('#868e96', '#ffffff')).toBeLessThan(4.5);
+    expect(contrast('#5c5f66', '#1a1b1e')).toBeLessThan(4.5);
+    expect(contrast('#4c6ef5', '#ffffff')).toBeLessThan(4.5);
+    expect(contrast('#5c5f66', '#25262b')).toBeLessThan(4.5);
+
+    // Upgraded tokens in app.css now clear WCAG AA across both themes.
+    expect(contrast(light['text-muted'], light['bg-primary'])).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(dark['text-muted'], dark['bg-primary'])).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(light['accent'], light['bg-primary'])).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(dark['text-muted'], dark['bg-secondary'])).toBeGreaterThanOrEqual(4.5);
   });
 
   it('danger semantics survive with >=4.5:1 labels on the actual surfaces', () => {

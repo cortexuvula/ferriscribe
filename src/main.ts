@@ -27,8 +27,8 @@ if (window.location.hash === '#ocr-progress') {
     target: document.getElementById('app')!,
   });
 } else {
+  // App.svelte imports ./app.css directly, so avoid a duplicate import here.
   const { default: App } = await import('./App.svelte');
-  await import('./app.css');
   mount(App, {
     target: document.getElementById('app')!,
   });

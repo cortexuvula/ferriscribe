@@ -33,13 +33,17 @@ afterEach(cleanup);
 function failSave() { vi.mocked(saveSettings).mockRejectedValueOnce(new Error('Synthetic disk failure')); }
 
 it('renders an actual failed save and restores the General control and theme', async () => {
+  vi.mocked(getSettings).mockResolvedValue({ ...initial, ai_model: 'synthetic', theme: 'dark' });
+  await settings.load();
+  theme.set('dark');
   render(SettingsContent);
   failSave();
-  await fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'light' } });
+  await fireEvent.click(screen.getByRole('radio', { name: /Light/ }));
   await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Could not save settings'));
-  expect((screen.getByLabelText('Theme') as HTMLSelectElement).value).toBe('dark');
+  await waitFor(() => expect(theme.preference).toBe('dark'));
+  expect(screen.getByRole('radio', { name: /Dark/ }).getAttribute('aria-checked')).toBe('true');
   expect(theme.current).toBe('dark');
-  expect(getSettings).toHaveBeenCalledTimes(2);
+  expect(getSettings).toHaveBeenCalledTimes(3);
 });
 it('preserves rejection semantics and reports an unsuccessful reload truthfully', async () => {
   const saved = settings.state.temperature;

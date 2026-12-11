@@ -59,7 +59,7 @@
 <style>
   h2 { font-size: 18px; font-weight: 600; margin: 0 0 4px; color: var(--text-primary); }
   h4 { font-size: 13px; font-weight: 600; margin: 16px 0 8px; color: var(--text-secondary); }
-  .hint { font-size: 13px; color: var(--text-muted); margin: 0 0 12px; line-height: 1.5; }
+  .hint { font-size: 13px; color: var(--text-secondary); margin: 0 0 12px; line-height: 1.5; }
   .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
   label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); }
   input {
@@ -81,15 +81,15 @@
   .btn-secondary:hover:not(:disabled) { border-color: var(--accent, #3b82f6); }
   .btn-secondary:disabled { opacity: 0.6; cursor: not-allowed; }
   .btn-primary {
-    padding: 6px 16px; font-size: 12px; font-weight: 600; color: white;
-    background-color: var(--accent, #3b82f6); border: none;
+    padding: 6px 16px; font-size: 12px; font-weight: 600; color: var(--text-inverse);
+    background-color: var(--accent-solid); border: none;
     border-radius: var(--radius-sm, 4px); cursor: pointer;
   }
   .btn-primary.small { padding: 4px 12px; }
-  .btn-primary:hover:not(:disabled) { background-color: var(--accent-hover, #2563eb); }
+  .btn-primary:hover:not(:disabled) { background-color: var(--accent-solid-hover); }
   .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
   .paste { display: flex; flex-direction: column; gap: 6px; }
-  .error-detail { font-size: 12px; color: var(--danger, #ef4444); margin: 8px 0; }
+  .error-detail { font-size: 12px; color: var(--danger-text); margin: 8px 0; }
   .actions { display: flex; justify-content: center; margin-top: 16px; }
-  .btn-skip { padding: 6px 10px; font-size: 12px; color: var(--text-muted); background: none; border: none; cursor: pointer; text-decoration: underline; }
+  .btn-skip { padding: 6px 10px; font-size: 12px; color: var(--text-secondary); background: none; border: none; cursor: pointer; text-decoration: underline; }
 </style>

@@ -125,12 +125,12 @@
 
   .model-desc {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .model-size {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .model-actions {
@@ -145,8 +145,8 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: var(--success);
-    background-color: color-mix(in srgb, var(--success) 15%, transparent);
+    color: var(--success-text);
+    background-color: var(--success-bg);
     border: 1px solid color-mix(in srgb, var(--success) 30%, transparent);
     border-radius: var(--radius-sm);
     padding: 1px 6px;
@@ -163,7 +163,7 @@
     flex: 1;
     height: 6px;
     border-radius: 3px;
-    background-color: var(--bg-hover);
+    background-color: var(--bg-primary);
     border: 1px solid var(--border);
     overflow: hidden;
   }
@@ -177,7 +177,7 @@
   .progress-pct {
     font-size: 12px;
     font-weight: 500;
-    color: var(--accent);
+    color: var(--accent-solid);
     min-width: 3ch;
     text-align: right;
   }
@@ -186,14 +186,14 @@
     padding: 4px 12px;
     font-size: 12px;
     font-weight: 500;
-    background-color: var(--accent);
+    background-color: var(--accent-solid);
     color: var(--text-inverse);
     border-radius: var(--radius-sm);
     transition: background-color 0.15s ease;
   }
 
   .btn-download-model:hover:not(:disabled) {
-    background-color: var(--accent-hover);
+    background-color: var(--accent-solid-hover);
   }
 
   .btn-download-model:disabled {
@@ -204,15 +204,15 @@
     padding: 4px 12px;
     font-size: 12px;
     font-weight: 500;
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
     background-color: transparent;
-    border: 1px solid var(--danger, #ef4444);
+    border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
     border-radius: var(--radius-sm);
     transition: background-color 0.15s ease;
   }
 
   .btn-delete-model:hover:not(:disabled) {
-    background-color: rgba(239, 68, 68, 0.1);
+    background-color: var(--danger-bg);
   }
 
   .btn-delete-model:disabled {

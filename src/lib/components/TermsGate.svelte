@@ -96,16 +96,19 @@
   .tos-scroll {
     flex: 1;
     overflow-y: auto;
-    border: 1px solid var(--border, #333);
-    border-radius: var(--radius-sm, 4px);
-    background-color: var(--bg-primary, #111);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background-color: var(--bg-primary);
     padding: 16px;
   }
   .tos-scroll pre {
     margin: 0;
+    padding: 0;
+    background: transparent;
+    border-radius: 0;
     white-space: pre-wrap;
     word-break: break-word;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--font-mono);
     font-size: 12px;
     line-height: 1.55;
     color: var(--text-primary);
@@ -113,7 +116,7 @@
   .tos-error {
     margin: 0;
     font-size: 12px;
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
   }
   .tos-actions {
     display: flex;
@@ -125,16 +128,16 @@
     padding: 10px 18px;
     font-size: 13px;
     font-weight: 600;
-    color: white;
-    background-color: var(--accent, #3b82f6);
+    color: var(--text-inverse);
+    background-color: var(--accent-solid);
     border: none;
-    border-radius: var(--radius-sm, 4px);
+    border-radius: var(--radius-sm);
     cursor: pointer;
   }
-  .accept:hover:not(:disabled) { background-color: var(--accent-hover, #2563eb); }
+  .accept:hover:not(:disabled) { background-color: var(--accent-solid-hover); }
   .accept:disabled { opacity: 0.6; cursor: not-allowed; }
   .decline-hint {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 </style>

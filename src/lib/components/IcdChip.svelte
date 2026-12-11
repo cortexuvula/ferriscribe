@@ -31,7 +31,7 @@
 <style>
   .icd-code {
     font-family: var(--font-mono, ui-monospace, monospace);
-    color: var(--accent);
+    color: var(--accent-solid);
     background: color-mix(in srgb, var(--accent) 10%, transparent);
     border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
     border-radius: var(--radius-sm, 4px);
@@ -40,8 +40,8 @@
     white-space: nowrap;
   }
   .icd-code.invalid {
-    color: var(--warning);
-    background: color-mix(in srgb, var(--warning) 15%, transparent);
+    color: var(--warning-text);
+    background: var(--warning-bg);
     border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
   }
 </style>

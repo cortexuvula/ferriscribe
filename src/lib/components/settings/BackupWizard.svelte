@@ -740,20 +740,10 @@
     width: 120px;
   }
   .ok {
-    /* Stage09 P6: the inherited --success green measured 3.445:1 on the
-       light theme backgrounds (13px small text — needs 4.5:1). The
-       scoped light value #1e7a34 measures 5.4:1 on --bg-primary,
-       5.123:1 on --bg-secondary, 4.554:1 on --bg-tertiary; the dark
-       token #40c057 already measures 7.295:1 / 6.396:1 / 5.755:1, so it
-       is kept. Verified success stays visually DISTINCT from the
-       neutral .pending cue (Stage09 P3). */
-    color: #1e7a34;
+    color: var(--success-text);
     font-size: 13px;
     margin: 4px 0;
     overflow-wrap: anywhere;
-  }
-  :global([data-theme='dark']) .ok {
-    color: var(--success, #40c057);
   }
   .pending {
     /* Stage09 P3: neutral pending cue — --text-secondary measures
@@ -765,18 +755,10 @@
     overflow-wrap: anywhere;
   }
   .err {
-    /* Stage09 P6: the inherited --danger red measured 4.513:1 on
-       --bg-primary but only 4.281:1 on --bg-secondary (light). The
-       scoped light value #c92a2a measures 5.457:1 / 5.177:1 / 4.602:1;
-       the dark token #ff6b6b already measures 6.206:1 / 5.441:1 /
-       4.896:1 and is kept. */
-    color: #c92a2a;
+    color: var(--danger-text);
     font-size: 13px;
     margin: 4px 0;
     overflow-wrap: anywhere;
-  }
-  :global([data-theme='dark']) .err {
-    color: var(--danger, #ff6b6b);
   }
   .swf-recovery {
     /* Stage09 P4: the same-screen recovery affordances under a
@@ -821,12 +803,15 @@
   }
   .btn-primary {
     padding: 8px 16px;
-    background: var(--accent);
-    color: white;
+    background: var(--accent-solid);
+    color: var(--text-inverse);
     border: none;
     border-radius: var(--radius-md);
     cursor: pointer;
     font-weight: 500;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-solid-hover);
   }
   .btn-primary:disabled,
   .btn-secondary:disabled {
@@ -836,7 +821,7 @@
   .link-btn {
     background: none;
     border: none;
-    color: var(--accent);
+    color: var(--accent-solid);
     cursor: pointer;
     font-size: 11px;
     padding: 0 4px;
@@ -852,10 +837,10 @@
     overflow-y: auto;
   }
   .job-line.ok {
-    color: var(--success, #22c55e);
+    color: var(--success-text);
   }
   .job-line.fail {
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
   }
   /* Stage11 P6: the inherited --text-muted step text measured 2.801:1 light
      / 2.124:1 dark on the .job-log --bg-tertiary surface (sealed Stage09

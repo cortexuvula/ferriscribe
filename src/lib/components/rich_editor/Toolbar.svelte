@@ -119,8 +119,11 @@
   }
   .toolbar button:hover { background-color: var(--bg-hover); }
   .toolbar button.active {
-    background-color: var(--accent);
+    background-color: var(--accent-solid);
     color: var(--text-inverse);
+  }
+  .toolbar button.active:hover {
+    background-color: var(--accent-solid-hover);
   }
   .sep {
     display: inline-block;

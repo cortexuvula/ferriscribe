@@ -5,6 +5,7 @@
   "windows": ["main", "screen-region-overlay"],
   "permissions": [
     "core:default",
+    "core:window:allow-set-theme",
     "opener:default",
     "dialog:default",
     "clipboard-manager:allow-write-text",

@@ -38,7 +38,7 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 describe('moved settings retain persistence and confirmation contracts', () => {
   it('persists theme, autosave and sound; previews sound only when enabling', async () => {
     render(General);
-    await fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'light' } });
+    await fireEvent.click(screen.getByRole('radio', { name: /Light/ }));
     expect(settings.updateField).toHaveBeenCalledWith('theme', 'light');
     await fireEvent.click(screen.getByLabelText('Enable Autosave'));
     expect(settings.updateField).toHaveBeenCalledWith('autosave_enabled', false);

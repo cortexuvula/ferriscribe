@@ -230,7 +230,7 @@
 
   .section-desc {
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     margin-top: -8px;
   }
 
@@ -273,8 +273,8 @@
     font-weight: 500;
     padding: 2px 8px;
     border-radius: 4px;
-    background: var(--bg-tertiary, #374151);
-    color: var(--text-muted);
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
     border: 1px solid var(--border);
   }
 
@@ -286,8 +286,8 @@
     cursor: pointer;
     transition: background-color 0.15s ease;
     border: 1px solid var(--border);
-    background: var(--bg-tertiary, #374151);
-    color: var(--text-secondary);
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
   }
 
   .btn:hover {
@@ -301,13 +301,14 @@
   }
 
   .btn-primary {
-    background-color: var(--accent);
+    background-color: var(--accent-solid);
     color: var(--text-inverse);
-    border-color: var(--accent);
+    border-color: transparent;
   }
 
   .btn-primary:hover {
-    background-color: var(--accent-hover);
+    background-color: var(--accent-solid-hover);
+    color: var(--text-inverse);
   }
 
   .btn-primary:disabled {
@@ -316,12 +317,14 @@
   }
 
   .btn-danger {
-    color: #dc2626;
-    border-color: #fca5a5;
+    color: var(--danger-text);
+    border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+    background: transparent;
   }
 
   .btn-danger:hover {
-    background: #fef2f2;
+    background: var(--danger-bg);
+    color: var(--danger-text);
   }
 
   .la-add-btn {
@@ -361,7 +364,7 @@
 
   .optional {
     font-weight: 400;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   input[type='text'],
@@ -424,7 +427,7 @@
 
   .la-empty {
     text-align: center;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-size: 13px;
     padding: 2rem;
   }

@@ -103,7 +103,12 @@
     onclick={handleBrowse}
     role="button"
     tabindex="0"
-    onkeydown={(e) => { if (e.key === 'Enter') handleBrowse(); }}
+    onkeydown={(e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        handleBrowse();
+      }
+    }}
   >
     <span class="dropzone-icon">📎</span>
     <span class="dropzone-text">Drop documents here</span>
@@ -180,6 +185,11 @@
     background-color: var(--bg-hover);
   }
 
+  .dropzone:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
   .dropzone.dragging {
     border-style: solid;
   }
@@ -196,7 +206,7 @@
 
   .dropzone-hint {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .ocr-files {
@@ -217,8 +227,8 @@
   }
 
   .ocr-file-chip.chip-error {
-    background-color: rgba(239, 68, 68, 0.1);
-    color: var(--danger, #ef4444);
+    background-color: var(--danger-bg);
+    color: var(--danger-text);
   }
 
   .chip-remove {
@@ -238,14 +248,14 @@
 
   .ocr-status {
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-style: italic;
   }
 
   .ocr-preview-details summary {
     cursor: pointer;
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     margin-bottom: 6px;
   }
 

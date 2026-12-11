@@ -111,6 +111,7 @@
   .selection {
     position: fixed;
     border: 1px solid #3b82f6;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85);
     background: rgba(59, 130, 246, 0.15);
     pointer-events: none;
   }

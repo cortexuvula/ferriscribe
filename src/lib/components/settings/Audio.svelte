@@ -356,6 +356,7 @@
     <input
       id="max-speakers"
       type="range"
+      class="range-input"
       min={1}
       max={8}
       value={maxSpeakersDraft}
@@ -470,12 +471,27 @@
   .badge-value {
     font-size: 11px;
     font-weight: 600;
-    color: var(--accent);
-    background-color: color-mix(in srgb, var(--accent) 15%, transparent);
+    color: var(--accent-solid);
+    background-color: var(--accent-light);
     border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
     border-radius: var(--radius-sm);
     padding: 1px 6px;
     margin-left: 4px;
+  }
+
+  .range-input {
+    -webkit-appearance: auto;
+    appearance: auto;
+    border: none;
+    background: transparent;
+    padding: 0;
+    min-height: 0;
+    cursor: pointer;
+    accent-color: var(--accent);
+  }
+
+  .range-input:focus {
+    box-shadow: none;
   }
 
   .checkbox-label {

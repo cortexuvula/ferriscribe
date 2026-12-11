@@ -118,11 +118,11 @@
     gap: 12px;
     padding: 8px 12px;
     margin-bottom: 12px;
-    background-color: var(--danger-bg, rgba(239, 68, 68, 0.1));
-    border: 1px solid var(--danger, #ef4444);
+    background-color: var(--danger-bg);
+    border: 1px solid var(--danger);
     border-radius: var(--radius-md);
     font-size: 13px;
-    color: var(--danger, #ef4444);
+    color: var(--danger-text);
   }
 
   .error-text {
@@ -133,15 +133,16 @@
     padding: 2px 8px;
     border-radius: var(--radius-sm);
     font-size: 12px;
-    color: var(--danger, #ef4444);
-    border: 1px solid var(--danger, #ef4444);
+    color: var(--danger-text);
+    border: 1px solid var(--danger);
     background: transparent;
     cursor: pointer;
   }
 
   .error-dismiss:hover {
-    background-color: var(--danger, #ef4444);
-    color: white;
+    background-color: var(--danger-solid);
+    border-color: var(--danger-solid);
+    color: var(--text-inverse);
   }
 
   /* Capture-health watchdog banner (dead stream, silent mic, signal lost). */
@@ -157,13 +158,13 @@
   }
 
   .health-banner.warning {
-    background: color-mix(in srgb, var(--warning) 12%, transparent);
+    background: var(--warning-bg);
     border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
     color: var(--text-primary);
   }
 
   .health-banner.danger {
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    background: var(--danger-bg);
     border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
     color: var(--text-primary);
   }
@@ -217,11 +218,7 @@
     border-radius: var(--radius-md);
     font-size: 13px;
     font-weight: 500;
-    transition: opacity 0.15s ease, filter 0.15s ease;
-  }
-
-  .btn:hover:not(:disabled) {
-    filter: brightness(1.1);
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
   }
 
   .btn-icon {
@@ -229,13 +226,21 @@
   }
 
   .btn-record {
-    background-color: var(--danger);
-    color: white;
+    background-color: var(--danger-solid);
+    color: var(--text-inverse);
+  }
+
+  .btn-record:hover:not(:disabled) {
+    background-color: var(--danger-solid-hover);
   }
 
   .btn-pause {
-    background-color: var(--warning);
-    color: white;
+    background-color: var(--warning-solid);
+    color: var(--text-inverse);
+  }
+
+  .btn-pause:hover:not(:disabled) {
+    background-color: var(--warning-solid-hover);
   }
 
   .btn-stop {
@@ -244,26 +249,38 @@
     border: 1px solid var(--border);
   }
 
+  .btn-stop:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+  }
+
   .btn-resume {
-    background-color: var(--success);
-    color: white;
+    background-color: var(--success-solid);
+    color: var(--text-inverse);
+  }
+
+  .btn-resume:hover:not(:disabled) {
+    background-color: var(--success-solid-hover);
   }
 
   .btn-cancel {
     background-color: transparent;
-    color: var(--danger);
+    color: var(--danger-text);
     border: 1px solid var(--danger);
   }
 
   .btn-cancel:hover:not(:disabled) {
-    background-color: var(--danger);
-    color: white;
-    filter: none;
+    background-color: var(--danger-solid);
+    border-color: var(--danger-solid);
+    color: var(--text-inverse);
   }
 
   .btn-new {
-    background-color: var(--accent);
-    color: white;
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
+  }
+
+  .btn-new:hover:not(:disabled) {
+    background-color: var(--accent-solid-hover);
   }
 
   .waveform-container {

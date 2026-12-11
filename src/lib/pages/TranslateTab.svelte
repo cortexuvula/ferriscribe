@@ -453,12 +453,12 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .lang-select select {
     font-size: 13px;
-    padding: 4px 8px;
+    padding: 4px 28px 4px 8px;
     border-radius: var(--radius-sm);
     background-color: var(--bg-card);
     color: var(--text-primary);
@@ -564,8 +564,8 @@
   }
 
   .patient .bubble {
-    background-color: var(--accent);
-    color: white;
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
     border-bottom-right-radius: 2px;
   }
 
@@ -581,22 +581,27 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    opacity: 0.7;
   }
 
   .time {
     font-size: 10px;
-    opacity: 0.5;
+  }
+
+  .provider .role,
+  .provider .time,
+  .provider .original {
+    color: var(--text-secondary);
   }
 
   .meta-btn {
     margin-left: auto;
     padding: 0 4px;
     font-size: 12px;
+    color: inherit;
     background: transparent;
     border: none;
     cursor: pointer;
-    opacity: 0.7;
+    opacity: 0.9;
   }
 
   .meta-btn:hover {
@@ -607,7 +612,7 @@
     white-space: pre-wrap;
     word-break: break-word;
     font-size: 12px;
-    opacity: 0.75;
+    font-style: italic;
     margin-bottom: 2px;
   }
 
@@ -633,14 +638,13 @@
 
   .pending .phase-label {
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
-  /* Patient-side pending bubble sits on the accent background, where the
-   * muted grey would be unreadable — use white at reduced opacity. */
+  /* Patient-side pending bubble sits on the solid accent fill, where
+   * --text-inverse maintains AA contrast in both themes. */
   .entry.pending.patient .phase-label {
-    color: white;
-    opacity: 0.85;
+    color: var(--text-inverse);
   }
 
   .dots {
@@ -697,8 +701,8 @@
     margin: 0 12px 4px;
     padding: 8px 12px;
     font-size: 12px;
-    color: var(--danger);
-    background-color: var(--bg-card);
+    color: var(--danger-text);
+    background-color: var(--danger-bg);
     border: 1px solid var(--danger);
     border-radius: var(--radius-sm);
   }
@@ -752,9 +756,14 @@
   }
 
   .talk-btn.active-capture {
-    background-color: var(--danger);
-    border-color: var(--danger);
-    color: white;
+    background-color: var(--danger-solid);
+    border-color: var(--danger-solid);
+    color: var(--text-inverse);
+  }
+
+  .talk-btn.active-capture:hover:not(:disabled) {
+    background-color: var(--danger-solid-hover);
+    border-color: var(--danger-solid-hover);
   }
 
   .typed-row {
@@ -775,15 +784,15 @@
     padding: 6px 10px;
     font-size: 12px;
     background-color: var(--bg-card);
-    color: var(--text-muted);
+    color: var(--text-secondary);
     border: none;
     cursor: pointer;
     white-space: nowrap;
   }
 
   .speaker-toggle button.sel {
-    background-color: var(--accent);
-    color: white;
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
   }
 
   .typed-input {
@@ -794,8 +803,8 @@
 
   .send-btn {
     padding: 6px 14px;
-    background-color: var(--accent);
-    color: white;
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
     border: none;
     border-radius: var(--radius-md);
     font-size: 13px;
@@ -805,7 +814,7 @@
   }
 
   .send-btn:hover:not(:disabled) {
-    background-color: var(--accent-hover);
+    background-color: var(--accent-solid-hover);
   }
 
   .send-btn:disabled {

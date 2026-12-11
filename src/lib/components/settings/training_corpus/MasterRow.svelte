@@ -68,12 +68,12 @@
   }
   .master-row:hover { background: var(--bg-hover); }
   .master-row.selected {
-    background: rgba(59,130,246,0.10);
-    border-left-color: #3b82f6;
+    background: var(--accent-light);
+    border-left-color: var(--accent);
   }
   .row-head { display: flex; justify-content: space-between; align-items: center; }
   .date { font-size: 0.78rem; font-weight: 600; color: var(--text-primary); }
-  .model { font-family: var(--font-mono, monospace); font-size: 0.7rem; color: var(--text-muted); margin-top: 0.15rem; }
+  .model { font-family: var(--font-mono, monospace); font-size: 0.7rem; color: var(--text-secondary); margin-top: 0.15rem; }
   .snippet {
     margin-top: 0.4rem;
     background: var(--bg-code);
@@ -83,12 +83,17 @@
     font-size: 0.72rem;
     line-height: 1.4;
   }
-  .snip-removed { color: #fca5a5; }
-  .snip-added { color: #86efac; }
+  .snip-removed { color: var(--diff-remove-text); }
+  .snip-added { color: var(--diff-add-text); }
   .chip { font-size: 0.68rem; padding: 0.05rem 0.45rem; border-radius: 9px; }
-  .chip-green { background: #0a3b2a; color: #34d399; }
-  .chip-yellow { background: #3b2a0a; color: #fbbf24; }
-  .chip-orange { background: #3b1d0a; color: #fb923c; }
-  .chip-red { background: #3b1d1d; color: #fca5a5; }
-  .chip-gray { background: #1f2937; color: #9ca3af; }
+  .chip-green { background: var(--success-bg); color: var(--success-text); }
+  .chip-yellow { background: var(--warning-bg); color: var(--warning-text); }
+  .chip-orange {
+    background: var(--warning-bg);
+    color: var(--warning-text);
+    border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+    font-weight: 600;
+  }
+  .chip-red { background: var(--danger-bg); color: var(--danger-text); }
+  .chip-gray { background: var(--bg-secondary); color: var(--text-secondary); border: 1px solid var(--border); }
 </style>

@@ -1,40 +1,238 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { theme } from './theme.svelte';
+// @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import * as path from 'node:path';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import {
+  ThemeStore,
+  THEME_PREF_STORAGE_KEY,
+  THEME_RESOLVED_STORAGE_KEY,
+  theme,
+} from './theme.svelte';
+
+interface MockMediaQuery {
+  mql: MediaQueryList;
+  setMatches(matches: boolean): void;
+  listenerCount(): number;
+}
+
+function createMockMatchMedia(initialMatches: boolean): MockMediaQuery {
+  let matches = initialMatches;
+  const listeners = new Set<(event: MediaQueryListEvent) => void>();
+
+  const mql = {
+    media: '(prefers-color-scheme: dark)',
+    get matches() {
+      return matches;
+    },
+    onchange: null,
+    addEventListener: vi.fn((type: string, cb: (event: MediaQueryListEvent) => void) => {
+      if (type === 'change') listeners.add(cb);
+    }),
+    removeEventListener: vi.fn((type: string, cb: (event: MediaQueryListEvent) => void) => {
+      if (type === 'change') listeners.delete(cb);
+    }),
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    dispatchEvent: vi.fn(() => true),
+  } as unknown as MediaQueryList;
+
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn(() => mql),
+  );
+
+  return {
+    mql,
+    setMatches(next: boolean) {
+      matches = next;
+      const evt = { matches: next, media: mql.media } as MediaQueryListEvent;
+      for (const cb of [...listeners]) cb(evt);
+    },
+    listenerCount() {
+      return listeners.size;
+    },
+  };
+}
 
 describe('ThemeStore', () => {
+  const storesToDispose: ThemeStore[] = [];
+
+  function makeStore(): ThemeStore {
+    const store = new ThemeStore();
+    storesToDispose.push(store);
+    return store;
+  }
+
   beforeEach(() => {
-    theme.set('dark');
+    window.localStorage.clear();
+    delete document.documentElement.dataset.theme;
+    window.location.hash = '';
   });
 
-  it('defaults to dark', () => {
-    theme.set('dark');
-    expect(theme.current).toBe('dark');
+  afterEach(() => {
+    while (storesToDispose.length > 0) {
+      storesToDispose.pop()?.dispose();
+    }
+    vi.unstubAllGlobals();
   });
 
-  it('set changes the theme', () => {
+  it('defaults to system preference and resolves from matchMedia (dark OS)', () => {
+    createMockMatchMedia(true);
+    const store = makeStore();
+
+    expect(store.preference).toBe('system');
+    expect(store.resolved).toBe('dark');
+    expect(store.current).toBe('dark');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+  });
+
+  it('defaults to system preference and resolves from matchMedia (light OS)', () => {
+    createMockMatchMedia(false);
+    const store = makeStore();
+
+    expect(store.preference).toBe('system');
+    expect(store.resolved).toBe('light');
+    expect(store.current).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('light');
+  });
+
+  it('follows live matchMedia change events when preference is system', () => {
+    const mock = createMockMatchMedia(false);
+    const store = makeStore();
+
+    expect(store.resolved).toBe('light');
+    mock.setMatches(true);
+    expect(store.preference).toBe('system');
+    expect(store.resolved).toBe('dark');
+    expect(store.current).toBe('dark');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(window.localStorage.getItem(THEME_RESOLVED_STORAGE_KEY)).toBe('dark');
+
+    mock.setMatches(false);
+    expect(store.resolved).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(window.localStorage.getItem(THEME_RESOLVED_STORAGE_KEY)).toBe('light');
+  });
+
+  it('ignores matchMedia changes when preference is explicit light or dark', () => {
+    const mock = createMockMatchMedia(false);
+    const store = makeStore();
+
+    store.set('dark');
+    expect(store.preference).toBe('dark');
+    expect(store.resolved).toBe('dark');
+
+    mock.setMatches(true);
+    mock.setMatches(false);
+    expect(store.preference).toBe('dark');
+    expect(store.resolved).toBe('dark');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+  });
+
+  it('dispose() removes the matchMedia listener so OS changes stop firing', () => {
+    const mock = createMockMatchMedia(false);
+    const store = makeStore();
+
+    expect(mock.listenerCount()).toBe(1);
+    store.dispose();
+    expect(mock.listenerCount()).toBe(0);
+
+    mock.setMatches(true);
+    expect(store.resolved).toBe('light');
+  });
+
+  it('caches preference and resolved theme in localStorage and hydrates on construction', () => {
+    createMockMatchMedia(false);
+    const first = makeStore();
+    first.set('dark');
+
+    expect(window.localStorage.getItem(THEME_PREF_STORAGE_KEY)).toBe('dark');
+    expect(window.localStorage.getItem(THEME_RESOLVED_STORAGE_KEY)).toBe('dark');
+
+    const hydrated = makeStore();
+    expect(hydrated.preference).toBe('dark');
+    expect(hydrated.resolved).toBe('dark');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+  });
+
+  it('toggle() flips explicit light/dark from resolved theme and returns the new value', () => {
+    createMockMatchMedia(true);
+    const store = makeStore();
+
+    // Currently system -> resolved dark; toggle should switch to explicit light.
+    expect(store.preference).toBe('system');
+    expect(store.resolved).toBe('dark');
+
+    const next1 = store.toggle();
+    expect(next1).toBe('light');
+    expect(store.preference).toBe('light');
+    expect(store.resolved).toBe('light');
+    expect(store.current).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('light');
+
+    const next2 = store.toggle();
+    expect(next2).toBe('dark');
+    expect(store.preference).toBe('dark');
+    expect(store.resolved).toBe('dark');
+    expect(store.current).toBe('dark');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+  });
+
+  it('exported singleton supports set, toggle, and current backwards compatibility', () => {
     theme.set('light');
     expect(theme.current).toBe('light');
-  });
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
 
-  it('toggle switches dark to light', () => {
-    theme.set('dark');
-    theme.toggle();
-    expect(theme.current).toBe('light');
-  });
-
-  it('toggle switches light to dark', () => {
-    theme.set('light');
-    theme.toggle();
+    expect(theme.toggle()).toBe('dark');
     expect(theme.current).toBe('dark');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+  });
+});
+
+describe('public/theme-init.js pre-paint hydration', () => {
+  const initScript = readFileSync(
+    path.resolve(process.cwd(), 'public/theme-init.js'),
+    'utf8',
+  );
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    delete document.documentElement.dataset.theme;
+    window.location.hash = '';
   });
 
-  it('set updates the document data-theme attribute', () => {
-    // jsdom provides document.documentElement
-    if (typeof document !== 'undefined') {
-      theme.set('light');
-      expect(document.documentElement.getAttribute('data-theme')).toBe('light');
-      theme.set('dark');
-      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('applies explicit cached theme synchronously before paint', () => {
+    createMockMatchMedia(false);
+    window.localStorage.setItem(THEME_PREF_STORAGE_KEY, 'dark');
+
+    // Execute the exact CSP-safe script shipped in public/theme-init.js
+    new Function(initScript)();
+    expect(document.documentElement.dataset.theme).toBe('dark');
+  });
+
+  it('resolves system preference via matchMedia when unset or system', () => {
+    createMockMatchMedia(true);
+    new Function(initScript)();
+    expect(document.documentElement.dataset.theme).toBe('dark');
+
+    delete document.documentElement.dataset.theme;
+    createMockMatchMedia(false);
+    window.localStorage.setItem(THEME_PREF_STORAGE_KEY, 'system');
+    new Function(initScript)();
+    expect(document.documentElement.dataset.theme).toBe('light');
+  });
+
+  it('skips setting data-theme on isolated #ocr-progress and #screen-region-overlay hash routes', () => {
+    createMockMatchMedia(true);
+    for (const hash of ['#ocr-progress', '#screen-region-overlay']) {
+      delete document.documentElement.dataset.theme;
+      window.location.hash = hash;
+      new Function(initScript)();
+      expect(document.documentElement.dataset.theme).toBeUndefined();
     }
   });
 });

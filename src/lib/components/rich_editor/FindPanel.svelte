@@ -118,11 +118,11 @@
     top: 8px;
     right: 16px;
     z-index: 10;
-    background: var(--bg-secondary);
+    background: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 6px 8px;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+    box-shadow: var(--shadow-md);
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -150,9 +150,13 @@
   }
   .row button:hover { background-color: var(--bg-hover); }
   .row button.active {
-    background-color: var(--accent);
+    background-color: var(--accent-solid);
     color: var(--text-inverse);
-    border-color: var(--accent);
+    border-color: var(--accent-solid);
+  }
+  .row button.active:hover {
+    background-color: var(--accent-solid-hover);
+    border-color: var(--accent-solid-hover);
   }
   .opt {
     font-size: 12px;

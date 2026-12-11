@@ -10,6 +10,7 @@
 .settings-page .settings-section { min-width: 0; }
 .settings-page :is(.section-title) { color: var(--text-primary); }
 .settings-page :is(.form-hint, .section-desc) { color: var(--text-secondary); line-height: 1.5; }
+.settings-page .field-error { color: var(--danger-text); font-size: 12px; line-height: 1.4; }
 .settings-page :is(button, select, input:not([type="checkbox"]):not([type="radio"]), summary):not(.settings-page .modal-backdrop *) { min-height: 44px; }
 .settings-page :is(button, select, input, textarea, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .settings-page :is(input, select, textarea):not(.settings-page .modal-backdrop *) { max-width: 100%; min-width: 0; box-sizing: border-box; }

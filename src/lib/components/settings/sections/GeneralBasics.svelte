@@ -1,19 +1,49 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { settings } from '../../../stores/settings.svelte';
-  import { theme } from '../../../stores/theme.svelte';
+  import { theme, type ThemePreference } from '../../../stores/theme.svelte';
   import { playSoapCompleteChime } from '../../../utils/notificationSound';
 
-  $effect(() => { theme.set(settings.state.theme); });
+  const THEME_OPTIONS: ReadonlyArray<{
+    value: ThemePreference;
+    label: string;
+    desc: string;
+  }> = [
+    { value: 'system', label: 'System', desc: 'Follow OS' },
+    { value: 'light', label: 'Light', desc: 'Daylight' },
+    { value: 'dark', label: 'Dark', desc: 'Low light' },
+  ];
 
-  async function handleThemeChange(e: Event) {
-    const value = (e.target as HTMLSelectElement).value as 'light' | 'dark';
-    theme.set(value);
+  const currentTheme = $derived<ThemePreference>(settings.state.theme ?? 'system');
+
+  async function selectTheme(next: ThemePreference) {
+    if (next === currentTheme) return;
+    theme.set(next);
     try {
-      await settings.updateField('theme', value);
+      await settings.updateField('theme', next);
     } catch {
       // The store reports persistence failure; reflect the reloaded value.
-      theme.set(settings.state.theme as 'light' | 'dark');
+      theme.set(settings.state.theme);
     }
+  }
+
+  async function handleThemeKeydown(e: KeyboardEvent, index: number) {
+    let nextIndex: number | null = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      nextIndex = (index + 1) % THEME_OPTIONS.length;
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      nextIndex = (index - 1 + THEME_OPTIONS.length) % THEME_OPTIONS.length;
+    } else if (e.key === 'Home') {
+      nextIndex = 0;
+    } else if (e.key === 'End') {
+      nextIndex = THEME_OPTIONS.length - 1;
+    }
+    if (nextIndex === null) return;
+    e.preventDefault();
+    const nextPref = THEME_OPTIONS[nextIndex].value;
+    void selectTheme(nextPref);
+    await tick();
+    document.getElementById(`theme-option-${nextPref}`)?.focus();
   }
 
   async function handleAutosaveChange(e: Event) {
@@ -54,12 +84,57 @@
 <p class="section-desc">Make FerriScribe comfortable to work in.</p>
 <h4 class="preference-heading">Appearance</h4>
 
-<div class="form-group">
-  <label for="theme-select" class="form-label">Theme</label>
-  <select id="theme-select" value={settings.state.theme} onchange={handleThemeChange}>
-    <option value="dark">Dark</option>
-    <option value="light">Light</option>
-  </select>
+<div class="form-group theme-form-group">
+  <span id="theme-group-label" class="form-label">Theme</span>
+  <div
+    class="theme-radiogroup"
+    role="radiogroup"
+    aria-labelledby="theme-group-label"
+  >
+    {#each THEME_OPTIONS as opt, idx (opt.value)}
+      {@const selected = currentTheme === opt.value}
+      <button
+        id={`theme-option-${opt.value}`}
+        type="button"
+        role="radio"
+        class="theme-card"
+        class:selected
+        aria-checked={selected}
+        tabindex={selected ? 0 : -1}
+        onclick={() => selectTheme(opt.value)}
+        onkeydown={(e) => handleThemeKeydown(e, idx)}
+      >
+        <span class={`theme-swatch swatch-${opt.value}`} aria-hidden="true">
+          {#if opt.value === 'system'}
+            <span class="swatch-half swatch-half-light">
+              <span class="swatch-bar"></span>
+              <span class="swatch-line"></span>
+            </span>
+            <span class="swatch-half swatch-half-dark">
+              <span class="swatch-bar"></span>
+              <span class="swatch-line"></span>
+            </span>
+          {:else}
+            <span class="swatch-sidebar"></span>
+            <span class="swatch-main">
+              <span class="swatch-bar"></span>
+              <span class="swatch-line"></span>
+              <span class="swatch-line short"></span>
+            </span>
+          {/if}
+        </span>
+        <span class="theme-card-meta">
+          <span class="theme-card-label">{opt.label}</span>
+          <span class="theme-card-desc">{opt.desc}</span>
+        </span>
+      </button>
+    {/each}
+  </div>
+  {#if currentTheme === 'system'}
+    <span class="form-hint">
+      Matches your OS appearance (currently {theme.resolved === 'dark' ? 'Dark' : 'Light'}).
+    </span>
+  {/if}
 </div>
 
 <h4 class="preference-heading">Saving</h4>
@@ -104,8 +179,180 @@
 
 
 <style>
+  .theme-form-group > .form-label {
+    grid-column: 1 / -1;
+  }
+
+  .theme-radiogroup {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .theme-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background-color: var(--bg-secondary);
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .theme-card:hover {
+    background-color: var(--bg-hover);
+    border-color: var(--accent);
+  }
+
+  .theme-card.selected {
+    border-color: var(--accent);
+    background-color: var(--accent-light);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+
+  .theme-swatch {
+    display: flex;
+    width: 100%;
+    height: 44px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+
+  .swatch-light {
+    background-color: #ffffff;
+  }
+  .swatch-light .swatch-sidebar {
+    width: 28%;
+    background-color: #f1f3f5;
+    border-right: 1px solid #dee2e6;
+  }
+  .swatch-light .swatch-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 7px 8px;
+  }
+  .swatch-light .swatch-bar {
+    width: 45%;
+    height: 6px;
+    border-radius: 2px;
+    background-color: #3b5bdb;
+  }
+  .swatch-light .swatch-line {
+    width: 85%;
+    height: 4px;
+    border-radius: 2px;
+    background-color: #ced4da;
+  }
+  .swatch-light .swatch-line.short {
+    width: 60%;
+  }
+
+  .swatch-dark {
+    background-color: #1a1b1e;
+  }
+  .swatch-dark .swatch-sidebar {
+    width: 28%;
+    background-color: #1e1f23;
+    border-right: 1px solid #373a40;
+  }
+  .swatch-dark .swatch-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 7px 8px;
+  }
+  .swatch-dark .swatch-bar {
+    width: 45%;
+    height: 6px;
+    border-radius: 2px;
+    background-color: #748ffc;
+  }
+  .swatch-dark .swatch-line {
+    width: 85%;
+    height: 4px;
+    border-radius: 2px;
+    background-color: #373a40;
+  }
+  .swatch-dark .swatch-line.short {
+    width: 60%;
+  }
+
+  .swatch-system {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .swatch-half {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 6px;
+  }
+  .swatch-half-light {
+    background-color: #ffffff;
+    border-right: 1px solid #dee2e6;
+  }
+  .swatch-half-light .swatch-bar {
+    width: 70%;
+    height: 6px;
+    border-radius: 2px;
+    background-color: #3b5bdb;
+  }
+  .swatch-half-light .swatch-line {
+    width: 90%;
+    height: 4px;
+    border-radius: 2px;
+    background-color: #ced4da;
+  }
+  .swatch-half-dark {
+    background-color: #1a1b1e;
+  }
+  .swatch-half-dark .swatch-bar {
+    width: 70%;
+    height: 6px;
+    border-radius: 2px;
+    background-color: #748ffc;
+  }
+  .swatch-half-dark .swatch-line {
+    width: 90%;
+    height: 4px;
+    border-radius: 2px;
+    background-color: #373a40;
+  }
+
+  .theme-card-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .theme-card-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .theme-card-desc {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
   .field-error {
     font-size: 12px;
-    color: var(--danger);
+    color: var(--danger-text);
+  }
+
+  @container (max-width: 420px) {
+    .theme-radiogroup {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 </style>

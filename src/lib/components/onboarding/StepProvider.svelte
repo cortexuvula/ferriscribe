@@ -125,7 +125,7 @@
 
 <style>
   h2 { font-size: 18px; font-weight: 600; margin: 0 0 4px; color: var(--text-primary); }
-  .hint { font-size: 13px; color: var(--text-muted); margin: 0 0 16px; line-height: 1.5; }
+  .hint { font-size: 13px; color: var(--text-secondary); margin: 0 0 16px; line-height: 1.5; }
   .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
   .field.grow { flex: 1; }
   .row { display: flex; gap: 10px; }
@@ -135,11 +135,12 @@
     background-color: var(--bg-primary, #1a1a1a); border: 1px solid var(--border, #333);
     border-radius: var(--radius-sm, 4px); box-sizing: border-box;
   }
+  select { padding-right: 28px; }
   input:focus, select:focus { outline: none; border-color: var(--accent, #3b82f6); }
   .test-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
-  .test-ok { font-size: 13px; color: var(--success, #22c55e); font-weight: 500; }
-  .test-fail { font-size: 13px; color: var(--danger, #ef4444); font-weight: 500; }
-  .error-detail { font-size: 12px; color: var(--danger, #ef4444); margin: 0 0 8px; }
+  .test-ok { font-size: 13px; color: var(--success-text); font-weight: 500; }
+  .test-fail { font-size: 13px; color: var(--danger-text); font-weight: 500; }
+  .error-detail { font-size: 12px; color: var(--danger-text); margin: 0 0 8px; }
   .actions { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; }
   .btn-secondary {
     padding: 8px 16px; font-size: 13px; font-weight: 500; color: var(--text-primary);
@@ -149,10 +150,10 @@
   .btn-secondary:hover:not(:disabled) { border-color: var(--accent, #3b82f6); }
   .btn-secondary:disabled { opacity: 0.6; cursor: not-allowed; }
   .btn-primary {
-    padding: 8px 20px; font-size: 13px; font-weight: 600; color: white;
-    background-color: var(--accent, #3b82f6); border: none;
+    padding: 8px 20px; font-size: 13px; font-weight: 600; color: var(--text-inverse);
+    background-color: var(--accent-solid); border: none;
     border-radius: var(--radius-sm, 4px); cursor: pointer;
   }
-  .btn-primary:hover { background-color: var(--accent-hover, #2563eb); }
-  .btn-skip { padding: 6px 10px; font-size: 12px; color: var(--text-muted); background: none; border: none; cursor: pointer; text-decoration: underline; }
+  .btn-primary:hover { background-color: var(--accent-solid-hover); }
+  .btn-skip { padding: 6px 10px; font-size: 12px; color: var(--text-secondary); background: none; border: none; cursor: pointer; text-decoration: underline; }
 </style>
