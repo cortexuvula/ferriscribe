@@ -683,6 +683,24 @@ pub struct SttProviderHandles {
 ///
 /// `whisper_ep` overrides the remote STT server address with a `RemoteEndpoint`
 /// for LAN/Tailscale resolution. Pass `None` for local-only or static-address mode.
+/// The engine a remote provider asks for, given where it is pointed.
+///
+/// The saved `stt_remote_engine` is a choice made for the PAIRED office
+/// server, and applies only while the provider follows that server
+/// (`paired_whisper` is `Some` exactly then). A custom server's engine is
+/// unknown and must not inherit it — nor may a local upstream, which runs
+/// this machine's own engine.
+///
+/// Every place a remote provider is pointed somewhere — construction, and
+/// the routing Office Sharing restores when it stops — goes through here, so
+/// the preference can never outlive the endpoint it belongs to.
+pub fn remote_engine_preference(
+    config: &medical_core::types::settings::AppConfig,
+    paired_whisper: Option<&medical_core::types::RemoteEndpoint>,
+) -> Option<medical_core::types::settings::LocalSttEngine> {
+    paired_whisper.and(config.stt_remote_engine)
+}
+
 pub fn init_stt_providers_with_config(
     data_dir: &std::path::Path,
     config: &medical_core::types::settings::AppConfig,
@@ -750,6 +768,7 @@ pub fn init_stt_providers_with_config(
                     ep.port
                 )
             });
+            let engine = remote_engine_preference(config, whisper_ep.as_ref());
             info!(
                 fallback_host = %config.stt_remote_host,
                 fallback_port = config.stt_remote_port,
@@ -770,7 +789,9 @@ pub fn init_stt_providers_with_config(
                 whisper_ep,
             ) {
                 Ok(p) => {
-                    let arc = Arc::new(p);
+                    // The engine preference is read at build time, so every
+                    // settings-driven rebuild picks up a changed choice.
+                    let arc = Arc::new(p.with_engine(engine));
                     SttProviderHandles {
                         provider: Some(Arc::clone(&arc) as Arc<dyn SttProvider + Send + Sync>),
                         remote: Some(arc),
@@ -1569,6 +1590,137 @@ mod tests {
         assert_eq!(provider.name(), "remote");
         // Typed handle should be populated for remote mode.
         assert!(handles.remote.is_some(), "remote handle should be set");
+    }
+
+    /// SC-4: the saved `stt_remote_engine` reaches the provider built from
+    /// the config for the PAIRED server, and rides every transcription as
+    /// the engine header.
+    #[tokio::test]
+    async fn init_stt_providers_carries_the_configured_remote_engine() {
+        use medical_core::types::settings::{AppConfig, LocalSttEngine, SttMode};
+        use medical_core::types::stt::{AudioData, SttConfig};
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("x-ferriscribe-stt-engine", "cohere"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "ok", "segments": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: server.address().port(),
+            stt_remote_engine: Some(LocalSttEngine::Cohere),
+            ..Default::default()
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // The pairing's own endpoint: the only one the choice applies to.
+        let paired = medical_core::types::RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: server.address().port(),
+            bearer: None,
+        };
+        let handles = init_stt_providers_with_config(tmp.path(), &cfg, Some(paired));
+        let transcript = handles
+            .provider
+            .expect("provider should be built")
+            .transcribe(
+                AudioData {
+                    samples: vec![0.0; 16_000],
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("transcribe");
+        assert_eq!(transcript.provider, "remote");
+    }
+
+    /// The engine preference is a choice made for the PAIRED office server.
+    /// A server the user typed in must never receive it: its engine is
+    /// unknown, and the header would be ignored — or select something
+    /// unintended on whatever answers.
+    #[tokio::test]
+    async fn a_remote_engine_preference_is_scoped_to_the_paired_endpoint() {
+        use medical_core::types::settings::{AppConfig, LocalSttEngine, SttMode};
+        use medical_core::types::stt::{AudioData, SttConfig};
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{header_exists, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header_exists("x-ferriscribe-stt-engine"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "ok", "segments": []})),
+            )
+            .mount(&server)
+            .await;
+        let cfg = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: server.address().port(),
+            // Chosen while paired; still saved after the user moved to a
+            // custom server.
+            stt_remote_engine: Some(LocalSttEngine::Cohere),
+            ..Default::default()
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // A custom endpoint: the retained preference is not the paired
+        // server's to honour, so it is not even sent.
+        let handles = init_stt_providers_with_config(tmp.path(), &cfg, None);
+        let remote = handles.remote.expect("remote handle");
+        assert_eq!(remote.dispatch_target().await.engine, None);
+        handles
+            .provider
+            .expect("provider should be built")
+            .transcribe(
+                AudioData {
+                    samples: vec![0.0; 16_000],
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("a custom server is not asked for the paired server's engine");
+
+        // The paired endpoint: the choice applies.
+        let paired = medical_core::types::RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: server.address().port(),
+            bearer: None,
+        };
+        let handles = init_stt_providers_with_config(tmp.path(), &cfg, Some(paired));
+        assert_eq!(
+            handles
+                .remote
+                .expect("remote handle")
+                .dispatch_target()
+                .await
+                .engine,
+            Some(LocalSttEngine::Cohere)
+        );
     }
 
     #[test]

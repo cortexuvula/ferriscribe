@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { AppConfig } from '../types';
 
 // Mock the API layer so we control load/save outcomes without Tauri.
@@ -11,6 +11,35 @@ vi.mock('../api/settings', () => ({
 
 // Import AFTER mocks are registered.
 const { settings } = await import('./settings.svelte');
+
+/** Saves held by the current test. The store is a singleton, so a test that
+ *  ends early must not leave a held save sitting in its queue — every one is
+ *  released when the test is torn down, and the queue is left to drain. */
+const heldSaves: Array<() => void> = [];
+afterEach(async () => {
+  heldSaves.splice(0).forEach((release) => release());
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+});
+
+/** Holds the next save until the returned function runs. */
+function holdNextSave(): () => void {
+  let release!: () => void;
+  mockSaveSettings.mockReturnValueOnce(
+    new Promise<void>((resolve) => { release = resolve; }),
+  );
+  heldSaves.push(release);
+  return release;
+}
+
+/** Fails the next save when the returned function is given the reason. */
+function failNextSave(): (reason: Error) => void {
+  let fail!: (reason: Error) => void;
+  mockSaveSettings.mockReturnValueOnce(
+    new Promise<void>((_resolve, reject) => { fail = reject; }),
+  );
+  heldSaves.push(() => fail(new Error('the test ended before this save failed')));
+  return fail;
+}
 
 const sampleConfig: AppConfig = {
   ...settings.state, // start from defaults
@@ -224,5 +253,225 @@ describe('SettingsStore — updateField save-queue resurrection', () => {
     // B is A's persisted result + B's delta.
     expect(payloadB.ollama_host).toBe('10.0.0.9');
     expect(payloadB.lmstudio_host).toBe('10.0.0.10');
+  });
+});
+
+describe('SettingsStore — pendingSaves', () => {
+  beforeEach(() => {
+    mockGetSettings.mockReset();
+    mockSaveSettings.mockReset();
+    vi.clearAllMocks();
+    settings.loaded = false;
+  });
+
+  it('counts a save until it has reached the backend, success or not', async () => {
+    mockGetSettings.mockResolvedValueOnce(sampleConfig);
+    await settings.load();
+    expect(settings.pendingSaves).toBe(0);
+
+    let release!: () => void;
+    mockSaveSettings.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+    const saving = settings.updateField('stt_remote_host', '192.168.1.42');
+    // The state already shows the edit, but nothing is saved yet.
+    expect(settings.state.stt_remote_host).toBe('192.168.1.42');
+    expect(settings.pendingSaves).toBe(1);
+
+    release();
+    await saving;
+    expect(settings.pendingSaves).toBe(0);
+
+    mockSaveSettings.mockRejectedValueOnce(new Error('disk full'));
+    await expect(settings.updateField('stt_remote_host', 'x')).rejects.toThrow('disk full');
+    expect(settings.pendingSaves).toBe(0);
+  });
+});
+
+describe('SettingsStore — rollback and commit reconciliation', () => {
+  beforeEach(() => {
+    mockGetSettings.mockReset();
+    mockSaveSettings.mockReset();
+    vi.clearAllMocks();
+    settings.loaded = false;
+  });
+
+  it('keeps the edits still queued behind a failed save, and confirms the later success', async () => {
+    mockGetSettings.mockResolvedValue(sampleConfig);
+    await settings.load();
+    let failHost!: (reason: Error) => void;
+    mockSaveSettings.mockReturnValueOnce(new Promise<void>((_resolve, reject) => { failHost = reject; }));
+    // An older Host save, which will fail…
+    const hostSave = settings.updateField('stt_remote_host', 'localhost').catch(() => {});
+    await Promise.resolve();
+    // …and a newer engine choice queued behind it.
+    const engineSave = settings.updateField('stt_remote_engine', 'cohere' as never);
+
+    failHost(new Error('disk full'));
+    await hostSave;
+    // The rollback restored what is persisted — and kept the newer edit.
+    expect(settings.state.stt_remote_host).toBe(sampleConfig.stt_remote_host);
+    expect(settings.state.stt_remote_engine).toBe('cohere');
+
+    await engineSave;
+    // Public state, what is persisted, and the last committed snapshot agree.
+    expect(settings.state.stt_remote_engine).toBe('cohere');
+    expect(settings.committedState?.stt_remote_engine).toBe('cohere');
+    expect(settings.committedState?.stt_remote_host).toBe(sampleConfig.stt_remote_host);
+  });
+
+  it('a successful commit never overwrites a newer action on the same key', async () => {
+    mockGetSettings.mockResolvedValue(sampleConfig);
+    await settings.load();
+    let releaseFirst!: () => void;
+    mockSaveSettings.mockReturnValueOnce(new Promise<void>((resolve) => { releaseFirst = resolve; }));
+    const toCohere = settings.updateField('stt_remote_engine', 'cohere' as never);
+    await Promise.resolve();
+    const toWhisper = settings.updateField('stt_remote_engine', 'whisper' as never);
+
+    // The first save lands while the second is still queued.
+    releaseFirst();
+    await toCohere;
+    expect(settings.state.stt_remote_engine, 'the newer action still shows').toBe('whisper');
+    expect(settings.committedState?.stt_remote_engine, 'and what is persisted is the first').toBe('cohere');
+
+    await toWhisper;
+    expect(settings.committedState?.stt_remote_engine).toBe('whisper');
+    expect(settings.state.stt_remote_engine).toBe('whisper');
+  });
+
+  it('reports which keys still have a write queued or in flight', async () => {
+    mockGetSettings.mockResolvedValue(sampleConfig);
+    await settings.load();
+    expect(settings.isPending('stt_remote_engine')).toBe(false);
+
+    const release = holdNextSave();
+    const saving = settings.updateField('stt_remote_engine', 'cohere' as never);
+    await Promise.resolve();
+    expect(settings.isPending('stt_remote_engine')).toBe(true);
+    expect(settings.isPending('language')).toBe(false);
+
+    release();
+    await saving;
+    expect(settings.isPending('stt_remote_engine')).toBe(false);
+  });
+
+  it('a failed recovery leaves no rejected value on show, and a later sibling success vouches only for what it saved', async () => {
+    // The double fault: an older Host save is rejected, AND the reload that
+    // should show what is saved fails — while a newer engine write sits
+    // queued behind both.
+    mockGetSettings.mockResolvedValue(sampleConfig);
+    await settings.load();
+    const savedHost = sampleConfig.stt_remote_host;
+
+    const failHost = failNextSave();
+    const hostSave = settings.updateField('stt_remote_host', 'localhost' as never).catch(() => {});
+    await Promise.resolve();
+    const commitEngine = holdNextSave();
+    const engineSave = settings.updateField('stt_remote_engine', 'cohere' as never);
+    mockGetSettings.mockRejectedValueOnce(new Error('reload refused'));
+    failHost(new Error('disk full'));
+    await hostSave;
+
+    // Nothing confirmed what is saved. The rejected address is not shown as
+    // if it were; the last known saved one is, with the newer edit on top,
+    // and the uncertainty stays visible while the engine write is in flight.
+    expect(settings.state.stt_remote_host).toBe(savedHost);
+    expect(settings.state.stt_remote_engine).toBe('cohere');
+    expect(settings.committedState?.stt_remote_host).toBe(savedHost);
+    expect(settings.saveError).toMatch(/could not reload/i);
+
+    commitEngine();
+    await engineSave;
+
+    // The sibling's payload was built from the last known saved config, so
+    // its success makes displayed, persisted and saved agree again.
+    const payload = mockSaveSettings.mock.calls[1][0] as AppConfig;
+    expect(payload).toMatchObject({ stt_remote_host: savedHost, stt_remote_engine: 'cohere' });
+    expect(settings.committedState).toMatchObject({ stt_remote_host: savedHost, stt_remote_engine: 'cohere' });
+    expect(settings.state).toMatchObject({ stt_remote_host: savedHost, stt_remote_engine: 'cohere' });
+    expect(settings.saveError).toBeNull();
+  });
+
+  it('the uncertainty of a failed recovery outlives the START of a later write, and ends with its outcome', async () => {
+    mockGetSettings.mockResolvedValue(sampleConfig);
+    await settings.load();
+    const failHost = failNextSave();
+    const hostSave = settings.updateField('stt_remote_host', 'localhost' as never).catch(() => {});
+    await Promise.resolve();
+    const failEngine = failNextSave();
+    const engineSave = settings.updateField('stt_remote_engine', 'cohere' as never).catch(() => {});
+    mockGetSettings.mockRejectedValueOnce(new Error('reload refused'));
+    failHost(new Error('disk full'));
+    await hostSave;
+
+    const uncertain = settings.saveError;
+    expect(uncertain).toMatch(/could not reload/i);
+    // The engine write is in flight; that it has STARTED is not a recovery.
+    expect(settings.pendingSaves).toBe(1);
+    expect(settings.saveError).toBe(uncertain);
+
+    // It fails too — and this time the reload works: what is saved is known
+    // again, and the ordinary rollback report replaces the uncertain one.
+    mockGetSettings.mockResolvedValueOnce(sampleConfig);
+    failEngine(new Error('disk still full'));
+    await engineSave;
+
+    expect(settings.pendingSaves).toBe(0);
+    expect(settings.saveError).not.toBe(uncertain);
+    expect(settings.saveError).toMatch(/have been reloaded/);
+    expect(settings.state.stt_remote_host).toBe(sampleConfig.stt_remote_host);
+    expect(settings.state.stt_remote_engine).toBe(sampleConfig.stt_remote_engine);
+  });
+
+  it('a successful load ends the uncertainty of a failed recovery', async () => {
+    mockGetSettings.mockResolvedValue(sampleConfig);
+    await settings.load();
+    const failHost = failNextSave();
+    const hostSave = settings.updateField('stt_remote_host', 'localhost' as never).catch(() => {});
+    await Promise.resolve();
+    mockGetSettings.mockRejectedValueOnce(new Error('reload refused'));
+    failHost(new Error('disk full'));
+    await hostSave;
+    expect(settings.saveError).toMatch(/could not reload/i);
+
+    // The persisted values are read again — the uncertainty is over.
+    await settings.load();
+    expect(settings.saveError).toBeNull();
+    expect(settings.state.stt_remote_host).toBe(sampleConfig.stt_remote_host);
+  });
+
+  it('a reload that lands while a save is in flight does not hide the value once the save succeeds', async () => {
+    mockGetSettings.mockResolvedValue(sampleConfig);
+    await settings.load();
+    let release!: () => void;
+    mockSaveSettings.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+    const saving = settings.updateField('stt_remote_engine', 'cohere' as never);
+    await Promise.resolve();
+    // Meanwhile the store is reloaded from the server, which has not seen
+    // the save yet: the optimistic edit is off show.
+    await settings.load();
+    expect(settings.state.stt_remote_engine).toBe(sampleConfig.stt_remote_engine);
+
+    release();
+    await saving;
+
+    // The commit puts the saved value back on show.
+    expect(settings.state.stt_remote_engine).toBe('cohere');
+    expect(settings.committedState?.stt_remote_engine).toBe('cohere');
+  });
+
+  it('committedState is the last PERSISTED configuration, never the optimistic edit', async () => {
+    mockGetSettings.mockResolvedValue(sampleConfig);
+    await settings.load();
+    expect(settings.committedState).toEqual(sampleConfig);
+    let release!: () => void;
+    mockSaveSettings.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+    const saving = settings.updateField('stt_mode', 'remote' as never);
+    await Promise.resolve();
+    // The edit is on show already, but nothing is persisted yet.
+    expect(settings.state.stt_mode).toBe('remote');
+    expect(settings.committedState?.stt_mode).toBe(sampleConfig.stt_mode);
+    release();
+    await saving;
+    expect(settings.committedState?.stt_mode).toBe('remote');
   });
 });

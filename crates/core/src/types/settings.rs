@@ -21,13 +21,59 @@ pub enum SttMode {
     Remote,
 }
 
-/// Local speech recognition engine. Remote STT routing is independent.
+/// Local speech recognition engine. Also names the engine a paired client
+/// asks its office server for on the remote path (`stt_remote_engine`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum LocalSttEngine {
     #[default]
     Whisper,
     Cohere,
+}
+
+impl LocalSttEngine {
+    /// Wire token for the `x-ferriscribe-stt-engine` header (client request
+    /// and authoritative server response).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Whisper => "whisper",
+            Self::Cohere => "cohere",
+        }
+    }
+
+    /// The other engine — the one this is not.
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Whisper => Self::Cohere,
+            Self::Cohere => Self::Whisper,
+        }
+    }
+
+    /// Parse the wire token as a closed enum. Anything else — other spellings,
+    /// casing, padding — is `None`, never a guess.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "whisper" => Some(Self::Whisper),
+            "cohere" => Some(Self::Cohere),
+            _ => None,
+        }
+    }
+}
+
+/// Languages Cohere Transcribe 2.0 accepts. Auto-detect and Hindi are not
+/// among them. Mirrors `COHERE_LANGUAGE_CODES` in `src/lib/types/index.ts`.
+pub const COHERE_LANGUAGE_CODES: [&str; 14] = [
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+];
+
+/// Whether Cohere can transcribe `language` (base code of a BCP-47 tag).
+pub fn cohere_supports_language(language: &str) -> bool {
+    let code = language
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    COHERE_LANGUAGE_CODES.contains(&code.as_str())
 }
 
 fn default_cohere_model() -> String {
@@ -595,6 +641,12 @@ pub struct AppConfig {
     pub stt_remote_port: u16,
     #[serde(default = "default_stt_remote_model")]
     pub stt_remote_model: String,
+    /// Engine this client asks its paired office server for. `None` (the
+    /// default, and every config saved before this field existed) follows
+    /// the server's active engine — no `x-ferriscribe-stt-engine` request
+    /// header is sent. The server's response header stays authoritative.
+    #[serde(default)]
+    pub stt_remote_engine: Option<LocalSttEngine>,
 
     // Ollama server (local or remote on LAN)
     #[serde(default = "default_ollama_host")]
@@ -1327,5 +1379,95 @@ mod cohere_config_tests {
         assert_eq!(saved.local_stt_engine, LocalSttEngine::Cohere);
         assert_eq!(saved.cohere_model, "cohere-transcribe-2.0-nano");
         assert_eq!(saved.stt_mode, SttMode::Local);
+    }
+}
+
+#[cfg(test)]
+mod remote_stt_engine_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_configs_without_the_remote_engine_default_to_none() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"stt_mode":"remote"}"#).unwrap();
+        assert_eq!(legacy.stt_remote_engine, None);
+        let explicit_null: AppConfig =
+            serde_json::from_str(r#"{"stt_remote_engine":null}"#).unwrap();
+        assert_eq!(explicit_null.stt_remote_engine, None);
+        assert_eq!(AppConfig::default().stt_remote_engine, None);
+    }
+
+    #[test]
+    fn remote_engine_selection_round_trips_both_engines() {
+        for (wire, engine) in [
+            ("whisper", LocalSttEngine::Whisper),
+            ("cohere", LocalSttEngine::Cohere),
+        ] {
+            let config: AppConfig =
+                serde_json::from_str(&format!(r#"{{"stt_remote_engine":"{wire}"}}"#)).unwrap();
+            assert_eq!(config.stt_remote_engine, Some(engine));
+            let out = serde_json::to_string(&config).unwrap();
+            assert!(
+                out.contains(&format!(r#""stt_remote_engine":"{wire}""#)),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_engine_local_setting_is_independent_of_the_host_engine() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{"local_stt_engine":"cohere","stt_remote_engine":"whisper"}"#)
+                .unwrap();
+        assert_eq!(config.local_stt_engine, LocalSttEngine::Cohere);
+        assert_eq!(config.stt_remote_engine, Some(LocalSttEngine::Whisper));
+    }
+
+    #[test]
+    fn engine_wire_tokens_are_a_closed_enum() {
+        assert_eq!(LocalSttEngine::Whisper.as_str(), "whisper");
+        assert_eq!(LocalSttEngine::Cohere.as_str(), "cohere");
+        assert_eq!(
+            LocalSttEngine::from_wire("whisper"),
+            Some(LocalSttEngine::Whisper)
+        );
+        assert_eq!(
+            LocalSttEngine::from_wire("cohere"),
+            Some(LocalSttEngine::Cohere)
+        );
+        for bad in [
+            "",
+            "WHISPER",
+            " cohere",
+            "cohere ",
+            "tensorrt",
+            "whisper.cpp",
+        ] {
+            assert_eq!(
+                LocalSttEngine::from_wire(bad),
+                None,
+                "{bad:?} must not parse"
+            );
+        }
+        assert_eq!(LocalSttEngine::Whisper.other(), LocalSttEngine::Cohere);
+        assert_eq!(LocalSttEngine::Cohere.other(), LocalSttEngine::Whisper);
+    }
+
+    #[test]
+    fn cohere_language_guard_matches_the_frontend_list() {
+        for supported in COHERE_LANGUAGE_CODES {
+            assert!(cohere_supports_language(supported), "{supported}");
+            assert!(
+                cohere_supports_language(&format!("{supported}-US")),
+                "{supported}-US"
+            );
+            assert!(
+                cohere_supports_language(&supported.to_uppercase()),
+                "{supported}"
+            );
+        }
+        for unsupported in ["", "hi", "hi-IN", "auto", "xx"] {
+            assert!(!cohere_supports_language(unsupported), "{unsupported:?}");
+        }
+        assert_eq!(COHERE_LANGUAGE_CODES.len(), 14);
     }
 }

@@ -6,22 +6,26 @@
 //! immediately); `stop()` tears them down cleanly.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::SharingError;
 use crate::auth_proxy::{
-    ProxyConfig, bind_proxy_listener, spawn_auth_proxy, spawn_auth_proxy_on_listener,
+    InFlight, ProxyConfig, SttCapabilities, SttEngineCapability, SttRoute, SttRouteError,
+    SttRouter, bind_proxy_listener, spawn_auth_proxy, spawn_auth_proxy_on_listener,
 };
 use crate::mdns::{MdnsAdvertiser, ServerPorts};
 use crate::pairing::PairingState;
 use crate::token_store::TokenStore;
 use crate::upstream::{UpstreamKind, UpstreamTarget, probe_ready, probe_with_backoff};
 use crate::whisper_supervisor::WhisperSupervisor;
+use medical_core::types::settings::LocalSttEngine;
 
 /// The clinical LLM an office server is itself configured to use, advertised
 /// on `/pair/enroll` so a freshly paired client adopts it instead of taking
@@ -41,6 +45,475 @@ pub struct ServerDefaults {
     /// Model id the server generates with, on that provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_ai_model: Option<String>,
+}
+
+/// The STT engine an office server has installed BESIDES the one it runs
+/// itself. Started lazily, on loopback, when a paired client asks for it —
+/// the host's own engine and settings are never touched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecondaryEngine {
+    /// whisper-server (cached in [`SharingConfig::binary_dir`]) serving this model file.
+    Whisper { model_path: PathBuf },
+    /// Verified Cohere server `(binary, size, sha256)` serving this model directory.
+    Cohere {
+        server: (PathBuf, u64, String),
+        model_path: PathBuf,
+    },
+}
+
+impl SecondaryEngine {
+    fn model_path(&self) -> &Path {
+        match self {
+            Self::Whisper { model_path } | Self::Cohere { model_path, .. } => model_path,
+        }
+    }
+}
+
+/// How long a secondary engine that is serving nothing stays loaded.
+const SECONDARY_IDLE_AFTER: Duration = Duration::from_secs(15 * 60);
+/// Bounded cold start — loading a multi-gigabyte model is not instant.
+const SECONDARY_START_TIMEOUT: Duration = Duration::from_secs(60);
+/// The requester's bound: the start deadline plus time for the failed
+/// start's own cleanup.
+const SECONDARY_START_GRACE: Duration = Duration::from_secs(5);
+/// How often the idle sweeper looks at the secondary engine.
+const SECONDARY_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+fn engine_owner(engine: LocalSttEngine) -> &'static str {
+    match engine {
+        LocalSttEngine::Whisper => "whisper.cpp",
+        LocalSttEngine::Cohere => "cohere",
+    }
+}
+
+/// Per-request engine selection behind the STT auth proxy.
+///
+/// The primary engine is the host's own. The secondary, when installed,
+/// starts on the first request that asks for it and is evicted once it has
+/// served nothing for a while; a request in flight always keeps it loaded.
+pub struct SttEngineRouter {
+    primary_engine: LocalSttEngine,
+    primary_model: String,
+    primary_url: String,
+    secondary: Option<Arc<LazyEngine>>,
+    idle_after: Duration,
+    sweep_interval: Duration,
+}
+
+impl std::fmt::Debug for SttEngineRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SttEngineRouter")
+            .field("primary_engine", &self.primary_engine)
+            .field("secondary", &self.secondary.as_ref().map(|s| s.engine))
+            .finish()
+    }
+}
+
+/// The secondary engine and its one supervised child process.
+struct LazyEngine {
+    engine: LocalSttEngine,
+    model: String,
+    url: String,
+    supervisor: Arc<WhisperSupervisor>,
+    probe: reqwest::Client,
+    /// Serializes cold start, eviction and shutdown, so concurrent callers
+    /// await a single spawn and no teardown races a start.
+    lifecycle: tokio::sync::Mutex<()>,
+    /// Set by [`SttEngineRouter::shutdown`]: a cold start in progress gives
+    /// up instead of holding `stop()` for its whole readiness window.
+    stopped: AtomicBool,
+    state: std::sync::Mutex<EngineState>,
+    /// Test seam, the `before_watcher_bind` idiom: pauses a cold start at a
+    /// chosen instant so a test can cancel its requester right there.
+    #[cfg(test)]
+    pause: std::sync::Mutex<StartPauseHook>,
+}
+
+/// `(instant, "the start has arrived", "the test lets it continue")`.
+#[cfg(test)]
+type StartPauseHook = Option<(
+    StartPause,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+)>;
+
+/// The two instants of a cold start at which a requester can leave AFTER
+/// the wait loop's last look — the windows a controlled test pauses.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartPause {
+    /// The engine just answered the readiness probe.
+    ProbeSucceeded,
+    /// The start is about to mark the engine running.
+    BeforeMarkedReady,
+}
+
+#[cfg(test)]
+impl LazyEngine {
+    async fn pause_at(&self, at: StartPause) {
+        let pause = self.pause.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((pause_at, entered, release)) = pause
+            && pause_at == at
+        {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct EngineState {
+    running: bool,
+    in_flight: usize,
+    /// Requesters currently waiting for the engine through `route` — a
+    /// cold start is only worth finishing while at least one remains.
+    interested: usize,
+    /// Start of the current quiet stretch — reset whenever a request finishes.
+    idle_since: Option<Instant>,
+}
+
+/// A requester waiting for the engine. Created by `route` before the
+/// reservation is awaited and dropped when that await ends — by a result OR
+/// by the requester's future being cancelled — so a cold start can tell
+/// whether anybody is still waiting for it.
+struct Interest(Arc<LazyEngine>);
+
+impl Interest {
+    fn new(engine: &Arc<LazyEngine>) -> Self {
+        engine.state().interested += 1;
+        Self(Arc::clone(engine))
+    }
+}
+
+impl Drop for Interest {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.interested = state.interested.saturating_sub(1);
+    }
+}
+
+impl LazyEngine {
+    fn state(&self) -> std::sync::MutexGuard<'_, EngineState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reserve this engine for one request: start it if it is not running.
+    async fn acquire(self: Arc<Self>) -> Result<SttRoute, SttRouteError> {
+        // One caller at a time owns the child's lifecycle, so concurrent
+        // cold starts queue behind a single spawn instead of racing one.
+        let _lifecycle = self.lifecycle.lock().await;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(SttRouteError::StartFailed);
+        }
+        if !self.state().running && !self.cold_start().await {
+            return Err(SttRouteError::StartFailed);
+        }
+        self.state().in_flight += 1;
+        let engine = Arc::clone(&self);
+        Ok(SttRoute {
+            engine: self.engine.as_str(),
+            backend_url: self.url.clone(),
+            in_flight: Some(InFlight::new(move || engine.release())),
+        })
+    }
+
+    /// Start the engine and wait until it answers its readiness probe.
+    ///
+    /// ONE deadline bounds the whole operation — spawning, whatever binary
+    /// preparation `start()` does, and the readiness wait — and every way
+    /// out but success reaps whatever may have been spawned.
+    async fn cold_start(&self) -> bool {
+        let ready = tokio::time::timeout(SECONDARY_START_TIMEOUT, async {
+            // Inventory promised Whisper only with a cached binary. If that
+            // no longer holds, refuse: `start()` would otherwise replace or
+            // download it — on a client's request.
+            if self.engine == LocalSttEngine::Whisper && !self.supervisor.binary_cached() {
+                tracing::warn!(
+                    engine = self.engine.as_str(),
+                    "sharing: secondary STT engine binary is no longer cached for the \
+                     current manifest; restart Office Sharing to re-check it"
+                );
+                return false;
+            }
+            if let Err(e) = self.supervisor.start().await {
+                tracing::warn!(
+                    engine = self.engine.as_str(),
+                    error = %e,
+                    "sharing: secondary STT engine could not be spawned"
+                );
+                return false;
+            }
+            self.wait_ready().await
+        })
+        .await
+        .unwrap_or(false);
+        #[cfg(test)]
+        self.pause_at(StartPause::BeforeMarkedReady).await;
+        if ready {
+            // THE recheck. Every await of the start is over, so this is the
+            // first instant at which nothing can change afterwards: a
+            // requester that left at any point during the start — including
+            // after the wait loop's last look — is caught here, and nobody
+            // waiting means nobody will ever use this engine.
+            let nobody_waiting = {
+                let mut state = self.state();
+                state.running = true;
+                state.idle_since = Some(Instant::now());
+                state.interested == 0
+            };
+            if nobody_waiting {
+                self.stop("nobody is waiting for it").await;
+                return false;
+            }
+            tracing::info!(
+                engine = self.engine.as_str(),
+                "sharing: secondary STT engine ready"
+            );
+        } else {
+            self.stop("did not become ready").await;
+        }
+        ready
+    }
+
+    /// Poll the readiness probe until the engine answers, the child exits,
+    /// or the service stops. The caller's deadline bounds the time spent.
+    async fn wait_ready(&self) -> bool {
+        let target = UpstreamTarget::new(UpstreamKind::Whisper, &self.url);
+        loop {
+            let nobody_waiting = self.state().interested == 0;
+            if self.stopped.load(Ordering::SeqCst)
+                || self.supervisor.startup_child_exited()
+                || nobody_waiting
+            {
+                return false;
+            }
+            if probe_ready(&self.probe, &target).await {
+                if self.supervisor.startup_child_exited() {
+                    continue;
+                }
+                #[cfg(test)]
+                self.pause_at(StartPause::ProbeSucceeded).await;
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A request finished using the engine.
+    fn release(&self) {
+        let mut state = self.state();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.in_flight == 0 {
+            state.idle_since = Some(Instant::now());
+        }
+    }
+
+    /// Stop the child and forget it. Unconditional on purpose: a cold start
+    /// abandoned mid-way can leave a child the `running` flag never saw.
+    async fn stop(&self, reason: &'static str) {
+        self.supervisor.stop().await;
+        let mut state = self.state();
+        state.running = false;
+        state.idle_since = None;
+        // `in_flight` and `interested` count live guards, which may outlive
+        // this stop (requests still streaming, requesters still queued); they
+        // are left to bring their own counts down.
+        tracing::info!(
+            engine = self.engine.as_str(),
+            reason,
+            "sharing: secondary STT engine stopped"
+        );
+    }
+}
+
+impl SttEngineRouter {
+    fn new(config: &SharingConfig, primary_engine: LocalSttEngine) -> Self {
+        let port = config.secondary_internal_port;
+        let secondary = config.secondary_engine.as_ref().map(|engine| {
+            let supervisor = match engine {
+                SecondaryEngine::Whisper { model_path } => {
+                    WhisperSupervisor::new(config.binary_dir.clone(), model_path.clone(), port)
+                }
+                SecondaryEngine::Cohere { server, model_path } => {
+                    WhisperSupervisor::cohere_verified(
+                        server.0.clone(),
+                        server.1,
+                        server.2.clone(),
+                        model_path.clone(),
+                        port,
+                        config.cohere_runtime_verifier.clone(),
+                    )
+                }
+            };
+            let supervisor = Arc::new(supervisor);
+            Arc::new(LazyEngine {
+                engine: primary_engine.other(),
+                model: whisper_model_label(engine.model_path()).to_string(),
+                url: format!("http://127.0.0.1:{port}"),
+                supervisor,
+                probe: reqwest::Client::builder()
+                    .connect_timeout(Duration::from_millis(100))
+                    .timeout(Duration::from_millis(250))
+                    .build()
+                    .unwrap_or_default(),
+                lifecycle: Mutex::new(()),
+                stopped: AtomicBool::new(false),
+                state: std::sync::Mutex::new(EngineState::default()),
+                #[cfg(test)]
+                pause: std::sync::Mutex::new(None),
+            })
+        });
+        Self {
+            primary_model: whisper_model_label(&config.whisper_model_path),
+            primary_url: format!("http://127.0.0.1:{}", config.whisper_internal_port),
+            primary_engine,
+            secondary,
+            idle_after: SECONDARY_IDLE_AFTER,
+            sweep_interval: SECONDARY_SWEEP_INTERVAL,
+        }
+    }
+
+    /// Stop the secondary engine, whatever it is doing. Idempotent; the
+    /// service stays closed to it until the next `reopen()`.
+    pub async fn shutdown(&self) {
+        if let Some(secondary) = &self.secondary {
+            secondary.stopped.store(true, Ordering::SeqCst);
+            let _lifecycle = secondary.lifecycle.lock().await;
+            secondary.stop("sharing stopped").await;
+        }
+    }
+
+    /// A (re)start of sharing re-enables the secondary engine.
+    pub fn reopen(&self) {
+        if let Some(secondary) = &self.secondary {
+            secondary.stopped.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// End the secondary's supervision without an async context — the
+    /// service that owns it is being dropped.
+    pub fn abort_secondary(&self) {
+        if let Some(secondary) = &self.secondary {
+            secondary.supervisor.abort_supervision();
+        }
+    }
+
+    fn model_of(&self, engine: LocalSttEngine) -> String {
+        match self.secondary.as_ref() {
+            Some(secondary) if secondary.engine == engine => secondary.model.clone(),
+            _ => self.primary_model.clone(),
+        }
+    }
+
+    /// Evict the secondary engine once it has served nothing for the idle
+    /// window. A request in flight always keeps it loaded.
+    pub async fn evict_if_idle(&self) {
+        let Some(secondary) = &self.secondary else {
+            return;
+        };
+        // A cold start or teardown in progress owns the engine: look again
+        // on the next pass rather than wait behind it.
+        let Ok(_lifecycle) = secondary.lifecycle.try_lock() else {
+            return;
+        };
+        let idle = {
+            let state = secondary.state();
+            state.running
+                && state.in_flight == 0
+                && state
+                    .idle_since
+                    .is_some_and(|since| since.elapsed() >= self.idle_after)
+        };
+        if idle {
+            secondary.stop("idle").await;
+        }
+    }
+
+    /// Background task that runs [`Self::evict_if_idle`] every sweep
+    /// interval, so a quiet engine's memory comes back without a new request.
+    pub fn spawn_idle_sweeper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let router = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(router.sweep_interval);
+            tick.tick().await; // the first tick completes immediately
+            loop {
+                tick.tick().await;
+                router.evict_if_idle().await;
+            }
+        })
+    }
+}
+
+#[async_trait]
+impl SttRouter for SttEngineRouter {
+    async fn route(&self, requested: Option<LocalSttEngine>) -> Result<SttRoute, SttRouteError> {
+        // No header is the v0.88.x wire shape: the host's own engine.
+        let engine = requested.unwrap_or(self.primary_engine);
+        if engine == self.primary_engine {
+            return Ok(SttRoute {
+                engine: self.primary_engine.as_str(),
+                backend_url: self.primary_url.clone(),
+                in_flight: None,
+            });
+        }
+        let secondary = self
+            .secondary
+            .as_ref()
+            .filter(|secondary| secondary.engine == engine)
+            .ok_or(SttRouteError::Unavailable)?;
+        // A requester waiting for the engine keeps the cold start worth
+        // finishing. If the last one goes away mid-start, the start is
+        // abandoned and its child reaped — never left running for nobody.
+        let _interest = Interest::new(secondary);
+        // The reservation — a cold start included — is owned by a task, not
+        // by the requesting future: a requester that goes away mid-start can
+        // neither strand a half-started child nor let a later one race a
+        // second spawn.
+        let reservation = tokio::spawn(Arc::clone(secondary).acquire());
+        tokio::time::timeout(SECONDARY_START_TIMEOUT + SECONDARY_START_GRACE, reservation)
+            .await
+            .ok()
+            .and_then(|reservation| reservation.ok())
+            .unwrap_or(Err(SttRouteError::StartFailed))
+    }
+
+    fn capabilities(&self) -> SttCapabilities {
+        let installed = |engine: LocalSttEngine| {
+            engine == self.primary_engine
+                || self
+                    .secondary
+                    .as_ref()
+                    .is_some_and(|secondary| secondary.engine == engine)
+        };
+        let engines = [LocalSttEngine::Whisper, LocalSttEngine::Cohere].map(|engine| {
+            let active = engine == self.primary_engine;
+            let available = installed(engine);
+            // The primary is up whenever the proxy is serving at all.
+            let running = active
+                || self.secondary.as_ref().is_some_and(|secondary| {
+                    secondary.engine == engine && secondary.state().running
+                });
+            SttEngineCapability::new(engine, &self.model_of(engine), available, active, running)
+        });
+        SttCapabilities {
+            active_engine: self.primary_engine.as_str().into(),
+            engines: engines.to_vec(),
+        }
+    }
+
+    fn model_listing(&self) -> Vec<(String, String)> {
+        let mut entries = vec![(
+            self.primary_model.clone(),
+            engine_owner(self.primary_engine).to_string(),
+        )];
+        if let Some(secondary) = &self.secondary {
+            entries.push((
+                secondary.model.clone(),
+                engine_owner(secondary.engine).to_string(),
+            ));
+        }
+        entries
+    }
 }
 
 /// Top-level configuration for the sharing subsystem.
@@ -98,6 +571,14 @@ pub struct SharingConfig {
     /// advertised on `/pair/enroll`. Replaced at runtime through
     /// [`SharingService::set_default_ai`] when the host's settings change.
     pub defaults: ServerDefaults,
+    /// The installed engine that is NOT the host's own, when the host has
+    /// both. Served lazily to paired clients that ask for it. `None` (the
+    /// default) is a single-engine server whose proxy behaves as before.
+    pub secondary_engine: Option<SecondaryEngine>,
+    /// Loopback-only port for the lazily started secondary engine (default
+    /// 8082). Never exposed to the LAN — clients reach it through the
+    /// whisper auth proxy on `whisper_proxy_port`.
+    pub secondary_internal_port: u16,
 }
 
 impl std::fmt::Debug for SharingConfig {
@@ -120,7 +601,20 @@ impl std::fmt::Debug for SharingConfig {
             .field("whisper_internal_api_key", &"<redacted>")
             .field("version", &self.version)
             .field("defaults", &self.defaults)
+            .field("secondary_engine", &self.secondary_engine)
+            .field("secondary_internal_port", &self.secondary_internal_port)
             .finish()
+    }
+}
+
+impl SharingConfig {
+    /// The STT engine this office-server config runs as its eager primary child.
+    pub fn primary_stt_engine(&self) -> LocalSttEngine {
+        if self.cohere_server_binary.is_some() {
+            LocalSttEngine::Cohere
+        } else {
+            LocalSttEngine::Whisper
+        }
     }
 }
 
@@ -146,6 +640,8 @@ impl Default for SharingConfig {
             whisper_internal_api_key: String::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             defaults: ServerDefaults::default(),
+            secondary_engine: None,
+            secondary_internal_port: 8082,
         }
     }
 }
@@ -214,6 +710,9 @@ pub struct SharingService {
     store: Arc<TokenStore>,
     pairing: Arc<PairingState>,
     whisper: Arc<WhisperSupervisor>,
+    /// Engine routing behind the STT auth proxy: the host's own engine plus
+    /// the lazily served secondary, when one is installed.
+    stt_engines: Arc<SttEngineRouter>,
     mdns: Mutex<Option<MdnsAdvertiser>>,
     handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     running: Mutex<bool>,
@@ -363,6 +862,8 @@ impl SharingService {
                 )
             },
         );
+        let primary_engine = config.primary_stt_engine();
+        let stt_engines = Arc::new(SttEngineRouter::new(&config, primary_engine));
         let mut readiness: ReadinessState = HashMap::new();
         readiness.insert(
             UpstreamKind::Ollama,
@@ -422,6 +923,7 @@ impl SharingService {
             store,
             pairing,
             whisper,
+            stt_engines,
             mdns: Mutex::new(None),
             handles: Mutex::new(Vec::new()),
             running: Mutex::new(false),
@@ -526,6 +1028,8 @@ impl SharingService {
             }
         }
         let _guard = StartingGuard(&self.starting);
+        // A restart of a stopped service re-enables its secondary engine.
+        self.stt_engines.reopen();
 
         // 1. Pre-bind all proxy listeners so port conflicts surface as Err now.
         //    We hold them until the gate decides which to keep. The core
@@ -637,7 +1141,7 @@ impl SharingService {
             Ok(bound) => bound,
             Err(e) => {
                 // Clean up the whisper child we started in step 2.
-                let _ = self.whisper.stop().await;
+                let _ = self.stop_stt_engines().await;
                 return Err(e);
             }
         };
@@ -688,7 +1192,7 @@ impl SharingService {
         ) {
             Ok(m) => m,
             Err(e) => {
-                let _ = self.whisper.stop().await;
+                let _ = self.stop_stt_engines().await;
                 return Err(e);
             }
         };
@@ -713,15 +1217,29 @@ impl SharingService {
         {
             Ok(h) => h,
             Err(e) => {
-                let _ = self.whisper.stop().await;
+                let _ = self.stop_stt_engines().await;
                 return Err(e);
             }
         };
         self.handles.lock().await.push(h3);
 
+        // 9. Secondary STT engine idle sweeper. Nothing after this can fail,
+        //    so the handle cannot outlive a failed start; `stop()` aborts it.
+        self.handles
+            .lock()
+            .await
+            .push(self.stt_engines.spawn_idle_sweeper());
+
         // Flip running only at the very end (brief lock).
         *self.running.lock().await = true;
         Ok(())
+    }
+
+    /// Stop BOTH STT engines — the host's own and a lazily started
+    /// secondary — on every teardown path.
+    async fn stop_stt_engines(&self) {
+        let _ = self.whisper.stop().await;
+        self.stt_engines.shutdown().await;
     }
 
     /// Bind the auth proxies for upstreams that passed the gate, push their
@@ -801,7 +1319,10 @@ impl SharingService {
         }
         self.watcher_stop.send_replace(false);
         let mut cancel = self.watcher_stop.subscribe();
-        let svc = Arc::clone(self);
+        // WEAK on purpose: a watcher that held its service strongly would
+        // keep that service alive for exactly as long as the service's own
+        // Drop is supposed to end it — the Drop could never run.
+        let svc = Arc::downgrade(self);
         *slot = Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
             interval.tick().await;
@@ -811,6 +1332,12 @@ impl SharingService {
                     _ = cancel.changed() => break,
                     _ = interval.tick() => {}
                 }
+                // The service is borrowed for ONE pass and released before
+                // the next wait, so its owner can drop it between passes —
+                // and then there is nothing left to watch.
+                let Some(svc) = svc.upgrade() else {
+                    break;
+                };
                 if !*svc.running.lock().await {
                     break;
                 }
@@ -975,6 +1502,8 @@ impl SharingService {
             inject_api_key,
             synthetic_models,
             stt_engine: (kind == UpstreamKind::Whisper).then(|| self.stt_engine().to_string()),
+            stt_router: (kind == UpstreamKind::Whisper)
+                .then(|| self.stt_engines.clone() as Arc<dyn SttRouter>),
         })
     }
 
@@ -1122,7 +1651,7 @@ impl SharingService {
             if let Some(m) = self.mdns.lock().await.take() {
                 m.stop();
             }
-            self.whisper.stop().await;
+            self.stop_stt_engines().await;
             for h in self.handles.lock().await.drain(..) {
                 h.abort();
                 let _ = h.await;
@@ -1132,7 +1661,7 @@ impl SharingService {
         if let Some(m) = self.mdns.lock().await.take() {
             m.stop();
         }
-        self.whisper.stop().await;
+        self.stop_stt_engines().await;
         for h in self.handles.lock().await.drain(..) {
             h.abort();
             let _ = h.await;
@@ -1171,6 +1700,32 @@ impl SharingService {
                     .load(std::sync::atomic::Ordering::Relaxed),
             paired_clients: n,
         }
+    }
+}
+
+impl Drop for SharingService {
+    fn drop(&mut self) {
+        // An owner that never reached `stop()`: nothing it started may
+        // outlive it. Synchronous by necessity — the async teardown is
+        // `stop()`, which every deliberate path still uses.
+        if let Ok(mut handles) = self.handles.try_lock() {
+            for handle in handles.drain(..) {
+                handle.abort();
+            }
+        }
+        if let Ok(mut mdns) = self.mdns.try_lock()
+            && let Some(mdns) = mdns.take()
+        {
+            mdns.stop();
+        }
+        self.watcher_stop.send_replace(true);
+        if let Ok(mut watcher) = self.watcher.try_lock()
+            && let Some(watcher) = watcher.take()
+        {
+            watcher.abort();
+        }
+        self.whisper.abort_supervision();
+        self.stt_engines.abort_secondary();
     }
 }
 
@@ -1966,6 +2521,8 @@ mod lifecycle_tests {
             whisper_internal_api_key: api_key.to_string(),
             version: "9.9.9".into(),
             defaults: ServerDefaults::default(),
+            secondary_engine: None,
+            secondary_internal_port: 8082,
         }
     }
 
@@ -2438,6 +2995,8 @@ mod lifecycle_tests {
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
             defaults: ServerDefaults::default(),
+            secondary_engine: None,
+            secondary_internal_port: 8082,
         };
         let mut svc = SharingService::new(c).unwrap();
         ports.install(&mut svc);
@@ -2532,6 +3091,8 @@ mod lifecycle_tests {
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
             defaults: ServerDefaults::default(),
+            secondary_engine: None,
+            secondary_internal_port: 8082,
         };
         let mut svc = SharingService::new(c).unwrap();
         ports.install(&mut svc);
@@ -2630,6 +3191,8 @@ mod lifecycle_tests {
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
             defaults: ServerDefaults::default(),
+            secondary_engine: None,
+            secondary_internal_port: 8082,
         };
         let mut svc = SharingService::new(c).unwrap();
         ports.install(&mut svc);
@@ -2690,5 +3253,1200 @@ mod lifecycle_tests {
         );
 
         let _ = svc.stop().await;
+    }
+
+    /// Compile `source` into `output` with the system C compiler. `false`
+    /// when no compiler is available, so native tests skip instead of failing.
+    #[cfg(unix)]
+    fn compile_c(source: &Path, output: &Path) -> bool {
+        let compiler = ["cc", "gcc", "clang"].into_iter().find(|cc| {
+            std::process::Command::new(cc)
+                .arg("--version")
+                .output()
+                .is_ok()
+        });
+        let Some(compiler) = compiler else {
+            eprintln!("SKIP native STT process tests: no C compiler installed");
+            return false;
+        };
+        std::process::Command::new(compiler)
+            .arg("-O0")
+            .arg("-o")
+            .arg(output)
+            .arg(source)
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// The fake engine server the supervisor tests compile, reused for the
+    /// lazy secondary: `whisper-server` plus a `transcribe-server` copy for
+    /// the Cohere role, and the manifest lock that short-circuits the
+    /// download. `None` without a C compiler or a manifest entry for this
+    /// platform, so the native tests skip instead of failing.
+    #[cfg(unix)]
+    fn fake_engine_binaries() -> Option<(tempfile::TempDir, PathBuf)> {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../whisper-manifest.json")).ok()?;
+        let key = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => "macos-aarch64",
+            ("macos", "x86_64") => "macos-x86_64",
+            ("linux", "x86_64") => "linux-x86_64",
+            _ => return None,
+        };
+        let name = manifest["binaries"][key]["binary_name"]
+            .as_str()?
+            .to_string();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("fake.c");
+        std::fs::write(&source, crate::whisper_supervisor::tests::FAKE_SERVER_C)
+            .expect("write fake source");
+        let whisper = dir.path().join(&name);
+        if !compile_c(&source, &whisper) {
+            return None;
+        }
+        std::fs::copy(&whisper, dir.path().join("transcribe-server")).ok()?;
+        std::fs::write(
+            dir.path().join(".whisper-manifest-version"),
+            manifest["version"].as_str()?,
+        )
+        .ok()?;
+        Some((dir, whisper))
+    }
+
+    /// The lazy secondary engine, over real child processes (SC-3, R1, R2, R7).
+    #[cfg(unix)]
+    mod secondary_engine {
+        use super::*;
+        use crate::auth_proxy::{SttCapabilities, SttEngineCapability, SttRouteError, SttRouter};
+        use medical_core::types::settings::LocalSttEngine;
+
+        /// The engine itself must bind its port, so the fixture cannot own
+        /// it the way `TestPorts` does. Serializing these tests and holding
+        /// each port until the moment of the cold start keeps the window in
+        /// which a parallel fixture could take it as small as possible.
+        async fn serialized() -> tokio::sync::MutexGuard<'static, ()> {
+            static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+            LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+                .lock()
+                .await
+        }
+
+        /// A loopback port nobody is using, reserved until `release` drops.
+        struct ReservedPort(std::net::TcpListener);
+
+        impl ReservedPort {
+            fn new() -> Self {
+                Self(std::net::TcpListener::bind("127.0.0.1:0").expect("free port"))
+            }
+
+            fn port(&self) -> u16 {
+                self.0.local_addr().expect("local addr").port()
+            }
+        }
+
+        fn free_port() -> u16 {
+            ReservedPort::new().port()
+        }
+
+        fn cohere_secondary(dir: &Path) -> SecondaryEngine {
+            let binary = dir.join("transcribe-server");
+            SecondaryEngine::Cohere {
+                server: (
+                    binary.clone(),
+                    std::fs::metadata(&binary).expect("binary size").len(),
+                    medical_core::net::file_sha256(&binary).expect("binary hash"),
+                ),
+                model_path: "ready".into(),
+            }
+        }
+
+        fn config(
+            dir: &Path,
+            primary_port: u16,
+            secondary_port: u16,
+            secondary: SecondaryEngine,
+        ) -> SharingConfig {
+            SharingConfig {
+                token_store_path: dir.join("tokens.db"),
+                token_store_key: [7; 32],
+                binary_dir: dir.to_path_buf(),
+                whisper_model_path: "ready".into(),
+                whisper_internal_port: primary_port,
+                secondary_internal_port: secondary_port,
+                secondary_engine: Some(secondary),
+                cohere_runtime_verifier: Some(Arc::new(|| true)),
+                ..Default::default()
+            }
+        }
+
+        /// PIDs the fake servers recorded for `port`, oldest first.
+        fn spawns(dir: &Path, port: u16) -> Vec<u32> {
+            std::fs::read_to_string(dir.join("spawns.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains(&format!("\t--port\t{port}\t")))
+                .filter_map(|line| line.split('\t').next()?.parse().ok())
+                .collect()
+        }
+
+        fn alive(pid: u32) -> bool {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .expect("kill -0")
+                .status
+                .success()
+        }
+
+        /// Poll (bounded) until the process is gone. A reap triggered on
+        /// another task closes the port first and collects the child a
+        /// moment later — until then it is a zombie that still answers
+        /// `kill -0`.
+        async fn wait_reaped(pid: u32) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while alive(pid) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "pid {pid} was not reaped"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+
+        async fn health(port: u16) -> Option<u16> {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_millis(500))
+                .build()
+                .ok()?
+                .get(format!("http://127.0.0.1:{port}/health"))
+                .send()
+                .await
+                .ok()
+                .map(|response| response.status().as_u16())
+        }
+
+        async fn wait_ready(port: u16) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while health(port).await != Some(200) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "port {port} never answered /health with 200"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+
+        async fn wait_down(port: u16) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while health(port).await.is_some() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "port {port} still answers /health after the engine was stopped"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn secondary_starts_on_the_first_request_only_and_never_moves_the_primary() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            let router = svc.stt_engines.clone();
+            // The engine binds this port itself: free it only now.
+            drop(reserved);
+
+            // Installed, but NOT started: a dual-engine host pays no second
+            // engine's RAM until a client actually asks for it.
+            let cohere = SttEngineCapability {
+                id: "cohere".into(),
+                label: "Cohere Transcribe 2.0".into(),
+                model: "ready".into(),
+                available: true,
+                active: false,
+                running: false,
+            };
+            assert_eq!(router.capabilities().engines[1], cohere);
+            assert!(spawns(dir.path(), secondary_port).is_empty());
+
+            let route = router
+                .route(Some(LocalSttEngine::Cohere))
+                .await
+                .expect("secondary route");
+            assert_eq!(route.engine, "cohere");
+            assert_eq!(
+                route.backend_url,
+                format!("http://127.0.0.1:{secondary_port}")
+            );
+            assert!(route.in_flight.is_some(), "a request holds the engine");
+            wait_ready(secondary_port).await;
+            assert!(router.capabilities().engines[1].running);
+
+            // The host's own engine is untouched: headerless (v0.88.x) and
+            // explicit-whisper requests keep landing on the primary.
+            for requested in [None, Some(LocalSttEngine::Whisper)] {
+                let route = router.route(requested).await.expect("primary route");
+                assert_eq!(route.engine, "whisper");
+                assert_eq!(
+                    route.backend_url,
+                    format!("http://127.0.0.1:{primary_port}")
+                );
+                assert!(route.in_flight.is_none());
+            }
+            assert_eq!(router.capabilities().active_engine, "whisper");
+            assert!(spawns(dir.path(), primary_port).is_empty());
+
+            drop(route);
+            svc.stop().await.unwrap();
+            wait_down(secondary_port).await;
+            // stop() must reap the secondary.
+            wait_reaped(spawns(dir.path(), secondary_port)[0]).await;
+        }
+
+        /// R7: two rooms asking a cold secondary at once must share ONE child
+        /// — never race a second spawn onto the same port (EADDRINUSE).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_cold_starts_share_one_child() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            let router = svc.stt_engines.clone();
+            // The engine binds this port itself: free it only now.
+            drop(reserved);
+            let ask = || router.route(Some(LocalSttEngine::Cohere));
+            let (a, b, c, d) = tokio::join!(ask(), ask(), ask(), ask());
+            for route in [a, b, c, d] {
+                let route = route.expect("every concurrent caller is served");
+                assert_eq!(
+                    route.backend_url,
+                    format!("http://127.0.0.1:{secondary_port}")
+                );
+            }
+            wait_ready(secondary_port).await;
+            assert_eq!(
+                spawns(dir.path(), secondary_port).len(),
+                1,
+                "one child serves every concurrent caller"
+            );
+            svc.stop().await.unwrap();
+            wait_down(secondary_port).await;
+        }
+
+        /// R1: a quiet secondary is evicted, but a request in flight pins it
+        /// for as long as it runs — eviction never kills a live transcription.
+        #[tokio::test]
+        async fn idle_secondary_is_evicted_but_never_under_a_request_in_flight() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let mut svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            {
+                let router = Arc::get_mut(&mut svc.stt_engines).expect("sole owner");
+                router.idle_after = std::time::Duration::from_millis(600);
+            }
+            let router = svc.stt_engines.clone();
+            // The engine binds this port itself: free it only now.
+            drop(reserved);
+
+            let route = router
+                .route(Some(LocalSttEngine::Cohere))
+                .await
+                .expect("secondary route");
+            wait_ready(secondary_port).await;
+            let pid = spawns(dir.path(), secondary_port)[0];
+
+            // Far past the idle window, yet one request is still streaming.
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            router.evict_if_idle().await;
+            assert!(
+                router.capabilities().engines[1].running,
+                "an in-flight request must keep the engine loaded"
+            );
+
+            // The request finished: the quiet window starts NOW, not at the
+            // engine's last spawn.
+            drop(route);
+            router.evict_if_idle().await;
+            assert!(router.capabilities().engines[1].running);
+
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            router.evict_if_idle().await;
+            assert!(!router.capabilities().engines[1].running);
+            wait_down(secondary_port).await;
+            // Eviction must reap the child.
+            wait_reaped(pid).await;
+
+            // Eviction is not a wedge: the next request cold-starts it again.
+            let route = router
+                .route(Some(LocalSttEngine::Cohere))
+                .await
+                .expect("secondary restarts after eviction");
+            wait_ready(secondary_port).await;
+            assert_eq!(spawns(dir.path(), secondary_port).len(), 2);
+            drop(route);
+            svc.stop().await.unwrap();
+            wait_down(secondary_port).await;
+        }
+
+        /// The sweep task registered by `start_with_gate` evicts on its own —
+        /// RAM comes back after a quiet stretch even if nobody asks again.
+        #[tokio::test]
+        async fn the_idle_sweeper_evicts_a_quiet_secondary_without_being_asked() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let mut svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            {
+                let router = Arc::get_mut(&mut svc.stt_engines).expect("sole owner");
+                router.idle_after = std::time::Duration::from_millis(200);
+                router.sweep_interval = std::time::Duration::from_millis(20);
+            }
+            let router = svc.stt_engines.clone();
+            // The engine binds this port itself: free it only now.
+            drop(reserved);
+            let sweeper = router.spawn_idle_sweeper();
+
+            let route = router
+                .route(Some(LocalSttEngine::Cohere))
+                .await
+                .expect("secondary route");
+            wait_ready(secondary_port).await;
+            let pid = spawns(dir.path(), secondary_port)[0];
+            drop(route);
+
+            // No explicit evict call anywhere below.
+            wait_down(secondary_port).await;
+            wait_reaped(pid).await;
+            assert!(!router.capabilities().engines[1].running);
+            sweeper.abort();
+            svc.stop().await.unwrap();
+        }
+
+        /// R2: `stop()` tears a running secondary down with everything else,
+        /// and a stopped service never resurrects it for a late request.
+        #[tokio::test]
+        async fn stopping_the_service_reaps_a_running_secondary_and_stays_down() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            let router = svc.stt_engines.clone();
+            // The engine binds this port itself: free it only now.
+            drop(reserved);
+            let route = router
+                .route(Some(LocalSttEngine::Cohere))
+                .await
+                .expect("secondary route");
+            wait_ready(secondary_port).await;
+            let pid = spawns(dir.path(), secondary_port)[0];
+            drop(route);
+
+            *svc.running.lock().await = true;
+            svc.stop().await.unwrap();
+            wait_down(secondary_port).await;
+            wait_reaped(pid).await;
+            assert!(!router.capabilities().engines[1].running);
+            assert_eq!(
+                router
+                    .route(Some(LocalSttEngine::Cohere))
+                    .await
+                    .unwrap_err(),
+                SttRouteError::StartFailed,
+                "a stopped service must not start an engine"
+            );
+            assert_eq!(
+                spawns(dir.path(), secondary_port).len(),
+                1,
+                "the refused request must not spawn a child"
+            );
+        }
+
+        /// An engine that dies during model load is a start failure (502 for
+        /// the client) reported as soon as the child exits — never a hang
+        /// until the 60 s deadline — and the port is left free.
+        #[tokio::test]
+        async fn a_secondary_that_dies_during_startup_fails_fast_and_leaves_the_port_free() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            // A stand-in "engine" that exits the moment it is spawned.
+            let exiting = dir.path().join("exiting");
+            std::fs::create_dir_all(&exiting).expect("exiting dir");
+            std::fs::write(exiting.join("exit.c"), "int main(void) { return 3; }")
+                .expect("write source");
+            assert!(compile_c(
+                &exiting.join("exit.c"),
+                &exiting.join("whisper-server"),
+            ));
+            std::fs::copy(
+                dir.path().join(".whisper-manifest-version"),
+                exiting.join(".whisper-manifest-version"),
+            )
+            .expect("manifest lock");
+
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let binary = dir.path().join("transcribe-server");
+            let mut c = config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                SecondaryEngine::Whisper {
+                    model_path: "ready".into(),
+                },
+            );
+            // Cohere primary, lazy Whisper secondary that dies on spawn.
+            c.binary_dir = exiting;
+            c.cohere_server_binary = Some((
+                binary.clone(),
+                std::fs::metadata(&binary).expect("binary size").len(),
+                medical_core::net::file_sha256(&binary).expect("binary hash"),
+            ));
+            let svc = SharingService::new(c).unwrap();
+            let router = svc.stt_engines.clone();
+            // The engine binds this port itself: free it only now.
+            drop(reserved);
+
+            let route = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                router.route(Some(LocalSttEngine::Whisper)),
+            )
+            .await
+            .expect("a dying engine fails fast, not at the 60 s deadline");
+            assert_eq!(route.unwrap_err(), SttRouteError::StartFailed);
+            wait_down(secondary_port).await;
+            assert!(!router.capabilities().engines[0].running);
+            svc.stop().await.unwrap();
+        }
+
+        fn entry(
+            id: &str,
+            model: &str,
+            available: bool,
+            active: bool,
+            running: bool,
+        ) -> SttEngineCapability {
+            let cohere = id == "cohere";
+            SttEngineCapability {
+                id: id.into(),
+                label: if cohere {
+                    "Cohere Transcribe 2.0"
+                } else {
+                    "Whisper"
+                }
+                .into(),
+                model: model.into(),
+                available,
+                active,
+                running,
+            }
+        }
+
+        /// SC-2: the capability document for each host shape, and the
+        /// listing a legacy client reads off `/v1/models`.
+        #[test]
+        fn capabilities_describe_whisper_only_cohere_only_and_dual_hosts() {
+            let dir = tempdir().unwrap();
+            let base = || SharingConfig {
+                token_store_path: dir.path().join("tokens.db"),
+                token_store_key: [7; 32],
+                binary_dir: dir.path().to_path_buf(),
+                whisper_model_path: PathBuf::from("/models/ggml-large-v3-turbo.bin"),
+                ..Default::default()
+            };
+
+            // Whisper-only host.
+            let whisper_only = SharingService::new(base()).unwrap();
+            assert_eq!(
+                whisper_only.stt_engines.capabilities(),
+                SttCapabilities {
+                    active_engine: "whisper".into(),
+                    engines: vec![
+                        entry("whisper", "large-v3-turbo", true, true, true),
+                        entry("cohere", "", false, false, false),
+                    ],
+                }
+            );
+            assert_eq!(
+                whisper_only.stt_engines.model_listing(),
+                vec![("large-v3-turbo".to_string(), "whisper.cpp".to_string())]
+            );
+            assert_eq!(
+                block_on_route(&whisper_only.stt_engines, LocalSttEngine::Cohere).unwrap_err(),
+                SttRouteError::Unavailable
+            );
+
+            // Cohere-only host: the headerless request lands on Cohere.
+            let binary = dir.path().join("transcribe-server");
+            std::fs::write(&binary, b"synthetic").unwrap();
+            let mut cohere_only = base();
+            cohere_only.cohere_server_binary = Some((binary.clone(), 9, "synthetic".into()));
+            cohere_only.whisper_model_path = PathBuf::from("/models/cohere-transcribe-2.0-nano");
+            let cohere_only = SharingService::new(cohere_only).unwrap();
+            assert_eq!(
+                cohere_only.stt_engines.capabilities(),
+                SttCapabilities {
+                    active_engine: "cohere".into(),
+                    engines: vec![
+                        entry("whisper", "", false, false, false),
+                        entry("cohere", "cohere-transcribe-2.0-nano", true, true, true),
+                    ],
+                }
+            );
+            assert_eq!(
+                cohere_only.stt_engines.model_listing(),
+                vec![(
+                    "cohere-transcribe-2.0-nano".to_string(),
+                    "cohere".to_string()
+                )]
+            );
+            assert_eq!(
+                block_on_route(&cohere_only.stt_engines, LocalSttEngine::Whisper).unwrap_err(),
+                SttRouteError::Unavailable
+            );
+
+            // Dual host: both installed, only the host's own is active.
+            let mut dual = base();
+            dual.secondary_engine = Some(SecondaryEngine::Whisper {
+                model_path: PathBuf::from("/models/ggml-base.bin"),
+            });
+            dual.cohere_server_binary = Some((binary, 9, "synthetic".into()));
+            dual.whisper_model_path = PathBuf::from("/models/cohere-transcribe-2.0-nano");
+            let dual = SharingService::new(dual).unwrap();
+            assert_eq!(
+                dual.stt_engines.capabilities(),
+                SttCapabilities {
+                    active_engine: "cohere".into(),
+                    engines: vec![
+                        entry("whisper", "base", true, false, false),
+                        entry("cohere", "cohere-transcribe-2.0-nano", true, true, true),
+                    ],
+                }
+            );
+            assert_eq!(
+                dual.stt_engines.model_listing(),
+                vec![
+                    (
+                        "cohere-transcribe-2.0-nano".to_string(),
+                        "cohere".to_string()
+                    ),
+                    ("base".to_string(), "whisper.cpp".to_string()),
+                ]
+            );
+            let primary = block_on_route(&dual.stt_engines, LocalSttEngine::Cohere).unwrap();
+            assert_eq!(primary.engine, "cohere");
+            assert!(
+                primary.in_flight.is_none(),
+                "the host's own engine is never pinned"
+            );
+        }
+
+        fn block_on_route(
+            router: &SttEngineRouter,
+            requested: LocalSttEngine,
+        ) -> Result<crate::auth_proxy::SttRoute, SttRouteError> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(router.route(Some(requested)))
+        }
+
+        /// The router is wired into the STT proxy only — the AI proxies keep
+        /// their plain pass-through config.
+        #[test]
+        fn only_the_whisper_proxy_routes_by_engine() {
+            let dir = tempdir().unwrap();
+            let mut c = cfg_with_tokens_at(dir.path().join("tokens.db"), [0u8; 32], "k");
+            c.secondary_engine = Some(SecondaryEngine::Whisper {
+                model_path: PathBuf::from("/models/ggml-base.bin"),
+            });
+            let svc = SharingService::new(c).unwrap();
+            let whisper = svc
+                .proxy_config_for(UpstreamKind::Whisper, "http://127.0.0.1:8080")
+                .unwrap();
+            assert!(whisper.stt_router.is_some());
+            assert!(
+                svc.proxy_config_for(UpstreamKind::Ollama, "http://127.0.0.1:11434")
+                    .unwrap()
+                    .stt_router
+                    .is_none()
+            );
+        }
+
+        /// A Cohere secondary whose fake server spends `model` milliseconds
+        /// "loading" before it serves — long enough that a test can act while
+        /// the start is still in flight, whatever the scheduler does.
+        fn slow_cohere_secondary(dir: &Path, model: &str) -> SecondaryEngine {
+            let binary = dir.join("transcribe-server");
+            SecondaryEngine::Cohere {
+                server: (
+                    binary.clone(),
+                    std::fs::metadata(&binary).expect("binary size").len(),
+                    medical_core::net::file_sha256(&binary).expect("binary hash"),
+                ),
+                model_path: model.into(),
+            }
+        }
+
+        /// A Cohere secondary whose fake server NEVER serves: the start can
+        /// only end by being abandoned or stopped, never by succeeding.
+        fn never_cohere_secondary(dir: &Path) -> SecondaryEngine {
+            slow_cohere_secondary(dir, "never")
+        }
+
+        /// Poll (bounded) until the fake server on `port` has recorded its
+        /// spawn — it does so at process start, before any "loading" time.
+        async fn wait_for_spawn(dir: &Path, port: u16) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while spawns(dir, port).is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the cold start never spawned a child"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        /// Poll (bounded) until `count` requesters are registered as waiting
+        /// on the secondary — the state that keeps a cold start alive.
+        async fn wait_for_interested(router: &Arc<SttEngineRouter>, count: usize) {
+            let secondary = router.secondary.as_ref().expect("secondary");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while secondary.state().interested != count {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{} requesters never registered ({} are)",
+                    count,
+                    secondary.state().interested
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        /// A requester that goes away mid cold start (client disconnect,
+        /// aborted proxy task) takes its interest with it: the start is
+        /// abandoned and the child reaped — never left running for nobody,
+        /// never left half-tracked — and the next request starts afresh.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_requester_that_leaves_mid_cold_start_gets_the_child_reaped_and_the_next_one_succeeds()
+         {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            // 1.5 s of "loading": the requester below leaves while the start
+            // is provably still in flight.
+            let svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                slow_cohere_secondary(dir.path(), "1500"),
+            ))
+            .unwrap();
+            let router = svc.stt_engines.clone();
+            drop(reserved);
+
+            let leaver = tokio::spawn({
+                let router = Arc::clone(&router);
+                async move { router.route(Some(LocalSttEngine::Cohere)).await.map(|_| ()) }
+            });
+            wait_for_spawn(dir.path(), secondary_port).await;
+            let abandoned = spawns(dir.path(), secondary_port)[0];
+            leaver.abort();
+            let _ = leaver.await;
+
+            wait_down(secondary_port).await;
+            // The child nobody is waiting for is reaped.
+            wait_reaped(abandoned).await;
+            assert!(!router.capabilities().engines[1].running);
+
+            let route = router
+                .route(Some(LocalSttEngine::Cohere))
+                .await
+                .expect("the next request cold-starts a fresh child");
+            wait_ready(secondary_port).await;
+            assert_eq!(spawns(dir.path(), secondary_port).len(), 2);
+            drop(route);
+            svc.stop().await.unwrap();
+            wait_down(secondary_port).await;
+        }
+
+        /// One of two waiting rooms disconnecting must not abandon the start
+        /// the other room is still waiting for; only when the LAST room
+        /// leaves is it abandoned and its child reaped.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_requester_leaving_while_another_still_waits_keeps_the_one_start() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            // Never serves: the start cannot complete, so who is still
+            // waiting for it is the only thing that decides its fate.
+            let svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                never_cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            let router = svc.stt_engines.clone();
+            drop(reserved);
+
+            let leaver = tokio::spawn({
+                let router = Arc::clone(&router);
+                async move { router.route(Some(LocalSttEngine::Cohere)).await.map(|_| ()) }
+            });
+            let waiter = tokio::spawn({
+                let router = Arc::clone(&router);
+                async move { router.route(Some(LocalSttEngine::Cohere)).await.map(|_| ()) }
+            });
+            wait_for_interested(&router, 2).await;
+            wait_for_spawn(dir.path(), secondary_port).await;
+            let child = spawns(dir.path(), secondary_port)[0];
+
+            leaver.abort();
+            let _ = leaver.await;
+            // The room that stayed keeps the start alive.
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert!(
+                alive(child),
+                "a start somebody still waits for is not abandoned"
+            );
+            assert!(!waiter.is_finished());
+
+            // The last room leaves too: now it is abandoned and reaped.
+            waiter.abort();
+            let _ = waiter.await;
+            wait_reaped(child).await;
+            svc.stop().await.unwrap();
+        }
+
+        /// `stop()` during a cold start that will never finish (the child
+        /// never serves) must not wait out the 60 s start deadline: it
+        /// abandons the start, reaps the child, and returns promptly.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn stop_during_a_cold_start_returns_promptly_and_reaps() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                never_cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            let router = svc.stt_engines.clone();
+            drop(reserved);
+
+            let requester = tokio::spawn({
+                let router = Arc::clone(&router);
+                async move { router.route(Some(LocalSttEngine::Cohere)).await }
+            });
+            wait_for_spawn(dir.path(), secondary_port).await;
+            let child = spawns(dir.path(), secondary_port)[0];
+
+            tokio::time::timeout(std::time::Duration::from_secs(10), svc.stop())
+                .await
+                .expect("stop() must not wait out the start deadline")
+                .expect("stop succeeds");
+
+            // The half-started child is reaped with the service.
+            wait_reaped(child).await;
+            let outcome = requester.await;
+            assert!(
+                matches!(outcome, Ok(Err(SttRouteError::StartFailed))),
+                "the abandoned reservation reports a failed start: {outcome:?}"
+            );
+        }
+
+        /// The service owns its tasks and both engines: dropping it without
+        /// `stop()` must not leave the idle sweeper or an engine's child
+        /// behind.
+        #[tokio::test]
+        async fn dropping_the_service_reaps_the_secondary_and_stops_its_tasks() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            let router = svc.stt_engines.clone();
+            drop(reserved);
+            let route = router
+                .route(Some(LocalSttEngine::Cohere))
+                .await
+                .expect("secondary route");
+            wait_ready(secondary_port).await;
+            let pid = spawns(dir.path(), secondary_port)[0];
+            drop(route);
+            // Registered the way `start_with_gate` registers it.
+            svc.handles.lock().await.push(router.spawn_idle_sweeper());
+            assert!(
+                Arc::strong_count(&router) > 1,
+                "the sweeper holds the router"
+            );
+
+            drop(svc);
+
+            wait_down(secondary_port).await;
+            wait_reaped(pid).await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while Arc::strong_count(&router) != 1 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "a task outlived the service that owned it ({} holders)",
+                    Arc::strong_count(&router)
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+
+        /// A start that finishes when NOBODY is waiting for it any more must
+        /// not leave the engine loaded: the requester can leave between the
+        /// start's last "still waiting?" check and its success — during the
+        /// readiness probe, or right before the engine is marked running.
+        #[tokio::test]
+        async fn a_start_that_finishes_with_nobody_waiting_is_reaped() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            let router = svc.stt_engines.clone();
+            drop(reserved);
+            let engine = Arc::clone(router.secondary.as_ref().expect("secondary"));
+
+            // Reserved with no requester interested in it at all — the state
+            // a cancelled requester leaves behind.
+            let outcome = engine.acquire().await;
+
+            assert!(
+                matches!(outcome, Err(SttRouteError::StartFailed)),
+                "nobody is waiting: {outcome:?}"
+            );
+            // The child can be killed before it even records its own spawn,
+            // so the port — not a spawn count — is the oracle.
+            wait_down(secondary_port).await;
+            for pid in spawns(dir.path(), secondary_port) {
+                wait_reaped(pid).await;
+            }
+            assert!(!router.capabilities().engines[1].running);
+            svc.stop().await.unwrap();
+        }
+
+        /// Inventory is not the last word. If the cached binary stops matching
+        /// the manifest while sharing keeps running, a lazy request must
+        /// refuse: a client's request must never make this host replace or
+        /// download a binary — not even towards the 60 s deadline.
+        #[tokio::test]
+        async fn a_whisper_secondary_whose_binary_is_no_longer_current_refuses_instead_of_downloading()
+         {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let cohere = dir.path().join("transcribe-server");
+            let mut c = config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                SecondaryEngine::Whisper {
+                    model_path: "ready".into(),
+                },
+            );
+            // A Cohere host whose lazy secondary is Whisper.
+            c.cohere_server_binary = Some((
+                cohere.clone(),
+                std::fs::metadata(&cohere).expect("binary size").len(),
+                medical_core::net::file_sha256(&cohere).expect("binary hash"),
+            ));
+            // Inventory saw a binary cached for the CURRENT manifest.
+            let svc = SharingService::new(c).unwrap();
+            let router = svc.stt_engines.clone();
+            drop(reserved);
+            let whisper_bin = dir.path().join("whisper-server");
+            let marker = dir.path().join(".whisper-manifest-version");
+
+            // The manifest moves on while sharing keeps running.
+            std::fs::write(&marker, "a-newer-manifest").unwrap();
+
+            let started = std::time::Instant::now();
+            let err = router
+                .route(Some(LocalSttEngine::Whisper))
+                .await
+                .expect_err("an unprepared secondary must not be started");
+            assert!(matches!(err, SttRouteError::StartFailed), "{err:?}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "refused at once — not after a download or the start deadline"
+            );
+            assert!(
+                spawns(dir.path(), secondary_port).is_empty(),
+                "nothing was started"
+            );
+            // Nothing was replaced or removed on a client's behalf.
+            assert!(whisper_bin.exists(), "the cached binary is untouched");
+            assert_eq!(
+                std::fs::read_to_string(&marker).unwrap(),
+                "a-newer-manifest"
+            );
+            svc.stop().await.unwrap();
+        }
+
+        /// Dropping the service without `stop()` — with the runtime still
+        /// alive — must take BOTH engine children with it: the host's own
+        /// (the primary supervisor) and the lazily served secondary.
+        #[tokio::test]
+        async fn dropping_the_service_reaps_both_engines_and_frees_their_ports() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            let router = svc.stt_engines.clone();
+            drop(reserved);
+
+            svc.whisper
+                .start()
+                .await
+                .expect("the host's own engine starts");
+            wait_ready(primary_port).await;
+            let route = router
+                .route(Some(LocalSttEngine::Cohere))
+                .await
+                .expect("secondary route");
+            wait_ready(secondary_port).await;
+            let primary_pid = spawns(dir.path(), primary_port)[0];
+            let secondary_pid = spawns(dir.path(), secondary_port)[0];
+            drop(route);
+
+            drop(svc);
+
+            wait_down(primary_port).await;
+            wait_down(secondary_port).await;
+            // Both engine children are reaped with their service.
+            wait_reaped(primary_pid).await;
+            wait_reaped(secondary_pid).await;
+        }
+
+        /// The production shape: every real start installs the readiness
+        /// watcher. With it installed, dropping the last EXTERNAL owner must
+        /// still reach the service's Drop — both engine children reaped,
+        /// both ports freed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn dropping_the_service_with_its_readiness_watcher_installed_reaps_both_engines() {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let svc = Arc::new(
+                SharingService::new(config(
+                    dir.path(),
+                    primary_port,
+                    secondary_port,
+                    cohere_secondary(dir.path()),
+                ))
+                .unwrap(),
+            );
+            let router = svc.stt_engines.clone();
+            drop(reserved);
+            svc.whisper
+                .start()
+                .await
+                .expect("the host's own engine starts");
+            wait_ready(primary_port).await;
+            let route = router
+                .route(Some(LocalSttEngine::Cohere))
+                .await
+                .expect("secondary route");
+            wait_ready(secondary_port).await;
+            let primary_pid = spawns(dir.path(), primary_port)[0];
+            let secondary_pid = spawns(dir.path(), secondary_port)[0];
+            drop(route);
+
+            // Exactly what a production start installs.
+            *svc.running.lock().await = true;
+            svc.spawn_readiness_watcher(reqwest::Client::new());
+            assert!(
+                svc.watcher.lock().unwrap().is_some(),
+                "the readiness watcher is installed"
+            );
+
+            drop(svc);
+
+            wait_down(primary_port).await;
+            wait_down(secondary_port).await;
+            wait_reaped(primary_pid).await;
+            wait_reaped(secondary_pid).await;
+        }
+
+        /// Drives a cold start to the pause point `at`, cancels its only
+        /// requester THERE, lets the start continue, and asserts the engine
+        /// was not kept for nobody.
+        async fn requester_leaving_at(at: StartPause) {
+            let Some((dir, _)) = fake_engine_binaries() else {
+                return;
+            };
+            let _serial = serialized().await;
+            let reserved = ReservedPort::new();
+            let secondary_port = reserved.port();
+            let primary_port = free_port();
+            let svc = SharingService::new(config(
+                dir.path(),
+                primary_port,
+                secondary_port,
+                cohere_secondary(dir.path()),
+            ))
+            .unwrap();
+            let router = svc.stt_engines.clone();
+            drop(reserved);
+            let secondary = Arc::clone(router.secondary.as_ref().expect("secondary"));
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *secondary.pause.lock().unwrap() = Some((at, entered.clone(), release.clone()));
+
+            let requester = tokio::spawn({
+                let router = Arc::clone(&router);
+                async move { router.route(Some(LocalSttEngine::Cohere)).await }
+            });
+            wait_for_spawn(dir.path(), secondary_port).await;
+            let child = spawns(dir.path(), secondary_port)[0];
+            entered.notified().await;
+            // The requester leaves after the start's last look.
+            requester.abort();
+            let _ = requester.await;
+            release.notify_one();
+            // The seam has done its job: later starts must not pause.
+            *secondary.pause.lock().unwrap() = None;
+
+            wait_reaped(child).await;
+            assert!(
+                !router.capabilities().engines[1].running,
+                "an engine nobody is waiting for must not stay loaded"
+            );
+
+            // A later request is served by a fresh child.
+            let route = router
+                .route(Some(LocalSttEngine::Cohere))
+                .await
+                .expect("a later request succeeds");
+            wait_ready(secondary_port).await;
+            assert_eq!(spawns(dir.path(), secondary_port).len(), 2);
+            drop(route);
+            svc.stop().await.unwrap();
+            wait_down(secondary_port).await;
+        }
+
+        /// The requester leaves while the readiness probe is in flight and
+        /// the probe then succeeds: the answer must not override the leave.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_requester_leaving_while_the_readiness_probe_was_in_flight_is_still_reaped() {
+            requester_leaving_at(StartPause::ProbeSucceeded).await;
+        }
+
+        /// The requester leaves between the start's final "still waiting?"
+        /// check and the engine being marked running.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_requester_leaving_just_before_the_engine_is_marked_ready_is_still_reaped() {
+            requester_leaving_at(StartPause::BeforeMarkedReady).await;
+        }
     }
 }

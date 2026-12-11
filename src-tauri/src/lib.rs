@@ -840,6 +840,7 @@ pub fn run() {
             commands::sharing::pairing::paired_endpoint,
             commands::sharing::pairing::refresh_paired_ports,
             commands::sharing::pairing::unpair,
+            commands::sharing::get_remote_stt_capabilities,
             commands::training_corpus::training_corpus_counts,
             commands::training_corpus::training_corpus_list,
             commands::training_corpus::training_corpus_set_status,

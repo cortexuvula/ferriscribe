@@ -318,6 +318,26 @@ describe('TranslationStore', () => {
     expect(translation.notice).toContain('No speech was detected');
   });
 
+  it('a pre-upload refusal from remote Cohere reaches the clinician as the same actionable notice', async () => {
+    // The Translate tab takes its session language to the same STT provider
+    // a recording uses, so it gets the same engine/language check — carried
+    // as a note, with nothing uploaded and nothing translated.
+    const { captureStart, captureStop } = await import('../api/translation');
+    vi.mocked(captureStart).mockResolvedValue(undefined);
+    vi.mocked(captureStop).mockResolvedValue({
+      entry: null,
+      note: 'Cohere cannot transcribe this language. Choose a supported explicit transcription language under Settings → Audio (Auto-detect and Hindi are not available), or switch the remote engine.',
+    });
+
+    await translation.capture('patient');
+    await translation.capture('patient');
+
+    expect(translation.phase).toBe('idle');
+    expect(translation.entries).toHaveLength(0);
+    expect(translation.error).toBeNull();
+    expect(translation.notice).toContain('Choose a supported explicit transcription language');
+  });
+
   it('notices dismiss themselves after a few seconds', async () => {
     vi.useFakeTimers();
     try {

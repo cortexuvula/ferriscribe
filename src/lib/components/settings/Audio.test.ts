@@ -4,13 +4,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Audio from './Audio.svelte';
 import CohereLocalSection from './CohereLocalSection.svelte';
 import { listen } from '@tauri-apps/api/event';
+import { remoteStt } from '../../stores/remoteStt.svelte';
 
 const state = vi.hoisted(() => ({
   language: 'en-US', input_device: null, stt_mode: 'local', whisper_model: 'tiny',
   local_stt_engine: 'whisper', cohere_model: 'cohere-transcribe-2.0',
   max_speakers: 3, sample_rate: 44100, auto_generate_soap: false,
   stt_remote_host: 'localhost', stt_remote_port: 8080, stt_remote_model: 'whisper-1',
+  stt_remote_engine: null as 'whisper' | 'cohere' | null,
 }));
+/** Not the paired office server by default — every pre-existing test
+ *  exercises the standalone / custom-override remote workflow. */
+const capabilities = vi.hoisted(() => vi.fn<() => Promise<unknown>>(async () => ({
+  uses_paired_server: false, legacy_server: false, active_engine: '', engines: [],
+})));
+const pairedConnection = vi.hoisted(() => vi.fn(async () => null));
 const updateField = vi.hoisted(() => vi.fn<(key: string, value: unknown) => Promise<void>>());
 const download = vi.hoisted(() => vi.fn(async () => {}));
 const deleteCohere = vi.hoisted(() => vi.fn(async () => {}));
@@ -32,7 +40,7 @@ vi.mock('../../stores/settings.svelte', async () => {
     Object.assign(state, { [key]: value });
     source.set(state);
   });
-  return { settings: { get state() { return live.current; }, updateField } };
+  return { settings: { get state() { return live.current; }, isPending: () => false, updateField } };
 });
 vi.mock('../../api/audio', () => ({
   listAudioDevices: vi.fn(async () => [{ name: 'Synthetic microphone', is_default: true }]),
@@ -47,6 +55,7 @@ vi.mock('../../api/chat', () => ({ reinitProviders: reinit }));
 vi.mock('../../api/settings', () => ({
   getApiKey: vi.fn(async () => null), setApiKey: vi.fn(), testSttRemoteConnection: vi.fn(),
 }));
+vi.mock('../../api/sharing', () => ({ getRemoteSttCapabilities: capabilities, pairedConnection }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => unlisten) }));
 vi.mock('../../stores/toasts.svelte', () => ({ toasts: { error: vi.fn(), success: vi.fn() } }));
 vi.mock('../../stores/confirm.svelte', () => ({ confirmDialog: vi.fn(async () => true) }));
@@ -57,6 +66,7 @@ beforeEach(() => {
     local_stt_engine: 'whisper', cohere_model: 'cohere-transcribe-2.0',
     max_speakers: 3, sample_rate: 44100, auto_generate_soap: false,
     stt_remote_host: 'localhost', stt_remote_port: 8080, stt_remote_model: 'whisper-1',
+    stt_remote_engine: null,
   });
 });
 
@@ -133,10 +143,39 @@ describe('Audio focused layout', () => {
     await fireEvent.click(screen.getByLabelText('Remote'));
     await waitFor(() => expect(reinit).toHaveBeenCalled());
     expect(updateField).toHaveBeenCalledWith('stt_mode', 'remote');
-    expect(screen.getByLabelText('Host').closest('details')).toBeNull();
+    // Discovery answered "not the paired server": the manual workflow stays.
+    expect((await screen.findByLabelText('Host')).closest('details')).toBeNull();
     expect(screen.getByLabelText('Port')).toBeTruthy();
     expect(screen.getByLabelText('API key (optional)')).toBeTruthy();
+    expect(screen.queryByLabelText('Transcription engine')).toBeNull();
     expect(screen.getByRole('button', { name: 'Test Connection' })).toBeTruthy();
+  });
+
+  // SC-5 / SC-7: the Audio pane switches the remote section between the
+  // paired engine chooser and the manual workflow on the server's answer.
+  it('offers the office server engines when paired, and the manual workflow when overridden', async () => {
+    capabilities.mockResolvedValue({
+      uses_paired_server: true, legacy_server: false, active_engine: 'whisper',
+      engines: [
+        { id: 'whisper', label: 'Whisper', model: 'large-v3-turbo', available: true, active: true, running: true },
+        { id: 'cohere', label: 'Cohere Transcribe 2.0', model: 'cohere-transcribe-2.0', available: true, active: false, running: false },
+      ],
+    });
+    render(Audio);
+    await screen.findByText('Synthetic speaker model');
+    await fireEvent.click(screen.getByLabelText('Remote'));
+    await screen.findByLabelText('Transcription engine');
+    expect((await screen.findByLabelText('Host')).closest('details')).not.toBeNull();
+
+    // Editing the address turns the paired server into a custom one.
+    capabilities.mockResolvedValue({
+      uses_paired_server: false, legacy_server: false, active_engine: '', engines: [],
+    });
+    const host = screen.getByLabelText('Host') as HTMLInputElement;
+    host.value = 'localhost';
+    await fireEvent.change(host);
+    await waitFor(() => expect(screen.queryByLabelText('Transcription engine')).toBeNull());
+    expect(screen.getByLabelText('Host').closest('details')).toBeNull();
   });
 });
 
@@ -373,5 +412,104 @@ describe('Cohere shared model-list presentation', () => {
     expect((screen.getByLabelText('Cohere Model') as HTMLSelectElement).disabled).toBe(true);
     finish();
     await waitFor(() => expect(screen.queryByRole('progressbar', { name: 'Downloading cohere-runtime-v2.0.0' })).toBeNull());
+  });
+});
+
+describe('Remote Cohere language guard', () => {
+  const languageOption = (value: string) =>
+    [...(screen.getByLabelText('Transcription Language') as HTMLSelectElement).options].find(
+      (option) => option.value === value,
+    );
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.language = 'en-US';
+    state.stt_mode = 'remote';
+    state.stt_remote_engine = null;
+    remoteStt.effectiveEngine = '';
+    capabilities.mockResolvedValue({
+      uses_paired_server: false, legacy_server: false, active_engine: '', engines: [],
+    });
+  });
+  afterEach(() => { cleanup(); remoteStt.effectiveEngine = ''; state.stt_mode = 'local'; });
+
+  it('disables Auto-detect and Hindi for an explicit remote Cohere choice and refuses the change', async () => {
+    state.stt_remote_engine = 'cohere';
+    state.language = 'hi-IN';
+    // An explicit choice applies to the server it was chosen on: the
+    // PAIRED office server.
+    capabilities.mockResolvedValue({
+      uses_paired_server: true, legacy_server: false, active_engine: 'whisper',
+      engines: [
+        { id: 'whisper', label: 'Whisper', model: 'large-v3-turbo', available: true, active: true, running: true },
+        { id: 'cohere', label: 'Cohere Transcribe 2.0', model: 'cohere-transcribe-2.0', available: true, active: false, running: false },
+      ],
+    });
+    render(Audio);
+    await screen.findByLabelText('Transcription engine');
+    expect(languageOption('')?.disabled).toBe(true);
+    expect(languageOption('hi-IN')?.disabled).toBe(true);
+    expect(screen.getByText(/Select a supported language/)).toBeTruthy();
+    await fireEvent.change(screen.getByLabelText('Transcription Language'), { target: { value: '' } });
+    const refusal = await screen.findByText(/before selecting Cohere/);
+    expect(refusal.getAttribute('role')).toBe('alert');
+    expect(updateField).not.toHaveBeenCalledWith('language', '');
+    expect((screen.getByLabelText('Transcription Language') as HTMLSelectElement).value).toBe('hi-IN');
+  });
+
+  it('applies the same rule when the room follows a server whose own engine is Cohere', async () => {
+    capabilities.mockResolvedValue({
+      uses_paired_server: true, legacy_server: false, active_engine: 'cohere',
+      engines: [
+        { id: 'whisper', label: 'Whisper', model: 'large-v3-turbo', available: true, active: false, running: false },
+        { id: 'cohere', label: 'Cohere Transcribe 2.0', model: 'cohere-transcribe-2.0', available: true, active: true, running: true },
+      ],
+    });
+    render(Audio);
+    await screen.findByText('Synthetic speaker model');
+    await fireEvent.click(screen.getByLabelText('Remote'));
+    await screen.findByLabelText('Transcription engine');
+    expect(remoteStt.effectiveEngine).toBe('cohere');
+    expect(languageOption('')?.disabled).toBe(true);
+    expect(languageOption('hi-IN')?.disabled).toBe(true);
+    // English itself is fine — the rule only removes the options Cohere refuses.
+    expect(screen.getByText(/Cohere requires an explicit supported language/)).toBeTruthy();
+
+    // The handler is the guard, not the disabled attribute: switching to
+    // Hindi is refused and the saved language stays.
+    updateField.mockClear();
+    await fireEvent.change(screen.getByLabelText('Transcription Language'), { target: { value: 'hi-IN' } });
+    const refusal = await screen.findByText(/before selecting Cohere/);
+    expect(refusal.getAttribute('role')).toBe('alert');
+    expect(updateField).not.toHaveBeenCalledWith('language', 'hi-IN');
+    expect((screen.getByLabelText('Transcription Language') as HTMLSelectElement).value).toBe('en-US');
+  });
+
+  it('allows Hindi and Auto-detect again on a custom endpoint, whatever the paired preference says', async () => {
+    // Chosen for the paired office server, and still saved after the user
+    // moved to a server they typed in: it is no evidence about THAT server.
+    state.stt_remote_engine = 'cohere';
+    state.language = 'en-US';
+    capabilities.mockResolvedValue({
+      uses_paired_server: false, legacy_server: false, active_engine: '', engines: [],
+    });
+    render(Audio);
+    await screen.findByText('Synthetic speaker model');
+    await fireEvent.click(screen.getByLabelText('Remote'));
+    await screen.findByLabelText('Host');
+    expect(screen.queryByLabelText('Transcription engine')).toBeNull();
+    expect(remoteStt.effectiveEngine).toBe('');
+    expect(languageOption('')?.disabled).toBe(false);
+    expect(languageOption('hi-IN')?.disabled).toBe(false);
+  });
+
+  it('keeps every language while the remote engine is Whisper or not established', async () => {
+    render(Audio);
+    await screen.findByText('Synthetic speaker model');
+    await fireEvent.click(screen.getByLabelText('Remote'));
+    await screen.findByLabelText('Host');
+    expect(remoteStt.effectiveEngine).toBe('');
+    expect(languageOption('')?.disabled).toBe(false);
+    expect(languageOption('hi-IN')?.disabled).toBe(false);
   });
 });

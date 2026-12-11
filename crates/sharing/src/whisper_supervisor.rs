@@ -12,8 +12,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -178,6 +178,33 @@ impl WhisperSupervisor {
         supervisor
     }
 
+    /// Whether [`Self::ensure_binary`] would reuse the cached binary as-is:
+    /// it exists and is recorded against the CURRENT manifest. A lazily
+    /// served engine may only be promised when this holds, because its start
+    /// runs on a client request and must never download or replace a binary.
+    pub fn cached_binary_ready(binary_dir: &Path) -> bool {
+        let Ok(manifest) = serde_json::from_str::<Manifest>(MANIFEST) else {
+            return false;
+        };
+        let Some(entry) = manifest.binaries.get(platform_key()) else {
+            return false;
+        };
+        let current = std::fs::read_to_string(binary_dir.join(".whisper-manifest-version"))
+            .ok()
+            .map(|s| s.trim() == manifest.version.trim())
+            .unwrap_or(false);
+        current && binary_dir.join(&entry.binary_name).is_file()
+    }
+
+    /// Whether THIS supervisor's binary directory may be reused as-is right
+    /// now — the [`Self::cached_binary_ready`] condition, for the binary this
+    /// supervisor would start. A lazily served engine re-checks it on the
+    /// request path: a client's request must never make the host replace or
+    /// download a binary.
+    pub fn binary_cached(&self) -> bool {
+        Self::cached_binary_ready(&self.binary_dir)
+    }
+
     /// Download (or reuse cached) whisper-server binary for the current platform.
     ///
     /// Checks the manifest version against a lock file to invalidate stale
@@ -331,12 +358,23 @@ impl WhisperSupervisor {
         let child = self.spawn_once_at(&bin).await?;
         *self.child.lock().await = Some(child);
         self.stopped.store(false, Ordering::Relaxed);
-        let me = Arc::clone(self);
+        let me = Arc::downgrade(self);
         let handle = tokio::spawn(async move {
-            me.supervise().await;
+            Self::supervise(me).await;
         });
         *self.supervisor_handle.lock().await = Some(handle);
         Ok(())
+    }
+
+    /// End supervision without an async context (an owner being dropped):
+    /// the supervise loop owns the running child, and dropping the loop
+    /// drops the child, which kills it (`kill_on_drop`).
+    pub fn abort_supervision(&self) {
+        if let Ok(mut handle) = self.supervisor_handle.try_lock()
+            && let Some(handle) = handle.take()
+        {
+            handle.abort();
+        }
     }
 
     /// Kill any process bound to our port. Best-effort; uses `lsof` on Unix
@@ -369,74 +407,93 @@ impl WhisperSupervisor {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
-    async fn supervise(self: Arc<Self>) {
+    /// Restart the child whenever it exits, with backoff.
+    ///
+    /// The loop holds only a WEAK reference to the supervisor: it must never
+    /// be what keeps an owner alive, or an owner dropped without `stop()`
+    /// could never run its own cleanup and reap the child.
+    async fn supervise(weak: Weak<Self>) {
         let mut backoff = Duration::from_secs(1);
         loop {
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
             // Belt-and-suspenders: if stop() was called before we even loop,
             // exit immediately rather than attempting another spawn.
-            if self.stopped.load(Ordering::Relaxed) {
+            if this.stopped.load(Ordering::Relaxed) {
                 return;
             }
-            let mut guard = self.child.lock().await;
+            let mut guard = this.child.lock().await;
             let Some(mut c) = guard.take() else {
                 return;
             };
             drop(guard);
-            tokio::select! {
-                _ = c.wait() => {
-                    self.startup_exited.store(true,Ordering::SeqCst);
-                    info!("whisper-server exited; restarting in {:?}", backoff);
-                    // Respawn with backoff. A failed respawn is logged and
-                    // retried (backoff climbs to the 60 s cap) rather than
-                    // silently ending supervision — a single transient spawn
-                    // failure must not permanently kill local whisper with
-                    // no trace in the log.
-                    loop {
-                        // Wait for the backoff period, but bail immediately if stop fires.
-                        tokio::select! {
-                            _ = tokio::time::sleep(backoff) => {}
-                            _ = self.stop.notified() => { return; }
-                        }
-                        // Re-check `stopped` after the backoff sleep — stop() may have
-                        // been called while we were sleeping (notify_one was used
-                        // as a best-effort signal only).
-                        if self.stopped.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        backoff = (backoff * 2).min(Duration::from_secs(60));
-                        if let Err(e) = self.binary_dir.read_dir() {
-                            warn!(
-                                error = %e,
-                                "whisper binary dir unreadable; cannot respawn yet"
-                            );
-                            continue;
-                        }
-                        let bin = self.cohere_binary.as_ref().map(|(binary, _, _)| binary.clone()).unwrap_or_else(|| self.binary_dir.join(self.binary_name_for_platform()));
-                        match self.spawn_once_at(&bin).await {
-                            Ok(child) => {
-                                *self.child.lock().await = Some(child);
-                                // Reset the ratchet: this crash-restart
-                                // succeeded, so the NEXT crash (however
-                                // long the child ran) starts from the
-                                // 1 s floor again. Without this the delay
-                                // climbed monotonically to the 60 s cap
-                                // over the supervisor's lifetime.
-                                backoff = Duration::from_secs(1);
-                                break;
-                            }
-                            Err(e) => {
-                                error!(
-                                    error = %e,
-                                    retry_in_secs = backoff.as_secs(),
-                                    "whisper-server respawn failed; will retry"
-                                );
-                            }
-                        }
-                    }
+            // Nothing strong is held across the wait, so the owner stays
+            // free to go — and its Drop ends this loop.
+            let stop = Arc::clone(&this.stop);
+            drop(this);
+            let exited = tokio::select! {
+                _ = c.wait() => true,
+                _ = stop.notified() => false,
+            };
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            if !exited {
+                let _ = c.kill().await;
+                return;
+            }
+            this.startup_exited.store(true, Ordering::SeqCst);
+            info!("whisper-server exited; restarting in {backoff:?}");
+            // Respawn with backoff. A failed respawn is logged and
+            // retried (backoff climbs to the 60 s cap) rather than
+            // silently ending supervision — a single transient spawn
+            // failure must not permanently kill local whisper with
+            // no trace in the log.
+            loop {
+                // Wait for the backoff period, but bail immediately if stop fires.
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = this.stop.notified() => { return; }
                 }
-                _ = self.stop.notified() => {
-                    let _ = c.kill().await;
+                // Re-check `stopped` after the backoff sleep — stop() may have been
+                // called while we were sleeping (notify_one was used
+                // as a best-effort signal only).
+                if this.stopped.load(Ordering::Relaxed) {
                     return;
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+                if let Err(e) = this.binary_dir.read_dir() {
+                    warn!(
+                        error = %e,
+                        "whisper binary dir unreadable; cannot respawn yet"
+                    );
+                    continue;
+                }
+                let bin = this
+                    .cohere_binary
+                    .as_ref()
+                    .map(|(binary, _, _)| binary.clone())
+                    .unwrap_or_else(|| this.binary_dir.join(this.binary_name_for_platform()));
+                match this.spawn_once_at(&bin).await {
+                    Ok(child) => {
+                        *this.child.lock().await = Some(child);
+                        // Reset the ratchet: this crash-restart
+                        // succeeded, so the NEXT crash (however
+                        // long the child ran) starts from the
+                        // 1 s floor again. Without this the delay
+                        // climbed monotonically to the 60 s cap
+                        // over the supervisor's lifetime.
+                        backoff = Duration::from_secs(1);
+                        break;
+                    }
+                    Err(e) => {
+                        error!(
+                            error = %e,
+                            retry_in_secs = backoff.as_secs(),
+                            "whisper-server respawn failed; will retry"
+                        );
+                    }
                 }
             }
         }
@@ -835,11 +892,14 @@ impl Drop for WhisperSupervisor {
         {
             let _ = child.start_kill();
         }
+        // While the supervise loop runs it owns the child (it took it out
+        // of `self.child`), so ending the loop is what reaps that child.
+        self.abort_supervision();
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use wiremock::matchers::{method as http_method, path as http_path};
@@ -1197,8 +1257,13 @@ mod tests {
     /// binary, appends `pid<TAB>argv...` to `spawns.jsonl` next to itself,
     /// then serves `GET /health` (status from `WHISPER_TEST_HEALTH`) and
     /// `POST <inference-path>` (200 + JSON), 404ing every other route.
+    ///
+    /// The model argument may stand for a model that is still loading: the
+    /// literal `never` never serves, a positive number is a load time in
+    /// milliseconds (the port is not bound until it elapses), anything else
+    /// serves at once.
     #[cfg(unix)]
-    const FAKE_SERVER_C: &str = r##"#define _GNU_SOURCE
+    pub(crate) const FAKE_SERVER_C: &str = r##"#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -1230,10 +1295,16 @@ int main(int argc, char **argv) {
     const char *port_s = arg(argc, argv, "--port");
     const char *route = arg(argc, argv, "--inference-path");
     const char *health_s = getenv("WHISPER_TEST_HEALTH");
+    const char *model = arg(argc, argv, "--model-dir");
+    if (!model) model = arg(argc, argv, "-m");
     if (!route && arg(argc, argv, "--model-dir")) route = "/v1/audio/transcriptions";
     if (!port_s || !route) return 2;
     int health = health_s ? atoi(health_s) : 200;
     record(argc, argv, argv[0]);
+    /* The model argument may stand for a model that is still loading:
+       "never" never serves; a positive number is a load time in ms. */
+    if (model && !strcmp(model, "never")) { for(;;) pause(); }
+    if (model) { int ms = atoi(model); if (ms > 0) usleep(ms * 1000); }
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
@@ -1671,5 +1742,117 @@ int main(int argc, char **argv) {
 
         fx.sup.stop().await;
         wait_down(fx.port, "/health").await;
+    }
+
+    #[cfg(unix)]
+    async fn alive(pid: u32) -> bool {
+        tokio::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .await
+            .expect("kill -0")
+            .status
+            .success()
+    }
+
+    /// Poll (bounded) until the process is gone: the port closes before the
+    /// aborted supervise task's child is collected, and until then the
+    /// zombie still answers `kill -0`.
+    #[cfg(unix)]
+    async fn wait_reaped(pid: u32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while alive(pid).await {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pid {pid} was not reaped"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// An owner that is dropped without `stop()` is the last chance to reap
+    /// the child: the supervise loop must not keep the supervisor alive, and
+    /// the supervisor's own Drop must end that loop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_last_owner_reaps_the_child() {
+        let Some(fx) = fixture() else {
+            return;
+        };
+        let port = fx.port;
+        let marker = fx.marker.clone();
+        let supervisor = Arc::clone(&fx.sup);
+        supervisor.start().await.expect("start");
+        wait_status(port, false, "/health", 200).await;
+        let pid = spawns(&marker).last().expect("spawned").0;
+        // The fixture's own handle goes, so `supervisor` is the last owner.
+        // Its directory stays alive for the child.
+        let Fixture {
+            sup,
+            _dir,
+            bin: _,
+            port: _,
+            marker: _,
+        } = fx;
+        drop(sup);
+
+        drop(supervisor);
+
+        wait_down(port, "/health").await;
+        // The child must be reaped with its last owner.
+        wait_reaped(pid).await;
+    }
+
+    /// A lazily served engine never downloads on the request path, so the
+    /// inventory may only promise Whisper once its binary is cached for the
+    /// CURRENT manifest — the same short-circuit `ensure_binary` relies on.
+    ///
+    /// Purely a disk question, so it runs on every platform: it lays out a
+    /// binary dir itself instead of spawning the (Unix-only) fake server.
+    #[test]
+    fn cached_binary_requires_the_binary_and_a_current_manifest_marker() {
+        let manifest: Manifest = serde_json::from_str(MANIFEST).expect("manifest parses");
+        let Some(entry) = manifest.binaries.get(platform_key()) else {
+            return; // no prebuilt binary on this platform: nothing can be cached
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = dir.path().join(".whisper-manifest-version");
+        let binary = dir.path().join(&entry.binary_name);
+
+        // Nothing cached yet: start() would have to download.
+        assert!(
+            !WhisperSupervisor::cached_binary_ready(dir.path()),
+            "no binary"
+        );
+
+        std::fs::write(&binary, b"synthetic").expect("binary");
+        assert!(
+            !WhisperSupervisor::cached_binary_ready(dir.path()),
+            "a binary not recorded against the current manifest would be replaced"
+        );
+
+        std::fs::write(&lock, &manifest.version).expect("current marker");
+        assert!(
+            WhisperSupervisor::cached_binary_ready(dir.path()),
+            "binary + current marker"
+        );
+
+        std::fs::write(&lock, "outdated").expect("stale marker");
+        assert!(
+            !WhisperSupervisor::cached_binary_ready(dir.path()),
+            "a stale marker would make start() replace the binary"
+        );
+
+        std::fs::write(&lock, format!("  {}  ", manifest.version)).expect("padded marker");
+        assert!(
+            WhisperSupervisor::cached_binary_ready(dir.path()),
+            "the marker is compared trimmed, exactly as ensure_binary reads it"
+        );
+
+        std::fs::remove_file(&binary).expect("remove binary");
+        assert!(
+            !WhisperSupervisor::cached_binary_ready(dir.path()),
+            "a missing binary would make start() download"
+        );
     }
 }

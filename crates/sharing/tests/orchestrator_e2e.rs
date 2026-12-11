@@ -94,6 +94,7 @@ async fn pair_and_proxy_round_trip() {
             inject_api_key: None,
             synthetic_models: None,
             stt_engine: None,
+            stt_router: None,
         },
         store.clone(),
     )
@@ -115,6 +116,7 @@ async fn pair_and_proxy_round_trip() {
             // listing, because whisper-server has no GET /v1/models.
             stt_engine: Some("whisper".into()),
             synthetic_models: Some(vec!["large-v3-turbo".to_string()]),
+            stt_router: None,
         },
         store.clone(),
     )
@@ -252,4 +254,86 @@ async fn enroll_response_carries_the_servers_default_ai() {
     assert!(body["token"].as_str().is_some_and(|t| !t.is_empty()));
     assert_eq!(body["default_ai_provider"], "omlx");
     assert_eq!(body["default_ai_model"], "Qwen4-35B-A3B-oQ4e-mtp");
+}
+
+/// SC-2: which STT engines a host has is paired-client metadata. It rides
+/// only the bearer-gated proxy; the public, unauthenticated `/info` snapshot
+/// stays the ports-and-version document it has always been.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_info_snapshot_carries_no_engine_information() {
+    use medical_sharing::orchestrator::{InfoSnapshot, ServerDefaults, build_pairing_router};
+    use medical_sharing::pairing::PairingState;
+    use medical_sharing::token_store::TokenStore;
+    use std::net::SocketAddr;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(TokenStore::open(tmp.path().join("tokens.db"), &[0u8; 32]).unwrap());
+    let pairing = Arc::new(PairingState::new(store.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = build_pairing_router(
+        pairing,
+        store,
+        Arc::new(tokio::sync::RwLock::new(InfoSnapshot {
+            host: "office".into(),
+            version: "9.9.9".into(),
+            ports: medical_sharing::mdns::ServerPorts {
+                ollama: Some(11435),
+                whisper: Some(8081),
+                lmstudio: Some(1235),
+                omlx: None,
+                pairing: Some(11436),
+                vocab: Some(11437),
+            },
+            tailscale: None,
+        })),
+        Arc::new(tokio::sync::RwLock::new(ServerDefaults::default())),
+    );
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    let info: serde_json::Value = client
+        .get(format!("{base}/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    fn keys(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+    assert_eq!(keys(&info), ["host", "ports", "version"]);
+    assert_eq!(
+        keys(&info["ports"]),
+        ["lmstudio", "ollama", "omlx", "pairing", "vocab", "whisper"]
+    );
+    assert!(
+        !info.to_string().to_lowercase().contains("engine"),
+        "installed engines must never be public: {info}"
+    );
+
+    // The pairing service answers nothing on the capability path either.
+    let status = client
+        .get(format!("{base}/v1/stt/capabilities"))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 404);
 }

@@ -51,7 +51,8 @@ pub mod token_store;
 pub mod upstream;
 pub mod whisper_supervisor;
 
-pub use orchestrator::{SharingConfig, SharingService, SharingStatus};
+pub use auth_proxy::{SttCapabilities, SttEngineCapability};
+pub use orchestrator::{SecondaryEngine, SharingConfig, SharingService, SharingStatus};
 
 /// Unified error type for all sharing subsystems.
 ///

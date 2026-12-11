@@ -182,6 +182,7 @@ pub(crate) fn stt_config_changed(a: &AppConfig, b: &AppConfig) -> bool {
         &a.stt_remote_host,
         a.stt_remote_port,
         &a.stt_remote_model,
+        a.stt_remote_engine,
         a.allow_public_endpoint,
     ) != (
         b.stt_mode,
@@ -191,6 +192,7 @@ pub(crate) fn stt_config_changed(a: &AppConfig, b: &AppConfig) -> bool {
         &b.stt_remote_host,
         b.stt_remote_port,
         &b.stt_remote_model,
+        b.stt_remote_engine,
         b.allow_public_endpoint,
     )
 }
@@ -373,6 +375,25 @@ mod tests {
             stt_remote_host: stt.to_string(),
             ..Default::default()
         }
+    }
+
+    /// The remote engine choice is baked into the provider at build time,
+    /// like every other STT field here: saving it must invalidate in-flight
+    /// STT rebuild snapshots so none can publish a provider built with the
+    /// previous engine.
+    #[test]
+    fn remote_engine_change_invalidates_stt_snapshots() {
+        use medical_core::types::settings::{LocalSttEngine, Theme};
+        let before = AppConfig::default();
+        let mut after = before.clone();
+        after.stt_remote_engine = Some(LocalSttEngine::Cohere);
+        assert!(stt_config_changed(&before, &after));
+        assert!(stt_config_changed(&after, &before));
+        let unrelated = AppConfig {
+            theme: Theme::Dark,
+            ..before.clone()
+        };
+        assert!(!stt_config_changed(&before, &unrelated));
     }
 
     // We can't run the full Tauri command here (needs State), but we can

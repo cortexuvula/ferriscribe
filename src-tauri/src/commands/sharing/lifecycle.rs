@@ -55,13 +55,13 @@ pub async fn start_sharing_inner(
     let _mutation = medical_stt_providers::models::cohere_settings_lock().await;
     let settings = crate::commands::load_app_config(&state.db, "sharing start").await?;
     let config = build_sharing_config(state, friendly_name, &settings).await?;
-    start_sharing_locked(state, config, app_handle, None).await
+    start_sharing_locked(state, config, Some(app_handle), None).await
 }
 
 async fn start_sharing_locked(
     state: &AppState,
     cfg: SharingConfig,
-    app_handle: tauri::AppHandle,
+    app_handle: Option<tauri::AppHandle>,
     model_start_timeout: Option<std::time::Duration>,
 ) -> AppResult<()> {
     {
@@ -73,59 +73,87 @@ async fn start_sharing_locked(
     // The ReadinessWatcher's probe client has no dependency on the started
     // service — build it before start() so its (rare) failure doesn't need
     // service cleanup.
-    let watcher_client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(3))
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(|e| AppError::Other(e.to_string()))?;
+    let watcher_client = if app_handle.is_some() {
+        Some(
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .map_err(|e| AppError::Other(e.to_string()))?,
+        )
+    } else {
+        None
+    };
     let service =
         start_prepared_sharing_service(cfg, std::time::Duration::from_secs(5), model_start_timeout)
             .await?;
-    // Spawn the vocab CRUD API on the configured port. Failures here are
-    // logged but don't abort sharing — clients on older versions don't
-    // expect a vocab API anyway, so they degrade gracefully. The app handle
-    // lets the vocab API emit Tauri events to this server's own frontend
-    // when a remote client pushes recordings (so the Recordings view
-    // refreshes).
-    let vocab_handle = match crate::sharing_vocab_api::spawn(
-        std::sync::Arc::clone(&state.db),
-        service.token_store(),
-        service.config().vocab_port,
-        state.data_dir.clone(),
-        app_handle.clone(),
-    )
-    .await
-    {
-        Ok(h) => Some(h),
-        Err(e) => {
-            tracing::warn!("vocab API failed to start: {e}");
-            None
-        }
-    };
-    // Spawn the ReadinessWatcher (10s probe loop) and a tiny forwarder that
-    // turns watch-channel changes into a Tauri event the frontend listens to.
-    // Layering: SharingService is a library crate with no tauri dep, so the
-    // emit() happens here.
-    service.spawn_readiness_watcher(watcher_client);
-
-    {
-        let mut rx = service.readiness_changes();
-        let handle = app_handle.clone();
-        tauri::async_runtime::spawn(async move {
-            use tauri::Emitter;
-            // Skip the initial value; only emit on actual changes.
-            while rx.changed().await.is_ok() {
-                let _ = handle.emit("sharing-readiness-changed", ());
+    let vocab_handle = if let Some(app_handle) = app_handle {
+        // Spawn the vocab CRUD API on the configured port. Failures here are
+        // logged but don't abort sharing — clients on older versions don't
+        // expect a vocab API anyway, so they degrade gracefully. The app handle
+        // lets the vocab API emit Tauri events to this server's own frontend
+        // when a remote client pushes recordings (so the Recordings view
+        // refreshes).
+        let vocab_handle = match crate::sharing_vocab_api::spawn(
+            std::sync::Arc::clone(&state.db),
+            service.token_store(),
+            service.config().vocab_port,
+            state.data_dir.clone(),
+            app_handle.clone(),
+        )
+        .await
+        {
+            Ok(h) => Some(h),
+            Err(e) => {
+                tracing::warn!("vocab API failed to start: {e}");
+                None
             }
-        });
-    }
+        };
+        // Spawn the ReadinessWatcher (10s probe loop) and a tiny forwarder that
+        // turns watch-channel changes into a Tauri event the frontend listens to.
+        // Layering: SharingService is a library crate with no tauri dep, so the
+        // emit() happens here.
+        if let Some(watcher_client) = watcher_client {
+            service.spawn_readiness_watcher(watcher_client);
+        }
+        {
+            let mut rx = service.readiness_changes();
+            let handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                use tauri::Emitter;
+                // Skip the initial value; only emit on actual changes.
+                while rx.changed().await.is_ok() {
+                    let _ = handle.emit("sharing-readiness-changed", ());
+                }
+            });
+        }
+        // Wire up the persistent Ollama service the wizard promises ("FerriScribe
+        // will configure persistent Ollama..."). Idempotent: skip when already
+        // installed; surface install failures via warn rather than aborting
+        // sharing so that a missing ollama binary or write-protected
+        // LaunchAgents directory doesn't block the in-process services.
+        use medical_sharing::service_installer::{
+            ServiceState, install_persistent_ollama, ollama_service_state,
+        };
+        if matches!(ollama_service_state(), ServiceState::Missing) {
+            // install_persistent_ollama logs its own outcome (installed vs.
+            // skipped because port 11434 is already bound externally). Only log
+            // here on hard failure.
+            if let Err(e) = install_persistent_ollama() {
+                tracing::warn!("persistent ollama install failed: {e}");
+            }
+        }
+        vocab_handle
+    } else {
+        None
+    };
 
     // All fallible wiring runs BEFORE the state slots are assigned: a failure
     // here unwinds (stop service, abort the vocab API) instead of leaving a
     // dead service wedged in `state.sharing` — which would make every later
     // start fail with "sharing already running" while an orphaned vocab API
     // keeps serving PHI over HTTP until restart.
-    if let Err(e) = wire_upstream_endpoints(state).await {
+    if let Err(e) = wire_upstream_endpoints(state, service.config()).await {
         if let Some(v) = vocab_handle {
             // Detach before aborting: the forwarders outlive the serve
             // task and would leak otherwise.
@@ -145,36 +173,23 @@ async fn start_sharing_locked(
     Ok(())
 }
 
-/// Post-start wiring for the office server's own AI/STT providers: installs
-/// the persistent Ollama service (best-effort), then points the providers at
-/// the local upstream ports. Runs before `state.sharing` is assigned so a
-/// failure unwinds the whole start (see `start_sharing_inner`).
-async fn wire_upstream_endpoints(state: &AppState) -> AppResult<()> {
-    // Wire up the persistent Ollama service the wizard promises ("FerriScribe
-    // will configure persistent Ollama..."). Idempotent: skip when already
-    // installed; surface install failures via warn rather than aborting
-    // sharing so that a missing ollama binary or write-protected
-    // LaunchAgents directory doesn't block the in-process services.
-    use medical_sharing::service_installer::{
-        ServiceState, install_persistent_ollama, ollama_service_state,
-    };
-    if matches!(ollama_service_state(), ServiceState::Missing) {
-        // install_persistent_ollama logs its own outcome (installed vs.
-        // skipped because port 11434 is already bound externally). Only log
-        // here on hard failure.
-        if let Err(e) = install_persistent_ollama() {
-            tracing::warn!("persistent ollama install failed: {e}");
-        }
-    }
-
+/// Post-start wiring for the office server's own AI/STT providers: points the
+/// providers at the local upstream ports of the service that was JUST started.
+/// Runs before `state.sharing` is assigned so a failure unwinds the whole
+/// start (see `start_sharing_inner`).
+///
+/// Reads engine and port identity strictly from `config` (the started
+/// `SharingConfig`), NEVER from the database — during a transactional
+/// settings switch (`save_settings_with_sharing`), the prepared service is
+/// started BEFORE the proposed settings are committed to the DB.
+async fn wire_upstream_endpoints(state: &AppState, config: &SharingConfig) -> AppResult<()> {
     // Heavy-box routing: this machine IS the office server, so route AI/STT
     // calls to the upstream services on localhost directly — no proxy hop, no
     // bearer needed. Ports are the upstream ports (Ollama 11434, LM Studio
-    // 1234, oMLX 8000, whisper.cpp 8080), NOT the proxy ports
-    // (11435 / 1235 / 8001 / 8081).
-    let allow_public = crate::commands::load_app_config(&state.db, "sharing start")
-        .await?
-        .allow_public_endpoint;
+    // 1234, oMLX 8000, primary STT child on `config.whisper_internal_port`),
+    // NOT the proxy ports (11435 / 1235 / 8001 / 8081). Every destination is
+    // loopback (`127.0.0.1`), so `allow_public` is always `false`.
+    let allow_public = false;
     use medical_core::types::RemoteEndpoint;
     let endpoint = |port: u16| {
         Some(RemoteEndpoint {
@@ -185,9 +200,8 @@ async fn wire_upstream_endpoints(state: &AppState) -> AppResult<()> {
         })
     };
     let local_ollama = endpoint(11434);
-    let local_lmstudio = endpoint(1234);
-    let local_omlx = endpoint(8000);
-    let local_whisper = endpoint(8080);
+    let local_lmstudio = endpoint(config.lmstudio_internal_port.unwrap_or(1234));
+    let local_omlx = endpoint(config.omlx_internal_port.unwrap_or(8000));
 
     {
         let provider = { state.ollama_provider.read().await.clone() };
@@ -213,15 +227,43 @@ async fn wire_upstream_endpoints(state: &AppState) -> AppResult<()> {
             return Err(e);
         }
     }
-    {
-        let provider = { state.remote_stt_provider.read().await.clone() };
-        if let Some(p) = provider
-            && let Err(e) = p.set_endpoint(local_whisper, allow_public).await
-        {
-            return Err(e);
-        }
+    // The office server's primary STT child, which runs the started service's
+    // own primary engine on its configured loopback port.
+    point_remote_stt_at_local_upstream(
+        state,
+        config.whisper_internal_port,
+        config.primary_stt_engine(),
+        allow_public,
+    )
+    .await
+}
+
+/// Point the remote STT provider at this machine's own upstream — the office
+/// server's primary child on `port`, which runs `host_engine`.
+///
+/// The engine travels WITH the routing. Whatever engine this provider asked
+/// of the server it followed before was that server's to answer for; the
+/// upstream runs the host's own choice, and a language check has to be about
+/// THAT engine from the moment the routing changes — not refuse Hindi on
+/// behalf of a Cohere the audio is no longer going to.
+pub(crate) async fn point_remote_stt_at_local_upstream(
+    state: &AppState,
+    port: u16,
+    host_engine: medical_core::types::settings::LocalSttEngine,
+    allow_public: bool,
+) -> AppResult<()> {
+    use medical_core::types::RemoteEndpoint;
+    let local = Some(RemoteEndpoint {
+        lan: Some("127.0.0.1".to_string()),
+        tailscale: None,
+        port,
+        bearer: None,
+    });
+    let provider = { state.remote_stt_provider.read().await.clone() };
+    match provider {
+        Some(p) => p.set_endpoint(local, Some(host_engine), allow_public).await,
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -275,12 +317,12 @@ async fn stop_sharing_locked(state: &AppState) -> AppResult<()> {
         return Err(e);
     }
 
-    // Restore provider endpoints to pre-sharing configuration.
-    // If this machine is also paired as a client to another server, restore the
-    // paired endpoint; otherwise revert to None (local-only mode).
-    let allow_public = crate::commands::load_app_config(&state.db, "sharing stop")
-        .await?
-        .allow_public_endpoint;
+    // Restore provider routing to what it was before sharing — under the
+    // same per-service ownership every other rebuild applies: a pairing is
+    // authority only over the endpoints and keys the saved settings still
+    // name. A server the user typed in stays theirs.
+    let config = crate::commands::load_app_config(&state.db, "sharing stop").await?;
+    let allow_public = config.allow_public_endpoint;
     let paired = crate::state::load_paired_connection_offload().await;
     let bearer = if paired.is_some() {
         crate::state::load_sharing_bearer_offload().await
@@ -289,7 +331,7 @@ async fn stop_sharing_locked(state: &AppState) -> AppResult<()> {
     };
 
     let eps = if let Some(ref p) = paired {
-        super::paired_endpoints(p, bearer)
+        super::owned_paired_endpoints(p, bearer, &config, &state.keys)
     } else {
         super::PairedEndpoints {
             ollama: None,
@@ -320,7 +362,10 @@ async fn stop_sharing_locked(state: &AppState) -> AppResult<()> {
     {
         let provider = { state.remote_stt_provider.read().await.clone() };
         if let Some(p) = provider {
-            p.set_endpoint(eps.whisper, allow_public).await?;
+            // The engine choice saved for the paired server applies again —
+            // to that server alone.
+            let engine = crate::state::remote_engine_preference(&config, eps.whisper.as_ref());
+            p.set_endpoint(eps.whisper, engine, allow_public).await?;
         }
     }
 
@@ -379,6 +424,30 @@ pub(crate) async fn save_settings_with_sharing(
         .await;
     };
     let prepared = build_sharing_config(state, current.friendly_name.clone(), proposed).await?;
+    run_prepared_sharing_transaction(
+        state,
+        current,
+        prepared,
+        proposed,
+        confirmation,
+        mutation,
+        Some(app),
+    )
+    .await
+}
+
+/// Production transactional switch body: stop the previous service, start and
+/// wire `prepared` BEFORE committing `proposed` to the database, and roll back
+/// to `current` (re-wiring its actual identity) if startup or commit fails.
+async fn run_prepared_sharing_transaction(
+    state: &AppState,
+    current: SharingConfig,
+    prepared: SharingConfig,
+    proposed: &medical_core::types::settings::AppConfig,
+    confirmation: Option<u32>,
+    mutation: Arc<tokio::sync::MutexGuard<'static, ()>>,
+    app: Option<tauri::AppHandle>,
+) -> AppResult<()> {
     let proposed_identity = (
         prepared.cohere_server_binary.clone(),
         prepared.whisper_model_path.clone(),
@@ -508,6 +577,12 @@ async fn build_sharing_config(
 
     let app_data = state.data_dir.clone();
     let (cohere_server_binary, model_path) = prepare_sharing_stt(&app_data, settings).await?;
+    let secondary_engine = detect_secondary_engine(&app_data, settings).await;
+    let has_cohere = cohere_server_binary.is_some()
+        || matches!(
+            secondary_engine,
+            Some(medical_sharing::SecondaryEngine::Cohere { .. })
+        );
     let mut whisper_api = [0u8; 16];
     rand::rng().fill_bytes(&mut whisper_api);
     // LM Studio and oMLX are always candidates in office mode. The start()
@@ -528,7 +603,9 @@ async fn build_sharing_config(
         token_store_path: app_data.join("sharing.db"),
         token_store_key: key,
         binary_dir: app_data.join("bin"),
-        cohere_runtime_verifier: cohere_server_binary.as_ref().map(|_| {
+        // Compiled-in verification runs before EVERY Cohere spawn — the
+        // host's own engine's and the lazily served secondary's alike.
+        cohere_runtime_verifier: has_cohere.then(|| {
             let data = state.data_dir.clone();
             Arc::new(move || medical_stt_providers::models::verified_cohere_server(&data).is_ok())
                 as medical_sharing::whisper_supervisor::RuntimeVerifier
@@ -538,7 +615,49 @@ async fn build_sharing_config(
         whisper_internal_api_key: hex::encode(whisper_api),
         version: env!("CARGO_PKG_VERSION").to_string(),
         defaults: advertised_defaults(settings),
+        secondary_engine,
+        secondary_internal_port: 8082,
     })
+}
+
+/// The engine the host has installed BESIDES its own, when both are set up.
+/// A disk check only — nothing is started and the host's settings are never
+/// touched. Any missing or unverified piece leaves the host single-engine.
+async fn detect_secondary_engine(
+    data_dir: &std::path::Path,
+    settings: &medical_core::types::settings::AppConfig,
+) -> Option<medical_sharing::SecondaryEngine> {
+    let mut other = settings.clone();
+    other.local_stt_engine = settings.local_stt_engine.other();
+    match prepare_sharing_stt(data_dir, &other).await {
+        Ok((Some(server), model_path)) => {
+            Some(medical_sharing::SecondaryEngine::Cohere { server, model_path })
+        }
+        Ok((None, model_path)) => whisper_installed(data_dir, &model_path)
+            .then_some(medical_sharing::SecondaryEngine::Whisper { model_path }),
+        Err(e) => {
+            tracing::info!(
+                engine = other.local_stt_engine.as_str(),
+                error = %e,
+                "sharing: second STT engine not installed; serving one engine"
+            );
+            None
+        }
+    }
+}
+
+/// Whether a lazy Whisper secondary has everything it needs on disk. Unlike
+/// the host's own engine it never downloads on demand: a cold start that
+/// fetches a binary would stall the client request behind it.
+fn whisper_installed(data_dir: &std::path::Path, model_path: &std::path::Path) -> bool {
+    model_path.is_file()
+        // The binary must be CACHED for the current manifest — the exact
+        // condition under which the supervisor reuses it. A missing binary or
+        // a stale marker would make the lazy start replace or download it
+        // while a client waits.
+        && medical_sharing::whisper_supervisor::WhisperSupervisor::cached_binary_ready(
+            &data_dir.join("bin"),
+        )
 }
 
 /// The clinical LLM this office server advertises on `/pair/enroll`: its own
@@ -1022,6 +1141,125 @@ int main(int argc, char **argv) {
         );
     }
 
+    /// SC-2: a second installed engine is detected from DISK only — nothing
+    /// is started — and the host stays single-engine whenever a piece is
+    /// missing. The lazy engine never downloads on demand the way the
+    /// host's own does.
+    #[tokio::test]
+    async fn a_second_installed_engine_is_detected_from_disk_only() {
+        use medical_core::types::settings::LocalSttEngine;
+        use medical_sharing::SecondaryEngine;
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = AppConfig::default();
+        // A Whisper host with no Cohere runtime on this machine.
+        assert_eq!(
+            super::detect_secondary_engine(dir.path(), &settings).await,
+            None
+        );
+
+        settings.local_stt_engine = LocalSttEngine::Cohere;
+        let model = medical_stt_providers::models::whisper_model_path(
+            dir.path(),
+            medical_stt_providers::models::whisper_model_filename("large-v3-turbo").unwrap(),
+        );
+        assert_eq!(
+            super::detect_secondary_engine(dir.path(), &settings).await,
+            None,
+            "a Cohere host without Whisper's model is single-engine"
+        );
+        std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+        std::fs::write(&model, b"synthetic").unwrap();
+        assert_eq!(
+            super::detect_secondary_engine(dir.path(), &settings).await,
+            None,
+            "the model alone is not enough — the binary must already be there"
+        );
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        let binary = if cfg!(windows) {
+            "whisper-server.exe"
+        } else {
+            "whisper-server"
+        };
+        std::fs::write(dir.path().join("bin").join(binary), b"synthetic").unwrap();
+        assert_eq!(
+            super::detect_secondary_engine(dir.path(), &settings).await,
+            None,
+            "a binary not recorded against the current manifest would make the \
+             lazy start replace or download it — on a client's request"
+        );
+        let marker = dir.path().join("bin").join(".whisper-manifest-version");
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../crates/sharing/whisper-manifest.json"
+        ))
+        .unwrap();
+        std::fs::write(&marker, manifest["version"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            super::detect_secondary_engine(dir.path(), &settings).await,
+            Some(SecondaryEngine::Whisper {
+                model_path: model.clone()
+            })
+        );
+        std::fs::write(&marker, "an-older-manifest").unwrap();
+        assert_eq!(
+            super::detect_secondary_engine(dir.path(), &settings).await,
+            None,
+            "a stale manifest marker means start() would re-download"
+        );
+        // The host's OWN setting is never touched by detection.
+        assert_eq!(settings.local_stt_engine, LocalSttEngine::Cohere);
+        assert!(
+            !dir.path().join("tokens.db").exists(),
+            "nothing was started"
+        );
+    }
+
+    /// Source pin (the marker-test idiom, for a builder a unit test cannot
+    /// call — it needs the real keychain DB key): every sharing config
+    /// carries the disk-detected secondary engine on its own loopback port,
+    /// and a Cohere runtime verifier whenever Cohere is served — as the
+    /// host's engine OR as the lazy secondary.
+    #[test]
+    fn build_sharing_config_carries_the_secondary_engine_and_its_verifier() {
+        let code: String = include_str!("lifecycle.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let builder = code
+            .split("async fn build_sharing_config(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("build_sharing_config must exist");
+        assert!(
+            builder.contains("detect_secondary_engine(&app_data, settings).await"),
+            "the config must carry the disk-detected secondary engine"
+        );
+        assert!(
+            builder.contains("secondary_internal_port: 8082"),
+            "the lazy engine gets its own loopback port, never the primary's"
+        );
+        assert!(
+            builder.contains("cohere_runtime_verifier: has_cohere.then("),
+            "every Cohere spawn — the secondary's included — runs the compiled-in verifier"
+        );
+        let detect = code
+            .split("async fn detect_secondary_engine(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("detect_secondary_engine must exist");
+        assert!(
+            detect.contains("settings.local_stt_engine.other()"),
+            "detection looks at the engine the host does NOT run"
+        );
+        assert!(
+            !detect.contains("save_config"),
+            "detection must never write the host's settings"
+        );
+    }
+
     /// Source pin (same idiom as the marker test below, for a builder a unit
     /// test can't call — it needs the real keychain DB key): the sharing
     /// config built at Start, and at every transactional restart, carries
@@ -1294,5 +1532,413 @@ int main(int argc, char **argv) {
             !inner.contains(needle.as_str()),
             "stop_sharing_inner is the quit-path stop — it must NOT clear the marker"
         );
+    }
+
+    /// R4-W1: a transactional STT switch (`save_settings_with_sharing`) starts
+    /// and wires the prepared service BEFORE committing the proposed settings
+    /// to the database. When a remote STT handle is present, the first
+    /// dispatch after the switch — in BOTH directions (Cohere→Whisper and
+    /// Whisper→Cohere) — must guard and upload with the prepared child's
+    /// actual engine, never the still-old DB engine; and a failed commit must
+    /// roll the bound identity back to the previous child's actual engine.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transactional_engine_switch_binds_prepared_engine_and_rolls_back_on_failure() {
+        use medical_core::{
+            traits::SttProvider,
+            types::{
+                settings::{LocalSttEngine, SttMode},
+                stt::{AudioData, SttConfig},
+            },
+        };
+        use medical_sharing::SharingConfig;
+        use medical_stt_providers::remote_provider::RemoteSttProvider;
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        let _serial = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let paired_path = super::super::test_app_data_dir()
+            .unwrap()
+            .join("sharing-paired.json");
+        if paired_path.exists() {
+            std::fs::remove_file(&paired_path).unwrap();
+        }
+
+        let Some(compiler) = ["cc", "clang", "gcc"].into_iter().find(|cc| {
+            std::process::Command::new(cc)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }) else {
+            eprintln!("SKIP transactional engine-switch test: no C compiler installed");
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("stt_child.c");
+        std::fs::write(
+            &source,
+            r#"
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static void log_upload(const char *argv0, const char *mode, const char *engine) {
+    char path[4096];
+    snprintf(path, sizeof path, "%s", argv0);
+    char *slash = strrchr(path, '/');
+    if (!slash) return;
+    strcpy(slash + 1, "uploads.log");
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "%s %s\n", mode, engine);
+        fclose(f);
+    }
+}
+
+int main(int argc, char **argv) {
+    int port = 0;
+    const char *mode = "unknown";
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
+        if (!strcmp(argv[i], "--model-dir") || !strcmp(argv[i], "-m")) mode = argv[i + 1];
+    }
+    char pidpath[4096];
+    snprintf(pidpath, sizeof pidpath, "%s", argv[0]);
+    char *slash = strrchr(pidpath, '/');
+    if (!slash) return 2;
+    strcpy(slash + 1, "pids");
+    FILE *pf = fopen(pidpath, "a");
+    if (pf) { fprintf(pf, "%d %s\n", getpid(), mode); fclose(pf); }
+
+    int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) return 4;
+
+    for (;;) {
+        int c = accept(s, 0, 0);
+        if (c < 0) continue;
+        char buf[16384];
+        size_t used = 0;
+        char *hdr_end = NULL;
+        while (used + 1 < sizeof buf) {
+            ssize_t n = read(c, buf + used, sizeof buf - 1 - used);
+            if (n <= 0) break;
+            used += (size_t)n;
+            buf[used] = '\0';
+            hdr_end = strstr(buf, "\r\n\r\n");
+            if (hdr_end) break;
+        }
+        if (hdr_end) {
+            size_t hdr_len = (size_t)(hdr_end - buf) + 4;
+            size_t body_have = used - hdr_len;
+            size_t content_len = 0;
+            char engine[128] = "none";
+            char *line = buf;
+            while (line < hdr_end) {
+                char *eol = strstr(line, "\r\n");
+                if (!eol) break;
+                size_t len = (size_t)(eol - line);
+                if (len > 15 && !strncasecmp(line, "Content-Length:", 15)) {
+                    content_len = (size_t)strtoul(line + 15, NULL, 10);
+                } else if (len > 24 && !strncasecmp(line, "x-ferriscribe-stt-engine:", 25)) {
+                    const char *v = line + 25;
+                    while (v < eol && (*v == ' ' || *v == '\t')) v++;
+                    size_t vlen = (size_t)(eol - v);
+                    if (vlen >= sizeof engine) vlen = sizeof engine - 1;
+                    memcpy(engine, v, vlen);
+                    engine[vlen] = '\0';
+                }
+                line = eol + 2;
+            }
+            char sink[4096];
+            while (body_have < content_len) {
+                size_t want = content_len - body_have;
+                if (want > sizeof sink) want = sizeof sink;
+                ssize_t n = read(c, sink, want);
+                if (n <= 0) break;
+                body_have += (size_t)n;
+            }
+            if (!strncmp(buf, "POST /v1/audio/transcriptions ", 30)) {
+                log_upload(argv[0], mode, engine);
+                const char *body = "{\"text\":\"ok\",\"segments\":[]}";
+                char resp[512];
+                int rlen = snprintf(
+                    resp, sizeof resp,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    strlen(body), body
+                );
+                (void)write(c, resp, (size_t)rlen);
+            } else {
+                const char *body = "{\"status\":\"ok\"}";
+                char resp[512];
+                int rlen = snprintf(
+                    resp, sizeof resp,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    strlen(body), body
+                );
+                (void)write(c, resp, (size_t)rlen);
+            }
+        }
+        close(c);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let whisper = dir.path().join("whisper-server");
+        assert!(
+            std::process::Command::new(compiler)
+                .arg(&source)
+                .arg("-o")
+                .arg(&whisper)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cohere = dir.path().join("transcribe-server");
+        std::fs::copy(&whisper, &cohere).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../crates/sharing/whisper-manifest.json"
+        ))
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".whisper-manifest-version"),
+            manifest["version"].as_str().unwrap(),
+        )
+        .unwrap();
+        let bytes = std::fs::read(&cohere).unwrap();
+        let cohere_identity = (
+            cohere,
+            bytes.len() as u64,
+            format!("{:x}", Sha256::digest(bytes)),
+        );
+
+        let listeners: Vec<_> = (0..5)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let ports: Vec<_> = listeners
+            .iter()
+            .map(|l| l.local_addr().unwrap().port())
+            .collect();
+        drop(listeners);
+
+        let make_sharing_cfg = |engine: LocalSttEngine, tag: &str| SharingConfig {
+            friendly_name: format!("tx-{tag}"),
+            binary_dir: dir.path().into(),
+            cohere_server_binary: (engine == LocalSttEngine::Cohere)
+                .then(|| cohere_identity.clone()),
+            cohere_runtime_verifier: (engine == LocalSttEngine::Cohere)
+                .then(|| Arc::new(|| true) as medical_sharing::whisper_supervisor::RuntimeVerifier),
+            whisper_model_path: tag.into(),
+            whisper_internal_port: ports[0],
+            whisper_proxy_port: ports[1],
+            ollama_proxy_port: ports[2],
+            pairing_port: ports[3],
+            vocab_port: ports[4],
+            token_store_path: dir.path().join(format!("tokens-{tag}.db")),
+            ..Default::default()
+        };
+
+        let silence = || {
+            (
+                AudioData {
+                    samples: vec![0.0; 16_000],
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                SttConfig {
+                    language: Some("en".into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let uploads_path = dir.path().join("uploads.log");
+        let read_uploads = || -> Vec<String> {
+            std::fs::read_to_string(&uploads_path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        for (from, to, fail_commit) in [
+            (LocalSttEngine::Cohere, LocalSttEngine::Whisper, false),
+            (LocalSttEngine::Whisper, LocalSttEngine::Cohere, false),
+            (LocalSttEngine::Cohere, LocalSttEngine::Whisper, true),
+            (LocalSttEngine::Whisper, LocalSttEngine::Cohere, true),
+        ] {
+            let _ = std::fs::remove_file(&uploads_path);
+            let initial_cfg = AppConfig {
+                stt_mode: SttMode::Remote,
+                local_stt_engine: from,
+                stt_remote_host: "127.0.0.1".into(),
+                stt_remote_port: ports[0],
+                ..AppConfig::default()
+            };
+            let (state, _) = build_test_state_with_recording(initial_cfg, "synthetic").await;
+
+            // Supported state: a live RemoteSttProvider handle exists across the
+            // transactional switch.
+            let remote = Arc::new(
+                RemoteSttProvider::new_with_endpoint(
+                    "127.0.0.1",
+                    ports[0],
+                    "whisper-1",
+                    false,
+                    None,
+                    std::path::PathBuf::new(),
+                    std::path::PathBuf::new(),
+                    None,
+                )
+                .unwrap()
+                .with_engine(Some(from)),
+            );
+            *state.remote_stt_provider.write().await = Some(Arc::clone(&remote));
+            *state.stt_providers.lock().await =
+                Some(Arc::clone(&remote) as Arc<dyn SttProvider + Send + Sync>);
+
+            let from_tag = format!("from-{}-{}", from.as_str(), fail_commit);
+            let to_tag = format!("to-{}-{}", to.as_str(), fail_commit);
+            let current_cfg = make_sharing_cfg(from, &from_tag);
+            let prepared_cfg = make_sharing_cfg(to, &to_tag);
+
+            // Boot the initial running service through the real start helper.
+            super::start_sharing_locked(&state, current_cfg.clone(), None, None)
+                .await
+                .unwrap();
+
+            let mut proposed = AppConfig {
+                stt_mode: SttMode::Remote,
+                local_stt_engine: to,
+                stt_remote_host: "127.0.0.1".into(),
+                stt_remote_port: ports[0],
+                ..AppConfig::default()
+            };
+            if fail_commit {
+                // Passes prepared start, then fails inside save_settings_config_locked
+                // to exercise rollback re-wiring after the new child already started.
+                proposed.ollama_host = "api.openai.com".into();
+                proposed.allow_public_endpoint = false;
+            }
+
+            let mutation = Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+            let tx_result = super::run_prepared_sharing_transaction(
+                &state,
+                current_cfg,
+                prepared_cfg,
+                &proposed,
+                None,
+                mutation,
+                None,
+            )
+            .await;
+
+            assert_eq!(
+                tx_result.is_ok(),
+                !fail_commit,
+                "from={from:?} to={to:?} fail_commit={fail_commit}: {tx_result:?}"
+            );
+
+            let expected_engine = if fail_commit { from } else { to };
+            let expected_tag = if fail_commit { &from_tag } else { &to_tag };
+            let saved = crate::commands::load_app_config(&state.db, "tx assert")
+                .await
+                .unwrap();
+            assert_eq!(saved.local_stt_engine, expected_engine);
+
+            // IMMEDIATELY after the transaction (no post-switch reinit): the
+            // bound dispatch identity, language guard, and first upload header
+            // must all match the child that is actually running.
+            let mut dispatch = crate::commands::providers::capture_dispatch(&state).await;
+            assert_eq!(
+                dispatch.remote.as_ref().unwrap().target().engine,
+                Some(expected_engine),
+                "bound route engine must match the started child, not the pre-commit DB"
+            );
+
+            let hindi_guard =
+                crate::commands::providers::language_guard(&mut dispatch, &saved, Some("hi")).await;
+            match expected_engine {
+                LocalSttEngine::Whisper => {
+                    hindi_guard.expect("Whisper child must allow Hindi immediately after switch");
+                    let (audio, mut stt_cfg) = silence();
+                    stt_cfg.language = Some("hi".into());
+                    dispatch
+                        .stt
+                        .unwrap()
+                        .transcribe(audio, stt_cfg, CancellationToken::new())
+                        .await
+                        .expect("first upload to Whisper child must succeed");
+                    assert_eq!(
+                        read_uploads(),
+                        vec![format!("{expected_tag} whisper")],
+                        "first upload must reach the Whisper child with x-ferriscribe-stt-engine: whisper"
+                    );
+                }
+                LocalSttEngine::Cohere => {
+                    assert!(
+                        hindi_guard.is_err(),
+                        "Cohere child must refuse Hindi immediately after switch"
+                    );
+                    assert!(
+                        read_uploads().is_empty(),
+                        "refused Hindi request must never upload to the Cohere child"
+                    );
+                    let mut en_dispatch =
+                        crate::commands::providers::capture_dispatch(&state).await;
+                    crate::commands::providers::language_guard(
+                        &mut en_dispatch,
+                        &saved,
+                        Some("en"),
+                    )
+                    .await
+                    .expect("Cohere child must allow English");
+                    let (audio, stt_cfg) = silence();
+                    en_dispatch
+                        .stt
+                        .unwrap()
+                        .transcribe(audio, stt_cfg, CancellationToken::new())
+                        .await
+                        .expect("first English upload to Cohere child must succeed");
+                    assert_eq!(
+                        read_uploads(),
+                        vec![format!("{expected_tag} cohere")],
+                        "first upload must reach the Cohere child with x-ferriscribe-stt-engine: cohere"
+                    );
+                }
+            }
+
+            super::stop_sharing_locked(&state).await.unwrap();
+        }
+
+        // Confirm every spawned child process was reaped.
+        for line in std::fs::read_to_string(dir.path().join("pids"))
+            .unwrap()
+            .lines()
+        {
+            let pid = line.split_whitespace().next().unwrap();
+            assert!(
+                !std::process::Command::new("kill")
+                    .args(["-0", pid])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "child {pid} was not reaped"
+            );
+        }
     }
 }

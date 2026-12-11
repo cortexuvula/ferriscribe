@@ -1,6 +1,13 @@
 import type { AppConfig } from '../types';
 import { getSettings, saveSettings } from '../api/settings';
 
+/** One queued write: what it changes, and its place in the queue. */
+interface QueuedWrite {
+  seq: number;
+  /** The keys this write sets, and to what. */
+  delta: Partial<AppConfig>;
+}
+
 const defaults: AppConfig = {
   theme: 'dark',
   language: 'en-US',
@@ -32,6 +39,7 @@ const defaults: AppConfig = {
   stt_remote_host: '',
   stt_remote_port: 8080,
   stt_remote_model: 'whisper-1',
+  stt_remote_engine: null,
   ollama_host: 'localhost',
   ollama_port: 11434,
   ollama_disable_thinking: false,
@@ -89,6 +97,29 @@ class SettingsStore {
   loadError = $state(false);
   /** Save failures remain visible independently of startup/load errors. */
   saveError = $state<string | null>(null);
+  /** Saves still queued or in flight. `state` changes optimistically —
+   *  BEFORE anything reaches the backend — so a consumer that asks the
+   *  backend about the saved config waits for this to return to 0. */
+  pendingSaves = $state(0);
+  /** Writes still queued or in flight, oldest first. Plain, not reactive. */
+  private queue: QueuedWrite[] = [];
+  private writeSeq = 0;
+
+  /** The configuration as last known to be PERSISTED server-side — from a
+   *  load, a successful save, or the post-failure reload. Null before any of
+   *  those. A consumer that must describe what a backend rebuild would read
+   *  (never the optimistic `state`) keys on this. */
+  get committedState(): AppConfig | null {
+    return this.serverState;
+  }
+  /** True while a write that sets `key` is still queued or in flight: the
+   *  optimistic `state` is then the user's latest action, not yet saved. */
+  isPending(key: keyof AppConfig): boolean {
+    // The queue changes only when this does; reading it keeps callers
+    //  reactive to it.
+    void this.pendingSaves;
+    return this.queue.some((queued) => key in queued.delta);
+  }
   private saveQueue: Promise<void> = Promise.resolve();
   /** The last config known to be persisted server-side (from load(),
    *  successful saves, or the post-failure reload). updateField payloads
@@ -96,6 +127,12 @@ class SettingsStore {
    *  `state` snapshot — so a rolled-back change can never be resurrected
    *  by a later queued save that captured it. */
   private serverState = $state.raw<AppConfig | null>(null);
+  /** Set when a save failed AND the reload that should have shown what is
+   *  saved failed too. The public state is then the last known saved
+   *  configuration plus the user's newer edits — but nothing has confirmed
+   *  it, so the warning outlives the START of a later write and ends only
+   *  with its success, or with a load. */
+  private unverified = false;
   /** get_settings resolves invalid/missing/null windows on the backend.
    *  Never use an optimistic draft to describe an irreversible purge policy. */
   get trashRetentionDays(): number {
@@ -130,11 +167,67 @@ class SettingsStore {
 
   private loadEpoch = 0;
 
+  /** Publish `next` if it differs from what is on show. */
+  private show(next: AppConfig): void {
+    if (next !== this.state) {
+      this.state = next;
+      this.notify();
+    }
+  }
+
+  /** Replace the public state after `failed` rolled the persisted world back
+   * to `reloaded`: it becomes exactly that — PLUS the writes still queued
+   * behind the failure, which are newer user actions that have not been
+   * saved yet and must not vanish with the older one. */
+  private rolledBack(reloaded: AppConfig, failed: QueuedWrite): AppConfig {
+    let next = { ...reloaded };
+    for (const queued of this.queue) {
+      if (queued.seq > failed.seq) next = { ...next, ...queued.delta };
+    }
+    return next;
+  }
+
+  /** The public state once `write` has been persisted: its own values are
+   *  now what is saved — unless a write still queued owns the same key, in
+   *  which case that newer action stays on show. */
+  private confirmed(write: QueuedWrite): AppConfig {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient local Set, not reactive state
+    const newerKeys = new Set<string>();
+    for (const queued of this.queue) {
+      if (queued.seq > write.seq) {
+        Object.keys(queued.delta).forEach((key) => newerKeys.add(key));
+      }
+    }
+    const confirmed = Object.fromEntries(
+      Object.entries(write.delta).filter(([key]) => !newerKeys.has(key)),
+    );
+    return { ...this.state, ...confirmed };
+  }
+
+  private forget(write: QueuedWrite): void {
+    this.queue = this.queue.filter((queued) => queued !== write);
+  }
+
+  /** Drain the queue in order, running one write's save. */
+  private enqueue(run: () => Promise<void>): Promise<void> {
+    const prev = this.saveQueue;
+    this.saveQueue = (async () => {
+      await prev.catch(() => {});
+      if (!this.unverified) this.saveError = null;
+      await run();
+    })();
+    return this.saveQueue;
+  }
   async load(shouldApply: () => boolean = () => true, onApplied?: () => void): Promise<boolean> {
     const epoch = ++this.loadEpoch;
     try {
       const config = await getSettings();
       if (epoch !== this.loadEpoch || !shouldApply()) return false;
+      // What is saved has just been read: any earlier uncertainty about
+      // it is over, and its warning goes with it.
+      const wasUnverified = this.unverified;
+      this.unverified = false;
+      if (wasUnverified) this.saveError = null;
       this.state = config;
       this.serverState = config;
       this.loaded = true;
@@ -161,46 +254,70 @@ class SettingsStore {
     // Snapshot the pre-change state so the queue can diff this call's
     // INTENDED changes at drain time.
     const base = this.state;
+    const delta: Partial<AppConfig> = {};
+    for (const key of Object.keys(config) as (keyof AppConfig)[]) {
+      if (config[key] !== base[key]) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (delta as any)[key] = config[key];
+      }
+    }
+    const write: QueuedWrite = { seq: ++this.writeSeq, delta };
+    this.queue.push(write);
+    this.pendingSaves += 1;
     this.state = config;
     this.notify();
-    const prev = this.saveQueue;
-    this.saveQueue = (async () => {
-      await prev.catch(() => {});
-      this.saveError = null;
+    return this.enqueue(async () => {
       // Derive the payload at DRAIN time from the last known persisted
-      // state + ONLY this call's delta (config vs. its base). Sending the
-      // call-time snapshot wholesale would resurrect sibling changes whose
-      // earlier save failed and was rolled back, or clobber updateField
-      // writes that landed while this save sat queued — the same class of
-      // bug updateField's drain-time fix addresses. Shallow comparison is
-      // sufficient: configs are treated immutably (fresh objects per edit)
-      // and all fields are primitives or strings.
-      const payload: AppConfig = { ...(this.serverState ?? this.state) };
-      for (const key of Object.keys(config) as (keyof AppConfig)[]) {
-        if (config[key] !== base[key]) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          (payload as any)[key] = config[key];
-        }
-      }
+      // state + ONLY this call's delta. Sending the call-time snapshot
+      // wholesale would resurrect sibling changes whose earlier save failed
+      // and was rolled back, or clobber updateField writes that landed while
+      // this save sat queued — the same class of bug updateField's
+      // drain-time fix addresses. Shallow comparison is sufficient: configs
+      // are treated immutably (fresh objects per edit) and all fields are
+      // primitives or strings.
+      const payload: AppConfig = { ...(this.serverState ?? this.state), ...delta };
       try {
         await saveSettings(payload);
-        this.serverState = payload;
-        this.saveError = null;
+        this.committed(write, payload);
       } catch (err) {
-        console.error('Failed to save settings:', err);
-        try {
-          const latest = await getSettings();
-          this.state = latest;
-          this.serverState = latest;
-          this.notify();
-          this.saveError = "Could not save settings. Saved values have been reloaded.";
-        } catch (_reloadErr) {
-          this.saveError = "Could not save settings and could not reload saved values. Displayed values may not be saved.";
-        }
-        throw err;
+        await this.rollbackFrom(write, err);
+      } finally {
+        this.forget(write);
+        this.pendingSaves -= 1;
       }
-    })();
-    return this.saveQueue;
+    });
+  }
+
+  /** A write failed: reload what is persisted, put the public state back in
+   * step with it (keeping newer queued edits), and rethrow. */
+  async rollbackFrom(write: QueuedWrite, err: unknown): Promise<never> {
+    console.error('Failed to save settings:', err);
+    try {
+      const latest = await getSettings();
+      this.serverState = latest;
+      this.unverified = false;
+      this.show(this.rolledBack(latest, write));
+      this.saveError = "Could not save settings. Saved values have been reloaded.";
+    } catch (_reloadErr) {
+      // Nothing now confirms what is saved — but the rejected edit is
+      // certainly not one to keep showing as saved. The public state goes
+      // back to the last known saved configuration plus the user's newer
+      // edits, and the warning says that this is unconfirmed.
+      this.unverified = true;
+      if (this.serverState) this.show(this.rolledBack(this.serverState, write));
+      this.saveError =
+        "Could not save settings and could not reload saved values. Showing the last known saved values, which may be out of date.";
+    }
+    throw err;
+  }
+
+  /** A write landed: what it saved is what is persisted, which settles any
+   * earlier uncertainty about that. */
+  private committed(write: QueuedWrite, payload: AppConfig): void {
+    this.serverState = payload;
+    this.unverified = false;
+    this.saveError = null;
+    this.show(this.confirmed(write));
   }
 
   async updateField<K extends keyof AppConfig>(
@@ -212,13 +329,13 @@ class SettingsStore {
       console.warn('Settings not loaded yet, refusing to save');
       return;
     }
+    const write: QueuedWrite = { seq: ++this.writeSeq, delta: { [key]: value } as Partial<AppConfig> };
+    this.queue.push(write);
+    this.pendingSaves += 1;
     const next = { ...this.state, [key]: value };
     this.state = next;
     this.notify();
-    const prev = this.saveQueue;
-    this.saveQueue = (async () => {
-      await prev.catch(() => {});
-      this.saveError = null;
+    return this.enqueue(async () => {
       // Derive the payload at DRAIN time from the last known persisted
       // state + ONLY this call's delta. Sending the call-time optimistic
       // snapshot instead let a queued updateField resurrect a sibling
@@ -231,23 +348,14 @@ class SettingsStore {
         } else {
           await saveSettings(payload);
         }
-        this.serverState = payload;
-        this.saveError = null;
+        this.committed(write, payload);
       } catch (err) {
-        console.error('Save failed:', err);
-        try {
-          const latest = await getSettings();
-          this.state = latest;
-          this.serverState = latest;
-          this.notify();
-          this.saveError = "Could not save settings. Saved values have been reloaded.";
-        } catch (_reloadErr) {
-          this.saveError = "Could not save settings and could not reload saved values. Displayed values may not be saved.";
-        }
-        throw err;
+        await this.rollbackFrom(write, err);
+      } finally {
+        this.forget(write);
+        this.pendingSaves -= 1;
       }
-    })();
-    return this.saveQueue;
+    });
   }
 }
 
