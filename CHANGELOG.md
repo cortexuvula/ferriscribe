@@ -9,6 +9,37 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.89.0] — 2026-12-10 — Paired remote STT discovery and engine choice
+
+A paired client no longer has to be told a host and port. When Remote STT is
+selected on a paired Office Server, the client asks the server what it can
+actually run and offers exactly that.
+
+### Added
+- `GET /v1/stt/capabilities` behind the pairing bearer; the `:8081` proxy
+  reports the engines the server really offers and routes a closed-enum choice
+  to a lazily started loopback secondary engine (60 s start deadline, 15 min
+  idle eviction).
+- `AppConfig.stt_remote_engine`, persisted and sent as a request header, with
+  dispatch bound to one frozen destination/credential/engine snapshot taken at
+  the language guard.
+- `get_remote_stt_capabilities` with a v0.88.x fallback, and a Cohere language
+  pre-check that refuses unsupported languages before the save.
+- Paired engine picker in Settings; the manual host/port form moves into a
+  collapsed disclosure.
+
+### Fixed
+- A failed capability refresh keeps the last positive ownership observation
+  instead of reading unknown ownership as a confirmed custom endpoint, so the
+  language guard no longer releases mid-flight.
+- Custom-versus-paired ownership is decided by credential identity rather than
+  a write counter, so re-saving the stored pairing bearer (including before the
+  initial key read resolves) is not mistaken for a credential change.
+- Capability publication validates freshness and identity and writes all state
+  in one synchronous turn, discarding a stale-epoch result and scheduling a
+  replacement: the chooser and Test Connection can no longer disagree with the
+  language guard.
+
 ## [0.86.3] — 2026-12-01 — Stopping sharing no longer orphans a 2 GB whisper-server
 
 ### Fixed
