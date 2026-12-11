@@ -9,6 +9,48 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.89.1] — 2026-12-11 — Trash permanent-deletion pipeline hardening
+
+Hardens permanent deletion of recordings from Trash end-to-end across Windows
+and Unix audio cleanup, SQLCipher/FTS5 PHI disposition, paired-device sync,
+close-barrier eviction, and Trash UI feedback.
+
+### Fixed
+- **Windows audio deletion:** Implemented `PinnedFile` on Windows (`windows-sys`)
+  so permanent Trash purges, retention sweeps, and boot drains delete `.wav`
+  files instead of returning `UnsupportedPlatform` and blocking forever.
+- **Audio cleanup reliability & confinement:** Excluded `pending_file_removals`
+  from `orphaned_wav_sweep` so deferred plaintext WAVs are not encrypted in
+  place before drain; kept unmounted/missing parent directories (`ParentNotFound`)
+  pending instead of falsely acking intents; allowed symlinked `storage_path`
+  parent directories on Unix while keeping `O_NOFOLLOW` on target files; added
+  audio extension and protected-directory confinement; cleaned legacy
+  `orphaned_transcripts` files; deferred transient keychain errors during
+  preflight; acquired `mutation_guard` before reading pending removals; and
+  guarded audio reads with `get_by_id_active` + `ArtifactAccess::Capture`.
+- **Database & FTS5 PHI disposition:** Enabled `PRAGMA secure_delete=ON`,
+  optimized `recordings_fts` and `chunks_fts` on purge, and ran post-commit
+  `PRAGMA wal_checkpoint(TRUNCATE)` so purged PHI tokens no longer linger in
+  live FTS5 shadow tables or carry forward into `VACUUM INTO` backups. Guarded
+  FTS5 re-inserts with `_docsize`, fixed `set_encryption_done` re-indexing of
+  trashed rows, excluded soft-deleted recordings from search, RAG vectors,
+  graph entities, and generations, and switched read-modify-write purge/sync
+  transactions to `BEGIN IMMEDIATE`.
+- **Paired sync purge propagation:** Added `purged` refs to client-to-server
+  `POST /v1/content/sync` pushes with chronological cursor tracking, made
+  `purge_ledger_refuses` fail closed, made `apply_purged_refs` atomic while
+  recording local purge ledger entries, and stripped `patient_name` on unknown
+  remote tombstones.
+- **Exit-barrier deadlock & RAM PHI eviction:** Evicted purged recordings from
+  both frontend `editLedger`/`editorFrontier`/`editProtected` and backend
+  `edit_coordinator.retry_drafts`/`pending_edit` on manual and scheduled purge.
+- **Trash UI & PHI-safe logging:** Rendered post-purge status and
+  `cleanupBlocked` warnings visibly (with unmount toast fallback), emitted
+  `recordings-retention-updated` events for background auto-purge refreshes,
+  symmetrized Trash busy guards, hardened `RecordingRetention` and
+  `loadMoreTrashed`, and eliminated raw database error strings from sweep,
+  drain, sync, and Trash logs.
+
 ## [0.89.0] — 2026-12-10 — Paired remote STT discovery and engine choice
 
 A paired client no longer has to be told a host and port. When Remote STT is
