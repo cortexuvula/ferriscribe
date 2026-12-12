@@ -9,6 +9,45 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.90.0] — 2026-12-11 — Paired remote LLM and OCR capability discovery
+
+Extends the paired Office Server discovery pattern from STT to LLM and OCR
+services so paired clients discover the server's live providers, clinical
+models, and OCR defaults automatically without manual host/port setup.
+
+### Added
+- **`GET :11436/v1/ai/capabilities` (bearer-gated):** Reports available AI
+  providers (`ollama`, `lmstudio`, `omlx`), live loopback-probed models
+  classified as clinical vs. OCR/VLM (3 s single-flight TTL cache,
+  `Policy::none()`), and the host's configured defaults (`default_ai_provider`,
+  `default_ai_model`, `default_ocr_model`, `default_translation_model`) behind
+  shared RFC 7235 pairing-bearer auth and rate limiting.
+- **Client discovery & atomic provider adoption:** Added
+  `get_remote_ai_capabilities` (with strict zero-network isolation when custom
+  or unpaired, LAN-to-Tailscale failover, and a fail-closed v0.89.x 404/405
+  fallback) and `use_paired_ai_provider` for adopting paired or late-starting
+  office-server providers without transiently dropping ownership.
+- **Frozen AI dispatch (`BoundAiProvider`):** Unified `LocalOpenAiProvider`
+  route state into bearer-redacted `AiRoute` with destination-tagged URL
+  caching and frozen dispatch snapshots wired across generation, chat,
+  translation, document OCR, and screenshot OCR, fenced by `ai_generation`.
+- **Paired AI/OCR Settings UX:** Added `AiRemoteSection`, reusable
+  `useCredentialIdentity`, and persistent `remoteAi` store with a paired
+  capability card, collapsed manual server configuration, atomic epoch-checked
+  publication, pairing-aware Test Connection, OCR default annotation/adoption,
+  and LAN-to-Tailscale endpoint health failover.
+
+### Fixed
+- `unpair_inner` now immediately evicts live paired AI providers and bearers
+  from memory on unpair.
+- `init_ai_providers` now falls back to `{provider}_api_key` in the keychain
+  for custom authenticated LLM endpoints when not pairing-owned.
+- `pair_with_server` now auto-adopts the server's configured
+  `default_ocr_model` when the client's `ocr_model` is unset or stale.
+- `ocr_documents` limits vision endpoint preflight checks to image extensions
+  so local text extraction of `.csv`, `.docx`, `.xlsx`, and text PDFs is not
+  blocked offline.
+
 ## [0.89.2] — 2026-12-11 — Light/dark theme overhaul, System mode, and WCAG AA contrast
 
 Adds System (OS-following) theme support with native Tauri window chrome sync,
