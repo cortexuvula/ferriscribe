@@ -1,5 +1,6 @@
 <script lang="ts">
   import { cohereSupportsLanguage } from '../../../types';
+  import { TRANSCRIPTION_LANGUAGES } from '../../../constants/languages';
   import { settings } from '../../../stores/settings.svelte';
 
   /** Whether the REMOTE engine that will transcribe is Cohere — an explicit
@@ -32,22 +33,11 @@
 <div class="form-group">
   <label for="lang-select" class="form-label">Transcription Language</label>
   <select id="lang-select" value={settings.state.language} onchange={handleLanguageChange}>
-    <option value="en-US">English</option>
-    <option value="es-ES">Spanish (Español)</option>
-    <option value="fr-FR">French (Français)</option>
-    <option value="de-DE">German (Deutsch)</option>
-    <option value="zh-CN">Chinese (中文)</option>
-    <option value="pt-BR">Portuguese (Português)</option>
-    <option value="ar-SA">Arabic (العربية)</option>
-    <option value="ja-JP">Japanese (日本語)</option>
-    <option value="el-GR">Greek (Ελληνικά)</option>
-    <option value="it-IT">Italian (Italiano)</option>
-    <option value="ko-KR">Korean (한국어)</option>
-    <option value="nl-NL">Dutch (Nederlands)</option>
-    <option value="pl-PL">Polish (Polski)</option>
-    <option value="vi-VN">Vietnamese (Tiếng Việt)</option>
-    <option value="hi-IN" disabled={cohere}>Hindi (हिन्दी)</option>
-    <option value="" disabled={cohere}>Auto-detect (less reliable)</option>
+    {#each TRANSCRIPTION_LANGUAGES as lang (lang.code)}
+      <option value={lang.code} disabled={cohere && !cohereSupportsLanguage(lang.code)}>
+        {lang.label}
+      </option>
+    {/each}
   </select>
   {#if languageError}
     <span class="field-error" role="alert">{languageError}</span>

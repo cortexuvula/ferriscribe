@@ -57,8 +57,8 @@
 </script>
 
 <div class="recovery-overlay">
-  <div class="recovery-dialog">
-    <h2>Encrypted database, missing access key</h2>
+  <div class="recovery-dialog" role="dialog" aria-modal="true" aria-labelledby="recovery-dialog-title">
+    <h2 id="recovery-dialog-title">Encrypted database, missing access key</h2>
     <p>
       The database is encrypted, but the access key stored in your system
       keychain is missing or inaccessible. The data cannot be decrypted
@@ -71,7 +71,7 @@
     </p>
 
     {#if errorMessage}
-      <div class="error">{errorMessage}</div>
+      <div class="error" role="alert">{errorMessage}</div>
     {/if}
 
     {#if showWipeConfirm}
@@ -113,14 +113,16 @@
     z-index: 9999;
   }
   .recovery-dialog {
-    background: var(--bg-card, #fff);
-    color: var(--text-primary, #212529);
-    border: 1px solid var(--border, #dee2e6);
-    border-radius: 8px;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
     padding: 24px;
     max-width: 540px;
     width: 90%;
-    box-shadow: var(--shadow-lg, 0 20px 50px rgba(0, 0, 0, 0.3));
+    max-height: 90vh;
+    overflow-y: auto;
+    box-shadow: var(--shadow-lg);
   }
   .reason-line {
     font-family: var(--font-mono, monospace);

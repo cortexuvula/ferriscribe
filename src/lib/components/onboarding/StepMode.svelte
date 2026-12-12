@@ -1,53 +1,164 @@
 <script lang="ts">
+  type SetupMode = 'local' | 'server' | 'host';
+
   interface Props {
-    onChoose: (mode: 'local' | 'server') => void;
-    onSkip: () => void;
+    selectedMode: SetupMode | null;
+    onSelect: (mode: SetupMode) => void;
+    onBack: () => void;
+    onSkipAll: () => void;
   }
-  const { onChoose, onSkip }: Props = $props();
+  const { selectedMode, onSelect, onBack, onSkipAll }: Props = $props();
 </script>
 
 <h2>How will this computer use FerriScribe?</h2>
 <p class="hint">You can change this later in Settings.</p>
 
 <div class="mode-cards">
-  <button class="mode-card" onclick={() => onChoose('local')}>
+  <button
+    type="button"
+    class="mode-card"
+    class:selected={selectedMode === 'local'}
+    aria-pressed={selectedMode === 'local'}
+    onclick={() => onSelect('local')}
+  >
     <span class="mode-icon" aria-hidden="true">🖥️</span>
     <div class="mode-info">
-      <strong>This machine runs its own AI</strong>
-      <span>For a single computer, or the clinic's main server. You'll set up a local AI server (Ollama, LM Studio, or oMLX) here.</span>
+      <strong>This computer only</strong>
+      <span>
+        Run local AI (Ollama, LM Studio, or oMLX) and on-device transcription directly on this
+        computer.
+      </span>
     </div>
   </button>
 
-  <button class="mode-card" onclick={() => onChoose('server')}>
+  <button
+    type="button"
+    class="mode-card"
+    class:selected={selectedMode === 'server'}
+    aria-pressed={selectedMode === 'server'}
+    onclick={() => onSelect('server')}
+  >
     <span class="mode-icon" aria-hidden="true">🔌</span>
     <div class="mode-info">
-      <strong>Connect to an office server</strong>
-      <span>For a laptop that offloads transcription and AI to another machine on the network.</span>
+      <strong>Connect to clinic's Office Server</strong>
+      <span>
+        Pair this workstation with another computer running FerriScribe to share transcription,
+        AI models, and clinic sync over your local network or Tailscale.
+      </span>
+    </div>
+  </button>
+
+  <button
+    type="button"
+    class="mode-card"
+    class:selected={selectedMode === 'host'}
+    aria-pressed={selectedMode === 'host'}
+    onclick={() => onSelect('host')}
+  >
+    <span class="mode-icon" aria-hidden="true">🏥</span>
+    <div class="mode-info">
+      <strong>Set up this computer as the clinic's Office Server</strong>
+      <span>
+        Host AI and transcription on this computer and securely share them with other clinic
+        workstations.
+      </span>
     </div>
   </button>
 </div>
 
-<button class="btn-skip" onclick={onSkip}>Skip setup for now</button>
+<div class="actions">
+  <button type="button" class="btn-secondary" onclick={onBack}>← Back</button>
+  <button type="button" class="btn-skip" onclick={onSkipAll}>Skip remaining setup</button>
+</div>
 
 <style>
-  h2 { font-size: 18px; font-weight: 600; margin: 0 0 4px; color: var(--text-primary); }
-  .hint { font-size: 13px; color: var(--text-secondary); margin: 0 0 16px; }
-  .mode-cards { display: flex; flex-direction: column; gap: 12px; }
-  .mode-card {
-    display: flex; align-items: flex-start; gap: 14px; text-align: left;
-    padding: 16px; background-color: var(--bg-primary, #1a1a1a);
-    border: 1px solid var(--border, #333); border-radius: var(--radius-md, 8px);
-    cursor: pointer; transition: border-color 0.15s ease, background-color 0.15s ease;
+  h2 {
+    font-size: 18px;
+    font-weight: 600;
+    margin: 0 0 4px;
+    color: var(--text-primary);
   }
-  .mode-card:hover { border-color: var(--accent, #3b82f6); background-color: var(--bg-hover, #2a2a2a); }
-  .mode-icon { font-size: 26px; line-height: 1; flex-shrink: 0; }
-  .mode-info { display: flex; flex-direction: column; gap: 3px; }
-  .mode-info strong { font-size: 14px; color: var(--text-primary); }
-  .mode-info span { font-size: 12px; color: var(--text-secondary); line-height: 1.4; }
+  .hint {
+    font-size: 13px;
+    color: var(--text-secondary);
+    margin: 0 0 16px;
+  }
+  .mode-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .mode-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+    text-align: left;
+    padding: 14px 16px;
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+  .mode-card:hover {
+    border-color: var(--accent);
+    background-color: var(--bg-hover);
+  }
+  .mode-card.selected {
+    border-color: var(--accent);
+    background-color: var(--accent-light);
+  }
+  .mode-icon {
+    font-size: 24px;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+  .mode-info {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .mode-info strong {
+    font-size: 14px;
+    color: var(--text-primary);
+  }
+  .mode-info span {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+  .actions {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-top: 18px;
+    flex-wrap: wrap;
+  }
+  .btn-secondary {
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+    background-color: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+  .btn-secondary:hover {
+    border-color: var(--accent);
+    background-color: var(--bg-hover);
+  }
   .btn-skip {
-    margin-top: 16px; align-self: center; padding: 6px 14px; font-size: 12px;
-    color: var(--text-secondary); background: none; border: none; cursor: pointer;
+    padding: 6px 12px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: none;
+    border: none;
+    cursor: pointer;
     text-decoration: underline;
   }
-  .btn-skip:hover { color: var(--text-primary); }
+  .btn-skip:hover {
+    color: var(--text-primary);
+  }
 </style>

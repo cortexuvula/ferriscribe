@@ -826,7 +826,12 @@ pub async fn backup_install_schedule(
             let mut config = SettingsRepo::load_config(&conn)?;
             config.migrate();
             let merged = merge_destination(&mut config, url, token, dest_path)?;
-            SettingsRepo::save_config(&conn, &config)?;
+            let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+            SettingsRepo::save_config(&tx, &config)?;
+            if !config.onboarding_completed {
+                SettingsRepo::set(&tx, "onboarding_started", "1")?;
+            }
+            tx.commit().map_err(medical_db::DbError::from)?;
             Ok(merged)
         })
         .await
@@ -1319,7 +1324,12 @@ pub async fn backup_configure_agent(
         config.backup_source_qualification = Some(expect.clone());
         // ONE transaction: destination + expectations save or fail
         // together; a failed save leaves the old config intact.
-        SettingsRepo::save_config(&conn, &config)?;
+        let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+        SettingsRepo::save_config(&tx, &config)?;
+        if !config.onboarding_completed {
+            SettingsRepo::set(&tx, "onboarding_started", "1")?;
+        }
+        tx.commit().map_err(medical_db::DbError::from)?;
         Ok(ConfigureAgentResultDto {
             configured: true,
             target_id: expect.target_id.clone(),
@@ -1328,6 +1338,63 @@ pub async fn backup_configure_agent(
     })
     .await
     .map_err(|e| AppError::Config(format!("configure task: {e}")))?
+}
+
+/// Persist a folder backup destination (`backup_dest_path`) to SQLite on all
+/// platforms (Windows, Linux, and macOS) without requiring a macOS `launchd`
+/// schedule install. Validates the destination with `validate_user_path` +
+/// directory existence + a write-permission probe, clears any stale remote
+/// agent credentials/expectations via `merge_destination`, and returns the
+/// committed `AppConfig` so the frontend store stays synchronized.
+#[tauri::command]
+pub async fn backup_configure_folder(
+    state: tauri::State<'_, AppState>,
+    dest_path: String,
+) -> AppResult<medical_core::types::settings::AppConfig> {
+    backup_configure_folder_inner(&state.db, &dest_path).await
+}
+
+/// Testable core of [`backup_configure_folder`].
+pub(crate) async fn backup_configure_folder_inner(
+    db: &std::sync::Arc<medical_db::Database>,
+    dest_path: &str,
+) -> AppResult<medical_core::types::settings::AppConfig> {
+    let trimmed = dest_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "the backup folder cannot be blank".into(),
+        ));
+    }
+    let expanded = expand_tilde(trimmed);
+    let expanded_str = expanded.to_string_lossy().into_owned();
+    let db = std::sync::Arc::clone(db);
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+    tokio::task::spawn_blocking(
+        move || -> AppResult<medical_core::types::settings::AppConfig> {
+            let _mutation = mutation;
+            let canonical = crate::commands::validate_writable_directory(&expanded_str, "backup")?;
+            let canonical_str = canonical.to_string_lossy().into_owned();
+
+            let conn = db.conn()?;
+            let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+            let mut config = SettingsRepo::load_config(&tx)?;
+            config.migrate();
+            let merged = merge_destination(&mut config, None, None, Some(canonical_str))?;
+            let EffectiveDestination::Folder { .. } = merged else {
+                return Err(AppError::InvalidInput(
+                    "expected a folder destination after merge".into(),
+                ));
+            };
+            SettingsRepo::save_config(&tx, &config)?;
+            if !config.onboarding_completed {
+                SettingsRepo::set(&tx, "onboarding_started", "1")?;
+            }
+            tx.commit().map_err(medical_db::DbError::from)?;
+            Ok(config)
+        },
+    )
+    .await
+    .map_err(|e| AppError::Config(format!("configure folder task: {e}")))?
 }
 
 #[cfg(test)]
@@ -2721,5 +2788,87 @@ mod tests {
             assert_eq!(s2.captured, 3, "post-journey rows all captured");
             assert!(s2.device_qualifies());
         }
+    }
+
+    #[tokio::test]
+    async fn backup_configure_folder_validates_persists_clears_agent_and_stamps_onboarding() {
+        use medical_core::types::settings::{BackupSourceQualification, SecretString};
+
+        let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
+        {
+            let conn = db.conn().unwrap();
+            let mut initial = AppConfig::default();
+            initial.onboarding_completed = false;
+            initial.backup_target_url = Some("https://old-agent.local:8443".into());
+            initial.backup_append_token = Some(SecretString("old-token".into()));
+            initial.backup_source_qualification = Some(BackupSourceQualification {
+                version: 1,
+                target_url: "https://old-agent.local:8443".into(),
+                target_id: "t1".into(),
+                recovery_domain: "b".repeat(64),
+                key_epoch: 1,
+                verifier_epoch: 1,
+                scope: "DEVICE".into(),
+                trust_root_pem: None,
+            });
+            SettingsRepo::save_config(&conn, &initial).unwrap();
+        }
+
+        // Blank, relative, system, and missing paths are all rejected.
+        assert!(backup_configure_folder_inner(&db, "   ").await.is_err());
+        assert!(
+            backup_configure_folder_inner(&db, "relative/dir")
+                .await
+                .is_err()
+        );
+        assert!(backup_configure_folder_inner(&db, "/etc").await.is_err());
+
+        #[cfg(unix)]
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let base = tempfile::tempdir().unwrap();
+
+        let missing = base.path().join("missing-folder");
+        assert!(
+            backup_configure_folder_inner(&db, &missing.to_string_lossy())
+                .await
+                .is_err()
+        );
+
+        let folder = base.path().join("clinic-backups");
+        std::fs::create_dir_all(&folder).unwrap();
+        let committed = backup_configure_folder_inner(&db, &folder.to_string_lossy())
+            .await
+            .expect("valid writable folder must succeed on all platforms");
+
+        let expected = folder
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            committed.backup_dest_path.as_deref(),
+            Some(expected.as_str())
+        );
+        assert!(committed.backup_target_url.is_none());
+        assert!(committed.backup_append_token.is_none());
+        assert!(committed.backup_source_qualification.is_none());
+
+        // Verify persisted in SQLite AND onboarding_started stamped.
+        let conn = db.conn().unwrap();
+        let persisted = SettingsRepo::load_config(&conn).unwrap();
+        assert_eq!(
+            persisted.backup_dest_path.as_deref(),
+            Some(expected.as_str())
+        );
+        assert!(persisted.backup_target_url.is_none());
+        assert!(persisted.backup_append_token.is_none());
+        assert!(persisted.backup_source_qualification.is_none());
+        assert_eq!(
+            SettingsRepo::get(&conn, "onboarding_started")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
     }
 }

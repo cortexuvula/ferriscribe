@@ -3,56 +3,75 @@
    * One-time Terms of Service acceptance gate.
    *
    * Rendered by App.svelte in place of the app shell whenever
-   * `settings.state.tos_accepted_at` is null (new users see it before
+   * `settings.committedState?.tos_accepted_at` is null (new users see it before
    * onboarding; existing users see it exactly once after the update that
    * introduces the field). Deliberately NOT closable — the Terms state
    * "if you do not accept, do not use the software", so the only exits are
    * Accept or quitting the application.
    */
+  import { exit } from '@tauri-apps/plugin-process';
   import { settings } from '../stores/settings.svelte';
   import { TERMS_OF_SERVICE_TEXT } from '../terms';
 
   let accepting = $state(false);
+  let quitting = $state(false);
   let error = $state<string | null>(null);
 
   async function accept() {
-    if (accepting) return;
+    if (accepting || quitting) return;
     accepting = true;
     error = null;
     try {
       await settings.updateField('tos_accepted_at', new Date().toISOString());
-      // No navigation needed: the store update flips the App.svelte gate
-      // reactively and this component unmounts.
+      // No navigation needed: the committed store update flips the App.svelte
+      // gate reactively and this component unmounts.
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
       accepting = false;
     }
   }
+
+  async function quitApp() {
+    if (accepting || quitting) return;
+    quitting = true;
+    try {
+      await exit(0);
+    } catch {
+      window.close();
+    } finally {
+      quitting = false;
+    }
+  }
 </script>
 
-<div class="tos-gate" role="dialog" aria-modal="true" aria-label="Terms of Service">
+<div class="tos-gate" role="dialog" aria-modal="true" aria-labelledby="tos-gate-title">
   <div class="tos-panel">
-    <h1>FerriScribe — Terms of Service</h1>
+    <h1 id="tos-gate-title">FerriScribe — Terms of Service</h1>
     <p class="tos-intro">
       Your use of FerriScribe means you accept these Terms. Please read them
       before continuing — they cover your obligations as the treating
       physician, patient consent, privacy, and the limits of the project's
       liability.
     </p>
-    <div class="tos-scroll">
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="tos-scroll" tabindex="0" role="region" aria-label="Terms of Service text">
       <pre>{TERMS_OF_SERVICE_TEXT}</pre>
     </div>
     {#if error}
       <p class="tos-error" role="alert">Could not save your acceptance: {error} — try again.</p>
     {/if}
     <div class="tos-actions">
-      <button class="accept" onclick={accept} disabled={accepting}>
-        {accepting ? 'Saving…' : 'I have read and accept the Terms of Service'}
-      </button>
+      <div class="tos-buttons">
+        <button type="button" class="accept" onclick={accept} disabled={accepting || quitting}>
+          {accepting ? 'Saving…' : 'I have read and accept the Terms of Service'}
+        </button>
+        <button type="button" class="quit" onclick={quitApp} disabled={accepting || quitting}>
+          Quit FerriScribe
+        </button>
+      </div>
       <span class="decline-hint">
-        If you do not accept, close FerriScribe (⌘Q) — the software cannot be
-        used without acceptance.
+        If you do not accept, quit FerriScribe — the software cannot be used without acceptance.
       </span>
     </div>
   </div>
@@ -62,7 +81,7 @@
   .tos-gate {
     position: fixed;
     inset: 0;
-    background-color: var(--bg-primary, #111);
+    background-color: var(--bg-secondary);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -76,9 +95,11 @@
     width: 100%;
     height: 100%;
     max-height: 92vh;
-    background-color: var(--bg-secondary, #1c1c1e);
-    border: 1px solid var(--border, #333);
-    border-radius: var(--radius-md, 8px);
+    overflow-y: auto;
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-lg);
     padding: 24px 28px;
     gap: 14px;
   }
@@ -86,6 +107,7 @@
     margin: 0;
     font-size: 20px;
     font-weight: 700;
+    color: var(--text-primary);
   }
   .tos-intro {
     margin: 0;
@@ -95,11 +117,16 @@
   }
   .tos-scroll {
     flex: 1;
+    min-height: 140px;
     overflow-y: auto;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background-color: var(--bg-primary);
     padding: 16px;
+  }
+  .tos-scroll:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
   }
   .tos-scroll pre {
     margin: 0;
@@ -124,6 +151,12 @@
     gap: 8px;
     align-items: flex-start;
   }
+  .tos-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
   .accept {
     padding: 10px 18px;
     font-size: 13px;
@@ -136,6 +169,21 @@
   }
   .accept:hover:not(:disabled) { background-color: var(--accent-solid-hover); }
   .accept:disabled { opacity: 0.6; cursor: not-allowed; }
+  .quit {
+    padding: 10px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+    background-color: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+  .quit:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: var(--accent);
+  }
+  .quit:disabled { opacity: 0.6; cursor: not-allowed; }
   .decline-hint {
     font-size: 11px;
     color: var(--text-secondary);

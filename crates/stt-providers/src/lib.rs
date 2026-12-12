@@ -66,6 +66,9 @@ pub enum SttError {
     /// The requested model file does not exist on disk.
     #[error("Model not found: {0}")]
     ModelNotFound(String),
+    /// A model download was cancelled by the caller.
+    #[error("Model download cancelled")]
+    Cancelled,
 }
 
 /// Convenience result type for [`SttError`].

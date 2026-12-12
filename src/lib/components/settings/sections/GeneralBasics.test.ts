@@ -4,7 +4,12 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import GeneralBasics from './GeneralBasics.svelte';
 import { settings } from '../../../stores/settings.svelte';
 import { theme } from '../../../stores/theme.svelte';
+import { confirmDialog } from '../../../stores/confirm.svelte';
 import { getSettings, saveSettings } from '../../../api/settings';
+
+vi.mock('../../../stores/confirm.svelte', () => ({
+  confirmDialog: vi.fn(),
+}));
 
 vi.mock('../../../api/settings', async (original) => ({
   ...await original<typeof import('../../../api/settings')>(),
@@ -91,5 +96,47 @@ describe('GeneralBasics theme segmented radiogroup', () => {
 
     await waitFor(() => expect(theme.preference).toBe('light'));
     expect(screen.getByRole('radio', { name: /Light/ }).getAttribute('aria-checked')).toBe('true');
+  });
+});
+
+describe('GeneralBasics setup wizard relaunch', () => {
+  it('does not reset onboarding_completed when the confirmation dialog is cancelled', async () => {
+    vi.mocked(getSettings).mockResolvedValue({ ...initial, onboarding_completed: true });
+    await settings.load();
+    vi.mocked(confirmDialog).mockResolvedValueOnce(false);
+
+    render(GeneralBasics);
+    await fireEvent.click(screen.getByRole('button', { name: /Run setup wizard again/i }));
+
+    await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1));
+    expect(saveSettings).not.toHaveBeenCalled();
+    expect(settings.state.onboarding_completed).toBe(true);
+  });
+
+  it('persists onboarding_completed = false when confirmed', async () => {
+    vi.mocked(getSettings).mockResolvedValue({ ...initial, onboarding_completed: true });
+    await settings.load();
+    vi.mocked(confirmDialog).mockResolvedValueOnce(true);
+
+    render(GeneralBasics);
+    await fireEvent.click(screen.getByRole('button', { name: /Run setup wizard again/i }));
+
+    await waitFor(() => expect(saveSettings).toHaveBeenCalledTimes(1));
+    expect(saveSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ onboarding_completed: false }),
+    );
+  });
+
+  it('shows an inline alert if resetting onboarding_completed fails', async () => {
+    vi.mocked(getSettings).mockResolvedValue({ ...initial, onboarding_completed: true });
+    await settings.load();
+    vi.mocked(confirmDialog).mockResolvedValueOnce(true);
+    vi.mocked(saveSettings).mockRejectedValueOnce(new Error('db readonly'));
+
+    render(GeneralBasics);
+    await fireEvent.click(screen.getByRole('button', { name: /Run setup wizard again/i }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('db readonly');
   });
 });

@@ -354,58 +354,13 @@ pub fn run() {
         let startup_theme = initial_config.as_ref().map(|c| c.theme).unwrap_or_default();
         crate::commands::settings::apply_window_theme(app.handle(), startup_theme);
 
-        // Auto-resume office-server mode if the user enabled it in a previous
-        // session. Failures are logged and never block app startup.
-        if let Some(cfg) = crate::state::load_server_config() {
-            tracing::info!("auto-resuming office-server mode from saved config");
-            let app_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let state = app_handle.state::<crate::state::AppState>();
-                if let Err(e) = crate::commands::sharing::start_sharing_inner(
-                    &state,
-                    cfg.friendly_name,
-                    app_handle.clone(),
-                )
-                .await
-                {
-                    tracing::warn!(error = %e, "auto-resume sharing failed");
-                }
-            });
-        }
-
-        // Content sync: initial pull on startup if enabled. The 3s delay
-        // lets the window finish rendering before the network round-trip;
-        // failures are logged inside `run_initial_sync` and never block
-        // boot — the app stays usable offline.
-        if initial_config
-            .as_ref()
-            .map(|c| c.sync_content)
-            .unwrap_or(false)
-        {
-            let app_handle = app.handle().clone();
-            let db = app.state::<crate::state::AppState>().db.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                tracing::info!("starting initial content sync");
-                let _ = crate::commands::content_sync::run_initial_sync(app_handle, db).await;
-            });
-        }
-
-        // Periodic retention + tombstone sweeper (5 min post-boot, then
-        // daily). Spawned here rather than in `AppState::initialize` so it
-        // carries the live `AppHandle` (to emit `recordings-retention-updated`),
-        // `EditCoordinator` + `pending_edit` (to evict purged drafts/edits),
-        // and `http_client` (to push purged refs to a paired server).
-        {
-            let state = app.state::<crate::state::AppState>();
-            crate::sweeps::spawn_retention_sweeper(
-                Arc::clone(&state.db),
-                state.data_dir.clone(),
-                Some(app.handle().clone()),
-                Some(Arc::clone(&state.edit_coordinator)),
-                Some(Arc::clone(&state.pending_edit)),
-                Some(Arc::clone(&state.http_client)),
-            );
+        // Start background subsystems (office-server auto-resume, initial
+        // content sync, periodic retention/tombstone sweeper) ONLY once the
+        // clinician has accepted the Terms of Service and completed first-run
+        // onboarding. If not yet consented, `save_settings` triggers this
+        // one-shot launcher as soon as both gates become true in-session.
+        if let Ok(config) = &initial_config {
+            crate::commands::settings::start_post_consent_subsystems_once(app.handle(), config);
         }
 
         // Coordinated window-CLOSE (2026-10-14 close-while-recording
@@ -460,15 +415,22 @@ pub fn run() {
             let _ = window.show();
         }
 
-        // Register the screenshot-OCR global hotkey (if enabled). Must
-        // run after ALL plugins initialize (the global-shortcut plugin
-        // registers in the plugin chain below while this setup hook runs
-        // after every plugin is ready). Failures degrade to a log line —
-        // under Wayland registration is impossible by design (X11-only
-        // plugin), and the in-app trigger still works everywhere.
+        // Register the screenshot-OCR global hotkey once ToS is accepted and
+        // onboarding is complete (when enabled). Must run after ALL plugins
+        // initialize (the global-shortcut plugin registers in the plugin chain
+        // below while this setup hook runs after every plugin is ready).
+        // Failures degrade to a log line — under Wayland registration is
+        // impossible by design (X11-only plugin), and the in-app trigger still
+        // works everywhere.
         match &initial_config {
             Ok(config) => {
-                crate::commands::screenshot_ocr::sync_hotkey_registration(app.handle(), config)
+                if crate::commands::screenshot_ocr::should_register_hotkey(config) {
+                    crate::commands::screenshot_ocr::sync_hotkey_registration(app.handle(), config);
+                } else {
+                    tracing::debug!(
+                        "deferring screenshot OCR hotkey registration until ToS and onboarding complete"
+                    );
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %e, "could not load config for hotkey registration")
@@ -780,6 +742,7 @@ pub fn run() {
             commands::backup::backup_test_destination,
             commands::backup::backup_test_agent,
             commands::backup::backup_configure_agent,
+            commands::backup::backup_configure_folder,
             commands::providers::reinit_providers,
             commands::providers::test_lmstudio_connection,
             commands::providers::test_stt_remote_connection,
@@ -832,6 +795,7 @@ pub fn run() {
             commands::models::list_cohere_models,
             commands::models::list_pyannote_models,
             commands::models::download_model,
+            commands::models::cancel_model_download,
             commands::models::delete_model,
             commands::ocr::ocr_documents,
             commands::screenshot_ocr::capture_region_ocr,

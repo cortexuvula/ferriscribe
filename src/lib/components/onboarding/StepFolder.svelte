@@ -3,77 +3,177 @@
   import { settings } from '../../stores/settings.svelte';
 
   interface Props {
-    onDone: () => void;
+    isLastStep?: boolean;
+    onNext?: () => void;
+    onFinish?: () => Promise<void>;
+    onBack: () => void;
     finishing?: boolean;
     finishError?: string | null;
   }
-  const { onDone, finishing = false, finishError = null }: Props = $props();
+  const {
+    isLastStep = false,
+    onNext,
+    onFinish,
+    onBack,
+    finishing = false,
+    finishError = null,
+  }: Props = $props();
 
   let storagePath = $state(settings.state.storage_path);
+  let saving = $state(false);
+  let localError = $state<string | null>(null);
 
+  const busy = $derived(saving || finishing);
   const display = $derived(storagePath || 'Default (application data)');
+  const activeError = $derived(localError || finishError);
 
   async function browse() {
-    const selected = await open({ directory: true });
-    if (typeof selected === 'string') {
-      storagePath = selected;
+    if (busy) return;
+    localError = null;
+    try {
+      const selected = await open({ directory: true });
+      if (typeof selected === 'string') {
+        storagePath = selected;
+      }
+    } catch (e) {
+      localError = `Could not open folder picker: ${e instanceof Error ? e.message : String(e)}`;
     }
   }
 
-  async function resetToDefault() {
+  function resetToDefault() {
+    if (busy) return;
+    localError = null;
     storagePath = null;
   }
 
-  async function done() {
-    await settings.updateField('storage_path', storagePath);
-    await onDone();
+  async function submit() {
+    if (busy) return;
+    saving = true;
+    localError = null;
+    try {
+      if (storagePath !== settings.state.storage_path) {
+        await settings.updateField('storage_path', storagePath);
+      }
+      if (isLastStep) {
+        await onFinish?.();
+      } else {
+        onNext?.();
+      }
+    } catch (e) {
+      localError = e instanceof Error ? e.message : String(e);
+    } finally {
+      saving = false;
+    }
   }
 </script>
 
-<h2>Where should recordings be saved?</h2>
-<p class="hint">Audio files, transcripts, and notes are stored here. You can use the default location or choose a folder (e.g. a synced or external drive).</p>
+<h2>Where should audio recordings be saved?</h2>
+<p class="hint">
+  This folder stores <strong>encrypted audio recordings only</strong>. Transcripts,
+  SOAP notes, and clinical documents stay in FerriScribe's encrypted local database
+  inside application data (configured separately under Backup).
+</p>
 
 <div class="folder-row">
   <code class="folder-path">{display}</code>
   <div class="folder-actions">
-    <button class="btn-secondary" onclick={browse}>Choose folder…</button>
+    <button type="button" class="btn-secondary" onclick={browse} disabled={busy}>
+      Choose folder…
+    </button>
     {#if storagePath}
-      <button class="btn-secondary" onclick={resetToDefault}>Reset to default</button>
+      <button type="button" class="btn-secondary" onclick={resetToDefault} disabled={busy}>
+        Reset to default
+      </button>
     {/if}
   </div>
 </div>
 
-{#if finishError}
-  <p class="finish-error">{finishError}</p>
+{#if activeError}
+  <p class="finish-error" role="alert">{activeError}</p>
 {/if}
-<button class="btn-done" onclick={done} disabled={finishing}>
-  {finishing ? 'Finishing…' : 'Done — start using FerriScribe'}
-</button>
+
+<div class="actions">
+  <button type="button" class="btn-back" onclick={onBack} disabled={busy}>← Back</button>
+  <button type="button" class="btn-primary" onclick={submit} disabled={busy}>
+    {#if isLastStep}
+      {busy ? 'Finishing…' : 'Done — start using FerriScribe'}
+    {:else}
+      {busy ? 'Saving…' : 'Next →'}
+    {/if}
+  </button>
+</div>
 
 <style>
   h2 { font-size: 18px; font-weight: 600; margin: 0 0 4px; color: var(--text-primary); }
   .hint { font-size: 13px; color: var(--text-secondary); margin: 0 0 16px; line-height: 1.5; }
-  .folder-row { display: flex; flex-direction: column; gap: 10px; margin-bottom: 20px; }
+  .hint strong { color: var(--text-primary); }
+  .folder-row { display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }
   .folder-path {
-    font-size: 12px; font-family: ui-monospace, monospace; padding: 8px 10px;
-    background-color: var(--bg-primary, #1a1a1a); border: 1px solid var(--border, #333);
-    border-radius: var(--radius-sm, 4px); color: var(--text-secondary);
+    font-size: 12px;
+    font-family: var(--font-mono);
+    padding: 9px 11px;
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
     word-break: break-all;
   }
-  .folder-actions { display: flex; gap: 8px; }
+  .folder-actions { display: flex; flex-wrap: wrap; gap: 8px; }
   .btn-secondary {
-    padding: 6px 14px; font-size: 12px; font-weight: 500; color: var(--text-primary);
-    background-color: transparent; border: 1px solid var(--border, #333);
-    border-radius: var(--radius-sm, 4px); cursor: pointer;
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+    background-color: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
   }
-  .btn-secondary:hover { border-color: var(--accent, #3b82f6); }
-  .btn-done {
-    width: 100%; padding: 12px; font-size: 14px; font-weight: 600; color: var(--text-inverse);
-    background-color: var(--accent-solid); border: none;
-    border-radius: var(--radius-md, 8px); cursor: pointer;
+  .btn-secondary:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: var(--accent);
+  }
+  .finish-error {
+    font-size: 12px;
+    color: var(--danger-text);
+    background-color: var(--danger-bg);
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    margin: 0 0 12px;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-top: 16px;
+  }
+  .btn-back {
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+    background-color: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+  .btn-back:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: var(--accent);
+  }
+  .btn-primary {
+    padding: 10px 20px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-inverse);
+    background-color: var(--accent-solid);
+    border: none;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
     transition: background-color 0.15s ease;
   }
-  .btn-done:hover:not(:disabled) { background-color: var(--accent-solid-hover); }
-  .btn-done:disabled { opacity: 0.6; cursor: not-allowed; }
-  .finish-error { font-size: 12px; color: var(--danger-text); margin: 0 0 8px; }
+  .btn-primary:hover:not(:disabled) { background-color: var(--accent-solid-hover); }
+  .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
 </style>

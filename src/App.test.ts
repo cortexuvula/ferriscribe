@@ -1,0 +1,335 @@
+// @vitest-environment jsdom
+import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte';
+import { onDestroy } from 'svelte';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const mockInvoke = vi.fn();
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+const mockListen = vi.fn();
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (...args: unknown[]) => mockListen(...args),
+}));
+
+const mockOnOpenUrl = vi.fn();
+vi.mock('@tauri-apps/plugin-deep-link', () => ({
+  onOpenUrl: (...args: unknown[]) => mockOnOpenUrl(...args),
+}));
+
+vi.mock('@tauri-apps/plugin-process', () => ({
+  exit: vi.fn(async () => {}),
+}));
+
+const mockGetSettings = vi.fn();
+const mockSaveSettings = vi.fn();
+const mockSetOnboardingStarted = vi.fn();
+vi.mock('./lib/api/settings', async (original) => ({
+  ...(await original<typeof import('./lib/api/settings')>()),
+  getSettings: (...args: unknown[]) => mockGetSettings(...args),
+  saveSettings: (...args: unknown[]) => mockSaveSettings(...args),
+  setOnboardingStarted: (...args: unknown[]) => mockSetOnboardingStarted(...args),
+}));
+
+const mockStartAutoCheck = vi.fn();
+const mockStopAutoCheck = vi.fn();
+vi.mock('./lib/stores/updater.svelte', () => ({
+  updater: {
+    startAutoCheck: (...args: unknown[]) => mockStartAutoCheck(...args),
+    stopAutoCheck: (...args: unknown[]) => mockStopAutoCheck(...args),
+  },
+}));
+
+const mockStartBackgroundSync = vi.fn();
+vi.mock('./lib/stores/recordings.svelte', () => ({
+  recordings: {
+    selectedRecording: null,
+    lastSyncedAt: null,
+    syncNow: vi.fn(),
+    handleRemoteUpdate: vi.fn(),
+    handleRetentionUpdated: vi.fn(),
+  },
+  selectRecording: vi.fn(),
+  startBackgroundSync: (...args: unknown[]) => mockStartBackgroundSync(...args),
+}));
+
+const mockEditStart = vi.fn(async () => {});
+const mockEditStop = vi.fn();
+vi.mock('./lib/stores/editParticipant', () => ({
+  editParticipant: {
+    subscribe: (cb: (v: { ready: boolean; message: string | null }) => void) => {
+      cb({ ready: true, message: null });
+      return () => {};
+    },
+    start: () => mockEditStart(),
+    stop: () => mockEditStop(),
+  },
+}));
+
+const mockPipelineInit = vi.fn(async () => {});
+const mockPipelineDestroy = vi.fn();
+vi.mock('./lib/stores/pipeline.svelte', () => ({
+  pipeline: {
+    init: () => mockPipelineInit(),
+    destroy: () => mockPipelineDestroy(),
+  },
+}));
+
+const mockAudioRehydrate = vi.fn(async () => {});
+const mockAudioDestroy = vi.fn();
+vi.mock('./lib/stores/audio.svelte', () => ({
+  audio: {
+    rehydrate: () => mockAudioRehydrate(),
+    destroy: () => mockAudioDestroy(),
+  },
+}));
+
+const mockIcd9Load = vi.fn();
+const mockIcd9LoadDesc = vi.fn();
+vi.mock('./lib/stores/icd9.svelte', () => ({
+  icd9: {
+    load: (...args: unknown[]) => mockIcd9Load(...args),
+    loadDescriptions: (...args: unknown[]) => mockIcd9LoadDesc(...args),
+  },
+}));
+
+const mockCaptureRegionOcr = vi.fn(async () => ({ status: 'cancelled', chars: 0 }));
+vi.mock('./lib/api/screenshotOcr', () => ({
+  captureRegionOcr: () => mockCaptureRegionOcr(),
+  toastOcrFailure: vi.fn(),
+  toastOcrOutcome: vi.fn(),
+}));
+
+const mockSubscribeContentSync = vi.fn(async () => {});
+vi.mock('./lib/api/contentSync', () => ({
+  subscribeContentSync: () => mockSubscribeContentSync(),
+}));
+
+const mockSubscribeUserDictionary = vi.fn(async () => {});
+vi.mock('./lib/api/userDictionary', () => ({
+  subscribeUserDictionary: () => mockSubscribeUserDictionary(),
+}));
+
+vi.mock('./lib/components/rich_editor/spellcheck/spellchecker', () => ({
+  getSpellchecker: () => ({
+    setMedicalEnabled: vi.fn(),
+    reloadUserWords: vi.fn(async () => {}),
+  }),
+}));
+
+vi.mock('./lib/components/rich_editor/spellcheck/spellcheck_extension', () => ({
+  requestSpellcheckRescan: vi.fn(),
+}));
+
+function makeStub(testId: string, label = testId) {
+  return function Stub(anchor: Node) {
+    const el = document.createElement('div');
+    el.dataset.testid = testId;
+    el.textContent = label;
+    anchor.parentNode?.insertBefore(el, anchor);
+    onDestroy(() => el.remove());
+  };
+}
+
+vi.mock('./lib/components/Sidebar.svelte', () => ({ default: makeStub('sidebar') }));
+vi.mock('./lib/components/StatusBar.svelte', () => ({ default: makeStub('statusbar') }));
+vi.mock('./lib/components/UpdateBanner.svelte', () => ({ default: makeStub('update-banner') }));
+vi.mock('./lib/components/StatusBadge.svelte', () => ({ default: makeStub('status-badge') }));
+vi.mock('./lib/dialogs/SettingsDialog.svelte', () => ({ default: makeStub('settings-dialog') }));
+vi.mock('./lib/components/EndpointOfflineDialog.svelte', () => ({ default: makeStub('offline-dialog') }));
+vi.mock('./lib/components/RsvpReader.svelte', () => ({ default: makeStub('rsvp-reader') }));
+vi.mock('./lib/components/RsvpSectionPicker.svelte', () => ({ default: makeStub('rsvp-picker') }));
+vi.mock('./lib/pages/RecordTab.svelte', () => ({ default: makeStub('record-tab') }));
+vi.mock('./lib/pages/RecordingsTab.svelte', () => ({ default: makeStub('recordings-tab') }));
+vi.mock('./lib/pages/GenerateTab.svelte', () => ({ default: makeStub('generate-tab') }));
+vi.mock('./lib/pages/LetterWriterTab.svelte', () => ({ default: makeStub('letter-tab') }));
+vi.mock('./lib/pages/ChatTab.svelte', () => ({ default: makeStub('chat-tab') }));
+vi.mock('./lib/pages/TranslateTab.svelte', () => ({ default: makeStub('translate-tab') }));
+vi.mock('./lib/pages/EditorTab.svelte', () => ({ default: makeStub('editor-tab') }));
+vi.mock('./lib/components/ToastContainer.svelte', () => ({ default: makeStub('toast-container') }));
+vi.mock('./lib/components/ConfirmHost.svelte', () => ({ default: makeStub('confirm-host') }));
+vi.mock('./lib/components/OnboardingWizard.svelte', () => ({
+  default: makeStub('onboarding-wizard', 'Onboarding Wizard'),
+}));
+
+import App from './App.svelte';
+import { settings } from './lib/stores/settings.svelte';
+
+const baseConfig = JSON.parse(JSON.stringify(settings.state));
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  settings.loaded = false;
+  settings.loadError = false;
+  mockInvoke.mockImplementation(async (cmd: string) => {
+    if (cmd === 'get_database_recovery_state') return null;
+    if (cmd === 'get_fatal_error') return null;
+    return null;
+  });
+  mockListen.mockResolvedValue(() => {});
+  mockOnOpenUrl.mockResolvedValue(() => {});
+  mockSaveSettings.mockResolvedValue(undefined);
+});
+
+afterEach(cleanup);
+
+describe('App.svelte first-boot gating & privacy timing', () => {
+  it('blocks updater, background sync, editor participant, and OCR shortcut before ToS + Onboarding complete', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: null,
+      onboarding_completed: false,
+      auto_update_check: true,
+      sync_content: true,
+    });
+
+    render(App);
+
+    await screen.findByRole('dialog', { name: /Terms of Service/i });
+
+    // Root ToastContainer and ConfirmHost remain mounted during gates.
+    expect(screen.getByTestId('toast-container')).toBeTruthy();
+    expect(screen.getByTestId('confirm-host')).toBeTruthy();
+
+    // Nothing phones home or initializes background subsystems pre-ToS.
+    expect(mockStartAutoCheck).not.toHaveBeenCalled();
+    expect(mockStartBackgroundSync).not.toHaveBeenCalled();
+    expect(mockEditStart).not.toHaveBeenCalled();
+    expect(mockPipelineInit).not.toHaveBeenCalled();
+    expect(mockSubscribeContentSync).not.toHaveBeenCalled();
+
+    // Global Cmd/Ctrl+Alt+O shortcut is inactive while gated.
+    await fireEvent.keyDown(window, { metaKey: true, altKey: true, code: 'KeyO' });
+    expect(mockCaptureRegionOcr).not.toHaveBeenCalled();
+  });
+
+  it('keeps TermsGate mounted until save confirms so Saving… and save errors stay visible', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: null,
+      onboarding_completed: false,
+    });
+
+    let rejectSave!: (err: Error) => void;
+    mockSaveSettings.mockReturnValueOnce(
+      new Promise<void>((_resolve, reject) => {
+        rejectSave = reject;
+      }),
+    );
+
+    render(App);
+    const acceptBtn = await screen.findByRole('button', { name: /accept the Terms of Service/i });
+    await fireEvent.click(acceptBtn);
+
+    // Even though settings.state.tos_accepted_at updated optimistically,
+    // committedState is still null so TermsGate stays mounted showing Saving…
+    expect(acceptBtn.textContent).toContain('Saving…');
+    expect(screen.queryByTestId('onboarding-wizard')).toBeNull();
+
+    // On failure, TermsGate stays mounted with the inline error banner intact.
+    rejectSave(new Error('save rejected'));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('save rejected');
+
+    // Retry succeeds -> transitions to OnboardingWizard, still without firing updater.
+    mockSaveSettings.mockResolvedValueOnce(undefined);
+    await fireEvent.click(acceptBtn);
+    await screen.findByTestId('onboarding-wizard');
+    expect(mockStartAutoCheck).not.toHaveBeenCalled();
+  });
+
+  it('does not initialize runtime on settings.load() failure and initializes after retry succeeds', async () => {
+    mockGetSettings.mockRejectedValueOnce(new Error('corrupt config'));
+
+    render(App);
+
+    await screen.findByRole('heading', { name: /Couldn't load your settings/i });
+    expect(mockStartAutoCheck).not.toHaveBeenCalled();
+    expect(mockPipelineInit).not.toHaveBeenCalled();
+    expect(mockEditStart).not.toHaveBeenCalled();
+
+    // Retry succeeds with an already-onboarded returning user -> runtime starts!
+    mockGetSettings.mockResolvedValueOnce({
+      ...baseConfig,
+      tos_accepted_at: '2026-08-28T17:00:00.000Z',
+      onboarding_completed: true,
+      auto_update_check: true,
+      sync_content: true,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Try again/i }));
+
+    await screen.findByTestId('record-tab');
+    await waitFor(() => expect(mockStartAutoCheck).toHaveBeenCalledTimes(1));
+    expect(mockStartBackgroundSync).toHaveBeenCalledTimes(1);
+    expect(mockEditStart).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(mockPipelineInit).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockSubscribeContentSync).toHaveBeenCalledTimes(1));
+
+    // Global Cmd/Ctrl+Alt+O shortcut now works inside the app shell.
+    await fireEvent.keyDown(window, { metaKey: true, altKey: true, code: 'KeyO' });
+    expect(mockCaptureRegionOcr).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps OnboardingWizard mounted until onboarding_completed persists (committedState gate)', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-08-28T17:00:00.000Z',
+      onboarding_completed: false,
+    });
+
+    render(App);
+    await screen.findByTestId('onboarding-wizard');
+
+    let releaseSave!: () => void;
+    mockSaveSettings.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      }),
+    );
+
+    const savePromise = settings.updateField('onboarding_completed', true);
+    await Promise.resolve();
+
+    // Optimistic state is true, but committedState is still false -> wizard stays mounted.
+    expect(settings.state.onboarding_completed).toBe(true);
+    expect(screen.getByTestId('onboarding-wizard')).toBeTruthy();
+    expect(screen.queryByTestId('record-tab')).toBeNull();
+    expect(mockStartAutoCheck).not.toHaveBeenCalled();
+
+    releaseSave();
+    await savePromise;
+
+    await screen.findByTestId('record-tab');
+    await waitFor(() => expect(mockStartAutoCheck).toHaveBeenCalledTimes(1));
+  });
+
+  it('respects recovery > fatal error precedence before loading settings', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_database_recovery_state') return 'keychain missing';
+      return null;
+    });
+
+    render(App);
+
+    const dialog = await screen.findByRole('dialog', { name: /Encrypted database, missing access key/i });
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(mockGetSettings).not.toHaveBeenCalled();
+    expect(mockStartAutoCheck).not.toHaveBeenCalled();
+  });
+
+  it('renders FatalErrorDialog with dialog semantics when fatal error is set', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_database_recovery_state') return null;
+      if (cmd === 'get_fatal_error') return 'migration failed';
+      return null;
+    });
+
+    render(App);
+
+    const dialog = await screen.findByRole('dialog', { name: /FerriScribe couldn't start/i });
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(mockGetSettings).not.toHaveBeenCalled();
+  });
+});

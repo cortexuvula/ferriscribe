@@ -46,6 +46,7 @@ async fn validate_probe_host(state: &AppState, host: &str) -> AppResult<()> {
 /// surface as EndpointOffline so the polling pill reflects them. Network
 /// errors (connect/timeout/DNS/TLS) flow through classify_reqwest_error.
 async fn probe_endpoint_reachable_inner(
+    client: &reqwest::Client,
     service: ServiceKind,
     provider_name: String,
     host: String,
@@ -67,12 +68,7 @@ async fn probe_endpoint_reachable_inner(
         probe_path.trim_start_matches('/'),
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(|e| AppError::Config(format!("reachability client build: {e}")))?;
-
-    let mut req = client.get(&url);
+    let mut req = client.get(&url).timeout(Duration::from_secs(3));
     if let Some(key) = api_key.as_deref().filter(|s| !s.is_empty()) {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
@@ -121,7 +117,16 @@ pub async fn probe_endpoint_reachable(
     api_key: Option<String>,
 ) -> AppResult<()> {
     validate_probe_host(&state, &host).await?;
-    probe_endpoint_reachable_inner(service, provider_name, host, port, probe_path, api_key).await
+    probe_endpoint_reachable_inner(
+        &state.http_client,
+        service,
+        provider_name,
+        host,
+        port,
+        probe_path,
+        api_key,
+    )
+    .await
 }
 
 /// Captured under the same boundary as settings and pair/unpair. The revision
@@ -1420,7 +1425,9 @@ pub(crate) mod tests {
         let host = parsed.host_str().unwrap().to_string();
         let port = parsed.port().unwrap();
 
+        let client = reqwest::Client::new();
         let result = probe_endpoint_reachable_inner(
+            &client,
             medical_core::error::ServiceKind::RemoteStt,
             "Whisper STT".to_string(),
             host,
@@ -1446,7 +1453,9 @@ pub(crate) mod tests {
         let host = parsed.host_str().unwrap().to_string();
         let port = parsed.port().unwrap();
 
+        let client = reqwest::Client::new();
         let result = probe_endpoint_reachable_inner(
+            &client,
             medical_core::error::ServiceKind::RemoteStt,
             "Whisper STT".to_string(),
             host,
@@ -1475,7 +1484,9 @@ pub(crate) mod tests {
         let host = parsed.host_str().unwrap().to_string();
         let port = parsed.port().unwrap();
 
+        let client = reqwest::Client::new();
         let result = probe_endpoint_reachable_inner(
+            &client,
             medical_core::error::ServiceKind::RemoteStt,
             "Whisper STT".to_string(),
             host,
@@ -1509,7 +1520,9 @@ pub(crate) mod tests {
         let host = parsed.host_str().unwrap().to_string();
         let port = parsed.port().unwrap();
 
+        let client = reqwest::Client::new();
         let result = probe_endpoint_reachable_inner(
+            &client,
             medical_core::error::ServiceKind::RemoteStt,
             "Whisper STT".to_string(),
             host,
@@ -1531,7 +1544,9 @@ pub(crate) mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
+        let client = reqwest::Client::new();
         let result = probe_endpoint_reachable_inner(
+            &client,
             medical_core::error::ServiceKind::RemoteStt,
             "Whisper STT".to_string(),
             "127.0.0.1".to_string(),

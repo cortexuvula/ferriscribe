@@ -1131,6 +1131,7 @@ impl AppState {
         crate::sweeps::translation_wav_sweep(&data_dir.join("translation"));
         crate::sweeps::capture_tmp_sweep(&data_dir);
         crate::sweeps::orphaned_transcripts_sweep(&db, &data_dir);
+        medical_stt_providers::models::sweep_orphaned_model_tmp_files(&data_dir);
 
         let config_dir = data_dir.join("config");
         let keys = KeyStorage::open(&config_dir)?;

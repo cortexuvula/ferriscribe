@@ -279,7 +279,7 @@ fn default_ai_provider() -> String {
 }
 
 fn default_ai_model() -> String {
-    "gpt-4o".into()
+    String::new()
 }
 
 fn default_whisper_model() -> String {
@@ -307,7 +307,7 @@ fn default_soap_template() -> SoapTemplate {
 }
 
 fn default_embedding_model() -> String {
-    "text-embedding-3-small".into()
+    String::new()
 }
 
 fn default_search_top_k() -> u32 {
@@ -1051,7 +1051,7 @@ mod tests {
         assert_eq!(config.sample_rate, 44100);
         assert_eq!(config.channels, 1);
         assert_eq!(config.ai_provider, "lmstudio");
-        assert_eq!(config.ai_model, "gpt-4o");
+        assert_eq!(config.ai_model, "");
         assert_eq!(config.whisper_model, "large-v3-turbo");
         assert_eq!(config.tts_provider, "local");
         assert_eq!(config.tts_voice, "default");
@@ -1062,7 +1062,7 @@ mod tests {
         assert!(config.auto_index_rag);
         assert_eq!(config.icd_version, IcdVersion::Icd9);
         assert_eq!(config.soap_template, SoapTemplate::FollowUp);
-        assert_eq!(config.embedding_model, "text-embedding-3-small");
+        assert_eq!(config.embedding_model, "");
         assert_eq!(config.search_top_k, 5);
         assert!((config.mmr_lambda - 0.7).abs() < f32::EPSILON);
         assert!(config.autosave_enabled);
@@ -1092,6 +1092,9 @@ mod tests {
         assert!(config.rsvp_auto_start);
         assert!(!config.rsvp_remember_sections);
         assert!(config.rsvp_remembered_sections.is_empty());
+        assert!(!config.onboarding_completed);
+        assert!(config.tos_accepted_at.is_none());
+        assert!(config.auto_update_check);
     }
 
     #[test]

@@ -2,14 +2,25 @@
   import BackupWizard from '../settings/BackupWizard.svelte';
 
   interface Props {
-    onDone: () => void;
-    onSetUp: () => void;
-    finishing?: boolean;
-    finishError?: string | null;
+    onFinish: () => Promise<void>;
+    onBack: () => void;
+    finishing: boolean;
+    finishError: string | null;
   }
-  // onSetUp stays in Props so OnboardingWizard's wiring compiles; the
-  // wizard now runs inline instead of deep-linking to Settings.
-  const { onDone, onSetUp: _onSetUp, finishing = false, finishError = null }: Props = $props();
+  const { onFinish, onBack, finishing, finishError }: Props = $props();
+
+  async function onBackupDone() {
+    await onFinish();
+  }
+
+  async function skipBackup() {
+    try {
+      localStorage.setItem('ferriscribe-backup-nudge-dismissed', '1');
+    } catch {
+      // Ignore storage failures in restricted contexts.
+    }
+    await onFinish();
+  }
 </script>
 
 <h2>One last thing: protect your data</h2>
@@ -24,47 +35,66 @@
 {/if}
 
 <div class="wizard-holder">
-  <BackupWizard embedded onDone={onDone} />
+  <BackupWizard embedded onDone={() => void onBackupDone()} />
 </div>
 
 <div class="actions">
-  <button class="btn-secondary" onclick={onDone} disabled={finishing}>
+  <button type="button" class="btn-secondary" onclick={onBack} disabled={finishing}>
+    ← Back
+  </button>
+  <button type="button" class="btn-secondary" onclick={() => void skipBackup()} disabled={finishing}>
     {finishing ? 'Finishing…' : 'Skip for now'}
   </button>
 </div>
 
 <style>
+  h2 {
+    font-size: 18px;
+    font-weight: 600;
+    margin: 0 0 6px;
+    color: var(--text-primary);
+  }
   .hint {
     color: var(--text-secondary);
-    font-size: 0.95rem;
-    line-height: 1.6;
-    margin: 0 0 12px;
+    font-size: 13px;
+    line-height: 1.55;
+    margin: 0 0 14px;
   }
   .wizard-holder {
-    max-height: 55vh;
-    overflow-y: auto;
-    padding-right: 4px;
+    padding: 12px;
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
   }
   .actions {
     display: flex;
-    justify-content: flex-end;
-    margin-top: 14px;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-top: 16px;
+    flex-wrap: wrap;
   }
   .btn-secondary {
-    padding: 10px 18px;
+    padding: 8px 16px;
     background: transparent;
     color: var(--text-primary);
     border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-sm);
     cursor: pointer;
-    font-size: 14px;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    border-color: var(--accent);
+    background-color: var(--bg-hover);
   }
   .btn-secondary:disabled {
     opacity: 0.6;
-    cursor: default;
+    cursor: not-allowed;
   }
   .error {
     color: var(--danger-text);
-    font-size: 0.85rem;
+    font-size: 12px;
+    margin: 0 0 10px;
   }
 </style>

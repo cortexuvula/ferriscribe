@@ -1,12 +1,84 @@
-//! Tauri commands for model management: list, download, delete.
+//! Tauri commands for model management: list, download, cancel, delete.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 use tauri::Emitter;
+use tokio_util::sync::CancellationToken;
 
 use medical_core::error::{AppError, AppResult};
 use medical_stt_providers::models as stt_models;
 
 use crate::state::AppState;
+
+/// Per-model in-flight download registry. Enforces at most one concurrent
+/// download per `model_id` and exposes a `CancellationToken` so the UI can
+/// abort an in-progress download cleanly via [`cancel_model_download`].
+#[derive(Default)]
+pub(crate) struct ModelDownloadRegistry {
+    active: Mutex<HashMap<String, CancellationToken>>,
+}
+
+pub(crate) struct DownloadSlotGuard<'a> {
+    registry: &'a ModelDownloadRegistry,
+    model_id: String,
+    token: CancellationToken,
+}
+
+impl DownloadSlotGuard<'_> {
+    pub(crate) fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+}
+
+impl Drop for DownloadSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registry.active.lock() {
+            map.remove(&self.model_id);
+        }
+    }
+}
+
+impl ModelDownloadRegistry {
+    pub(crate) fn try_acquire(&self, model_id: &str) -> AppResult<DownloadSlotGuard<'_>> {
+        let mut map = self
+            .active
+            .lock()
+            .map_err(|e| AppError::MutexPoisoned(format!("model downloads: {e}")))?;
+        if map.contains_key(model_id) {
+            return Err(AppError::InvalidInput(format!(
+                "Model '{model_id}' is already downloading"
+            )));
+        }
+        let token = CancellationToken::new();
+        map.insert(model_id.to_string(), token.clone());
+        Ok(DownloadSlotGuard {
+            registry: self,
+            model_id: model_id.to_string(),
+            token,
+        })
+    }
+
+    pub(crate) fn cancel(&self, model_id: &str) -> AppResult<bool> {
+        let map = self
+            .active
+            .lock()
+            .map_err(|e| AppError::MutexPoisoned(format!("model downloads: {e}")))?;
+        if let Some(token) = map.get(model_id) {
+            token.cancel();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+fn model_download_registry() -> &'static ModelDownloadRegistry {
+    static REGISTRY: OnceLock<ModelDownloadRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(ModelDownloadRegistry::default)
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct ModelDownloadProgress {
@@ -20,7 +92,10 @@ struct ModelDownloadProgress {
 pub async fn list_whisper_models(
     state: tauri::State<'_, AppState>,
 ) -> AppResult<Vec<stt_models::ModelInfo>> {
-    Ok(stt_models::available_whisper_models(&state.data_dir))
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || stt_models::available_whisper_models(&data_dir))
+        .await
+        .map_err(crate::commands::join_err)
 }
 
 #[tauri::command]
@@ -44,10 +119,48 @@ pub async fn list_cohere_models(
 pub async fn list_pyannote_models(
     state: tauri::State<'_, AppState>,
 ) -> AppResult<Vec<stt_models::ModelInfo>> {
-    Ok(stt_models::available_pyannote_models(&state.data_dir))
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || stt_models::available_pyannote_models(&data_dir))
+        .await
+        .map_err(crate::commands::join_err)
 }
 
-/// Download a model by ID (whisper or pyannote).
+/// Cancel an in-progress model download by ID.
+///
+/// Returns `true` if an active download for `model_id` was found and signalled
+/// to cancel, or `false` if no download for that model was running.
+#[tauri::command]
+pub async fn cancel_model_download(model_id: String) -> AppResult<bool> {
+    model_download_registry().cancel(&model_id)
+}
+
+/// Testable core for Whisper/Pyannote downloads with per-model concurrency
+/// locking, non-zero existing-file check, and cancellation support.
+pub(crate) async fn download_file_model_with_registry<F>(
+    registry: &ModelDownloadRegistry,
+    model_id: &str,
+    download_url: &str,
+    dest_path: &Path,
+    on_progress: F,
+) -> AppResult<()>
+where
+    F: Fn(u64, u64) + Send + 'static,
+{
+    let slot = registry.try_acquire(model_id)?;
+
+    if stt_models::is_downloaded_file(dest_path) {
+        return Ok(());
+    }
+
+    stt_models::download_model_cancellable(download_url, dest_path, Some(slot.token()), on_progress)
+        .await
+        .map_err(|e| match e {
+            medical_stt_providers::SttError::Cancelled => AppError::Cancelled,
+            other => AppError::stt_provider_with_source(other.to_string(), other),
+        })
+}
+
+/// Download a model by ID (whisper, pyannote, or cohere).
 ///
 /// Emits `model-download-progress` events with `{ model_id, downloaded_bytes, total_bytes }`.
 #[tauri::command]
@@ -61,6 +174,8 @@ pub async fn download_model(
     if stt_models::COHERE_MODEL_IDS.contains(&model_id.as_str())
         || model_id == stt_models::COHERE_RUNTIME_ID
     {
+        let slot = model_download_registry().try_acquire(&model_id)?;
+        let cancel = slot.token();
         let owner = app.clone();
         let id = model_id.clone();
         // The owning task keeps lifecycle/inference guards through publication
@@ -74,8 +189,61 @@ pub async fn download_model(
             }
             let mid = id.clone();
             let emitter = owner.clone();
-            stt_models::download_cohere(&state.data_dir, &id, move |downloaded, total| {
-                let _ = emitter.emit(
+            stt_models::download_cohere_cancellable(
+                &state.data_dir,
+                &id,
+                Some(cancel),
+                move |downloaded, total| {
+                    let _ = emitter.emit(
+                        "model-download-progress",
+                        ModelDownloadProgress {
+                            model_id: mid.clone(),
+                            downloaded_bytes: downloaded,
+                            total_bytes: total,
+                        },
+                    );
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                medical_stt_providers::SttError::Cancelled => AppError::Cancelled,
+                _ => AppError::stt_provider("Cohere download/verification failed"),
+            })
+        })
+        .await
+        .map_err(crate::commands::join_err)??;
+    } else {
+        // Search both whisper and pyannote model lists
+        let lookup_dir = data_dir.clone();
+        let lookup_id = model_id.clone();
+        let (model, dest_path) = tokio::task::spawn_blocking(move || {
+            let all_whisper = stt_models::available_whisper_models(&lookup_dir);
+            if let Some(m) = all_whisper.into_iter().find(|m| m.id == lookup_id) {
+                let path = stt_models::whisper_model_path(&lookup_dir, &m.filename);
+                return Ok((m, path));
+            }
+            let all_pyannote = stt_models::available_pyannote_models(&lookup_dir);
+            if let Some(m) = all_pyannote.into_iter().find(|m| m.id == lookup_id) {
+                let path = stt_models::pyannote_model_path(&lookup_dir, &m.filename);
+                return Ok((m, path));
+            }
+            Err(AppError::stt_provider(format!(
+                "Unknown model ID: {lookup_id}"
+            )))
+        })
+        .await
+        .map_err(crate::commands::join_err)??;
+
+        let mid = model_id.clone();
+        let app_clone = app.clone();
+
+        download_file_model_with_registry(
+            model_download_registry(),
+            &model_id,
+            &model.download_url,
+            &dest_path,
+            move |downloaded, total| {
+                let _ = app_clone.emit(
                     "model-download-progress",
                     ModelDownloadProgress {
                         model_id: mid.clone(),
@@ -83,48 +251,9 @@ pub async fn download_model(
                         total_bytes: total,
                     },
                 );
-            })
-            .await
-            .map_err(|_| AppError::stt_provider("Cohere download/verification failed"))
-        })
-        .await
-        .map_err(crate::commands::join_err)??;
-    } else {
-        // Search both whisper and pyannote model lists
-        let all_whisper = stt_models::available_whisper_models(&data_dir);
-        let all_pyannote = stt_models::available_pyannote_models(&data_dir);
-
-        let (model, dest_path) = if let Some(m) = all_whisper.iter().find(|m| m.id == model_id) {
-            let path = stt_models::whisper_model_path(&data_dir, &m.filename);
-            (m.clone(), path)
-        } else if let Some(m) = all_pyannote.iter().find(|m| m.id == model_id) {
-            let path = stt_models::pyannote_model_path(&data_dir, &m.filename);
-            (m.clone(), path)
-        } else {
-            return Err(AppError::stt_provider(format!(
-                "Unknown model ID: {model_id}"
-            )));
-        };
-
-        if dest_path.exists() {
-            return Ok(()); // Already downloaded
-        }
-
-        let mid = model_id.clone();
-        let app_clone = app.clone();
-
-        stt_models::download_model(&model.download_url, &dest_path, move |downloaded, total| {
-            let _ = app_clone.emit(
-                "model-download-progress",
-                ModelDownloadProgress {
-                    model_id: mid.clone(),
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                },
-            );
-        })
-        .await
-        .map_err(|e| AppError::stt_provider_with_source(e.to_string(), e))?;
+            },
+        )
+        .await?;
     }
 
     crate::commands::providers::rebuild_stt_after_download(&state).await?;
@@ -501,5 +630,120 @@ mod cohere_delete_tests {
         config.local_stt_engine = LocalSttEngine::Whisper;
         assert!(ensure_cohere_delete_allowed(&config, stt_models::COHERE_RUNTIME_ID).is_ok());
         assert!(ensure_cohere_delete_allowed(&config, &config.cohere_model).is_ok());
+    }
+
+    #[tokio::test]
+    async fn download_registry_blocks_concurrent_same_id_and_supports_cancel_and_zero_byte_check() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/slow-model.bin"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(vec![42u8; 256])
+                    .set_delay(std::time::Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/fast-model.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 64]))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("models/whisper/ggml-base.bin");
+        let registry = std::sync::Arc::new(ModelDownloadRegistry::default());
+
+        // Cancelling an idle model returns Ok(false).
+        assert!(!registry.cancel("base").unwrap());
+
+        // Start a slow download in the background.
+        let reg1 = std::sync::Arc::clone(&registry);
+        let url_slow = format!("{}/slow-model.bin", server.uri());
+        let dest1 = dest.clone();
+        let handle = tokio::spawn(async move {
+            download_file_model_with_registry(&reg1, "base", &url_slow, &dest1, |_, _| {}).await
+        });
+
+        // Wait briefly for the slot to be acquired.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Concurrent download of the same model_id must be rejected immediately.
+        let dup_err = download_file_model_with_registry(
+            &registry,
+            "base",
+            &format!("{}/fast-model.bin", server.uri()),
+            &dest,
+            |_, _| {},
+        )
+        .await
+        .expect_err("concurrent same-id download must be rejected");
+        assert!(matches!(dup_err, AppError::InvalidInput(_)));
+
+        // Cancel the in-flight download.
+        assert!(
+            registry.cancel("base").unwrap(),
+            "cancel on active download must return true"
+        );
+        let cancel_err = handle
+            .await
+            .unwrap()
+            .expect_err("cancelled download must return Err");
+        assert!(
+            matches!(cancel_err, AppError::Cancelled),
+            "expected AppError::Cancelled, got {cancel_err:?}"
+        );
+        assert!(!dest.exists(), "cancelled download must not publish dest");
+
+        // Slot is released after cancellation; a zero-byte file at dest does NOT
+        // short-circuit the retry, so the fast download replaces it cleanly.
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"").unwrap();
+        download_file_model_with_registry(
+            &registry,
+            "base",
+            &format!("{}/fast-model.bin", server.uri()),
+            &dest,
+            |_, _| {},
+        )
+        .await
+        .expect("retry after cancel should succeed and replace zero-byte file");
+        assert_eq!(std::fs::read(&dest).unwrap(), vec![7u8; 64]);
+    }
+
+    #[tokio::test]
+    async fn download_registry_cancels_cohere_download_and_releases_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = std::sync::Arc::new(ModelDownloadRegistry::default());
+
+        for id in [stt_models::COHERE_RUNTIME_ID, "cohere-transcribe-2.0"] {
+            let slot = registry.try_acquire(id).expect("acquire cohere slot");
+            // Duplicate concurrent acquire for the same Cohere ID is rejected.
+            assert!(registry.try_acquire(id).is_err());
+
+            // Cancel via the registry (mirrors `cancel_model_download`).
+            assert!(
+                registry.cancel(id).unwrap(),
+                "cancel on active Cohere download must return true"
+            );
+
+            let token = slot.token();
+            let err =
+                stt_models::download_cohere_cancellable(dir.path(), id, Some(token), |_, _| {})
+                    .await
+                    .map_err(|e| match e {
+                        medical_stt_providers::SttError::Cancelled => AppError::Cancelled,
+                        _ => AppError::stt_provider("Cohere download/verification failed"),
+                    })
+                    .expect_err("cancelled Cohere download must return AppError::Cancelled");
+            assert!(matches!(err, AppError::Cancelled));
+
+            drop(slot);
+            // Slot is released after cancellation.
+            assert!(!registry.cancel(id).unwrap());
+        }
     }
 }

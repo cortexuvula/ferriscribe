@@ -4,6 +4,7 @@
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { settings } from '../../stores/settings.svelte';
   import {
+    backupConfigureFolder,
     configureBackupAgent,
     getBackupStatus,
     escrowInit,
@@ -51,6 +52,9 @@
   let savingConfig = $state(false);
   let saveError = $state<string | null>(null);
   let savedConfig = $state<{ targetId: string; scope: string } | null>(null);
+  let folderSaveBusy = $state(false);
+  let folderSaveError = $state<string | null>(null);
+  let persistedFolderPath = $state<string | null>(null);
 
   let escrowDir = $state('');
   let escrowBusy = $state(false);
@@ -152,6 +156,8 @@
 
   async function chooseFolderDest() {
     probe = null;
+    folderSaveError = null;
+    persistedFolderPath = null;
     const p = await pickFolder();
     if (!p) return;
     folderPath = p;
@@ -203,6 +209,9 @@
       );
       savedConfig = { targetId: r.targetId, scope: r.scope };
       hasStoredToken = true;
+      // Refresh committed settings so subsequent save_settings calls never
+      // overwrite backend-persisted backup target/qualification fields.
+      await settings.load();
     } catch (e) {
       saveError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -272,6 +281,9 @@
       // passing on back-navigation even though the field is cleared.
       if (kind === 'agent') hasStoredToken = true;
       scheduleInstalled = true;
+      // Refresh committed settings so subsequent save_settings calls never
+      // overwrite backend-persisted backup destination/schedule fields.
+      await settings.load();
     } catch (e) {
       scheduleError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -316,10 +328,45 @@
   );
   const scheduleStepOk = $derived(scheduleInstalled || !schedSupported);
 
-  function next() {
-    if (step === 'destination' && destOk) step = 'escrow';
-    else if (step === 'escrow' && escrowStepOk) step = 'schedule';
-    else if (step === 'schedule' && scheduleStepOk) step = 'firstrun';
+  async function ensureNonMacFolderConfigured(): Promise<boolean> {
+    if (schedSupported || kind !== 'folder' || !folderPath) return true;
+    if (persistedFolderPath === folderPath) return true;
+    folderSaveError = null;
+    folderSaveBusy = true;
+    try {
+      const committed = await backupConfigureFolder(folderPath);
+      if (!wizardDisposed) {
+        if (typeof settings.applyCommitted === 'function') {
+          settings.applyCommitted(committed);
+        } else {
+          await settings.load();
+        }
+        persistedFolderPath = folderPath;
+      }
+      return true;
+    } catch (e) {
+      if (!wizardDisposed) {
+        folderSaveError = e instanceof Error ? e.message : String(e);
+      }
+      return false;
+    } finally {
+      if (!wizardDisposed) {
+        folderSaveBusy = false;
+      }
+    }
+  }
+
+  async function next() {
+    if (folderSaveBusy) return;
+    if (step === 'destination' && destOk) {
+      if (!(await ensureNonMacFolderConfigured())) return;
+      step = 'escrow';
+    } else if (step === 'escrow' && escrowStepOk) {
+      step = 'schedule';
+    } else if (step === 'schedule' && scheduleStepOk) {
+      if (!(await ensureNonMacFolderConfigured())) return;
+      step = 'firstrun';
+    }
   }
   function back() {
     if (step === 'escrow') step = 'destination';
@@ -375,6 +422,9 @@
       {:else}
         <p class="err">✗ {probe.problem ?? 'Folder is not usable.'}</p>
       {/if}
+    {/if}
+    {#if folderSaveError && kind === 'folder'}
+      <p class="err" role="alert" data-testid="folder-save-error">{folderSaveError}</p>
     {/if}
     {#if kind === 'agent'}
       <div class="form-group">
@@ -526,6 +576,14 @@
         "Back up now" on the next screen (and any time from Settings → Backup). For an
         unattended schedule on Linux, see the README's systemd timer instructions.
       </p>
+      {#if kind === 'folder' && persistedFolderPath}
+        <p class="ok" role="status" data-testid="folder-configured">
+          ✓ Backup folder saved: <code>{persistedFolderPath}</code>
+        </p>
+      {/if}
+      {#if folderSaveError}
+        <p class="err" role="alert" data-testid="folder-save-error">{folderSaveError}</p>
+      {/if}
     {/if}
   {:else}
     <h4>First backup + safety test</h4>
@@ -621,12 +679,13 @@
     {:else if step !== 'firstrun'}
       <button
         class="btn-primary"
-        onclick={next}
-        disabled={(step === 'destination' && !destOk) ||
+        onclick={() => void next()}
+        disabled={folderSaveBusy ||
+          (step === 'destination' && !destOk) ||
           (step === 'escrow' && !escrowStepOk) ||
           (step === 'schedule' && !scheduleStepOk)}
       >
-        Continue
+        {folderSaveBusy ? 'Saving…' : 'Continue'}
       </button>
     {/if}
   </div>

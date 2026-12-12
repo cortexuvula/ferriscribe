@@ -1,76 +1,125 @@
 <script lang="ts">
+  import { onMount, tick } from 'svelte';
   import StepWelcome from './onboarding/StepWelcome.svelte';
   import StepUpdates from './onboarding/StepUpdates.svelte';
   import StepLanguage from './onboarding/StepLanguage.svelte';
+  import StepMic from './onboarding/StepMic.svelte';
   import StepMode from './onboarding/StepMode.svelte';
   import StepProvider from './onboarding/StepProvider.svelte';
   import StepModel from './onboarding/StepModel.svelte';
   import StepPair from './onboarding/StepPair.svelte';
+  import StepHostServer from './onboarding/StepHostServer.svelte';
   import StepFolder from './onboarding/StepFolder.svelte';
   import StepBackup from './onboarding/StepBackup.svelte';
   import { settings } from '../stores/settings.svelte';
-  import { settingsNav } from '../stores/settingsNav.svelte';
   import { setOnboardingStarted } from '../api/settings';
 
+  /// Pre-branch:
   ///   0 = Welcome
-  ///   1 = Updates (consent)
-  ///   2 = Language
-  ///   3 = Mode (branch point)
-  ///   4 = Provider (local) / Pair (server)
-  ///   5 = Model (local) / Folder+Done (server — skips ahead)
-  ///   6 = Folder (local)
-  ///   7 = Backup+Done (local)
-  type Mode = 'local' | 'server' | null;
+  ///   1 = Updates
+  ///   2 = Language & Specialty
+  ///   3 = Microphone
+  ///   4 = Setup Mode
+  /// Local ('local'):
+  ///   5 = AI Provider & Model
+  ///   6 = Speech-to-Text
+  ///   7 = Audio Folder (isLastStep = false)
+  ///   8 = Backup
+  /// Server ('server'):
+  ///   5 = Office Server (StepPair)
+  ///   6 = Audio Folder (isLastStep = true)
+  /// Host ('host'):
+  ///   5 = AI Provider & Model
+  ///   6 = Speech-to-Text
+  ///   7 = Office Server (StepHostServer)
+  ///   8 = Audio Folder (isLastStep = false)
+  ///   9 = Backup
+  type Mode = 'local' | 'server' | 'host' | null;
+
   let step = $state(0);
   let mode = $state<Mode>(null);
-
-  const localSteps = ['Welcome', 'Updates', 'Language', 'Setup mode', 'AI provider', 'Whisper model', 'Recordings', 'Backup'];
-  const serverSteps = ['Welcome', 'Updates', 'Language', 'Setup mode', 'Connect to server', 'Recordings'];
-  const stepLabels = $derived(mode === 'server' ? serverSteps : localSteps);
-  const totalSteps = $derived(stepLabels.length);
-
-  function next() {
-    if (step === 0) {
-      // First transition past Welcome: stamp the onboarding_started sentinel so
-      // an interrupted wizard reappears on next launch rather than being
-      // silently auto-marked complete (see get_settings auto-mark logic).
-      // Fire-and-forget; idempotent.
-      void setOnboardingStarted();
-    }
-    if (step < totalSteps - 1) step += 1;
-  }
-  function skip() {
-    // Skipping the Mode step without choosing would leave the next step with
-    // mode === null and no render branch matches → blank card, stuck.
-    // Default to local so the rest of the wizard renders; the user can
-    // still skip every subsequent step.
-    if (step === 3 && mode === null) {
-      mode = 'local';
-    }
-    next();
-  }
-  function chooseMode(m: 'local' | 'server') {
-    mode = m;
-    next();
-  }
   let finishing = $state(false);
   let finishError = $state<string | null>(null);
-  async function setUpBackup() {
-    // Complete onboarding first (unmounts the wizard on success), then
-    // open Settings already navigated to the Backup pane. finish()
-    // swallows errors into finishError — only navigate on success, or a
-    // failed save would open the dialog behind the still-mounted wizard.
-    await finish();
-    if (!finishError) settingsNav.navigateTo('backup');
+  let stepBodyEl: HTMLDivElement | undefined = $state();
+
+  const PRE_BRANCH = ['Welcome', 'Updates', 'Language & Specialty', 'Microphone', 'Setup Mode'];
+  const LOCAL_STEPS = [...PRE_BRANCH, 'AI Provider & Model', 'Speech-to-Text', 'Audio Folder', 'Backup'];
+  const SERVER_STEPS = [...PRE_BRANCH, 'Office Server', 'Audio Folder'];
+  const HOST_STEPS = [...PRE_BRANCH, 'AI Provider & Model', 'Speech-to-Text', 'Office Server', 'Audio Folder', 'Backup'];
+
+  const stepLabels = $derived(
+    mode === 'server' ? SERVER_STEPS : mode === 'host' ? HOST_STEPS : LOCAL_STEPS,
+  );
+  const totalSteps = $derived(stepLabels.length);
+  const currentLabel = $derived(stepLabels[step] ?? 'Setup');
+  const isFinalStep = $derived(
+    (mode === 'local' && step === 8) ||
+      (mode === 'server' && step === 6) ||
+      (mode === 'host' && step === 9),
+  );
+  const isWideStep = $derived(
+    (mode === 'local' && step === 8) ||
+      (mode === 'host' && (step === 7 || step === 9)),
+  );
+
+  onMount(() => {
+    void setOnboardingStarted().catch((e) => {
+      console.warn('Could not stamp onboarding_started:', e);
+    });
+  });
+
+  // Move keyboard focus to the new step heading whenever the step changes so
+  // focus does not drop to document.body when the clicked button unmounts.
+  let hasMounted = false;
+  $effect(() => {
+    const _step = step;
+    const _mode = mode;
+    void _step;
+    void _mode;
+    if (!hasMounted) {
+      hasMounted = true;
+      return;
+    }
+    void tick().then(() => {
+      const heading = stepBodyEl?.querySelector<HTMLElement>('h1, h2');
+      if (heading) {
+        if (!heading.hasAttribute('tabindex')) {
+          heading.setAttribute('tabindex', '-1');
+        }
+        heading.focus();
+      }
+    });
+  });
+
+  function next() {
+    if (step === 4 && mode === null) return;
+    finishError = null;
+    if (step < totalSteps - 1) step += 1;
   }
 
-  function deferBackup() {
-    // "Set up later": suppress the Record-tab nudge so the user isn't
-    // re-prompted immediately after explicitly deferring here.
-    localStorage.setItem('ferriscribe-backup-nudge-dismissed', '1');
-    void finish();
+  function back() {
+    finishError = null;
+    if (step > 0) step -= 1;
   }
-  async function finish() {
+
+  function skip() {
+    if (step === 4 && mode === null) return;
+    finishError = null;
+    if (step < totalSteps - 1) step += 1;
+  }
+
+  function selectMode(selected: 'local' | 'server' | 'host') {
+    finishError = null;
+    mode = selected;
+    step = 5;
+  }
+
+  function returnToModeSelect() {
+    finishError = null;
+    step = 4;
+  }
+
+  async function finish(): Promise<void> {
     if (finishing) return;
     finishing = true;
     finishError = null;
@@ -80,44 +129,108 @@
       finishError = e instanceof Error ? e.message : String(e);
       finishing = false; // allow retry
     }
-    // On success, the reactive gate in App.svelte unmounts this component,
-    // so there's no `finishing = false` to set in the happy path.
+    // On success, App.svelte gates on committedState.onboarding_completed and
+    // unmounts this wizard once persistence confirms.
   }
 </script>
 
 <div class="onboarding-overlay">
-  <div class="onboarding-card">
-    <div class="progress" aria-hidden="true">
-      {#if mode !== null}
-        {#each Array(totalSteps) as _, i (i)}
+  <div
+    class="onboarding-card"
+    class:wide={isWideStep}
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="onboarding-step-label"
+  >
+    <div class="wizard-header">
+      <div class="progress-meta">
+        <span id="onboarding-step-label" class="step-counter" aria-live="polite">
+          Step {step + 1} of {totalSteps} — {currentLabel}
+        </span>
+        {#if step >= 2 && !isFinalStep}
+          <button
+            type="button"
+            class="btn-skip-all"
+            onclick={() => void finish()}
+            disabled={finishing}
+          >
+            {finishing ? 'Finishing…' : 'Skip remaining setup'}
+          </button>
+        {/if}
+      </div>
+      <div class="progress" aria-hidden="true">
+        {#each stepLabels as label, i (label + i)}
           <span class="dot" class:active={i === step} class:done={i < step}></span>
         {/each}
-      {:else}
-        <span class="dot active"></span>
-      {/if}
+      </div>
     </div>
 
-    <div class="step-body">
+    {#if finishError && !isFinalStep}
+      <p class="wizard-error" role="alert">Could not finish setup: {finishError}</p>
+    {/if}
+
+    <div class="step-body" bind:this={stepBodyEl}>
       {#if step === 0}
         <StepWelcome onContinue={next} />
       {:else if step === 1}
-        <StepUpdates onNext={next} onSkip={skip} />
+        <StepUpdates onNext={next} onBack={back} onSkip={skip} />
       {:else if step === 2}
-        <StepLanguage onNext={next} onSkip={skip} />
+        <StepLanguage onNext={next} onBack={back} onSkip={skip} />
       {:else if step === 3}
-        <StepMode onChoose={chooseMode} onSkip={skip} />
-      {:else if mode === 'local' && step === 4}
-        <StepProvider onNext={next} onSkip={skip} />
+        <StepMic onNext={next} onBack={back} onSkip={skip} />
+      {:else if step === 4}
+        <StepMode
+          selectedMode={mode}
+          onSelect={selectMode}
+          onBack={back}
+          onSkipAll={() => void finish()}
+        />
       {:else if mode === 'local' && step === 5}
-        <StepModel onNext={next} onSkip={skip} />
-      {:else if mode === 'server' && step === 4}
-        <StepPair onNext={next} onSkip={skip} />
+        <StepProvider onNext={next} onBack={back} onSkip={skip} />
       {:else if mode === 'local' && step === 6}
-        <StepFolder onDone={next} {finishing} {finishError} />
+        <StepModel onNext={next} onBack={back} onSkip={skip} />
       {:else if mode === 'local' && step === 7}
-        <StepBackup onDone={deferBackup} onSetUp={setUpBackup} {finishing} {finishError} />
+        <StepFolder isLastStep={false} onNext={next} onBack={back} />
+      {:else if mode === 'local' && step === 8}
+        <StepBackup onFinish={finish} onBack={back} {finishing} {finishError} />
       {:else if mode === 'server' && step === 5}
-        <StepFolder onDone={finish} {finishing} {finishError} />
+        <StepPair onNext={next} onBack={back} onSkip={skip} />
+      {:else if mode === 'server' && step === 6}
+        <StepFolder
+          isLastStep={true}
+          onFinish={finish}
+          onBack={back}
+          {finishing}
+          {finishError}
+        />
+      {:else if mode === 'host' && step === 5}
+        <StepProvider onNext={next} onBack={back} onSkip={skip} />
+      {:else if mode === 'host' && step === 6}
+        <StepModel onNext={next} onBack={back} onSkip={skip} />
+      {:else if mode === 'host' && step === 7}
+        <StepHostServer onNext={next} onBack={back} onSkip={skip} />
+      {:else if mode === 'host' && step === 8}
+        <StepFolder isLastStep={false} onNext={next} onBack={back} />
+      {:else if mode === 'host' && step === 9}
+        <StepBackup onFinish={finish} onBack={back} {finishing} {finishError} />
+      {:else}
+        <div class="fallback-state">
+          <h2>Setup step unavailable</h2>
+          <p>Choose a setup mode to continue, or skip remaining setup for now.</p>
+          <div class="fallback-actions">
+            <button type="button" class="btn-secondary" onclick={returnToModeSelect}>
+              Choose setup mode
+            </button>
+            <button
+              type="button"
+              class="btn-primary"
+              onclick={() => void finish()}
+              disabled={finishing}
+            >
+              {finishing ? 'Finishing…' : 'Skip remaining setup'}
+            </button>
+          </div>
+        </div>
       {/if}
     </div>
   </div>
@@ -131,7 +244,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background-color: var(--bg-primary, #1a1a1a);
+    background-color: var(--bg-secondary);
     padding: 24px;
   }
   .onboarding-card {
@@ -139,17 +252,51 @@
     max-width: 560px;
     max-height: 90vh;
     overflow-y: auto;
-    background-color: var(--bg-card, #242424);
-    border: 1px solid var(--border, #333);
-    border-radius: var(--radius-lg, 12px);
-    padding: 32px;
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-lg);
+    padding: 28px 32px;
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: 18px;
+    transition: max-width 0.18s ease;
+  }
+  .onboarding-card.wide {
+    max-width: 680px;
+  }
+  .wizard-header {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .progress-meta {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .step-counter {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .btn-skip-all {
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: none;
+    border: none;
+    cursor: pointer;
+    text-decoration: underline;
+    padding: 2px 4px;
+  }
+  .btn-skip-all:hover:not(:disabled) {
+    color: var(--text-primary);
   }
   .progress {
     display: flex;
-    gap: 8px;
+    gap: 6px;
     justify-content: center;
   }
   .dot {
@@ -160,15 +307,78 @@
     transition: background-color 0.15s ease, width 0.15s ease;
   }
   .dot.active {
-    background-color: var(--accent, #3b82f6);
+    background-color: var(--accent);
     width: 24px;
     border-radius: 4px;
   }
   .dot.done {
-    background-color: var(--success, #22c55e);
+    background-color: var(--success);
+  }
+  .wizard-error {
+    margin: 0;
+    padding: 8px 10px;
+    font-size: 12px;
+    color: var(--danger-text);
+    background-color: var(--danger-bg);
+    border-radius: var(--radius-sm);
   }
   .step-body {
     flex: 1;
     min-height: 0;
+  }
+  .step-body :global(h1:focus:not(:focus-visible)),
+  .step-body :global(h2:focus:not(:focus-visible)) {
+    outline: none;
+  }
+  .fallback-state {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    text-align: center;
+    align-items: center;
+    padding: 12px 0;
+  }
+  .fallback-state h2 {
+    margin: 0;
+    font-size: 18px;
+    color: var(--text-primary);
+  }
+  .fallback-state p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+  .fallback-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    justify-content: center;
+  }
+  .btn-secondary {
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+    background-color: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: var(--accent);
+  }
+  .btn-primary {
+    padding: 8px 18px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-inverse);
+    background-color: var(--accent-solid);
+    border: none;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background-color: var(--accent-solid-hover);
   }
 </style>

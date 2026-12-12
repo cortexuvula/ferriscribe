@@ -175,6 +175,24 @@ pub(super) async fn pair_with_server_inner(
     code: String,
     label: String,
 ) -> AppResult<()> {
+    // ── Pre-Phase 1: enforce local-only endpoint policy BEFORE handshake ──
+    // Never transmit pairing codes or hostnames to a public/unknown endpoint
+    // unless the user has explicitly enabled `allow_public_endpoint`.
+    let initial_cfg = crate::commands::load_app_config(&state.db, "pairing").await?;
+    let lan_check = lan.clone();
+    let ts_check = tailscale.clone();
+    let allow_public = initial_cfg.allow_public_endpoint;
+    tokio::task::spawn_blocking(move || {
+        medical_core::endpoint_policy::validate_endpoint_pair(
+            lan_check.as_deref(),
+            ts_check.as_deref(),
+            allow_public,
+        )
+        .map_err(|e| AppError::invalid_endpoint_for(e, "sharing host"))
+    })
+    .await
+    .map_err(crate::commands::join_err)??;
+
     // ── Phase 1: handshake ──
     let body = serde_json::json!({ "code": code, "label": label });
     let (winning_host, v) = pair_handshake(
@@ -191,6 +209,12 @@ pub(super) async fn pair_with_server_inner(
     // Serialize metadata/bearer changes, config writes and live publication
     // as one pairing operation, starting before either snapshot source changes.
     let mutation = std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+    // Snapshot prior Phase 2 state so a failure in Phase 2b/3/4/6 can roll
+    // back `sharing-paired.json` and the keychain bearer without leaving
+    // orphaned pairing credentials active on next boot.
+    let prior_conn = crate::state::load_paired_connection_offload().await;
+    let prior_bearer = crate::state::load_sharing_bearer_offload().await;
+
     state
         .stt_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -205,13 +229,25 @@ pub(super) async fn pair_with_server_inner(
         ports: ports.clone(),
         label,
     };
-    persist_connection_metadata(&conn)?;
+    if let Err(err) = persist_connection_metadata(&conn) {
+        rollback_phase2(prior_conn.as_ref(), prior_bearer.as_deref());
+        return Err(err);
+    }
 
     // ── Phase 3: re-point the live AI providers through the office proxies ──
-    let (pair_cfg, eps) = wire_ai_provider_endpoints(state, &conn, &token).await?;
+    let (pair_cfg, eps) = match wire_ai_provider_endpoints(state, &conn, &token).await {
+        Ok(res) => res,
+        Err(err) => {
+            rollback_phase2(prior_conn.as_ref(), prior_bearer.as_deref());
+            return Err(err);
+        }
+    };
 
     // ── Phase 4: route STT through the office whisper proxy ──
-    switch_stt_to_remote_locked(state, eps.whisper.clone(), &mutation).await?;
+    if let Err(err) = switch_stt_to_remote_locked(state, eps.whisper.clone(), &mutation).await {
+        rollback_phase2(prior_conn.as_ref(), prior_bearer.as_deref());
+        return Err(err);
+    }
 
     // ── Phase 5: availability-aware provider + model selection ──
     let (current_answers, chosen_provider) = select_served_provider(
@@ -237,7 +273,7 @@ pub(super) async fn pair_with_server_inner(
     .await;
 
     // ── Phase 6: mirror the bearer into per-service slots + persist AppConfig ──
-    persist_pair_settings(
+    if let Err(err) = persist_pair_settings(
         state,
         &mutation,
         &winning_host,
@@ -248,6 +284,44 @@ pub(super) async fn pair_with_server_inner(
         chosen_ocr_model.as_deref(),
     )
     .await
+    {
+        rollback_phase2(prior_conn.as_ref(), prior_bearer.as_deref());
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Restore Phase 2 (`sharing-paired.json` + keychain bearer) to its prior
+/// state after a failure in Phase 2b/3/4/6 so orphaned pairing credentials
+/// never survive to the next app boot.
+fn rollback_phase2(prior_conn: Option<&PairedConnection>, prior_bearer: Option<&str>) {
+    match prior_bearer {
+        Some(prev) => {
+            if let Err(e) = store_sharing_bearer(prev) {
+                tracing::warn!(error = %e, "pair rollback: failed to restore prior bearer");
+            }
+        }
+        None => {
+            let _ = medical_security::keychain::delete_string_secret(
+                medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT,
+            );
+        }
+    }
+    match prior_conn {
+        Some(prev) => {
+            if let Err(e) = persist_connection_metadata(prev) {
+                tracing::warn!(error = %e, "pair rollback: failed to restore prior pairing metadata");
+            }
+        }
+        None => {
+            if let Ok(path) = paired_connection_path()
+                && path.exists()
+                && let Err(e) = std::fs::remove_file(&path)
+            {
+                tracing::warn!(error = %e, "pair rollback: failed to remove pairing metadata");
+            }
+        }
+    }
 }
 
 /// Phase 1: POST the enroll code, trying LAN first and falling back to
@@ -449,8 +523,15 @@ async fn switch_stt_to_remote_locked(
                 tracing::info!("pair: cleared the previous server's remote engine choice");
             }
             if changed {
-                medical_db::settings::SettingsRepo::save_config(&conn, &cfg)
+                let tx = medical_db::unchecked_transaction_immediate(&conn)
                     .map_err(|e| AppError::Other(e.to_string()))?;
+                medical_db::settings::SettingsRepo::save_config(&tx, &cfg)
+                    .map_err(|e| AppError::Other(e.to_string()))?;
+                if !cfg.onboarding_completed {
+                    medical_db::settings::SettingsRepo::set(&tx, "onboarding_started", "1")
+                        .map_err(|e| AppError::Other(e.to_string()))?;
+                }
+                tx.commit().map_err(|e| AppError::Other(e.to_string()))?;
             }
             Ok(cfg)
         },
@@ -648,8 +729,15 @@ async fn persist_pair_settings(
             );
             cfg.ocr_model = Some(ocr);
         }
-        medical_db::settings::SettingsRepo::save_config(&conn, &cfg)
+        let tx = medical_db::unchecked_transaction_immediate(&conn)
             .map_err(|e| AppError::Other(e.to_string()))?;
+        medical_db::settings::SettingsRepo::save_config(&tx, &cfg)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        if !cfg.onboarding_completed {
+            medical_db::settings::SettingsRepo::set(&tx, "onboarding_started", "1")
+                .map_err(|e| AppError::Other(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| AppError::Other(e.to_string()))?;
         Ok(())
     })
     .await
@@ -3752,5 +3840,166 @@ mod command_tests {
             refreshed_ocr_model(None, &["Qwen3-32B".into()], Some("Missing-OCR")),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn pair_rejects_public_endpoint_before_handshake() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+        let (_server, srv_port) = office_server(&["Qwen-4B"]).await;
+        let state = client_state(srv_port, "omlx", "Qwen-4B").await;
+
+        // Public LAN host must be rejected before any HTTP request or Phase 2 write.
+        let err = pair_with_server_inner(
+            &state,
+            Some("8.8.8.8".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-1".into(),
+        )
+        .await
+        .expect_err("public LAN host must be rejected pre-handshake");
+        assert!(
+            matches!(err, AppError::InvalidEndpoint { .. }),
+            "expected InvalidEndpoint, got {err:?}"
+        );
+        assert!(
+            crate::state::load_paired_connection_offload()
+                .await
+                .is_none(),
+            "no pairing metadata may be written when pre-handshake validation fails"
+        );
+        assert!(
+            crate::state::load_sharing_bearer_offload().await.is_none(),
+            "no bearer may be written when pre-handshake validation fails"
+        );
+
+        // Public Tailscale fallback host alongside valid LAN host must ALSO be rejected.
+        let err = pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            Some("8.8.8.8".into()),
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-1".into(),
+        )
+        .await
+        .expect_err("public Tailscale host must be rejected pre-handshake");
+        assert!(
+            matches!(err, AppError::InvalidEndpoint { .. }),
+            "expected InvalidEndpoint, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_rolls_back_phase2_state_on_downstream_failure_and_stamps_onboarding() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+        let (_server, srv_port) = office_server(&["Qwen-4B"]).await;
+        let state = client_state(srv_port, "omlx", "Qwen-4B").await;
+
+        // 1. Fresh pair fails in Phase 4 (settings write aborted by SQLite trigger):
+        //    Phase 2 metadata file and keychain bearer MUST be rolled back to absent.
+        {
+            let conn = state.db.conn().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_settings_write
+                 BEFORE UPDATE ON settings
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected phase 4 db failure');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let err = pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-Fail".into(),
+        )
+        .await
+        .expect_err("Phase 4 failure must bubble up");
+        assert!(err.to_string().contains("injected phase 4 db failure"));
+        assert!(
+            crate::state::load_paired_connection_offload()
+                .await
+                .is_none(),
+            "Phase 2 metadata must be rolled back on Phase 4 failure"
+        );
+        assert!(
+            crate::state::load_sharing_bearer_offload().await.is_none(),
+            "Phase 2 keychain bearer must be rolled back on Phase 4 failure"
+        );
+
+        // 2. Re-pair with an existing prior pairing: on failure, the PRIOR metadata
+        //    and PRIOR bearer must be restored intact.
+        let prior_conn = PairedConnection {
+            lan: Some("192.168.1.20".into()),
+            tailscale: None,
+            ports: ports(9999, None, None),
+            label: "Old-Server".into(),
+        };
+        store_sharing_bearer("prior-bearer-token").unwrap();
+        persist_connection_metadata(&prior_conn).unwrap();
+
+        let _ = pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-Fail-2".into(),
+        )
+        .await
+        .expect_err("re-pair Phase 4 failure must bubble up");
+        assert_eq!(
+            crate::state::load_paired_connection_offload().await,
+            Some(prior_conn),
+            "prior pairing metadata must be restored on rollback"
+        );
+        assert_eq!(
+            crate::state::load_sharing_bearer_offload().await.as_deref(),
+            Some("prior-bearer-token"),
+            "prior bearer must be restored on rollback"
+        );
+
+        // 3. Remove the trigger and pair successfully while onboarding_completed=false:
+        //    verify `onboarding_started` sentinel is stamped atomically.
+        {
+            let conn = state.db.conn().unwrap();
+            conn.execute_batch("DROP TRIGGER fail_settings_write;")
+                .unwrap();
+        }
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-OK".into(),
+        )
+        .await
+        .expect("pair succeeds after trigger removed");
+        let conn = state.db.conn().unwrap();
+        assert_eq!(
+            SettingsRepo::get(&conn, "onboarding_started")
+                .unwrap()
+                .as_deref(),
+            Some("1"),
+            "pairing while !onboarding_completed must stamp onboarding_started"
+        );
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

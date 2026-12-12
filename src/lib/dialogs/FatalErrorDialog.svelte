@@ -25,9 +25,9 @@
 </script>
 
 <div class="fatal-overlay">
-  <div class="fatal-dialog">
+  <div class="fatal-dialog" role="dialog" aria-modal="true" aria-labelledby="fatal-dialog-title">
     <div class="fatal-icon" aria-hidden="true">⚠️</div>
-    <h2>FerriScribe couldn't start</h2>
+    <h2 id="fatal-dialog-title">FerriScribe couldn't start</h2>
     <p>
       A critical error occurred during startup. This is usually caused by a
       corrupted database, a failed migration, or a file-system permissions
@@ -70,10 +70,12 @@
     background: var(--bg-card);
     color: var(--text-primary);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     padding: 28px;
     max-width: 560px;
     width: 100%;
+    max-height: 90vh;
+    overflow-y: auto;
     box-shadow: var(--shadow-lg);
     text-align: center;
   }

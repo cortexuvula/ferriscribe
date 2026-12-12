@@ -110,10 +110,84 @@ pub fn whisper_model_filename(model_id: &str) -> Option<&'static str> {
 // Available models
 // ---------------------------------------------------------------------------
 
+/// True iff `path` exists as a regular file with at least one byte.
+/// Prevents zero-byte / truncated placeholder files from reporting as
+/// downloaded.
+pub fn is_downloaded_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// Remove any orphaned `.tmp`, `.tmp.<uuid>`, or `.part` model download files
+/// under `models/whisper`, `models/pyannote`, `bin/cohere`, and `models/cohere/*`.
+/// Called on app boot to recover disk space after a crash or forced quit
+/// mid-download. Returns the count removed.
+pub fn sweep_orphaned_model_tmp_files(app_data_dir: &Path) -> usize {
+    let mut dirs = vec![
+        app_data_dir.join("models").join("whisper"),
+        app_data_dir.join("models").join("pyannote"),
+        app_data_dir.join("bin").join("cohere"),
+    ];
+    for id in COHERE_MODEL_IDS {
+        dirs.push(app_data_dir.join("models").join("cohere").join(id));
+    }
+    let mut removed = 0usize;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_tmp =
+                name.ends_with(".tmp") || name.contains(".tmp.") || name.ends_with(".part");
+            if !is_tmp {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) && std::fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(
+            count = removed,
+            "Swept orphaned temporary model download file(s)"
+        );
+    }
+    removed
+}
+
+/// RAII guard that removes a staging temp file on drop unless `defuse()` is
+/// called after the atomic rename succeeds.
+struct ModelTmpCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl ModelTmpCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for ModelTmpCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// List all available Whisper models with their download status.
 ///
 /// Checks each model's expected path under `app_data_dir` and sets `downloaded: true`
-/// if the file exists.
+/// if the file exists and has non-zero size.
 pub fn available_whisper_models(app_data_dir: &Path) -> Vec<ModelInfo> {
     let models_raw = [
         (
@@ -177,7 +251,7 @@ pub fn available_whisper_models(app_data_dir: &Path) -> Vec<ModelInfo> {
                 size_bytes: *size_bytes,
                 download_url: url.to_string(),
                 description: description.to_string(),
-                downloaded: path.exists(),
+                downloaded: is_downloaded_file(&path),
             }
         })
         .collect()
@@ -212,7 +286,7 @@ pub fn available_pyannote_models(app_data_dir: &Path) -> Vec<ModelInfo> {
                 size_bytes: *size_bytes,
                 download_url: url.to_string(),
                 description: description.to_string(),
-                downloaded: path.exists(),
+                downloaded: is_downloaded_file(&path),
             }
         })
         .collect()
@@ -237,6 +311,24 @@ pub async fn download_model<F>(url: &str, dest_path: &Path, on_progress: F) -> R
 where
     F: Fn(u64, u64) + Send + 'static,
 {
+    download_model_cancellable(url, dest_path, None, on_progress).await
+}
+
+/// Cancellable variant of [`download_model`].
+///
+/// Streams into a unique staging file (`<filename>.tmp.<uuid>`) guarded by an
+/// RAII cleanup guard so concurrent or aborted attempts never collide or leak
+/// partial files on disk. Atomically renames into `dest_path` only after the
+/// full transfer succeeds.
+pub async fn download_model_cancellable<F>(
+    url: &str,
+    dest_path: &Path,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    on_progress: F,
+) -> Result<(), SttError>
+where
+    F: Fn(u64, u64) + Send + 'static,
+{
     // Ensure parent directory exists
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
@@ -244,11 +336,36 @@ where
         })?;
     }
 
-    let tmp_path = dest_path.with_extension("tmp");
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model");
+    let tmp_path = dest_path.with_file_name(format!("{file_name}.tmp.{}", uuid::Uuid::new_v4()));
+    let mut tmp_guard = ModelTmpCleanupGuard::new(tmp_path.clone());
 
-    medical_core::net::download_file(url, &tmp_path, None, on_progress)
+    medical_core::net::download_file_cancellable(url, &tmp_path, None, cancel.clone(), on_progress)
         .await
-        .map_err(|e| SttError::ModelDownload(format!("Failed to download from {url}: {e}")))?;
+        .map_err(|e| match e {
+            medical_core::net::DownloadError::Cancelled => SttError::Cancelled,
+            other => SttError::ModelDownload(format!("Failed to download from {url}: {other}")),
+        })?;
+
+    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(SttError::Cancelled);
+    }
+
+    // Refuse to publish a zero-byte model file.
+    let meta = tokio::fs::metadata(&tmp_path).await.map_err(|e| {
+        SttError::ModelDownload(format!(
+            "Failed to inspect downloaded file {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    if meta.len() == 0 {
+        return Err(SttError::ModelDownload(
+            "Downloaded model file was empty (0 bytes)".into(),
+        ));
+    }
 
     // Atomic rename
     tokio::fs::rename(&tmp_path, dest_path).await.map_err(|e| {
@@ -258,6 +375,7 @@ where
             dest_path.display()
         ))
     })?;
+    tmp_guard.defuse();
 
     Ok(())
 }
@@ -1311,7 +1429,36 @@ pub async fn download_cohere<F>(data_dir: &Path, id: &str, on_progress: F) -> Re
 where
     F: Fn(u64, u64) + Send + Sync + 'static,
 {
-    let _guard = std::sync::Arc::new(COHERE_LOCK.lock().await);
+    download_cohere_cancellable(data_dir, id, None, on_progress).await
+}
+
+/// Cancellable variant of [`download_cohere`].
+///
+/// Threads `cancel` through the lock wait, streamed HTTP downloads
+/// (`download_file_cancellable`), and pre-extraction / per-file boundaries,
+/// using unique `.tmp.<uuid>` staging files guarded by drop-cleanup so
+/// cancellation never leaves partial artifacts or hangs callers.
+pub async fn download_cohere_cancellable<F>(
+    data_dir: &Path,
+    id: &str,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    on_progress: F,
+) -> Result<(), SttError>
+where
+    F: Fn(u64, u64) + Send + Sync + 'static,
+{
+    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(SttError::Cancelled);
+    }
+    let lock_guard = match &cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(SttError::Cancelled),
+            guard = COHERE_LOCK.lock() => guard,
+        },
+        None => COHERE_LOCK.lock().await,
+    };
+    let _guard = std::sync::Arc::new(lock_guard);
     if id == COHERE_RUNTIME_ID {
         let (asset, hash) = cohere_runtime_asset()?;
         let info = cohere_runtime_info(data_dir)?;
@@ -1326,15 +1473,30 @@ where
         {
             return Ok(());
         }
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(SttError::Cancelled);
+        }
         let root = data_dir.join("bin/cohere");
         tokio::fs::create_dir_all(&root)
             .await
             .map_err(|e| SttError::ModelDownload(e.to_string()))?;
-        let archive = root.join("runtime.zip.part");
+        let archive = root.join(format!("runtime.zip.tmp.{}", uuid::Uuid::new_v4()));
         let _archive_cleanup = RemoveOnDrop(archive.clone());
-        medical_core::net::download_file(&info.download_url, &archive, Some(hash), on_progress)
-            .await
-            .map_err(|e| SttError::ModelDownload(e.to_string()))?;
+        medical_core::net::download_file_cancellable(
+            &info.download_url,
+            &archive,
+            Some(hash),
+            cancel.clone(),
+            on_progress,
+        )
+        .await
+        .map_err(|e| match e {
+            medical_core::net::DownloadError::Cancelled => SttError::Cancelled,
+            other => SttError::ModelDownload(other.to_string()),
+        })?;
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(SttError::Cancelled);
+        }
         install_runtime_archive_guarded(
             &root,
             &archive,
@@ -1355,6 +1517,9 @@ where
         let progress = std::sync::Arc::new(on_progress);
         let mut receipts = Vec::new();
         for file in bundle.files {
+            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(SttError::Cancelled);
+            }
             let destination = path.join(file.name);
             let verify_path = destination.clone();
             let valid =
@@ -1365,36 +1530,50 @@ where
                 receipts.push(receipt);
                 continue;
             }
+            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(SttError::Cancelled);
+            }
             let progress = progress.clone();
-            let staging = destination.with_extension("part");
-            medical_core::net::download_file(
+            let staging = path.join(format!("{}.tmp.{}", file.name, uuid::Uuid::new_v4()));
+            let mut staging_guard = ModelTmpCleanupGuard::new(staging.clone());
+            medical_core::net::download_file_cancellable(
                 &format!(
                     "https://huggingface.co/CohereLabs/{id}/resolve/{}/{}",
                     bundle.revision, file.name
                 ),
                 &staging,
                 Some(file.sha256),
+                cancel.clone(),
                 move |done, total| progress(done, total),
             )
             .await
-            .map_err(|e| SttError::ModelDownload(e.to_string()))?;
+            .map_err(|e| match e {
+                medical_core::net::DownloadError::Cancelled => SttError::Cancelled,
+                other => SttError::ModelDownload(other.to_string()),
+            })?;
+            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(SttError::Cancelled);
+            }
             if tokio::fs::metadata(&staging)
                 .await
                 .map_err(|e| SttError::ModelDownload(e.to_string()))?
                 .len()
                 != file.size
             {
-                let _ = tokio::fs::remove_file(&staging).await;
                 return Err(SttError::ModelDownload(
                     "Cohere model file size mismatch".into(),
                 ));
             }
-            tokio::fs::rename(staging, &destination)
+            tokio::fs::rename(&staging, &destination)
                 .await
                 .map_err(|e| SttError::ModelDownload(e.to_string()))?;
+            staging_guard.defuse();
             receipts.push(file_receipt(&destination, file).ok_or_else(|| {
                 SttError::ModelDownload("Cohere model metadata changed after verification".into())
             })?);
+        }
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(SttError::Cancelled);
         }
         write_receipt(
             &path.join("verified-bundle.json"),
@@ -2141,5 +2320,206 @@ mod tests {
                 m.id
             );
         }
+    }
+
+    #[test]
+    fn zero_byte_model_files_are_not_reported_as_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let whisper_file = whisper_model_path(dir.path(), "ggml-base.bin");
+        std::fs::create_dir_all(whisper_file.parent().unwrap()).unwrap();
+        std::fs::write(&whisper_file, b"").unwrap();
+
+        let pyannote_file = pyannote_model_path(dir.path(), "segmentation-3.0.onnx");
+        std::fs::create_dir_all(pyannote_file.parent().unwrap()).unwrap();
+        std::fs::write(&pyannote_file, b"").unwrap();
+
+        let whisper = available_whisper_models(dir.path());
+        assert!(
+            !whisper.iter().find(|m| m.id == "base").unwrap().downloaded,
+            "zero-byte whisper file must not report downloaded"
+        );
+        let pyannote = available_pyannote_models(dir.path());
+        assert!(
+            !pyannote
+                .iter()
+                .find(|m| m.id == "pyannote-segmentation")
+                .unwrap()
+                .downloaded,
+            "zero-byte pyannote file must not report downloaded"
+        );
+
+        std::fs::write(&whisper_file, b"weights").unwrap();
+        std::fs::write(&pyannote_file, b"onnx").unwrap();
+        assert!(
+            available_whisper_models(dir.path())
+                .iter()
+                .find(|m| m.id == "base")
+                .unwrap()
+                .downloaded
+        );
+        assert!(
+            available_pyannote_models(dir.path())
+                .iter()
+                .find(|m| m.id == "pyannote-segmentation")
+                .unwrap()
+                .downloaded
+        );
+    }
+
+    #[test]
+    fn sweep_orphaned_model_tmp_files_cleans_only_tmp_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let wdir = whisper_dir(dir.path());
+        let pdir = pyannote_dir(dir.path());
+        std::fs::create_dir_all(&wdir).unwrap();
+        std::fs::create_dir_all(&pdir).unwrap();
+
+        let real_w = wdir.join("ggml-base.bin");
+        let legacy_tmp = wdir.join("ggml-base.tmp");
+        let uuid_tmp = wdir.join("ggml-large-v3-turbo.bin.tmp.1234-5678");
+        let real_p = pdir.join("segmentation-3.0.onnx");
+        let p_tmp = pdir.join("segmentation-3.0.onnx.tmp.abcd");
+
+        for p in [&real_w, &legacy_tmp, &uuid_tmp, &real_p, &p_tmp] {
+            std::fs::write(p, b"data").unwrap();
+        }
+
+        let removed = sweep_orphaned_model_tmp_files(dir.path());
+        assert_eq!(removed, 3);
+        assert!(real_w.exists());
+        assert!(real_p.exists());
+        assert!(!legacy_tmp.exists());
+        assert!(!uuid_tmp.exists());
+        assert!(!p_tmp.exists());
+    }
+
+    #[tokio::test]
+    async fn download_model_cancellable_rejects_zero_byte_and_honors_cancel() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/empty.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(Vec::<u8>::new()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/slow.bin"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(vec![1u8; 1024])
+                    .set_delay(std::time::Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let empty_dest = dir.path().join("models/whisper/ggml-empty.bin");
+        let err = download_model_cancellable(
+            &format!("{}/empty.bin", server.uri()),
+            &empty_dest,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("zero-byte response must be rejected");
+        assert!(matches!(err, SttError::ModelDownload(_)));
+        assert!(!empty_dest.exists());
+        // No leftover .tmp.* files in directory
+        let remaining: Vec<_> = std::fs::read_dir(empty_dest.parent().unwrap())
+            .unwrap()
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "temp file must be cleaned up on error"
+        );
+
+        // Pre-cancelled token aborts immediately without writing dest or tmp.
+        let slow_dest = dir.path().join("models/whisper/ggml-slow.bin");
+        let token = tokio_util::sync::CancellationToken::new();
+        let cancel_clone = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            cancel_clone.cancel();
+        });
+        let err = download_model_cancellable(
+            &format!("{}/slow.bin", server.uri()),
+            &slow_dest,
+            Some(token),
+            |_, _| {},
+        )
+        .await
+        .expect_err("cancelled download must return Err");
+        assert!(matches!(err, SttError::Cancelled));
+        assert!(!slow_dest.exists());
+        let remaining: Vec<_> = std::fs::read_dir(slow_dest.parent().unwrap())
+            .unwrap()
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "temp file must be cleaned up on cancel"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_cohere_cancellable_aborts_cleanly_for_runtime_and_model_and_during_lock_wait()
+    {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Pre-cancelled token aborts both runtime and model IDs immediately with SttError::Cancelled.
+        let pre_cancelled = tokio_util::sync::CancellationToken::new();
+        pre_cancelled.cancel();
+        for id in [COHERE_RUNTIME_ID, "cohere-transcribe-2.0"] {
+            let err =
+                download_cohere_cancellable(dir.path(), id, Some(pre_cancelled.clone()), |_, _| {})
+                    .await
+                    .expect_err("pre-cancelled cohere download must fail");
+            assert!(
+                matches!(err, SttError::Cancelled),
+                "expected Cancelled for {id}, got {err:?}"
+            );
+        }
+
+        // 2. Cancelling while waiting on COHERE_LOCK aborts cleanly instead of hanging.
+        let lock_holder = COHERE_LOCK.lock().await;
+        let wait_token = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = wait_token.clone();
+        let data_dir = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            download_cohere_cancellable(
+                &data_dir,
+                "cohere-transcribe-2.0",
+                Some(wait_token),
+                |_, _| {},
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        cancel_trigger.cancel();
+        let err = task
+            .await
+            .unwrap()
+            .expect_err("lock-waiting cohere download must cancel");
+        assert!(matches!(err, SttError::Cancelled));
+        drop(lock_holder);
+
+        // 3. Orphaned Cohere .tmp.* and legacy .part files are swept on boot.
+        let cohere_bin = dir.path().join("bin/cohere");
+        let cohere_model = dir.path().join("models/cohere/cohere-transcribe-2.0");
+        std::fs::create_dir_all(&cohere_bin).unwrap();
+        std::fs::create_dir_all(&cohere_model).unwrap();
+        let runtime_tmp = cohere_bin.join("runtime.zip.tmp.1234");
+        let runtime_part = cohere_bin.join("runtime.zip.part");
+        let model_tmp = cohere_model.join("model.safetensors.tmp.abcd");
+        let model_real = cohere_model.join("config.json");
+        for p in [&runtime_tmp, &runtime_part, &model_tmp, &model_real] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        assert_eq!(sweep_orphaned_model_tmp_files(dir.path()), 3);
+        assert!(!runtime_tmp.exists());
+        assert!(!runtime_part.exists());
+        assert!(!model_tmp.exists());
+        assert!(model_real.exists());
     }
 }

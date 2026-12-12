@@ -117,6 +117,20 @@ export interface TrashedRecordingSummary {
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type ResolvedTheme = 'light' | 'dark';
 
+/** Public identity & trust expectations the source holds a remote backup target
+ *  to before uploading. Mirrors `BackupSourceQualification` in
+ *  `crates/core/src/types/settings.rs` (`#[serde(deny_unknown_fields)]`). */
+export interface BackupSourceQualification {
+  version: number;
+  target_url: string;
+  target_id: string;
+  recovery_domain: string;
+  key_epoch: number;
+  verifier_epoch: number;
+  scope: string;
+  trust_root_pem?: string | null;
+}
+
 export interface AppConfig {
   theme: ThemePreference;
   language: string;
@@ -233,6 +247,11 @@ export interface AppConfig {
    *  folder) — alternative to `backup_target_url`, mutually exclusive
    *  with it. Mirrors `backup_dest_path` in crates/core settings.rs. */
   backup_dest_path: string | null;
+  /** Backend-owned remote backup target trust qualification; null until
+   *  configured via `backup_configure_agent`. Mirrors
+   *  `backup_source_qualification: Option<BackupSourceQualification>` in
+   *  `crates/core/src/types/settings.rs`. */
+  backup_source_qualification?: BackupSourceQualification | null;
   // Onboarding
   onboarding_completed: boolean;
   /** ISO timestamp of when the user accepted the Terms of Service.

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const mockInvoke = vi.fn();
 const mockListen = vi.fn(async () => () => {});
-const mockOpen = vi.fn(async () => null);
+const mockOpen = vi.fn<() => Promise<string | null>>(async () => null);
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...a: unknown[]) => mockInvoke(...(a as [])),
@@ -22,10 +22,14 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 vi.mock('@tauri-apps/plugin-opener', () => ({
   revealItemInDir: vi.fn(),
 }));
+const mockSettingsLoad = vi.fn(async () => true);
+const mockApplyCommitted = vi.fn();
+
 vi.mock('../../stores/settings.svelte', () => ({
   settings: {
     loaded: true,
-    load: async () => {},
+    load: () => mockSettingsLoad(),
+    applyCommitted: (cfg: unknown) => mockApplyCommitted(cfg),
     state: {
       backup_target_url: null,
       backup_append_token: null,
@@ -79,6 +83,9 @@ function statusPayload(over: Record<string, unknown> = {}) {
 afterEach(() => {
   cleanup();
   mockInvoke.mockReset();
+  mockOpen.mockReset();
+  mockSettingsLoad.mockClear();
+  mockApplyCommitted.mockClear();
 });
 
 describe('BackupWizard (Stage07 B2b2)', () => {
@@ -549,5 +556,67 @@ describe('BackupWizard (Stage09 P3/P4/P7)', () => {
     await fireEvent.click(screen.getByTestId('save-target-config'));
     await waitFor(() => screen.getByTestId('save-error'));
     expect(screen.getByTestId('save-error').getAttribute('role')).toBe('alert');
+  });
+
+  it('ONB-03: refreshes settings.load() after backup_configure_agent and backup_install_schedule', async () => {
+    mockOpen.mockResolvedValue('/Volumes/ClinicUSB');
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload({ scheduleSupported: true }));
+      if (cmd === 'backup_configure_agent')
+        return Promise.resolve({ configured: true, targetId: 'target-12345678', scope: 'DEVICE' });
+      if (cmd === 'backup_test_destination')
+        return Promise.resolve({ writable: true, freeBytes: 50e9, problem: null });
+      if (cmd === 'backup_install_schedule') return Promise.resolve('installed');
+      return Promise.resolve({});
+    });
+
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('Backup server (advanced)'));
+    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await fireEvent.input(screen.getByLabelText('Target URL'), {
+      target: { value: 'https://backup.example.com/' },
+    });
+    await fireEvent.input(screen.getByLabelText(/Admin trust export/), {
+      target: { value: TRUST_EXPORT },
+    });
+    await fireEvent.click(screen.getByTestId('save-target-config'));
+    await waitFor(() => screen.getByTestId('saved-config'));
+    expect(mockSettingsLoad).toHaveBeenCalledTimes(1);
+
+    // Switch to folder, advance through escrow to schedule, install schedule.
+    await fireEvent.click(screen.getByText('USB or external drive'));
+    await waitFor(() => screen.getByText(/FerriScribe can write here/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByText(/Print your recovery key/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByRole('button', { name: 'Turn on daily backups' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Turn on daily backups' }));
+    await waitFor(() => screen.getByText(/Daily backups scheduled/));
+    expect(mockSettingsLoad).toHaveBeenCalledTimes(2);
+  });
+
+  it('ONB-18: on non-macOS (!scheduleSupported), persists folder via backup_configure_folder and applies committed AppConfig', async () => {
+    const committedCfg = { backup_dest_path: '/mnt/usb-backup' };
+    mockOpen.mockResolvedValue('/mnt/usb-backup');
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload({ scheduleSupported: false }));
+      if (cmd === 'backup_test_destination')
+        return Promise.resolve({ writable: true, freeBytes: 25e9, problem: null });
+      if (cmd === 'backup_configure_folder') return Promise.resolve(committedCfg);
+      return Promise.resolve({});
+    });
+
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('USB or external drive'));
+    await fireEvent.click(screen.getByText('USB or external drive'));
+    await waitFor(() => screen.getByText(/FerriScribe can write here/));
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByText(/Print your recovery key/));
+
+    expect(mockInvoke).toHaveBeenCalledWith('backup_configure_folder', {
+      destPath: '/mnt/usb-backup',
+    });
+    expect(mockApplyCommitted).toHaveBeenCalledWith(committedCfg);
   });
 });

@@ -409,6 +409,15 @@ fn parse_shortcut(s: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Whether the global screenshot-OCR shortcut should be registered.
+///
+/// Deferred until the clinician has accepted the Terms of Service and completed
+/// first-run onboarding so fresh installs never activate global shortcuts
+/// before consent.
+pub fn should_register_hotkey(config: &AppConfig) -> bool {
+    config.screenshot_ocr_hotkey_enabled && super::settings::is_consented(config)
+}
+
 /// (Re)register the screenshot-OCR hotkey to match `config`. Called at boot
 /// and after every settings save. Idempotent: unregisters everything first.
 ///
@@ -420,7 +429,7 @@ pub fn sync_hotkey_registration(app: &tauri::AppHandle, config: &AppConfig) {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let shortcuts = app.global_shortcut();
     let _ = shortcuts.unregister_all();
-    if !config.screenshot_ocr_hotkey_enabled {
+    if !should_register_hotkey(config) {
         return;
     }
     let hotkey = resolve_hotkey(config);
@@ -645,5 +654,33 @@ mod tests {
     fn applescript_escape_quotes_and_backslashes() {
         assert_eq!(applescript_escape("say \"hi\""), "say \\\"hi\\\"");
         assert_eq!(applescript_escape("back\\slash"), "back\\\\slash");
+    }
+
+    #[test]
+    fn should_register_hotkey_requires_enabled_tos_and_onboarding() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.screenshot_ocr_hotkey_enabled);
+        assert!(
+            !should_register_hotkey(&cfg),
+            "fresh install before ToS/onboarding must defer hotkey registration"
+        );
+
+        cfg.tos_accepted_at = Some("2026-12-12T00:00:00Z".into());
+        assert!(
+            !should_register_hotkey(&cfg),
+            "ToS accepted alone before onboarding completes must stay deferred"
+        );
+
+        cfg.onboarding_completed = true;
+        assert!(
+            should_register_hotkey(&cfg),
+            "enabled + ToS + onboarding complete must register"
+        );
+
+        cfg.screenshot_ocr_hotkey_enabled = false;
+        assert!(
+            !should_register_hotkey(&cfg),
+            "disabled toggle must not register"
+        );
     }
 }

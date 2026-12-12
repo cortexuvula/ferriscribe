@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { AppConfig } from '../types';
 
 /** Public aggregate coverage (camelCase mirror of the Rust DTO). */
 export interface CoverageSummary {
@@ -141,6 +142,10 @@ export function installBackupSchedule(
   destPath: string | null,
 ): Promise<string> {
   return invoke('backup_install_schedule', { hour, minute, url, token, destPath });
+}
+
+export async function backupConfigureFolder(destPath: string): Promise<AppConfig> {
+  return invoke<AppConfig>('backup_configure_folder', { destPath });
 }
 
 export function testBackupDestination(destPath: string): Promise<DestinationProbe> {

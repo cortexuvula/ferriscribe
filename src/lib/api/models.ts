@@ -26,6 +26,10 @@ export async function downloadModel(modelId: string): Promise<void> {
   return invoke('download_model', { modelId });
 }
 
+export async function cancelModelDownload(modelId: string): Promise<boolean> {
+  return invoke<boolean>('cancel_model_download', { modelId });
+}
+
 export async function deleteModel(modelId: string): Promise<void> {
   return invoke('delete_model', { modelId });
 }

@@ -49,9 +49,9 @@
 
   function onPairUrlEvent(e: Event) {
     const detail = (e as CustomEvent<string>).detail;
-    if (typeof detail === 'string' && detail.startsWith('ferriscribe://pair?')) {
-      pairing.pasteUrl = detail;
-      pairing.pairFromUrl();
+    if (typeof detail === 'string' && detail.trim().startsWith('ferriscribe://pair?')) {
+      pairing.pasteUrl = detail.trim();
+      void pairing.pairFromUrl();
     }
   }
 
@@ -68,6 +68,7 @@
 
   onDestroy(() => {
     window.removeEventListener('ferriscribe-pair-url', onPairUrlEvent);
+    pairing.dispose();
   });
 </script>
 
@@ -88,10 +89,10 @@
       <p class="hint">
         Models from the office server are available under Settings &rarr; AI Models.
       </p>
-      <button class="btn btn-danger" disabled={unpairBusy} onclick={unpair}>
+      <button type="button" class="btn btn-danger" disabled={unpairBusy} onclick={unpair}>
         {unpairBusy ? 'Unpairing…' : 'Unpair'}
       </button>
-      {#if pairing.error}<div class="error">{pairing.error}</div>{/if}
+      {#if pairing.error}<div class="error" role="alert">{pairing.error}</div>{/if}
     </div>
   {:else}
     <div class="label-row">
@@ -107,6 +108,9 @@
     <div class="discovery">
       <h4>Found on your network</h4>
       {#if pairing.scanning}<p class="hint">Scanning…</p>{/if}
+      {#if pairing.scanError}
+        <p class="error" role="alert">{pairing.scanError}</p>
+      {/if}
       {#if !pairing.scanning && pairing.deduped.length === 0}
         <p class="hint">No servers found. Either no office server is running,
         or your Wi-Fi blocks discovery (UniFi / Meraki client isolation).
@@ -114,18 +118,67 @@
       {/if}
       <ul class="servers">
         {#each pairing.deduped as d (d.instance_name)}
-          <li>
-            <div class="server-info">
-              <strong class="server-name">{friendlyName(d)}</strong>
-              {#if d.host && d.host !== friendlyName(d)}
-                <span class="server-host">{d.host}</span>
-              {/if}
+          {@const isPending = pairing.pendingDiscovered?.instance_name === d.instance_name}
+          <li class="server-item">
+            <div class="server-row">
+              <div class="server-info">
+                <strong class="server-name">{friendlyName(d)}</strong>
+                {#if d.host && d.host !== friendlyName(d)}
+                  <span class="server-host">{d.host}</span>
+                {/if}
+              </div>
+              <button
+                type="button"
+                class="btn btn-primary"
+                disabled={pairing.busy}
+                onclick={() => pairing.startDiscoveredPin(d)}
+              >
+                {isPending ? 'Enter code' : 'Connect'}
+              </button>
             </div>
-            <button class="btn btn-primary" onclick={() => pairing.pairDiscovered(d)}>Connect</button>
+            {#if isPending}
+              <div class="pin-box">
+                <label class="pin-label" for="client-pair-pin">
+                  Enter the 6-digit code shown on <strong>{friendlyName(d)}</strong>
+                </label>
+                <div class="pin-controls">
+                  <input
+                    id="client-pair-pin"
+                    type="text"
+                    inputmode="numeric"
+                    autocomplete="one-time-code"
+                    maxlength="6"
+                    placeholder="123456"
+                    bind:value={pairing.pinCode}
+                    disabled={pairing.busy}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter' && !pairing.busy) void pairing.submitDiscoveredPin();
+                      if (e.key === 'Escape' && !pairing.busy) pairing.cancelDiscoveredPin();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    disabled={pairing.busy}
+                    onclick={() => void pairing.submitDiscoveredPin()}
+                  >
+                    {pairing.busy ? 'Pairing…' : 'Pair'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={pairing.busy}
+                    onclick={() => pairing.cancelDiscoveredPin()}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            {/if}
           </li>
         {/each}
       </ul>
-      <button class="btn" onclick={() => pairing.rescan()} disabled={pairing.scanning}>
+      <button type="button" class="btn" onclick={() => pairing.rescan()} disabled={pairing.scanning || pairing.busy}>
         {pairing.scanning ? 'Scanning…' : 'Rescan'}
       </button>
     </div>
@@ -135,16 +188,17 @@
       <input
         bind:value={pairing.pasteUrl}
         placeholder="ferriscribe://pair?..."
+        disabled={pairing.busy}
         onkeydown={(e) => {
           if (e.key === 'Enter' && !pairing.busy) void pairing.pairFromUrl();
         }}
       />
-      <button class="btn btn-primary" disabled={pairing.busy} onclick={() => pairing.pairFromUrl()}>
+      <button type="button" class="btn btn-primary" disabled={pairing.busy} onclick={() => void pairing.pairFromUrl()}>
         {pairing.busy ? 'Pairing…' : 'Pair'}
       </button>
     </div>
 
-    {#if pairing.error}<div class="error">{pairing.error}</div>{/if}
+    {#if pairing.error}<div class="error" role="alert">{pairing.error}</div>{/if}
   {/if}
 </section>
 
@@ -153,13 +207,18 @@
   .hint { color: var(--text-secondary); }
 
   .servers { list-style: none; padding: 0; margin: 0 0 0.5rem 0; }
-  .servers li {
+  .server-item {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.6rem 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .server-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 1rem;
-    padding: 0.6rem 0;
-    border-bottom: 1px solid var(--border);
   }
   .server-info { display: flex; flex-direction: column; gap: 0.15rem; }
   .server-name { font-size: 1rem; }
@@ -167,6 +226,35 @@
     font-size: 0.85rem;
     color: var(--text-secondary);
     font-family: var(--font-mono);
+  }
+  .pin-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    padding: 0.65rem 0.75rem;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+  .pin-label {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+  }
+  .pin-controls {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+  .pin-controls input {
+    width: 8.5rem;
+    padding: 0.4rem 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    letter-spacing: 0.12em;
   }
 
   .label-row {
@@ -227,7 +315,7 @@
   .paired-details dt { color: var(--text-secondary); }
   .paired-details dd { margin: 0; }
   .paired-details code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--font-mono);
   }
 
   .btn {
@@ -243,6 +331,10 @@
   .btn:hover:not(:disabled) {
     background: var(--bg-hover);
     border-color: var(--accent);
+  }
+  .btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
   .btn-primary {
     background: var(--accent-solid);

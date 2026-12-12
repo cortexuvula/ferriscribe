@@ -45,6 +45,79 @@ pub fn join_err(e: tokio::task::JoinError) -> AppError {
     AppError::Other(format!("Task join error: {e}"))
 }
 
+/// Strip Windows extended-length verbatim prefixes (`\\?\` and `\\?\UNC\`)
+/// returned by `Path::canonicalize()` on Windows so system-directory checks
+/// cannot be bypassed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Check a Windows path string (which may carry a `\\?\` verbatim prefix)
+/// against Windows system directories using component-wise prefix matching.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn check_windows_system_dirs(raw: &str) -> AppResult<()> {
+    let stripped = strip_windows_verbatim_prefix(raw);
+    let normalized = stripped.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let win_dangerous = [
+        "C:\\Windows",
+        "C:\\Program Files",
+        "C:\\Program Files (x86)",
+        "C:\\ProgramData",
+    ];
+    for d in &win_dangerous {
+        let d_lower = d.to_ascii_lowercase();
+        if lower == d_lower || lower.starts_with(&format!("{d_lower}\\")) {
+            return Err(AppError::Other(format!(
+                "Access denied: path targets a system directory ({d})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Check a canonical Unix/macOS path against dangerous system directories
+/// using component-wise [`Path::starts_with`] so sibling names such as
+/// `/libdata` are not falsely rejected by `/lib`.
+pub(crate) fn check_unix_system_dirs(canonical: &Path) -> AppResult<()> {
+    let dangerous = [
+        "/etc",
+        "/private/etc",
+        "/var",
+        "/private/var",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/root",
+        "/lib",
+        "/lib64",
+        "/System",
+        "/Library",
+    ];
+    for d in &dangerous {
+        if canonical.starts_with(Path::new(d)) {
+            return Err(AppError::Other(format!(
+                "Access denied: path targets a system directory ({d})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate that a user-supplied file path is safe to read from or write to.
 /// Rejects paths that traverse outside the allowed directories.
 /// For SAVE operations (export), the path should be under a user-chosen directory
@@ -72,49 +145,69 @@ pub fn validate_user_path(path: &str) -> AppResult<PathBuf> {
         canonical_parent.join(p.file_name().unwrap_or_default())
     };
 
-    // Block known-dangerous paths.
-    let dangerous = [
-        "/etc", "/var", "/usr", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys", "/root", "/lib",
-    ];
-    let canonical_str = canonical.to_string_lossy();
-    for d in &dangerous {
-        if canonical_str.starts_with(d) {
-            return Err(AppError::Other(format!(
-                "Access denied: path targets a system directory ({d})"
-            )));
-        }
-    }
+    // Block known-dangerous system directories (component-wise).
+    check_unix_system_dirs(&canonical)?;
 
-    // Windows: block system directories
+    // Windows: strip `\\?\` verbatim prefix and block system directories.
     #[cfg(target_os = "windows")]
     {
-        let win_dangerous = ["C:\\Windows", "C:\\Program Files", "C:\\ProgramData"];
-        for d in &win_dangerous {
-            if canonical_str.to_lowercase().starts_with(&d.to_lowercase()) {
-                return Err(AppError::Other(format!(
-                    "Access denied: path targets a system directory ({d})"
-                )));
-            }
-        }
+        let canonical_str = canonical.to_string_lossy();
+        check_windows_system_dirs(&canonical_str)?;
     }
 
-    // Block hidden files that could be used for persistence (e.g., .bashrc, .ssh/authorized_keys).
-    let file_name = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let blocked_files = [
+    // Block hidden files/directories used for persistence (e.g., .bashrc, .ssh/authorized_keys)
+    // using component-wise inspection.
+    let blocked_components = [
         ".bashrc",
         ".bash_profile",
         ".profile",
         ".ssh",
         "authorized_keys",
     ];
-    for f in &blocked_files {
-        if file_name == *f || canonical_str.contains(&format!("/{f}")) {
+    for component in canonical.components() {
+        if let std::path::Component::Normal(name) = component
+            && let Some(name_str) = name.to_str()
+            && blocked_components.contains(&name_str)
+        {
             return Err(AppError::Other(format!(
-                "Access denied: path targets a sensitive file ({f})"
+                "Access denied: path targets a sensitive file ({name_str})"
             )));
         }
     }
 
+    Ok(canonical)
+}
+
+/// Validate that `raw_path` points to a safe, existing, writable directory
+/// suitable for storing audio recordings or backups.
+pub(crate) fn validate_writable_directory(raw_path: &str, label: &str) -> AppResult<PathBuf> {
+    let canonical = validate_user_path(raw_path)?;
+    if !canonical.is_dir() {
+        return Err(AppError::InvalidInput(format!(
+            "{label} folder not found or is not a directory"
+        )));
+    }
+    let probe = canonical.join(format!(".ferriscribe-probe-{}", uuid::Uuid::new_v4()));
+    let write_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(b"probe")
+        });
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&probe);
+        return Err(AppError::InvalidInput(format!(
+            "FerriScribe cannot write to this {label} folder — check folder permissions"
+        )));
+    }
+    if let Err(e) = std::fs::remove_file(&probe) {
+        tracing::warn!(error = %e, "could not remove directory write probe");
+        return Err(AppError::InvalidInput(format!(
+            "FerriScribe cannot clean up files in this {label} folder — check folder permissions"
+        )));
+    }
     Ok(canonical)
 }
 
@@ -304,5 +397,80 @@ mod tests {
             unwrap_app_error_message_ref(&AppError::Cancelled),
             "Cancelled"
         );
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Windows\System32"),
+            r"C:\Windows\System32"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\file"),
+            r"\\server\share\file"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\Users\dr"),
+            r"C:\Users\dr"
+        );
+    }
+
+    #[test]
+    fn check_windows_system_dirs_blocks_verbatim_system_paths_and_allows_siblings() {
+        assert!(check_windows_system_dirs(r"\\?\C:\Windows\System32\cmd.exe").is_err());
+        assert!(check_windows_system_dirs(r"\\?\c:\windows").is_err());
+        assert!(check_windows_system_dirs(r"\\?\C:\Program Files\App").is_err());
+        assert!(check_windows_system_dirs(r"\\?\C:\ProgramData\Secret").is_err());
+        // Sibling prefix must NOT be falsely rejected.
+        assert!(check_windows_system_dirs(r"\\?\C:\WindowsBackup\recordings").is_ok());
+        assert!(check_windows_system_dirs(r"\\?\C:\Users\clinician\Recordings").is_ok());
+    }
+
+    #[test]
+    fn check_unix_system_dirs_blocks_macos_private_and_system_but_allows_siblings() {
+        for blocked in [
+            "/etc",
+            "/etc/hosts",
+            "/private/etc/hosts",
+            "/var/log",
+            "/private/var/log",
+            "/System/Library/CoreServices",
+            "/Library/Preferences",
+            "/lib/x86_64-linux-gnu",
+        ] {
+            assert!(
+                check_unix_system_dirs(Path::new(blocked)).is_err(),
+                "{blocked} must be blocked"
+            );
+        }
+        for allowed in [
+            "/libdata/ferriscribe",
+            "/etcetera/notes",
+            "/private/tmp/ferriscribe-test",
+            "/Users/clinician/Recordings",
+            "/Volumes/ClinicBackup",
+        ] {
+            assert!(
+                check_unix_system_dirs(Path::new(allowed)).is_ok(),
+                "{allowed} must NOT be falsely blocked"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_user_path_blocks_relative_system_and_dotfiles_and_allows_tmp() {
+        assert!(validate_user_path("relative/path").is_err());
+        assert!(validate_user_path("/etc/hosts").is_err());
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let ok_file = dir.path().join("notes.pdf");
+        assert!(validate_user_path(&ok_file.to_string_lossy()).is_ok());
+
+        let ssh_dir = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let auth_keys = ssh_dir.join("authorized_keys");
+        assert!(validate_user_path(&auth_keys.to_string_lossy()).is_err());
+        let bashrc = dir.path().join(".bashrc");
+        assert!(validate_user_path(&bashrc.to_string_lossy()).is_err());
     }
 }

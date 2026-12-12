@@ -2,9 +2,110 @@ use std::sync::Arc;
 
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::settings::{AppConfig, Theme, effective_trash_retention_days};
-use medical_db::settings::SettingsRepo;
+use medical_db::settings::{LoadedConfig, SettingsRepo};
 
 use crate::state::AppState;
+
+/// Whether the clinician has completed first-run consent (accepted the Terms
+/// of Service AND completed onboarding). Background network, office-server
+/// auto-resume, sync, retention-sweeper, and global hotkey subsystems must
+/// remain dormant until this returns `true`.
+pub(crate) fn is_consented(config: &AppConfig) -> bool {
+    config.tos_accepted_at.is_some() && config.onboarding_completed
+}
+
+/// Process-lifetime one-shot gate for background subsystems that require
+/// clinician consent (ToS + completed onboarding) before activating.
+#[derive(Default)]
+pub(crate) struct PostConsentGate {
+    started: std::sync::atomic::AtomicBool,
+}
+
+impl PostConsentGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            started: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Claim the one-shot startup slot iff [`is_consented`] holds and no prior
+    /// caller has claimed it.
+    pub(crate) fn try_claim(&self, config: &AppConfig) -> bool {
+        if !is_consented(config) {
+            return false;
+        }
+        self.started
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+}
+
+static POST_CONSENT_GATE: PostConsentGate = PostConsentGate::new();
+
+/// Start background subsystems (office-server auto-resume, initial content
+/// sync, and periodic retention/tombstone sweeper) at most once per process,
+/// gated on [`is_consented`]. Called both at boot and from `save_settings` so
+/// fresh installs start them automatically as soon as onboarding completes
+/// without requiring an app restart.
+pub(crate) fn start_post_consent_subsystems_once(app: &tauri::AppHandle, config: &AppConfig) {
+    use tauri::Manager;
+    if !POST_CONSENT_GATE.try_claim(config) {
+        return;
+    }
+
+    // Auto-resume office-server mode if the user enabled it in a previous
+    // session (and it isn't already running from `StepHostServer` in this session).
+    if let Some(cfg) = crate::state::load_server_config() {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app_handle.state::<crate::state::AppState>();
+            if state.sharing.read().await.is_some() {
+                return;
+            }
+            tracing::info!("auto-resuming office-server mode from saved config");
+            if let Err(e) = crate::commands::sharing::start_sharing_inner(
+                &state,
+                cfg.friendly_name,
+                app_handle.clone(),
+            )
+            .await
+            {
+                tracing::warn!(error = %e, "auto-resume sharing failed");
+            }
+        });
+    }
+
+    // Content sync: initial pull if enabled. The 3s delay lets the window
+    // finish rendering before the network round-trip; failures are logged
+    // inside `run_initial_sync` and never block boot.
+    if config.sync_content {
+        let app_handle = app.clone();
+        let db = app.state::<crate::state::AppState>().db.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tracing::info!("starting initial content sync");
+            let _ = crate::commands::content_sync::run_initial_sync(app_handle, db).await;
+        });
+    }
+
+    // Periodic retention + tombstone sweeper (5 min post-boot, then daily).
+    {
+        let state = app.state::<crate::state::AppState>();
+        crate::sweeps::spawn_retention_sweeper(
+            Arc::clone(&state.db),
+            state.data_dir.clone(),
+            Some(app.clone()),
+            Some(Arc::clone(&state.edit_coordinator)),
+            Some(Arc::clone(&state.pending_edit)),
+            Some(Arc::clone(&state.http_client)),
+        );
+    }
+}
 
 /// Main window background colors matching `--bg-primary` in `src/app.css`.
 const LIGHT_WINDOW_BG: tauri::window::Color = tauri::window::Color(255, 255, 255, 255);
@@ -90,17 +191,37 @@ pub fn load_config_sync(
 /// complete on the next launch.
 #[tauri::command]
 pub async fn get_settings(state: tauri::State<'_, AppState>) -> AppResult<AppConfig> {
-    let db = state.db.clone();
+    get_settings_inner(&state.db).await
+}
+
+/// Testable core of [`get_settings`].
+///
+/// Distinguishes a missing `app_config` row (fresh install), a corrupt JSON
+/// payload (never silently overwritten with `onboarding_completed = true`), a
+/// post-ToS / onboarding-started install (`tos_accepted_at.is_some()` or
+/// `onboarding_started` sentinel present), and a genuine pre-wizard legacy
+/// install (which is auto-marked `onboarding_completed = true`).
+pub(crate) async fn get_settings_inner(db: &Arc<medical_db::Database>) -> AppResult<AppConfig> {
+    let db = Arc::clone(db);
     let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     tokio::task::spawn_blocking(move || {
         let _mutation = mutation;
         let conn = db.conn()?;
         let onboarding_started = SettingsRepo::exists(&conn, "onboarding_started")?;
-        let config_existed = SettingsRepo::exists(&conn, "app_config")?;
-        let mut config = SettingsRepo::load_config(&conn)?;
+        let loaded = SettingsRepo::load_config_status(&conn)?;
+        let (is_legacy_candidate, mut config) = match loaded {
+            LoadedConfig::Missing(cfg) => (false, cfg),
+            // Never overwrite a corrupt config row with defaults or mark it onboarded.
+            LoadedConfig::Corrupt(cfg) => (false, cfg),
+            LoadedConfig::Loaded(cfg) => (true, cfg),
+        };
         config.migrate();
         config.trash_retention_days = effective_trash_retention_days(config.trash_retention_days);
-        if !config.onboarding_completed && config_existed && !onboarding_started {
+        if is_legacy_candidate
+            && !config.onboarding_completed
+            && !onboarding_started
+            && config.tos_accepted_at.is_none()
+        {
             // Pre-wizard existing install: mark onboarded, never show the wizard.
             config.onboarding_completed = true;
             SettingsRepo::save_config(&conn, &config)?;
@@ -117,8 +238,16 @@ pub async fn get_settings(state: tauri::State<'_, AppState>) -> AppResult<AppCon
 /// idempotent — setting it again is a no-op.
 #[tauri::command]
 pub async fn set_onboarding_started(state: tauri::State<'_, AppState>) -> AppResult<()> {
-    let db = state.db.clone();
+    set_onboarding_started_inner(&state.db).await
+}
+
+/// Testable core of [`set_onboarding_started`]. Acquires `cohere_settings_lock`
+/// to serialize with `get_settings` and `save_settings`.
+pub(crate) async fn set_onboarding_started_inner(db: &Arc<medical_db::Database>) -> AppResult<()> {
+    let db = Arc::clone(db);
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let _mutation = mutation;
         let conn = db.conn()?;
         SettingsRepo::set(&conn, "onboarding_started", "1")?;
         Ok(())
@@ -220,6 +349,7 @@ pub async fn save_settings(
         .await?;
         apply_window_theme(&owner, config.theme);
         super::screenshot_ocr::sync_hotkey_registration(&owner, &config);
+        start_post_consent_subsystems_once(&owner, &config);
         Ok(())
     })
     .await
@@ -335,13 +465,52 @@ pub(crate) async fn save_settings_config_locked(
         // Templates have dedicated CRUD commands. A general Settings payload
         // can predate a concurrent template edit; never overwrite that field.
         config_to_save.custom_context_templates = previous.custom_context_templates.clone();
+        // Backup destination, append token, and source qualification are owned
+        // by dedicated `backup_*` commands (`backup_configure_agent`,
+        // `backup_configure_folder`, `backup_install_schedule`). Never let a
+        // general `save_settings` payload overwrite them with stale defaults.
+        config_to_save.backup_target_url = previous.backup_target_url.clone();
+        config_to_save.backup_append_token = previous.backup_append_token.clone();
+        config_to_save.backup_dest_path = previous.backup_dest_path.clone();
+        config_to_save.backup_source_qualification = previous.backup_source_qualification.clone();
+
+        // Validate `storage_path` whenever it is changed to a non-empty path
+        // (system-dir guard + existing directory + write-permission probe).
+        // Unchanged paths are not re-probed so an unplugged external drive
+        // never blocks unrelated settings saves.
+        let prev_storage = previous
+            .storage_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_storage = config_to_save
+            .storage_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if new_storage != prev_storage
+            && let Some(raw_path) = new_storage
+        {
+            let canonical = crate::commands::validate_writable_directory(raw_path, "storage")?;
+            config_to_save.storage_path = Some(canonical.to_string_lossy().into_owned());
+        }
+
         super::specialty::validate_specialty_selection(
             previous.specialty.as_deref(),
             &config_to_save,
             &data_dir,
         )?;
 
-        save_config_with_trash_confirmation(&conn, &config_to_save, confirmed_trash_purge_count)?;
+        // Persist `app_config` and (while onboarding is not yet complete) the
+        // `onboarding_started` sentinel in one atomic transaction so quitting
+        // after ToS or any wizard step can never be mistaken for a legacy
+        // pre-wizard install.
+        let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+        save_config_with_trash_confirmation(&tx, &config_to_save, confirmed_trash_purge_count)?;
+        if !config_to_save.onboarding_completed {
+            SettingsRepo::set(&tx, "onboarding_started", "1")?;
+        }
+        tx.commit().map_err(medical_db::DbError::from)?;
         if stt_config_changed(&previous, &config_to_save) {
             generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -590,6 +759,269 @@ mod tests {
             (None, Some(DARK_WINDOW_BG))
         );
         assert_eq!(resolve_window_theme(Theme::System, None), (None, None));
+    }
+
+    fn safe_tempdir() -> tempfile::TempDir {
+        #[cfg(unix)]
+        {
+            tempfile::tempdir_in("/tmp").expect("tempdir in /tmp")
+        }
+        #[cfg(not(unix))]
+        {
+            tempfile::tempdir().expect("tempdir")
+        }
+    }
+
+    #[tokio::test]
+    async fn get_settings_onboarding_auto_mark_handles_fresh_legacy_tos_corrupt_and_started() {
+        use medical_db::Database;
+
+        // 1. Fresh install (no `app_config` row): onboarding stays false, row NOT created.
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cfg = get_settings_inner(&db).await.unwrap();
+        assert!(!cfg.onboarding_completed);
+        {
+            let conn = db.conn().unwrap();
+            assert!(!SettingsRepo::exists(&conn, "app_config").unwrap());
+        }
+
+        // 2. Legacy pre-wizard install (`app_config` exists, onboarding_completed=false,
+        //    tos_accepted_at=None, no onboarding_started): auto-marks true and persists.
+        {
+            let conn = db.conn().unwrap();
+            SettingsRepo::set(&conn, "app_config", r#"{"language":"en-CA"}"#).unwrap();
+        }
+        let cfg = get_settings_inner(&db).await.unwrap();
+        assert!(cfg.onboarding_completed, "legacy install must auto-mark");
+        assert_eq!(cfg.language, "en-CA");
+        {
+            let conn = db.conn().unwrap();
+            assert!(
+                SettingsRepo::load_config(&conn)
+                    .unwrap()
+                    .onboarding_completed
+            );
+        }
+
+        // 3. `tos_accepted_at`-only (quitting on StepWelcome before `onboarding_started`
+        //    sentinel): must NOT auto-mark `onboarding_completed = true`.
+        let db_tos = Arc::new(Database::open_in_memory().unwrap());
+        {
+            let conn = db_tos.conn().unwrap();
+            let mut c = AppConfig::default();
+            c.tos_accepted_at = Some("2026-12-12T00:00:00Z".into());
+            c.onboarding_completed = false;
+            SettingsRepo::save_config(&conn, &c).unwrap();
+        }
+        let cfg = get_settings_inner(&db_tos).await.unwrap();
+        assert!(
+            !cfg.onboarding_completed,
+            "tos_accepted_at-only install must remain in onboarding"
+        );
+        assert!(cfg.tos_accepted_at.is_some());
+
+        // 4. `onboarding_started` sentinel present: stays false even without `tos_accepted_at`.
+        let db_started = Arc::new(Database::open_in_memory().unwrap());
+        {
+            let conn = db_started.conn().unwrap();
+            SettingsRepo::save_config(&conn, &AppConfig::default()).unwrap();
+        }
+        set_onboarding_started_inner(&db_started).await.unwrap();
+        // Idempotent second call succeeds too.
+        set_onboarding_started_inner(&db_started).await.unwrap();
+        let cfg = get_settings_inner(&db_started).await.unwrap();
+        assert!(
+            !cfg.onboarding_completed,
+            "onboarding_started sentinel must prevent auto-mark"
+        );
+
+        // 5. Corrupt `app_config` JSON: returns defaults with onboarding_completed=false
+        //    and NEVER overwrites the corrupt row in SQLite.
+        let db_corrupt = Arc::new(Database::open_in_memory().unwrap());
+        {
+            let conn = db_corrupt.conn().unwrap();
+            SettingsRepo::set(&conn, "app_config", "{corrupt-json-payload").unwrap();
+        }
+        let cfg = get_settings_inner(&db_corrupt).await.unwrap();
+        assert!(!cfg.onboarding_completed);
+        {
+            let conn = db_corrupt.conn().unwrap();
+            assert_eq!(
+                SettingsRepo::get(&conn, "app_config").unwrap().as_deref(),
+                Some("{corrupt-json-payload"),
+                "corrupt app_config JSON must not be silently overwritten"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn save_settings_preserves_all_four_backup_fields_and_stamps_onboarding_started() {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+        use medical_core::types::settings::{BackupSourceQualification, SecretString};
+
+        let mut initial = AppConfig::default();
+        initial.onboarding_completed = false;
+        initial.backup_target_url = Some("https://backup.clinic.local:8443".into());
+        initial.backup_append_token = Some(SecretString("tok-secret-123".into()));
+        initial.backup_dest_path = Some("/Volumes/ClinicBackup".into());
+        initial.backup_source_qualification = Some(BackupSourceQualification {
+            version: 1,
+            target_url: "https://backup.clinic.local:8443".into(),
+            target_id: "target-1".into(),
+            recovery_domain: "a".repeat(64),
+            key_epoch: 1,
+            verifier_epoch: 1,
+            scope: "DEVICE".into(),
+            trust_root_pem: None,
+        });
+
+        let (state, _rec_id) = build_test_state_with_recording(initial.clone(), "t").await;
+
+        // Simulate frontend saving stale AppConfig with all 4 backup fields set to None
+        // while still in onboarding (`onboarding_completed = false`).
+        let mut stale_payload = AppConfig::default();
+        stale_payload.onboarding_completed = false;
+        stale_payload.tos_accepted_at = Some("2026-12-12T00:00:00Z".into());
+        stale_payload.backup_target_url = None;
+        stale_payload.backup_append_token = None;
+        stale_payload.backup_dest_path = None;
+        stale_payload.backup_source_qualification = None;
+
+        save_settings_config(&state, &stale_payload, None)
+            .await
+            .expect("save should succeed");
+
+        {
+            let conn = state.db.conn().unwrap();
+            assert_eq!(
+                SettingsRepo::get(&conn, "onboarding_started")
+                    .unwrap()
+                    .as_deref(),
+                Some("1"),
+                "saving config with !onboarding_completed must atomically stamp onboarding_started"
+            );
+            let saved = SettingsRepo::load_config(&conn).unwrap();
+            assert_eq!(saved.backup_target_url, initial.backup_target_url);
+            assert_eq!(
+                saved.backup_append_token.as_ref().map(|s| s.0.as_str()),
+                Some("tok-secret-123")
+            );
+            assert_eq!(saved.backup_dest_path, initial.backup_dest_path);
+            assert_eq!(
+                saved.backup_source_qualification,
+                initial.backup_source_qualification
+            );
+        }
+
+        // Finishing onboarding (`onboarding_completed = true`) with stale None backup
+        // fields must still preserve all 4 backup fields!
+        let mut finish_payload = stale_payload.clone();
+        finish_payload.onboarding_completed = true;
+        save_settings_config(&state, &finish_payload, None)
+            .await
+            .expect("finish save should succeed");
+        let conn = state.db.conn().unwrap();
+        let after_finish = SettingsRepo::load_config(&conn).unwrap();
+        assert!(after_finish.onboarding_completed);
+        assert_eq!(after_finish.backup_target_url, initial.backup_target_url);
+        assert_eq!(
+            after_finish
+                .backup_append_token
+                .as_ref()
+                .map(|s| s.0.as_str()),
+            Some("tok-secret-123")
+        );
+        assert_eq!(after_finish.backup_dest_path, initial.backup_dest_path);
+        assert_eq!(
+            after_finish.backup_source_qualification,
+            initial.backup_source_qualification
+        );
+    }
+
+    #[tokio::test]
+    async fn save_settings_validates_changed_storage_path_and_skips_unchanged() {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+
+        let initial = AppConfig::default();
+        let (state, _rec_id) = build_test_state_with_recording(initial.clone(), "t").await;
+
+        // 1. System directory rejected.
+        let mut bad_sys = initial.clone();
+        bad_sys.storage_path = Some("/etc".into());
+        assert!(save_settings_config(&state, &bad_sys, None).await.is_err());
+
+        // 2. Non-existent directory rejected.
+        let dir = safe_tempdir();
+        let missing = dir.path().join("does-not-exist");
+        let mut bad_missing = initial.clone();
+        bad_missing.storage_path = Some(missing.to_string_lossy().into_owned());
+        assert!(
+            save_settings_config(&state, &bad_missing, None)
+                .await
+                .is_err()
+        );
+
+        // 3. Regular file (not a directory) rejected.
+        let regular_file = dir.path().join("not-a-dir.txt");
+        std::fs::write(&regular_file, b"hi").unwrap();
+        let mut bad_file = initial.clone();
+        bad_file.storage_path = Some(regular_file.to_string_lossy().into_owned());
+        assert!(save_settings_config(&state, &bad_file, None).await.is_err());
+
+        // 4. Valid writable directory succeeds and persists canonicalized path.
+        let good_dir = dir.path().join("recordings");
+        std::fs::create_dir_all(&good_dir).unwrap();
+        let mut good_cfg = initial.clone();
+        good_cfg.storage_path = Some(good_dir.to_string_lossy().into_owned());
+        save_settings_config(&state, &good_cfg, None)
+            .await
+            .expect("writable storage_path must succeed");
+        let saved = SettingsRepo::load_config(&state.db.conn().unwrap()).unwrap();
+        let expected = good_dir
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(saved.storage_path.as_deref(), Some(expected.as_str()));
+
+        // 5. Unrelated save succeeds even if the previously saved storage_path
+        //    later disappears (e.g. unplugged external drive).
+        std::fs::remove_dir_all(&good_dir).unwrap();
+        let mut unrelated = saved.clone();
+        unrelated.theme = Theme::Dark;
+        save_settings_config(&state, &unrelated, None)
+            .await
+            .expect("unchanged storage_path must not block unrelated saves");
+    }
+
+    #[test]
+    fn post_consent_gate_defers_until_tos_and_onboarding_then_claims_once() {
+        let gate = PostConsentGate::new();
+
+        // Fresh install: neither ToS nor onboarding -> blocked.
+        let mut cfg = AppConfig::default();
+        assert!(!is_consented(&cfg));
+        assert!(!gate.try_claim(&cfg));
+
+        // ToS accepted alone (mid-wizard) -> still blocked.
+        cfg.tos_accepted_at = Some("2026-12-12T00:00:00Z".into());
+        assert!(!is_consented(&cfg));
+        assert!(!gate.try_claim(&cfg));
+
+        // Onboarding completed without ToS (pre-ToS legacy install) -> still blocked.
+        let mut legacy = AppConfig::default();
+        legacy.onboarding_completed = true;
+        assert!(!is_consented(&legacy));
+        assert!(!gate.try_claim(&legacy));
+
+        // Both ToS + onboarding complete -> first claim succeeds, second is a no-op.
+        cfg.onboarding_completed = true;
+        assert!(is_consented(&cfg));
+        assert!(gate.try_claim(&cfg), "first consented claim must succeed");
+        assert!(
+            !gate.try_claim(&cfg),
+            "subsequent consented claim must not double-start subsystems"
+        );
     }
 }
 

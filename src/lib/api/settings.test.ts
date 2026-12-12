@@ -6,6 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   getSettings,
   saveSettings,
+  setOnboardingStarted,
   testLmStudioConnection,
   testSttRemoteConnection,
   testOllamaConnection,
@@ -25,6 +26,11 @@ describe('settings api', () => {
   it('getSettings invokes get_settings with no args', async () => {
     await getSettings();
     expect(invokeMock).toHaveBeenCalledWith('get_settings');
+  });
+
+  it('setOnboardingStarted invokes set_onboarding_started with no args', async () => {
+    await setOnboardingStarted();
+    expect(invokeMock).toHaveBeenCalledWith('set_onboarding_started');
   });
 
   it('saveSettings forwards the config under `config`', async () => {

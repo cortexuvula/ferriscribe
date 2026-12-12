@@ -11,6 +11,31 @@ use crate::{DbError, DbResult};
 
 pub struct SettingsRepo;
 
+/// Result of loading the `"app_config"` row from SQLite.
+///
+/// Distinguishes a missing row (fresh install), a valid persisted config, and
+/// a corrupt JSON payload so callers such as `get_settings` never mistake a
+/// corrupt config for a legacy install and silently overwrite it with
+/// `onboarding_completed = true`.
+#[derive(Debug, Clone)]
+pub enum LoadedConfig {
+    /// No `"app_config"` row exists yet (brand-new install).
+    Missing(AppConfig),
+    /// Existing `"app_config"` row parsed cleanly.
+    Loaded(AppConfig),
+    /// Existing `"app_config"` row could not be parsed as JSON; in-memory
+    /// defaults are returned without touching the stored row.
+    Corrupt(AppConfig),
+}
+
+impl LoadedConfig {
+    pub fn into_config(self) -> AppConfig {
+        match self {
+            Self::Missing(cfg) | Self::Loaded(cfg) | Self::Corrupt(cfg) => cfg,
+        }
+    }
+}
+
 impl SettingsRepo {
     /// Return the stored value for `key`, or `None` if it is not present.
     pub fn get(conn: &Connection, key: &str) -> DbResult<Option<String>> {
@@ -56,23 +81,26 @@ impl SettingsRepo {
         Ok(n > 0)
     }
 
+    /// Deserialise the stored JSON blob (under the key `"app_config"`) while
+    /// preserving whether the row was missing, valid, or corrupt JSON.
+    pub fn load_config_status(conn: &Connection) -> DbResult<LoadedConfig> {
+        match Self::get(conn, "app_config")? {
+            Some(json) => match serde_json::from_str(&json) {
+                Ok(cfg) => Ok(LoadedConfig::Loaded(cfg)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to parse app_config JSON; using defaults");
+                    Ok(LoadedConfig::Corrupt(AppConfig::default()))
+                }
+            },
+            None => Ok(LoadedConfig::Missing(AppConfig::default())),
+        }
+    }
+
     /// Deserialise the stored JSON blob (under the key `"app_config"`) into an
     /// `AppConfig`.  Falls back to `AppConfig::default()` when the key is
     /// absent or unparseable.
     pub fn load_config(conn: &Connection) -> DbResult<AppConfig> {
-        match Self::get(conn, "app_config")? {
-            Some(json) => {
-                let cfg = match serde_json::from_str(&json) {
-                    Ok(cfg) => cfg,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Failed to parse app_config JSON; using defaults");
-                        Default::default()
-                    }
-                };
-                Ok(cfg)
-            }
-            None => Ok(AppConfig::default()),
-        }
+        Ok(Self::load_config_status(conn)?.into_config())
     }
 
     /// Persist a whole config without authorizing a shorter Trash window.
@@ -333,5 +361,37 @@ mod tests {
         let loaded = SettingsRepo::load_config(&conn).unwrap();
         assert_eq!(loaded.language, "de-DE");
         assert_eq!(loaded.window_width, 1440);
+    }
+
+    #[test]
+    fn load_config_status_distinguishes_missing_loaded_and_corrupt() {
+        let conn = migrated();
+
+        assert!(matches!(
+            SettingsRepo::load_config_status(&conn).unwrap(),
+            LoadedConfig::Missing(_)
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.language = "fr-FR".into();
+        SettingsRepo::save_config(&conn, &cfg).unwrap();
+        match SettingsRepo::load_config_status(&conn).unwrap() {
+            LoadedConfig::Loaded(c) => assert_eq!(c.language, "fr-FR"),
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+
+        // Corrupt JSON row must be reported as Corrupt and left untouched.
+        SettingsRepo::set(&conn, "app_config", "{corrupt-json").unwrap();
+        match SettingsRepo::load_config_status(&conn).unwrap() {
+            LoadedConfig::Corrupt(c) => {
+                assert!(!c.onboarding_completed);
+                assert_eq!(c.language, AppConfig::default().language);
+            }
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+        assert_eq!(
+            SettingsRepo::get(&conn, "app_config").unwrap().as_deref(),
+            Some("{corrupt-json")
+        );
     }
 }

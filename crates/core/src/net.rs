@@ -36,6 +36,35 @@ pub enum DownloadError {
     },
     #[error("sha256 mismatch: expected {expected}, got {got}")]
     HashMismatch { expected: String, got: String },
+    #[error("download cancelled")]
+    Cancelled,
+}
+
+/// RAII cleanup guard that deletes `path` on drop unless [`Self::defuse`] is
+/// called after the download completes cleanly. Ensures aborted/cancelled
+/// futures never leak partial files on disk.
+struct PartialFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartialFileGuard {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: Some(path.to_path_buf()),
+        }
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Connect timeout shared by both download flavors: fail fast when the host
@@ -131,18 +160,47 @@ pub async fn download_file<F>(
 where
     F: Fn(u64, u64) + Send + 'static,
 {
+    download_file_cancellable(url, dest, expected_sha256, None, on_progress).await
+}
+
+/// Cancellable variant of [`download_file`].
+///
+/// If `cancel` is triggered before or during transfer, the partial file at
+/// `dest` is removed immediately and [`DownloadError::Cancelled`] is returned.
+/// An internal drop guard also removes `dest` if the future is dropped early.
+pub async fn download_file_cancellable<F>(
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    on_progress: F,
+) -> Result<(), DownloadError>
+where
+    F: Fn(u64, u64) + Send + 'static,
+{
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
+    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DownloadError::Cancelled);
+    }
+
     let client = download_client(FILE_TOTAL_TIMEOUT)?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| DownloadError::Network {
+    let send_fut = client.get(url).send();
+    let response = match &cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(DownloadError::Cancelled),
+            res = send_fut => res.map_err(|e| DownloadError::Network {
+                url: url.to_string(),
+                source: e,
+            })?,
+        },
+        None => send_fut.await.map_err(|e| DownloadError::Network {
             url: url.to_string(),
             source: e,
-        })?;
+        })?,
+    };
     let status = response.status();
     if !status.is_success() {
         return Err(DownloadError::Status {
@@ -152,6 +210,7 @@ where
     }
     let total = response.content_length().unwrap_or(0);
 
+    let mut guard = PartialFileGuard::new(dest);
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| DownloadError::Io {
@@ -162,57 +221,60 @@ where
     let mut downloaded: u64 = 0;
     let mut stream = response.bytes_stream();
     let stream_err: Option<DownloadError> = loop {
-        let chunk = match stream.next().await {
+        let next_chunk = match &cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => break Some(DownloadError::Cancelled),
+                item = stream.next() => item,
+            },
+            None => stream.next().await,
+        };
+        let chunk = match next_chunk {
             Some(Ok(bytes)) => bytes,
-            Some(Err(e)) => break Some(cleanup_err(dest, e, url).await),
+            Some(Err(e)) => {
+                break Some(DownloadError::Network {
+                    url: url.to_string(),
+                    source: e,
+                });
+            }
             None => break None,
         };
         hasher.update(&chunk);
         if let Err(e) = file.write_all(&chunk).await {
-            break Some(cleanup_io(dest, e).await);
+            break Some(DownloadError::Io {
+                path: dest.to_path_buf(),
+                source: e,
+            });
         }
         downloaded += chunk.len() as u64;
         on_progress(downloaded, total);
     };
     if let Some(e) = stream_err {
+        drop(file);
+        drop(guard);
         return Err(e);
     }
     if let Err(e) = file.flush().await {
-        let _ = tokio::fs::remove_file(dest).await;
+        drop(file);
+        drop(guard);
         return Err(DownloadError::Io {
             path: dest.to_path_buf(),
             source: e,
         });
     }
+    drop(file);
     if let Some(expected) = expected_sha256 {
         let got = hex::encode(hasher.finalize());
         if got != expected {
-            let _ = tokio::fs::remove_file(dest).await;
+            drop(guard);
             return Err(DownloadError::HashMismatch {
                 expected: expected.to_string(),
                 got,
             });
         }
     }
+    guard.defuse();
     Ok(())
-}
-
-/// Remove the partial file and produce the network-error variant. Used as a
-/// `break` value so the stream loop stays flat.
-async fn cleanup_err(dest: &Path, e: reqwest::Error, url: &str) -> DownloadError {
-    let _ = tokio::fs::remove_file(dest).await;
-    DownloadError::Network {
-        url: url.to_string(),
-        source: e,
-    }
-}
-
-async fn cleanup_io(dest: &Path, e: std::io::Error) -> DownloadError {
-    let _ = tokio::fs::remove_file(dest).await;
-    DownloadError::Io {
-        path: dest.to_path_buf(),
-        source: e,
-    }
 }
 
 /// Validate an existing downloaded file without loading multi-GB model weights

@@ -71,6 +71,18 @@ export function bestFrom(addresses: string[]): string | null {
 }
 
 /**
+ * Strict u16 port parser (`1..65535`). Rejects empty strings, trailing
+ * garbage (`"11435abc"`), decimals, negatives, zero, and values > 65535.
+ */
+function parseStrictPort(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const v = Number(trimmed);
+  return Number.isInteger(v) && v >= 1 && v <= 65535 ? v : null;
+}
+
+/**
  * mDNS browsers fire one ServiceResolved event per interface, so the same
  * logical office server appears N times with overlapping address sets.
  * Dedupe by instance_name (unique per service registration) and merge
@@ -104,13 +116,15 @@ function dedupeDiscovered(discovered: Discovered[]): Discovered[] {
 
 /**
  * Shared client-side pairing state machine for the settings panel
- * (ClientPair.svelte) and the onboarding wizard (StepPair.svelte), which
- * previously carried ~150 duplicated lines of this logic. Svelte 5 runes in
- * a `.svelte.ts` module keep the reactivity; callers reach reactive values
- * through the returned getters/setters.
+ * (ClientPair.svelte) and the onboarding wizard (StepPair.svelte).
+ *
+ * Svelte 5 runes in a `.svelte.ts` module keep the reactivity; callers reach
+ * reactive values through the returned getters/setters and should call
+ * `dispose()` from `onDestroy` to fence in-flight scans and pairing RPCs.
  *
  * `onPaired` runs after a successful pair (the settings panel reloads its
- * paired-connection display; the wizard advances to the next step).
+ * paired-connection display; the wizard loads and shows the capability
+ * summary).
  */
 export function usePairing(onPaired?: () => void | Promise<void>) {
   // `discovered` MUST be $state — rescan() reassigns it and the deduped
@@ -118,27 +132,41 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
   // permanently empty (the dedup only ran once at mount).
   let discovered = $state<Discovered[]>([]);
   let scanning = $state(false);
+  let scanError = $state<string | null>(null);
   let pasteUrl = $state('');
   let label = $state('');
   let busy = $state(false);
   let error = $state<string | null>(null);
+  let pendingDiscovered = $state<Discovered | null>(null);
+  let pinCode = $state('');
+
+  let disposed = false;
+  let scanSeq = 0;
 
   const deduped = $derived.by(() => dedupeDiscovered(discovered));
+
+  function dispose() {
+    disposed = true;
+  }
 
   /** Pre-fill the label from the OS hostname so the office server always
    * sees a meaningful computer name. Failure is non-fatal — the user can
    * still type a label manually. */
   async function prefillLabel() {
-    if (label) return;
+    if (label || disposed) return;
     try {
-      label = await suggestedClientLabel();
+      const suggested = await suggestedClientLabel();
+      if (!disposed && !label) label = suggested;
     } catch {
       // ignore — leave the input empty for the user to fill
     }
   }
 
   async function rescan() {
+    if (disposed) return;
+    const seq = ++scanSeq;
     scanning = true;
+    scanError = null;
     discovered = [];
     try {
       // Run mDNS (LAN broadcast) and Tailscale-peer probes in parallel.
@@ -146,13 +174,34 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
       // sees servers reachable via the tailnet overlay. Either is valid;
       // the dedupe step (by instance_name) merges them into one entry per
       // logical office server when both paths succeed.
-      const [lan, ts] = await Promise.all([
-        invoke<Discovered[]>('discover_servers', { timeoutMs: 3000 }).catch(() => []),
-        invoke<Discovered[]>('discover_via_tailscale', { timeoutMs: 3000 }).catch(() => []),
+      const [lanRes, tsRes] = await Promise.allSettled([
+        invoke<Discovered[]>('discover_servers', { timeoutMs: 3000 }),
+        invoke<Discovered[]>('discover_via_tailscale', { timeoutMs: 3000 }),
       ]);
-      discovered = [...lan, ...ts];
+      if (disposed || seq !== scanSeq) return;
+
+      const found: Discovered[] = [];
+      const errors: string[] = [];
+
+      if (lanRes.status === 'fulfilled') {
+        found.push(...lanRes.value);
+      } else {
+        errors.push(`LAN discovery failed: ${formatError(lanRes.reason)}`);
+      }
+      if (tsRes.status === 'fulfilled') {
+        found.push(...tsRes.value);
+      } else {
+        errors.push(`Tailscale discovery failed: ${formatError(tsRes.reason)}`);
+      }
+
+      discovered = found;
+      if (errors.length > 0) {
+        scanError = errors.join(' ');
+      }
     } finally {
-      scanning = false;
+      if (!disposed && seq === scanSeq) {
+        scanning = false;
+      }
     }
   }
 
@@ -162,6 +211,7 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
     ports: PairPorts,
     code: string,
   ) {
+    if (busy || disposed) return;
     busy = true;
     error = null;
     try {
@@ -173,9 +223,9 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
           tokenLabel = '';
         }
       }
+      if (disposed) return;
       if (!tokenLabel) {
         error = 'Please enter a label for this computer.';
-        busy = false;
         return;
       }
       await invoke('pair_with_server', {
@@ -185,42 +235,57 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
         code,
         label: tokenLabel,
       });
+      if (disposed) return;
       await settings.load();
-      void remoteAi.refresh();
+      if (disposed) return;
+      await remoteAi.refresh();
+      if (disposed) return;
+      pendingDiscovered = null;
+      pinCode = '';
       await onPaired?.();
     } catch (e) {
-      error = formatError(e);
+      if (!disposed) {
+        error = formatError(e);
+      }
     } finally {
-      busy = false;
+      if (!disposed) {
+        busy = false;
+      }
     }
   }
 
   function pairFromUrl() {
-    if (!pasteUrl.startsWith('ferriscribe://pair?')) {
+    if (busy || disposed) return;
+    const trimmed = pasteUrl.trim();
+    if (!trimmed.startsWith('ferriscribe://pair?')) {
       error = 'Not a FerriScribe pairing URL.';
       return;
     }
-    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient parse of the paste box, not reactive state
-    const u = new URL(pasteUrl.replace('ferriscribe://', 'http://x/'));
-    const lan = u.searchParams.get('lan');
-    const ts = u.searchParams.get('ts');
-    const code = u.searchParams.get('code') ?? '';
+    let u: URL;
+    try {
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient parse of the paste box, not reactive state
+      u = new URL(trimmed.replace('ferriscribe://', 'http://x/'));
+    } catch {
+      error = 'Invalid FerriScribe pairing URL.';
+      return;
+    }
 
-    const ppRaw = u.searchParams.get('pp');
-    const pp = ppRaw ? parseInt(ppRaw, 10) : NaN;
-    if (!Number.isFinite(pp) || pp <= 0 || pp > 65535) {
+    const code = (u.searchParams.get('code') ?? '').trim();
+    if (!code) {
+      error = 'Pairing URL is missing a pairing code.';
+      return;
+    }
+
+    const pp = parseStrictPort(u.searchParams.get('pp'));
+    if (pp === null) {
       error = 'Pairing URL is missing a valid pairing port (pp).';
       return;
     }
 
-    const op = parseInt(u.searchParams.get('op') ?? '', 10);
-    const wp = parseInt(u.searchParams.get('wp') ?? '', 10);
-    const portOrError = (v: number, label: string): string | null =>
-      !Number.isFinite(v) || v <= 0 || v > 65535 ? label : null;
-    const opErr = portOrError(op, 'op');
-    const wpErr = portOrError(wp, 'wp');
-    if (opErr || wpErr) {
-      error = `Pairing URL has an out-of-range port (${opErr ?? wpErr}).`;
+    const op = parseStrictPort(u.searchParams.get('op'));
+    const wp = parseStrictPort(u.searchParams.get('wp'));
+    if (op === null || wp === null) {
+      error = `Pairing URL has an out-of-range port (${op === null ? 'op' : 'wp'}).`;
       return;
     }
 
@@ -229,8 +294,8 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
     // reject — ports outside the u16 range can never be dialed.
     const optionalPort = (raw: string | null): number | null | 'invalid' => {
       if (raw === null) return null;
-      const v = parseInt(raw, 10);
-      return Number.isFinite(v) && v > 0 && v <= 65535 ? v : ('invalid' as const);
+      const v = parseStrictPort(raw);
+      return v === null ? ('invalid' as const) : v;
     };
     const lp = optionalPort(u.searchParams.get('lp'));
     const mp = optionalPort(u.searchParams.get('mp'));
@@ -240,24 +305,64 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
       return;
     }
 
-    // `lan=` (empty value) is not an address — treat as absent so it can't
-    // reach the pair handshake as an empty-string host.
-    const lanEmpty = lan === '';
-    if ((!lan || lanEmpty) && !ts) {
-      error = 'No reachable address in URL';
+    // Empty `lan=` or `ts=` is not an address — normalize to null so it
+    // can't reach the pair handshake as an empty-string host.
+    const lanRaw = u.searchParams.get('lan')?.trim() ?? '';
+    const tsRaw = u.searchParams.get('ts')?.trim() ?? '';
+    const lan = lanRaw ? lanRaw : null;
+    const ts = tsRaw ? tsRaw : null;
+    if (!lan && !ts) {
+      error = 'No reachable address in URL.';
       return;
     }
-    pairManual(lanEmpty ? null : lan, ts, {
-      ollama: op,
-      whisper: wp,
-      pairing: pp,
-      lmstudio: lp,
-      omlx: mp,
-      vocab: vp,
-    }, code);
+
+    return pairManual(
+      lan,
+      ts,
+      {
+        ollama: op,
+        whisper: wp,
+        pairing: pp,
+        lmstudio: lp,
+        omlx: mp,
+        vocab: vp,
+      },
+      code,
+    );
   }
 
-  function pairDiscovered(d: Discovered) {
+  function startDiscoveredPin(d: Discovered) {
+    if (busy || disposed) return;
+    const lan = bestFrom(d.addresses);
+    const tailscale = (d.tailscale_addresses ?? [])[0] ?? null;
+    if (!lan && !tailscale) {
+      error = 'No reachable address for this server.';
+      return;
+    }
+    error = null;
+    pendingDiscovered = d;
+    pinCode = '';
+  }
+
+  function cancelDiscoveredPin() {
+    if (busy) return;
+    pendingDiscovered = null;
+    pinCode = '';
+    error = null;
+  }
+
+  function submitDiscoveredPin() {
+    if (busy || disposed || !pendingDiscovered) return;
+    const code = pinCode.trim();
+    if (!code) {
+      error = 'Please enter the 6-digit code from the office server.';
+      return;
+    }
+    return pairDiscovered(pendingDiscovered, code);
+  }
+
+  function pairDiscovered(d: Discovered, code?: string) {
+    if (busy || disposed) return;
     // Route discovery-channel addresses into their semantically correct
     // RemoteEndpoint slots: mDNS-learned addresses go to `lan`,
     // Tailscale-learned addresses (e.g. MagicDNS hostnames like
@@ -269,6 +374,15 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
       error = 'No reachable address for this server.';
       return;
     }
+    if (code === undefined) {
+      startDiscoveredPin(d);
+      return;
+    }
+    const trimmedCode = code.trim();
+    if (!trimmedCode) {
+      error = 'Please enter the 6-digit code from the office server.';
+      return;
+    }
     const ports: PairPorts = {
       ollama: d.ports.ollama ?? 11435,
       whisper: d.ports.whisper ?? 8081,
@@ -277,9 +391,7 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
       omlx: d.ports.omlx ?? null,
       vocab: d.ports.vocab ?? null,
     };
-    const code = prompt('Enter the 6-digit code from the office server.') ?? '';
-    if (!code) return;
-    pairManual(lan, tailscale, ports, code);
+    return pairManual(lan, tailscale, ports, trimmedCode);
   }
 
   return {
@@ -291,6 +403,9 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
     },
     get scanning() {
       return scanning;
+    },
+    get scanError() {
+      return scanError;
     },
     get busy() {
       return busy;
@@ -313,10 +428,23 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
     set pasteUrl(v: string) {
       pasteUrl = v;
     },
+    get pendingDiscovered() {
+      return pendingDiscovered;
+    },
+    get pinCode() {
+      return pinCode;
+    },
+    set pinCode(v: string) {
+      pinCode = v;
+    },
+    dispose,
     prefillLabel,
     rescan,
     pairManual,
     pairFromUrl,
+    startDiscoveredPin,
+    cancelDiscoveredPin,
+    submitDiscoveredPin,
     pairDiscovered,
   };
 }

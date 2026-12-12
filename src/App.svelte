@@ -89,16 +89,17 @@
   // `panic!` (which under `panic = "abort"` was a silent hard exit).
   let fatalError = $state<string | null>(null);
 
-  // First-run onboarding gate. Derived from the settings store after load();
-  // the OnboardingWizard sets onboarding_completed=true on Done/Skip-all, which
-  // flips this reactive and reveals the app shell. Existing users never see it
-  // (the backend auto-marks onboarding_completed when a config already existed).
-  const onboardingComplete = $derived(settings.state.onboarding_completed);
+  // First-run gating derived from `settings.committedState` (never optimistic
+  // `settings.state`). This keeps TermsGate and OnboardingWizard mounted until
+  // persistence confirms, so "Saving…" renders and save errors stay visible
+  // instead of unmounting and remounting fresh components on rollback.
+  const committedConfig = $derived(settings.committedState);
+  const onboardingComplete = $derived(committedConfig?.onboarding_completed ?? false);
   // Terms-of-service gate: null until the user accepts (once — new users
   // see it before onboarding; existing users see it once after the update
   // that introduced the field). Rendering order matters: terms first, then
   // onboarding, then the shell.
-  const termsAccepted = $derived(settings.state.tos_accepted_at != null);
+  const termsAccepted = $derived(committedConfig?.tos_accepted_at != null);
   // The store initializes with default config where onboarding_completed=false.
   // Before settings.load() resolves, that default would flash the onboarding
   // wizard at returning users. Gate the whole wizard-vs-shell branch on the
@@ -108,21 +109,22 @@
   // sets loadError=true. We surface a retryable error screen instead of a
   // permanent blank — without this the user gets an unresponsive window.
   const settingsLoadError = $derived(settings.loadError);
+  // True only once settings loaded without error AND the user has accepted ToS
+  // and finished onboarding. All runtime subsystems (auto-update check,
+  // background sync, editor participant, global shortcuts, event listeners)
+  // activate strictly behind this gate.
+  const appReady = $derived(
+    settingsLoaded && !settingsLoadError && termsAccepted && onboardingComplete,
+  );
 
   async function retrySettingsLoad() {
     await settings.load();
   }
 
-  // Content-sync background timer: start it at APP STARTUP when content
-  // sync is enabled, not only when the user happens to open Settings →
-  // Sharing (the ContentSync settings component that previously (re)started
-  // it only mounts inside the settings dialog). The SSE subscription is
-  // already established unconditionally in onMount below; this timer is the
-  // polling safety net for events the SSE stream may have missed (e.g.
-  // laptop asleep at the moment of a change). Idempotent — replaces any
-  // existing timer.
+  // Content-sync background timer: start it at APP STARTUP only after
+  // ToS + onboarding are complete and content sync is enabled.
   $effect(() => {
-    if (settings.loaded && settings.state.sync_content) {
+    if (appReady && settings.state.sync_content) {
       startBackgroundSync();
     }
   });
@@ -148,10 +150,12 @@
   });
 
   // Keep the spellchecker's bundled-medical-wordlist flag in sync with
-  // settings, and trigger a rescan so existing editors update immediately.
+  // settings once the app shell is active.
   $effect(() => {
-    getSpellchecker().setMedicalEnabled(settings.state.medical_dict_enabled);
-    requestSpellcheckRescan();
+    if (appReady) {
+      getSpellchecker().setMedicalEnabled(settings.state.medical_dict_enabled);
+      requestSpellcheckRescan();
+    }
   });
 
   let progressUnlisten: UnlistenFn | null = null;
@@ -163,8 +167,12 @@
   let syncCompleteUnlisten: UnlistenFn | null = null;
   let userDictChangedUnlisten: UnlistenFn | null = null;
   let screenshotOcrUnlisten: UnlistenFn | null = null;
-  // Theme sync is handled reactively via $effect below.
+  let deepLinkUnlisten: UnlistenFn | null = null;
+  // Theme sync is handled reactively via $effect above.
   let onGlobalKeydown: ((e: KeyboardEvent) => void) | null = null;
+  let runtimeActive = false;
+  let runtimeEpoch = 0;
+  let destroyed = false;
 
   /** In-app screenshot-OCR trigger. Toasts the outcome; expected
    *  cancellations and empty extractions are notices, not errors. A capture
@@ -186,100 +194,62 @@
     activeTab = tab;
   }
 
-  onMount(async () => {
-    // Query recovery state first. If the backend signaled recovery is
-    // needed, AppState was not registered, so further init calls would
-    // fail. Render only the recovery dialog in that case.
-    try {
-      recoveryReason = await invoke<string | null>('get_database_recovery_state');
-    } catch (e) {
-      console.error('Failed to query recovery state:', e);
+  function stopAppRuntime() {
+    runtimeActive = false;
+    ++runtimeEpoch;
+    editParticipant.stop();
+    if (onGlobalKeydown) {
+      window.removeEventListener('keydown', onGlobalKeydown);
+      onGlobalKeydown = null;
     }
-    if (recoveryReason) {
-      return;
-    }
+    progressUnlisten?.();
+    progressUnlisten = null;
+    pipeline.destroy();
+    pipelineCompleteUnlisten?.();
+    pipelineCompleteUnlisten = null;
+    pipelineFailedUnlisten?.();
+    pipelineFailedUnlisten = null;
+    contentChangedUnlisten?.();
+    contentChangedUnlisten = null;
+    recordingUpdatedUnlisten?.();
+    recordingUpdatedUnlisten = null;
+    retentionUpdatedUnlisten?.();
+    retentionUpdatedUnlisten = null;
+    syncCompleteUnlisten?.();
+    syncCompleteUnlisten = null;
+    userDictChangedUnlisten?.();
+    userDictChangedUnlisten = null;
+    screenshotOcrUnlisten?.();
+    screenshotOcrUnlisten = null;
+    updater.stopAutoCheck();
+    audio.destroy();
+  }
 
-    // Query fatal init-error state next. If set, render the fatal-error
-    // dialog and stop — AppState was not registered.
-    try {
-      fatalError = await invoke<string | null>('get_fatal_error');
-    } catch (e) {
-      console.error('Failed to query fatal error state:', e);
-    }
-    if (fatalError) {
-      return;
-    }
+  async function startAppRuntime() {
+    if (destroyed) return;
+    stopAppRuntime();
+    runtimeActive = true;
+    const epoch = ++runtimeEpoch;
+    const isStale = () => destroyed || epoch !== runtimeEpoch;
 
     // App-owned listener/session readiness; errors leave all editor input disabled.
     void editParticipant.start().catch(() => {});
 
-    // Tear down any prior listeners (Vite HMR re-runs onMount without onDestroy)
-    progressUnlisten?.();
-    pipelineCompleteUnlisten?.();
-    pipelineFailedUnlisten?.();
-    contentChangedUnlisten?.();
-    recordingUpdatedUnlisten?.();
-    retentionUpdatedUnlisten?.();
-    syncCompleteUnlisten?.();
-    userDictChangedUnlisten?.();
-    pipeline.destroy();
-
-    // Listen for generation progress events globally so state persists across tab switches.
-    // While streaming, "generating" events carry live throughput stats
-    // (counts/durations only — no PHI); all other statuses clear them.
-    progressUnlisten = await listen<{
-      type: string;
-      status: string;
-      recording_id: string;
-      progress?: GenerationProgressStats;
-    }>(
-      'generation-progress',
-      (event) => {
-        // Only track progress for a generation THIS UI layer started
-        // (Generate tab buttons / regenerate-SOAP) — the record pipeline
-        // emits the same events, and routing them here left a permanent
-        // "Soap: completed" banner on the Generate tab after every
-        // pipeline run. Events are ALSO filtered by recording id: a
-        // UI-started generation and a concurrent background pipeline for a
-        // different recording would otherwise interleave their progress
-        // text and throughput stats.
-        if (generation.state.generating === null) return;
-        if (event.payload.recording_id !== generation.state.generatingRecordingId) return;
-        const prettyType = event.payload.type === 'peer_discussion' ? 'Peer discussion'
-          : event.payload.type.charAt(0).toUpperCase() + event.payload.type.slice(1);
-        generation.setProgress(`${prettyType}: ${event.payload.status}`);
-        if (event.payload.status === 'generating' && event.payload.progress) {
-          generation.setProgressStats(event.payload.progress);
-        } else {
-          generation.setProgressStats(null);
-        }
-      }
-    );
-
-    await settings.load();
-
     // Load the BC MSP ICD-9 code set for post-generation validation of
     // SOAP-note codes. Non-blocking — chips render neutrally until it
     // resolves, then re-validate reactively via the store's $state.
-    // The description map is a separate best-effort load backing the
-    // billing-code list's explaining titles (fallback only — a failure
-    // there never blocks validation).
     icd9Store.load();
     icd9Store.loadDescriptions();
 
-    // Start the auto-update check (if the user has it enabled). The check is
-    // an anonymous GET to GitHub Releases — no PHI transmitted.
+    // Start the auto-update check (if the user has it enabled). Only runs after
+    // ToS acceptance and onboarding completion (StepUpdates consent).
     updater.startAutoCheck();
 
     onGlobalKeydown = (e: KeyboardEvent) => {
       const cmdOrCtrl = e.metaKey || e.ctrlKey;
       // Screenshot-OCR in-app shortcut (Cmd/Ctrl+Alt+O). Keyed on e.code —
       // Option remaps e.key on macOS ("ø" on US layouts), so e.key never
-      // matches. ALWAYS handled here: where the OS-level global hotkey
-      // registered successfully it consumes the keypress and this never
-      // fires; where it didn't (Wayland — X11-only registration — or a
-      // conflicting binding) this is the only path that works. A double
-      // trigger loses quietly to the backend's in-flight guard.
+      // matches.
       if (cmdOrCtrl && e.altKey && e.code === 'KeyO') {
         e.preventDefault();
         void triggerScreenshotOcr();
@@ -307,27 +277,45 @@
     };
     window.addEventListener('keydown', onGlobalKeydown);
 
-    // Register deep-link handler for ferriscribe:// URLs.
-    // Dispatches a custom event so the pairing screen (ClientPair.svelte)
-    // can handle it without coupling directly to this root component.
-    try {
-      onOpenUrl((urls) => {
-        const url = urls[0];
-        if (url?.startsWith('ferriscribe://pair?')) {
-          window.dispatchEvent(new CustomEvent('ferriscribe-pair-url', { detail: url }));
+    // Listen for generation progress events globally so state persists across tab switches.
+    const nextProgressUnlisten = await listen<{
+      type: string;
+      status: string;
+      recording_id: string;
+      progress?: GenerationProgressStats;
+    }>(
+      'generation-progress',
+      (event) => {
+        if (generation.state.generating === null) return;
+        if (event.payload.recording_id !== generation.state.generatingRecordingId) return;
+        const prettyType = event.payload.type === 'peer_discussion' ? 'Peer discussion'
+          : event.payload.type.charAt(0).toUpperCase() + event.payload.type.slice(1);
+        generation.setProgress(`${prettyType}: ${event.payload.status}`);
+        if (event.payload.status === 'generating' && event.payload.progress) {
+          generation.setProgressStats(event.payload.progress);
+        } else {
+          generation.setProgressStats(null);
         }
-      });
-    } catch {
-      // Plugin not available in dev/non-Tauri context; paste path still works.
+      }
+    );
+    if (isStale()) {
+      nextProgressUnlisten();
+      return;
     }
+    progressUnlisten = nextProgressUnlisten;
 
     await pipeline.init();
+    if (isStale()) {
+      pipeline.destroy();
+      return;
+    }
 
     // Recover orphan recording state (e.g. after a webview reload left the
     // backend capture running while the frontend thinks it's idle).
     await audio.rehydrate();
+    if (isStale()) return;
 
-    pipelineCompleteUnlisten = await listen<{ recording_id: string; display_name: string }>(
+    const nextPipelineCompleteUnlisten = await listen<{ recording_id: string; display_name: string }>(
       'pipeline-complete',
       (event) => {
         const { recording_id, display_name } = event.payload;
@@ -340,8 +328,13 @@
         });
       },
     );
+    if (isStale()) {
+      nextPipelineCompleteUnlisten();
+      return;
+    }
+    pipelineCompleteUnlisten = nextPipelineCompleteUnlisten;
 
-    pipelineFailedUnlisten = await listen<{ recording_id: string; stage: string; error?: string }>(
+    const nextPipelineFailedUnlisten = await listen<{ recording_id: string; stage: string; error?: string }>(
       'pipeline-progress',
       (event) => {
         if (event.payload.stage === 'failed') {
@@ -354,86 +347,177 @@
         }
       },
     );
+    if (isStale()) {
+      nextPipelineFailedUnlisten();
+      return;
+    }
+    pipelineFailedUnlisten = nextPipelineFailedUnlisten;
 
-    // Content sync event listeners — registered globally so they survive
-    // tab switches. Previously these were in RecordingsTab.svelte's onMount,
-    // meaning sync updates were missed while the user was on another tab.
+    // Content sync event listeners — registered globally so they survive tab switches.
     const { subscribeContentSync } = await import('./lib/api/contentSync');
-    contentChangedUnlisten = await listen('content-changed', () => {
+    if (isStale()) return;
+
+    const nextContentChangedUnlisten = await listen('content-changed', () => {
       recordings.syncNow();
     });
-    recordingUpdatedUnlisten = await listen('recording-updated', (e) => {
+    if (isStale()) {
+      nextContentChangedUnlisten();
+      return;
+    }
+    contentChangedUnlisten = nextContentChangedUnlisten;
+
+    const nextRecordingUpdatedUnlisten = await listen('recording-updated', (e) => {
       const payload = e.payload as { id: string };
       recordings.handleRemoteUpdate(payload.id);
     });
-    retentionUpdatedUnlisten = await listen<RecordingsRetentionUpdatedPayload>(
+    if (isStale()) {
+      nextRecordingUpdatedUnlisten();
+      return;
+    }
+    recordingUpdatedUnlisten = nextRecordingUpdatedUnlisten;
+
+    const nextRetentionUpdatedUnlisten = await listen<RecordingsRetentionUpdatedPayload>(
       'recordings-retention-updated',
       (e) => {
         recordings.handleRetentionUpdated(e.payload);
       },
     );
-    syncCompleteUnlisten = await listen('content-sync-complete', () => {
+    if (isStale()) {
+      nextRetentionUpdatedUnlisten();
+      return;
+    }
+    retentionUpdatedUnlisten = nextRetentionUpdatedUnlisten;
+
+    const nextSyncCompleteUnlisten = await listen('content-sync-complete', () => {
       recordings.lastSyncedAt = new Date();
     });
-    // Start the SSE subscription (long-lived backend task).
+    if (isStale()) {
+      nextSyncCompleteUnlisten();
+      return;
+    }
+    syncCompleteUnlisten = nextSyncCompleteUnlisten;
+
     try {
       await subscribeContentSync();
     } catch (err) {
       console.error('Failed to start content sync subscription:', err);
     }
+    if (isStale()) return;
 
     // User dictionary sync — listen for remote changes and reload the
-    // spellchecker's in-memory wordlist so words added on another paired
-    // machine are picked up without an app restart. The backend command is a
-    // no-op when sync is disabled or unpaired.
+    // spellchecker's in-memory wordlist.
     const { subscribeUserDictionary } = await import('./lib/api/userDictionary');
-    userDictChangedUnlisten = await listen('user-dictionary-changed', () => {
+    if (isStale()) return;
+
+    const nextUserDictChangedUnlisten = await listen('user-dictionary-changed', () => {
       getSpellchecker()
         .reloadUserWords()
         .then(() => requestSpellcheckRescan())
         .catch((e) => console.error('Failed to reload user dictionary after sync:', e));
     });
+    if (isStale()) {
+      nextUserDictChangedUnlisten();
+      return;
+    }
+    userDictChangedUnlisten = nextUserDictChangedUnlisten;
+
     try {
       await subscribeUserDictionary();
     } catch (err) {
       console.error('Failed to start user dictionary sync subscription:', err);
     }
+    if (isStale()) return;
 
     // Screenshot-OCR results from HEADLESS triggers (global hotkey, CLI
-    // delegation) arrive as events — there is no command caller to return
-    // to. Payload carries status/counts/error only, never content.
-    screenshotOcrUnlisten = await listen<{
+    // delegation) arrive as events — payload carries status/counts/error only.
+    const nextScreenshotOcrUnlisten = await listen<{
       status: string;
       chars: number;
       error?: string;
     }>('screenshot-ocr', (event) => {
       const { status, chars, error } = event.payload;
       if (status === 'failed') {
-        // The event carries the error as a plain string — formatError (via
-        // toastOcrFailure) passes strings through, so the toast matches the
-        // command-path failure wording exactly.
         toastOcrFailure(error ?? 'unknown error');
         return;
       }
       toastOcrOutcome({ status: status as CaptureOcrOutcome['status'], chars });
     });
+    if (isStale()) {
+      nextScreenshotOcrUnlisten();
+      return;
+    }
+    screenshotOcrUnlisten = nextScreenshotOcrUnlisten;
+  }
+
+  // Activate app-shell runtime strictly when settings loaded cleanly AND both
+  // TermsGate and OnboardingWizard are committed complete. Re-runs automatically
+  // if retrySettingsLoad() recovers or after onboarding finishes; tears down if
+  // the user reopens the setup wizard from Settings.
+  $effect(() => {
+    if (appReady) {
+      if (!runtimeActive) {
+        void startAppRuntime();
+      }
+    } else {
+      settingsOpen = false;
+      if (runtimeActive) {
+        stopAppRuntime();
+      }
+    }
+  });
+
+  onMount(async () => {
+    // Query recovery state first. If the backend signaled recovery is
+    // needed, AppState was not registered, so further init calls would
+    // fail. Render only the recovery dialog in that case.
+    try {
+      recoveryReason = await invoke<string | null>('get_database_recovery_state');
+    } catch (e) {
+      console.error('Failed to query recovery state:', e);
+    }
+    if (recoveryReason) {
+      return;
+    }
+
+    // Query fatal init-error state next. If set, render the fatal-error
+    // dialog and stop — AppState was not registered.
+    try {
+      fatalError = await invoke<string | null>('get_fatal_error');
+    } catch (e) {
+      console.error('Failed to query fatal error state:', e);
+    }
+    if (fatalError) {
+      return;
+    }
+
+    // Register deep-link handler for ferriscribe:// URLs so both Onboarding
+    // (StepPair) and Settings (ClientPair) can receive pairing links once ToS
+    // has been accepted.
+    try {
+      const unlisten = await onOpenUrl((urls) => {
+        if (!termsAccepted) return;
+        const url = urls[0];
+        if (url?.startsWith('ferriscribe://pair?')) {
+          window.dispatchEvent(new CustomEvent('ferriscribe-pair-url', { detail: url }));
+        }
+      });
+      if (destroyed) {
+        unlisten();
+      } else {
+        deepLinkUnlisten = unlisten;
+      }
+    } catch {
+      // Plugin not available in dev/non-Tauri context; paste path still works.
+    }
+
+    await settings.load();
   });
 
   onDestroy(() => {
-    editParticipant.stop();
-    if (onGlobalKeydown) window.removeEventListener('keydown', onGlobalKeydown);
-    progressUnlisten?.();
-    pipeline.destroy();
-    pipelineCompleteUnlisten?.();
-    pipelineFailedUnlisten?.();
-    contentChangedUnlisten?.();
-    recordingUpdatedUnlisten?.();
-    retentionUpdatedUnlisten?.();
-    syncCompleteUnlisten?.();
-    userDictChangedUnlisten?.();
-    screenshotOcrUnlisten?.();
-    updater.stopAutoCheck();
-    audio.destroy();
+    destroyed = true;
+    stopAppRuntime();
+    deepLinkUnlisten?.();
+    deepLinkUnlisten = null;
   });
 </script>
 
@@ -454,7 +538,7 @@
         Try again — if it keeps failing, restart FerriScribe. Your recordings
         are safe.
       </p>
-      <button onclick={retrySettingsLoad}>Try again</button>
+      <button type="button" onclick={retrySettingsLoad}>Try again</button>
     </div>
   </div>
 {:else if !settingsLoaded}
@@ -514,9 +598,6 @@
     <StatusBar onopenSettings={onEndpointHealthOpenSettings} />
     <StatusBadge />
   </footer>
-
-  <ToastContainer onNavigate={navigateToSoap} />
-  <ConfirmHost />
   </div><!-- /.app-shell-grid -->
 </div>
 
@@ -527,6 +608,9 @@
 
 <EndpointOfflineDialog onopenSettings={onEndpointOfflineOpenSettings} />
 {/if}
+
+<ToastContainer onNavigate={navigateToSoap} />
+<ConfirmHost />
 
 <style>
   .app-shell {
@@ -607,8 +691,8 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background-color: var(--bg-primary, #1a1a1a);
-    color: var(--text-primary, #e5e5e5);
+    background-color: var(--bg-primary);
+    color: var(--text-primary);
     padding: 24px;
   }
 
@@ -635,13 +719,13 @@
   .settings-load-error p {
     font-size: 14px;
     line-height: 1.5;
-    color: var(--text-secondary, #a0a0a0);
+    color: var(--text-secondary);
     margin: 0;
   }
 
   .settings-load-error .error-hint {
     font-size: 12px;
-    color: var(--text-muted, #7a7a7a);
+    color: var(--text-muted);
     margin-top: 4px;
   }
 

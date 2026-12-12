@@ -62,6 +62,11 @@ describe('SettingsStore — subscribe / notify', () => {
     expect(sampleConfig.theme).toBe('system');
   });
 
+  it('defaults ai_model to empty string and backup_source_qualification to null', () => {
+    expect(sampleConfig.ai_model).toBe('');
+    expect(sampleConfig.backup_source_qualification).toBeNull();
+  });
+
   it('discards an older settings load and a load whose owner stopped', async () => {
     let first!: (config: AppConfig) => void;
     let second!: (config: AppConfig) => void;

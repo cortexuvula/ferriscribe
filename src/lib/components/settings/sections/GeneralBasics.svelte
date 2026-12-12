@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import { settings } from '../../../stores/settings.svelte';
   import { theme, type ThemePreference } from '../../../stores/theme.svelte';
+  import { confirmDialog } from '../../../stores/confirm.svelte';
   import { playSoapCompleteChime } from '../../../utils/notificationSound';
 
   const THEME_OPTIONS: ReadonlyArray<{
@@ -75,6 +76,29 @@
     } else {
       autosaveError = 'Interval must be between 10 and 600 seconds.';
       input.value = String(settings.state.autosave_interval_secs);
+    }
+  }
+
+  let rerunningSetup = $state(false);
+  let rerunSetupError = $state('');
+
+  async function handleRerunSetupWizard() {
+    if (rerunningSetup) return;
+    const confirmed = await confirmDialog({
+      title: 'Run setup wizard again?',
+      message:
+        'This will reopen the first-run setup wizard so you can review your AI provider, microphone, language, and backup settings. Your existing recordings and settings will not be deleted.',
+      confirmLabel: 'Run setup wizard',
+    });
+    if (!confirmed) return;
+    rerunningSetup = true;
+    rerunSetupError = '';
+    try {
+      await settings.updateField('onboarding_completed', false);
+    } catch (e) {
+      rerunSetupError = e instanceof Error ? e.message : String(e);
+    } finally {
+      rerunningSetup = false;
     }
   }
 
@@ -175,6 +199,25 @@
     <span>Play a sound when a SOAP note is generated</span>
   </label>
   <span class="form-hint">A short completion chime, played locally.</span>
+</div>
+
+<h4 class="preference-heading">Setup</h4>
+<div class="form-group">
+  <div class="setup-wizard-row">
+    <button
+      type="button"
+      class="btn-rerun-setup"
+      onclick={handleRerunSetupWizard}
+      disabled={rerunningSetup}
+    >
+      {rerunningSetup ? 'Opening…' : 'Run setup wizard again'}
+    </button>
+  </div>
+  {#if rerunSetupError}
+    <span class="field-error" role="alert">Could not reopen setup wizard: {rerunSetupError}</span>
+  {:else}
+    <span class="form-hint">Walk through updates, language, specialty, microphone, AI provider, and backup settings again.</span>
+  {/if}
 </div>
 
 
@@ -348,6 +391,33 @@
   .field-error {
     font-size: 12px;
     color: var(--danger-text);
+  }
+
+  .setup-wizard-row {
+    display: flex;
+    align-items: center;
+  }
+
+  .btn-rerun-setup {
+    padding: 6px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .btn-rerun-setup:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: var(--accent);
+  }
+
+  .btn-rerun-setup:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
 
   @container (max-width: 420px) {

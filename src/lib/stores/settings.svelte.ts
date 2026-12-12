@@ -72,6 +72,7 @@ const defaults: AppConfig = {
   backup_target_url: null,
   backup_append_token: null,
   backup_dest_path: null,
+  backup_source_qualification: null,
   onboarding_completed: false,
   tos_accepted_at: null,
   auto_update_check: true,
