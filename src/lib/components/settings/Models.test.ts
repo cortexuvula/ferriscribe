@@ -102,7 +102,27 @@ const mockUpdateField = vi.hoisted(() =>
 );
 const mockListModels = vi.hoisted(() => vi.fn(async () => ollamaModels));
 const mockSetActiveProvider = vi.hoisted(() => vi.fn(async (_name: string) => true));
-const mockIsPairedWithServer = vi.hoisted(() => vi.fn(async () => false));
+const mockGetRemoteAiCapabilities = vi.hoisted(() =>
+  vi.fn(async () => ({
+    paired: false,
+    active_uses_paired_server: false,
+    uses_paired_server: false,
+    legacy_server: false,
+    server_label: '',
+    active_provider: '' as const,
+    default_model: '',
+    default_translation_model: null,
+    providers: [],
+    ocr: {
+      available: false,
+      provider: null,
+      default_model: null,
+      configured_on_server: false,
+    },
+  })),
+);
+const mockPairedConnection = vi.hoisted(() => vi.fn(async () => null));
+const mockUsePairedAiProvider = vi.hoisted(() => vi.fn());
 
 vi.mock('../../stores/settings.svelte', () => ({
   settings: { state: mockState, updateField: mockUpdateField },
@@ -111,6 +131,7 @@ vi.mock('../../stores/settings.svelte', () => ({
 vi.mock('../../api/chat', () => ({
   listModels: mockListModels,
   setActiveProvider: mockSetActiveProvider,
+  reinitProviders: vi.fn(async () => []),
 }));
 
 vi.mock('../../api/settings', () => ({
@@ -123,7 +144,9 @@ vi.mock('../../api/settings', () => ({
 }));
 
 vi.mock('../../api/sharing', () => ({
-  isPairedWithServer: mockIsPairedWithServer,
+  getRemoteAiCapabilities: mockGetRemoteAiCapabilities,
+  pairedConnection: mockPairedConnection,
+  usePairedAiProvider: mockUsePairedAiProvider,
 }));
 
 async function rendered() {
@@ -200,8 +223,27 @@ describe('Models', () => {
     mockUpdateField.mockImplementation(async () => {});
     mockSetActiveProvider.mockReset();
     mockSetActiveProvider.mockImplementation(async () => true);
-    mockIsPairedWithServer.mockReset();
-    mockIsPairedWithServer.mockResolvedValue(false);
+    mockGetRemoteAiCapabilities.mockReset();
+    mockGetRemoteAiCapabilities.mockResolvedValue({
+      paired: false,
+      active_uses_paired_server: false,
+      uses_paired_server: false,
+      legacy_server: false,
+      server_label: '',
+      active_provider: '',
+      default_model: '',
+      default_translation_model: null,
+      providers: [],
+      ocr: {
+        available: false,
+        provider: null,
+        default_model: null,
+        configured_on_server: false,
+      },
+    });
+    mockPairedConnection.mockReset();
+    mockPairedConnection.mockResolvedValue(null);
+    mockUsePairedAiProvider.mockReset();
   });
   afterEach(cleanup);
 
@@ -404,21 +446,26 @@ describe('Models', () => {
     });
 
     it('the mount-time fetch cannot supersede a switch that started first', async () => {
-      // The pane's init awaits the pairing probe before its model fetch.
-      let resolvePairing!: (paired: boolean) => void;
-      mockIsPairedWithServer.mockReturnValueOnce(
-        new Promise<boolean>((resolve) => {
-          resolvePairing = resolve;
+      // Hold the mount-time model fetch while the user switches provider.
+      let resolveMountModels!: (models: typeof ollamaModels) => void;
+      mockListModels.mockReturnValueOnce(
+        new Promise<typeof ollamaModels>((resolve) => {
+          resolveMountModels = resolve;
         }),
       );
       const { updateField, saves } = deferredOptimisticSaves();
       mockUpdateField.mockImplementation(updateField);
       const { container } = render(Models);
+      const select = await waitFor(() => {
+        const el = providerSelect(container);
+        expect(el).toBeTruthy();
+        return el;
+      });
 
-      // The user switches provider while the init is still stalled …
-      await fireEvent.change(providerSelect(container), { target: { value: 'omlx' } });
-      // … and the init resumes while that switch is still saving.
-      resolvePairing(false);
+      // The user switches provider while the mount-time fetch is still stalled …
+      await fireEvent.change(select, { target: { value: 'omlx' } });
+      // … and the mount-time fetch resolves while that switch is still saving.
+      resolveMountModels(ollamaModels);
       await settle();
       await drain(saves);
 

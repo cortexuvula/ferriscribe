@@ -41,7 +41,6 @@ pub(super) use helpers::validate_patient_context;
 
 // Re-exposed for `commands::ocr`, which needs to resolve the configured AI
 // provider before calling the OCR pipeline.
-pub(super) use helpers::resolve_provider;
 
 // ---------------------------------------------------------------------------
 // Input size bounds

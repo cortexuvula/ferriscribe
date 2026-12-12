@@ -216,6 +216,8 @@ async fn enroll_response_carries_the_servers_default_ai() {
         Arc::new(tokio::sync::RwLock::new(ServerDefaults {
             default_ai_provider: Some("omlx".into()),
             default_ai_model: Some("Qwen4-35B-A3B-oQ4e-mtp".into()),
+            default_ocr_model: Some("GLM-OCR-bf16".into()),
+            default_translation_model: Some("medgemma-4b".into()),
         })),
     );
     tokio::spawn(async move {
@@ -241,6 +243,10 @@ async fn enroll_response_carries_the_servers_default_ai() {
         .await
         .unwrap();
     assert!(info.get("default_ai_model").is_none());
+    assert!(info.get("default_ocr_model").is_none());
+    assert!(info.get("default_translation_model").is_none());
+    assert!(info.get("ocr").is_none());
+    assert!(info.get("providers").is_none());
 
     let code = pairing.issue_code().await;
     let resp = client
@@ -254,6 +260,8 @@ async fn enroll_response_carries_the_servers_default_ai() {
     assert!(body["token"].as_str().is_some_and(|t| !t.is_empty()));
     assert_eq!(body["default_ai_provider"], "omlx");
     assert_eq!(body["default_ai_model"], "Qwen4-35B-A3B-oQ4e-mtp");
+    assert_eq!(body["default_ocr_model"], "GLM-OCR-bf16");
+    assert_eq!(body["default_translation_model"], "medgemma-4b");
 }
 
 /// SC-2: which STT engines a host has is paired-client metadata. It rides
@@ -328,7 +336,7 @@ async fn public_info_snapshot_carries_no_engine_information() {
         "installed engines must never be public: {info}"
     );
 
-    // The pairing service answers nothing on the capability path either.
+    // The pairing service answers nothing on the STT capability path either.
     let status = client
         .get(format!("{base}/v1/stt/capabilities"))
         .send()
@@ -336,4 +344,385 @@ async fn public_info_snapshot_carries_no_engine_information() {
         .unwrap()
         .status();
     assert_eq!(status, 404);
+
+    // And the AI capability path refuses unauthenticated probes with 401.
+    let ai_resp = client
+        .get(format!("{base}/v1/ai/capabilities"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ai_resp.status(), 401);
+    assert_eq!(
+        ai_resp
+            .headers()
+            .get("x-auth-reason")
+            .and_then(|v| v.to_str().ok()),
+        Some("missing-bearer")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_capabilities_e2e_auth_discovery_classification_and_live_defaults() {
+    use axum::routing::get;
+    use medical_sharing::ai_capabilities::{
+        AiCapabilities, AiCapabilitiesService, AiUpstreamEndpoint, AiUpstreamEndpoints,
+        OcrCapabilities,
+    };
+    use medical_sharing::orchestrator::{
+        InfoSnapshot, ProbeState, ReadinessState, ServerDefaults,
+        build_pairing_router_with_capabilities,
+    };
+    use medical_sharing::pairing::PairingState;
+    use medical_sharing::token_store::TokenStore;
+    use medical_sharing::upstream::UpstreamKind;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Fake loopback Ollama backend.
+    let ollama_hits = Arc::new(AtomicUsize::new(0));
+    let ollama_hits_srv = ollama_hits.clone();
+    let ollama_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ollama_port = ollama_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let hits = ollama_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "data": [
+                            { "id": "llama3:8b" },
+                            { "id": "glm-ocr:latest" }
+                        ]
+                    }))
+                }
+            }),
+        );
+        axum::serve(ollama_listener, app).await.unwrap();
+    });
+
+    // Fake loopback LM Studio backend that fails (503) despite proxy_bound=true.
+    let lmstudio_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lmstudio_port = lmstudio_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        axum::serve(lmstudio_listener, app).await.unwrap();
+    });
+
+    // Fake loopback oMLX backend with LLM, VLM, OCR, and non-chat audio_stt.
+    let omlx_hits = Arc::new(AtomicUsize::new(0));
+    let omlx_hits_srv = omlx_hits.clone();
+    let omlx_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let omlx_port = omlx_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let hits = omlx_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "object": "list",
+                        "data": [
+                            { "id": "Qwen4-35B-A3B-oQ4e-mtp", "model_type": "vlm" },
+                            { "id": "GLM-OCR-bf16", "model_type": "vlm" },
+                            { "id": "mlx-community--parakeet-tdt-0.6b-v2", "model_type": "audio_stt" },
+                            { "id": "medgemma-27b", "model_type": "llm" }
+                        ]
+                    }))
+                }
+            }),
+        );
+        axum::serve(omlx_listener, app).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(TokenStore::open(tmp.path().join("tokens.db"), &[0u8; 32]).unwrap());
+    let pairing = Arc::new(PairingState::new(store.clone()));
+    let code = pairing.issue_code().await;
+    let token = pairing.enroll(&code, "clinic-macbook").await.unwrap();
+
+    let mut readiness = ReadinessState::new();
+    for kind in [
+        UpstreamKind::Ollama,
+        UpstreamKind::LmStudio,
+        UpstreamKind::Omlx,
+    ] {
+        readiness.insert(
+            kind,
+            ProbeState {
+                configured: true,
+                proxy_bound: true,
+                last_probe_ok: true,
+                last_probe_at: None,
+            },
+        );
+    }
+    let readiness = Arc::new(tokio::sync::RwLock::new(readiness));
+    let defaults = Arc::new(tokio::sync::RwLock::new(ServerDefaults {
+        default_ai_provider: Some("omlx".into()),
+        default_ai_model: Some("Qwen4-35B-A3B-oQ4e-mtp".into()),
+        default_ocr_model: Some("GLM-OCR-bf16".into()),
+        default_translation_model: Some("medgemma-27b".into()),
+    }));
+
+    let ai_caps = Arc::new(AiCapabilitiesService::with_cache_ttl(
+        readiness,
+        defaults.clone(),
+        AiUpstreamEndpoints {
+            ollama: AiUpstreamEndpoint {
+                internal_port: Some(ollama_port),
+                proxy_port: Some(11435),
+            },
+            lmstudio: AiUpstreamEndpoint {
+                internal_port: Some(lmstudio_port),
+                proxy_port: Some(1235),
+            },
+            omlx: AiUpstreamEndpoint {
+                internal_port: Some(omlx_port),
+                proxy_port: Some(8001),
+            },
+        },
+        Duration::from_millis(120),
+    ));
+
+    let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_port = control_listener.local_addr().unwrap().port();
+    let app = build_pairing_router_with_capabilities(
+        pairing,
+        store,
+        Arc::new(tokio::sync::RwLock::new(InfoSnapshot {
+            host: "office".into(),
+            version: "9.9.9".into(),
+            ports: Default::default(),
+            tailscale: None,
+        })),
+        defaults.clone(),
+        ai_caps,
+    );
+    tokio::spawn(async move {
+        axum::serve(
+            control_listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{control_port}");
+
+    // 1. Auth checks: missing bearer, unknown token.
+    let missing = client
+        .get(format!("{base}/v1/ai/capabilities"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 401);
+    assert_eq!(
+        missing
+            .headers()
+            .get("x-auth-reason")
+            .and_then(|v| v.to_str().ok()),
+        Some("missing-bearer")
+    );
+
+    let bad = client
+        .get(format!("{base}/v1/ai/capabilities"))
+        .header("authorization", "Bearer wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 401);
+    assert_eq!(
+        bad.headers()
+            .get("x-auth-reason")
+            .and_then(|v| v.to_str().ok()),
+        Some("unknown-token")
+    );
+
+    // 2. Valid bearer (case-insensitive `bearer`) returns live capabilities JSON.
+    let resp = client
+        .get(format!("{base}/v1/ai/capabilities"))
+        .header("authorization", format!("bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let caps: AiCapabilities = resp.json().await.unwrap();
+    assert_eq!(caps.schema_version, 1);
+    assert_eq!(caps.active_provider, "omlx");
+    assert_eq!(caps.default_model, "Qwen4-35B-A3B-oQ4e-mtp");
+    assert_eq!(
+        caps.default_translation_model.as_deref(),
+        Some("medgemma-27b")
+    );
+
+    let provider_ids: Vec<&str> = caps.providers.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(provider_ids, ["ollama", "lmstudio", "omlx"]);
+
+    // LM Studio failed its loopback probe -> honest unavailable, running=false, models=[].
+    assert!(!caps.providers[1].available);
+    assert!(!caps.providers[1].running);
+    assert!(caps.providers[1].models.is_empty());
+
+    // oMLX models: audio_stt excluded, GLM-OCR non-clinical+ocr, Qwen4 clinical+ocr, medgemma clinical only.
+    let omlx_models = &caps.providers[2].models;
+    assert_eq!(omlx_models.len(), 3);
+    assert_eq!(omlx_models[0].id, "GLM-OCR-bf16");
+    assert!(!omlx_models[0].clinical && omlx_models[0].ocr);
+    assert_eq!(omlx_models[1].id, "Qwen4-35B-A3B-oQ4e-mtp");
+    assert!(omlx_models[1].clinical && omlx_models[1].ocr);
+    assert_eq!(omlx_models[2].id, "medgemma-27b");
+    assert!(omlx_models[2].clinical && !omlx_models[2].ocr);
+
+    assert_eq!(
+        caps.ocr,
+        OcrCapabilities {
+            available: true,
+            provider: Some("omlx".into()),
+            default_model: Some("GLM-OCR-bf16".into()),
+            configured_on_server: true,
+        }
+    );
+    assert_eq!(ollama_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(omlx_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Update ServerDefaults live -> reflected immediately during cache hit (zero extra loopback probes).
+    *defaults.write().await = ServerDefaults {
+        default_ai_provider: Some("ollama".into()),
+        default_ai_model: Some("llama3:8b".into()),
+        default_ocr_model: None,
+        default_translation_model: None,
+    };
+    let live: AiCapabilities = client
+        .get(format!("{base}/v1/ai/capabilities"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(live.active_provider, "ollama");
+    assert_eq!(live.default_model, "llama3:8b");
+    assert_eq!(live.default_translation_model, None);
+    assert_eq!(
+        live.ocr,
+        OcrCapabilities {
+            available: true,
+            provider: Some("ollama".into()),
+            default_model: Some("glm-ocr:latest".into()),
+            configured_on_server: false,
+        }
+    );
+    assert_eq!(
+        ollama_hits.load(Ordering::SeqCst),
+        1,
+        "cache hit should not re-probe loopback"
+    );
+    assert_eq!(
+        omlx_hits.load(Ordering::SeqCst),
+        1,
+        "cache hit should not re-probe loopback"
+    );
+
+    // 4. After TTL expiry, next request re-probes loopback.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let resp = client
+        .get(format!("{base}/v1/ai/capabilities"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(ollama_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(omlx_hits.load(Ordering::SeqCst), 2);
+
+    // 5. Public /info still leaks zero capabilities or defaults.
+    let info: serde_json::Value = client
+        .get(format!("{base}/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let info_str = info.to_string().to_lowercase();
+    assert!(!info_str.contains("qwen"));
+    assert!(!info_str.contains("glm-ocr"));
+    assert!(!info_str.contains("llama3"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_capabilities_e2e_rate_limits_failed_auth_but_allows_valid_bearer() {
+    use medical_sharing::orchestrator::{InfoSnapshot, ServerDefaults, build_pairing_router};
+    use medical_sharing::pairing::PairingState;
+    use medical_sharing::token_store::TokenStore;
+    use std::net::SocketAddr;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(TokenStore::open(tmp.path().join("tokens.db"), &[0u8; 32]).unwrap());
+    let pairing = Arc::new(PairingState::new(store.clone()));
+    let code = pairing.issue_code().await;
+    let token = pairing.enroll(&code, "room-1").await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = build_pairing_router(
+        pairing,
+        store,
+        Arc::new(tokio::sync::RwLock::new(InfoSnapshot {
+            host: "office".into(),
+            version: "9.9.9".into(),
+            ports: Default::default(),
+            tailscale: None,
+        })),
+        Arc::new(tokio::sync::RwLock::new(ServerDefaults::default())),
+    );
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/v1/ai/capabilities");
+
+    for i in 0..31 {
+        let resp = client
+            .get(&url)
+            .bearer_auth("invalid-token")
+            .send()
+            .await
+            .unwrap();
+        if i < 30 {
+            assert_eq!(resp.status(), 401);
+            assert_eq!(
+                resp.headers()
+                    .get("x-auth-reason")
+                    .and_then(|v| v.to_str().ok()),
+                Some("unknown-token")
+            );
+        } else {
+            assert_eq!(resp.status(), 429);
+            assert_eq!(
+                resp.headers()
+                    .get("x-auth-reason")
+                    .and_then(|v| v.to_str().ok()),
+                Some("rate-limited")
+            );
+        }
+    }
+
+    // Valid bearer is never throttled by failed-auth exhaustion.
+    let valid = client.get(&url).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(valid.status(), 200);
 }

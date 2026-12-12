@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { suggestedClientLabel } from '../api/sharing';
 import { settings } from '../stores/settings.svelte';
+import { remoteAi } from '../stores/remoteAi.svelte';
 import { formatError } from '../types/errors';
 
 /** Shape of the `discover_servers` / `discover_via_tailscale` return values. */
@@ -185,6 +186,7 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
         label: tokenLabel,
       });
       await settings.load();
+      void remoteAi.refresh();
       await onPaired?.();
     } catch (e) {
       error = formatError(e);

@@ -247,21 +247,17 @@ async fn chat_send_inner(
     let settings_model = cfg.ai_model.clone();
     let settings_temp = cfg.temperature;
 
-    // Pre-flight: probe the remote AI endpoint before doing any work.
-    // Skipped for loopback hosts; returns EndpointOffline on failure
-    // without ever invoking the provider.
-    crate::commands::providers::preflight_for_command(
+    // Capture frozen dispatch FIRST and preflight that exact bound target so
+    // concurrent config/sharing changes cannot split preflight from inference.
+    let dispatch = crate::commands::providers::capture_active_ai_dispatch(state).await?;
+    crate::commands::providers::preflight_ai_dispatch(
         state,
         medical_core::preflight::CommandKind::Chat,
         &cfg,
+        &dispatch,
     )
     .await?;
-
-    let provider = {
-        let registry = state.ai_providers.lock().await;
-        registry.get_active_arc()
-    }
-    .ok_or_else(|| AppError::ai_provider("No active AI provider configured".to_string()))?;
+    let provider = dispatch.provider;
 
     let core_messages = convert_messages(messages);
 
@@ -345,21 +341,16 @@ pub async fn chat_stream(
     let settings_model = cfg.ai_model.clone();
     let settings_temp = cfg.temperature;
 
-    // Pre-flight: probe the remote AI endpoint before doing any work.
-    // Skipped for loopback hosts; returns EndpointOffline on failure
-    // without ever invoking the provider.
-    crate::commands::providers::preflight_for_command(
+    // Capture frozen dispatch FIRST and preflight that exact bound target.
+    let dispatch = crate::commands::providers::capture_active_ai_dispatch(&state).await?;
+    crate::commands::providers::preflight_ai_dispatch(
         &state,
         medical_core::preflight::CommandKind::Chat,
         &cfg,
+        &dispatch,
     )
     .await?;
-
-    let provider = {
-        let registry = state.ai_providers.lock().await;
-        registry.get_active_arc()
-    }
-    .ok_or_else(|| AppError::ai_provider("No active AI provider configured".to_string()))?;
+    let provider = dispatch.provider;
 
     // Retrieval query for chart-review mode — composed BEFORE `messages`
     // is consumed. Includes a slice of the preceding turn so follow-ups
@@ -600,11 +591,8 @@ async fn chat_with_agent_inner(
     let agent = get_agent_by_name(&agent_name)
         .ok_or_else(|| AppError::agent(format!("Unknown agent: '{agent_name}'")))?;
 
-    let provider = {
-        let registry = state.ai_providers.lock().await;
-        registry.get_active_arc()
-    }
-    .ok_or_else(|| AppError::ai_provider("No active AI provider configured".to_string()))?;
+    let dispatch = crate::commands::providers::capture_active_ai_dispatch(state).await?;
+    let provider = dispatch.provider.clone();
 
     let history = conversation_history
         .map(convert_messages)
@@ -626,13 +614,14 @@ async fn chat_with_agent_inner(
     let model = cfg.ai_model.clone();
     let temperature = cfg.temperature;
 
-    // Pre-flight: probe the remote AI endpoint before dispatching to the agent
+    // Pre-flight: probe the exact bound target before dispatching to the agent
     // orchestrator. Skipped for loopback hosts; returns EndpointOffline on
     // failure so the frontend dialog can fire.
-    crate::commands::providers::preflight_for_command(
+    crate::commands::providers::preflight_ai_dispatch(
         state,
         medical_core::preflight::CommandKind::Chat,
         &cfg,
+        &dispatch,
     )
     .await
     .map_err(|e| match e {
@@ -725,16 +714,12 @@ pub async fn list_models(
     state: tauri::State<'_, AppState>,
     provider_name: Option<String>,
 ) -> AppResult<Vec<medical_core::types::ModelInfo>> {
-    let provider = {
-        let registry = state.ai_providers.lock().await;
-        match provider_name {
-            Some(name) => registry.get_arc(&name),
-            None => registry.get_active_arc(),
-        }
-    };
-    let provider = provider
-        .ok_or_else(|| AppError::ai_provider("Provider not found or not configured".to_string()))?;
-    provider.available_models().await
+    let dispatch = match provider_name {
+        Some(name) => crate::commands::providers::capture_ai_dispatch(&state, &name).await,
+        None => crate::commands::providers::capture_active_ai_dispatch(&state).await,
+    }
+    .map_err(|_| AppError::ai_provider("Provider not found or not configured".to_string()))?;
+    dispatch.provider.available_models().await
 }
 
 #[cfg(test)]
@@ -937,6 +922,7 @@ mod preflight_tests {
             ai_providers: Arc::new(Mutex::new(registry)),
             stt_providers: Arc::new(Mutex::new(None)),
             stt_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ai_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             orchestrator,
             chat_doc_index: Arc::new(tokio::sync::Mutex::new(None)),
             capture_handle: Arc::new(std::sync::Mutex::new(crate::state::SendCaptureHandle(

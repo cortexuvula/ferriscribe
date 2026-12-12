@@ -31,6 +31,58 @@ pub struct ModelInfo {
 /// rename.
 pub const REASONING_EFFORT_DISABLE: &str = "none";
 
+/// Model types that describe anything but a chat model — speech, embeddings,
+/// reranking, images. Matched case-insensitively by [`is_chat_model_type`].
+pub const NON_CHAT_MODEL_TYPES: [&str; 11] = [
+    "audio_stt",
+    "stt",
+    "asr",
+    "tts",
+    "audio",
+    "embedding",
+    "embeddings",
+    "rerank",
+    "reranker",
+    "image",
+    "diffusion",
+];
+
+/// Whether a `/v1/models` entry can be used for chat generation: `false` only
+/// for an explicitly non-chat `model_type`. `llm`, `vlm`, `chat`, `text`, and
+/// an absent type all pass — a vision model may well be the clinical model
+/// (and an OCR model typed `vlm` must stay listed for the OCR override), so
+/// the type is only trusted when it rules generation out.
+///
+/// Single source of truth shared by `crates/ai-providers` and `crates/sharing`.
+pub fn is_chat_model_type(model_type: Option<&str>) -> bool {
+    !model_type.is_some_and(|t| {
+        NON_CHAT_MODEL_TYPES
+            .iter()
+            .any(|non_chat| non_chat.eq_ignore_ascii_case(t.trim()))
+    })
+}
+
+/// Id tokens that mark a model as dedicated to OCR (optical character
+/// recognition). Subset of [`SPECIALIZED_MODEL_TOKENS`] so every OCR-tagged
+/// model is consistently excluded from default clinical-note selection.
+pub const OCR_MODEL_TOKENS: [&str; 1] = ["ocr"];
+
+/// Whether `id` carries an explicit OCR token (e.g. `"GLM-OCR-bf16"`,
+/// `"glm-ocr:latest"`, `"deepseek_ocr"`).
+///
+/// Uses the same ASCII-alphanumeric token-boundary splitting as
+/// [`is_specialized_model`] (split on `!is_ascii_alphanumeric()` first, fold
+/// ASCII case after) so substrings like `"xocrx-8b"` never false-positive.
+///
+/// Single source of truth shared by `crates/ai-providers` and `crates/sharing`.
+pub fn is_ocr_model(id: &str) -> bool {
+    id.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| {
+        OCR_MODEL_TOKENS
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(token))
+    })
+}
+
 /// Id tokens that mark a model as built for a specialized task — OCR,
 /// embeddings, reranking, speech-to-text / TTS, safety classification —
 /// rather than chat generation. The trailing group names embedding-only
@@ -556,5 +608,85 @@ mod tests {
             serialized.get("reasoning_effort").is_none(),
             "None must be skipped on the wire: {serialized}"
         );
+    }
+
+    #[test]
+    fn is_chat_model_type_accepts_chat_vision_and_untyped_and_rejects_non_chat() {
+        for kept in [
+            None,
+            Some(""),
+            Some("llm"),
+            Some("LLM"),
+            Some("vlm"),
+            Some("VLM"),
+            Some("chat"),
+            Some("Text"),
+            Some("  vlm  "),
+        ] {
+            assert!(is_chat_model_type(kept), "{kept:?} must be kept");
+        }
+        for dropped in [
+            "audio_stt",
+            "AUDIO_STT",
+            "STT",
+            "asr",
+            "TTS",
+            "audio",
+            "embedding",
+            "Embeddings",
+            "rerank",
+            "reranker",
+            "image",
+            "diffusion",
+            "  audio_stt  ",
+        ] {
+            assert!(
+                !is_chat_model_type(Some(dropped)),
+                "{dropped:?} must be dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn is_ocr_model_matches_token_boundaries_and_stays_aligned_with_specialized() {
+        for token in OCR_MODEL_TOKENS {
+            assert!(
+                SPECIALIZED_MODEL_TOKENS.contains(&token),
+                "every OCR token ({token}) must also be in SPECIALIZED_MODEL_TOKENS"
+            );
+        }
+
+        for ocr_id in [
+            "GLM-OCR-bf16",
+            "glm-ocr:latest",
+            "deepseek_ocr",
+            "org/Nanonets-OCR-s",
+            "ocr",
+            "OCR",
+            // U+212A KELVIN SIGN is non-ASCII, so ASCII-first splitting isolates "OCR".
+            "\u{212A}OCR",
+        ] {
+            assert!(is_ocr_model(ocr_id), "{ocr_id:?} must match is_ocr_model");
+            assert!(
+                is_specialized_model(ocr_id),
+                "{ocr_id:?} must also be flagged as specialized"
+            );
+        }
+
+        for non_ocr_id in [
+            "",
+            "llama3:8b",
+            "qwen3:8b",
+            "Qwen4-35B-A3B-oQ4e-mtp",
+            "xocrx-8b",
+            "microcr-7b",
+            "whisper-large-v3-turbo",
+            "nomic-embed-text",
+        ] {
+            assert!(
+                !is_ocr_model(non_ocr_id),
+                "{non_ocr_id:?} must not match is_ocr_model"
+            );
+        }
     }
 }

@@ -194,6 +194,9 @@ pub(super) async fn pair_with_server_inner(
     state
         .stt_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    state
+        .ai_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // ── Phase 2: persist credentials + connection metadata ──
     store_sharing_bearer(&token)?;
     let conn = PairedConnection {
@@ -223,11 +226,13 @@ pub(super) async fn pair_with_server_inner(
     let effective_provider = chosen_provider
         .clone()
         .or_else(|| current_answers.then(|| pair_cfg.ai_provider.clone()));
-    let chosen_model = refresh_model_choice(
+    let (chosen_model, chosen_ocr_model) = refresh_model_choice(
         state,
         effective_provider.as_deref(),
         &pair_cfg.ai_model,
+        pair_cfg.ocr_model.as_deref(),
         server_defaults.default_ai_model.as_deref(),
+        server_defaults.default_ocr_model.as_deref(),
     )
     .await;
 
@@ -240,6 +245,7 @@ pub(super) async fn pair_with_server_inner(
         &token,
         chosen_provider.as_deref(),
         chosen_model.as_deref(),
+        chosen_ocr_model.as_deref(),
     )
     .await
 }
@@ -530,18 +536,26 @@ async fn refresh_model_choice(
     state: &AppState,
     effective_provider: Option<&str>,
     saved_model: &str,
+    saved_ocr_model: Option<&str>,
     server_default_model: Option<&str>,
-) -> Option<String> {
-    let provider_id = effective_provider?;
+    server_default_ocr_model: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(provider_id) = effective_provider else {
+        return (None, None);
+    };
     let arc = {
         let registry = state.ai_providers.lock().await;
         registry.get_arc(provider_id)
     };
-    let provider = arc?;
+    let Some(provider) = arc else {
+        return (None, None);
+    };
     match provider.available_models().await {
         Ok(models) => {
             let ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
-            refreshed_model(saved_model, &ids, server_default_model)
+            let chosen_model = refreshed_model(saved_model, &ids, server_default_model);
+            let chosen_ocr = refreshed_ocr_model(saved_ocr_model, &ids, server_default_ocr_model);
+            (chosen_model, chosen_ocr)
         }
         // The error carries the provider name and endpoint URL (no model
         // content) — worth a trace, since it means the model refresh was
@@ -552,7 +566,7 @@ async fn refresh_model_choice(
                 error = %e,
                 "pair: model list unavailable; kept the saved model"
             );
-            None
+            (None, None)
         }
     }
 }
@@ -564,6 +578,7 @@ async fn refresh_model_choice(
 /// clients don't need to manually fill in Settings → Audio / Models.
 /// Finally flips the live registry's active provider so generation uses
 /// the served provider immediately (no reinit needed).
+#[allow(clippy::too_many_arguments)]
 async fn persist_pair_settings(
     state: &AppState,
     mutation: &std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>,
@@ -572,6 +587,7 @@ async fn persist_pair_settings(
     token: &str,
     chosen_provider: Option<&str>,
     chosen_model: Option<&str>,
+    chosen_ocr_model: Option<&str>,
 ) -> AppResult<()> {
     use super::settings_helpers::apply_paired_settings;
 
@@ -600,6 +616,7 @@ async fn persist_pair_settings(
     let ports_for_db = ports.clone();
     let provider_for_db = chosen_provider.map(str::to_string);
     let model_for_db = chosen_model.map(str::to_string);
+    let ocr_model_for_db = chosen_ocr_model.map(str::to_string);
     let worker_mutation = std::sync::Arc::clone(mutation);
     tokio::task::spawn_blocking(move || -> AppResult<()> {
         let _mutation = worker_mutation;
@@ -623,6 +640,13 @@ async fn persist_pair_settings(
                 "pair: saved model is not an offered general-chat model; replacing"
             );
             cfg.ai_model = m;
+        }
+        if let Some(ocr) = ocr_model_for_db {
+            tracing::info!(
+                model = %ocr,
+                "pair: adopting office server's configured OCR model"
+            );
+            cfg.ocr_model = Some(ocr);
         }
         medical_db::settings::SettingsRepo::save_config(&conn, &cfg)
             .map_err(|e| AppError::Other(e.to_string()))?;
@@ -771,6 +795,33 @@ fn refreshed_model(
         })
         .or_else(|| offered.first().map(String::as_str))
         .map(str::to_string)
+}
+
+/// Auto-adopt `server_default_ocr` during pairing when:
+/// 1. the office server explicitly configured `default_ocr_model` (non-empty),
+/// 2. the chosen provider actually offers that model, and
+/// 3. the client's current `ocr_model` is unset or stale (not offered by this provider).
+///
+/// Returns `None` when the client's current `ocr_model` should be left untouched.
+fn refreshed_ocr_model(
+    saved_ocr_model: Option<&str>,
+    offered: &[String],
+    server_default_ocr: Option<&str>,
+) -> Option<String> {
+    let server_ocr = server_default_ocr
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if !offered.iter().any(|id| id == server_ocr) {
+        return None;
+    }
+    let saved_is_offered = saved_ocr_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|saved| offered.iter().any(|id| id == saved));
+    if saved_is_offered {
+        return None;
+    }
+    Some(server_ocr.to_string())
 }
 
 /// Providers to probe when the client's current one doesn't answer, in probe
@@ -1032,6 +1083,7 @@ async fn refresh_paired_ports_impl(
     let db = state.db.clone();
     let keys = state.keys.clone();
     let generation = state.stt_generation.clone();
+    let ai_generation = state.ai_generation.clone();
     let worker_mutation = mutation.clone();
     let worker_next = next.clone();
     let worker_token = token.clone();
@@ -1146,8 +1198,13 @@ async fn refresh_paired_ports_impl(
         // Build complete replacement bindings before metadata is consumed.
         // Publication below only swaps prepared Arcs and cannot fail validation.
         let ai = if changed.ollama || changed.lmstudio || changed.omlx {
-            let prepared =
-                crate::state::init_ai_providers(&config, eps.ollama, eps.lmstudio, eps.omlx);
+            let prepared = crate::state::init_ai_providers(
+                &config,
+                Some(&keys),
+                eps.ollama,
+                eps.lmstudio,
+                eps.omlx,
+            );
             if (changed.ollama && prepared.ollama.is_none())
                 || (changed.lmstudio && prepared.lmstudio.is_none())
                 || (changed.omlx && prepared.omlx.is_none())
@@ -1208,6 +1265,9 @@ async fn refresh_paired_ports_impl(
         // including credentials; failures must not make an old snapshot valid.
         if changed.stt {
             generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if changed.ollama || changed.lmstudio || changed.omlx {
+            ai_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         let mut prior_keys = Vec::new();
         let restore_keys = |prior_keys: &Vec<(&str, Option<String>)>| -> bool {
@@ -1275,23 +1335,26 @@ async fn refresh_paired_ports_impl(
     .map_err(crate::commands::join_err)??;
     if let Some(prepared) = ai.as_mut() {
         let mut registry = state.ai_providers.lock().await;
+        let mut ollama = state.ollama_provider.write().await;
+        let mut lmstudio = state.lmstudio_provider.write().await;
+        let mut omlx = state.omlx_provider.write().await;
         if changed.ollama
             && let Some(provider) = prepared.ollama.take()
         {
             registry.register(provider.clone());
-            *state.ollama_provider.write().await = Some(provider);
+            *ollama = Some(provider);
         }
         if changed.lmstudio
             && let Some(provider) = prepared.lmstudio.take()
         {
             registry.register(provider.clone());
-            *state.lmstudio_provider.write().await = Some(provider);
+            *lmstudio = Some(provider);
         }
         if changed.omlx
             && let Some(provider) = prepared.omlx.take()
         {
             registry.register(provider.clone());
-            *state.omlx_provider.write().await = Some(provider);
+            *omlx = Some(provider);
         }
     }
     if let Some(prepared) = stt {
@@ -1321,11 +1384,25 @@ pub(crate) async fn unpair_inner(state: &AppState) -> AppResult<()> {
     state
         .stt_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    state
+        .ai_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // Fail closed BEFORE any keychain, metadata or database work. On cleanup
-    // failure, later transcriptions must find no provider rather than an old bearer.
+    // failure, later transcriptions or AI calls must find no provider rather
+    // than an old paired endpoint/bearer.
     *state.stt_providers.lock().await = None;
     *state.remote_stt_provider.write().await = None;
     *state.local_stt_provider.write().await = None;
+    {
+        let mut registry = state.ai_providers.lock().await;
+        let mut ollama = state.ollama_provider.write().await;
+        let mut lmstudio = state.lmstudio_provider.write().await;
+        let mut omlx = state.omlx_provider.write().await;
+        *registry = medical_ai_providers::ProviderRegistry::new();
+        *ollama = None;
+        *lmstudio = None;
+        *omlx = None;
+    }
     // Remove the sharing-bearer keychain entry. Error semantics are
     // unchanged from the previous implementation: every keychain error
     // (including NoEntry) is ignored — unpair stays best-effort and
@@ -1379,9 +1456,14 @@ pub(crate) async fn unpair_inner(state: &AppState) -> AppResult<()> {
         .map_err(crate::commands::join_err)??;
 
         // Replace all live handles after resetting persisted settings. No paired
-        // endpoint may survive a switch back to local recognition.
+        // endpoint or bearer may survive unpair on either STT or AI providers.
         let handles = crate::state::init_stt_providers_with_config(&state.data_dir, &config, None);
         crate::commands::providers::publish_stt_locked(state, handles, &mutation).await;
+
+        let mut ai_handles =
+            crate::state::init_ai_providers(&config, Some(&state.keys), None, None, None);
+        ai_handles.registry.set_active(&config.ai_provider);
+        crate::commands::providers::publish_ai_locked(state, ai_handles, &mutation).await;
 
         tracing::info!("unpair: cleared per-service api_keys and reset AppConfig");
     }
@@ -2049,7 +2131,7 @@ mod tests {
             .await
             .unwrap();
         *state.ollama_provider.write().await =
-            crate::state::init_ai_providers(&initial_config, None, None, None).ollama;
+            crate::state::init_ai_providers(&initial_config, None, None, None, None).ollama;
         let snapshot = crate::commands::providers::capture_provider_snapshot(&state)
             .await
             .unwrap();
@@ -3495,5 +3577,180 @@ mod command_tests {
         unpair_inner(&state)
             .await
             .expect("second unpair is a no-op");
+    }
+
+    /// Unpair must evict live AI endpoints & pairing bearers immediately (not
+    /// leave stale RemoteEndpoints in `state.ai_providers` or typed handles).
+    #[tokio::test]
+    async fn unpair_evicts_live_ai_providers_and_bearers_immediately() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (_server, srv_port) = office_server(&["Qwen-4B"]).await;
+        let state = client_state(srv_port, "omlx", "Qwen-4B").await;
+        // Also populate live typed handles through init_ai_providers so we
+        // test the exact production layout.
+        let paired_ep = medical_core::types::RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: srv_port,
+            bearer: Some(FIXTURE_TOKEN.into()),
+        };
+        let cfg = load_cfg(&state).await;
+        let mut handles = crate::state::init_ai_providers(
+            &cfg,
+            Some(&state.keys),
+            Some(paired_ep.clone()),
+            Some(paired_ep.clone()),
+            Some(paired_ep),
+        );
+        handles.registry.set_active("omlx");
+        {
+            let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+            crate::commands::providers::publish_ai_locked(&state, handles, &mutation).await;
+        }
+        let before = crate::commands::providers::capture_active_ai_dispatch(&state)
+            .await
+            .unwrap()
+            .bound
+            .expect("bound before unpair");
+        assert!(before.target_endpoint().is_some());
+        assert_eq!(before.bearer(), Some(FIXTURE_TOKEN));
+
+        let gen_before = state
+            .ai_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        unpair_inner(&state).await.expect("unpair succeeds");
+
+        assert!(
+            state
+                .ai_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > gen_before,
+            "unpair must bump ai_generation"
+        );
+        let after = crate::commands::providers::capture_active_ai_dispatch(&state)
+            .await
+            .unwrap()
+            .bound
+            .expect("bound local provider after unpair");
+        assert!(
+            after.target_endpoint().is_none(),
+            "paired RemoteEndpoint must be cleared from live AI provider on unpair"
+        );
+        assert!(
+            !after.has_bearer(),
+            "pairing bearer must be evicted from live AI provider on unpair"
+        );
+        assert_eq!(after.static_origin_url(), "http://localhost:8000");
+
+        let ollama = state
+            .ollama_provider
+            .read()
+            .await
+            .clone()
+            .unwrap()
+            .bound()
+            .await;
+        assert!(ollama.target_endpoint().is_none() && !ollama.has_bearer());
+        let lmstudio = state
+            .lmstudio_provider
+            .read()
+            .await
+            .clone()
+            .unwrap()
+            .bound()
+            .await;
+        assert!(lmstudio.target_endpoint().is_none() && !lmstudio.has_bearer());
+    }
+
+    /// `pair_with_server` auto-adopts `server_defaults.default_ocr_model` when
+    /// explicitly set on the server, offered by the chosen provider, and the
+    /// client's current `ocr_model` is unset or stale; preserves a valid saved
+    /// `ocr_model` and ignores an unoffered `default_ocr_model`.
+    #[tokio::test]
+    async fn pair_adopts_server_default_ocr_model_when_unset_or_stale() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (_server, srv_port) = office_server_advertising(
+            serde_json::json!([
+                { "id": "GLM-OCR-bf16", "model_type": "vlm" },
+                { "id": "Alt-OCR-vlm", "model_type": "vlm" },
+                { "id": OMLX_CLINICAL_MODEL, "model_type": "llm" },
+            ]),
+            serde_json::json!({
+                "default_ai_provider": "omlx",
+                "default_ai_model": OMLX_CLINICAL_MODEL,
+                "default_ocr_model": "GLM-OCR-bf16",
+            }),
+        )
+        .await;
+
+        // 1. Unset ocr_model -> adopts GLM-OCR-bf16.
+        let state = client_state(srv_port, "omlx", OMLX_CLINICAL_MODEL).await;
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-6".into(),
+        )
+        .await
+        .expect("pair unset");
+        assert_eq!(
+            load_cfg(&state).await.ocr_model.as_deref(),
+            Some("GLM-OCR-bf16")
+        );
+
+        // 2. Stale ocr_model (not offered) -> adopts GLM-OCR-bf16.
+        {
+            let conn = state.db.conn().unwrap();
+            let mut cfg = SettingsRepo::load_config(&conn).unwrap();
+            cfg.ocr_model = Some("old-missing-ocr".into());
+            SettingsRepo::save_config(&conn, &cfg).unwrap();
+        }
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-6".into(),
+        )
+        .await
+        .expect("pair stale");
+        assert_eq!(
+            load_cfg(&state).await.ocr_model.as_deref(),
+            Some("GLM-OCR-bf16")
+        );
+
+        // 3. Valid offered ocr_model -> preserved!
+        {
+            let conn = state.db.conn().unwrap();
+            let mut cfg = SettingsRepo::load_config(&conn).unwrap();
+            cfg.ocr_model = Some("Alt-OCR-vlm".into());
+            SettingsRepo::save_config(&conn, &cfg).unwrap();
+        }
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-6".into(),
+        )
+        .await
+        .expect("pair valid saved");
+        assert_eq!(
+            load_cfg(&state).await.ocr_model.as_deref(),
+            Some("Alt-OCR-vlm")
+        );
+
+        // 4. Server default_ocr_model NOT offered by provider -> untouched.
+        assert_eq!(
+            refreshed_ocr_model(None, &["Qwen3-32B".into()], Some("Missing-OCR")),
+            None
+        );
     }
 }

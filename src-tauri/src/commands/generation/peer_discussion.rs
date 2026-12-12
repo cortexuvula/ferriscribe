@@ -14,8 +14,8 @@ use super::e2_publish::{ProducerPublishOutcome, capture_start_snapshot};
 use super::helpers::{
     acquire_generation_lock, build_completion_request, context_metadata_patch,
     ensure_nonempty_output, ensure_prompt_within_cap, fold_structured_context, fresh_stats_patch,
-    load_recording_and_settings, require_transcript, resolve_provider, run_generation_command,
-    stream_with_events, validate_patient_context,
+    load_recording_and_settings, require_transcript, run_generation_command, stream_with_events,
+    validate_patient_context,
 };
 
 use medical_processing::specialty::DocType as PackDocType;
@@ -108,14 +108,16 @@ async fn generate_peer_discussion_inner(
         "peer discussion",
     )?;
 
-    crate::commands::providers::preflight_for_command(
+    let dispatch =
+        crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider).await?;
+    crate::commands::providers::preflight_ai_dispatch(
         state,
         medical_core::preflight::CommandKind::GeneratePeerDiscussion,
         &config,
+        &dispatch,
     )
     .await?;
-
-    let provider = resolve_provider(state, &settings.ai_provider).await?;
+    let provider = dispatch.provider;
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     let model_name = settings.model.clone();

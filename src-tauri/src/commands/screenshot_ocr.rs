@@ -307,8 +307,16 @@ async fn capture_ocr_inner(
             "No OCR model configured. Set an OCR model (or a default AI model) in Settings → Models.".into(),
         ));
     }
-    let provider =
-        crate::commands::generation::resolve_provider(state, &config.ai_provider).await?;
+    let dispatch =
+        crate::commands::providers::capture_ai_dispatch(state, &config.ai_provider).await?;
+    crate::commands::providers::preflight_ai_dispatch(
+        state,
+        medical_core::preflight::CommandKind::Chat,
+        &config,
+        &dispatch,
+    )
+    .await?;
+    let provider = dispatch.provider;
 
     // Interactive region selection. Cancel is an expected outcome, not an error.
     let png = match crate::screen_capture::capture_region_png(app, &state.data_dir).await {

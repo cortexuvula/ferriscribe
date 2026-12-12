@@ -7,6 +7,7 @@
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import ProviderServerSection from './ProviderServerSection.svelte';
+import { useCredentialIdentity } from '../../composables/useCredentialIdentity.svelte';
 
 // Hoisted mutable fixture the mocked settings store reads from — tests
 // mutate it directly to exercise the derived state.
@@ -139,5 +140,82 @@ describe('ProviderServerSection', () => {
     mockState.omlx_host = 'omlx.example.com';
     render(ProviderServerSection, { props: props() });
     expect(screen.getByText(/public-internet address/)).toBeTruthy();
+  });
+
+  it('hides manual Test Connection when pairedOwned while keeping Disable thinking and Save key feedback', async () => {
+    const cred = useCredentialIdentity('omlx_api_key', { readKey: async () => 'pairing-bearer' });
+    await cred.loadBaseline();
+    const onKeySaved = vi.fn(async () => {});
+    const onEndpointChanged = vi.fn();
+
+    render(ProviderServerSection, {
+      props: {
+        ...props(),
+        credential: cred,
+        pairedOwned: true,
+        getFetchToken: () => 5,
+        onKeySaved,
+        onEndpointChanged,
+      },
+    });
+
+    expect(screen.queryByRole('button', { name: 'Test Connection' })).toBeNull();
+    expect(screen.getByText('Disable thinking (reasoning models)')).toBeTruthy();
+    expect((screen.getByLabelText('API key (optional)') as HTMLInputElement).value).toBe('pairing-bearer');
+
+    // Toggling Disable thinking does not disturb endpoint ownership.
+    await fireEvent.click(screen.getByRole('checkbox'));
+    expect(mockUpdateField).toHaveBeenCalledWith('omlx_disable_thinking', true);
+    expect(onEndpointChanged).not.toHaveBeenCalled();
+    expect(cred.identity).toBe(0);
+
+    // Saving a different key invokes onKeySaved and advances credential identity.
+    await fireEvent.input(screen.getByLabelText('API key (optional)'), {
+      target: { value: 'custom-key' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save key' }));
+    await waitFor(() => expect(screen.getByText('✓ Key saved.')).toBeTruthy());
+    expect(cred.identity).toBe(1);
+    expect(onKeySaved).toHaveBeenCalledTimes(1);
+  });
+
+  it('triggers onKeySaved and advances credential identity even when reinitProviders rejects', async () => {
+    const cred = useCredentialIdentity('omlx_api_key', { readKey: async () => 'pairing-bearer' });
+    await cred.loadBaseline();
+    const onKeySaved = vi.fn(async () => {});
+    mockReinit.mockRejectedValueOnce(new Error('provider rebuild failed'));
+
+    render(ProviderServerSection, {
+      props: {
+        ...props(),
+        credential: cred,
+        pairedOwned: true,
+        getFetchToken: () => 2,
+        onKeySaved,
+      },
+    });
+
+    await fireEvent.input(screen.getByLabelText('API key (optional)'), {
+      target: { value: 'custom-key' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save key' }));
+    await waitFor(() =>
+      expect(screen.getByText(/Key saved, but the server could not be applied/)).toBeTruthy(),
+    );
+    expect(cred.identity).toBe(1);
+    expect(onKeySaved).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls onEndpointChanged after host or port persists', async () => {
+    const onEndpointChanged = vi.fn();
+    render(ProviderServerSection, {
+      props: { ...props(), onEndpointChanged },
+    });
+
+    await fireEvent.change(screen.getByLabelText('Host'), { target: { value: '192.168.1.99' } });
+    expect(onEndpointChanged).toHaveBeenCalledTimes(1);
+
+    await fireEvent.change(screen.getByLabelText('Port'), { target: { value: '8005' } });
+    expect(onEndpointChanged).toHaveBeenCalledTimes(2);
   });
 });

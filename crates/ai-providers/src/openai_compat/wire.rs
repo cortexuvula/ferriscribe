@@ -180,33 +180,12 @@ pub(super) struct ApiModelEntry {
     pub model_type: Option<String>,
 }
 
-/// Model types that describe anything but a chat model — speech, embeddings,
-/// reranking, images. Matched case-insensitively.
-const NON_CHAT_MODEL_TYPES: [&str; 11] = [
-    "audio_stt",
-    "stt",
-    "asr",
-    "tts",
-    "audio",
-    "embedding",
-    "embeddings",
-    "rerank",
-    "reranker",
-    "image",
-    "diffusion",
-];
-
-/// Whether a `/models` entry can be used for chat generation: `false` only
-/// for an explicitly non-chat `model_type`. `llm`, `vlm`, `chat`, `text`, and
-/// an absent type all pass — a vision model may well be the clinical model
-/// (and an OCR model typed `vlm` must stay listed for the OCR override), so
-/// the type is only trusted when it rules generation out.
+/// Whether a `/models` entry can be used for chat generation.
+///
+/// Delegates to [`medical_core::types::ai::is_chat_model_type`] so
+/// `crates/ai-providers` and `crates/sharing` share one source of truth.
 pub(super) fn is_chat_model_type(model_type: Option<&str>) -> bool {
-    !model_type.is_some_and(|t| {
-        NON_CHAT_MODEL_TYPES
-            .iter()
-            .any(|non_chat| non_chat.eq_ignore_ascii_case(t.trim()))
-    })
+    medical_core::types::ai::is_chat_model_type(model_type)
 }
 
 #[cfg(test)]

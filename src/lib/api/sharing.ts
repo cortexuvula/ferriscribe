@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { AppConfig } from '../types';
 
 export async function renameClient(id: number, label: string): Promise<void> {
   await invoke('rename_client', { id, label });
@@ -69,4 +70,77 @@ export interface RemoteSttCapabilities {
  *  pairing's own endpoint and stored bearer. */
 export async function getRemoteSttCapabilities(): Promise<RemoteSttCapabilities> {
   return await invoke<RemoteSttCapabilities>('get_remote_stt_capabilities');
+}
+
+/** Closed set of local/paired AI providers supported by the app. */
+export type AiProviderId = 'ollama' | 'lmstudio' | 'omlx';
+
+/** One model served by a paired office server AI provider. Mirrors the Rust
+ *  `AiModelCapability` (crates/sharing/src/ai_capabilities.rs). */
+export interface RemoteAiModelCapability {
+  id: string;
+  name: string;
+  model_type?: string | null;
+  clinical: boolean;
+  ocr: boolean;
+}
+
+/** Status and models of one AI provider on the paired office server. Mirrors
+ *  the Rust `RemoteAiProviderStatus` (src-tauri/src/commands/sharing/mod.rs). */
+export interface RemoteAiProviderStatus {
+  id: AiProviderId;
+  label: string;
+  proxy_port?: number | null;
+  available: boolean;
+  active: boolean;
+  running: boolean;
+  owned_by_pairing: boolean;
+  adoptable_from_pairing: boolean;
+  models: RemoteAiModelCapability[];
+}
+
+/** OCR capability metadata reported by the paired office server. Mirrors the
+ *  Rust `OcrCapabilities` (crates/sharing/src/ai_capabilities.rs). */
+export interface RemoteOcrCapabilities {
+  available: boolean;
+  provider?: AiProviderId | null;
+  default_model?: string | null;
+  configured_on_server: boolean;
+}
+
+/** Atomic paired LLM + OCR + Translation capability snapshot from the paired
+ *  office server. Mirrors `RemoteAiCapabilities` in Rust. */
+export interface RemoteAiCapabilities {
+  paired: boolean;
+  active_uses_paired_server: boolean;
+  uses_paired_server: boolean;
+  legacy_server: boolean;
+  server_label: string;
+  active_provider: AiProviderId | '';
+  default_model: string;
+  default_translation_model?: string | null;
+  providers: RemoteAiProviderStatus[];
+  ocr: RemoteOcrCapabilities;
+}
+
+/** Which AI providers, models, and OCR defaults the paired office server
+ *  offers. Makes zero network calls when unpaired or when the active AI
+ *  provider is custom-overridden. */
+export async function getRemoteAiCapabilities(): Promise<RemoteAiCapabilities> {
+  return await invoke<RemoteAiCapabilities>('get_remote_ai_capabilities');
+}
+
+/** Atomically switch to a paired office-server AI provider (including a
+ *  late-arriving provider whose proxy booted after initial pairing) without
+ *  dropping pairing ownership. Returns the updated persisted `AppConfig`. */
+export async function usePairedAiProvider(
+  provider: AiProviderId,
+  model?: string | null,
+  ocrModel?: string | null,
+): Promise<AppConfig> {
+  return await invoke<AppConfig>('use_paired_ai_provider', {
+    provider,
+    model: model ?? null,
+    ...(ocrModel === undefined ? {} : { ocrModel }),
+  });
 }

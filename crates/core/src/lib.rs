@@ -35,3 +35,4 @@ pub mod traits;
 pub mod types;
 
 pub use error::{AppError, AppResult};
+pub use types::settings::AiProviderId;

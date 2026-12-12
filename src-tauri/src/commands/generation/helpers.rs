@@ -90,26 +90,6 @@ pub(super) async fn load_config(db: &Arc<medical_db::Database>) -> AppResult<App
     crate::commands::load_app_config(db, "generation").await
 }
 
-/// Resolve the AI provider from the registry using the settings provider name.
-///
-/// `pub` so it can be re-exported from `generation::mod` for `commands::ocr`;
-/// the `helpers` module itself is private to `generation`, so this does not
-/// widen the public surface beyond the crate.
-pub async fn resolve_provider(
-    state: &AppState,
-    provider_name: &str,
-) -> AppResult<Arc<dyn AiProvider>> {
-    let registry = state.ai_providers.lock().await;
-    registry
-        .get_arc(provider_name)
-        .or_else(|| registry.get_active_arc())
-        .ok_or_else(|| {
-            AppError::ai_provider(
-                "No AI provider configured. Check LM Studio / Ollama / oMLX settings.".to_string(),
-            )
-        })
-}
-
 /// The input fields recorded in a start snapshot's `captured_inputs_json`.
 pub(super) fn captured_input_fields(
     start: &ProducerStartSnapshot,
@@ -482,12 +462,14 @@ where
 {
     use medical_processing::document_generator;
 
-    // Pre-flight: probe the remote AI endpoint before doing any work.
-    // Skipped for loopback hosts; returns EndpointOffline on failure
-    // without ever invoking the provider.
-    crate::commands::providers::preflight_for_command(state, command_kind, config).await?;
-
-    let provider = resolve_provider(state, &settings.ai_provider).await?;
+    // Capture the frozen provider FIRST, then preflight THAT exact bound
+    // target so concurrent config/sharing changes cannot split preflight from
+    // inference.
+    let dispatch =
+        crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider).await?;
+    crate::commands::providers::preflight_ai_dispatch(state, command_kind, config, &dispatch)
+        .await?;
+    let provider = dispatch.provider;
 
     let soap_note = require_soap_note(recording)?;
 

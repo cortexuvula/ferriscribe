@@ -49,6 +49,7 @@ pub mod sse;
 
 // Re-exported so non-streaming consumers outside this crate (e.g. the
 // src-tauri generation stream driver) share ONE think-strip implementation.
+pub use local_openai::{AiRoute, BoundAiProvider};
 pub use openai_compat::strip_leading_think_block;
 
 use medical_core::traits::AiProvider;

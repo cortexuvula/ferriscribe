@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { audio } from '../stores/audio.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { remoteAi } from '../stores/remoteAi.svelte';
   import { formatDuration } from '../utils/format';
   import EndpointHealthPill from './EndpointHealthPill.svelte';
 
@@ -19,7 +20,17 @@
 
   let sharing = $state<SharingStatus | null>(null);
   let paired = $state<PairedConn>(null);
+  let lastPairedState: boolean | null = null;
   let pollHandle: ReturnType<typeof setInterval>;
+
+  const effectiveOcrModel = $derived(
+    remoteAi.effectiveOcrModel || settings.state.ocr_model || settings.state.ai_model,
+  );
+  const pairedAiTooltip = $derived(
+    remoteAi.usesPairedServer
+      ? `Served by paired office server${remoteAi.serverLabel ? ` (${remoteAi.serverLabel})` : ''}`
+      : undefined,
+  );
 
   async function refresh() {
     try {
@@ -28,6 +39,16 @@
     try {
       paired = await invoke<PairedConn>('paired_endpoint');
     } catch { paired = null; }
+
+    const isNowPaired = paired !== null;
+    if (lastPairedState !== isNowPaired) {
+      lastPairedState = isNowPaired;
+      if (isNowPaired) {
+        void remoteAi.refresh();
+      } else {
+        remoteAi.reset();
+      }
+    }
   }
 
   onMount(() => {
@@ -75,11 +96,11 @@
       </span>
       <span class="status-sep">·</span>
     {/if}
-    <span class="status-provider">AI: {settings.state.ai_provider}/{settings.state.ai_model}</span>
+    <span class="status-provider" title={pairedAiTooltip}>AI: {settings.state.ai_provider}/{settings.state.ai_model}</span>
     <span class="status-sep">·</span>
     <span class="status-provider">STT: {settings.state.stt_mode === 'remote' ? settings.state.stt_remote_model : settings.state.local_stt_engine === 'cohere' ? settings.state.cohere_model : settings.state.whisper_model}</span>
     <span class="status-sep">·</span>
-    <span class="status-provider">OCR: {settings.state.ocr_model ?? settings.state.ai_model}</span>
+    <span class="status-provider" title={pairedAiTooltip}>OCR: {effectiveOcrModel}</span>
   </div>
 </div>
 

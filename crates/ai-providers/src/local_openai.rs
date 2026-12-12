@@ -17,26 +17,35 @@
 //! inference server runs on a LAN machine but the clinician connects via
 //! Tailscale when working remotely.
 //!
-//! # Thread safety
+//! # Thread safety & bound dispatches
 //!
-//! The inner client is wrapped in a `tokio::sync::Mutex` — concurrent
-//! requests are serialized. The endpoint and URL cache use `RwLock` for
-//! read-heavy access patterns.
+//! Routing state (`endpoint`, `bearer`, `thinking_disabled`) is unified into
+//! [`AiRoute`] behind one `RwLock<AiRoute>` and read/replaced atomically as a
+//! unit. The resolved-URL cache is a destination-tagged `Arc<UrlCache>` shared
+//! with every [`BoundAiProvider`] snapshot so binding costs no extra probe and
+//! stale URLs can never leak across route changes.
+//!
+//! No mutex is held across HTTP calls: each call constructs a lightweight
+//! [`OpenAiCompatibleClient`] from the shared `reqwest::Client`, the resolved
+//! URL, and the frozen bearer, so concurrent completions run in parallel.
 //!
 //! [`new_with_endpoint`]: LocalOpenAiProvider::new_with_endpoint
 //! [`set_endpoint`]: LocalOpenAiProvider::set_endpoint
 //! [`AiProvider`]: medical_core::traits::AiProvider
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
 use async_trait::async_trait;
 use futures_core::Stream;
 use reqwest::Client;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 
 use medical_core::{
     error::{AppError, AppResult, ServiceKind},
     traits::AiProvider,
     types::endpoint::http_url,
+    types::settings::AiProviderId,
     types::{
         CompletionRequest, CompletionResponse, Message, MessageContent, ModelInfo,
         REASONING_EFFORT_DISABLE, RemoteEndpoint, Role, StreamChunk, ToolCompletionResponse,
@@ -48,8 +57,26 @@ use crate::http_client::RetryConfig;
 use crate::openai_compat::OpenAiCompatibleClient;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 30-second resolved-URL cache for RemoteEndpoint resolution
+// Destination-tagged 30-second resolved-URL cache
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// The addresses a request can be sent to, before any credential.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Destination {
+    lan: Option<String>,
+    tailscale: Option<String>,
+    port: u16,
+}
+
+impl Destination {
+    fn of(endpoint: &RemoteEndpoint) -> Self {
+        Self {
+            lan: endpoint.lan.clone(),
+            tailscale: endpoint.tailscale.clone(),
+            port: endpoint.port,
+        }
+    }
+}
 
 struct ResolvedCache {
     url: String,
@@ -58,7 +85,132 @@ struct ResolvedCache {
 
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The last URL a destination resolved to. Shared by a provider and every
+/// [`BoundAiProvider`] view bound from it, so binding a dispatch costs no extra
+/// probe. Every cached entry is tagged with the [`Destination`] it was resolved
+/// FOR: once a rewiring splits a provider from a view bound before it, neither
+/// may be handed the other's URL.
+#[derive(Default)]
+struct UrlCache {
+    slot: Mutex<Option<(Destination, ResolvedCache)>>,
+    epoch: AtomicU64,
+}
+
+impl UrlCache {
+    async fn resolve(
+        &self,
+        endpoint: &Option<RemoteEndpoint>,
+        static_base_url: &str,
+        provider_display: &str,
+    ) -> AppResult<String> {
+        let Some(ep) = endpoint.as_ref() else {
+            return Ok(static_base_url.to_string());
+        };
+        let destination = Destination::of(ep);
+        let start_epoch = self.epoch.load(Ordering::Acquire);
+
+        // Fast path: cache hit under a short-lived lock, no network probe.
+        {
+            let guard = self.slot.lock().await;
+            if let Some((cached_dest, entry)) = guard.as_ref()
+                && *cached_dest == destination
+                && entry.resolved_at.elapsed() < CACHE_TTL
+            {
+                return Ok(entry.url.clone());
+            }
+        }
+
+        // Slow path: probe the network with no locks held. The resolver
+        // classifies WHY the probe failed (refused / DNS / timeout) —
+        // the TCP-probe counterpart of preflight::classify_reqwest_error —
+        // so the offline dialog shows the correct message instead of claiming
+        // every failure was a timeout.
+        let resolved = match ep.resolve_base_url().await {
+            Ok(url) => url,
+            Err(probe) => {
+                let endpoint = probe
+                    .host
+                    .as_deref()
+                    .map(|h| http_url(h, ep.port))
+                    .or_else(|| {
+                        ep.lan
+                            .as_deref()
+                            .map(|h| http_url(h, ep.port))
+                            .or_else(|| ep.tailscale.as_deref().map(|h| http_url(h, ep.port)))
+                    })
+                    .unwrap_or_else(|| "(unresolved)".into());
+                return Err(AppError::EndpointOffline {
+                    service: ServiceKind::AiProvider,
+                    endpoint,
+                    reason: probe.reason,
+                    provider_name: provider_display.into(),
+                });
+            }
+        };
+        let url = format!("{resolved}/v1");
+
+        // Only populate the cache if no explicit `clear()` occurred while we
+        // were probing. Even across concurrent distinct destinations, the
+        // destination tag guarantees a bound view never receives another
+        // destination's URL.
+        if self.epoch.load(Ordering::Acquire) == start_epoch {
+            *self.slot.lock().await = Some((
+                destination,
+                ResolvedCache {
+                    url: url.clone(),
+                    resolved_at: std::time::Instant::now(),
+                },
+            ));
+        }
+        Ok(url)
+    }
+
+    async fn clear(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        *self.slot.lock().await = None;
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Everything an outgoing AI request needs to know about where it goes, how it
+/// authenticates, and whether thinking is suppressed. Read and replaced as ONE
+/// unit behind `RwLock<AiRoute>`, so a request never mixes two routings and a
+/// rewiring never leaves a stale bearer behind.
+#[derive(Clone)]
+pub struct AiRoute {
+    /// Optional LAN/Tailscale endpoint; takes precedence over the static URL.
+    pub endpoint: Option<RemoteEndpoint>,
+    /// Optional bearer token sent as `Authorization: Bearer <token>`.
+    bearer: Option<String>,
+    /// When `true`, suppresses the reasoning/"thinking" phase per
+    /// [`ProviderMeta::thinking`].
+    pub thinking_disabled: bool,
+}
+
+/// The bearer credential never reaches `Debug` output — only `has_bearer: bool`.
+impl std::fmt::Debug for AiRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiRoute")
+            .field("endpoint", &self.endpoint)
+            .field("has_bearer", &self.bearer.is_some())
+            .field("thinking_disabled", &self.thinking_disabled)
+            .finish()
+    }
+}
+
+impl AiRoute {
+    /// Whether this route carries a bearer credential.
+    pub fn has_bearer(&self) -> bool {
+        self.bearer.is_some()
+    }
+
+    /// Borrow the route's bearer credential for outbound HTTP authorization
+    /// (e.g. bound-target preflight). Never log this value.
+    pub fn bearer(&self) -> Option<&str> {
+        self.bearer.as_deref()
+    }
+}
 
 /// How a provider expresses "skip the reasoning phase" on the wire when the
 /// user has disabled thinking. Each strategy exists because its server
@@ -108,27 +260,64 @@ pub struct ProviderMeta {
     pub thinking: ThinkingControl,
 }
 
+/// Apply [`ThinkingControl`] to an outgoing request when the route disables
+/// thinking, or when the request itself opts out by carrying
+/// `reasoning_effort: "none"`.
+fn apply_thinking_control_for(
+    strategy: ThinkingControl,
+    thinking_disabled: bool,
+    request: &mut CompletionRequest,
+) {
+    let request_opts_out = request.reasoning_effort.as_deref() == Some(REASONING_EFFORT_DISABLE);
+    if !thinking_disabled && !request_opts_out {
+        return;
+    }
+    match strategy {
+        ThinkingControl::ReasoningEffortNone => {
+            request.reasoning_effort = Some(REASONING_EFFORT_DISABLE.into());
+        }
+        ThinkingControl::AssistantPrefill => {
+            request.messages.push(Message {
+                role: Role::Assistant,
+                content: MessageContent::Text(THINKING_PREFILL.into()),
+                tool_calls: vec![],
+            });
+        }
+    }
+}
+
 /// The shared local OpenAI-compatible provider. Implements the full
 /// [`AiProvider`] trait; the per-provider types wrap this and add nothing
 /// but their [`ProviderMeta`].
 ///
-/// Wraps an [`OpenAiCompatibleClient`]. Supports optional [`RemoteEndpoint`]
-/// for LAN/Tailscale resolution, bearer-token authentication, and a
-/// configurable retry policy.
+/// Holds a shared `reqwest::Client`, destination-tagged `Arc<UrlCache>`, and
+/// unified `RwLock<AiRoute>`. Call [`Self::bound`] to snapshot the current
+/// route into a [`BoundAiProvider`] whose routing is immune to subsequent
+/// `set_endpoint` / `set_thinking_disabled` / `reinit_providers` changes.
 pub struct LocalOpenAiProvider {
     meta: &'static ProviderMeta,
-    /// Static base_url used when no RemoteEndpoint is configured.
+    /// Shared reqwest HTTP client (Arc-backed, cheap to clone per call).
+    http: Client,
+    /// Static base_url (with `/v1` suffix) used when no RemoteEndpoint is configured.
     static_base_url: String,
-    client: Mutex<OpenAiCompatibleClient>,
-    /// Optional LAN/Tailscale endpoint; takes precedence over `static_base_url`.
-    endpoint: RwLock<Option<RemoteEndpoint>>,
-    url_cache: Mutex<Option<ResolvedCache>>,
-    /// When `true`, [`apply_thinking_control`] suppresses the reasoning
-    /// ("thinking") phase per [`ProviderMeta::thinking`]. Set via
-    /// [`set_thinking_disabled`](LocalOpenAiProvider::set_thinking_disabled)
-    /// from AppConfig; changes only take effect when `reinit_providers`
-    /// rebuilds the provider.
-    thinking_disabled: AtomicBool,
+    /// Retry policy applied to per-call [`OpenAiCompatibleClient`] instances.
+    policy: RetryConfig,
+    /// Destination-tagged resolved-URL cache, shared with every [`BoundAiProvider`].
+    url_cache: Arc<UrlCache>,
+    /// Unified routing state: endpoint, bearer credential, and thinking toggle.
+    /// Guard is never held across `.await`.
+    route: RwLock<AiRoute>,
+}
+
+impl std::fmt::Debug for LocalOpenAiProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let route = self.route.read().unwrap_or_else(|e| e.into_inner()).clone();
+        f.debug_struct("LocalOpenAiProvider")
+            .field("provider", &self.meta.id)
+            .field("static_base_url", &self.static_base_url)
+            .field("route", &route)
+            .finish()
+    }
 }
 
 impl LocalOpenAiProvider {
@@ -180,19 +369,18 @@ impl LocalOpenAiProvider {
         }
         let base_url = format!("{base}/v1");
         let http = build_http_client(meta.display)?;
+        let effective_bearer = bearer.or_else(|| ep.as_ref().and_then(|e| e.bearer.clone()));
         Ok(Self {
             meta,
-            static_base_url: base_url.clone(),
-            client: Mutex::new(OpenAiCompatibleClient::new_with_bearer_and_name(
-                http,
-                base_url,
-                policy,
-                bearer,
-                meta.display,
-            )),
-            endpoint: RwLock::new(ep),
-            url_cache: Mutex::new(None),
-            thinking_disabled: AtomicBool::new(false),
+            http,
+            static_base_url: base_url,
+            policy,
+            url_cache: Arc::new(UrlCache::default()),
+            route: RwLock::new(AiRoute {
+                endpoint: ep,
+                bearer: effective_bearer,
+                thinking_disabled: false,
+            }),
         })
     }
 
@@ -202,50 +390,64 @@ impl LocalOpenAiProvider {
     /// `{provider}_disable_thinking` setting; the frontend must call
     /// `reinit_providers` after changing that setting for it to take effect.
     /// Independent of this toggle, any request carrying
-    /// `reasoning_effort: "none"` opts itself out (see
-    /// [`apply_thinking_control`](LocalOpenAiProvider::apply_thinking_control)).
+    /// `reasoning_effort: "none"` opts itself out.
     pub fn set_thinking_disabled(&self, disabled: bool) {
-        self.thinking_disabled.store(disabled, Ordering::Relaxed);
+        let mut route = self.route.write().unwrap_or_else(|e| e.into_inner());
+        route.thinking_disabled = disabled;
     }
 
-    /// Apply [`ProviderMeta::thinking`] to an outgoing request when the user
-    /// has disabled thinking, or when the REQUEST itself opts out by carrying
-    /// `reasoning_effort: "none"` (e.g. the translate tab's one-line
-    /// translations, which have nothing to reason about). The prefill
-    /// variant appends the control as the LAST message so the model
-    /// continues from it directly into the answer instead of opening a new
-    /// thinking block.
+    /// Snapshot this provider's CURRENT routing into a [`BoundAiProvider`].
     ///
-    /// The request-level opt-out exists because `reasoning_effort` alone
-    /// only reaches servers that honor the parameter (Ollama); LM Studio /
-    /// oMLX silently drop it and need the prefill instead.
+    /// Requests through the returned view go to that destination, with that
+    /// credential and thinking-control setting, for as long as the view lives —
+    /// immune to any subsequent [`Self::set_endpoint`] or
+    /// [`Self::set_thinking_disabled`] on this provider.
+    pub async fn bound(&self) -> BoundAiProvider {
+        let route = self.route.read().unwrap_or_else(|e| e.into_inner()).clone();
+        BoundAiProvider {
+            meta: self.meta,
+            http: self.http.clone(),
+            static_base_url: self.static_base_url.clone(),
+            policy: self.policy.clone(),
+            url_cache: Arc::clone(&self.url_cache),
+            route,
+        }
+    }
+
+    /// Read a snapshot of the current [`AiRoute`].
+    ///
+    /// For checked dispatches where preflight and the completion must observe
+    /// the exact same route, prefer [`Self::bound`].
+    pub async fn route_snapshot(&self) -> AiRoute {
+        self.route.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Read a snapshot of the current [`RemoteEndpoint`], if configured.
+    pub async fn target_endpoint(&self) -> Option<RemoteEndpoint> {
+        self.route
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .endpoint
+            .clone()
+    }
+
+    #[cfg(test)]
     fn apply_thinking_control(&self, request: &mut CompletionRequest) {
-        let request_opts_out =
-            request.reasoning_effort.as_deref() == Some(REASONING_EFFORT_DISABLE);
-        if !self.thinking_disabled.load(Ordering::Relaxed) && !request_opts_out {
-            return;
-        }
-        match self.meta.thinking {
-            ThinkingControl::ReasoningEffortNone => {
-                request.reasoning_effort = Some(REASONING_EFFORT_DISABLE.into());
-            }
-            ThinkingControl::AssistantPrefill => {
-                request.messages.push(Message {
-                    role: Role::Assistant,
-                    content: MessageContent::Text(THINKING_PREFILL.into()),
-                    tool_calls: vec![],
-                });
-            }
-        }
+        let disabled = self
+            .route
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .thinking_disabled;
+        apply_thinking_control_for(self.meta.thinking, disabled, request);
     }
 
     /// Override the remote endpoint used for LAN/Tailscale resolution.
-    /// Invalidates the URL cache, replaces the endpoint, and propagates the
-    /// endpoint's bearer into the inner HTTP client so subsequent requests
-    /// authenticate with the current token. Without this last step, an
-    /// in-session Unpair → Pair leaves the inner client carrying the bearer
-    /// it had at construction time — a 401 source if the office admin
-    /// revoked the previous client entry before re-pairing.
+    /// Atomically replaces the endpoint and bearer inside [`AiRoute`]
+    /// (preserving `thinking_disabled`) and invalidates the destination-tagged
+    /// URL cache so subsequent requests authenticate with the current token.
+    /// Without bearer propagation, an in-session Unpair → Pair leaves stale
+    /// credentials baked in — a 401 source if the office admin revoked the
+    /// previous client entry before re-pairing.
     pub async fn set_endpoint(
         &self,
         ep: Option<RemoteEndpoint>,
@@ -260,85 +462,148 @@ impl LocalOpenAiProvider {
             .map_err(|err| AppError::invalid_endpoint_for(err, self.meta.err_field))?;
         }
         let new_bearer = ep.as_ref().and_then(|e| e.bearer.clone());
-        *self.url_cache.lock().await = None;
-        *self.endpoint.write().await = ep;
-        self.client.lock().await.bearer = new_bearer;
+        {
+            let mut route = self.route.write().unwrap_or_else(|e| e.into_inner());
+            route.endpoint = ep;
+            route.bearer = new_bearer;
+        }
+        self.url_cache.clear().await;
         Ok(())
     }
 
-    /// Resolve the current base URL (with the `/v1` suffix).
-    /// If a RemoteEndpoint is configured, probe LAN then Tailscale with a 30s
-    /// cache.  Falls back to the static URL when no endpoint is set.
-    ///
-    /// Lock ordering: `set_endpoint` takes `url_cache` then `endpoint` (write).
-    /// To avoid an AB-BA inversion, this method clones the endpoint out of the
-    /// read guard and drops the guard *before* acquiring the cache lock or
-    /// probing the network.
+    /// Resolve the current base URL (with the `/v1` suffix) for the current
+    /// routing snapshot.
+    #[cfg(test)]
     pub(crate) async fn current_base_url(&self) -> AppResult<String> {
-        let ep = {
-            let guard = self.endpoint.read().await;
-            guard.clone()
-        };
-        if let Some(ep) = ep {
-            // Fast path: cache hit under a short-lived lock, no probe.
-            {
-                let cache = self.url_cache.lock().await;
-                if let Some(c) = cache.as_ref()
-                    && c.resolved_at.elapsed() < CACHE_TTL
-                {
-                    return Ok(c.url.clone());
-                }
-            }
-            // Slow path: probe the network with no locks held. The resolver
-            // classifies WHY the probe failed (refused / DNS / timeout) —
-            // the TCP-probe counterpart of
-            // preflight::classify_reqwest_error — so the offline dialog
-            // shows the correct message instead of claiming every failure
-            // was a timeout.
-            let resolved = match ep.resolve_base_url().await {
-                Ok(url) => url,
-                Err(probe) => {
-                    // Prefer the host the failing probe actually targeted;
-                    // fall back to LAN → Tailscale → "(unresolved)".
-                    let endpoint = probe
-                        .host
-                        .as_deref()
-                        .map(|h| http_url(h, ep.port))
-                        .or_else(|| {
-                            ep.lan
-                                .as_deref()
-                                .map(|h| http_url(h, ep.port))
-                                .or_else(|| ep.tailscale.as_deref().map(|h| http_url(h, ep.port)))
-                        })
-                        .unwrap_or_else(|| "(unresolved)".into());
-                    return Err(AppError::EndpointOffline {
-                        service: ServiceKind::AiProvider,
-                        endpoint,
-                        reason: probe.reason,
-                        provider_name: self.meta.display.into(),
-                    });
-                }
-            };
-            let url = format!("{}/v1", resolved);
-            *self.url_cache.lock().await = Some(ResolvedCache {
-                url: url.clone(),
-                resolved_at: std::time::Instant::now(),
-            });
-            return Ok(url);
-        }
-        // No endpoint — use static URL.
-        Ok(self.static_base_url.clone())
+        self.bound().await.resolve_base_url().await
+    }
+}
+
+/// A [`LocalOpenAiProvider`] (or typed wrapper) frozen to ONE [`AiRoute`] —
+/// endpoint, bearer, and thinking-control toggle — for the life of a checked
+/// dispatch.
+///
+/// The parent provider stays live: settings, pairing, and Office Sharing can
+/// rewire it at any time, and none of that reaches this view. Preflight and
+/// the subsequent completion/OCR request both go through this bound view and
+/// share the parent's destination-tagged URL cache, so binding costs no extra
+/// probe and never leaks stale URLs across route changes.
+#[derive(Clone)]
+pub struct BoundAiProvider {
+    meta: &'static ProviderMeta,
+    http: Client,
+    static_base_url: String,
+    policy: RetryConfig,
+    url_cache: Arc<UrlCache>,
+    route: AiRoute,
+}
+
+impl std::fmt::Debug for BoundAiProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundAiProvider")
+            .field("provider", &self.meta.id)
+            .field("static_base_url", &self.static_base_url)
+            .field("route", &self.route)
+            .finish()
+    }
+}
+
+impl BoundAiProvider {
+    /// Human-readable provider display name (`"Ollama"`, `"LM Studio"`, `"oMLX"`).
+    pub fn display_name(&self) -> &'static str {
+        self.meta.display
     }
 
-    /// Ensure the inner client's base_url matches the current resolved URL.
-    /// Acquires the Mutex on `client`; callers must hold it for the full request.
-    async fn sync_client_url(
-        &self,
-    ) -> AppResult<tokio::sync::MutexGuard<'_, OpenAiCompatibleClient>> {
-        let url = self.current_base_url().await?;
-        let mut client = self.client.lock().await;
-        client.base_url = url;
-        Ok(client)
+    /// Typed provider identifier, if this provider maps to a known [`AiProviderId`].
+    pub fn provider_id(&self) -> Option<AiProviderId> {
+        AiProviderId::from_wire(self.meta.id)
+    }
+
+    /// Default HTTP preflight probe path for this provider (`"/api/tags"` for
+    /// Ollama, `"/v1/models"` for LM Studio and oMLX).
+    pub fn probe_path(&self) -> &'static str {
+        match self.meta.id {
+            "ollama" => "/api/tags",
+            _ => "/v1/models",
+        }
+    }
+
+    /// The frozen [`AiRoute`] snapshot held by this bound view.
+    pub fn route_snapshot(&self) -> &AiRoute {
+        &self.route
+    }
+
+    /// The frozen [`RemoteEndpoint`], if this bound view targets a LAN/Tailscale
+    /// endpoint.
+    pub fn target_endpoint(&self) -> Option<&RemoteEndpoint> {
+        self.route.endpoint.as_ref()
+    }
+
+    /// Borrow the frozen bearer credential for outbound preflight/HTTP
+    /// authorization. Never log this value.
+    pub fn bearer(&self) -> Option<&str> {
+        self.route.bearer()
+    }
+
+    /// Whether this bound view carries a bearer credential.
+    pub fn has_bearer(&self) -> bool {
+        self.route.has_bearer()
+    }
+
+    /// Whether thinking suppression is enabled on this bound view.
+    pub fn thinking_disabled(&self) -> bool {
+        self.route.thinking_disabled
+    }
+
+    /// Fallback static base URL (with `/v1` suffix) used when no
+    /// [`RemoteEndpoint`] is set.
+    pub fn static_base_url(&self) -> &str {
+        &self.static_base_url
+    }
+
+    /// Fallback static origin URL (without trailing `/v1`), suitable for
+    /// preflight probes.
+    pub fn static_origin_url(&self) -> &str {
+        self.static_base_url
+            .strip_suffix("/v1")
+            .unwrap_or(&self.static_base_url)
+    }
+
+    /// Resolve the base URL (with `/v1` suffix) for this bound route using the
+    /// shared destination-tagged URL cache.
+    pub async fn resolve_base_url(&self) -> AppResult<String> {
+        self.url_cache
+            .resolve(
+                &self.route.endpoint,
+                &self.static_base_url,
+                self.meta.display,
+            )
+            .await
+    }
+
+    /// Resolve the origin URL (without trailing `/v1`) for this bound route,
+    /// suitable for bound-target preflight probes.
+    pub async fn resolve_origin_url(&self) -> AppResult<String> {
+        let v1 = self.resolve_base_url().await?;
+        Ok(v1.strip_suffix("/v1").unwrap_or(&v1).to_string())
+    }
+
+    /// Construct a lightweight per-call [`OpenAiCompatibleClient`] from the
+    /// shared `reqwest::Client`, resolved URL, and frozen bearer. No mutex is
+    /// held across the HTTP call.
+    async fn client_for_call(&self) -> AppResult<OpenAiCompatibleClient> {
+        let url = self.resolve_base_url().await?;
+        Ok(OpenAiCompatibleClient::new_with_bearer_and_name(
+            self.http.clone(),
+            url,
+            self.policy.clone(),
+            self.route.bearer.clone(),
+            self.meta.display,
+        ))
+    }
+
+    fn apply_thinking_control(&self, request: &mut CompletionRequest) {
+        apply_thinking_control_for(self.meta.thinking, self.route.thinking_disabled, request);
     }
 }
 
@@ -357,13 +622,13 @@ fn build_http_client(display: &str) -> AppResult<Client> {
 }
 
 #[async_trait]
-impl AiProvider for LocalOpenAiProvider {
+impl AiProvider for BoundAiProvider {
     fn name(&self) -> &str {
         self.meta.id
     }
 
     async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
-        let client = self.sync_client_url().await?;
+        let client = self.client_for_call().await?;
         // Errors propagate instead of substituting a placeholder list:
         // callers (Settings → Models, the pair flow) must be able to tell
         // "server unreachable" apart from a real list, and the offline
@@ -389,7 +654,7 @@ impl AiProvider for LocalOpenAiProvider {
     }
 
     async fn complete(&self, mut request: CompletionRequest) -> AppResult<CompletionResponse> {
-        let client = self.sync_client_url().await?;
+        let client = self.client_for_call().await?;
         self.apply_thinking_control(&mut request);
         client.complete(&request).await
     }
@@ -398,7 +663,7 @@ impl AiProvider for LocalOpenAiProvider {
         &self,
         mut request: CompletionRequest,
     ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>> {
-        let client = self.sync_client_url().await?;
+        let client = self.client_for_call().await?;
         self.apply_thinking_control(&mut request);
         let pinned = client.complete_stream(&request).await?;
         Ok(Box::new(pinned))
@@ -409,12 +674,42 @@ impl AiProvider for LocalOpenAiProvider {
         mut request: CompletionRequest,
         tools: Vec<ToolDef>,
     ) -> AppResult<ToolCompletionResponse> {
-        let client = self.sync_client_url().await?;
+        let client = self.client_for_call().await?;
         // Same thinking control as complete/complete_stream — the agent
         // orchestrator's tool loop goes through this method, and a thinking
         // model would burn minutes of reasoning on every iteration.
         self.apply_thinking_control(&mut request);
         client.complete_with_tools(&request, tools).await
+    }
+}
+
+#[async_trait]
+impl AiProvider for LocalOpenAiProvider {
+    fn name(&self) -> &str {
+        self.meta.id
+    }
+
+    async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+        self.bound().await.available_models().await
+    }
+
+    async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
+        self.bound().await.complete(request).await
+    }
+
+    async fn complete_stream(
+        &self,
+        request: CompletionRequest,
+    ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>> {
+        self.bound().await.complete_stream(request).await
+    }
+
+    async fn complete_with_tools(
+        &self,
+        request: CompletionRequest,
+        tools: Vec<ToolDef>,
+    ) -> AppResult<ToolCompletionResponse> {
+        self.bound().await.complete_with_tools(request, tools).await
     }
 }
 
@@ -532,13 +827,20 @@ mod tests {
         let p = LocalOpenAiProvider::new(&ollama::META, None, false, None, RetryConfig::default())
             .expect("build");
         // Seed the cache manually.
-        *p.url_cache.lock().await = Some(ResolvedCache {
-            url: "http://stale:9999/v1".to_string(),
-            resolved_at: std::time::Instant::now(),
-        });
+        *p.url_cache.slot.lock().await = Some((
+            Destination {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                port: 9999,
+            },
+            ResolvedCache {
+                url: "http://stale:9999/v1".to_string(),
+                resolved_at: std::time::Instant::now(),
+            },
+        ));
         // Setting a new endpoint must clear the cache.
         p.set_endpoint(None, false).await.expect("clear endpoint");
-        assert!(p.url_cache.lock().await.is_none());
+        assert!(p.url_cache.slot.lock().await.is_none());
     }
 
     #[tokio::test]
@@ -961,6 +1263,282 @@ mod tests {
             .expect("complete should succeed against mock");
         assert_eq!(resp.content, "ok");
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn debug_redacts_bearer_on_route_provider_and_bound_view() {
+        let secret = "fs_secret_bearer_token_do_not_log_987654";
+        let ep = RemoteEndpoint {
+            lan: Some("192.168.1.42".into()),
+            tailscale: None,
+            port: 11435,
+            bearer: Some(secret.into()),
+        };
+        let p = LocalOpenAiProvider::new_with_endpoint(
+            &ollama::META,
+            None,
+            false,
+            Some(secret.into()),
+            RetryConfig::default(),
+            Some(ep),
+        )
+        .expect("build");
+
+        let route = p.route_snapshot().await;
+        let bound = p.bound().await;
+
+        for formatted in [format!("{route:?}"), format!("{p:?}"), format!("{bound:?}")] {
+            assert!(
+                !formatted.contains(secret),
+                "bearer leaked into Debug output: {formatted}"
+            );
+            assert!(
+                formatted.contains("has_bearer: true"),
+                "Debug output must report has_bearer: true: {formatted}"
+            );
+        }
+
+        // Unauthenticated route reports has_bearer: false.
+        let bare =
+            LocalOpenAiProvider::new(&ollama::META, None, false, None, RetryConfig::default())
+                .expect("build bare");
+        let bare_dbg = format!("{:?}", bare.route_snapshot().await);
+        assert!(bare_dbg.contains("has_bearer: false"), "{bare_dbg}");
+    }
+
+    #[tokio::test]
+    async fn bound_provider_ignores_subsequent_endpoint_bearer_and_thinking_mutations() {
+        use wiremock::matchers::{body_partial_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server_a = MockServer::start().await;
+        let server_b = MockServer::start().await;
+
+        // Server A expects the original bearer AND thinking_disabled = false
+        // (no reasoning_effort: "none").
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer tok_alpha"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "qwen3:8b",
+                "choices": [{"message": {"content": "from-a"}, "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server_a)
+            .await;
+
+        // Server B expects the rewired bearer AND thinking_disabled = true
+        // (reasoning_effort: "none").
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer tok_beta"))
+            .and(body_partial_json(serde_json::json!({
+                "reasoning_effort": REASONING_EFFORT_DISABLE
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "qwen3:8b",
+                "choices": [{"message": {"content": "from-b"}, "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server_b)
+            .await;
+
+        let policy = RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        };
+        let ep_a = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: server_a.address().port(),
+            bearer: Some("tok_alpha".into()),
+        };
+        let p = LocalOpenAiProvider::new_with_endpoint(
+            &ollama::META,
+            None,
+            false,
+            Some("tok_alpha".into()),
+            policy,
+            Some(ep_a),
+        )
+        .expect("build");
+
+        // Snapshot A BEFORE mutating the live provider.
+        let bound_a = p.bound().await;
+        assert_eq!(bound_a.bearer(), Some("tok_alpha"));
+        assert!(!bound_a.thinking_disabled());
+
+        // Mutate the live provider to server B + new bearer + thinking disabled.
+        let ep_b = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: server_b.address().port(),
+            bearer: Some("tok_beta".into()),
+        };
+        p.set_endpoint(Some(ep_b), false).await.expect("rewire");
+        p.set_thinking_disabled(true);
+
+        // Snapshot B observes the new routing.
+        let bound_b = p.bound().await;
+        assert_eq!(bound_b.bearer(), Some("tok_beta"));
+        assert!(bound_b.thinking_disabled());
+
+        // Calls through bound_a MUST still go to server A with tok_alpha and
+        // thinking_disabled = false!
+        let resp_a = bound_a
+            .complete(offline_tests::minimal_request("qwen3:8b"))
+            .await
+            .expect("bound_a hits server A");
+        assert_eq!(resp_a.content, "from-a");
+        let received_a = server_a.received_requests().await.unwrap();
+        assert_eq!(received_a.len(), 1);
+        let body_a: serde_json::Value = serde_json::from_slice(&received_a[0].body).unwrap();
+        assert!(
+            body_a.get("reasoning_effort").is_none(),
+            "bound_a must not inherit post-bind set_thinking_disabled(true): {body_a}"
+        );
+
+        // Calls through bound_b go to server B with tok_beta and thinking disabled.
+        let resp_b = bound_b
+            .complete(offline_tests::minimal_request("qwen3:8b"))
+            .await
+            .expect("bound_b hits server B");
+        assert_eq!(resp_b.content, "from-b");
+
+        server_a.verify().await;
+        server_b.verify().await;
+    }
+
+    #[tokio::test]
+    async fn destination_tagged_url_cache_never_leaks_across_routes() {
+        use tokio::net::TcpListener;
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+
+        let p = LocalOpenAiProvider::new(&ollama::META, None, false, None, RetryConfig::default())
+            .expect("build");
+
+        let ep_a = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: port_a,
+            bearer: None,
+        };
+        let ep_b = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: port_b,
+            bearer: None,
+        };
+
+        p.set_endpoint(Some(ep_a), false).await.unwrap();
+        let bound_a = p.bound().await;
+        // Populate shared cache with destination A.
+        let url_a1 = bound_a.resolve_base_url().await.unwrap();
+        assert_eq!(url_a1, format!("http://127.0.0.1:{port_a}/v1"));
+
+        // Rewire provider to destination B and take bound_b.
+        p.set_endpoint(Some(ep_b), false).await.unwrap();
+        let bound_b = p.bound().await;
+
+        // bound_a re-resolves (re-populating the shared cache with destination A!).
+        let url_a2 = bound_a.resolve_base_url().await.unwrap();
+        assert_eq!(url_a2, format!("http://127.0.0.1:{port_a}/v1"));
+
+        // bound_b MUST NOT be handed destination A's cached URL!
+        let url_b1 = bound_b.resolve_base_url().await.unwrap();
+        assert_eq!(
+            url_b1,
+            format!("http://127.0.0.1:{port_b}/v1"),
+            "destination-tagged cache must never return destination A's URL to destination B"
+        );
+
+        // Now shared cache holds destination B; bound_a MUST still resolve A, not B!
+        let url_a3 = bound_a.resolve_base_url().await.unwrap();
+        assert_eq!(
+            url_a3,
+            format!("http://127.0.0.1:{port_a}/v1"),
+            "destination-tagged cache must never return destination B's URL to destination A"
+        );
+
+        drop(listener_a);
+        drop(listener_b);
+    }
+
+    #[tokio::test]
+    async fn concurrent_completions_are_not_serialized_by_a_client_mutex() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Barrier;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let barrier = Arc::new(Barrier::new(2));
+
+        // Server accepts two HTTP connections concurrently and only sends
+        // responses once BOTH requests have arrived simultaneously. If the
+        // provider serialized completions behind a mutex, the first request
+        // would wait at the barrier forever and hit the test timeout.
+        let server_task = tokio::spawn({
+            let barrier = Arc::clone(&barrier);
+            async move {
+                let mut handlers = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let barrier = Arc::clone(&barrier);
+                    handlers.push(tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await.unwrap();
+                        barrier.wait().await;
+                        let body = r#"{"model":"m","choices":[{"message":{"content":"parallel-ok"},"finish_reason":"stop"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        stream.write_all(resp.as_bytes()).await.unwrap();
+                    }));
+                }
+                for h in handlers {
+                    h.await.unwrap();
+                }
+            }
+        });
+
+        let policy = RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        };
+        let p = Arc::new(
+            LocalOpenAiProvider::new(
+                &ollama::META,
+                Some(&format!("http://127.0.0.1:{port}")),
+                false,
+                None,
+                policy,
+            )
+            .expect("build"),
+        );
+
+        let p1 = Arc::clone(&p);
+        let p2 = Arc::clone(&p);
+        let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(3), async move {
+            tokio::join!(
+                p1.complete(offline_tests::minimal_request("m")),
+                p2.complete(offline_tests::minimal_request("m")),
+            )
+        })
+        .await
+        .expect(
+            "two concurrent completions must reach the server simultaneously (no client mutex)",
+        );
+
+        assert_eq!(r1.expect("first completion").content, "parallel-ok");
+        assert_eq!(r2.expect("second completion").content, "parallel-ok");
+        server_task.await.unwrap();
     }
 }
 

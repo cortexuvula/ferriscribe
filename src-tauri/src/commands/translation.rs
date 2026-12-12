@@ -161,15 +161,12 @@ pub async fn translation_export_session(state: tauri::State<'_, AppState>) -> Ap
 // Translate + record (shared by the audio and typed-input paths)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Resolve the active AI provider as an `Arc`, releasing the registry lock
-/// before any `.await` (the `chat.rs` pattern).
-async fn active_ai_provider(state: &AppState) -> AppResult<Arc<dyn AiProvider>> {
-    state
-        .ai_providers
-        .lock()
+/// Capture the active AI provider as a frozen `AiDispatch`, releasing the
+/// registry lock before any `.await`.
+async fn active_ai_dispatch(state: &AppState) -> AppResult<crate::commands::providers::AiDispatch> {
+    crate::commands::providers::capture_active_ai_dispatch(state)
         .await
-        .get_active_arc()
-        .ok_or_else(|| {
+        .map_err(|_| {
             AppError::ai_provider(
                 "No active AI provider configured. Configure one in Settings → Models.".to_string(),
             )
@@ -337,15 +334,20 @@ async fn translate_utterance(
     source: &str,
     target: &str,
 ) -> AppResult<String> {
-    let provider = active_ai_provider(state).await?;
+    let dispatch = active_ai_dispatch(state).await?;
     // The provider stack resolves no default of its own — an empty model
     // goes on the wire verbatim and Ollama rejects it. Send the configured
     // model like every other AI command (the `chat.rs` convention).
-    let model = {
-        let config = load_app_config(&state.db, "translation").await?;
-        translation_model_from_config(&config)
-    };
-    let translator = AiTranslationProvider::with_model(provider, model);
+    let config = load_app_config(&state.db, "translation").await?;
+    crate::commands::providers::preflight_ai_dispatch(
+        state,
+        medical_core::preflight::CommandKind::Chat,
+        &config,
+        &dispatch,
+    )
+    .await?;
+    let model = translation_model_from_config(&config);
+    let translator = AiTranslationProvider::with_model(dispatch.provider, model);
     let translated = translator
         .translate(original, Some(source), target)
         .await?
@@ -570,12 +572,17 @@ pub async fn translation_capture_start(
     );
     if let Some(stt) = stt
         && let Ok(config) = load_app_config(&state.db, "translation").await
-        && let Ok(ai) = active_ai_provider(&state).await
+        && let Ok(dispatch) = active_ai_dispatch(&state).await
     {
         if ping_due {
             state.translation.lock().await.last_llm_activity = Some(Instant::now());
         }
-        spawn_translation_prewarm(stt, ai, translation_model_from_config(&config), ping_due);
+        spawn_translation_prewarm(
+            stt,
+            dispatch.provider,
+            translation_model_from_config(&config),
+            ping_due,
+        );
     }
 
     Ok(())

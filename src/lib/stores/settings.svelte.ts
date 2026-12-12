@@ -222,6 +222,21 @@ class SettingsStore {
     })();
     return this.saveQueue;
   }
+  /** Apply a backend-committed AppConfig returned directly by a command
+   *  (such as `use_paired_ai_provider`) without an extra `get_settings`
+   *  round-trip, while invalidating any older in-flight `load()`. */
+  applyCommitted(config: AppConfig): void {
+    ++this.loadEpoch;
+    const wasUnverified = this.unverified;
+    this.unverified = false;
+    if (wasUnverified) this.saveError = null;
+    this.state = config;
+    this.serverState = config;
+    this.loaded = true;
+    this.loadError = false;
+    this.notify();
+  }
+
   async load(shouldApply: () => boolean = () => true, onApplied?: () => void): Promise<boolean> {
     const epoch = ++this.loadEpoch;
     try {

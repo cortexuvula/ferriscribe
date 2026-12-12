@@ -7,6 +7,7 @@ import { usePairing, friendlyName, bestFrom, type Discovered } from './usePairin
 const mockInvoke = vi.fn();
 const mockSuggestedLabel = vi.fn();
 const mockSettingsLoad = vi.fn();
+const mockRemoteAiRefresh = vi.fn();
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
@@ -18,6 +19,10 @@ vi.mock('../api/sharing', () => ({
 
 vi.mock('../stores/settings.svelte', () => ({
   settings: { load: () => mockSettingsLoad() },
+}));
+
+vi.mock('../stores/remoteAi.svelte', () => ({
+  remoteAi: { refresh: () => mockRemoteAiRefresh() },
 }));
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -125,6 +130,7 @@ describe('usePairing', () => {
       label: 'Test MacBook', // pre-filled from suggestedClientLabel
     });
     expect(mockSettingsLoad).toHaveBeenCalled();
+    expect(mockRemoteAiRefresh).toHaveBeenCalled();
     expect(onPaired).toHaveBeenCalled();
     expect(pairing.error).toBeNull();
   });

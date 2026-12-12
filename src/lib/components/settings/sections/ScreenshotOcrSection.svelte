@@ -6,6 +6,7 @@
    * — macOS/Windows sync clipboard history to the cloud).
    */
   import { settings } from '../../../stores/settings.svelte';
+  import { remoteAi } from '../../../stores/remoteAi.svelte';
   import { toasts } from '../../../stores/toasts.svelte';
   import {
     DEFAULT_OCR_HOTKEY,
@@ -76,8 +77,14 @@
     <span>Global hotkey ({settings.state.screenshot_ocr_hotkey || DEFAULT_OCR_HOTKEY})</span>
   </label>
   <span class="form-hint">
-    Press the hotkey anywhere, drag-select a screen region, and its text is OCR'd by your
-    local vision model and copied to the clipboard. Everything stays on this machine.
+    {#if remoteAi.ocrMode === 'paired'}
+      Press the hotkey anywhere, drag-select a screen region, and its text is OCR'd by your
+      paired office server{remoteAi.serverLabel ? ` (${remoteAi.serverLabel})` : ''} on your local
+      network and copied to the clipboard. Nothing leaves your clinic network.
+    {:else}
+      Press the hotkey anywhere, drag-select a screen region, and its text is OCR'd by your
+      local vision model and copied to the clipboard. Everything stays on this machine.
+    {/if}
   </span>
 </div>
 

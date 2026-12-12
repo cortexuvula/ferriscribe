@@ -14,9 +14,7 @@ use tracing::debug;
 use crate::state::AppState;
 
 use super::MAX_DOCUMENT_CHARS;
-use super::helpers::{
-    build_completion_request, ensure_prompt_within_cap, load_config, resolve_provider,
-};
+use super::helpers::{build_completion_request, ensure_prompt_within_cap, load_config};
 
 /// Cap on the freeform writer's instructions — the one Letter Writer input
 /// the other caps don't already cover (`document_text` has
@@ -99,17 +97,19 @@ async fn generate_letter_from_document_inner(
         "letter writer",
     )?;
 
-    // Pre-flight: probe the remote AI endpoint before doing any work.
+    // Capture frozen dispatch FIRST and preflight that exact bound target.
     // Reuses the GenerateLetter variant — same AI provider/model tier — so no
     // new CommandKind is needed.
-    crate::commands::providers::preflight_for_command(
+    let dispatch =
+        crate::commands::providers::capture_ai_dispatch(state, &config.ai_provider).await?;
+    crate::commands::providers::preflight_ai_dispatch(
         state,
         medical_core::preflight::CommandKind::GenerateLetter,
         &config,
+        &dispatch,
     )
     .await?;
-
-    let provider = resolve_provider(state, &config.ai_provider).await?;
+    let provider = dispatch.provider;
 
     let (system_prompt, user_prompt) = document_generator::build_letter_from_document_prompt(
         &document_text,

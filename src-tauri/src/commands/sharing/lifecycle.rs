@@ -666,10 +666,15 @@ fn whisper_installed(data_dir: &std::path::Path, model_path: &std::path::Path) -
 pub(crate) fn advertised_defaults(
     settings: &medical_core::types::settings::AppConfig,
 ) -> medical_sharing::orchestrator::ServerDefaults {
-    let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    let non_empty = |value: &str| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
     medical_sharing::orchestrator::ServerDefaults {
         default_ai_provider: non_empty(&settings.ai_provider),
         default_ai_model: non_empty(&settings.ai_model),
+        default_ocr_model: settings.ocr_model.as_deref().and_then(non_empty),
+        default_translation_model: settings.translation_model.as_deref().and_then(non_empty),
     }
 }
 
@@ -1130,6 +1135,7 @@ int main(int argc, char **argv) {
             ServerDefaults {
                 default_ai_provider: Some("omlx".into()),
                 default_ai_model: Some("Qwen4-35B-A3B-oQ4e-mtp".into()),
+                ..Default::default()
             }
         );
         // An unset value is omitted, never advertised as an empty id.
@@ -1302,6 +1308,7 @@ int main(int argc, char **argv) {
                 defaults: ServerDefaults {
                     default_ai_provider: Some("omlx".into()),
                     default_ai_model: Some("GLM-OCR-bf16".into()),
+                    ..Default::default()
                 },
                 ..Default::default()
             })
@@ -1344,6 +1351,7 @@ int main(int argc, char **argv) {
         let advertised = |model: &str| ServerDefaults {
             default_ai_provider: Some("omlx".into()),
             default_ai_model: Some(model.into()),
+            ..Default::default()
         };
         for failure in ["start", "readiness", "save"] {
             let (state, _) =
@@ -1940,5 +1948,29 @@ int main(int argc, char **argv) {
                 "child {pid} was not reaped"
             );
         }
+    }
+
+    #[test]
+    fn advertised_defaults_includes_ocr_and_translation_models() {
+        let mut cfg = AppConfig::default();
+        cfg.ai_provider = "omlx".into();
+        cfg.ai_model = "Qwen3-32B".into();
+        cfg.ocr_model = Some("GLM-OCR-bf16".into());
+        cfg.translation_model = Some("Qwen3-4B".into());
+        let defaults = super::advertised_defaults(&cfg);
+        assert_eq!(defaults.default_ai_provider.as_deref(), Some("omlx"));
+        assert_eq!(defaults.default_ai_model.as_deref(), Some("Qwen3-32B"));
+        assert_eq!(defaults.default_ocr_model.as_deref(), Some("GLM-OCR-bf16"));
+        assert_eq!(
+            defaults.default_translation_model.as_deref(),
+            Some("Qwen3-4B")
+        );
+
+        // Blank / whitespace values are omitted rather than advertised as empty strings.
+        cfg.ocr_model = Some("   ".into());
+        cfg.translation_model = None;
+        let defaults = super::advertised_defaults(&cfg);
+        assert_eq!(defaults.default_ocr_model, None);
+        assert_eq!(defaults.default_translation_model, None);
     }
 }

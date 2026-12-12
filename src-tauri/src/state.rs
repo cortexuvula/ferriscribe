@@ -370,6 +370,9 @@ pub struct AppState {
     /// Monotonic STT snapshot revision. Accessed under cohere_settings_lock:
     /// settings/pairing changes invalidate delayed rebuild publication.
     pub stt_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Monotonic AI snapshot revision. Accessed under cohere_settings_lock:
+    /// AI settings, API key, and pairing changes invalidate stale AI rebuilds.
+    pub ai_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Agent orchestrator for chat and agent-driven commands. Holds the
     /// tool registry (RAG search) and all agent definitions.
     pub orchestrator: Arc<AgentOrchestrator>,
@@ -585,6 +588,7 @@ pub struct AiProviderHandles {
 /// machine is a paired client. Pass `None` for local-only (default) mode.
 pub fn init_ai_providers(
     config: &AppConfig,
+    keys: Option<&KeyStorage>,
     ollama_ep: Option<RemoteEndpoint>,
     lmstudio_ep: Option<RemoteEndpoint>,
     omlx_ep: Option<RemoteEndpoint>,
@@ -595,6 +599,18 @@ pub fn init_ai_providers(
     let mut lmstudio_handle: Option<Arc<LmStudioProvider>> = None;
     let mut omlx_handle: Option<Arc<OmlxProvider>> = None;
 
+    // Pairing-owned endpoints carry their own bearer; local/custom endpoints
+    // (`ep.is_none()`) fall back to the provider's keychain API key slot so
+    // custom authenticated LLM servers work out of the box.
+    let resolve_bearer = |ep: &Option<RemoteEndpoint>, slot: &str| -> Option<String> {
+        match ep {
+            Some(ep) => ep.bearer.clone().filter(|b| !b.is_empty()),
+            None => keys
+                .and_then(|ks| ks.get_key(slot).ok().flatten())
+                .filter(|b| !b.is_empty()),
+        }
+    };
+
     // Ollama — always available (local, no key needed).
     // Builder failures are logged and the provider skipped rather than
     // crashing startup, so a weird system HTTP config doesn't brick the app.
@@ -603,9 +619,9 @@ pub fn init_ai_providers(
     } else {
         &config.ollama_host
     };
-    let ollama_url = format!("http://{}:{}", ollama_host, config.ollama_port);
-    // Bearer is taken from the endpoint (if set) for proxied remote connections.
-    let ollama_bearer = ollama_ep.as_ref().and_then(|ep| ep.bearer.clone());
+    let ollama_url = medical_core::types::http_url(ollama_host, config.ollama_port);
+    let ollama_bearer = resolve_bearer(&ollama_ep, "ollama_api_key");
+    let ollama_has_bearer = ollama_bearer.is_some();
     match OllamaProvider::new_with_endpoint(
         Some(&ollama_url),
         config.allow_public_endpoint,
@@ -617,7 +633,11 @@ pub fn init_ai_providers(
             // Captured at construction — a settings toggle only takes effect
             // after reinit_providers rebuilds the registry.
             p.set_thinking_disabled(config.ollama_disable_thinking);
-            info!(url = %ollama_url, "Registering Ollama provider");
+            info!(
+                url = %ollama_url,
+                has_bearer = ollama_has_bearer,
+                "Registering Ollama provider"
+            );
             let arc = Arc::new(p);
             registry.register(Arc::clone(&arc) as Arc<dyn medical_core::traits::AiProvider>);
             ollama_handle = Some(arc);
@@ -633,8 +653,9 @@ pub fn init_ai_providers(
     } else {
         &config.lmstudio_host
     };
-    let lmstudio_url = format!("http://{}:{}", lmstudio_host, config.lmstudio_port);
-    let lmstudio_bearer = lmstudio_ep.as_ref().and_then(|ep| ep.bearer.clone());
+    let lmstudio_url = medical_core::types::http_url(lmstudio_host, config.lmstudio_port);
+    let lmstudio_bearer = resolve_bearer(&lmstudio_ep, "lmstudio_api_key");
+    let lmstudio_has_bearer = lmstudio_bearer.is_some();
     match LmStudioProvider::new_with_endpoint(
         Some(&lmstudio_url),
         config.allow_public_endpoint,
@@ -646,7 +667,11 @@ pub fn init_ai_providers(
             // Captured at construction — a settings toggle only takes effect
             // after reinit_providers rebuilds the registry.
             p.set_thinking_disabled(config.lmstudio_disable_thinking);
-            info!(url = %lmstudio_url, "Registering LM Studio provider");
+            info!(
+                url = %lmstudio_url,
+                has_bearer = lmstudio_has_bearer,
+                "Registering LM Studio provider"
+            );
             let arc = Arc::new(p);
             registry.register(Arc::clone(&arc) as Arc<dyn medical_core::traits::AiProvider>);
             lmstudio_handle = Some(arc);
@@ -663,8 +688,9 @@ pub fn init_ai_providers(
     } else {
         &config.omlx_host
     };
-    let omlx_url = format!("http://{}:{}", omlx_host, config.omlx_port);
-    let omlx_bearer = omlx_ep.as_ref().and_then(|ep| ep.bearer.clone());
+    let omlx_url = medical_core::types::http_url(omlx_host, config.omlx_port);
+    let omlx_bearer = resolve_bearer(&omlx_ep, "omlx_api_key");
+    let omlx_has_bearer = omlx_bearer.is_some();
     match OmlxProvider::new_with_endpoint(
         Some(&omlx_url),
         config.allow_public_endpoint,
@@ -676,7 +702,11 @@ pub fn init_ai_providers(
             // Captured at construction — a settings toggle only takes effect
             // after reinit_providers rebuilds the registry.
             p.set_thinking_disabled(config.omlx_disable_thinking);
-            info!(url = %omlx_url, "Registering oMLX provider");
+            info!(
+                url = %omlx_url,
+                has_bearer = omlx_has_bearer,
+                "Registering oMLX provider"
+            );
             let arc = Arc::new(p);
             registry.register(Arc::clone(&arc) as Arc<dyn medical_core::traits::AiProvider>);
             omlx_handle = Some(arc);
@@ -1139,7 +1169,8 @@ impl AppState {
         };
 
         // Initialize provider registries from saved API keys + config
-        let mut ai_handles = init_ai_providers(&config_ref, eps.ollama, eps.lmstudio, eps.omlx);
+        let mut ai_handles =
+            init_ai_providers(&config_ref, Some(&keys), eps.ollama, eps.lmstudio, eps.omlx);
 
         let stt_handles = init_stt_providers_with_config(&data_dir, &config_ref, eps.whisper);
 
@@ -1220,6 +1251,7 @@ impl AppState {
             ai_providers: Arc::new(Mutex::new(ai_handles.registry)),
             stt_providers: Arc::new(Mutex::new(stt_handles.provider)),
             stt_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ai_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             orchestrator: Arc::new(orchestrator),
             chat_doc_index: Arc::new(tokio::sync::Mutex::new(None)),
             capture_handle: Arc::new(std::sync::Mutex::new(SendCaptureHandle(None, None))),
@@ -1569,7 +1601,7 @@ mod tests {
         config.ollama_port = 11500;
         // Non-localhost hostname requires allow_public_endpoint = true.
         config.allow_public_endpoint = true;
-        let handles = init_ai_providers(&config, None, None, None);
+        let handles = init_ai_providers(&config, None, None, None, None);
         assert!(
             handles
                 .registry
@@ -1590,7 +1622,7 @@ mod tests {
         config.omlx_port = 8100;
         // Non-localhost hostname requires allow_public_endpoint = true.
         config.allow_public_endpoint = true;
-        let handles = init_ai_providers(&config, None, None, None);
+        let handles = init_ai_providers(&config, None, None, None, None);
         assert!(
             handles
                 .registry
@@ -1599,6 +1631,67 @@ mod tests {
             "omlx should still be registered with a custom host"
         );
         assert!(handles.omlx.is_some(), "omlx handle should be populated");
+    }
+
+    #[tokio::test]
+    async fn init_ai_providers_falls_back_to_keychain_key_for_custom_endpoint() {
+        use medical_core::traits::AiProvider;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer custom-omlx-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "custom-model"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let keys = KeyStorage::open(&tmp.path().join("config")).unwrap();
+        keys.store_key("omlx_api_key", "custom-omlx-secret")
+            .unwrap();
+        keys.store_key("ollama_api_key", "custom-ollama-secret")
+            .unwrap();
+        keys.store_key("lmstudio_api_key", "custom-lm-secret")
+            .unwrap();
+
+        let mut config = AppConfig::default();
+        config.omlx_host = "127.0.0.1".into();
+        config.omlx_port = server.address().port();
+
+        // When ep is None, each provider falls back to its keychain API key slot.
+        let handles = init_ai_providers(&config, Some(&keys), None, None, None);
+        let omlx = handles.omlx.expect("omlx handle");
+        assert_eq!(omlx.bound().await.bearer(), Some("custom-omlx-secret"));
+        let models = omlx.available_models().await.expect("authed model fetch");
+        assert_eq!(models[0].id, "custom-model");
+        server.verify().await;
+
+        assert_eq!(
+            handles.ollama.unwrap().bound().await.bearer(),
+            Some("custom-ollama-secret")
+        );
+        assert_eq!(
+            handles.lmstudio.unwrap().bound().await.bearer(),
+            Some("custom-lm-secret")
+        );
+
+        // When a paired RemoteEndpoint IS supplied, its bearer takes precedence over keychain.
+        let paired_ep = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: server.address().port(),
+            bearer: Some("pairing-bearer".into()),
+        };
+        let paired_handles = init_ai_providers(&config, Some(&keys), None, None, Some(paired_ep));
+        assert_eq!(
+            paired_handles.omlx.unwrap().bound().await.bearer(),
+            Some("pairing-bearer")
+        );
     }
 
     #[test]

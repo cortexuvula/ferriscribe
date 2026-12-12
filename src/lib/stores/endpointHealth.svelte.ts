@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { settings } from './settings.svelte';
+import { buildRemoteAiSnapshot, remoteAi } from './remoteAi.svelte';
+import type { AiProviderId, RemoteAiCapabilities } from '../api/sharing';
 import type { AppConfig } from '../types';
 
 const POLL_INTERVAL_MS = 10_000;
@@ -100,11 +102,32 @@ class EndpointHealthStore {
     ].join('|');
   }
 
-  private async probeAi(cfg: AppConfig): Promise<ServiceStatus> {
+  private async probeAi(cfg: AppConfig, epoch: number): Promise<ServiceStatus> {
     const probe = AI_PROBES[cfg.ai_provider];
     if (!probe) return 'skipped';
     const host = cfg[probe.hostField];
     if (isLoopbackHost(host)) return 'skipped';
+
+    // When the active AI provider is pairing-owned, probe via the backend's
+    // LAN→Tailscale failover capability path instead of raw `cfg[hostField]`
+    // so roaming from clinic LAN onto Tailscale never flashes a false offline.
+    const providerId = cfg.ai_provider as AiProviderId;
+    if (remoteAi.usesPairedServer && remoteAi.pairedProviders[providerId]) {
+      try {
+        const caps = await invoke<RemoteAiCapabilities>('get_remote_ai_capabilities');
+        if (caps.uses_paired_server && caps.active_uses_paired_server !== false) {
+          if (epoch === this.probeEpoch) {
+            remoteAi.publish(buildRemoteAiSnapshot(caps, cfg, remoteAi.serverLabel));
+          }
+          const activeCap = caps.providers.find((p) => p.id === providerId);
+          return activeCap?.available ? 'online' : 'offline';
+        }
+        // Ownership changed to custom/manual — fall through to direct probe.
+      } catch {
+        return 'offline';
+      }
+    }
+
     // AI api_key is keychain-stored, not a settings field. Fetch it at probe
     // time; treat fetch failure as "no key" so the probe still runs.
     let apiKey: string | undefined = undefined;
@@ -187,7 +210,7 @@ class EndpointHealthStore {
     // takes seconds. Without the fence a STALE probe resolving last would
     // overwrite the newer probe's result — flashing a false "office server
     // offline" banner exactly when the user is deciding whether to record.
-    const [ai, stt] = await Promise.all([this.probeAi(cfg), this.probeStt(cfg)]);
+    const [ai, stt] = await Promise.all([this.probeAi(cfg, epoch), this.probeStt(cfg)]);
     if (epoch !== this.probeEpoch) return; // superseded mid-flight
     const overall = computeOverall(ai, stt);
     this.state = { ai, stt, lastCheckedAt: Date.now(), overall };

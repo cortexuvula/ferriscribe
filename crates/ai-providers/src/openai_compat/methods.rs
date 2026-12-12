@@ -35,7 +35,8 @@ impl OpenAiCompatibleClient {
     /// entry in the `data` array. The returned list is sorted alphabetically.
     ///
     /// Entries the server explicitly types as non-chat models (speech,
-    /// embeddings, reranking, image — see `is_chat_model_type`) are left
+    /// embeddings, reranking, image — see
+    /// [`medical_core::types::ai::is_chat_model_type`]) are left
     /// out: they cannot generate text, and listing them made them
     /// candidates for the generation model.
     ///

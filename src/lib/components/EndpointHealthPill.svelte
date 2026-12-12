@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { endpointHealth } from '../stores/endpointHealth.svelte';
+  import { remoteAi } from '../stores/remoteAi.svelte';
   import { settings } from '../stores/settings.svelte';
 
   type Props = {
@@ -29,10 +30,18 @@
     return `last checked ${seconds}s ago`;
   }
 
+  function aiTooltipTarget(): string {
+    const provider = aiProviderLabel();
+    if (!remoteAi.usesPairedServer) return provider;
+    return remoteAi.serverLabel
+      ? `${provider} (${remoteAi.serverLabel})`
+      : `${provider} (Office server)`;
+  }
+
   function tooltipText(): string {
     const parts: string[] = [];
-    if (endpointHealth.state.ai === 'online') parts.push(`${aiProviderLabel()} online`);
-    else if (endpointHealth.state.ai === 'offline') parts.push(`${aiProviderLabel()} offline`);
+    if (endpointHealth.state.ai === 'online') parts.push(`${aiTooltipTarget()} online`);
+    else if (endpointHealth.state.ai === 'offline') parts.push(`${aiTooltipTarget()} offline`);
     if (endpointHealth.state.stt === 'online') parts.push('Whisper STT online');
     else if (endpointHealth.state.stt === 'offline') parts.push('Whisper STT offline');
     if (parts.length === 0) return '';

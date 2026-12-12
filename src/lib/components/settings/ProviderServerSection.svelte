@@ -18,8 +18,10 @@
   import { reinitProviders } from '../../api/chat';
   import { settings } from '../../stores/settings.svelte';
   import type { AppConfig } from '../../types';
+  import { formatError } from '../../types/errors';
   import { classifyEndpoint, isLocalOrAllowed } from '../../utils/endpointPolicy';
   import { useTestConnection } from '../../composables/useTestConnection.svelte';
+  import type { CredentialIdentityHandle } from '../../composables/useCredentialIdentity.svelte';
   import Callout from './Callout.svelte';
 
   type HostField = Extract<keyof AppConfig, `${'lmstudio' | 'ollama' | 'omlx'}_host`>;
@@ -53,6 +55,22 @@
     thinkingField?: ThinkingField;
     /** Hint rendered under the thinking toggle. */
     thinkingHint?: Snippet;
+    /** Optional shared credential-identity state machine owned by a parent
+     *  such as `AiRemoteSection`. When supplied, this section delegates draft
+     *  key and baseline tracking to it instead of reading the keychain twice. */
+    credential?: CredentialIdentityHandle;
+    /** True when this provider is currently owned by the paired office server
+     *  (hides the redundant manual Test Connection button; the paired top-level
+     *  Test Connection owns connectivity probing). */
+    pairedOwned?: boolean;
+    /** Returns the parent's current capability-fetch token when recording an
+     *  unverified key save. */
+    getFetchToken?: () => number;
+    /** Called after a host or port edit successfully commits. */
+    onEndpointChanged?: () => void;
+    /** Called immediately after `setApiKey` succeeds — even if `reinitProviders`
+     *  subsequently fails — so pairing ownership rediscovery always runs. */
+    onKeySaved?: () => Promise<void>;
   }
 
   let {
@@ -67,19 +85,34 @@
     testConnection,
     thinkingField,
     thinkingHint,
+    credential,
+    pairedOwned = false,
+    getFetchToken,
+    onEndpointChanged,
+    onKeySaved,
   }: Props = $props();
 
   const test = useTestConnection();
 
-  /** Draft key for the optional bearer-token field. Pre-filled from the
-   *  keychain on mount; persisted only when "Save key" is clicked (mirrors
-   *  SttRemoteSection's flow — the keychain write must never be implicit). */
-  let apiKey = $state('');
+  /** Fallback draft key when used standalone without a parent `credential`
+   *  handle. Pre-filled from the keychain on mount; persisted only on "Save key". */
+  let localApiKey = $state('');
+
+  const apiKeyValue = $derived(credential ? credential.draftKey : localApiKey);
+
+  function setApiKeyDraft(value: string) {
+    if (credential) {
+      credential.draftKey = value;
+    } else {
+      localApiKey = value;
+    }
+  }
 
   onMount(() => {
+    if (credential) return;
     getApiKey(apiKeySlot)
       .then((key) => {
-        if (key) apiKey = key;
+        if (key && !localApiKey) localApiKey = key;
       })
       .catch(() => {
         // Keychain unavailable/empty — leave the field blank.
@@ -100,21 +133,40 @@
   let portError = $state('');
 
   async function onHostChange(e: Event) {
-    await settings.updateField(hostField, (e.target as HTMLInputElement).value);
+    try {
+      await settings.updateField(hostField, (e.target as HTMLInputElement).value);
+    } catch {
+      return;
+    }
     test.reset();
-    await reinitProviders();
+    onEndpointChanged?.();
+    try {
+      await reinitProviders();
+    } catch (err) {
+      console.error('Failed to reinit providers after host change:', err);
+    }
   }
 
   async function onPortChange(e: Event) {
-    const value = parseInt((e.target as HTMLInputElement).value, 10);
+    const input = e.target as HTMLInputElement;
+    const value = parseInt(input.value, 10);
     if (value >= 1 && value <= 65535) {
       portError = '';
-      await settings.updateField(portField, value);
+      try {
+        await settings.updateField(portField, value);
+      } catch {
+        return;
+      }
       test.reset();
-      await reinitProviders();
+      onEndpointChanged?.();
+      try {
+        await reinitProviders();
+      } catch (err) {
+        console.error('Failed to reinit providers after port change:', err);
+      }
     } else {
       portError = 'Port must be between 1 and 65535.';
-      (e.target as HTMLInputElement).value = String(port);
+      input.value = String(port);
     }
   }
 
@@ -122,7 +174,7 @@
     await test.run(async () => {
       // Prefer the key currently in the field: a just-typed (but unsaved)
       // key should be what gets verified. Fall back to the stored one.
-      let key: string | null = apiKey || null;
+      let key: string | null = apiKeyValue || null;
       if (!key) {
         try {
           key = await getApiKey(apiKeySlot);
@@ -136,15 +188,35 @@
 
   async function onSaveKey() {
     await test.run(async () => {
-      await setApiKey(apiKeySlot, apiKey);
-      await reinitProviders();
+      const savedKey = apiKeyValue;
+      await setApiKey(apiKeySlot, savedKey);
+      credential?.recordSave(savedKey, getFetchToken?.() ?? 0);
+      // The key IS saved: trigger ownership rediscovery even if provider
+      // rebuild fails below, so a custom key never leaves stale paired state.
+      const refreshed = onKeySaved?.();
+      let rebuildError = '';
+      try {
+        await reinitProviders();
+      } catch (err) {
+        rebuildError = formatError(err);
+      }
+      await refreshed;
+      if (rebuildError) {
+        throw new Error(
+          `Key saved, but the server could not be applied: ${rebuildError}. Restart FerriScribe to apply it.`,
+        );
+      }
       return 'Key saved.';
     });
   }
 
   async function onThinkingToggle(e: Event) {
     if (!thinkingField) return;
-    await settings.updateField(thinkingField, (e.target as HTMLInputElement).checked);
+    try {
+      await settings.updateField(thinkingField, (e.target as HTMLInputElement).checked);
+    } catch {
+      return;
+    }
     try {
       await reinitProviders();
     } catch (err) {
@@ -202,7 +274,8 @@
   <input
     id="{idPrefix}-api-key"
     type="password"
-    bind:value={apiKey}
+    value={apiKeyValue}
+    oninput={(e) => setApiKeyDraft((e.currentTarget as HTMLInputElement).value)}
     autocomplete="off"
     class="text-input"
   />
@@ -212,20 +285,24 @@
   <span class="form-hint">Sent as a Bearer token to the server. Leave blank and click Save key to clear.</span>
 </div>
 
-<div class="form-group">
-  <button class="btn-test-connection" disabled={test.status === 'testing'} onclick={onTestConnection}>
-    {#if test.status === 'testing'}
-      Testing…
-    {:else}
-      Test Connection
+{#if !pairedOwned || test.status === 'success' || test.status === 'error'}
+  <div class="form-group">
+    {#if !pairedOwned}
+      <button class="btn-test-connection" type="button" disabled={test.status === 'testing'} onclick={onTestConnection}>
+        {#if test.status === 'testing'}
+          Testing…
+        {:else}
+          Test Connection
+        {/if}
+      </button>
     {/if}
-  </button>
-  {#if test.status === 'success'}
-    <span class="test-result test-success">✓ {test.message}</span>
-  {:else if test.status === 'error'}
-    <span class="test-result test-error">✗ {test.message}</span>
-  {/if}
-</div>
+    {#if test.status === 'success'}
+      <span class="test-result test-success">✓ {test.message}</span>
+    {:else if test.status === 'error'}
+      <span class="test-result test-error">✗ {test.message}</span>
+    {/if}
+  </div>
+{/if}
 
 {#if thinkingField}
   <div class="form-group">

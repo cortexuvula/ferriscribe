@@ -250,6 +250,24 @@ pub(crate) fn stt_config_changed(a: &AppConfig, b: &AppConfig) -> bool {
     )
 }
 
+pub(crate) fn ai_config_changed(a: &AppConfig, b: &AppConfig) -> bool {
+    a.ai_provider != b.ai_provider
+        || a.ai_model != b.ai_model
+        || a.ocr_model != b.ocr_model
+        || a.translation_model != b.translation_model
+        || a.ollama_host != b.ollama_host
+        || a.ollama_port != b.ollama_port
+        || a.ollama_disable_thinking != b.ollama_disable_thinking
+        || a.lmstudio_host != b.lmstudio_host
+        || a.lmstudio_port != b.lmstudio_port
+        || a.lmstudio_disable_thinking != b.lmstudio_disable_thinking
+        || a.omlx_host != b.omlx_host
+        || a.omlx_port != b.omlx_port
+        || a.omlx_disable_thinking != b.omlx_disable_thinking
+        || a.allow_public_endpoint != b.allow_public_endpoint
+        || a.max_retry_attempts != b.max_retry_attempts
+}
+
 #[cfg(test)]
 pub(crate) async fn save_settings_config(
     state: &AppState,
@@ -286,6 +304,7 @@ pub(crate) async fn save_settings_config_locked(
     // `config` stays available for the post-save hotkey re-registration.
     let mut config_to_save = config.clone();
     let generation = Arc::clone(&state.stt_generation);
+    let ai_generation = Arc::clone(&state.ai_generation);
     tokio::task::spawn_blocking(move || -> AppResult<()> {
         // Keep the boundary held even if the IPC caller is cancelled.
         let _mutation = mutation;
@@ -325,6 +344,9 @@ pub(crate) async fn save_settings_config_locked(
         save_config_with_trash_confirmation(&conn, &config_to_save, confirmed_trash_purge_count)?;
         if stt_config_changed(&previous, &config_to_save) {
             generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if ai_config_changed(&previous, &config_to_save) {
+            ai_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(())
     })
@@ -603,6 +625,7 @@ pub async fn set_api_key(
 ) -> AppResult<()> {
     let keys = Arc::clone(&state.keys);
     let generation = Arc::clone(&state.stt_generation);
+    let ai_generation = Arc::clone(&state.ai_generation);
     let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     tokio::task::spawn_blocking(move || {
         let _mutation = mutation;
@@ -610,6 +633,12 @@ pub async fn set_api_key(
             .map_err(|e| AppError::security_with_source(e.to_string(), e))?;
         if provider == "stt_remote_api_key" {
             generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if matches!(
+            provider.as_str(),
+            "ollama_api_key" | "lmstudio_api_key" | "omlx_api_key"
+        ) {
+            ai_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(())
     })

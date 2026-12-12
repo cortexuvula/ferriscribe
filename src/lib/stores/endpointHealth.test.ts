@@ -38,6 +38,7 @@ vi.mock('../stores/settings.svelte', () => {
 
 // Import after mocks are set up.
 import { endpointHealth } from './endpointHealth.svelte';
+import { remoteAi } from './remoteAi.svelte';
 // The vi.mock above replaces settings with a plain object; cast to any so
 // svelte-check doesn't complain that .set() / .update() don't exist on the
 // real settings store type.
@@ -48,6 +49,7 @@ const settings = _settings as any;
 describe('endpointHealth store', () => {
   beforeEach(() => {
     invokeMock.mockReset();
+    remoteAi.reset();
     settings.load.mockReset();
     settings.load.mockImplementation(async (accept: () => boolean = () => true, applied?: () => void) => { if (accept()) applied?.(); });
     vi.useFakeTimers();
@@ -690,6 +692,137 @@ describe('endpointHealth store', () => {
       expect(settings.load.mock.calls.length).toBe(loads);
       expect(settings.state.ollama_host).toBe('localhost');
     } finally { stop(); }
+  });
+
+  it('probes paired AI providers via get_remote_ai_capabilities to survive LAN↔Tailscale failover', async () => {
+    settings.set({
+      ai_provider: 'omlx',
+      omlx_host: '192.168.1.10',
+      omlx_port: 8001,
+      ollama_host: 'localhost',
+      ollama_port: 11434,
+      lmstudio_host: 'localhost',
+      lmstudio_port: 1234,
+      ai_model: 'Qwen4-35B-A3B',
+      ocr_model: 'GLM-OCR-bf16',
+      stt_remote_host: '',
+      stt_remote_port: 8080,
+      stt_mode: 'local',
+    } as any);
+
+    remoteAi.publish({
+      usesPairedServer: true,
+      serverLabel: 'Clinic Mac',
+      pairedProviders: { ollama: false, lmstudio: false, omlx: true },
+      effectiveModel: 'Qwen4-35B-A3B',
+      ocrMode: 'paired',
+      effectiveOcrProvider: 'omlx',
+      effectiveOcrModel: 'GLM-OCR-bf16',
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'refresh_paired_ports') return false;
+      if (cmd === 'get_remote_ai_capabilities') {
+        return {
+          paired: true,
+          active_uses_paired_server: true,
+          uses_paired_server: true,
+          legacy_server: false,
+          server_label: 'Clinic Mac',
+          active_provider: 'omlx',
+          default_model: 'Qwen4-35B-A3B',
+          default_translation_model: null,
+          providers: [
+            {
+              id: 'omlx',
+              label: 'oMLX',
+              proxy_port: 8001,
+              available: true,
+              active: true,
+              running: true,
+              owned_by_pairing: true,
+              adoptable_from_pairing: false,
+              models: [],
+            },
+          ],
+          ocr: {
+            available: true,
+            provider: 'omlx',
+            default_model: 'GLM-OCR-bf16',
+            configured_on_server: true,
+          },
+        };
+      }
+      throw new Error(`unexpected direct probe: ${cmd}`);
+    });
+
+    await endpointHealth.probeNow();
+    expect(invokeMock).toHaveBeenCalledWith('get_remote_ai_capabilities');
+    expect(invokeMock).not.toHaveBeenCalledWith('probe_endpoint_reachable', expect.anything());
+    expect(endpointHealth.state.ai).toBe('online');
+    expect(endpointHealth.state.overall).toBe('online');
+  });
+
+  it('marks paired AI provider offline when office server reports active provider unavailable', async () => {
+    settings.set({
+      ai_provider: 'omlx',
+      omlx_host: '192.168.1.10',
+      omlx_port: 8001,
+      ollama_host: 'localhost',
+      ollama_port: 11434,
+      lmstudio_host: 'localhost',
+      lmstudio_port: 1234,
+      ai_model: 'Qwen4-35B-A3B',
+      ocr_model: null,
+      stt_remote_host: '',
+      stt_remote_port: 8080,
+      stt_mode: 'local',
+    } as any);
+
+    remoteAi.publish({
+      usesPairedServer: true,
+      serverLabel: 'Clinic Mac',
+      pairedProviders: { ollama: false, lmstudio: false, omlx: true },
+      effectiveModel: 'Qwen4-35B-A3B',
+      ocrMode: 'paired',
+      effectiveOcrProvider: 'omlx',
+      effectiveOcrModel: 'Qwen4-35B-A3B',
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'refresh_paired_ports') return false;
+      if (cmd === 'get_remote_ai_capabilities') {
+        return {
+          paired: true,
+          active_uses_paired_server: true,
+          uses_paired_server: true,
+          legacy_server: false,
+          server_label: 'Clinic Mac',
+          active_provider: 'omlx',
+          default_model: '',
+          default_translation_model: null,
+          providers: [
+            {
+              id: 'omlx',
+              label: 'oMLX',
+              proxy_port: 8001,
+              available: false,
+              active: true,
+              running: false,
+              owned_by_pairing: true,
+              adoptable_from_pairing: false,
+              models: [],
+            },
+          ],
+          ocr: { available: false, provider: null, default_model: null, configured_on_server: false },
+        };
+      }
+      return undefined;
+    });
+
+    await endpointHealth.probeNow();
+    expect(endpointHealth.state.ai).toBe('offline');
+    expect(endpointHealth.state.overall).toBe('offline');
   });
 
 });

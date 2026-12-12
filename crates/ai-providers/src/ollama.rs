@@ -26,7 +26,9 @@ use medical_core::{
 };
 
 use crate::http_client::RetryConfig;
-use crate::local_openai::{LocalOpenAiProvider, ProviderMeta, ThinkingControl};
+use crate::local_openai::{
+    AiRoute, BoundAiProvider, LocalOpenAiProvider, ProviderMeta, ThinkingControl,
+};
 
 /// Static identity for the Ollama provider. `thinking` uses the
 /// `reasoning_effort: "none"` switch because Ollama's
@@ -48,6 +50,7 @@ pub(crate) static META: ProviderMeta = ProviderMeta {
 ///
 /// [`OpenAiCompatibleClient`]: crate::openai_compat::OpenAiCompatibleClient
 /// [`AiProvider`]: medical_core::traits::AiProvider
+#[derive(Debug)]
 pub struct OllamaProvider {
     inner: LocalOpenAiProvider,
 }
@@ -122,6 +125,25 @@ impl OllamaProvider {
     ) -> AppResult<()> {
         self.inner.set_endpoint(ep, allow_public).await
     }
+
+    /// Snapshot this provider's current routing into a frozen
+    /// [`BoundAiProvider`] immune to subsequent endpoint/bearer/thinking
+    /// mutations.
+    pub async fn bound(&self) -> BoundAiProvider {
+        self.inner.bound().await
+    }
+
+    /// Snapshot the current [`AiRoute`] (endpoint, bearer presence, thinking
+    /// toggle). Prefer [`Self::bound`] when preflight and execution must share
+    /// the exact same frozen route.
+    pub async fn route_snapshot(&self) -> AiRoute {
+        self.inner.route_snapshot().await
+    }
+
+    /// Snapshot the current [`RemoteEndpoint`], if configured.
+    pub async fn target_endpoint(&self) -> Option<RemoteEndpoint> {
+        self.inner.target_endpoint().await
+    }
 }
 
 #[async_trait]
@@ -167,5 +189,28 @@ mod tests {
         assert_eq!(META.default_base, "http://localhost:11434");
         assert_eq!(META.err_field, "ollama_host");
         assert_eq!(META.thinking, ThinkingControl::ReasoningEffortNone);
+    }
+
+    #[tokio::test]
+    async fn bound_snapshot_exposes_ollama_metadata_and_redacts_bearer() {
+        let p = OllamaProvider::new(
+            None,
+            false,
+            Some("secret_ollama_tok".into()),
+            RetryConfig::default(),
+        )
+        .expect("build provider");
+        let bound = p.bound().await;
+        assert_eq!(bound.name(), "ollama");
+        assert_eq!(bound.display_name(), "Ollama");
+        assert_eq!(
+            bound.provider_id(),
+            Some(medical_core::types::settings::AiProviderId::Ollama)
+        );
+        assert_eq!(bound.probe_path(), "/api/tags");
+        assert!(bound.has_bearer());
+        assert_eq!(bound.bearer(), Some("secret_ollama_tok"));
+        assert!(!format!("{p:?}").contains("secret_ollama_tok"));
+        assert!(!format!("{bound:?}").contains("secret_ollama_tok"));
     }
 }

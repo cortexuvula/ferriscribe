@@ -11,7 +11,12 @@
 
 use medical_core::error::{AppError, AppResult, OfflineReason, ServiceKind};
 use medical_core::types::RemoteEndpoint;
-use medical_sharing::{SharingStatus, SttCapabilities, SttEngineCapability, qr::PairPorts};
+use medical_core::types::ai::{is_chat_model_type, is_ocr_model, is_specialized_model};
+use medical_core::types::settings::{AiProviderId, AppConfig};
+use medical_sharing::{
+    AiCapabilities, AiModelCapability, OcrCapabilities, SharingStatus, SttCapabilities,
+    SttEngineCapability, qr::PairPorts,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;
@@ -76,6 +81,18 @@ pub struct PairedEndpoints {
     pub lmstudio: Option<medical_core::types::RemoteEndpoint>,
     pub omlx: Option<medical_core::types::RemoteEndpoint>,
     pub whisper: Option<medical_core::types::RemoteEndpoint>,
+}
+
+impl PairedEndpoints {
+    /// Return the pairing-owned endpoint for a given AI provider wire id, if any.
+    pub fn for_provider(&self, provider: &str) -> Option<&RemoteEndpoint> {
+        match provider {
+            "ollama" => self.ollama.as_ref(),
+            "lmstudio" => self.lmstudio.as_ref(),
+            "omlx" => self.omlx.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 pub fn paired_endpoints(paired: &PairedConnection, bearer: Option<String>) -> PairedEndpoints {
@@ -321,6 +338,998 @@ async fn legacy_capabilities(response: reqwest::Response) -> AppResult<RemoteStt
         active_engine: engine.as_str().into(),
         engines,
     })
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Paired Office Server AI & OCR capabilities + provider adoption
+// ──────────────────────────────────────────────────────────────────────────────
+
+const AI_REPAIR_ERROR: &str = "Office server no longer recognizes this client \u{2014} please re-pair (Settings \u{2192} Sharing \u{2192} Unpair, then scan a fresh code from the office machine).";
+
+const AI_REDIRECT_ERROR: &str = "The office server tried to redirect the request to another address. \
+ FerriScribe only ever talks to the paired server itself, so the redirect \
+ was not followed \u{2014} check the server address with the office.";
+
+fn empty_ocr_capabilities() -> OcrCapabilities {
+    OcrCapabilities {
+        available: false,
+        provider: None,
+        default_model: None,
+        configured_on_server: false,
+    }
+}
+
+/// Per-provider status returned by `get_remote_ai_capabilities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAiProviderStatus {
+    pub id: String,
+    pub label: String,
+    pub proxy_port: Option<u16>,
+    pub available: bool,
+    pub active: bool,
+    pub running: bool,
+    pub owned_by_pairing: bool,
+    pub adoptable_from_pairing: bool,
+    pub models: Vec<AiModelCapability>,
+}
+
+/// Result of `get_remote_ai_capabilities`: unified LLM + OCR + Translation
+/// discovery from a paired office server for Settings → AI Models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAiCapabilities {
+    pub paired: bool,
+    pub active_uses_paired_server: bool,
+    pub uses_paired_server: bool,
+    pub legacy_server: bool,
+    pub server_label: String,
+    pub active_provider: String,
+    pub default_model: String,
+    pub default_translation_model: Option<String>,
+    pub providers: Vec<RemoteAiProviderStatus>,
+    pub ocr: OcrCapabilities,
+}
+
+impl Default for RemoteAiCapabilities {
+    fn default() -> Self {
+        Self {
+            paired: false,
+            active_uses_paired_server: false,
+            uses_paired_server: false,
+            legacy_server: false,
+            server_label: String::new(),
+            active_provider: String::new(),
+            default_model: String::new(),
+            default_translation_model: None,
+            providers: Vec::new(),
+            ocr: empty_ocr_capabilities(),
+        }
+    }
+}
+
+fn provider_host_port(config: &AppConfig, provider: AiProviderId) -> (&str, u16) {
+    match provider {
+        AiProviderId::Ollama => (&config.ollama_host, config.ollama_port),
+        AiProviderId::LmStudio => (&config.lmstudio_host, config.lmstudio_port),
+        AiProviderId::Omlx => (&config.omlx_host, config.omlx_port),
+    }
+}
+
+fn set_provider_host_port(config: &mut AppConfig, provider: AiProviderId, host: String, port: u16) {
+    match provider {
+        AiProviderId::Ollama => {
+            config.ollama_host = host;
+            config.ollama_port = port;
+        }
+        AiProviderId::LmStudio => {
+            config.lmstudio_host = host;
+            config.lmstudio_port = port;
+        }
+        AiProviderId::Omlx => {
+            config.omlx_host = host;
+            config.omlx_port = port;
+        }
+    }
+}
+
+fn provider_host_field(provider: &str) -> &'static str {
+    match provider {
+        "ollama" => "ollama_host",
+        "lmstudio" => "lmstudio_host",
+        "omlx" => "omlx_host",
+        _ => "ai_host",
+    }
+}
+
+fn nonzero_port(port: u16) -> Option<u16> {
+    (port != 0).then_some(port)
+}
+
+fn provider_paired_port(ports: &PairPorts, provider: AiProviderId) -> Option<u16> {
+    match provider {
+        AiProviderId::Ollama => nonzero_port(ports.ollama),
+        AiProviderId::LmStudio => ports.lmstudio.and_then(nonzero_port),
+        AiProviderId::Omlx => ports.omlx.and_then(nonzero_port),
+    }
+}
+
+fn is_adoptable_from_pairing(
+    paired: &PairedConnection,
+    bearer: Option<&str>,
+    config: &AppConfig,
+    keys: &medical_security::key_storage::KeyStorage,
+    provider: AiProviderId,
+    proxy_port: Option<u16>,
+    owned_by_pairing: bool,
+) -> bool {
+    let Some(proxy_port) = proxy_port.and_then(nonzero_port) else {
+        return false;
+    };
+    if owned_by_pairing {
+        return false;
+    }
+    let (host, port) = provider_host_port(config, provider);
+    let is_paired_host =
+        paired.lan.as_deref() == Some(host) || paired.tailscale.as_deref() == Some(host);
+    let untouched_or_paired = ((host.is_empty() || host == "localhost" || is_paired_host)
+        && port == provider.default_port())
+        || (is_paired_host && port == proxy_port);
+    if !untouched_or_paired {
+        return false;
+    }
+    match keys.get_key(provider.api_key_slot()) {
+        Ok(Some(key)) => bearer == Some(key.as_str()),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+fn ownership_flags(
+    paired: &PairedConnection,
+    bearer: Option<&str>,
+    eps: &PairedEndpoints,
+    config: &AppConfig,
+    keys: &medical_security::key_storage::KeyStorage,
+    provider: AiProviderId,
+    proxy_port: Option<u16>,
+) -> (bool, bool) {
+    let owned = eps.for_provider(provider.as_str()).is_some();
+    let adoptable =
+        is_adoptable_from_pairing(paired, bearer, config, keys, provider, proxy_port, owned);
+    (owned, adoptable)
+}
+
+/// Paired Office Server AI/OCR/Translation capabilities for Settings → AI Models.
+///
+/// Strict SC-7 ownership rule: only the pairing's OWN control endpoint is ever
+/// contacted, and ONLY when the active AI provider is owned by the pairing.
+/// A custom Host/Port/key override is never contacted and never receives the
+/// pairing bearer.
+#[tauri::command]
+pub async fn get_remote_ai_capabilities(
+    state: tauri::State<'_, AppState>,
+) -> AppResult<RemoteAiCapabilities> {
+    remote_ai_capabilities(&state).await
+}
+
+/// Testable core of [`get_remote_ai_capabilities`]: takes `&AppState`.
+pub(crate) async fn remote_ai_capabilities(state: &AppState) -> AppResult<RemoteAiCapabilities> {
+    let config = crate::commands::load_app_config(&state.db, "remote AI capabilities").await?;
+    let paired = crate::state::load_paired_connection_offload().await;
+    let bearer = if paired.is_some() {
+        crate::state::load_sharing_bearer_offload().await
+    } else {
+        None
+    };
+    let Some(paired) = paired else {
+        return Ok(RemoteAiCapabilities::default());
+    };
+    let eps = owned_paired_endpoints(&paired, bearer.clone(), &config, &state.keys);
+    // Strict SC-7 rule: if the active AI provider is custom-overridden, make
+    // ZERO network calls and return truthful per-provider ownership flags.
+    if eps.for_provider(&config.ai_provider).is_none() {
+        let providers = AiProviderId::ALL
+            .into_iter()
+            .map(|id| {
+                let proxy_port = provider_paired_port(&paired.ports, id);
+                let (owned_by_pairing, adoptable_from_pairing) = ownership_flags(
+                    &paired,
+                    bearer.as_deref(),
+                    &eps,
+                    &config,
+                    &state.keys,
+                    id,
+                    proxy_port,
+                );
+                RemoteAiProviderStatus {
+                    id: id.as_str().to_string(),
+                    label: id.display_name().to_string(),
+                    proxy_port,
+                    available: false,
+                    active: false,
+                    running: false,
+                    owned_by_pairing,
+                    adoptable_from_pairing,
+                    models: Vec::new(),
+                }
+            })
+            .collect();
+        return Ok(RemoteAiCapabilities {
+            paired: true,
+            active_uses_paired_server: false,
+            uses_paired_server: false,
+            legacy_server: false,
+            server_label: paired.label.clone(),
+            active_provider: String::new(),
+            default_model: String::new(),
+            default_translation_model: None,
+            providers,
+            ocr: empty_ocr_capabilities(),
+        });
+    }
+
+    fetch_remote_ai_capabilities(&paired, bearer.as_deref(), &eps, &config, &state.keys).await
+}
+
+fn build_no_redirect_ai_client() -> AppResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| AppError::ai_provider(format!("Cannot build AI capability client: {e}")))
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn canonical_paired_host(paired: &PairedConnection, resolved_host: &str) -> String {
+    let bare = strip_ipv6_brackets(resolved_host);
+    for candidate in [paired.lan.as_deref(), paired.tailscale.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if strip_ipv6_brackets(candidate) == bare {
+            return candidate.to_string();
+        }
+    }
+    bare.to_string()
+}
+
+fn extract_resolved_host(base_url: &str) -> AppResult<String> {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .ok_or_else(|| AppError::ai_provider("Invalid paired office server address"))
+}
+
+async fn resolve_control_base(
+    paired: &PairedConnection,
+    bearer: Option<&str>,
+    allow_public: bool,
+    err_field: &str,
+) -> AppResult<(String, String)> {
+    let control_ep = RemoteEndpoint {
+        lan: paired.lan.clone(),
+        tailscale: paired.tailscale.clone(),
+        port: paired.ports.pairing,
+        bearer: bearer.map(str::to_string),
+    };
+    medical_core::endpoint_policy::validate_endpoint_pair(
+        control_ep.lan.as_deref(),
+        control_ep.tailscale.as_deref(),
+        allow_public,
+    )
+    .map_err(|e| AppError::invalid_endpoint_for(e, err_field))?;
+
+    let base = control_ep.resolve_base_url().await.map_err(|probe| {
+        let endpoint = probe
+            .host
+            .as_deref()
+            .map(|h| medical_core::types::http_url(h, control_ep.port))
+            .unwrap_or_else(|| format!("port {}", control_ep.port));
+        AppError::EndpointOffline {
+            service: ServiceKind::AiProvider,
+            endpoint,
+            reason: probe.reason,
+            provider_name: "Office server".into(),
+        }
+    })?;
+    let host = extract_resolved_host(&base)?;
+    Ok((base, host))
+}
+
+async fn fetch_remote_ai_capabilities(
+    paired: &PairedConnection,
+    bearer: Option<&str>,
+    eps: &PairedEndpoints,
+    config: &AppConfig,
+    keys: &medical_security::key_storage::KeyStorage,
+) -> AppResult<RemoteAiCapabilities> {
+    let (base, winning_host) = resolve_control_base(
+        paired,
+        bearer,
+        config.allow_public_endpoint,
+        provider_host_field(&config.ai_provider),
+    )
+    .await?;
+    let client = build_no_redirect_ai_client()?;
+    let bearer_clean = bearer.filter(|b| !b.is_empty());
+
+    let mut req = client.get(format!("{base}/v1/ai/capabilities"));
+    if let Some(token) = bearer_clean {
+        req = req.bearer_auth(token);
+    }
+    let response = req.send().await.map_err(|e| AppError::EndpointOffline {
+        service: ServiceKind::AiProvider,
+        endpoint: base.clone(),
+        reason: medical_core::preflight::classify_reqwest_error(&e)
+            .unwrap_or(OfflineReason::ConnectionRefused),
+        provider_name: "Office server".into(),
+    })?;
+
+    match response.status() {
+        reqwest::StatusCode::OK => {
+            let caps: AiCapabilities = response
+                .json()
+                .await
+                .map_err(|_| AppError::ai_provider("Unexpected response from the office server"))?;
+            tracing::debug!(
+                schema_version = caps.schema_version,
+                provider_count = caps.providers.len(),
+                ocr_available = caps.ocr.available,
+                "fetched remote AI capabilities"
+            );
+            let providers = caps
+                .providers
+                .into_iter()
+                .map(|p| {
+                    let (owned_by_pairing, adoptable_from_pairing) = AiProviderId::from_wire(&p.id)
+                        .map(|id| {
+                            ownership_flags(
+                                paired,
+                                bearer_clean,
+                                eps,
+                                config,
+                                keys,
+                                id,
+                                p.proxy_port,
+                            )
+                        })
+                        .unwrap_or((false, false));
+                    RemoteAiProviderStatus {
+                        id: p.id,
+                        label: p.label,
+                        proxy_port: p.proxy_port,
+                        available: p.available,
+                        active: p.active,
+                        running: p.running,
+                        owned_by_pairing,
+                        adoptable_from_pairing,
+                        models: p.models,
+                    }
+                })
+                .collect();
+            Ok(RemoteAiCapabilities {
+                paired: true,
+                active_uses_paired_server: true,
+                uses_paired_server: true,
+                legacy_server: false,
+                server_label: paired.label.clone(),
+                active_provider: caps.active_provider,
+                default_model: caps.default_model,
+                default_translation_model: caps.default_translation_model,
+                providers,
+                ocr: caps.ocr,
+            })
+        }
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+            legacy_ai_capabilities(
+                &client,
+                &base,
+                &winning_host,
+                paired,
+                bearer_clean,
+                eps,
+                config,
+                keys,
+            )
+            .await
+        }
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            Err(AppError::ai_provider(AI_REPAIR_ERROR))
+        }
+        status if status.is_redirection() => Err(AppError::ai_provider(AI_REDIRECT_ERROR)),
+        status => Err(AppError::ai_provider(format!(
+            "The office server could not report its AI providers ({status})."
+        ))),
+    }
+}
+
+enum LegacyProxyProbe {
+    NotAdvertised,
+    Unauthorized,
+    Redirect,
+    Ok(Vec<AiModelCapability>),
+    HttpError,
+    Offline {
+        reason: OfflineReason,
+        endpoint: String,
+    },
+}
+
+fn parse_legacy_models_response(body: &serde_json::Value) -> Vec<AiModelCapability> {
+    body.get("data")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.get("id").and_then(|v| v.as_str())?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let model_type = entry
+                .get("model_type")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if !is_chat_model_type(model_type.as_deref()) {
+                return None;
+            }
+            let name = entry
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let clinical = !is_specialized_model(id);
+            let ocr = is_ocr_model(id)
+                || model_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("vlm"));
+            Some(AiModelCapability {
+                id: id.to_string(),
+                name,
+                model_type,
+                clinical,
+                ocr,
+            })
+        })
+        .collect()
+}
+
+async fn probe_legacy_proxy_models(
+    client: &reqwest::Client,
+    host: &str,
+    port: Option<u16>,
+    bearer: Option<&str>,
+) -> LegacyProxyProbe {
+    let Some(port) = port.and_then(nonzero_port) else {
+        return LegacyProxyProbe::NotAdvertised;
+    };
+    let endpoint = medical_core::types::http_url(host, port);
+    let mut req = client.get(format!("{endpoint}/v1/models"));
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    let response = match req.send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            return LegacyProxyProbe::Offline {
+                reason: medical_core::preflight::classify_reqwest_error(&e)
+                    .unwrap_or(OfflineReason::ConnectionRefused),
+                endpoint,
+            };
+        }
+    };
+    match response.status() {
+        reqwest::StatusCode::OK => match response.json::<serde_json::Value>().await {
+            Ok(json) => LegacyProxyProbe::Ok(parse_legacy_models_response(&json)),
+            Err(_) => LegacyProxyProbe::HttpError,
+        },
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            LegacyProxyProbe::Unauthorized
+        }
+        status if status.is_redirection() => LegacyProxyProbe::Redirect,
+        _ => LegacyProxyProbe::HttpError,
+    }
+}
+
+/// Secure v0.89.x fallback when `GET :11436/v1/ai/capabilities` returns 404/405.
+///
+/// Because Axum answers 404 for unknown routes BEFORE auth on v0.89.x, this
+/// fallback explicitly probes bearer-gated `GET :11436/ports` (falling back to
+/// `paired.ports` on pre-`/ports` 404/405) AND concurrently probes bearer-gated
+/// `GET :<proxy_port>/v1/models` on advertised providers (all `Policy::none()`).
+/// Any 401/403 fails with the re-pair error; any 3xx fails with redirect
+/// refusal; if all probes fail offline (no authenticated 200), returns
+/// `EndpointOffline`.
+#[allow(clippy::too_many_arguments)]
+async fn legacy_ai_capabilities(
+    client: &reqwest::Client,
+    base: &str,
+    winning_host: &str,
+    paired: &PairedConnection,
+    bearer: Option<&str>,
+    eps: &PairedEndpoints,
+    config: &AppConfig,
+    keys: &medical_security::key_storage::KeyStorage,
+) -> AppResult<RemoteAiCapabilities> {
+    let mut ports_req = client.get(format!("{base}/ports"));
+    if let Some(token) = bearer {
+        ports_req = ports_req.bearer_auth(token);
+    }
+    let mut ports_auth_ok = false;
+    let effective_ports: [Option<u16>; 3] = match ports_req.send().await {
+        Ok(resp) => match resp.status() {
+            reqwest::StatusCode::OK => {
+                let parsed: medical_sharing::mdns::ServerPorts =
+                    resp.json().await.map_err(|_| {
+                        AppError::ai_provider("Unexpected response from the office server")
+                    })?;
+                ports_auth_ok = true;
+                [
+                    parsed.ollama.and_then(nonzero_port),
+                    parsed.lmstudio.and_then(nonzero_port),
+                    parsed.omlx.and_then(nonzero_port),
+                ]
+            }
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                return Err(AppError::ai_provider(AI_REPAIR_ERROR));
+            }
+            status if status.is_redirection() => {
+                return Err(AppError::ai_provider(AI_REDIRECT_ERROR));
+            }
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+                // Pre-`/ports` older server: fall back to saved pairing ports.
+                [
+                    nonzero_port(paired.ports.ollama),
+                    paired.ports.lmstudio.and_then(nonzero_port),
+                    paired.ports.omlx.and_then(nonzero_port),
+                ]
+            }
+            status => {
+                return Err(AppError::ai_provider(format!(
+                    "The office server could not report its AI providers ({status})."
+                )));
+            }
+        },
+        Err(e) => {
+            return Err(AppError::EndpointOffline {
+                service: ServiceKind::AiProvider,
+                endpoint: base.to_string(),
+                reason: medical_core::preflight::classify_reqwest_error(&e)
+                    .unwrap_or(OfflineReason::ConnectionRefused),
+                provider_name: "Office server".into(),
+            });
+        }
+    };
+
+    let (ollama_probe, lmstudio_probe, omlx_probe) = tokio::join!(
+        probe_legacy_proxy_models(client, winning_host, effective_ports[0], bearer),
+        probe_legacy_proxy_models(client, winning_host, effective_ports[1], bearer),
+        probe_legacy_proxy_models(client, winning_host, effective_ports[2], bearer),
+    );
+    let probes = [ollama_probe, lmstudio_probe, omlx_probe];
+
+    let mut advertised_count = 0usize;
+    let mut ok_count = 0usize;
+    let mut offline_count = 0usize;
+    let mut first_offline: Option<(OfflineReason, String)> = None;
+
+    for probe in &probes {
+        match probe {
+            LegacyProxyProbe::Unauthorized => {
+                return Err(AppError::ai_provider(AI_REPAIR_ERROR));
+            }
+            LegacyProxyProbe::Redirect => {
+                return Err(AppError::ai_provider(AI_REDIRECT_ERROR));
+            }
+            LegacyProxyProbe::NotAdvertised => {}
+            LegacyProxyProbe::Ok(_) => {
+                advertised_count += 1;
+                ok_count += 1;
+            }
+            LegacyProxyProbe::HttpError => {
+                advertised_count += 1;
+            }
+            LegacyProxyProbe::Offline { reason, endpoint } => {
+                advertised_count += 1;
+                offline_count += 1;
+                if first_offline.is_none() {
+                    first_offline = Some((*reason, endpoint.clone()));
+                }
+            }
+        }
+    }
+
+    if (!ports_auth_ok && ok_count == 0)
+        || (ports_auth_ok && advertised_count > 0 && offline_count == advertised_count)
+    {
+        let (reason, endpoint) =
+            first_offline.unwrap_or((OfflineReason::ConnectionRefused, base.to_string()));
+        return Err(AppError::EndpointOffline {
+            service: ServiceKind::AiProvider,
+            endpoint,
+            reason,
+            provider_name: "Office server".into(),
+        });
+    }
+
+    let providers: Vec<RemoteAiProviderStatus> = AiProviderId::ALL
+        .into_iter()
+        .zip(effective_ports)
+        .zip(probes)
+        .map(|((id, proxy_port), probe)| {
+            let (available, running, models) = match probe {
+                LegacyProxyProbe::Ok(models) => (true, true, models),
+                _ => (false, false, Vec::new()),
+            };
+            let (owned_by_pairing, adoptable_from_pairing) =
+                ownership_flags(paired, bearer, eps, config, keys, id, proxy_port);
+            RemoteAiProviderStatus {
+                id: id.as_str().to_string(),
+                label: id.display_name().to_string(),
+                proxy_port,
+                available,
+                active: false,
+                running,
+                owned_by_pairing,
+                adoptable_from_pairing,
+                models,
+            }
+        })
+        .collect();
+
+    // Synthesize OCR capabilities from discovered models (configured_on_server = false).
+    // Prefer an OCR-tagged model on the client's active provider if available.
+    let find_ocr = |p: &RemoteAiProviderStatus| {
+        if !p.available {
+            return None;
+        }
+        p.models
+            .iter()
+            .find(|m| m.ocr)
+            .map(|m| (p.id.clone(), m.id.clone()))
+    };
+    let ocr_match = providers
+        .iter()
+        .find(|p| p.id == config.ai_provider)
+        .and_then(find_ocr)
+        .or_else(|| providers.iter().find_map(find_ocr));
+
+    let ocr = match ocr_match {
+        Some((provider, default_model)) => OcrCapabilities {
+            available: true,
+            provider: Some(provider),
+            default_model: Some(default_model),
+            configured_on_server: false,
+        },
+        None => empty_ocr_capabilities(),
+    };
+
+    tracing::debug!(
+        provider_count = providers.len(),
+        available_count = ok_count,
+        ocr_available = ocr.available,
+        "synthesized legacy remote AI capabilities"
+    );
+
+    Ok(RemoteAiCapabilities {
+        paired: true,
+        active_uses_paired_server: true,
+        uses_paired_server: true,
+        legacy_server: true,
+        server_label: paired.label.clone(),
+        active_provider: String::new(),
+        default_model: String::new(),
+        default_translation_model: None,
+        providers,
+        ocr,
+    })
+}
+
+/// Tri-state IPC argument for optional nullable string fields (e.g. `ocrModel`):
+/// - JSON key absent => [`Self::Keep`] (leave persisted value unchanged)
+/// - JSON key present with `null` => [`Self::Clear`] (clear persisted value to `None`)
+/// - JSON key present with string => [`Self::Set`]
+///
+/// Plain `Option<Option<String>>` cannot distinguish absent vs `null` through
+/// Tauri's `CommandItem::deserialize_option`, because `serde_json::Value::Null`
+/// visits `None` at the outer `Option` rather than `Some(None)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionalStringPatch {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+impl OptionalStringPatch {
+    pub(crate) fn from_json_field(
+        body: &tauri::ipc::InvokeBody,
+        command_name: &'static str,
+        key: &'static str,
+    ) -> Result<Self, serde_json::Error> {
+        use serde::de::Error;
+        match body {
+            tauri::ipc::InvokeBody::Raw(_) => Err(serde_json::Error::custom(format!(
+                "command {command_name} expected a value for key {key} but the IPC call used a bytes payload"
+            ))),
+            tauri::ipc::InvokeBody::Json(v) => match v.get(key) {
+                None => Ok(Self::Keep),
+                Some(serde_json::Value::Null) => Ok(Self::Clear),
+                Some(serde_json::Value::String(s)) => Ok(Self::Set(s.clone())),
+                Some(_) => Err(serde_json::Error::custom(format!(
+                    "command {command_name} expected a string or null for key {key}"
+                ))),
+            },
+        }
+    }
+
+    pub(crate) fn into_option(self) -> Option<Option<String>> {
+        match self {
+            Self::Keep => None,
+            Self::Clear => Some(None),
+            Self::Set(s) => Some(Some(s)),
+        }
+    }
+}
+
+impl<'de, R: tauri::Runtime> tauri::ipc::CommandArg<'de, R> for OptionalStringPatch {
+    fn from_command(
+        command: tauri::ipc::CommandItem<'de, R>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        Self::from_json_field(command.message.payload(), command.name, command.key)
+            .map_err(|e| tauri::ipc::InvokeError::from(e.to_string()))
+    }
+}
+
+/// Atomically adopt a provider served by the paired office server (e.g. a
+/// late-arriving oMLX or LM Studio proxy) without transiently dropping pairing
+/// ownership.
+///
+/// Refreshes `PairedConnection.ports` if needed, verifies the provider is
+/// served by the paired server, updates `AppConfig` host/port/provider/model +
+/// `{provider}_api_key`, bumps `ai_generation`, rebuilds live AI providers, and
+/// returns the updated `AppConfig`.
+#[tauri::command]
+pub async fn use_paired_ai_provider(
+    state: tauri::State<'_, AppState>,
+    provider: AiProviderId,
+    model: Option<String>,
+    ocr_model: OptionalStringPatch,
+) -> AppResult<AppConfig> {
+    use_paired_ai_provider_inner(&state, provider, model, ocr_model.into_option()).await
+}
+
+/// Testable core of [`use_paired_ai_provider`]: takes `&AppState`.
+pub(crate) async fn use_paired_ai_provider_inner(
+    state: &AppState,
+    provider: AiProviderId,
+    model: Option<String>,
+    ocr_model: Option<Option<String>>,
+) -> AppResult<AppConfig> {
+    // Phase 1: snapshot pairing identity under the settings lock (no network I/O).
+    let (original, token, config) = {
+        let _snapshot = medical_stt_providers::models::cohere_settings_lock().await;
+        if state.sharing.read().await.is_some() {
+            return Err(AppError::Config(
+                "Cannot adopt a paired office server while Office Sharing is running on this machine."
+                    .into(),
+            ));
+        }
+        let original = crate::state::load_paired_connection_offload()
+            .await
+            .ok_or_else(|| {
+                AppError::Config("This machine is not paired with an office server.".into())
+            })?;
+        let token = crate::state::load_sharing_bearer_offload()
+            .await
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| AppError::ai_provider(AI_REPAIR_ERROR))?;
+        let config = crate::commands::load_app_config(&state.db, "use paired AI provider").await?;
+        (original, token, config)
+    };
+
+    // Phase 2: resolve reachable host + verify/refresh live ports over the
+    // network WITHOUT holding `cohere_settings_lock`.
+    let (base, winning_host) = resolve_control_base(
+        &original,
+        Some(&token),
+        config.allow_public_endpoint,
+        provider_host_field(provider.as_str()),
+    )
+    .await?;
+    let client = build_no_redirect_ai_client()?;
+    let ports_resp = client
+        .get(format!("{base}/ports"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| AppError::EndpointOffline {
+            service: ServiceKind::AiProvider,
+            endpoint: base.clone(),
+            reason: medical_core::preflight::classify_reqwest_error(&e)
+                .unwrap_or(OfflineReason::ConnectionRefused),
+            provider_name: "Office server".into(),
+        })?;
+
+    let mut next_ports = original.ports.clone();
+    let live_proxy_port: Option<u16> = match ports_resp.status() {
+        reqwest::StatusCode::OK => {
+            let live: medical_sharing::mdns::ServerPorts = ports_resp
+                .json()
+                .await
+                .map_err(|_| AppError::ai_provider("Unexpected response from the office server"))?;
+            if let Some(p) = live.ollama.and_then(nonzero_port) {
+                next_ports.ollama = p;
+            }
+            if let Some(p) = live.whisper.and_then(nonzero_port) {
+                next_ports.whisper = p;
+            }
+            if let Some(p) = live.pairing.and_then(nonzero_port) {
+                next_ports.pairing = p;
+            }
+            next_ports.lmstudio = live.lmstudio.and_then(nonzero_port).or(next_ports.lmstudio);
+            next_ports.omlx = live.omlx.and_then(nonzero_port).or(next_ports.omlx);
+            next_ports.vocab = live.vocab.and_then(nonzero_port).or(next_ports.vocab);
+            match provider {
+                AiProviderId::Ollama => live.ollama.and_then(nonzero_port),
+                AiProviderId::LmStudio => live.lmstudio.and_then(nonzero_port),
+                AiProviderId::Omlx => live.omlx.and_then(nonzero_port),
+            }
+        }
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            return Err(AppError::ai_provider(AI_REPAIR_ERROR));
+        }
+        status if status.is_redirection() => {
+            return Err(AppError::ai_provider(AI_REDIRECT_ERROR));
+        }
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+            // Pre-`/ports` older server: fall back to the ports persisted at pairing time.
+            provider_paired_port(&original.ports, provider)
+        }
+        status => {
+            return Err(AppError::ai_provider(format!(
+                "The office server could not report its AI providers ({status})."
+            )));
+        }
+    };
+
+    let proxy_port = live_proxy_port.ok_or_else(|| {
+        AppError::Config(format!(
+            "The paired office server does not currently serve {}.",
+            provider.display_name()
+        ))
+    })?;
+
+    // Phase 3: atomically verify pairing unchanged, persist AppConfig +
+    // keychain + PairedConnection.ports, bump `ai_generation`, and rebuild
+    // live AI providers under `cohere_settings_lock`.
+    let mutation = std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+    if state.sharing.read().await.is_some() {
+        return Err(AppError::Config(
+            "Cannot adopt a paired office server while Office Sharing is running on this machine."
+                .into(),
+        ));
+    }
+    let current_paired = crate::state::load_paired_connection_offload().await;
+    let current_token = crate::state::load_sharing_bearer_offload().await;
+    if current_paired.as_ref() != Some(&original)
+        || current_token.as_deref() != Some(token.as_str())
+    {
+        return Err(AppError::Config(
+            "Office server pairing changed while switching providers — please try again.".into(),
+        ));
+    }
+
+    let mut next_paired = original.clone();
+    next_paired.ports = next_ports;
+    match provider {
+        AiProviderId::Ollama => next_paired.ports.ollama = proxy_port,
+        AiProviderId::LmStudio => next_paired.ports.lmstudio = Some(proxy_port),
+        AiProviderId::Omlx => next_paired.ports.omlx = Some(proxy_port),
+    }
+
+    let db = state.db.clone();
+    let keys = state.keys.clone();
+    let ai_generation = state.ai_generation.clone();
+    let worker_mutation = std::sync::Arc::clone(&mutation);
+    let worker_next = next_paired.clone();
+    let worker_original = original.clone();
+    let worker_token = token.clone();
+    let worker_host = canonical_paired_host(&original, &winning_host);
+
+    let (updated_cfg, ai_handles) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let _mutation = worker_mutation;
+        let conn = db.conn()?;
+        let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)?;
+        cfg.migrate();
+        medical_core::endpoint_policy::validate_local_endpoint(
+            &worker_host,
+            cfg.allow_public_endpoint,
+        )
+        .map_err(|e| AppError::invalid_endpoint_for(e, provider_host_field(provider.as_str())))?;
+        medical_core::endpoint_policy::validate_endpoint_pair(
+            worker_next.lan.as_deref(),
+            worker_next.tailscale.as_deref(),
+            cfg.allow_public_endpoint,
+        )
+        .map_err(|e| AppError::invalid_endpoint_for(e, provider_host_field(provider.as_str())))?;
+
+        let prior_cfg = cfg.clone();
+        let slot = provider.api_key_slot();
+        let prior_key = keys
+            .get_key(slot)
+            .map_err(|e| AppError::security_with_source(e.to_string(), e))?;
+
+        cfg.ai_provider = provider.as_str().to_string();
+        set_provider_host_port(&mut cfg, provider, worker_host, proxy_port);
+        if let Some(m) = model {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                cfg.ai_model = trimmed.to_string();
+            }
+        }
+        if let Some(ocr_opt) = ocr_model {
+            cfg.ocr_model = ocr_opt.and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            });
+        }
+
+        // Fence stale AI rebuilds before writing external state.
+        ai_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        let key_changed = prior_key.as_deref() != Some(worker_token.as_str());
+        if key_changed {
+            keys.store_key(slot, &worker_token)
+                .map_err(|e| AppError::security_with_source(e.to_string(), e))?;
+        }
+        let restore_key = || {
+            if key_changed {
+                match &prior_key {
+                    Some(prev) => {
+                        let _ = keys.store_key(slot, prev);
+                    }
+                    None => {
+                        let _ = keys.remove_key(slot);
+                    }
+                }
+            }
+        };
+
+        if let Err(e) = medical_db::settings::SettingsRepo::save_config(&conn, &cfg) {
+            restore_key();
+            return Err(e.into());
+        }
+        if worker_next != worker_original
+            && let Err(e) = pairing::persist_connection_metadata(&worker_next)
+        {
+            let _ = medical_db::settings::SettingsRepo::save_config(&conn, &prior_cfg);
+            restore_key();
+            return Err(e);
+        }
+
+        let eps = owned_paired_endpoints(&worker_next, Some(worker_token), &cfg, &keys);
+        let mut ai_handles =
+            crate::state::init_ai_providers(&cfg, Some(&keys), eps.ollama, eps.lmstudio, eps.omlx);
+        ai_handles.registry.set_active(&cfg.ai_provider);
+        Ok((cfg, ai_handles))
+    })
+    .await
+    .map_err(crate::commands::join_err)??;
+
+    crate::commands::providers::publish_ai_locked(state, ai_handles, &mutation).await;
+
+    tracing::info!(
+        provider = provider.as_str(),
+        proxy_port,
+        "adopted paired office server AI provider"
+    );
+    Ok(updated_cfg)
 }
 
 /// Test seam: a paired client whose remote STT is still the office server's
@@ -944,5 +1953,654 @@ mod tests {
         if let Some(bytes) = saved {
             std::fs::write(&path, bytes).ok();
         }
+    }
+}
+
+#[cfg(test)]
+mod remote_ai_capabilities_tests {
+    use super::*;
+    use crate::commands::generation::test_helpers::build_test_state_with_recording;
+    use crate::testutil::StringSecretMockGuard;
+    use medical_core::types::settings::{AiProviderId, AppConfig};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const BEARER: &str = TEST_BEARER;
+
+    fn closed_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        port
+    }
+
+    fn ai_capabilities_doc(ollama_port: u16, omlx_port: u16) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "active_provider": "omlx",
+            "default_model": "Qwen3-32B",
+            "default_translation_model": "Qwen3-4B",
+            "providers": [
+                {
+                    "id": "ollama",
+                    "label": "Ollama",
+                    "proxy_port": ollama_port,
+                    "available": true,
+                    "active": false,
+                    "running": true,
+                    "models": [
+                        {"id": "llama3:8b", "name": "llama3:8b", "clinical": true, "ocr": false}
+                    ]
+                },
+                {
+                    "id": "lmstudio",
+                    "label": "LM Studio",
+                    "available": false,
+                    "active": false,
+                    "running": false,
+                    "models": []
+                },
+                {
+                    "id": "omlx",
+                    "label": "oMLX",
+                    "proxy_port": omlx_port,
+                    "available": true,
+                    "active": true,
+                    "running": true,
+                    "models": [
+                        {"id": "Qwen3-32B", "name": "Qwen3-32B", "model_type": "llm", "clinical": true, "ocr": false},
+                        {"id": "GLM-OCR-bf16", "name": "GLM-OCR-bf16", "model_type": "vlm", "clinical": false, "ocr": true}
+                    ]
+                }
+            ],
+            "ocr": {
+                "available": true,
+                "provider": "omlx",
+                "default_model": "GLM-OCR-bf16",
+                "configured_on_server": true
+            }
+        })
+    }
+
+    async fn paired_ai_state(
+        lan: &str,
+        tailscale: Option<&str>,
+        ports: PairPorts,
+        config: AppConfig,
+        store_slots: &[&str],
+    ) -> (AppState, StringSecretMockGuard) {
+        let strings = StringSecretMockGuard::with_secrets(std::collections::HashMap::from([(
+            medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.into(),
+            BEARER.into(),
+        )]));
+        let (state, _) = build_test_state_with_recording(config, "synthetic").await;
+        pairing::persist_connection_metadata(&PairedConnection {
+            lan: Some(lan.into()),
+            tailscale: tailscale.map(str::to_string),
+            ports,
+            label: "Clinic Mac".into(),
+        })
+        .expect("persist pairing");
+        for slot in store_slots {
+            state.keys.store_key(slot, BEARER).expect("store bearer");
+        }
+        (state, strings)
+    }
+
+    #[tokio::test]
+    async fn paired_ai_capabilities_fetched_with_bearer_and_ownership_flags() {
+        let _serial = test_app_data_guard().await;
+        let control = MockServer::start().await;
+        let pairing_port = control.address().port();
+        Mock::given(method("GET"))
+            .and(path("/v1/ai/capabilities"))
+            .and(header("authorization", format!("Bearer {BEARER}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(ai_capabilities_doc(11435, 8001)),
+            )
+            .expect(1)
+            .mount(&control)
+            .await;
+
+        // Client paired to Ollama; oMLX booted later (still at untouched default
+        // localhost:8000 -> adoptable_from_pairing = true); LM Studio customized
+        // to another machine -> adoptable_from_pairing = false.
+        let config = AppConfig {
+            ai_provider: "ollama".into(),
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: 11435,
+            lmstudio_host: "192.168.1.99".into(),
+            lmstudio_port: 1234,
+            omlx_host: "localhost".into(),
+            omlx_port: 8000,
+            ..Default::default()
+        };
+        let ports = PairPorts {
+            ollama: 11435,
+            whisper: 8081,
+            pairing: pairing_port,
+            lmstudio: None,
+            omlx: None,
+            vocab: None,
+        };
+        let (state, _strings) =
+            paired_ai_state("127.0.0.1", None, ports, config, &["ollama_api_key"]).await;
+
+        let caps = remote_ai_capabilities(&state).await.expect("capabilities");
+        assert!(caps.paired);
+        assert!(caps.active_uses_paired_server);
+        assert!(caps.uses_paired_server);
+        assert!(!caps.legacy_server);
+        assert_eq!(caps.server_label, "Clinic Mac");
+        assert_eq!(caps.active_provider, "omlx");
+        assert_eq!(caps.default_model, "Qwen3-32B");
+        assert_eq!(caps.default_translation_model.as_deref(), Some("Qwen3-4B"));
+        assert!(caps.ocr.available);
+        assert_eq!(caps.ocr.provider.as_deref(), Some("omlx"));
+        assert_eq!(caps.ocr.default_model.as_deref(), Some("GLM-OCR-bf16"));
+        assert!(caps.ocr.configured_on_server);
+
+        let ollama = caps.providers.iter().find(|p| p.id == "ollama").unwrap();
+        assert!(ollama.owned_by_pairing);
+        assert!(!ollama.adoptable_from_pairing);
+
+        let omlx = caps.providers.iter().find(|p| p.id == "omlx").unwrap();
+        assert!(!omlx.owned_by_pairing);
+        assert!(
+            omlx.adoptable_from_pairing,
+            "late-arriving oMLX with untouched local default must be adoptable"
+        );
+
+        let lm = caps.providers.iter().find(|p| p.id == "lmstudio").unwrap();
+        assert!(!lm.owned_by_pairing);
+        assert!(!lm.adoptable_from_pairing);
+
+        control.verify().await;
+        test_unpair();
+    }
+
+    /// Strict SC-7: when active provider is custom-overridden (or unpaired),
+    /// ZERO network calls are made and the pairing bearer is never sent.
+    #[tokio::test]
+    async fn ai_capabilities_custom_override_makes_zero_network_calls_sc7() {
+        let _serial = test_app_data_guard().await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let config = AppConfig {
+            ai_provider: "lmstudio".into(),
+            // Ollama is still owned by pairing, but active LM Studio is custom host!
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: 11435,
+            lmstudio_host: "localhost".into(),
+            lmstudio_port: 1234,
+            ..Default::default()
+        };
+        let ports = PairPorts {
+            ollama: 11435,
+            whisper: 8081,
+            pairing: server.address().port(),
+            lmstudio: Some(1235),
+            omlx: None,
+            vocab: None,
+        };
+        let (state, _strings) =
+            paired_ai_state("127.0.0.1", None, ports, config, &["ollama_api_key"]).await;
+
+        let caps = remote_ai_capabilities(&state).await.expect("sc7 zero net");
+        assert!(caps.paired);
+        assert!(!caps.active_uses_paired_server);
+        assert!(!caps.uses_paired_server);
+        assert!(!caps.legacy_server);
+        assert_eq!(caps.server_label, "Clinic Mac");
+        let ollama = caps.providers.iter().find(|p| p.id == "ollama").unwrap();
+        assert!(ollama.owned_by_pairing);
+        let lm = caps.providers.iter().find(|p| p.id == "lmstudio").unwrap();
+        assert!(!lm.owned_by_pairing);
+        assert!(lm.adoptable_from_pairing);
+        server.verify().await;
+
+        // Unpaired: returns default with zero network calls.
+        test_unpair();
+        let unpaired = remote_ai_capabilities(&state).await.expect("unpaired");
+        assert_eq!(unpaired, RemoteAiCapabilities::default());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn ai_capabilities_lan_unreachable_falls_back_to_tailscale() {
+        let _serial = test_app_data_guard().await;
+        let tailscale_srv = MockServer::start().await;
+        let port = tailscale_srv.address().port();
+        Mock::given(method("GET"))
+            .and(path("/v1/ai/capabilities"))
+            .and(header("authorization", format!("Bearer {BEARER}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(ai_capabilities_doc(11435, 8001)),
+            )
+            .expect(1)
+            .mount(&tailscale_srv)
+            .await;
+
+        let config = AppConfig {
+            ai_provider: "ollama".into(),
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: 11435,
+            ..Default::default()
+        };
+        let ports = PairPorts {
+            ollama: 11435,
+            whisper: 8081,
+            pairing: port,
+            lmstudio: None,
+            omlx: None,
+            vocab: None,
+        };
+        // Dead LAN IP 127.0.0.2 -> falls back to Tailscale 127.0.0.1
+        let (state, _strings) =
+            paired_ai_state("127.0.0.2", Some("127.0.0.1"), ports, config, &[]).await;
+
+        let caps = remote_ai_capabilities(&state).await.expect("tailscale ok");
+        assert!(caps.uses_paired_server);
+        assert_eq!(caps.active_provider, "omlx");
+        tailscale_srv.verify().await;
+        test_unpair();
+    }
+
+    #[tokio::test]
+    async fn ai_capabilities_refuses_redirects_and_surfaces_401_repair() {
+        let _serial = test_app_data_guard().await;
+        let elsewhere = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+        let control = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/ai/capabilities"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "Location",
+                format!("{}/v1/ai/capabilities", elsewhere.uri()),
+            ))
+            .mount(&control)
+            .await;
+
+        let config = AppConfig {
+            ai_provider: "ollama".into(),
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: 11435,
+            ..Default::default()
+        };
+        let ports = PairPorts {
+            ollama: 11435,
+            whisper: 8081,
+            pairing: control.address().port(),
+            lmstudio: None,
+            omlx: None,
+            vocab: None,
+        };
+        let (state, _strings) =
+            paired_ai_state("127.0.0.1", None, ports, config.clone(), &[]).await;
+        let err = remote_ai_capabilities(&state).await.unwrap_err();
+        assert!(err.to_string().contains("redirect"), "{err}");
+        elsewhere.verify().await;
+        test_unpair();
+
+        let auth_fail = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/ai/capabilities"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&auth_fail)
+            .await;
+        let ports_401 = PairPorts {
+            ollama: 11435,
+            whisper: 8081,
+            pairing: auth_fail.address().port(),
+            lmstudio: None,
+            omlx: None,
+            vocab: None,
+        };
+        let (state, _strings) = paired_ai_state("127.0.0.1", None, ports_401, config, &[]).await;
+        let err = remote_ai_capabilities(&state).await.unwrap_err();
+        assert!(err.to_string().contains("re-pair"), "{err}");
+        test_unpair();
+    }
+
+    #[tokio::test]
+    async fn ai_capabilities_legacy_v089_404_fallback_probes_ports_and_proxies() {
+        let _serial = test_app_data_guard().await;
+        let control = MockServer::start().await;
+        let omlx_proxy = MockServer::start().await;
+        let omlx_port = omlx_proxy.address().port();
+
+        // /v1/ai/capabilities is 404 (not mounted), /ports returns 200 with bearer.
+        Mock::given(method("GET"))
+            .and(path("/ports"))
+            .and(header("authorization", format!("Bearer {BEARER}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ollama": null,
+                "whisper": 8081,
+                "pairing": control.address().port(),
+                "lmstudio": null,
+                "omlx": omlx_port
+            })))
+            .expect(1)
+            .mount(&control)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", format!("Bearer {BEARER}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    {"id": "Qwen3-32B", "model_type": "llm"},
+                    {"id": "GLM-OCR-bf16", "model_type": "vlm"},
+                    {"id": "bge-large", "model_type": "embedding"}
+                ]
+            })))
+            .expect(1)
+            .mount(&omlx_proxy)
+            .await;
+
+        let config = AppConfig {
+            ai_provider: "omlx".into(),
+            omlx_host: "127.0.0.1".into(),
+            omlx_port,
+            ..Default::default()
+        };
+        let ports = PairPorts {
+            ollama: 11435,
+            whisper: 8081,
+            pairing: control.address().port(),
+            lmstudio: None,
+            omlx: Some(omlx_port),
+            vocab: None,
+        };
+        let (state, _strings) =
+            paired_ai_state("127.0.0.1", None, ports, config, &["omlx_api_key"]).await;
+
+        let caps = remote_ai_capabilities(&state).await.expect("legacy ok");
+        assert!(caps.paired);
+        assert!(caps.uses_paired_server);
+        assert!(caps.legacy_server);
+        assert_eq!(caps.active_provider, "");
+        assert_eq!(caps.default_model, "");
+        assert!(!caps.ocr.configured_on_server);
+        assert!(caps.ocr.available);
+        assert_eq!(caps.ocr.provider.as_deref(), Some("omlx"));
+        assert_eq!(caps.ocr.default_model.as_deref(), Some("GLM-OCR-bf16"));
+
+        let omlx = caps.providers.iter().find(|p| p.id == "omlx").unwrap();
+        assert!(omlx.available && omlx.running);
+        // Embedding model must be filtered out; clinical and ocr flags set truthfully.
+        assert_eq!(omlx.models.len(), 2);
+        assert!(
+            omlx.models
+                .iter()
+                .any(|m| m.id == "Qwen3-32B" && m.clinical && !m.ocr)
+        );
+        assert!(
+            omlx.models
+                .iter()
+                .any(|m| m.id == "GLM-OCR-bf16" && !m.clinical && m.ocr)
+        );
+
+        control.verify().await;
+        omlx_proxy.verify().await;
+        test_unpair();
+    }
+
+    #[tokio::test]
+    async fn ai_capabilities_legacy_v089_401_3xx_and_offline_fail_closed() {
+        let _serial = test_app_data_guard().await;
+
+        // 1. /v1/ai/capabilities -> 404, /ports -> 401 => re-pair error.
+        let control_401 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ports"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&control_401)
+            .await;
+        let cfg_base = AppConfig {
+            ai_provider: "ollama".into(),
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: 11435,
+            ..Default::default()
+        };
+        let ports_401 = PairPorts {
+            ollama: 11435,
+            whisper: 8081,
+            pairing: control_401.address().port(),
+            lmstudio: None,
+            omlx: None,
+            vocab: None,
+        };
+        let (state, _s) =
+            paired_ai_state("127.0.0.1", None, ports_401, cfg_base.clone(), &[]).await;
+        let err = remote_ai_capabilities(&state).await.unwrap_err();
+        assert!(err.to_string().contains("re-pair"), "{err}");
+        test_unpair();
+
+        // 2. Pre-/ports server (/ports -> 404) + proxy returns 302 => redirect refusal.
+        let control_404 = MockServer::start().await;
+        let proxy_302 = MockServer::start().await;
+        let elsewhere = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/v1/models", elsewhere.uri())),
+            )
+            .mount(&proxy_302)
+            .await;
+        let cfg_302 = AppConfig {
+            ai_provider: "ollama".into(),
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: proxy_302.address().port(),
+            ..Default::default()
+        };
+        let ports_302 = PairPorts {
+            ollama: proxy_302.address().port(),
+            whisper: 8081,
+            pairing: control_404.address().port(),
+            lmstudio: None,
+            omlx: None,
+            vocab: None,
+        };
+        let (state, _s) = paired_ai_state("127.0.0.1", None, ports_302, cfg_302, &[]).await;
+        let err = remote_ai_capabilities(&state).await.unwrap_err();
+        assert!(err.to_string().contains("redirect"), "{err}");
+        elsewhere.verify().await;
+        test_unpair();
+
+        // 3. Pre-/ports server (/ports -> 404) + all proxies closed => EndpointOffline (never connected!).
+        let dead = closed_port();
+        let cfg_offline = AppConfig {
+            ai_provider: "ollama".into(),
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: dead,
+            ..Default::default()
+        };
+        let ports_offline = PairPorts {
+            ollama: dead,
+            whisper: 8081,
+            pairing: control_404.address().port(),
+            lmstudio: None,
+            omlx: None,
+            vocab: None,
+        };
+        let (state, _s) = paired_ai_state("127.0.0.1", None, ports_offline, cfg_offline, &[]).await;
+        let err = remote_ai_capabilities(&state).await.unwrap_err();
+        assert!(
+            matches!(err, AppError::EndpointOffline { .. }),
+            "all legacy probes offline must fail closed with EndpointOffline: {err:?}"
+        );
+        test_unpair();
+    }
+
+    #[tokio::test]
+    async fn use_paired_ai_provider_atomically_adopts_late_arriving_provider() {
+        let _serial = test_app_data_guard().await;
+        let control = MockServer::start().await;
+        let omlx_proxy = MockServer::start().await;
+        let omlx_port = omlx_proxy.address().port();
+
+        Mock::given(method("GET"))
+            .and(path("/ports"))
+            .and(header("authorization", format!("Bearer {BEARER}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ollama": 11435,
+                "whisper": 8081,
+                "pairing": control.address().port(),
+                "lmstudio": null,
+                "omlx": omlx_port
+            })))
+            .mount(&control)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", format!("Bearer {BEARER}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "Qwen3-32B"}]
+            })))
+            .expect(1)
+            .mount(&omlx_proxy)
+            .await;
+
+        let config = AppConfig {
+            ai_provider: "ollama".into(),
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: 11435,
+            omlx_host: "localhost".into(),
+            omlx_port: 8000,
+            ..Default::default()
+        };
+        let ports = PairPorts {
+            ollama: 11435,
+            whisper: 8081,
+            pairing: control.address().port(),
+            lmstudio: None,
+            omlx: None, // oMLX was NOT present at initial pairing
+            vocab: None,
+        };
+        let (state, _strings) =
+            paired_ai_state("127.0.0.1", None, ports, config, &["ollama_api_key"]).await;
+        let gen_before = state
+            .ai_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        // Unserved provider is rejected cleanly without mutating config.
+        let err = use_paired_ai_provider_inner(&state, AiProviderId::LmStudio, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("LM Studio"), "{err}");
+
+        // Adopt late-arriving oMLX atomically with model + ocr_model.
+        let updated = use_paired_ai_provider_inner(
+            &state,
+            AiProviderId::Omlx,
+            Some("Qwen3-32B".into()),
+            Some(Some("GLM-OCR-bf16".into())),
+        )
+        .await
+        .expect("adopt omlx");
+
+        assert_eq!(updated.ai_provider, "omlx");
+        assert_eq!(updated.omlx_host, "127.0.0.1");
+        assert_eq!(updated.omlx_port, omlx_port);
+        assert_eq!(updated.ai_model, "Qwen3-32B");
+        assert_eq!(updated.ocr_model.as_deref(), Some("GLM-OCR-bf16"));
+        assert_eq!(
+            state.keys.get_key("omlx_api_key").unwrap().as_deref(),
+            Some(BEARER)
+        );
+        assert!(
+            state
+                .ai_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > gen_before,
+            "ai_generation must bump on adoption"
+        );
+        // Persisted PairedConnection.ports now includes omlx.
+        let persisted = crate::state::load_paired_connection().unwrap();
+        assert_eq!(persisted.ports.omlx, Some(omlx_port));
+
+        // Live active AI provider immediately routes through the paired oMLX proxy with bearer!
+        let dispatch = crate::commands::providers::capture_active_ai_dispatch(&state)
+            .await
+            .expect("active dispatch");
+        assert_eq!(dispatch.provider.name(), "omlx");
+        let bound = dispatch.bound.expect("bound omlx provider");
+        assert_eq!(bound.bearer(), Some(BEARER));
+        let models = dispatch.provider.available_models().await.unwrap();
+        assert_eq!(models[0].id, "Qwen3-32B");
+        omlx_proxy.verify().await;
+
+        // Clearing ocr_model via Some(None) persists None cleanly.
+        let cleared = use_paired_ai_provider_inner(&state, AiProviderId::Omlx, None, Some(None))
+            .await
+            .expect("clear ocr_model");
+        assert_eq!(cleared.ocr_model, None);
+        assert_eq!(cleared.ai_model, "Qwen3-32B");
+
+        test_unpair();
+    }
+
+    #[test]
+    fn optional_string_patch_distinguishes_absent_null_and_string() {
+        let absent = tauri::ipc::InvokeBody::Json(serde_json::json!({
+            "provider": "ollama",
+            "model": "qwen3:8b"
+        }));
+        assert_eq!(
+            OptionalStringPatch::from_json_field(&absent, "use_paired_ai_provider", "ocrModel")
+                .unwrap()
+                .into_option(),
+            None
+        );
+
+        let clear = tauri::ipc::InvokeBody::Json(serde_json::json!({
+            "provider": "ollama",
+            "model": null,
+            "ocrModel": null
+        }));
+        assert_eq!(
+            OptionalStringPatch::from_json_field(&clear, "use_paired_ai_provider", "ocrModel")
+                .unwrap()
+                .into_option(),
+            Some(None)
+        );
+
+        let set = tauri::ipc::InvokeBody::Json(serde_json::json!({
+            "provider": "omlx",
+            "model": "Qwen3-32B",
+            "ocrModel": "GLM-OCR-bf16"
+        }));
+        assert_eq!(
+            OptionalStringPatch::from_json_field(&set, "use_paired_ai_provider", "ocrModel")
+                .unwrap()
+                .into_option(),
+            Some(Some("GLM-OCR-bf16".into()))
+        );
+
+        let invalid = tauri::ipc::InvokeBody::Json(serde_json::json!({
+            "provider": "omlx",
+            "ocrModel": 42
+        }));
+        assert!(
+            OptionalStringPatch::from_json_field(&invalid, "use_paired_ai_provider", "ocrModel")
+                .is_err()
+        );
     }
 }

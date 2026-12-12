@@ -2,6 +2,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { onMount, onDestroy } from 'svelte';
   import { settings } from '../../../stores/settings.svelte';
+  import { remoteAi } from '../../../stores/remoteAi.svelte';
   import { confirmDialog } from '../../../stores/confirm.svelte';
   import { formatError } from '../../../types/errors';
   import { usePairing, friendlyName, type PairedConnection } from '../../../composables/usePairing.svelte';
@@ -35,6 +36,7 @@
     try {
       await invoke('unpair');
       await settings.load();
+      remoteAi.reset();
       pairedConn = null;
       // Repopulate the discovery list so the connect form is immediately useful.
       pairing.rescan();

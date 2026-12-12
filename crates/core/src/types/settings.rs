@@ -80,6 +80,77 @@ fn default_cohere_model() -> String {
     "cohere-transcribe-2.0".into()
 }
 
+/// Supported local AI inference providers (closed enum).
+///
+/// Strongly typed counterpart to [`SUPPORTED_AI_PROVIDERS`]. Canonical order
+/// in [`AiProviderId::ALL`] is `ollama`, `lmstudio`, `omlx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiProviderId {
+    Ollama,
+    LmStudio,
+    Omlx,
+}
+
+impl AiProviderId {
+    /// All supported AI providers in canonical wire/display order.
+    pub const ALL: [AiProviderId; 3] = [Self::Ollama, Self::LmStudio, Self::Omlx];
+
+    /// Parse a wire identifier as a closed enum. Anything else — unknown
+    /// names, uppercase, or surrounding whitespace — returns `None`, never a
+    /// guess.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "ollama" => Some(Self::Ollama),
+            "lmstudio" => Some(Self::LmStudio),
+            "omlx" => Some(Self::Omlx),
+            _ => None,
+        }
+    }
+
+    /// Canonical wire identifier (`"ollama"`, `"lmstudio"`, `"omlx"`).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::LmStudio => "lmstudio",
+            Self::Omlx => "omlx",
+        }
+    }
+
+    /// Human-readable display label (`"Ollama"`, `"LM Studio"`, `"oMLX"`).
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama",
+            Self::LmStudio => "LM Studio",
+            Self::Omlx => "oMLX",
+        }
+    }
+
+    /// Default local TCP port for this provider's server.
+    pub const fn default_port(&self) -> u16 {
+        match self {
+            Self::Ollama => 11434,
+            Self::LmStudio => 1234,
+            Self::Omlx => 8000,
+        }
+    }
+
+    /// Key-storage slot name holding this provider's optional API / bearer key.
+    pub const fn api_key_slot(&self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama_api_key",
+            Self::LmStudio => "lmstudio_api_key",
+            Self::Omlx => "omlx_api_key",
+        }
+    }
+}
+
+impl std::fmt::Display for AiProviderId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// AI providers supported at runtime.
 ///
 /// Used by [`AppConfig::migrate`] to reject stale values left over from
@@ -1480,5 +1551,72 @@ mod remote_stt_engine_tests {
             assert!(!cohere_supports_language(unsupported), "{unsupported:?}");
         }
         assert_eq!(COHERE_LANGUAGE_CODES.len(), 14);
+    }
+
+    #[test]
+    fn ai_provider_id_wire_and_metadata_are_closed_and_consistent() {
+        assert_eq!(
+            AiProviderId::ALL,
+            [
+                AiProviderId::Ollama,
+                AiProviderId::LmStudio,
+                AiProviderId::Omlx,
+            ]
+        );
+        for (id, wire, display, port, slot) in [
+            (
+                AiProviderId::Ollama,
+                "ollama",
+                "Ollama",
+                11434,
+                "ollama_api_key",
+            ),
+            (
+                AiProviderId::LmStudio,
+                "lmstudio",
+                "LM Studio",
+                1234,
+                "lmstudio_api_key",
+            ),
+            (AiProviderId::Omlx, "omlx", "oMLX", 8000, "omlx_api_key"),
+        ] {
+            assert_eq!(id.as_str(), wire);
+            assert_eq!(id.to_string(), wire);
+            assert_eq!(id.display_name(), display);
+            assert_eq!(id.default_port(), port);
+            assert_eq!(id.api_key_slot(), slot);
+            assert_eq!(AiProviderId::from_wire(wire), Some(id));
+            assert!(SUPPORTED_AI_PROVIDERS.contains(&wire));
+
+            let json = serde_json::to_string(&id).expect("serialize");
+            assert_eq!(json, format!("\"{wire}\""));
+            let back: AiProviderId = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, id);
+        }
+
+        // Exact closed-enum discipline: no case-folding, trimming, or aliases.
+        for bad in [
+            "",
+            "OLLAMA",
+            "Ollama",
+            "lm_studio",
+            "lm-studio",
+            "LMStudio",
+            "oMLX",
+            " ollama",
+            "ollama ",
+            "openai",
+            "anthropic",
+        ] {
+            assert_eq!(
+                AiProviderId::from_wire(bad),
+                None,
+                "{bad:?} must not parse as AiProviderId"
+            );
+            assert!(
+                serde_json::from_str::<AiProviderId>(&format!("\"{bad}\"")).is_err(),
+                "{bad:?} must fail serde deserialization"
+            );
+        }
     }
 }

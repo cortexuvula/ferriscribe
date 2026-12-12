@@ -875,6 +875,8 @@ pub fn run() {
             commands::sharing::pairing::refresh_paired_ports,
             commands::sharing::pairing::unpair,
             commands::sharing::get_remote_stt_capabilities,
+            commands::sharing::get_remote_ai_capabilities,
+            commands::sharing::use_paired_ai_provider,
             commands::training_corpus::training_corpus_counts,
             commands::training_corpus::training_corpus_list,
             commands::training_corpus::training_corpus_set_status,

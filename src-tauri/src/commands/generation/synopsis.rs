@@ -12,7 +12,7 @@ use super::e2_publish::{ProducerPublishOutcome, capture_start_snapshot};
 use super::helpers::{
     acquire_generation_lock, build_completion_request, ensure_nonempty_output,
     ensure_prompt_within_cap, fresh_stats_patch, load_recording_and_settings, require_soap_note,
-    resolve_provider, run_generation_command, stream_with_events,
+    run_generation_command, stream_with_events,
 };
 
 use medical_processing::specialty::DocType as PackDocType;
@@ -63,17 +63,17 @@ pub(crate) async fn generate_synopsis_inner(
     // that arrived via sync.
     ensure_prompt_within_cap(settings.custom_synopsis_prompt.as_deref(), "synopsis")?;
 
-    // Pre-flight: probe the remote AI endpoint before doing any work.
-    // Skipped for loopback hosts; returns EndpointOffline on failure
-    // without ever invoking the provider.
-    crate::commands::providers::preflight_for_command(
+    // Capture frozen dispatch FIRST and preflight that exact bound target.
+    let dispatch =
+        crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider).await?;
+    crate::commands::providers::preflight_ai_dispatch(
         state,
         medical_core::preflight::CommandKind::GenerateSynopsis,
         &config,
+        &dispatch,
     )
     .await?;
-
-    let provider = resolve_provider(state, &settings.ai_provider).await?;
+    let provider = dispatch.provider;
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     let model_name = settings.model.clone();

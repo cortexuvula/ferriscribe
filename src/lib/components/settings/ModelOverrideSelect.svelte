@@ -5,8 +5,8 @@
    * chosen id persists to `field`, the sentinel persists as null.
    */
   import { settings } from '../../stores/settings.svelte';
-  import type { ModelInfo } from '../../api/chat';
   import type { FeatureModelField } from '../../utils/modelOverrides';
+  import Callout from './Callout.svelte';
 
   let {
     id,
@@ -14,6 +14,8 @@
     field,
     hint,
     models,
+    sentinelLabel = '(use generation model)',
+    unavailableWarning = '',
   }: {
     /** DOM id — the <label for> target (must be unique in the pane). */
     id: string;
@@ -21,8 +23,17 @@
     field: FeatureModelField;
     /** Explanatory copy under the select. */
     hint: string;
-    models: ModelInfo[];
+    models: Array<{ id: string; name: string }>;
+    /** Label for the empty-value (`null`) inherit sentinel option. */
+    sentinelLabel?: string;
+    /** Optional warning shown when the saved model is no longer offered. */
+    unavailableWarning?: string;
   } = $props();
+
+  const currentValue = $derived(settings.state[field] ?? '');
+  const missingSavedOption = $derived(
+    currentValue !== '' && models.length > 0 && !models.some((m) => m.id === currentValue),
+  );
 
   async function handleChange(e: Event) {
     const val = (e.currentTarget as HTMLSelectElement).value;
@@ -34,14 +45,20 @@
 <div class="form-group">
   <label for={id} class="form-label">{label}</label>
   <div class="model-select-row">
-    <select id={id} value={settings.state[field] ?? ''} onchange={handleChange}>
-      <option value="">(use generation model)</option>
+    <select id={id} value={currentValue} onchange={handleChange}>
+      <option value="">{sentinelLabel}</option>
+      {#if missingSavedOption}
+        <option value={currentValue} disabled>{currentValue} (unavailable)</option>
+      {/if}
       {#each models as m (m.id)}
         <option value={m.id}>{m.name}</option>
       {/each}
     </select>
   </div>
   <p class="form-hint">{hint}</p>
+  {#if unavailableWarning}
+    <Callout kind="warning">{unavailableWarning}</Callout>
+  {/if}
 </div>
 
 <!-- Scoped copies of the Models.svelte select styles this markup used to

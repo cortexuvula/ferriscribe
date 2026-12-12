@@ -130,6 +130,7 @@ pub(crate) struct ProviderSnapshot {
     pub config: medical_core::types::settings::AppConfig,
     pub endpoints: crate::commands::sharing::PairedEndpoints,
     generation: u64,
+    ai_generation: u64,
 }
 
 pub(crate) async fn capture_provider_snapshot(state: &AppState) -> AppResult<ProviderSnapshot> {
@@ -165,10 +166,14 @@ async fn capture_provider_snapshot_locked(
     let generation = state
         .stt_generation
         .load(std::sync::atomic::Ordering::SeqCst);
+    let ai_generation = state
+        .ai_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
     Ok(ProviderSnapshot {
         config,
         endpoints,
         generation,
+        ai_generation,
     })
 }
 
@@ -184,6 +189,32 @@ pub(crate) async fn publish_stt_locked(
     *dispatch = handles.provider;
     *remote = handles.remote;
     *local = handles.local;
+}
+
+/// Atomically publish a freshly built AI provider registry alongside its typed
+/// handles so `capture_ai_dispatch` never observes a split between
+/// `state.ai_providers` and `{ollama,lmstudio,omlx}_provider`.
+pub(crate) async fn publish_ai_locked(
+    state: &AppState,
+    handles: state::AiProviderHandles,
+    _mutation: &tokio::sync::MutexGuard<'static, ()>,
+) {
+    let state::AiProviderHandles {
+        registry,
+        ollama: new_ollama,
+        lmstudio: new_lmstudio,
+        omlx: new_omlx,
+    } = handles;
+    // Acquire the dispatch lock first (matching `capture_ai_dispatch` lock
+    // order) and all three typed slots before swapping any of them.
+    let mut dispatch = state.ai_providers.lock().await;
+    let mut ollama = state.ollama_provider.write().await;
+    let mut lmstudio = state.lmstudio_provider.write().await;
+    let mut omlx = state.omlx_provider.write().await;
+    *dispatch = registry;
+    *ollama = new_ollama;
+    *lmstudio = new_lmstudio;
+    *omlx = new_omlx;
 }
 
 pub(crate) async fn publish_stt_snapshot(state: &AppState, snapshot: ProviderSnapshot) -> bool {
@@ -229,32 +260,36 @@ async fn reinit_from_snapshot(
         == state
             .stt_generation
             .load(std::sync::atomic::Ordering::SeqCst);
+    let publish_ai = snapshot.ai_generation
+        == state
+            .ai_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
     // A full reinit must apply the latest saved AI configuration even when an
     // STT-only request superseded it. This read does not supersede STT work.
     let snapshot = capture_provider_snapshot_locked(state, &mutation).await?;
     let config = snapshot.config;
     let eps = snapshot.endpoints;
 
-    // Rebuild AI providers with current config (includes LM Studio host/port).
-    let mut ai_handles = state::init_ai_providers(&config, eps.ollama, eps.lmstudio, eps.omlx);
+    let available = if publish_ai {
+        // Rebuild AI providers with current config (includes host/port/keys).
+        let mut ai_handles = state::init_ai_providers(
+            &config,
+            Some(&state.keys),
+            eps.ollama,
+            eps.lmstudio,
+            eps.omlx,
+        );
 
-    // Restore the user's active provider preference from saved settings
-    // so reinit doesn't silently switch to a random provider.
-    ai_handles.registry.set_active(&config.ai_provider);
+        // Restore the user's active provider preference from saved settings
+        // so reinit doesn't silently switch to a random provider.
+        ai_handles.registry.set_active(&config.ai_provider);
 
-    let available = ai_handles.registry.list_available();
-
-    // Destructure before any partial moves so all fields remain accessible.
-    let state::AiProviderHandles {
-        registry,
-        ollama: new_ollama,
-        lmstudio: new_lmstudio,
-        omlx: new_omlx,
-    } = ai_handles;
-    {
-        let mut guard = state.ai_providers.lock().await;
-        *guard = registry;
-    }
+        let available = ai_handles.registry.list_available();
+        publish_ai_locked(state, ai_handles, &mutation).await;
+        available
+    } else {
+        state.ai_providers.lock().await.list_available()
+    };
 
     // A stale full snapshot must not undo a newer download rebuild, unpair
     // (including fail-closed cleanup), or model switch. Only publish its STT
@@ -264,15 +299,6 @@ async fn reinit_from_snapshot(
             state::init_stt_providers_with_config(&state.data_dir, &config, eps.whisper);
         publish_stt_locked(state, stt_handles, &mutation).await;
     }
-
-    // Replace the typed handles with the freshly built Arcs so the handles
-    // and the registry point at the SAME Arc instances.  Any subsequent
-    // set_endpoint call (e.g. from start_sharing / pair_with_server) now
-    // mutates the provider that is actually in the request path. The local
-    // handle swap also hands the idle sweeper the new (empty) context cache.
-    *state.ollama_provider.write().await = new_ollama;
-    *state.lmstudio_provider.write().await = new_lmstudio;
-    *state.omlx_provider.write().await = new_omlx;
 
     info!(providers = ?available, "Providers reinitialized");
 
@@ -501,6 +527,147 @@ pub async fn test_ollama_connection(
             installed_wording: true,
             err: |m| AppError::ai_provider(m),
         },
+    )
+    .await
+}
+
+/// The AI provider captured ONCE for a single command invocation, before
+/// preflight and inference.
+///
+/// For real local/paired providers (`OllamaProvider`, `LmStudioProvider`,
+/// `OmlxProvider`), `provider` wraps a frozen [`BoundAiProvider`] whose route
+/// (endpoint, bearer, thinking flag) cannot be mutated by concurrent
+/// `start_sharing`, `stop_sharing`, `pair_with_server`, `unpair`, or
+/// `reinit_providers`. For unit-test mock providers registered directly in
+/// `ProviderRegistry`, `provider` carries the registry's `Arc<dyn AiProvider>`
+/// and `bound` is `None`.
+pub(crate) struct AiDispatch {
+    pub provider: Arc<dyn medical_core::traits::AiProvider>,
+    pub bound: Option<medical_ai_providers::BoundAiProvider>,
+}
+
+async fn bind_registry_provider(
+    state: &AppState,
+    arc: Arc<dyn medical_core::traits::AiProvider>,
+) -> AiDispatch {
+    // Called while holding `state.ai_providers` lock (same lock order as
+    // `publish_ai_locked`: dispatch lock -> typed RwLock), so the registry
+    // entry and typed handle come from the exact same publication.
+    if let Some(ollama) = state.ollama_provider.read().await.clone()
+        && Arc::ptr_eq(
+            &arc,
+            &(ollama.clone() as Arc<dyn medical_core::traits::AiProvider>),
+        )
+    {
+        let bound = ollama.bound().await;
+        return AiDispatch {
+            provider: Arc::new(bound.clone()) as Arc<dyn medical_core::traits::AiProvider>,
+            bound: Some(bound),
+        };
+    }
+    if let Some(lmstudio) = state.lmstudio_provider.read().await.clone()
+        && Arc::ptr_eq(
+            &arc,
+            &(lmstudio.clone() as Arc<dyn medical_core::traits::AiProvider>),
+        )
+    {
+        let bound = lmstudio.bound().await;
+        return AiDispatch {
+            provider: Arc::new(bound.clone()) as Arc<dyn medical_core::traits::AiProvider>,
+            bound: Some(bound),
+        };
+    }
+    if let Some(omlx) = state.omlx_provider.read().await.clone()
+        && Arc::ptr_eq(
+            &arc,
+            &(omlx.clone() as Arc<dyn medical_core::traits::AiProvider>),
+        )
+    {
+        let bound = omlx.bound().await;
+        return AiDispatch {
+            provider: Arc::new(bound.clone()) as Arc<dyn medical_core::traits::AiProvider>,
+            bound: Some(bound),
+        };
+    }
+    AiDispatch {
+        provider: arc,
+        bound: None,
+    }
+}
+
+/// Capture a named AI provider (falling back to the active provider) as a
+/// frozen [`AiDispatch`].
+pub(crate) async fn capture_ai_dispatch(
+    state: &AppState,
+    provider_name: &str,
+) -> AppResult<AiDispatch> {
+    let registry = state.ai_providers.lock().await;
+    let arc = registry
+        .get_arc(provider_name)
+        .or_else(|| registry.get_active_arc())
+        .ok_or_else(|| {
+            AppError::ai_provider(
+                "No AI provider configured. Check LM Studio / Ollama / oMLX settings.".to_string(),
+            )
+        })?;
+    Ok(bind_registry_provider(state, arc).await)
+}
+
+/// Capture the currently active AI provider as a frozen [`AiDispatch`].
+pub(crate) async fn capture_active_ai_dispatch(state: &AppState) -> AppResult<AiDispatch> {
+    let registry = state.ai_providers.lock().await;
+    let arc = registry
+        .get_active_arc()
+        .ok_or_else(|| AppError::ai_provider("No active AI provider configured".to_string()))?;
+    Ok(bind_registry_provider(state, arc).await)
+}
+
+fn is_loopback_origin_host(host: &str) -> bool {
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    matches!(stripped, "" | "localhost" | "127.0.0.1" | "::1")
+        || stripped
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Bound-target preflight for an already-captured [`AiDispatch`].
+///
+/// Probes the exact frozen endpoint and bearer that `dispatch.provider` will
+/// send to (including LAN-then-Tailscale failover for paired endpoints), so a
+/// concurrent config/sharing change can never desynchronize preflight from the
+/// completion call. Falls back to [`preflight_for_command`] for non-bound mock
+/// providers used in unit tests.
+pub(crate) async fn preflight_ai_dispatch(
+    state: &AppState,
+    kind: medical_core::preflight::CommandKind,
+    config: &medical_core::types::settings::AppConfig,
+    dispatch: &AiDispatch,
+) -> AppResult<()> {
+    let Some(bound) = dispatch.bound.as_ref() else {
+        return preflight_for_command(state, kind, config).await;
+    };
+    let origin = if bound.target_endpoint().is_some() {
+        bound.resolve_origin_url().await?
+    } else {
+        bound.static_origin_url().to_string()
+    };
+    let host = reqwest::Url::parse(&origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    if is_loopback_origin_host(&host) {
+        return Ok(());
+    }
+    medical_core::preflight::probe_endpoint_with_policy(
+        ServiceKind::AiProvider,
+        bound.display_name(),
+        &origin,
+        bound.probe_path(),
+        bound.bearer(),
+        config.allow_public_endpoint,
     )
     .await
 }
@@ -1155,6 +1322,7 @@ pub(crate) mod tests {
                 whisper: paused_a.endpoints.whisper.clone(),
             },
             generation: paused_a.generation,
+            ai_generation: paused_a.ai_generation,
         };
         let mut b = config.clone();
         b.cohere_model = "cohere-transcribe-2.0-nano".into();
@@ -1375,5 +1543,127 @@ pub(crate) mod tests {
 
         let err = result.expect_err("connect refused must error");
         assert!(matches!(err, AppError::EndpointOffline { .. }));
+    }
+
+    #[tokio::test]
+    async fn captured_ai_dispatch_stays_isolated_across_concurrent_endpoint_mutation() {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+        use medical_core::types::{RemoteEndpoint, settings::AppConfig};
+
+        let server_a = MockServer::start().await;
+        let server_b = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer token-a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "model-a"}]
+            })))
+            .expect(1)
+            .mount(&server_a)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server_b)
+            .await;
+
+        let config = AppConfig {
+            ai_provider: "omlx".into(),
+            omlx_host: "127.0.0.1".into(),
+            omlx_port: server_a.address().port(),
+            ..Default::default()
+        };
+        let (state, _) = build_test_state_with_recording(config.clone(), "synthetic").await;
+        let ep_a = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: server_a.address().port(),
+            bearer: Some("token-a".into()),
+        };
+        let mut handles =
+            crate::state::init_ai_providers(&config, Some(&state.keys), None, None, Some(ep_a));
+        handles.registry.set_active("omlx");
+        {
+            let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+            super::publish_ai_locked(&state, handles, &mutation).await;
+        }
+
+        // Capture frozen dispatch BEFORE concurrent endpoint mutation.
+        let dispatch = super::capture_active_ai_dispatch(&state)
+            .await
+            .expect("capture active ai dispatch");
+        assert!(dispatch.bound.is_some());
+
+        // Mutate the live provider to point at server_b with token-b.
+        let ep_b = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: server_b.address().port(),
+            bearer: Some("token-b".into()),
+        };
+        state
+            .omlx_provider
+            .read()
+            .await
+            .clone()
+            .unwrap()
+            .set_endpoint(Some(ep_b), false)
+            .await
+            .unwrap();
+
+        // Preflight and call through the frozen dispatch STILL hit server_a with token-a!
+        super::preflight_ai_dispatch(
+            &state,
+            medical_core::preflight::CommandKind::Chat,
+            &config,
+            &dispatch,
+        )
+        .await
+        .expect("bound preflight");
+        let models = dispatch.provider.available_models().await.unwrap();
+        assert_eq!(models[0].id, "model-a");
+        server_a.verify().await;
+        server_b.verify().await;
+    }
+
+    #[tokio::test]
+    async fn stale_reinit_snapshot_does_not_publish_ai_after_ai_generation_bump() {
+        use crate::commands::{
+            generation::test_helpers::build_test_state_with_recording,
+            settings::save_settings_config, sharing,
+        };
+        use medical_core::types::settings::AppConfig;
+
+        let _serial = sharing::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        sharing::test_unpair();
+        let data = tempfile::tempdir().unwrap();
+        let initial = AppConfig {
+            ai_provider: "ollama".into(),
+            ..Default::default()
+        };
+        let (mut state, _) = build_test_state_with_recording(initial.clone(), "synthetic").await;
+        state.data_dir = data.path().to_owned();
+
+        // Publish initial AI providers cleanly.
+        let snap1 = super::capture_provider_snapshot(&state).await.unwrap();
+        super::reinit_from_snapshot(&state, snap1).await.unwrap();
+        let live_initial = state.ollama_provider.read().await.clone().unwrap();
+
+        // Capture a snapshot that pauses before a newer AI config save bumps ai_generation.
+        let paused = super::capture_provider_snapshot(&state).await.unwrap();
+        let mut updated = initial.clone();
+        updated.ai_provider = "omlx".into();
+        save_settings_config(&state, &updated, None).await.unwrap();
+
+        // The stale snapshot must NOT overwrite the live AI providers.
+        super::reinit_from_snapshot(&state, paused).await.unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(
+                &live_initial,
+                state.ollama_provider.read().await.as_ref().unwrap()
+            ),
+            "stale reinit snapshot must not publish AI providers after ai_generation advanced"
+        );
     }
 }

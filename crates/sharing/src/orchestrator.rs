@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::SharingError;
+use crate::ai_capabilities::{AiCapabilities, AiCapabilitiesService, AiUpstreamEndpoints};
 use crate::auth_proxy::{
     InFlight, ProxyConfig, SttCapabilities, SttEngineCapability, SttRoute, SttRouteError,
     SttRouter, bind_proxy_listener, spawn_auth_proxy, spawn_auth_proxy_on_listener,
@@ -45,6 +46,12 @@ pub struct ServerDefaults {
     /// Model id the server generates with, on that provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_ai_model: Option<String>,
+    /// Dedicated OCR model id configured on the server, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ocr_model: Option<String>,
+    /// Dedicated translation model id configured on the server, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_translation_model: Option<String>,
 }
 
 /// The STT engine an office server has installed BESIDES the one it runs
@@ -727,8 +734,9 @@ pub struct SharingService {
     /// no-op. Unlike `running`, this is NOT read by `status()`/the watcher, so
     /// those don't freeze during startup.
     starting: Mutex<bool>,
-    /// Per-upstream readiness cache. Drives honest `status()`.
-    readiness: tokio::sync::RwLock<ReadinessState>,
+    /// Per-upstream readiness cache. Drives honest `status()` and live
+    /// AI capability discovery (`GET :11436/v1/ai/capabilities`).
+    readiness: Arc<tokio::sync::RwLock<ReadinessState>>,
     /// Live snapshot served by `GET :11436/info`. Behind `Arc` so it can be
     /// cloned into the spawned pairing task (Tailscale discovery path).
     info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
@@ -736,6 +744,9 @@ pub struct SharingService {
     /// `Arc` like `info`, so the pairing task serves a refreshed value
     /// without a restart.
     defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
+    /// Live loopback model prober and capability assembler backing
+    /// `GET :11436/v1/ai/capabilities`.
+    ai_capabilities: Arc<AiCapabilitiesService>,
     /// Watch channel: a new `ReadinessState` is sent whenever the ready set
     /// changes. The Tauri layer forwards changes to a frontend event.
     readiness_tx: tokio::sync::watch::Sender<ReadinessState>,
@@ -917,7 +928,13 @@ impl SharingService {
             tailscale: None,
         };
         let (readiness_tx, _rx) = tokio::sync::watch::channel(readiness.clone());
+        let readiness = Arc::new(tokio::sync::RwLock::new(readiness));
         let defaults = Arc::new(tokio::sync::RwLock::new(config.defaults.clone()));
+        let ai_capabilities = Arc::new(AiCapabilitiesService::new(
+            readiness.clone(),
+            defaults.clone(),
+            AiUpstreamEndpoints::from_sharing_config(&config),
+        ));
         Ok(Self {
             config,
             store,
@@ -933,9 +950,10 @@ impl SharingService {
             #[cfg(test)]
             before_watcher_bind: std::sync::Mutex::new(None),
             starting: Mutex::new(false),
-            readiness: tokio::sync::RwLock::new(readiness),
+            readiness,
             info: Arc::new(tokio::sync::RwLock::new(info)),
             defaults,
+            ai_capabilities,
             readiness_tx,
             pairing_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -1211,6 +1229,7 @@ impl SharingService {
             self.store.clone(),
             self.info.clone(),
             self.defaults.clone(),
+            self.ai_capabilities.clone(),
             pairing_alive,
         )
         .await
@@ -1662,6 +1681,7 @@ impl SharingService {
             m.stop();
         }
         self.stop_stt_engines().await;
+        self.ai_capabilities.clear_cache().await;
         for h in self.handles.lock().await.drain(..) {
             h.abort();
             let _ = h.await;
@@ -1751,7 +1771,7 @@ pub struct InfoSnapshot {
 
 /// Build the pairing HTTP service's router: `/pair/enroll`, the loopback-only
 /// `/pair/clients` + `/pair/revoke/{id}` admin routes, the public `/info`
-/// snapshot, and the bearer-gated `/ports`.
+/// snapshot, and the bearer-gated `/ports` and `/v1/ai/capabilities` routes.
 ///
 /// `defaults` is the live [`ServerDefaults`] cell read by `/pair/enroll`, so
 /// a [`SharingService::set_default_ai`] on the running service is served to
@@ -1763,9 +1783,29 @@ pub fn build_pairing_router(
     info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
     defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
 ) -> axum::Router {
+    let ai_capabilities = Arc::new(AiCapabilitiesService::new(
+        Arc::new(tokio::sync::RwLock::new(ReadinessState::new())),
+        defaults.clone(),
+        AiUpstreamEndpoints::default(),
+    ));
+    build_pairing_router_with_capabilities(pairing, store, info, defaults, ai_capabilities)
+}
+
+/// Build the pairing HTTP service's router with an explicit
+/// [`AiCapabilitiesService`] backed by live readiness and upstream loopback
+/// ports.
+pub fn build_pairing_router_with_capabilities(
+    pairing: Arc<PairingState>,
+    store: Arc<TokenStore>,
+    info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
+    defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
+    ai_capabilities: Arc<AiCapabilitiesService>,
+) -> axum::Router {
     use axum::{
         Json, Router,
         extract::{ConnectInfo, State},
+        http::{HeaderMap, HeaderValue, StatusCode},
+        response::{IntoResponse, Response},
         routing::{get, post},
     };
     use serde::{Deserialize, Serialize};
@@ -1777,8 +1817,149 @@ pub fn build_pairing_router(
         store: Arc<TokenStore>,
         info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
         defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
+        ai_capabilities: Arc<AiCapabilitiesService>,
         failures: Arc<std::sync::Mutex<medical_security::rate_limiter::RateLimiter>>,
         validators: Arc<tokio::sync::Semaphore>,
+    }
+
+    enum PairingAuthError {
+        MissingBearer,
+        UnknownToken,
+        RateLimited,
+        Internal,
+    }
+
+    impl IntoResponse for PairingAuthError {
+        fn into_response(self) -> Response {
+            let (status, reason) = match self {
+                Self::MissingBearer => (StatusCode::UNAUTHORIZED, Some("missing-bearer")),
+                Self::UnknownToken => (StatusCode::UNAUTHORIZED, Some("unknown-token")),
+                Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, Some("rate-limited")),
+                Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, None),
+            };
+            let mut resp = (status, "").into_response();
+            if let Some(reason) = reason {
+                resp.headers_mut()
+                    .insert("x-auth-reason", HeaderValue::from_static(reason));
+            }
+            resp
+        }
+    }
+
+    fn extract_pairing_bearer(headers: &HeaderMap) -> Option<&str> {
+        let raw = headers
+            .get(axum::http::header::AUTHORIZATION)?
+            .to_str()
+            .ok()?;
+        // RFC 7235: auth-scheme is case-insensitive (`Bearer`, `bearer`, `BEARER`).
+        let (scheme, token) = raw.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return None;
+        }
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._~+/=".contains(&c))
+        {
+            return None;
+        }
+        Some(token)
+    }
+
+    fn consume_failure_budget(st: &St, fallback: PairingAuthError) -> PairingAuthError {
+        match st.failures.lock() {
+            Ok(mut limiter) => {
+                if limiter.try_acquire() {
+                    fallback
+                } else {
+                    PairingAuthError::RateLimited
+                }
+            }
+            Err(_) => PairingAuthError::Internal,
+        }
+    }
+
+    /// Shared bearer gate for authenticated control-port endpoints
+    /// (`GET /ports`, `GET /v1/ai/capabilities`).
+    async fn validate_pairing_bearer(
+        st: &St,
+        headers: &HeaderMap,
+    ) -> Result<i64, PairingAuthError> {
+        let Some(bearer) = extract_pairing_bearer(headers) else {
+            let err = consume_failure_budget(st, PairingAuthError::MissingBearer);
+            match err {
+                PairingAuthError::RateLimited => {
+                    tracing::warn!(
+                        status = 429,
+                        reason = "rate-limited",
+                        "pairing: failed-auth budget exhausted"
+                    );
+                }
+                PairingAuthError::MissingBearer => {
+                    tracing::warn!(
+                        status = 401,
+                        reason = "missing-bearer",
+                        "pairing: missing or malformed bearer"
+                    );
+                }
+                _ => {}
+            }
+            return Err(err);
+        };
+
+        let token = bearer.to_string();
+        let permit = st
+            .validators
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| PairingAuthError::Internal)?;
+        let store = st.store.clone();
+        let valid = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match store.validate(&token) {
+                Ok(Some(row)) => {
+                    let _ = store.touch(row.id);
+                    Ok(Some(row.id))
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            }
+        })
+        .await
+        .map_err(|_| PairingAuthError::Internal)?;
+
+        match valid {
+            Ok(Some(client_id)) => {
+                tracing::debug!(client_id, "pairing: validated bearer");
+                Ok(client_id)
+            }
+            Ok(None) => {
+                let err = consume_failure_budget(st, PairingAuthError::UnknownToken);
+                match err {
+                    PairingAuthError::RateLimited => {
+                        tracing::warn!(
+                            status = 429,
+                            reason = "rate-limited",
+                            "pairing: failed-auth budget exhausted"
+                        );
+                    }
+                    PairingAuthError::UnknownToken => {
+                        tracing::warn!(
+                            status = 401,
+                            reason = "unknown-token",
+                            "pairing: unknown or revoked bearer"
+                        );
+                    }
+                    _ => {}
+                }
+                Err(err)
+            }
+            Err(_) => {
+                tracing::warn!(status = 500, "pairing: token store validation error");
+                Err(PairingAuthError::Internal)
+            }
+        }
     }
 
     #[derive(Deserialize)]
@@ -1798,12 +1979,12 @@ pub fn build_pairing_router(
     async fn enroll(
         State(st): State<St>,
         Json(req): Json<EnrollReq>,
-    ) -> Result<Json<EnrollResp>, axum::http::StatusCode> {
+    ) -> Result<Json<EnrollResp>, StatusCode> {
         let token = st
             .pairing
             .enroll(&req.code, &req.label)
             .await
-            .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?;
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
         let defaults = st.defaults.read().await.clone();
         Ok(Json(EnrollResp { token, defaults }))
     }
@@ -1818,9 +1999,9 @@ pub fn build_pairing_router(
     async fn list_clients(
         State(st): State<St>,
         ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    ) -> Result<Json<Vec<ClientView>>, axum::http::StatusCode> {
+    ) -> Result<Json<Vec<ClientView>>, StatusCode> {
         if !addr.ip().is_loopback() {
-            return Err(axum::http::StatusCode::FORBIDDEN);
+            return Err(StatusCode::FORBIDDEN);
         }
         let v = st
             .store
@@ -1840,71 +2021,45 @@ pub fn build_pairing_router(
         State(st): State<St>,
         ConnectInfo(addr): ConnectInfo<SocketAddr>,
         axum::extract::Path(id): axum::extract::Path<i64>,
-    ) -> axum::http::StatusCode {
+    ) -> StatusCode {
         if !addr.ip().is_loopback() {
-            return axum::http::StatusCode::FORBIDDEN;
+            return StatusCode::FORBIDDEN;
         }
         match st.store.revoke(id) {
-            Ok(_) => axum::http::StatusCode::NO_CONTENT,
-            Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Ok(_) => StatusCode::NO_CONTENT,
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
     /// Public discovery: serves the live /info snapshot so Tailscale clients
     /// polling it see newly-ready upstreams (e.g. LM Studio) without a
-    /// Stop+Start. Same shape mDNS broadcasts. No secrets, no codes.
+    /// Stop+Start. Same shape mDNS broadcasts. No secrets, no codes, no AI
+    /// capabilities.
     async fn info_handler(State(st): State<St>) -> Json<InfoSnapshot> {
         Json(st.info.read().await.clone())
     }
 
     async fn ports_handler(
         State(st): State<St>,
-        headers: axum::http::HeaderMap,
-    ) -> Result<Json<ServerPorts>, axum::http::StatusCode> {
-        use axum::http::StatusCode;
-        let failed = |st: &St| -> StatusCode {
-            match st.failures.lock() {
-                Ok(mut limiter) => {
-                    if limiter.try_acquire() {
-                        StatusCode::UNAUTHORIZED
-                    } else {
-                        StatusCode::TOO_MANY_REQUESTS
-                    }
-                }
-                Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            }
-        };
-        let bearer = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.strip_prefix("Bearer "))
-            .filter(|h| {
-                !h.is_empty()
-                    && h.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"-._~+/=".contains(&c))
-            });
-        let Some(bearer) = bearer else {
-            return Err(failed(&st));
-        };
-        let token = bearer.to_string();
-        let permit = st
-            .validators
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let store = st.store.clone();
-        let valid = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            store.validate(&token)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        match valid {
-            Ok(Some(_)) => Ok(Json(st.info.read().await.ports.clone())),
-            Ok(None) => Err(failed(&st)),
-            Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-        }
+        headers: HeaderMap,
+    ) -> Result<Json<ServerPorts>, PairingAuthError> {
+        let _client_id = validate_pairing_bearer(&st, &headers).await?;
+        Ok(Json(st.info.read().await.ports.clone()))
+    }
+
+    async fn ai_capabilities_handler(
+        State(st): State<St>,
+        headers: HeaderMap,
+    ) -> Result<Json<AiCapabilities>, PairingAuthError> {
+        let client_id = validate_pairing_bearer(&st, &headers).await?;
+        let caps = st.ai_capabilities.snapshot().await;
+        tracing::debug!(
+            client_id,
+            providers = caps.providers.len(),
+            ocr_available = caps.ocr.available,
+            "pairing: serving AI capabilities"
+        );
+        Ok(Json(caps))
     }
 
     let st = St {
@@ -1912,6 +2067,7 @@ pub fn build_pairing_router(
         store,
         info,
         defaults,
+        ai_capabilities,
         failures: Arc::new(std::sync::Mutex::new(
             medical_security::rate_limiter::RateLimiter::new(30),
         )),
@@ -1923,9 +2079,11 @@ pub fn build_pairing_router(
         .route("/pair/revoke/{id}", post(revoke))
         .route("/info", get(info_handler))
         .route("/ports", get(ports_handler))
+        .route("/v1/ai/capabilities", get(ai_capabilities_handler))
         .with_state(st)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_pairing_service(
     port: u16,
     #[cfg(test)] reserved: crate::Result<Option<tokio::net::TcpListener>>,
@@ -1933,11 +2091,13 @@ async fn spawn_pairing_service(
     store: Arc<TokenStore>,
     info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
     defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
+    ai_capabilities: Arc<AiCapabilitiesService>,
     alive: Arc<std::sync::atomic::AtomicBool>,
 ) -> crate::Result<tokio::task::JoinHandle<()>> {
     use std::net::SocketAddr;
 
-    let app = build_pairing_router(pairing, store, info, defaults);
+    let app =
+        build_pairing_router_with_capabilities(pairing, store, info, defaults, ai_capabilities);
     #[cfg(test)]
     let reserved = reserved?;
     #[cfg(not(test))]
@@ -2096,6 +2256,8 @@ mod pairing_router_tests {
         ServerDefaults {
             default_ai_provider: Some("omlx".into()),
             default_ai_model: Some("Qwen4-35B-A3B-oQ4e-mtp".into()),
+            default_ocr_model: None,
+            default_translation_model: None,
         }
     }
 
@@ -2145,10 +2307,14 @@ mod pairing_router_tests {
         *defaults.write().await = ServerDefaults {
             default_ai_provider: Some("ollama".into()),
             default_ai_model: Some("llama3".into()),
+            default_ocr_model: Some("glm-ocr".into()),
+            default_translation_model: Some("gemma3:4b".into()),
         };
         let body = post_enroll(&app, &pairing).await;
         assert_eq!(body["default_ai_provider"], "ollama");
         assert_eq!(body["default_ai_model"], "llama3");
+        assert_eq!(body["default_ocr_model"], "glm-ocr");
+        assert_eq!(body["default_translation_model"], "gemma3:4b");
     }
 
     /// A server with nothing configured omits the fields entirely, so the
@@ -2491,6 +2657,213 @@ mod pairing_router_tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ai_capabilities_auth_reasons_rate_limit_case_insensitive_and_touch() {
+        let (_dir, store, pairing) = fresh_store_and_pairing();
+        let issued = store.issue("clinic-laptop").unwrap();
+        assert!(store.list().unwrap()[0].last_seen_at.is_none());
+
+        let app = build_pairing_router(
+            pairing,
+            store.clone(),
+            Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
+        );
+
+        // Missing bearer -> 401 + x-auth-reason: missing-bearer.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/ai/capabilities")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get("x-auth-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("missing-bearer")
+        );
+
+        // Non-ASCII / malformed bearer -> 401 + x-auth-reason: missing-bearer.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/ai/capabilities")
+                    .header("authorization", "Bearer bad token with spaces")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get("x-auth-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("missing-bearer")
+        );
+
+        // Bad bearer -> 401 + x-auth-reason: unknown-token.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/ai/capabilities")
+                    .header("authorization", "Bearer not-a-real-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get("x-auth-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("unknown-token")
+        );
+
+        // Case-insensitive RFC 7235 `bearer` scheme succeeds and touches last_seen_at.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/ai/capabilities")
+                    .header("authorization", format!("bearer {}", issued.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let caps: AiCapabilities = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(caps.schema_version, 1);
+        assert_eq!(caps.providers.len(), 3);
+        assert!(
+            store.list().unwrap()[0].last_seen_at.is_some(),
+            "validated bearer must call store.touch(client_id)"
+        );
+
+        // Drain the rest of the 30/min failure budget (3 failed attempts already consumed).
+        for _ in 0..27 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/ai/capabilities")
+                        .header("authorization", "Bearer nope")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Next failure hits 429 + x-auth-reason: rate-limited.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/ai/capabilities")
+                    .header("authorization", "Bearer nope")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get("x-auth-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("rate-limited")
+        );
+
+        // Valid token (even uppercase BEARER) is NEVER throttled by failed-auth exhaustion.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/ai/capabilities")
+                    .header("authorization", format!("BEARER {}", issued.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ports_shares_x_auth_reason_and_case_insensitive_bearer() {
+        let (_dir, store, pairing) = fresh_store_and_pairing();
+        let issued = store.issue("room-2").unwrap();
+        let app = build_pairing_router(
+            pairing,
+            store.clone(),
+            Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
+        );
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ports")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            missing
+                .headers()
+                .get("x-auth-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("missing-bearer")
+        );
+
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ports")
+                    .header("authorization", "bearer bogus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            bad.headers()
+                .get("x-auth-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("unknown-token")
+        );
+
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ports")
+                    .header("authorization", format!("bearer {}", issued.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(store.list().unwrap()[0].last_seen_at.is_some());
     }
 }
 

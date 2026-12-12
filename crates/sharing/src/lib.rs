@@ -9,6 +9,7 @@
 //! | Module | Role |
 //! |---|---|
 //! | [`orchestrator`] | [`SharingService`] -- top-level start/stop/status |
+//! | [`ai_capabilities`] | Live AI & OCR capability discovery (`GET :11436/v1/ai/capabilities`) |
 //! | [`auth_proxy`] | Bearer-validated reverse proxy (Ollama, whisper, LM Studio) |
 //! | [`pairing`] | One-shot 6-digit enrollment codes |
 //! | [`token_store`] | SQLCipher-encrypted per-client token CRUD |
@@ -39,6 +40,7 @@
 //! # Ok::<(), medical_sharing::SharingError>(())
 //! ```
 
+pub mod ai_capabilities;
 pub mod auth_proxy;
 pub mod mdns;
 pub mod orchestrator;
@@ -51,8 +53,14 @@ pub mod token_store;
 pub mod upstream;
 pub mod whisper_supervisor;
 
+pub use ai_capabilities::{
+    AI_CAPABILITIES_SCHEMA_VERSION, AiCapabilities, AiCapabilitiesService, AiModelCapability,
+    AiProviderCapability, AiUpstreamEndpoint, AiUpstreamEndpoints, OcrCapabilities,
+};
 pub use auth_proxy::{SttCapabilities, SttEngineCapability};
-pub use orchestrator::{SecondaryEngine, SharingConfig, SharingService, SharingStatus};
+pub use orchestrator::{
+    SecondaryEngine, ServerDefaults, SharingConfig, SharingService, SharingStatus,
+};
 
 /// Unified error type for all sharing subsystems.
 ///

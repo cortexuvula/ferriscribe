@@ -3,7 +3,6 @@
 use medical_core::error::{AppError, AppResult};
 use medical_processing::ocr::{self, OcrPageResult};
 
-use crate::commands::generation;
 use crate::state::AppState;
 
 /// Extract text from document files (PDFs, images, text files).
@@ -43,7 +42,33 @@ pub async fn ocr_documents(
         crate::commands::feature_model_or_global(config.ocr_model.as_deref(), &config.ai_model);
     let provider_name = config.ai_provider.clone();
 
-    let provider = generation::resolve_provider(&state, &provider_name).await?;
+    let dispatch = crate::commands::providers::capture_ai_dispatch(&state, &provider_name).await?;
+    // Preflight the frozen target when any file unconditionally requires the
+    // vision model (images). Plain text, Office docs (.docx/.xlsx), and
+    // text-selectable PDFs extract locally without contacting the AI server
+    // (scanned PDFs still call the frozen `BoundAiProvider` and surface
+    // `EndpointOffline` if unreachable).
+    let needs_vision = file_paths.iter().any(|p| {
+        std::path::Path::new(p)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tiff" | "tif"
+                )
+            })
+    });
+    if needs_vision {
+        crate::commands::providers::preflight_ai_dispatch(
+            &state,
+            medical_core::preflight::CommandKind::Chat,
+            &config,
+            &dispatch,
+        )
+        .await?;
+    }
+    let provider = dispatch.provider;
 
     // If the batch contains any PDFs, make sure the pdfium renderer (used to
     // OCR scanned/image-only PDFs) is downloaded + bound. This is lazy + cached:
