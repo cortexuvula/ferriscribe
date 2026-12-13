@@ -52,6 +52,8 @@ static BULLET_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" (- [A-Z
 
 /// SOAP section headers (lowercase) that should be separated by blank lines.
 const SECTION_HEADERS: &[&str] = &[
+    "icd-11 codes",
+    "icd-11 code",
     "icd-9 codes",
     "icd-9 code",
     "icd-10 codes",
@@ -210,41 +212,90 @@ pub struct ExtractedIcdCode {
 pub enum IcdKind {
     Icd9,
     Icd10,
+    Icd11,
 }
 
 /// Matches a line beginning with an optional bullet/list prefix (`- `, `* `,
-/// `+ `, `• `, `1. `, `1) `) followed by an ICD-9 / ICD-10 label (`ICD-9:`,
-/// `ICD9`, `ICD-9 Code:`, `ICD-9 Codes:`, etc.) and a non-empty payload.
+/// `+ `, `• `, `1. `, `1) `) followed by an ICD-9 / ICD-10 / ICD-11 label
+/// (`ICD-9:`, `ICD9`, `ICD-10 Code:`, `ICD-11 Codes:`, etc.) and a non-empty payload.
 /// Mirrors the frontend extractor's tolerance (`src/lib/icd.ts`).
 static ICD_LINE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^[ \t]*(?:(?:[-*+•]|[0-9]+[.)])[ \t]*)?ICD[-\s]?(?P<ver>9|10)(?:\s+Codes?)?[\s:—–-]+(?P<rest>.+?)[ \t\r]*$",
+        r"(?i)^[ \t]*(?:(?:[-*+•]|[0-9]+[.)])[ \t]*)?ICD[-\s]?(?P<ver>9|10|11)(?:\s+Codes?)?[\s:—–-]+(?P<rest>.+?)[ \t\r]*$",
     )
     .unwrap()
 });
 
-/// Matches one ICD code item with an optional description delimited by a dash
-/// (`—`/`–`/`-`), colon (`:`), or outer parentheses (`(...)`). Stray prose
-/// ("ICD-9 codes were reviewed." or "ICD-9 code 401.9 was discussed.") fails
-/// to match because it does not conform to this structure.
+/// Matches one code item's code token (alphanumeric, `.`, `&`, `/`) followed by
+/// an optional description delimited by a dash (`—`/`–`/`-`), colon (`:`), or
+/// outer parentheses (`(...)`). Version-specific code validity is checked by
+/// [`normalize_and_validate_token`] so stray prose and malformed tokens never match.
 static ICD_SINGLE_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^(?P<code>[A-Z]?\d{1,3}(?:\.[\dA-Z]{1,4})?[A-Z]?)(?:[ \t]*(?:[—–-][ \t]*(?P<dash_desc>.*)|:[ \t]*(?P<colon_desc>.*)|\((?P<paren_desc>[^)]*)\)))?$",
+        r"(?i)^(?P<code>[A-Z0-9][A-Z0-9.&/]*)(?:[ \t]*(?:[—–-][ \t]*(?P<dash_desc>.*)|:[ \t]*(?P<colon_desc>.*)|\((?P<paren_desc>[^)]*)\)))?$",
     )
     .unwrap()
 });
 
-/// Detects the start of a subsequent code item immediately after a comma or
-/// semicolon in a multi-code line (e.g. `401.9, 250.0` or
-/// `401.9 — Hypertension, 250.0 — Diabetes`) without splitting commas that
-/// appear inside a single description (`401.9 — Essential hypertension, unspecified`).
-static NEXT_CODE_ITEM_START_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^[A-Z]?\d{1,3}(?:\.[\dA-Z]{1,4})?[A-Z]?(?:$|[ \t]*[,;—–\-:(])").unwrap()
-});
+/// ICD-9 bare code token shape (`847.2`, `V70.0`, `01A`, `401`, `E01`).
+static ICD9_CODE_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Z]?\d{1,3}(?:\.[\dA-Z]{1,4})?[A-Z]?$").unwrap());
+
+/// Validate and canonicalize a single candidate code token for `kind`.
+fn normalize_and_validate_token(kind: IcdKind, raw: &str) -> Option<String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    match kind {
+        IcdKind::Icd9 => {
+            if !upper.contains(['&', '/']) && ICD9_CODE_TOKEN_RE.is_match(&upper) {
+                Some(upper)
+            } else {
+                None
+            }
+        }
+        IcdKind::Icd10 => {
+            if upper.contains(['&', '/']) {
+                return None;
+            }
+            let normalized = medical_core::icd::normalize_icd10_code(&upper);
+            if medical_core::icd::is_valid_icd10_syntax(&normalized) {
+                Some(normalized)
+            } else {
+                None
+            }
+        }
+        IcdKind::Icd11 => {
+            if medical_core::icd::is_valid_icd11_cluster_syntax(&upper) {
+                Some(upper)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Returns `true` if `after` (trimmed start) opens with a valid code token for
+/// `kind` immediately followed by end-of-string or a valid delimiter.
+fn starts_with_next_code_item(kind: IcdKind, after: &str) -> bool {
+    let Some(token_end) = after
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '&' | '/')))
+        .or(Some(after.len()))
+    else {
+        return false;
+    };
+    if token_end == 0 {
+        return false;
+    }
+    let token = &after[..token_end];
+    if normalize_and_validate_token(kind, token).is_none() {
+        return false;
+    }
+    let tail = after[token_end..].trim_start_matches([' ', '\t']);
+    tail.is_empty() || tail.starts_with([',', ';', '—', '–', '-', ':', '('])
+}
 
 /// Split a multi-code payload at commas/semicolons that lie outside
-/// parentheses and are immediately followed by another code item.
-fn split_icd_items(rest: &str) -> Vec<&str> {
+/// parentheses and are immediately followed by another valid code item.
+fn split_icd_items(kind: IcdKind, rest: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut paren_depth: usize = 0;
@@ -254,7 +305,7 @@ fn split_icd_items(rest: &str) -> Vec<&str> {
             ')' => paren_depth = paren_depth.saturating_sub(1),
             ',' | ';' if paren_depth == 0 => {
                 let after = rest[idx + ch.len_utf8()..].trim_start();
-                if NEXT_CODE_ITEM_START_RE.is_match(after) {
+                if starts_with_next_code_item(kind, after) {
                     parts.push(rest[start..idx].trim());
                     start = idx + ch.len_utf8();
                 }
@@ -270,17 +321,17 @@ fn split_icd_items(rest: &str) -> Vec<&str> {
 /// or `None` if the line is regular prose rather than an ICD code line.
 fn parse_icd_line(line: &str) -> Option<Vec<ExtractedIcdCode>> {
     let caps = ICD_LINE_PREFIX_RE.captures(line)?;
-    let kind = if &caps["ver"] == "10" {
-        IcdKind::Icd10
-    } else {
-        IcdKind::Icd9
+    let kind = match &caps["ver"] {
+        "11" => IcdKind::Icd11,
+        "10" => IcdKind::Icd10,
+        _ => IcdKind::Icd9,
     };
     let rest = caps["rest"].trim();
-    let items = split_icd_items(rest);
+    let items = split_icd_items(kind, rest);
     let mut parsed = Vec::with_capacity(items.len());
     for item in items {
         let item_caps = ICD_SINGLE_ITEM_RE.captures(item)?;
-        let code = item_caps["code"].to_ascii_uppercase();
+        let code = normalize_and_validate_token(kind, &item_caps["code"])?;
         let description = item_caps
             .name("dash_desc")
             .or_else(|| item_caps.name("colon_desc"))
@@ -735,5 +786,63 @@ Assessment:
         assert_eq!(codes[1].description.as_deref(), Some("Dizziness"));
         assert_eq!(codes[2].code, "Z00.00");
         assert_eq!(codes[2].kind, IcdKind::Icd10);
+    }
+
+    #[test]
+    fn extract_icd10_and_icd11_codes_including_clusters_and_dotless_normalization() {
+        let note = "\
+- ICD-10 Code: U07.1 — COVID-19
+- ICD-10 Code: s060x1a (Concussion, initial encounter)
+- ICD-10 Code: QA0.0101: SCN2A-related neurodevelopmental disorder
+1. ICD-11 Code: 1A00 — Cholera
+2. ICD-11 Code: BA41.0&XA7RE3&XA7NQ7 — Acute STEMI of anterior wall and LAD
+3. ICD-11 Codes: 5A11, BA00/8B20; GC08.Z&XN6P4
+
+Subjective:
+- Chief complaint: chest pain";
+        let (clean, codes) = postprocess_soap(note);
+        assert!(!clean.contains("ICD-10"), "ICD-10 lines stripped: {clean}");
+        assert!(!clean.contains("ICD-11"), "ICD-11 lines stripped: {clean}");
+        assert!(clean.contains("Subjective:"));
+        assert_eq!(codes.len(), 8, "expected 8 extracted codes: {codes:?}");
+        assert_eq!(codes[0].code, "U07.1");
+        assert_eq!(codes[0].kind, IcdKind::Icd10);
+        assert_eq!(codes[1].code, "S06.0X1A");
+        assert_eq!(
+            codes[1].description.as_deref(),
+            Some("Concussion, initial encounter")
+        );
+        assert_eq!(codes[2].code, "QA0.0101");
+        assert_eq!(codes[3].code, "1A00");
+        assert_eq!(codes[3].kind, IcdKind::Icd11);
+        assert_eq!(codes[4].code, "BA41.0&XA7RE3&XA7NQ7");
+        assert_eq!(codes[4].kind, IcdKind::Icd11);
+        assert_eq!(codes[5].code, "5A11");
+        assert_eq!(codes[6].code, "BA00/8B20");
+        assert_eq!(codes[7].code, "GC08.Z&XN6P4");
+    }
+
+    #[test]
+    fn extract_rejects_invalid_icd10_and_icd11_syntax_and_malformed_clusters() {
+        let note = "\
+Assessment:
+- ICD-11 Code: 1I00 — forbidden I
+- ICD-11 Code: BA0O — forbidden O
+- ICD-11 Code: BAA0 — letter in stem position 3
+- ICD-11 Code: XK9K — standalone extension
+- ICD-11 Code: XK9K&BA00 — misplaced extension at root
+- ICD-11 Code: BA00/XK9K — extension after slash
+- ICD-11 Code: BA00&5A11 — stem after ampersand
+- ICD-11 Code: BA00& — empty extension
+- ICD-11 Code: BA00//5A11 — empty branch
+- ICD-11 Code: BA00&&XK9K — double ampersand
+- ICD-11 codes were reviewed today.
+- ICD-10 Code: NOTACODE — prose";
+        let (clean, codes) = extract_icd_codes(note);
+        assert!(
+            codes.is_empty(),
+            "malformed ICD-10/11 tokens must not be extracted: {codes:?}"
+        );
+        assert_eq!(clean, note);
     }
 }

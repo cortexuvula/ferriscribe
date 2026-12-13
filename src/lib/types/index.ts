@@ -222,7 +222,7 @@ export interface AppConfig {
   custom_peer_discussion_prompt: string | null;
   // ICD coding version (drives prompt + chip validation behavior).
   // Mirrors IcdVersion enum in crates/core/src/types/settings.rs (snake_case).
-  icd_version: 'icd9' | 'icd10' | 'both';
+  icd_version: 'icd9' | 'icd10' | 'icd11' | 'both';
   // RSVP speed-reader
   rsvp_wpm: number;
   rsvp_font_size: number;

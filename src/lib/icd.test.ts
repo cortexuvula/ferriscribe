@@ -2,6 +2,13 @@ import { describe, it, expect } from 'vitest';
 import {
   stripIcdPrefix,
   normalizedForms,
+  normalizeIcd10Code,
+  isValidIcd9Syntax,
+  isValidIcd10Syntax,
+  isValidIcd11StemSyntax,
+  isValidIcd11ExtensionSyntax,
+  isValidIcd11ClusterSyntax,
+  icdValidationCacheKey,
   validateIcdCode,
   extractIcdCodesValidated,
   extractIcdDescriptions,
@@ -9,6 +16,7 @@ import {
   icdCodeMetadataEntries,
   icdCodesFromMetadata,
   resolveIcdCodes,
+  type IcdValidationResult,
 } from './icd';
 
 describe('stripIcdPrefix', () => {
@@ -168,14 +176,14 @@ describe('extractIcdCodesValidated', () => {
     expect(result[0].valid).toBeNull();
   });
 
-  it('does not validate ICD-9 codes in pure icd10 mode (wrong-set guard)', () => {
-    // In icd10 mode, ICD-9 codes must NOT be validated against the MSP
-    // ICD-9 set (avoids false "not in list" warnings on a code that may
-    // be correct in an ICD-10 context).
+  it('keeps ICD-9 prefix codes validated against MSP even after switching Settings mode', () => {
+    // Explicit ICD-9 inline codes always validate against ICD-9 (never reinterpreted
+    // as ICD-10/ICD-11 when Settings switches to another coding system).
     const text = 'ICD-9 Code: 401.9';
     const result = extractIcdCodesValidated(text, mspSet, 'icd10');
     expect(result).toHaveLength(1);
-    expect(result[0].valid).toBeNull();
+    expect(result[0].kind).toBe('icd9');
+    expect(result[0].valid).toBe(true);
   });
 
   it('validates ICD-9 codes in both mode', () => {
@@ -244,12 +252,13 @@ describe('extractIcdCodesValidated', () => {
     expect(icd10?.valid).toBeNull();
   });
 
-  it('pure icd10 mode: ICD-10 codes render neutral, ICD-9 codes also neutral', () => {
-    // Wrong-set guard: in icd10 mode neither validates (ICD-10 has no
-    // bundled list; ICD-9 must not be checked against the ICD-9 set).
+  it('validates each inline code against its own standard (ICD-9 via MSP, ICD-10 neutral until cached)', () => {
     const text = 'ICD-9 Code: 401.9\nICD-10 Code: I10';
     const result = extractIcdCodesValidated(text, mspSet, 'icd10');
-    expect(result.every((r) => r.valid === null)).toBe(true);
+    const icd9Row = result.find((r) => r.kind === 'icd9');
+    const icd10Row = result.find((r) => r.kind === 'icd10');
+    expect(icd9Row?.valid).toBe(true);
+    expect(icd10Row?.valid).toBeNull();
   });
 
   it('validates ICD9, ICD 9, and em-dash separated ICD-9 variants instead of skipping or failing', () => {
@@ -582,9 +591,14 @@ describe('icdCodesFromMetadata — structured codes to list rows', () => {
     expect(rows[0].valid).toBeNull();
   });
 
-  it('does not validate icd9 entries in pure icd10 mode (wrong-set guard)', () => {
-    const rows = icdCodesFromMetadata([{ code: '847.2', kind: 'icd9' }], mspSet, 'icd10');
-    expect(rows[0].valid).toBeNull();
+  it('validates persisted icd9 entries against ICD-9 even after switching Settings to icd10 or icd11', () => {
+    // Persisted entries always validate against their own stored `entry.kind`.
+    const rows10 = icdCodesFromMetadata([{ code: '847.2', kind: 'icd9' }], mspSet, 'icd10');
+    expect(rows10[0].kind).toBe('icd9');
+    expect(rows10[0].valid).toBe(true);
+    const rows11 = icdCodesFromMetadata([{ code: '847.2', kind: 'icd9' }], mspSet, 'icd11');
+    expect(rows11[0].kind).toBe('icd9');
+    expect(rows11[0].valid).toBe(true);
   });
 
   it('falls back to the soft MSP description when the entry has none', () => {
@@ -704,5 +718,148 @@ describe('resolveIcdCodes — metadata first, note text fallback', () => {
   it('returns [] with neither source', () => {
     expect(resolveIcdCodes(null, null, mspSet, 'icd9')).toEqual([]);
     expect(resolveIcdCodes({}, null, mspSet, 'icd9')).toEqual([]);
+  });
+});
+
+describe('ICD-10-CM & WHO ICD-11 MMS grammar parity (unit U4)', () => {
+  it('validates and normalizes ICD-10-CM codes including Chapter U and dotless 7-char codes', () => {
+    expect(isValidIcd10Syntax('U07.1')).toBe(true);
+    expect(isValidIcd10Syntax('u07.1')).toBe(true);
+    expect(isValidIcd10Syntax('I10')).toBe(true);
+    expect(isValidIcd10Syntax('E11.9')).toBe(true);
+    expect(isValidIcd10Syntax('S06.0X1A')).toBe(true);
+    expect(isValidIcd10Syntax('S060X1A')).toBe(true);
+    expect(isValidIcd10Syntax('QA0.0101')).toBe(true);
+    expect(normalizeIcd10Code('s060x1a')).toBe('S06.0X1A');
+    expect(normalizeIcd10Code('u07.1')).toBe('U07.1');
+
+    // Reject stray prose / invalid shapes
+    expect(isValidIcd10Syntax('COVID')).toBe(false);
+    expect(isValidIcd10Syntax('HYPERTENSION')).toBe(false);
+    expect(isValidIcd10Syntax('123.4')).toBe(false);
+    expect(isValidIcd10Syntax('')).toBe(false);
+  });
+
+  it('validates WHO ICD-11 MMS stems, extensions, and postcoordinated clusters strictly', () => {
+    // Valid stems
+    expect(isValidIcd11StemSyntax('1A00')).toBe(true);
+    expect(isValidIcd11StemSyntax('5A11')).toBe(true);
+    expect(isValidIcd11StemSyntax('BA00')).toBe(true);
+    expect(isValidIcd11StemSyntax('BA41.0')).toBe(true);
+    expect(isValidIcd11StemSyntax('5B5F')).toBe(true);
+    expect(isValidIcd11StemSyntax('ME84.2')).toBe(true);
+
+    // Valid Chapter X extensions (valid as extension, INVALID as standalone stem or cluster)
+    expect(isValidIcd11ExtensionSyntax('XA7RE3')).toBe(true);
+    expect(isValidIcd11ExtensionSyntax('XA7NQ7')).toBe(true);
+    expect(isValidIcd11ExtensionSyntax('XN6P4')).toBe(true);
+    expect(isValidIcd11ExtensionSyntax('XK9K')).toBe(true);
+    expect(isValidIcd11StemSyntax('XA7RE3')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('XA7RE3')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('XN6P4')).toBe(false);
+
+    // Valid postcoordinated clusters
+    expect(isValidIcd11ClusterSyntax('BA41.0&XA7RE3&XA7NQ7')).toBe(true);
+    expect(isValidIcd11ClusterSyntax('5A11/8B20')).toBe(true);
+    expect(isValidIcd11ClusterSyntax('BA41.0&XA7RE3/5A11&XK9K')).toBe(true);
+
+    // Forbidden I / O in any position
+    expect(isValidIcd11StemSyntax('IA00')).toBe(false);
+    expect(isValidIcd11StemSyntax('BA0O')).toBe(false);
+    expect(isValidIcd11ExtensionSyntax('XI7RE3')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('BA41.0&XO7RE3')).toBe(false);
+
+    // Letter in stem position 3 (must be digit 0-9)
+    expect(isValidIcd11StemSyntax('BAA0')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('BAA0')).toBe(false);
+
+    // Empty components & misplaced extensions / stems
+    expect(isValidIcd11ClusterSyntax('BA00&')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('/BA00')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('BA00/')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('BA00//5A11')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('BA00&&XK9K')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('XK9K&BA00')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('BA00/XK9K')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('BA00&5A11')).toBe(false);
+    expect(isValidIcd11ClusterSyntax('BA41.0 & XA7RE3')).toBe(false);
+
+    // ICD-9 sanity check
+    expect(isValidIcd9Syntax('401.9')).toBe(true);
+    expect(isValidIcd9Syntax('01A')).toBe(true);
+    expect(isValidIcd9Syntax('V70.0')).toBe(true);
+    expect(isValidIcd9Syntax('were')).toBe(false);
+  });
+
+  it('strips ICD-11 prefixes and labels all four modes', () => {
+    expect(stripIcdPrefix('ICD-11 Code: BA41.0&XA7RE3&XA7NQ7')).toBe('BA41.0&XA7RE3&XA7NQ7');
+    expect(stripIcdPrefix('ICD11: 1A00')).toBe('1A00');
+    expect(stripIcdPrefix('ICD 11 — 5A11')).toBe('5A11');
+
+    expect(billingCodesLabel('icd9')).toBe('Billing codes (ICD-9)');
+    expect(billingCodesLabel('icd10')).toBe('Billing codes (ICD-10)');
+    expect(billingCodesLabel('icd11')).toBe('Billing codes (ICD-11)');
+    expect(billingCodesLabel('both')).toBe('Billing codes (ICD-9/ICD-10)');
+  });
+
+  it('accepts kind="icd11" in metadata and validates ICD-10/ICD-11 from reactive validationCache', () => {
+    const cache = new Map<string, IcdValidationResult>([
+      [
+        icdValidationCacheKey('icd10', 'S060X1A'),
+        {
+          code: 'S060X1A',
+          normalized_code: 'S06.0X1A',
+          kind: 'icd10',
+          valid: true,
+          official_description: 'Concussion with loss of consciousness of 30 minutes or less, initial encounter',
+          display_description: 'Concussion with loss of consciousness of 30 minutes or less, initial encounter',
+          uri: null,
+        },
+      ],
+      [
+        icdValidationCacheKey('icd11', 'BA41.0&XA7RE3&XA7NQ7'),
+        {
+          code: 'BA41.0&XA7RE3&XA7NQ7',
+          normalized_code: 'BA41.0&XA7RE3&XA7NQ7',
+          kind: 'icd11',
+          valid: true,
+          official_description: 'Acute ST elevation myocardial infarction',
+          display_description: 'Acute ST elevation myocardial infarction; Anterior wall of heart; Left anterior descending coronary artery',
+          uri: 'http://id.who.int/icd/entity/1403950890',
+        },
+      ],
+    ]);
+
+    const entries = icdCodeMetadataEntries({
+      icd_codes: [
+        { code: 'S060X1A', kind: 'icd10' },
+        { code: 'BA41.0&XA7RE3&XA7NQ7', kind: 'icd11' },
+        { code: 'BAD', kind: 'icd12' },
+      ],
+    });
+    expect(entries).toHaveLength(2);
+
+    const rows = resolveIcdCodes(
+      { icd_codes: entries },
+      null,
+      new Set(['401.9']),
+      'icd11',
+      null,
+      cache,
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      bare: 'S06.0X1A',
+      kind: 'icd10',
+      valid: true,
+      description: 'Concussion with loss of consciousness of 30 minutes or less, initial encounter',
+    });
+    expect(rows[1]).toMatchObject({
+      bare: 'BA41.0&XA7RE3&XA7NQ7',
+      kind: 'icd11',
+      valid: true,
+      uri: 'http://id.who.int/icd/entity/1403950890',
+    });
+    expect(rows[1].description).toContain('Anterior wall of heart');
   });
 });

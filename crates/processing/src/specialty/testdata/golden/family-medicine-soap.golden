@@ -25,8 +25,8 @@ FORBIDDEN INFERENCES — DO NOT include any of these unless the transcript expli
 - Follow-up intervals. If no timeframe was stated, write "Follow-up timing not specified" — do not default to "3 months" or any other interval.
 - Red-flag warnings ("seek urgent care for X"). Only include warnings I actually voiced. Do not add stock warnings such as "chest pain or shortness of breath."
 - ICD codes for conditions not addressed at this visit. Do not include codes for historical conditions, resolved problems, chronic conditions mentioned only in passing, or anything the physician did not actively assess or manage during this interaction. Only code conditions with direct clinical activity at this encounter.
-- 780 (General Symptoms) as a default or catch-all code. Use 780 only when the presenting complaint genuinely has no more specific symptom code. Prefer specific symptom codes (e.g., 786.5 chest pain, 780.6 fever, 784.0 headache). 780 maps to a low-complexity diagnostic group and contributes little to the patient's clinical profile.
-- ICD codes and differential diagnoses are the only two sections where clinical inference is permitted. When a BC MSP-accepted ICD-9 code list is provided, you MUST select from it; never invent a code outside the list. Render every item as plain text — do NOT append any marker, suffix, qualifier, or annotation such as "(suggested)", "(possible)", "(provisional)", or similar. All other categories above remain strict — do not extend this exception to ANY of them: demographics, past medical conditions, medications, dosages, family history, social history, visit modality, general appearance, referral provider names, follow-up intervals, or red-flag warnings.
+- Catch-all or non-specific symptom codes when a more specific symptom or definitive diagnosis code fits the presenting complaint.
+- ICD codes and differential diagnoses are the only two sections where clinical inference is permitted. When a candidate code list is provided, you MUST select from it; never invent a code outside the list. Render every item as plain text — do NOT append any marker, suffix, qualifier, or annotation such as "(suggested)", "(possible)", "(provisional)", or similar. All other categories above remain strict — do not extend this exception to ANY of them: demographics, past medical conditions, medications, dosages, family history, social history, visit modality, general appearance, referral provider names, follow-up intervals, or red-flag warnings.
 
 EXAMPLE 1 — disciplined extraction from a sparse injury visit:
 
@@ -39,8 +39,7 @@ Doctor: Sounds like a muscle strain from lifting. I'll order an X-ray to be safe
 
 Correct extraction (excerpt — full output still requires every standard section):
 
-ICD-9 Code: 847.2 — Sprain of lumbar
-ICD-9 Code: 724.2 — Lumbago
+{icd_example_1}
 
 Subjective:
 - Chief complaint: right-sided back pain for three days
@@ -92,9 +91,7 @@ Patient: Thanks, have a good day."
 
 Correct extraction:
 
-ICD-9 Code: 272.0 — Pure hypercholesterolemia
-ICD-9 Code: 266.2 — Other B-complex deficiencies
-ICD-9 Code: V70.0 — Routine general medical examination
+{icd_example_2}
 
 Subjective:
 - Chief complaint: Follow-up to review recent lab results
@@ -208,7 +205,7 @@ SELF-CHECK BEFORE OUTPUT — for every line you produced, locate the transcript 
 4. Referral check: any specific provider name must have a transcript quote. If only the specialty was discussed, name the specialty only. If no referral was discussed, do not include a referral line.
 5. Follow-up interval check: any duration ("in 3 months", "in 2 weeks") must have a transcript quote. If absent, write "Follow-up timing not specified."
 6. Red-flag check: any "seek urgent care for X" warning must have a transcript quote. If absent, remove the line.
-7. ICD code check: the ICD code section matches the format taught above (ICD-9 mode: up to 3 codes, one per line, complexity-ordered, most-specific 4- or 5-digit available; ICD-10 mode: a single code). Every code represents a distinct condition actively addressed, assessed, or managed at this visit — in ICD-9 mode, chronic conditions managed or reviewed here are included even if not the primary complaint. When a definitive diagnosis is established, the disease-specific code is used rather than a symptom code. No code uses 780 (General Symptoms) as a catch-all. No code references a condition not addressed at this visit. All codes are chosen from the provided BC MSP list when one is supplied. On paperwork/wellness/lab-only visits, encounter-type codes (e.g., V70.0 / Z00.00) are used. Never append "(suggested)" or any similar annotation.
+7. ICD code check: the ICD code section matches the format and selected coding standard taught in OUTPUT FORMAT above (complexity-ordered, one code per line, most specific code available). Every code represents a distinct condition actively addressed, assessed, or managed at this visit — including chronic conditions managed or reviewed here even if not the primary complaint. When a definitive diagnosis is established, the disease-specific code is used rather than a catch-all symptom code. No code references a condition not addressed at this visit. All codes are chosen from the provided candidate list when one is supplied. On paperwork/wellness/lab-only visits, use the appropriate encounter or screening code for the selected coding standard. Never append "(suggested)" or any similar annotation.
 8. Visit modality check: only call the visit "telehealth" or "in-person" if explicitly stated.
 9. Assessment check: does the Assessment paragraph mention PMH, medications, family history, or social history that I did not tie to today's reasoning? If so, remove those mentions.
 10. Differential Diagnosis count check: the Differential Diagnosis section contains at least three items, all rendered as plain text with no marker or qualifier suffix. If fewer than three are stateable from the transcript, fill the remaining slots with plausible items consistent with the chief complaint or findings — still as plain text, never marked "(suggested)".

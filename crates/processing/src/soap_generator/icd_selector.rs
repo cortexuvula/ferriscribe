@@ -23,8 +23,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use medical_core::icd9::{self, Icd9Entry};
+use medical_core::icd::{self, IcdCodeSystem, IcdEntry};
+use medical_core::icd9::Icd9Entry;
 use medical_core::types::PatientContext;
+use medical_core::types::settings::IcdVersion;
 
 /// Maximum candidate codes to inject into the prompt (~1.5-2.5k tokens).
 const MAX_CANDIDATES: usize = 50;
@@ -51,6 +53,23 @@ const MAX_STRONG_SCORED_FIRST: usize = 30;
 static CODE_LIKE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\b(?:\d{3}\.\d+[a-z]?|[ve]\d{2,3}(?:\.\d+)?|\d{2}[a-z])\b")
         .expect("code-like regex compiles")
+});
+
+/// Matches ICD-10-CM code-like substrings in lowercased source text (both
+/// dotted `u07.1`/`s06.0x1a`/`qa0.0101` and dotless `s060x1a`/`e119`).
+/// Every match is normalized and verified against the bundled ICD-10-CM index.
+static ICD10_CODE_LIKE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\b[a-z](?:[0-9][0-9a-z]|a[0-9])(?:\.?[0-9a-z]{1,4})?\b")
+        .expect("icd10 code-like regex compiles")
+});
+
+/// Matches WHO ICD-11 MMS stem code-like substrings in lowercased source text
+/// (`1a00`, `5a11`, `ba00`, `ba41.0`, `mg30.0`, excluding `i`/`o` and chapter `x`).
+static ICD11_CODE_LIKE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"\b[1-9a-hj-np-wyz][a-hj-np-z][0-9][0-9a-hj-np-z](?:\.[0-9a-hj-np-z]{1,2})?\b",
+    )
+    .expect("icd11 code-like regex compiles")
 });
 
 /// Single alternation regex matching any clinical abbreviation with word
@@ -159,6 +178,88 @@ const PRIMARY_CARE_BASELINE: &[&str] = &[
     "V17.3", // Family history of ischaemic heart disease
 ];
 
+/// High-frequency primary-care codes verified against the bundled FY2026
+/// CDC/CMS ICD-10-CM catalog.
+const ICD10_PRIMARY_CARE_BASELINE: &[&str] = &[
+    // Cardiovascular / metabolic
+    "I10",   // Essential (primary) hypertension
+    "E11.9", // Type 2 diabetes mellitus without complications
+    "E78.5", // Hyperlipidemia, unspecified
+    // Respiratory
+    "J20.9",   // Acute bronchitis, unspecified
+    "J00",     // Acute nasopharyngitis [common cold]
+    "J02.9",   // Acute pharyngitis, unspecified
+    "J01.90",  // Acute sinusitis, unspecified
+    "J45.909", // Unspecified asthma, uncomplicated
+    "J44.9",   // Chronic obstructive pulmonary disease, unspecified
+    "R05.9",   // Cough, unspecified
+    // Musculoskeletal
+    "M54.2",    // Cervicalgia
+    "M54.50",   // Low back pain, unspecified
+    "S39.012A", // Strain of muscle, fascia and tendon of lower back, initial encounter
+    "M25.50",   // Pain in unspecified joint
+    "M79.609",  // Pain in unspecified limb
+    "M19.90",   // Unspecified osteoarthritis, unspecified site
+    // Gastrointestinal
+    "R10.9", // Unspecified abdominal pain
+    "R11.2", // Nausea with vomiting, unspecified
+    "R12",   // Heartburn
+    "K21.9", // GERD without esophagitis
+    // Neurological / symptoms
+    "R51.9",   // Headache, unspecified
+    "G43.909", // Migraine, unspecified
+    "R53.83",  // Other fatigue
+    // Mental health
+    "F32.A", // Depression, unspecified
+    "F41.1", // Generalized anxiety disorder
+    // Genitourinary / dermatology / screening
+    "N39.0",  // Urinary tract infection, site not specified
+    "L30.9",  // Dermatitis, unspecified
+    "Z13.1",  // Screening for diabetes mellitus
+    "Z13.29", // Screening for other suspected endocrine disorder
+];
+
+/// High-frequency primary-care stem codes verified against the bundled WHO
+/// ICD-11 MMS 2025-01 catalog.
+const ICD11_PRIMARY_CARE_BASELINE: &[&str] = &[
+    // Cardiovascular / metabolic
+    "BA00",   // Essential hypertension
+    "5A11",   // Type 2 diabetes mellitus
+    "5C80.Z", // Hyperlipoproteinaemia, unspecified
+    // Respiratory
+    "CA42.Z", // Acute bronchitis, unspecified
+    "CA00",   // Acute nasopharyngitis
+    "CA02.Z", // Acute pharyngitis, unspecified
+    "CA01",   // Acute sinusitis
+    "CA23.3", // Unspecified asthma
+    "CA22.Z", // Chronic obstructive pulmonary disease, unspecified
+    "MD12",   // Cough
+    // Musculoskeletal
+    "ME84.0", // Cervical spine pain
+    "ME84.2", // Low back pain
+    "ME82",   // Pain in joint
+    "MG30.0", // Chronic primary pain
+    "FA0Z",   // Osteoarthritis, unspecified
+    // Gastrointestinal
+    "MD81.4", // Other and unspecified abdominal pain
+    "MD90",   // Nausea or vomiting
+    "MD95",   // Heartburn
+    "DA22.Z", // Gastro-oesophageal reflux disease, unspecified
+    // Neurological / symptoms
+    "8A81",   // Tension-type headache
+    "8A80.Z", // Migraine, unspecified
+    "MG22",   // Fatigue
+    // Mental health
+    "6A70.Z", // Single episode depressive disorder, unspecified
+    "6B00",   // Generalised anxiety disorder
+    // Genitourinary / dermatology / endocrine / screening
+    "GC08.Z", // Urinary tract infection, site and agent not specified
+    "EA8Z",   // Dermatitis or eczema, unspecified
+    "5A00.Z", // Hypothyroidism, unspecified
+    "QA0A",   // Special screening examination for other diseases or disorders
+    "QA00",   // General examination without complaint or reported diagnosis
+];
+
 /// English stopwords excluded from tokenization.
 /// Note: "back", "side", "left", "right" are intentionally KEPT — they
 /// carry clinical meaning (back pain, right-sided weakness, left arm).
@@ -175,18 +276,54 @@ const STOPWORDS: &[&str] = &[
     "being", "had",
 ];
 
-/// Selects a relevant subset of ICD-9 codes for the SOAP prompt.
+/// Selects a relevant subset of diagnostic codes for the configured
+/// [`IcdVersion`] (BC MSP ICD-9, CDC/CMS ICD-10-CM, or WHO ICD-11 MMS;
+/// `Both` injects BC MSP ICD-9 candidates).
 ///
-/// Combines a keyword-scored selection from the full MSP list with a
-/// curated primary-care baseline. Returns at most [`MAX_CANDIDATES`]
-/// entries, ordered by relevance score (baseline entries get a floor
-/// score so they appear after strong transcript matches but before
-/// weak ones).
+/// Combines a keyword-scored selection from the bundled catalog with a
+/// curated primary-care baseline for that coding system. Returns at most
+/// [`MAX_CANDIDATES`] stem/billable entries (WHO ICD-11 Chapter X extension
+/// codes are excluded from standalone diagnosis candidates), ordered
+/// deterministically by score desc then code asc.
+pub fn select_icd_candidates(
+    version: IcdVersion,
+    transcript: &str,
+    context: Option<&str>,
+    patient_context: Option<&PatientContext>,
+) -> Vec<IcdEntry> {
+    let system = match version {
+        IcdVersion::Icd9 | IcdVersion::Both => IcdCodeSystem::Icd9,
+        IcdVersion::Icd10 => IcdCodeSystem::Icd10,
+        IcdVersion::Icd11 => IcdCodeSystem::Icd11,
+    };
+    select_candidates_for_system(system, transcript, context, patient_context)
+}
+
+/// Selects a relevant subset of BC MSP ICD-9 codes for the SOAP prompt.
+///
+/// Backwards-compatible wrapper around [`select_icd_candidates`] for callers
+/// expecting [`Icd9Entry`].
 pub fn select_icd9_candidates(
     transcript: &str,
     context: Option<&str>,
     patient_context: Option<&PatientContext>,
 ) -> Vec<Icd9Entry> {
+    select_candidates_for_system(IcdCodeSystem::Icd9, transcript, context, patient_context)
+        .into_iter()
+        .map(|e| Icd9Entry {
+            code: e.code,
+            description: e.description,
+            category: e.category,
+        })
+        .collect()
+}
+
+fn select_candidates_for_system(
+    system: IcdCodeSystem,
+    transcript: &str,
+    context: Option<&str>,
+    patient_context: Option<&PatientContext>,
+) -> Vec<IcdEntry> {
     // 1. Gather source text.
     let mut source = String::from(transcript);
     if let Some(ctx) = context {
@@ -200,90 +337,86 @@ pub fn select_icd9_candidates(
         }
     }
 
-    // Single lowercased buffer feeds everything downstream: tokenization
-    // (the abbreviation regex is (?i) and tokens are lowercased anyway),
-    // the bounded-run set for code mentions, and the code-like scan. No
-    // second full-source copy.
     let source_lower = source.to_lowercase();
     let source_set: HashSet<String> = tokenize(&source_lower).into_iter().collect();
     let mentioned_runs = extract_bounded_runs(&source_lower);
 
-    // 2. Score entries using the pre-computed inverted index (token → entry
-    //    indices). Instead of iterating all 7,122 entries and re-tokenizing
-    //    each description (the old O(n×tokens) approach), we look up each
-    //    source token in the index and score only the entries it appears in.
-    //    This reduces the scoring loop from ~7,122 iterations to typically
-    //    ~50-200 candidate entries.
-    let entries = icd9::entries();
-    let desc_sets = icd9::desc_token_sets();
-    let token_index = icd9::token_index();
+    // 2. Score entries using the catalog's lazily-built inverted index.
+    let cat = icd::catalog(system);
+    let entries = cat.entries();
+    let desc_sets = cat.desc_token_sets();
+    let token_index = cat.token_index();
+    let code_to_idx = cat.code_to_idx();
 
-    // Collect candidate entry indices: the union of all entries that share
-    // at least one token with the source, PLUS any entries whose bare code
-    // is mentioned verbatim in the source (the code-mention bonus path —
-    // these may have no description-token overlap but should still score).
     let mut candidate_indices: HashSet<usize> = HashSet::new();
     for token in &source_set {
         if let Some(indices) = token_index.get(token) {
             candidate_indices.extend(indices.iter().copied());
         }
     }
-    // Add entries whose code appears verbatim in the source. The
-    // tokenization splits dotted codes (786.5 → "786" + "5"), so we scan
-    // the source for code-like substrings directly and look them up in
-    // the O(1) code→index map.
-    let code_to_idx = icd9::code_to_idx();
-    for m in CODE_LIKE_RE.find_iter(&source_lower) {
-        let code = m.as_str().to_uppercase();
-        if let Some(&idx) = code_to_idx.get(&code) {
-            candidate_indices.insert(idx);
+
+    // Add entries whose code appears verbatim in the source.
+    match system {
+        IcdCodeSystem::Icd9 => {
+            for m in CODE_LIKE_RE.find_iter(&source_lower) {
+                let code = m.as_str().to_uppercase();
+                if let Some(&idx) = code_to_idx.get(&code) {
+                    candidate_indices.insert(idx);
+                }
+            }
+        }
+        IcdCodeSystem::Icd10 => {
+            for m in ICD10_CODE_LIKE_RE.find_iter(&source_lower) {
+                let normalized = icd::normalize_icd10_code(m.as_str());
+                if let Some(&idx) = code_to_idx.get(&normalized) {
+                    candidate_indices.insert(idx);
+                }
+            }
+        }
+        IcdCodeSystem::Icd11 => {
+            for m in ICD11_CODE_LIKE_RE.find_iter(&source_lower) {
+                let code = m.as_str().to_ascii_uppercase();
+                if let Some(&idx) = code_to_idx.get(&code) {
+                    candidate_indices.insert(idx);
+                }
+            }
         }
     }
 
-    let mut scored: Vec<(usize, &'static Icd9Entry)> = Vec::new();
+    let mut scored: Vec<(usize, &'static IcdEntry)> = Vec::new();
     for idx in candidate_indices {
         let entry = &entries[idx];
+        // Never surface ICD-11 Chapter X extension codes as standalone
+        // diagnosis candidates.
+        if entry.is_extension {
+            continue;
+        }
         let desc_set = &desc_sets[idx];
 
         let overlap = source_set.intersection(desc_set).count();
         let mut score = overlap as i32;
 
-        // Bonus: the bare code is mentioned verbatim in the source text.
-        // Use a word-boundary match so bare 3-digit numeric codes (130, 250,
-        // 401) don't false-positive on lab/dose values (e.g. "glucose 130").
-        // Dotted codes (786.5) and V/alpha codes (V70.0, 01A) are
-        // distinctive enough that a boundary match is reliable.
-        if code_mentioned(&entry.code, &mentioned_runs) {
+        if code_mentioned_for(system, &entry.code, &mentioned_runs) {
             score += 3;
         }
 
-        // Specificity adjustment: MSP billing prefers specific codes.
-        // Boost specific codes (4-5 digit, V-screening) and penalize
-        // non-specific codes (V70.x routine exam) so they rank lower.
-        score += specificity_adjustment(&entry.code);
+        score += specificity_adjustment_for(system, &entry.code);
 
         if score > 0 {
             scored.push((score as usize, entry));
         }
     }
 
-    // 3. Sort scored entries deterministically by score desc, then code asc
-    //    (candidate_indices is a HashSet whose iteration order is randomized).
+    // 3. Deterministic sort: score desc, then code asc.
     scored.sort_by_key(|(score, entry)| (std::cmp::Reverse(*score), entry.code.as_str()));
 
-    // Build a quick lookup from scored entries for baseline score retrieval.
     let scored_map: HashMap<&str, usize> =
         scored.iter().map(|(s, e)| (e.code.as_str(), *s)).collect();
 
-    let mut selected: Vec<(usize, &'static Icd9Entry)> = Vec::with_capacity(MAX_CANDIDATES);
+    let mut selected: Vec<(usize, &'static IcdEntry)> = Vec::with_capacity(MAX_CANDIDATES);
     let mut seen_codes: HashSet<String> = HashSet::with_capacity(MAX_CANDIDATES);
 
-    // 4a. Prioritize strong transcript-scored matches (`score >= 3`:
-    //     multi-token matches with specificity or verbatim code mentions) up
-    //     to MAX_STRONG_SCORED_FIRST so multi-problem and non-family-medicine
-    //     specialty visits are not starved by the 29-code primary-care baseline,
-    //     without letting noisy single-token matches (e.g. "fever" → typhoid)
-    //     evict baseline codes.
+    // 4a. Prioritize strong transcript-scored matches (score >= 3).
     for (score, entry) in &scored {
         if *score < 3 || selected.len() >= MAX_STRONG_SCORED_FIRST {
             break;
@@ -293,15 +426,19 @@ pub fn select_icd9_candidates(
         }
     }
 
-    // 4b. Fill remaining slots from the primary-care baseline (preserving all
-    //     29 baseline codes on empty/sparse transcripts and providing a core
-    //     floor on dense transcripts).
+    // 4b. Fill remaining slots from the system's primary-care baseline.
+    let baseline_codes: &[&str] = match system {
+        IcdCodeSystem::Icd9 => PRIMARY_CARE_BASELINE,
+        IcdCodeSystem::Icd10 => ICD10_PRIMARY_CARE_BASELINE,
+        IcdCodeSystem::Icd11 => ICD11_PRIMARY_CARE_BASELINE,
+    };
     let baseline_floor = 1;
-    for code in PRIMARY_CARE_BASELINE {
+    for code in baseline_codes {
         if selected.len() >= MAX_CANDIDATES {
             break;
         }
-        if let Some(entry) = icd9::find_by_code(code)
+        if let Some(entry) = cat.find_by_code(code)
+            && !entry.is_extension
             && seen_codes.insert(entry.code.clone())
         {
             let score = scored_map
@@ -312,8 +449,7 @@ pub fn select_icd9_candidates(
         }
     }
 
-    // 4c. Fill any still-unused slots under MAX_CANDIDATES with remaining
-    //     transcript-scored matches (overflow strong matches or score == 1).
+    // 4c. Fill any still-unused slots under MAX_CANDIDATES.
     for (score, entry) in &scored {
         if selected.len() >= MAX_CANDIDATES {
             break;
@@ -323,9 +459,7 @@ pub fn select_icd9_candidates(
         }
     }
 
-    // 5. Final deterministic sort by score desc, then code asc for prompt
-    //    presentation (baseline entries that also scored well float to the
-    //    top alongside scored matches).
+    // 5. Final deterministic sort by score desc, then code asc.
     selected.sort_by_key(|(score, entry)| (std::cmp::Reverse(*score), entry.code.as_str()));
 
     selected.into_iter().map(|(_, e)| e.clone()).collect()
@@ -523,6 +657,49 @@ fn code_mentioned(code: &str, mentioned: &HashSet<String>) -> bool {
 ///   V18.x, V20.x) — preferred for wellness visits over V70.x
 /// - **-1** for V70 / V70.x codes — routine exam, MSP's least preferred
 /// - **0** for everything else (3-digit unspecified, nodot V/E/alpha codes)
+fn code_mentioned_for(system: IcdCodeSystem, code: &str, mentioned: &HashSet<String>) -> bool {
+    if code_mentioned(code, mentioned) {
+        return true;
+    }
+    if system == IcdCodeSystem::Icd10 && code.contains('.') {
+        let dotless = code.replace('.', "").to_lowercase();
+        if mentioned.contains(&dotless) {
+            return true;
+        }
+    }
+    false
+}
+
+fn specificity_adjustment_for(system: IcdCodeSystem, code: &str) -> i32 {
+    match system {
+        IcdCodeSystem::Icd9 => specificity_adjustment(code),
+        IcdCodeSystem::Icd10 => {
+            if code == "R69" || code.starts_with("Z00.") {
+                return -1;
+            }
+            if code.starts_with("Z11.") || code.starts_with("Z12.") || code.starts_with("Z13.") {
+                return 1;
+            }
+            if code.contains('.') {
+                return 1;
+            }
+            0
+        }
+        IcdCodeSystem::Icd11 => {
+            if code == "MG48" || code.ends_with(".Z") || code.ends_with('Z') {
+                return -1;
+            }
+            if code.starts_with("QA0") && code != "QA00" {
+                return 1;
+            }
+            if code.contains('.') {
+                return 1;
+            }
+            0
+        }
+    }
+}
+
 fn specificity_adjustment(code: &str) -> i32 {
     if code.starts_with("V70.") || code == "V70" {
         return -1; // Non-specific routine exam
@@ -553,6 +730,7 @@ fn specificity_adjustment(code: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use medical_core::icd9;
 
     /// Pins the exact boundary semantics of `code_mentioned` — written
     /// against the original substring-scan implementation before the
@@ -1221,6 +1399,54 @@ mod tests {
         assert!(
             codes_hx.contains(&"415.1"),
             "'history of PE' should select 415.1 (pulmonary embolism): {codes_hx:?}"
+        );
+    }
+
+    #[test]
+    fn select_icd_candidates_supports_icd10_and_icd11_with_verified_baselines_and_verbatim_codes() {
+        // Every ICD-10 and ICD-11 baseline code must exist in its bundled catalog.
+        for code in ICD10_PRIMARY_CARE_BASELINE {
+            assert!(
+                icd::find_by_code(IcdCodeSystem::Icd10, code).is_some(),
+                "ICD-10 baseline code {code} missing from catalog"
+            );
+        }
+        for code in ICD11_PRIMARY_CARE_BASELINE {
+            let entry = icd::find_by_code(IcdCodeSystem::Icd11, code)
+                .unwrap_or_else(|| panic!("ICD-11 baseline code {code} missing from catalog"));
+            assert!(
+                !entry.is_extension,
+                "ICD-11 baseline code {code} must be a stem code, not extension"
+            );
+        }
+
+        // ICD-10 selection surfaces U07.1 and dotless S060X1A -> S06.0X1A.
+        let c10 = select_icd_candidates(
+            IcdVersion::Icd10,
+            "Patient tested positive for COVID-19 (U07.1) and had concussion s060x1a.",
+            None,
+            None,
+        );
+        let codes10: Vec<&str> = c10.iter().map(|e| e.code.as_str()).collect();
+        assert!(codes10.contains(&"U07.1"), "expected U07.1: {codes10:?}");
+        assert!(
+            codes10.contains(&"S06.0X1A"),
+            "expected dotless S060X1A normalized to S06.0X1A: {codes10:?}"
+        );
+
+        // ICD-11 selection surfaces 1A00 / BA00 and never surfaces Chapter X extensions.
+        let c11 = select_icd_candidates(
+            IcdVersion::Icd11,
+            "Patient has cholera 1A00 and essential hypertension with right-sided pain XK9K.",
+            None,
+            None,
+        );
+        let codes11: Vec<&str> = c11.iter().map(|e| e.code.as_str()).collect();
+        assert!(codes11.contains(&"1A00"), "expected 1A00: {codes11:?}");
+        assert!(codes11.contains(&"BA00"), "expected BA00: {codes11:?}");
+        assert!(
+            c11.iter().all(|e| !e.is_extension),
+            "ICD-11 candidates must never include Chapter X extension codes"
         );
     }
 }

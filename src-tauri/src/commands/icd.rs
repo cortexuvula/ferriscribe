@@ -1,9 +1,69 @@
-//! Tauri command exposing the bundled BC MSP ICD-9 code set to the
-//! frontend for post-generation validation of SOAP-note codes.
+//! Tauri commands exposing offline ICD code validation and BC MSP ICD-9
+//! lookups to the frontend for post-generation validation of SOAP-note codes.
 
 use std::collections::HashMap;
 
-use medical_core::error::AppResult;
+use serde::Deserialize;
+
+use medical_core::error::{AppError, AppResult};
+use medical_core::icd::{self, IcdCodeSystem, IcdValidationResult};
+
+/// Maximum number of codes accepted in a single `validate_icd_codes` IPC call.
+/// Callers with larger lists must chunk them.
+pub const MAX_VALIDATE_ICD_CODES: usize = 64;
+
+/// Maximum byte/character length accepted for any single code string in
+/// `validate_icd_codes` (covers generous ICD-11 postcoordinated clusters while
+/// rejecting unbounded payloads).
+pub const MAX_VALIDATE_ICD_CODE_CHARS: usize = 128;
+
+/// One code validation item sent by the frontend to [`validate_icd_codes`].
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct IcdCodeValidationRequest {
+    pub code: String,
+    pub kind: IcdCodeSystem,
+}
+
+/// Validate a bounded batch of ICD-9, ICD-10-CM, or WHO ICD-11 MMS codes
+/// (including ICD-11 postcoordinated clusters) against the offline bundled
+/// catalogs in Rust.
+///
+/// Avoids shipping the 74,719-entry ICD-10-CM or 35,339-entry ICD-11 MMS
+/// catalogs over IPC to JavaScript. Official descriptions are never truncated;
+/// WHO ICD-11 entries preserve official titles and URIs per WHO License
+/// §§1.2.2(c)–1.2.4, with parent-qualified/composed text returned separately
+/// in `display_description`.
+///
+/// # Bounds
+/// - At most [`MAX_VALIDATE_ICD_CODES`] (64) items per call.
+/// - Each `code` string must be at most [`MAX_VALIDATE_ICD_CODE_CHARS`] (128)
+///   characters.
+#[tauri::command]
+pub async fn validate_icd_codes(
+    codes: Vec<IcdCodeValidationRequest>,
+) -> AppResult<Vec<IcdValidationResult>> {
+    if codes.len() > MAX_VALIDATE_ICD_CODES {
+        return Err(AppError::InvalidInput(format!(
+            "validate_icd_codes accepts at most {MAX_VALIDATE_ICD_CODES} codes per request (received {})",
+            codes.len()
+        )));
+    }
+    for (idx, item) in codes.iter().enumerate() {
+        let char_len = item.code.chars().count();
+        if char_len > MAX_VALIDATE_ICD_CODE_CHARS {
+            return Err(AppError::InvalidInput(format!(
+                "validate_icd_codes item {idx} exceeds maximum length of {MAX_VALIDATE_ICD_CODE_CHARS} characters (received {char_len})"
+            )));
+        }
+    }
+
+    tracing::debug!(count = codes.len(), "validate_icd_codes");
+
+    Ok(codes
+        .into_iter()
+        .map(|item| icd::validate_code(item.kind, &item.code))
+        .collect())
+}
 
 /// Returns all 7,122 BC MSP ICD-9 diagnostic codes as a sorted vector.
 ///
@@ -59,5 +119,122 @@ mod tests {
             Some("DIABETES WITH RENAL MANIFESTATIONS")
         );
         assert!(map.get("V70.0").is_some_and(|d| !d.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn validate_icd_codes_validates_normalizes_and_preserves_who_uri() {
+        let results = validate_icd_codes(vec![
+            IcdCodeValidationRequest {
+                code: "401.9".into(),
+                kind: IcdCodeSystem::Icd9,
+            },
+            IcdCodeValidationRequest {
+                code: "u07.1".into(),
+                kind: IcdCodeSystem::Icd10,
+            },
+            IcdCodeValidationRequest {
+                code: "S060X1A".into(),
+                kind: IcdCodeSystem::Icd10,
+            },
+            IcdCodeValidationRequest {
+                code: "BA41.0&XA7RE3&XA7NQ7".into(),
+                kind: IcdCodeSystem::Icd11,
+            },
+            IcdCodeValidationRequest {
+                code: "XA7RE3".into(),
+                kind: IcdCodeSystem::Icd11,
+            },
+            IcdCodeValidationRequest {
+                code: "Z99.999".into(),
+                kind: IcdCodeSystem::Icd10,
+            },
+        ])
+        .await
+        .expect("bounded validation must succeed");
+
+        assert_eq!(results.len(), 6);
+
+        // ICD-9 BC MSP
+        assert!(results[0].valid);
+        assert_eq!(results[0].normalized_code, "401.9");
+        assert!(
+            results[0]
+                .display_description
+                .as_deref()
+                .is_some_and(|d| d.contains("ESSENTIAL HYPERTENSION"))
+        );
+
+        // ICD-10-CM U07.1 (case-normalized)
+        assert!(results[1].valid);
+        assert_eq!(results[1].normalized_code, "U07.1");
+        assert!(
+            results[1]
+                .official_description
+                .as_deref()
+                .is_some_and(|d| d.contains("COVID-19"))
+        );
+
+        // Dotless ICD-10-CM normalized to dotted canonical form
+        assert!(results[2].valid);
+        assert_eq!(results[2].normalized_code, "S06.0X1A");
+        assert!(results[2].official_description.is_some());
+
+        // ICD-11 postcoordinated cluster valid + preserves WHO URI + separate display description
+        assert!(results[3].valid);
+        assert_eq!(results[3].normalized_code, "BA41.0&XA7RE3&XA7NQ7");
+        assert!(
+            results[3]
+                .uri
+                .as_deref()
+                .is_some_and(|u| u.starts_with("http://id.who.int/icd/"))
+        );
+        assert!(results[3].official_description.is_some());
+        assert!(
+            results[3]
+                .display_description
+                .as_deref()
+                .is_some_and(|d| d.contains("; ") && d.contains("Anterior wall of heart"))
+        );
+
+        // Standalone ICD-11 extension code rejected
+        assert!(!results[4].valid);
+
+        // Non-existent ICD-10 code rejected
+        assert!(!results[5].valid);
+    }
+
+    #[tokio::test]
+    async fn validate_icd_codes_rejects_over_limit_batches_and_oversized_codes() {
+        let too_many: Vec<IcdCodeValidationRequest> = (0..=MAX_VALIDATE_ICD_CODES)
+            .map(|_| IcdCodeValidationRequest {
+                code: "I10".into(),
+                kind: IcdCodeSystem::Icd10,
+            })
+            .collect();
+        let err = validate_icd_codes(too_many)
+            .await
+            .expect_err("65 items must fail");
+        assert!(matches!(err, AppError::InvalidInput(_)), "got: {err:?}");
+
+        let too_long = vec![IcdCodeValidationRequest {
+            code: "A".repeat(MAX_VALIDATE_ICD_CODE_CHARS + 1),
+            kind: IcdCodeSystem::Icd11,
+        }];
+        let err = validate_icd_codes(too_long)
+            .await
+            .expect_err("129-char code must fail");
+        assert!(matches!(err, AppError::InvalidInput(_)), "got: {err:?}");
+
+        // Boundary: exactly 64 items and 128 chars are accepted.
+        let at_limit: Vec<IcdCodeValidationRequest> = (0..MAX_VALIDATE_ICD_CODES)
+            .map(|_| IcdCodeValidationRequest {
+                code: "I10".into(),
+                kind: IcdCodeSystem::Icd10,
+            })
+            .collect();
+        let ok = validate_icd_codes(at_limit)
+            .await
+            .expect("64 items must succeed");
+        assert_eq!(ok.len(), MAX_VALIDATE_ICD_CODES);
     }
 }

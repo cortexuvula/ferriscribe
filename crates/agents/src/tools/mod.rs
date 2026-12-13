@@ -8,7 +8,7 @@
 //!
 //! | Tool | Registered name | Purpose |
 //! |---|---|---|
-//! | [`IcdLookupTool`] | `search_icd_codes` | Substring search over common ICD-10 codes |
+//! | [`IcdLookupTool`] | `search_icd_codes` | Offline indexed search over bundled BC MSP ICD-9, CDC/CMS ICD-10-CM, and WHO ICD-11 MMS catalogs |
 //! | [`DrugInteractionTool`] | `lookup_drug_interactions` | Pairwise drug-interaction check |
 //! | [`VitalsExtractorTool`] | `extract_vitals` | Regex extraction of vital signs from text |
 //! | [`RagSearchTool`] | `search_knowledge_base` | Hybrid vector + BM25 knowledge-base search |

@@ -24,7 +24,7 @@ impl Agent for SynopsisAgent {
         SOAP note summaries from detailed clinical encounters. Your output must always be under 200 words while \
         preserving all clinically significant information. Structure every summary as: SUBJECTIVE (chief complaint, \
         relevant history, patient-reported symptoms in 1-2 sentences), OBJECTIVE (pertinent vital signs and \
-        examination findings in 1-2 sentences), ASSESSMENT (primary diagnosis with ICD-9 code and key \
+        examination findings in 1-2 sentences), ASSESSMENT (primary diagnosis with ICD code and key \
         differentials if relevant), and PLAN (top 3-5 action items: medications, orders, referrals, follow-up). \
         Omit non-essential details and normal findings unless clinically relevant. Use standard medical \
         abbreviations to maximize information density. Prioritize accuracy over completeness — never infer \

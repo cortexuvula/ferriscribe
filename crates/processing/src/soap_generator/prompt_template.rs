@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use medical_core::icd9::Icd9Entry;
+use medical_core::icd::{self, IcdCodeSystem, IcdEntry};
 use medical_core::types::settings::{IcdVersion, SoapTemplate};
 
 use crate::prompt_resolver::resolve_prompt;
@@ -28,48 +28,68 @@ use super::SoapPromptConfig;
 fn soap_placeholders(
     icd_version: IcdVersion,
     template: &SoapTemplate,
-    icd9_candidates: &[Icd9Entry],
+    icd_candidates_in: &[IcdEntry],
 ) -> HashMap<&'static str, String> {
     let (icd_instruction, icd_label) = icd_code_parts(icd_version.clone());
+    let (icd_example_1, icd_example_2) = icd_example_blocks(icd_version.clone());
     let template_guidance = template_guidance_text(template);
-    let icd_candidates = icd_candidates_block(icd_version, icd9_candidates);
+    let icd_candidates = icd_candidates_block(icd_version, icd_candidates_in);
 
     let mut map = HashMap::new();
     map.insert("icd_instruction", icd_instruction.to_string());
     map.insert("icd_label", icd_label.to_string());
+    map.insert("icd_example_1", icd_example_1.to_string());
+    map.insert("icd_example_2", icd_example_2.to_string());
     map.insert("template_guidance", template_guidance.to_string());
     map.insert("icd_candidates", icd_candidates);
     map
 }
 
-/// Format the ICD-9 candidate list for prompt injection.
+fn icd_example_blocks(version: IcdVersion) -> (&'static str, &'static str) {
+    match version {
+        IcdVersion::Icd9 | IcdVersion::Both => (
+            "ICD-9 Code: 847.2 — Sprain of lumbar\nICD-9 Code: 724.2 — Lumbago",
+            "ICD-9 Code: 272.0 — Pure hypercholesterolemia\nICD-9 Code: 266.2 — Other B-complex deficiencies\nICD-9 Code: V70.0 — Routine general medical examination",
+        ),
+        IcdVersion::Icd10 => (
+            "ICD-10 Code: S39.012A — Strain of muscle, fascia and tendon of lower back, initial encounter\nICD-10 Code: M54.50 — Low back pain, unspecified",
+            "ICD-10 Code: E78.00 — Pure hypercholesterolemia, unspecified\nICD-10 Code: E53.8 — Deficiency of other specified B group vitamins\nICD-10 Code: Z00.00 — Encounter for general adult medical examination without abnormal findings",
+        ),
+        IcdVersion::Icd11 => (
+            "ICD-11 Code: ME84.2 — Low back pain",
+            "ICD-11 Code: 5C80.0 — Hypercholesterolaemia\nICD-11 Code: 5B5F — Vitamin B12 deficiency\nICD-11 Code: QA00 — General examination or investigation of persons without complaint or reported diagnosis",
+        ),
+    }
+}
+
+/// Format the candidate code list for prompt injection for the selected ICD
+/// coding standard (BC MSP ICD-9, CDC/CMS ICD-10-CM, or WHO ICD-11 MMS).
 ///
-/// Returns an empty string for ICD-10-only mode (no bundled ICD-10
-/// list) and when the candidate list is empty. The block instructs the
-/// model to select from the provided BC MSP-accepted codes.
-fn icd_candidates_block(icd_version: IcdVersion, candidates: &[Icd9Entry]) -> String {
-    let inject_icd9 = matches!(icd_version, IcdVersion::Icd9 | IcdVersion::Both);
-    if !inject_icd9 || candidates.is_empty() {
+/// Returns an empty string when `candidates` is empty.
+fn icd_candidates_block(icd_version: IcdVersion, candidates: &[IcdEntry]) -> String {
+    if candidates.is_empty() {
         return String::new();
     }
+    let (system, header) = match icd_version {
+        IcdVersion::Icd9 | IcdVersion::Both => (
+            IcdCodeSystem::Icd9,
+            "ICD-9 CODE SELECTION — choose up to 3 ICD-9 codes from this BC MSP-accepted list, one per line, ordered by clinical complexity (most complex first). Use the most specific code available (4- or 5-digit preferred). Prefer screening codes (V77.x for endocrine/metabolic such as V77.0 thyroid or V77.1 diabetes, V81.x for cardiovascular/respiratory/genitourinary, V16.x for family history of cancer) for wellness/preventive visits. Avoid non-specific codes like V70.x unless the visit truly has no diagnosable complaint. If none fits, choose the closest unspecified \".9\" variant:\n",
+        ),
+        IcdVersion::Icd10 => (
+            IcdCodeSystem::Icd10,
+            "ICD-10 CODE SELECTION — choose up to 3 ICD-10-CM codes from this accepted list, one per line, ordered by clinical complexity (most complex first). Use the most specific billable code available (including laterality and 7th-character encounter extensions where applicable). Prefer screening codes (Z11.x–Z13.x) for preventive visits and avoid R69 or Z00.00 when a specific condition was addressed:\n",
+        ),
+        IcdVersion::Icd11 => (
+            IcdCodeSystem::Icd11,
+            "ICD-11 CODE SELECTION — choose up to 3 WHO ICD-11 MMS stem codes from this accepted list, one per line, ordered by clinical complexity (most complex first). Emit stem codes only (do not construct postcoordinated clusters). Prefer the most specific stem sub-code available and avoid unspecified catch-all codes (MG48) when a specific condition was addressed:\n",
+        ),
+    };
+    let cat = icd::catalog(system);
     let mut out = String::with_capacity(candidates.len() * 80);
-    out.push_str("ICD-9 CODE SELECTION — choose up to 3 ICD-9 codes from this BC MSP-accepted list, one per line, ordered by clinical complexity (most complex first). Use the most specific code available (4- or 5-digit preferred). Prefer screening codes (V77.x for endocrine/metabolic such as V77.0 thyroid or V77.1 diabetes, V81.x for cardiovascular/respiratory/genitourinary, V16.x for family history of cancer) for wellness/preventive visits. Avoid non-specific codes like V70.x unless the visit truly has no diagnosable complaint. If none fits, choose the closest unspecified \".9\" variant:\n");
+    out.push_str(header);
     for entry in candidates {
-        // Use the parent-qualified description so terse BC MSP child fragments
-        // (e.g. 847.2 "LUMBAR", 401.9 "NOT SPECIFIED AS MALIGNANT OR BENIGN")
-        // carry their clinical subject in the prompt.
-        let qualified = medical_core::icd9::qualified_description_for(entry);
-        // Sanitize description as a defense-in-depth measure against prompt
-        // injection (the ICD data is trusted government data compiled at
-        // build time, but this prevents future regressions if the source
-        // changes). Applied before truncation so a sanitizer that strips
-        // content cannot push a suffix past the truncation boundary.
+        let qualified = cat.qualified_description_for(entry);
         let sanitized = crate::soap_generator::user_prompt::sanitize_prompt(&qualified);
-        // Truncate long descriptions to keep the prompt lean while leaving
-        // room for both parent and child segments of parent-qualified MSP
-        // descriptions. Truncate by char count (not byte index) — MSP
-        // descriptions contain en-dashes and other multi-byte chars that
-        // would panic a byte slice.
         const MAX_DESC_CHARS: usize = 100;
         let char_count = sanitized.chars().count();
         let desc = if char_count > MAX_DESC_CHARS {
@@ -88,26 +108,29 @@ fn icd_candidates_block(icd_version: IcdVersion, candidates: &[Icd9Entry]) -> St
 /// biller in either case). Encodes the CPSBC "up to 3 codes, complexity-
 /// ordered, most-specific available" guidance plus an explicit under-coding
 /// guard so a trivial visit is not padded to reach 3.
-const ICD9_MULTI_CODE_BODY: &str = "ICD-9 Codes (up to 3, one per line, most clinically complex first): [List each code on its own line as \"ICD-9 Code: <code> — <brief description>\". Use the most specific code available (4- or 5-digit preferred over 3-digit) — e.g., 250.3 (diabetes with renal manifestations) rather than 250.0 (diabetes without mention of complication). Include every distinct condition actively addressed, assessed, or managed at this visit — not just the primary complaint. When a chronic condition (diabetes, hypertension, COPD, heart failure, depression, etc.) is managed or reviewed, include its code even if it is not the primary reason for the visit. When a definitive diagnosis is established, use the disease-specific code rather than a symptom code; if workup is still in progress, use the most specific symptom code for the presenting complaint. Do not use 780 (General Symptoms) as a catch-all. Avoid non-specific routine-exam codes (V70.x) — prefer screening codes (V77.0 for thyroid, V77.1 for diabetes, V81.x for cardiovascular/respiratory/genitourinary, V16.x for family history of cancer) when the visit is a screening or wellness encounter. Prefer fewer codes for simple visits — a single acute complaint with no comorbidities managed at the visit correctly uses one code; do not pad to reach 3.]";
+const ICD9_MULTI_CODE_BODY: &str = "ICD-9 Codes (up to 3, one per line, most clinically complex first): [List each code on its own line as \"ICD-9 Code: <code> — <brief description>\". Use the most specific code available (4- or 5-digit preferred over 3-digit) — e.g., 250.3 (diabetes with renal manifestations) rather than 250.0 (diabetes without mention of complication). Include every distinct condition actively addressed, assessed, or managed at this visit — not just the primary complaint. When a chronic condition (diabetes, hypertension, COPD, heart failure, depression, etc.) is managed or reviewed, include its code even if it is not the primary reason for the visit. When a definitive diagnosis is established, use the disease-specific code rather than a symptom code; if workup is still in progress, use the most specific symptom code for the presenting complaint (e.g., 786.5 chest pain, 780.6 fever, 784.0 headache). Do not use 780 (General Symptoms) as a catch-all. Avoid non-specific routine-exam codes (V70.x) — prefer screening codes (V77.0 for thyroid, V77.1 for diabetes, V81.x for cardiovascular/respiratory/genitourinary, V16.x for family history of cancer) when the visit is a screening or wellness encounter. Prefer fewer codes for simple visits — a single acute complaint with no comorbidities managed at the visit correctly uses one code; do not pad to reach 3.]";
+
+/// Multi-code complexity-ordered ICD-10-CM instruction body.
+const ICD10_MULTI_CODE_BODY: &str = "ICD-10 Codes (up to 3, one per line, most clinically complex first): [List each code on its own line as \"ICD-10 Code: <code> — <brief description>\". Use the most specific billable ICD-10-CM code available (3–7 characters, including laterality and 7th-character encounter extensions when supported by the transcript) — e.g., E11.22 (type 2 diabetes with diabetic chronic kidney disease) rather than E11.9 (type 2 diabetes without complications). Include every distinct condition actively addressed, assessed, or managed at this visit, including chronic conditions reviewed here. Use definitive disease codes when established; otherwise use the most specific symptom code (e.g., R07.9 chest pain, R50.9 fever, R51.9 headache) rather than R69 as a catch-all. For paperwork-only / wellness / lab-review visits with no diagnosable complaint, prefer screening codes (Z13.1, Z13.29) or a routine-encounter code such as Z00.00. Prefer fewer codes for simple visits — do not pad to reach 3.]";
+
+/// Multi-code complexity-ordered WHO ICD-11 MMS stem-code instruction body.
+const ICD11_MULTI_CODE_BODY: &str = "ICD-11 Codes (up to 3, one per line, most clinically complex first): [List each code on its own line as \"ICD-11 Code: <code> — <brief description>\". Use official WHO ICD-11 MMS stem codes only (e.g., 5A11 type 2 diabetes mellitus, BA00 essential hypertension) — do not invent postcoordinated clusters unless explicitly dictated. Include every distinct condition actively addressed, assessed, or managed at this visit, including chronic conditions reviewed here. Use definitive disease codes when established; otherwise use the most specific symptom stem code (e.g., MD30.Z chest pain, MG26 fever, 8A81 tension-type headache) rather than MG48 as a catch-all. For paperwork-only / wellness / lab-review visits with no diagnosable complaint, use a screening or routine-encounter stem code such as QA0A or QA00. Prefer fewer codes for simple visits — do not pad to reach 3.]";
 
 /// The `both`-mode label: the ICD-9 multi-code body followed by the
 /// single-code ICD-10 line. Pre-composed as a const so the function can
 /// return `&'static str` without allocating.
 const ICD9_AND_10_LABEL: &str = concat!(
-    "ICD-9 Codes (up to 3, one per line, most clinically complex first): [List each code on its own line as \"ICD-9 Code: <code> — <brief description>\". Use the most specific code available (4- or 5-digit preferred over 3-digit) — e.g., 250.3 (diabetes with renal manifestations) rather than 250.0 (diabetes without mention of complication). Include every distinct condition actively addressed, assessed, or managed at this visit — not just the primary complaint. When a chronic condition (diabetes, hypertension, COPD, heart failure, depression, etc.) is managed or reviewed, include its code even if it is not the primary reason for the visit. When a definitive diagnosis is established, use the disease-specific code rather than a symptom code; if workup is still in progress, use the most specific symptom code for the presenting complaint. Do not use 780 (General Symptoms) as a catch-all. Avoid non-specific routine-exam codes (V70.x) — prefer screening codes (V77.0 for thyroid, V77.1 for diabetes, V81.x for cardiovascular/respiratory/genitourinary, V16.x for family history of cancer) when the visit is a screening or wellness encounter. Prefer fewer codes for simple visits — a single acute complaint with no comorbidities managed at the visit correctly uses one code; do not pad to reach 3.]",
-    "\nICD-10 Code: [specific code reflecting the visit's primary issue.]"
+    "ICD-9 Codes (up to 3, one per line, most clinically complex first): [List each code on its own line as \"ICD-9 Code: <code> — <brief description>\". Use the most specific code available (4- or 5-digit preferred over 3-digit) — e.g., 250.3 (diabetes with renal manifestations) rather than 250.0 (diabetes without mention of complication). Include every distinct condition actively addressed, assessed, or managed at this visit — not just the primary complaint. When a chronic condition (diabetes, hypertension, COPD, heart failure, depression, etc.) is managed or reviewed, include its code even if it is not the primary reason for the visit. When a definitive diagnosis is established, use the disease-specific code rather than a symptom code; if workup is still in progress, use the most specific symptom code for the presenting complaint (e.g., 786.5 chest pain, 780.6 fever, 784.0 headache). Do not use 780 (General Symptoms) as a catch-all. Avoid non-specific routine-exam codes (V70.x) — prefer screening codes (V77.0 for thyroid, V77.1 for diabetes, V81.x for cardiovascular/respiratory/genitourinary, V16.x for family history of cancer) when the visit is a screening or wellness encounter. Prefer fewer codes for simple visits — a single acute complaint with no comorbidities managed at the visit correctly uses one code; do not pad to reach 3.]",
+    "\nICD-10 Code: [specific code reflecting the visit's primary issue. For paperwork-only / wellness / lab-review visits with no diagnosable complaint, use a routine-encounter code such as Z00.00.]"
 );
 
 fn icd_code_parts(version: IcdVersion) -> (&'static str, &'static str) {
     match version {
         IcdVersion::Icd9 => ("ICD-9 code", ICD9_MULTI_CODE_BODY),
-        // ICD-9 uses the same multi-code complexity body as pure ICD-9
-        // mode (BC MSP bills ICD-9); ICD-10 stays single-code.
+        IcdVersion::Icd10 => ("ICD-10 code", ICD10_MULTI_CODE_BODY),
+        IcdVersion::Icd11 => ("ICD-11 code", ICD11_MULTI_CODE_BODY),
+        // `Both` preserves historical semantics: up to 3 ICD-9 + 1 ICD-10.
         IcdVersion::Both => ("both ICD-9 and ICD-10 codes", ICD9_AND_10_LABEL),
-        IcdVersion::Icd10 => (
-            "ICD-10 code",
-            "ICD-10 Code: [specific code reflecting the visit's primary issue. For paperwork-only / wellness / lab-review visits with no diagnosable complaint, use a routine-encounter code such as Z00.00.]",
-        ),
     }
 }
 
@@ -191,7 +214,7 @@ pub fn build_soap_prompt(config: &SoapPromptConfig) -> String {
     let placeholders = soap_placeholders(
         config.icd_version.clone(),
         &config.template,
-        &config.icd9_candidates,
+        &config.icd_candidates,
     );
 
     if let Some(custom) = config.custom_prompt.as_deref().filter(|s| !s.is_empty()) {
@@ -314,8 +337,17 @@ mod tests {
             ..Default::default()
         };
         let prompt = build_soap_prompt(&config);
-        assert!(prompt.contains("ICD-10 Code: [specific code"));
+        assert!(prompt.contains("ICD-10 Codes (up to 3"));
         assert!(prompt.contains("Z00.00"));
+        assert!(prompt.contains("E11.22"));
+        assert!(
+            !prompt.contains("BC MSP"),
+            "ICD-10 prompt must not leak BC MSP"
+        );
+        assert!(
+            !prompt.contains("ICD-9 Code:"),
+            "ICD-10 prompt must not leak ICD-9 examples"
+        );
         assert!(
             !prompt.contains("Not applicable - no diagnosis clearly discussed"),
             "old strict-mode 'Not applicable' string must not appear anywhere"
@@ -324,6 +356,30 @@ mod tests {
             !icd_resolved_instruction(&prompt).contains("(suggested)"),
             "resolved ICD instruction must no longer mention (suggested)"
         );
+    }
+
+    #[test]
+    fn default_soap_prompt_resolves_icd11() {
+        let config = SoapPromptConfig {
+            icd_version: IcdVersion::Icd11,
+            ..Default::default()
+        };
+        let prompt = build_soap_prompt(&config);
+        assert!(prompt.contains("ICD-11 Codes (up to 3"));
+        assert!(prompt.contains("5A11"));
+        assert!(prompt.contains("BA00"));
+        assert!(prompt.contains("QA00"));
+        assert!(prompt.contains("stem codes only"));
+        assert!(
+            !prompt.contains("BC MSP"),
+            "ICD-11 prompt must not leak BC MSP"
+        );
+        assert!(
+            !prompt.contains("ICD-9 Code:"),
+            "ICD-11 prompt must not leak ICD-9 examples"
+        );
+        assert!(!prompt.contains("{icd_example_1}"));
+        assert!(!prompt.contains("{icd_example_2}"));
     }
 
     #[test]
@@ -377,15 +433,16 @@ mod tests {
             "must teach coding chronic conditions at management visits"
         );
 
-        // Scope guard: ICD-10 mode must NOT carry the multi-code directive
-        // in its {icd_label} substitution (the OUTPUT FORMAT header). BC
-        // complexity systems consume ICD-9; ICD-10 stays single-code. The
-        // shared self-check legitimately *mentions* "ICD-9 mode: up to 3" as
-        // an explanation, so we scope this assertion to the resolved label.
+        // Multi-code directive is now supported across ICD-9, ICD-10, and ICD-11.
         let (_, icd10_label) = icd_code_parts(IcdVersion::Icd10);
         assert!(
-            !icd10_label.contains("up to 3"),
-            "ICD-10 label must stay single-code: {icd10_label}"
+            icd10_label.contains("up to 3"),
+            "ICD-10 label must carry the multi-code directive: {icd10_label}"
+        );
+        let (_, icd11_label) = icd_code_parts(IcdVersion::Icd11);
+        assert!(
+            icd11_label.contains("up to 3"),
+            "ICD-11 label must carry the multi-code directive: {icd11_label}"
         );
         let (_, icd9_label) = icd_code_parts(IcdVersion::Icd9);
         assert!(
@@ -910,11 +967,13 @@ mod tests {
     // most billing-critical formatting path — yet was previously untested
     // because every test passed an empty candidate list.
 
-    fn entry(code: &str, desc: &str) -> Icd9Entry {
-        Icd9Entry {
+    fn entry(code: &str, desc: &str) -> IcdEntry {
+        IcdEntry {
             code: code.into(),
             description: desc.into(),
             category: "Test".into(),
+            uri: None,
+            is_extension: false,
         }
     }
 
@@ -925,31 +984,51 @@ mod tests {
             block.is_empty(),
             "empty candidate list must produce no block"
         );
+        assert!(icd_candidates_block(IcdVersion::Icd10, &[]).is_empty());
+        assert!(icd_candidates_block(IcdVersion::Icd11, &[]).is_empty());
     }
 
     #[test]
-    fn icd_candidates_block_empty_for_icd10_mode() {
-        // Candidates must never be injected into an ICD-10 prompt — even
-        // if the selector erroneously passed some (it only runs for
-        // ICD-9/both, but this guard is the safety net).
-        let cands = vec![entry("401.9", "HYPERTENSION")];
-        let block = icd_candidates_block(IcdVersion::Icd10, &cands);
-        assert!(
-            block.is_empty(),
-            "ICD-10 mode must never inject ICD-9 candidates"
-        );
+    fn icd_candidates_block_formats_icd10_and_icd11_candidates() {
+        let c10 = vec![
+            icd::find_by_code(IcdCodeSystem::Icd10, "I10")
+                .expect("I10 exists")
+                .clone(),
+            icd::find_by_code(IcdCodeSystem::Icd10, "U07.1")
+                .expect("U07.1 exists")
+                .clone(),
+        ];
+        let block10 = icd_candidates_block(IcdVersion::Icd10, &c10);
+        assert!(block10.contains("ICD-10 CODE SELECTION"));
+        assert!(block10.contains("I10 — Essential (primary) hypertension"));
+        assert!(block10.contains("U07.1 — COVID-19"));
+        assert!(!block10.contains("BC MSP"));
+
+        let c11 = vec![
+            icd::find_by_code(IcdCodeSystem::Icd11, "BA00")
+                .expect("BA00 exists")
+                .clone(),
+            icd::find_by_code(IcdCodeSystem::Icd11, "1A00")
+                .expect("1A00 exists")
+                .clone(),
+        ];
+        let block11 = icd_candidates_block(IcdVersion::Icd11, &c11);
+        assert!(block11.contains("ICD-11 CODE SELECTION"));
+        assert!(block11.contains("BA00 — Essential hypertension"));
+        assert!(block11.contains("1A00 — Cholera"));
+        assert!(!block11.contains("BC MSP"));
     }
 
     #[test]
     fn icd_candidates_block_formats_entries_with_parent_qualification() {
         let cands = vec![
-            medical_core::icd9::find_by_code("847.2")
+            icd::find_by_code(IcdCodeSystem::Icd9, "847.2")
                 .expect("847.2 exists")
                 .clone(),
-            medical_core::icd9::find_by_code("401.9")
+            icd::find_by_code(IcdCodeSystem::Icd9, "401.9")
                 .expect("401.9 exists")
                 .clone(),
-            medical_core::icd9::find_by_code("V77.0")
+            icd::find_by_code(IcdCodeSystem::Icd9, "V77.0")
                 .expect("V77.0 exists")
                 .clone(),
         ];
@@ -1049,7 +1128,7 @@ mod tests {
         // include the candidate block.
         let config = SoapPromptConfig {
             icd_version: IcdVersion::Icd9,
-            icd9_candidates: vec![entry("847.2", "LUMBAR"), entry("V70.0", "ROUTINE")],
+            icd_candidates: vec![entry("847.2", "LUMBAR"), entry("V70.0", "ROUTINE")],
             ..Default::default()
         };
         let prompt = build_soap_prompt(&config);
@@ -1073,8 +1152,8 @@ mod tests {
     fn prompt_uses_valid_bc_msp_examples_and_accurate_screening_codes() {
         let config = SoapPromptConfig {
             icd_version: IcdVersion::Icd9,
-            icd9_candidates: vec![
-                medical_core::icd9::find_by_code("250.3")
+            icd_candidates: vec![
+                icd::find_by_code(IcdCodeSystem::Icd9, "250.3")
                     .expect("250.3 exists")
                     .clone(),
             ],
@@ -1120,21 +1199,74 @@ mod tests {
     }
 
     #[test]
-    fn icd_candidates_placeholder_empty_for_icd10_prompt() {
-        // Even with candidates present, ICD-10 mode must not inject them.
-        let config = SoapPromptConfig {
-            icd_version: IcdVersion::Icd10,
-            icd9_candidates: vec![entry("401.9", "HYPERTENSION")],
+    fn all_nine_bundled_specialty_packs_avoid_bc_msp_leakage_in_icd10_and_icd11_and_preserve_safety_block()
+     {
+        let (packs, errors) = crate::specialty::bundled_packs();
+        assert!(
+            errors.is_empty(),
+            "bundled packs must load cleanly: {errors:?}"
+        );
+        assert_eq!(packs.len(), 9, "expected all 9 bundled specialty packs");
+        for pack in &packs {
+            let soap_body = pack
+                .artifacts
+                .get(&crate::specialty::DocType::Soap)
+                .expect("every bundled pack provides a SOAP prompt");
+            for version in [IcdVersion::Icd9, IcdVersion::Icd10, IcdVersion::Icd11] {
+                let cands = crate::soap_generator::icd_selector::select_icd_candidates(
+                    version.clone(),
+                    "Patient has hypertension and type 2 diabetes mellitus.",
+                    None,
+                    None,
+                );
+                let prompt = build_soap_prompt(&SoapPromptConfig {
+                    icd_version: version.clone(),
+                    specialty_prompt: Some(soap_body.to_string()),
+                    icd_candidates: cands,
+                    ..Default::default()
+                });
+                // SAFETY_BLOCK must appear verbatim exactly once in every pack & mode.
+                assert_eq!(
+                    prompt.matches(crate::specialty::SAFETY_BLOCK).count(),
+                    1,
+                    "pack {} ({:?}) must embed SAFETY_BLOCK exactly once",
+                    pack.manifest.id,
+                    version
+                );
+                if matches!(version, IcdVersion::Icd10 | IcdVersion::Icd11) {
+                    assert!(
+                        !prompt.contains("BC MSP"),
+                        "pack {} ({:?}) must not leak BC MSP text",
+                        pack.manifest.id,
+                        version
+                    );
+                    assert!(
+                        !prompt.contains("ICD-9 Code:"),
+                        "pack {} ({:?}) must not leak ICD-9 Code examples",
+                        pack.manifest.id,
+                        version
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_prompt_override_preserves_verbatim_text_while_resolving_placeholders() {
+        let custom = "USER CUSTOM HEADER (verbatim BC MSP note)\n{icd_label}\n{icd_candidates}";
+        let c11 = vec![
+            icd::find_by_code(IcdCodeSystem::Icd11, "BA00")
+                .expect("BA00")
+                .clone(),
+        ];
+        let prompt = build_soap_prompt(&SoapPromptConfig {
+            icd_version: IcdVersion::Icd11,
+            custom_prompt: Some(custom.into()),
+            icd_candidates: c11,
             ..Default::default()
-        };
-        let prompt = build_soap_prompt(&config);
-        assert!(
-            !prompt.contains("401.9 — HYPERTENSION"),
-            "ICD-10 mode must not inject ICD-9 candidates"
-        );
-        assert!(
-            !prompt.contains("ICD-9 CODE SELECTION"),
-            "ICD-10 mode must not show the selection header"
-        );
+        });
+        assert!(prompt.starts_with("USER CUSTOM HEADER (verbatim BC MSP note)"));
+        assert!(prompt.contains("ICD-11 Codes (up to 3"));
+        assert!(prompt.contains("BA00 — Essential hypertension"));
     }
 }

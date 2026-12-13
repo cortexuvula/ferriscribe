@@ -17,6 +17,7 @@
   import { toasts } from '../../stores/toasts.svelte';
   import { confirmDialog } from '../../stores/confirm.svelte';
   import { formatError } from '../../types/errors';
+  import type { IcdMode } from '../../icd';
 
   type PromptInfo = {
     key: DocType;
@@ -34,7 +35,7 @@
         { token: '{icd_label}', description: 'ICD code header line (from ICD version setting)' },
         { token: '{icd_instruction}', description: 'Inline ICD reference phrase' },
         { token: '{template_guidance}', description: 'SOAP template hint (FollowUp, NewPatient, etc.)' },
-        { token: '{icd_candidates}', description: 'BC MSP candidate-code list (ICD-9/both modes)' },
+        { token: '{icd_candidates}', description: 'Candidate-code list for the selected ICD coding system (ICD-9 / ICD-10-CM / WHO ICD-11)' },
       ],
     },
     {
@@ -146,6 +147,18 @@
     } catch (e) {
       console.error('Failed to save specialty:', e);
       toasts.error(`Could not save the specialty: ${formatError(e)}`);
+    }
+  }
+
+  const icdVersionValue = $derived<IcdMode>(settings.state?.icd_version ?? 'icd9');
+
+  async function handleIcdVersionChange(event: Event) {
+    const value = (event.currentTarget as HTMLSelectElement).value as IcdMode;
+    try {
+      await settings.updateField('icd_version', value);
+    } catch (e) {
+      console.error('Failed to save ICD coding system:', e);
+      toasts.error(`Could not save the ICD coding system: ${formatError(e)}`);
     }
   }
 
@@ -418,6 +431,27 @@
         Pack folder “{broken.name}” could not be loaded: {broken.error}
       </p>
     {/each}
+  </div>
+
+  <div class="specialty-section icd-version-section">
+    <label for="icd-version-select" class="form-label">ICD Coding System</label>
+    <p class="section-description">
+      Choose the offline diagnostic coding standard used for SOAP billing codes and clinical agents.
+    </p>
+
+    <select
+      id="icd-version-select"
+      class="specialty-select"
+      value={icdVersionValue}
+      onchange={handleIcdVersionChange}
+    >
+      <option value="icd9">ICD-9 (BC MSP)</option>
+      <option value="icd10">ICD-10 (ICD-10-CM)</option>
+      <option value="icd11">ICD-11 (WHO MMS)</option>
+      {#if icdVersionValue === 'both'}
+        <option value="both">ICD-9 + ICD-10 (legacy)</option>
+      {/if}
+    </select>
   </div>
 
   <div class="prompts-layout">

@@ -216,24 +216,20 @@ async fn generate_soap_after_started(
         "Generating SOAP note"
     );
 
-    // Select BC MSP ICD-9 candidates relevant to this visit. Only
-    // computed for ICD-9 / both modes; empty for ICD-10-only. The
-    // selector reads the transcript + context + patient conditions so
-    // the prompt surfaces the most likely billable codes.
-    let icd9_candidates = match settings.icd_version {
-        medical_core::types::settings::IcdVersion::Icd9
-        | medical_core::types::settings::IcdVersion::Both => {
-            medical_processing::soap_generator::icd_selector::select_icd9_candidates(
-                transcript,
-                context,
-                patient_context,
-            )
-        }
-        medical_core::types::settings::IcdVersion::Icd10 => Vec::new(),
-    };
+    // Select diagnostic code candidates relevant to this visit for the
+    // configured ICD version (BC MSP ICD-9, CDC/CMS ICD-10-CM, or WHO
+    // ICD-11 MMS). The selector reads the transcript + context + patient
+    // conditions so the prompt surfaces the most likely billable codes.
+    let icd_candidates = medical_processing::soap_generator::icd_selector::select_icd_candidates(
+        settings.icd_version.clone(),
+        transcript,
+        context,
+        patient_context,
+    );
     info!(
-        icd9_candidates_selected = icd9_candidates.len(),
-        "ICD-9 candidate selection complete"
+        icd_version = ?settings.icd_version,
+        icd_candidates_selected = icd_candidates.len(),
+        "ICD candidate selection complete"
     );
 
     let prompt_config = SoapPromptConfig {
@@ -241,7 +237,7 @@ async fn generate_soap_after_started(
         icd_version: settings.icd_version,
         custom_prompt: settings.custom_soap_prompt,
         specialty_prompt: resolve_specialty_prompt(state, config, PackDocType::Soap).await?,
-        icd9_candidates,
+        icd_candidates,
     };
 
     let system_prompt = soap_generator::build_soap_prompt(&prompt_config);
@@ -1200,5 +1196,64 @@ mod specialty_flow_tests {
             system.chars().take(80).collect::<String>()
         );
         assert!(!system.contains("You are a psychiatrist"));
+    }
+
+    #[tokio::test]
+    async fn generate_soap_honors_icd10_and_icd11_settings_and_persists_kind() {
+        for (version, expected_header, llm_output, expected_code, expected_kind) in [
+            (
+                medical_core::types::settings::IcdVersion::Icd10,
+                "ICD-10 CODE SELECTION",
+                "ICD-10 Code: U07.1 — COVID-19\nICD-10 Code: I10 — Essential hypertension\n\nSubjective:\n- Chief complaint: cough and fever\n\nAssessment:\n- COVID-19",
+                "U07.1",
+                "icd10",
+            ),
+            (
+                medical_core::types::settings::IcdVersion::Icd11,
+                "ICD-11 CODE SELECTION",
+                "ICD-11 Code: BA41.0&XA7RE3&XA7NQ7 — Acute STEMI\nICD-11 Code: 5A11 — Type 2 diabetes mellitus\n\nSubjective:\n- Chief complaint: chest pain\n\nAssessment:\n- Acute STEMI",
+                "BA41.0&XA7RE3&XA7NQ7",
+                "icd11",
+            ),
+        ] {
+            let mut config = base_config();
+            config.icd_version = version;
+
+            let provider = Arc::new(MockCompletionProvider::new("ollama", llm_output, 200));
+            let (state, recording_id) = build_test_state_with_provider(
+                config,
+                "Patient has hypertension, diabetes, and acute chest pain.",
+                provider.clone(),
+            )
+            .await;
+
+            let soap = generate_soap_inner(&state, None, &recording_id, None, None, None)
+                .await
+                .expect("generation succeeds")
+                .text;
+            assert!(!soap.contains("ICD-10"), "note body must be code-free");
+            assert!(!soap.contains("ICD-11"), "note body must be code-free");
+
+            let sys = provider.last_system_prompt().expect("system prompt");
+            assert!(
+                sys.contains(expected_header),
+                "system prompt must contain {expected_header}"
+            );
+            assert!(
+                !sys.contains("BC MSP"),
+                "ICD-10/11 system prompt must not leak BC MSP text"
+            );
+
+            let uuid = Uuid::parse_str(&recording_id).expect("valid uuid");
+            let conn = state.db.conn().expect("conn");
+            let rec = medical_db::recordings::RecordingsRepo::get_by_id(&conn, &uuid)
+                .expect("recording row");
+            let codes = rec.metadata["icd_codes"]
+                .as_array()
+                .expect("icd_codes persisted");
+            assert_eq!(codes.len(), 2);
+            assert_eq!(codes[0]["code"], expected_code);
+            assert_eq!(codes[0]["kind"], expected_kind);
+        }
     }
 }

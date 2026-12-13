@@ -16,11 +16,98 @@ use medical_core::{
     traits::{Agent, AiProvider},
     types::{
         AgentContext, AgentResponse, AgentToolCallRecord, CompletionRequest, Message,
-        MessageContent, Role, UsageInfo,
+        MessageContent, Role, ToolDef, UsageInfo, settings::IcdVersion,
     },
 };
 
 use crate::tools::ToolRegistry;
+
+/// Map the configured [`IcdVersion`] to the `version` parameter accepted by
+/// `search_icd_codes`.
+fn icd_version_tool_arg(version: &IcdVersion) -> &'static str {
+    match version {
+        IcdVersion::Icd9 => "ICD-9",
+        IcdVersion::Icd10 => "ICD-10",
+        IcdVersion::Icd11 => "ICD-11",
+        IcdVersion::Both => "both",
+    }
+}
+
+/// Per-request system-prompt directive informing the agent which ICD coding
+/// standard the clinician has configured in Settings.
+fn icd_version_system_directive(version: &IcdVersion) -> &'static str {
+    match version {
+        IcdVersion::Icd9 => {
+            "Active ICD coding standard: ICD-9 (BC MSP). When providing diagnostic codes or calling `search_icd_codes`, default to ICD-9 unless the user explicitly asks for another standard."
+        }
+        IcdVersion::Icd10 => {
+            "Active ICD coding standard: ICD-10 (ICD-10-CM). When providing diagnostic codes or calling `search_icd_codes`, default to ICD-10 unless the user explicitly asks for another standard."
+        }
+        IcdVersion::Icd11 => {
+            "Active ICD coding standard: ICD-11 (WHO MMS). When providing diagnostic codes or calling `search_icd_codes`, default to ICD-11 unless the user explicitly asks for another standard."
+        }
+        IcdVersion::Both => {
+            "Active ICD coding standard: ICD-9 (BC MSP) and ICD-10 (ICD-10-CM). When providing diagnostic codes or calling `search_icd_codes`, default to both ICD-9 and ICD-10 unless the user explicitly asks for another standard."
+        }
+    }
+}
+
+/// Tailor per-request `ToolDef` metadata so `search_icd_codes` advertises the
+/// user's configured `icd_version` as its default.
+fn tailor_tool_defs(defs: Vec<ToolDef>, version: &IcdVersion) -> Vec<ToolDef> {
+    let default_arg = icd_version_tool_arg(version);
+    defs.into_iter()
+        .map(|mut def| {
+            if def.name == "search_icd_codes" {
+                def.description = format!(
+                    "Search offline ICD-9 (BC MSP), ICD-10-CM, and WHO ICD-11 MMS diagnostic codes by description or code. Defaults to {default_arg} per current settings."
+                );
+                if let Some(version_prop) = def
+                    .parameters
+                    .get_mut("properties")
+                    .and_then(|p| p.get_mut("version"))
+                    .and_then(|v| v.as_object_mut())
+                {
+                    version_prop.insert("default".to_string(), serde_json::json!(default_arg));
+                    version_prop.insert(
+                        "description".to_string(),
+                        serde_json::json!(format!(
+                            "Code system to search: 'ICD-9', 'ICD-10', 'ICD-11', 'both' (ICD-9 + ICD-10), or 'all' (default: '{default_arg}')"
+                        )),
+                    );
+                }
+            }
+            def
+        })
+        .collect()
+}
+
+/// Inject the configured `icd_version` into `search_icd_codes` calls whenever
+/// the model omits `"version"` (or passes null / blank). Explicit overrides
+/// from the model (e.g. `"ICD-9"` when the user asked for ICD-9) are preserved.
+fn prepare_tool_arguments(
+    tool_name: &str,
+    mut args: serde_json::Value,
+    version: &IcdVersion,
+) -> serde_json::Value {
+    if tool_name == "search_icd_codes"
+        && let Some(obj) = args.as_object_mut()
+    {
+        let missing_or_blank = match obj.get("version") {
+            None => true,
+            Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+            Some(_) => false,
+        };
+        if missing_or_blank {
+            obj.insert(
+                "version".to_string(),
+                serde_json::json!(icd_version_tool_arg(version)),
+            );
+        }
+    }
+    args
+}
 
 /// Maximum number of tool-use iterations before aborting.
 ///
@@ -91,13 +178,23 @@ impl AgentOrchestrator {
         temperature: f32,
         cancel: CancellationToken,
     ) -> AppResult<AgentResponse> {
-        // Get only the tools that are both requested by the agent and present in the registry
+        // Get only the tools that are both requested by the agent and present in the registry,
+        // tailoring `search_icd_codes` to advertise the per-request `icd_version`.
         let agent_tool_defs = agent.available_tools();
-        let available_tool_defs: Vec<_> = agent_tool_defs
-            .iter()
-            .filter(|def| self.tool_registry.get(&def.name).is_some())
-            .cloned()
-            .collect();
+        let available_tool_defs = tailor_tool_defs(
+            agent_tool_defs
+                .iter()
+                .filter(|def| self.tool_registry.get(&def.name).is_some())
+                .cloned()
+                .collect(),
+            &context.icd_version,
+        );
+
+        let effective_system_prompt = format!(
+            "{}\n\n{}",
+            agent.system_prompt(),
+            icd_version_system_directive(&context.icd_version)
+        );
 
         // Build the initial message list
         let mut messages = build_messages(&context);
@@ -131,7 +228,7 @@ impl AgentOrchestrator {
                 messages: messages.clone(),
                 temperature: Some(temperature),
                 max_tokens: Some(4096),
-                system_prompt: Some(agent.system_prompt().to_string()),
+                system_prompt: Some(effective_system_prompt.clone()),
                 reasoning_effort: None,
             };
 
@@ -181,10 +278,15 @@ impl AgentOrchestrator {
             // Execute each requested tool call
             for tool_call in &response.tool_calls {
                 let start = Instant::now();
+                let effective_args = prepare_tool_arguments(
+                    &tool_call.name,
+                    tool_call.arguments.clone(),
+                    &context.icd_version,
+                );
 
                 let tool_result = match self.tool_registry.get(&tool_call.name) {
                     Some(tool) => tool
-                        .execute(tool_call.arguments.clone())
+                        .execute(effective_args.clone())
                         .await
                         .unwrap_or_else(|e| medical_core::types::ToolOutput::error(e.to_string())),
                     None => medical_core::types::ToolOutput::error(format!(
@@ -203,7 +305,7 @@ impl AgentOrchestrator {
                 // Record the tool call for the response
                 tool_calls_made.push(AgentToolCallRecord {
                     tool_name: tool_call.name.clone(),
-                    arguments: tool_call.arguments.clone(),
+                    arguments: effective_args,
                     result: tool_result.clone(),
                     duration_ms,
                 });
@@ -335,6 +437,7 @@ mod tests {
             patient_context: None,
             rag_context: vec![],
             recording: None,
+            icd_version: IcdVersion::default(),
         };
         let messages = build_messages(&context);
         // Should have exactly 1 message: the user message
@@ -358,6 +461,7 @@ mod tests {
             }),
             rag_context: vec![],
             recording: None,
+            icd_version: IcdVersion::default(),
         };
         let messages = build_messages(&context);
         // Should have patient context system message + user message
@@ -450,6 +554,7 @@ mod tests {
             patient_context: None,
             rag_context: vec![],
             recording: None,
+            icd_version: IcdVersion::default(),
         };
 
         let _ = orchestrator
@@ -494,6 +599,7 @@ mod tests {
             patient_context: None,
             rag_context: vec![],
             recording: None,
+            icd_version: IcdVersion::default(),
         };
 
         let _ = orchestrator
@@ -513,6 +619,222 @@ mod tests {
             captured_temps.as_slice(),
             &[Some(0.9)],
             "orchestrator must not hardcode temperature — it must forward the caller-supplied value"
+        );
+    }
+
+    /// Test double that emits one `search_icd_codes` tool call on the first
+    /// iteration (with caller-configured arguments) and records the system
+    /// prompt and `ToolDef`s passed to it.
+    struct IcdToolCallingProvider {
+        call_args: serde_json::Value,
+        calls_issued: Mutex<u32>,
+        captured_system_prompts: Mutex<Vec<Option<String>>>,
+        captured_tools: Mutex<Vec<Vec<ToolDef>>>,
+    }
+
+    impl IcdToolCallingProvider {
+        fn new(call_args: serde_json::Value) -> Self {
+            Self {
+                call_args,
+                calls_issued: Mutex::new(0),
+                captured_system_prompts: Mutex::new(Vec::new()),
+                captured_tools: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AiProvider for IcdToolCallingProvider {
+        fn name(&self) -> &str {
+            "icd-tool-calling"
+        }
+        async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+        async fn complete(&self, _req: CompletionRequest) -> AppResult<CompletionResponse> {
+            unreachable!("orchestrator uses complete_with_tools")
+        }
+        async fn complete_stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>> {
+            unreachable!()
+        }
+        async fn complete_with_tools(
+            &self,
+            request: CompletionRequest,
+            tools: Vec<ToolDef>,
+        ) -> AppResult<ToolCompletionResponse> {
+            self.captured_system_prompts
+                .lock()
+                .unwrap()
+                .push(request.system_prompt.clone());
+            self.captured_tools.lock().unwrap().push(tools);
+
+            let mut count = self.calls_issued.lock().unwrap();
+            *count += 1;
+            if *count == 1 {
+                Ok(ToolCompletionResponse {
+                    content: None,
+                    tool_calls: vec![medical_core::types::ToolCall {
+                        id: "call_icd_1".into(),
+                        name: "search_icd_codes".into(),
+                        arguments: self.call_args.clone(),
+                    }],
+                    usage: UsageInfo::default(),
+                })
+            } else {
+                Ok(ToolCompletionResponse {
+                    content: Some("Codes verified.".into()),
+                    tool_calls: vec![],
+                    usage: UsageInfo::default(),
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_routes_omitted_icd_version_to_configured_standard() {
+        use crate::agents::DiagnosticAgent;
+        use serde_json::json;
+
+        // Mirrors production wiring in `src-tauri/src/state.rs`:
+        // `AgentOrchestrator::new(ToolRegistry::with_defaults())` shared across requests.
+        let orchestrator = AgentOrchestrator::new(ToolRegistry::with_defaults());
+        let agent = DiagnosticAgent;
+
+        // 1. Settings switched to ICD-10; model omits `version` on `search_icd_codes`.
+        let provider_icd10 = IcdToolCallingProvider::new(json!({ "query": "hypertension" }));
+        let resp_icd10 = orchestrator
+            .execute(
+                &agent,
+                AgentContext {
+                    user_message: "Code essential hypertension".into(),
+                    conversation_history: vec![],
+                    patient_context: None,
+                    rag_context: vec![],
+                    recording: None,
+                    icd_version: IcdVersion::Icd10,
+                },
+                &provider_icd10,
+                "local-model",
+                0.2,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("ICD-10 orchestrator run");
+
+        assert_eq!(resp_icd10.tool_calls_made.len(), 1);
+        let icd10_record = &resp_icd10.tool_calls_made[0];
+        assert!(!icd10_record.result.is_error);
+        let icd10_payload: serde_json::Value =
+            serde_json::from_str(&icd10_record.result.content).expect("json tool result");
+        assert_eq!(icd10_payload["version"], "ICD-10");
+        assert!(
+            icd10_payload["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["code"] == "I10" && r["version"] == "ICD-10"),
+            "omitted version under IcdVersion::Icd10 must return ICD-10-CM I10: {icd10_payload}"
+        );
+        let prompt_10 = provider_icd10.captured_system_prompts.lock().unwrap()[0]
+            .clone()
+            .unwrap_or_default();
+        assert!(prompt_10.contains("ICD-10 (ICD-10-CM)"));
+        let tool_10 = provider_icd10.captured_tools.lock().unwrap()[0]
+            .iter()
+            .find(|t| t.name == "search_icd_codes")
+            .cloned()
+            .expect("search_icd_codes tool def");
+        assert_eq!(
+            tool_10.parameters["properties"]["version"]["default"],
+            json!("ICD-10")
+        );
+
+        // 2. Same orchestrator instance after switching settings to ICD-11; model still omits `version`.
+        let provider_icd11 = IcdToolCallingProvider::new(json!({ "query": "hypertension" }));
+        let resp_icd11 = orchestrator
+            .execute(
+                &agent,
+                AgentContext {
+                    user_message: "Code essential hypertension".into(),
+                    conversation_history: vec![],
+                    patient_context: None,
+                    rag_context: vec![],
+                    recording: None,
+                    icd_version: IcdVersion::Icd11,
+                },
+                &provider_icd11,
+                "local-model",
+                0.2,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("ICD-11 orchestrator run");
+
+        assert_eq!(resp_icd11.tool_calls_made.len(), 1);
+        let icd11_record = &resp_icd11.tool_calls_made[0];
+        assert!(!icd11_record.result.is_error);
+        let icd11_payload: serde_json::Value =
+            serde_json::from_str(&icd11_record.result.content).expect("json tool result");
+        assert_eq!(icd11_payload["version"], "ICD-11");
+        let ba00 = icd11_payload["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["code"] == "BA00" && r["version"] == "ICD-11")
+            .expect("omitted version under IcdVersion::Icd11 must return WHO ICD-11 BA00");
+        assert!(
+            ba00["uri"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("http://id.who.int/icd/")),
+            "ICD-11 tool result must preserve official WHO URI: {ba00}"
+        );
+        let prompt_11 = provider_icd11.captured_system_prompts.lock().unwrap()[0]
+            .clone()
+            .unwrap_or_default();
+        assert!(prompt_11.contains("ICD-11 (WHO MMS)"));
+        let tool_11 = provider_icd11.captured_tools.lock().unwrap()[0]
+            .iter()
+            .find(|t| t.name == "search_icd_codes")
+            .cloned()
+            .expect("search_icd_codes tool def");
+        assert_eq!(
+            tool_11.parameters["properties"]["version"]["default"],
+            json!("ICD-11")
+        );
+
+        // 3. Explicit version supplied by the model is respected even when settings say ICD-11.
+        let provider_explicit =
+            IcdToolCallingProvider::new(json!({ "query": "hypertension", "version": "ICD-9" }));
+        let resp_explicit = orchestrator
+            .execute(
+                &agent,
+                AgentContext {
+                    user_message: "Give me the BC MSP ICD-9 code for hypertension".into(),
+                    conversation_history: vec![],
+                    patient_context: None,
+                    rag_context: vec![],
+                    recording: None,
+                    icd_version: IcdVersion::Icd11,
+                },
+                &provider_explicit,
+                "local-model",
+                0.2,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("explicit ICD-9 override run");
+        let explicit_payload: serde_json::Value =
+            serde_json::from_str(&resp_explicit.tool_calls_made[0].result.content).unwrap();
+        assert_eq!(explicit_payload["version"], "ICD-9");
+        assert!(
+            explicit_payload["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["version"] == "ICD-9")
         );
     }
 }

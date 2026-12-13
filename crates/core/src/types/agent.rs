@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::ai::{Message, UsageInfo};
 use super::rag::RagResult;
 use super::recording::Recording;
+use super::settings::IcdVersion;
 
 /// Definition of a tool that an agent can call.
 ///
@@ -67,6 +68,9 @@ pub struct AgentContext {
     pub rag_context: Vec<RagResult>,
     /// The recording being discussed, if any.
     pub recording: Option<Recording>,
+    /// Active ICD coding standard configured in user settings for this request.
+    #[serde(default)]
+    pub icd_version: IcdVersion,
 }
 
 /// A snapshot of patient-specific context for grounding agent responses.

@@ -791,6 +791,7 @@ pub fn run() {
             commands::generation::freshness::get_generation_freshness,
             commands::icd::get_icd9_code_set,
             commands::icd::get_icd9_descriptions,
+            commands::icd::validate_icd_codes,
             commands::models::list_whisper_models,
             commands::models::list_cohere_models,
             commands::models::list_pyannote_models,

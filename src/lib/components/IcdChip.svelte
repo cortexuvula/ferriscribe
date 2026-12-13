@@ -1,23 +1,37 @@
 <script lang="ts">
+  import type { IcdCodeKind } from '../icd';
+
   /**
-   * A single ICD code chip. Recolors to amber with a tooltip when the
-   * code is not on the BC MSP ICD-9 list (the warning variant mirrors
-   * EndpointHealthPill's `.warn` recipe). `valid === null` renders as
-   * the neutral accent style with an explanatory tooltip — covers the
-   * ICD-10-code-in-both-mode case ("validation unavailable") and the
-   * store-load-failed case.
+   * A single ICD code chip. Recolors to amber with a version-specific tooltip
+   * when the code is not in its authoritative bundled catalog (ICD-9 BC MSP,
+   * ICD-10-CM, or WHO ICD-11 MMS). `valid === null` renders as the neutral
+   * accent style with an explanatory tooltip (pending validation or IPC
+   * failure).
    */
   type Props = {
     code: string;
     valid: boolean | null;
-    /** Tooltip shown when valid === null (e.g. ICD-10 code, or set not loaded). */
+    /** Authoritative code system for version-specific warning tooltips. */
+    kind?: IcdCodeKind;
+    /** Tooltip shown when valid === null (e.g. validation pending or unavailable). */
     neutralTooltip?: string;
   };
-  let { code, valid, neutralTooltip = 'Validation unavailable' }: Props = $props();
+  let { code, valid, kind = 'icd9', neutralTooltip = 'Validation unavailable' }: Props = $props();
+
+  function invalidTooltipFor(codeKind: IcdCodeKind): string {
+    switch (codeKind) {
+      case 'icd10':
+        return 'Not in ICD-10-CM list — verify before billing';
+      case 'icd11':
+        return 'Not in WHO ICD-11 list — verify before billing';
+      default:
+        return 'Not in BC MSP ICD-9 list — verify before billing';
+    }
+  }
 
   const tooltip = $derived(
     valid === false
-      ? 'Not in BC MSP ICD-9 list — verify before billing'
+      ? invalidTooltipFor(kind)
       : valid === null
         ? neutralTooltip
         : '',

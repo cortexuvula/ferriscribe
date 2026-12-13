@@ -23,7 +23,7 @@
   <span class="icd-list-label">{label}</span>
   {#each codes as code, i (`${i}:${code.raw}`)}
     <div class="icd-row" role="listitem">
-      <IcdChip code={code.bare} valid={code.valid} />
+      <IcdChip code={code.bare} valid={code.valid} kind={code.kind} />
       {#if code.description}
         <span class="icd-desc">{code.description}</span>
       {/if}

@@ -111,3 +111,180 @@ describe('Icd9Store — descriptions load', () => {
     expect(icd9.descriptions?.get('847.2')).toBe('LUMBAR');
   });
 });
+
+describe('Icd9Store — async validate_icd_codes cache lifecycle (integration U4)', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    icd9.codeSet = null;
+    icd9.loadError = false;
+    icd9.clearValidationCache();
+  });
+
+  it('validates ICD-10 and ICD-11 batches and caches results reactively', async () => {
+    invokeMock.mockResolvedValueOnce([
+      {
+        code: 'U07.1',
+        normalized_code: 'U07.1',
+        kind: 'icd10',
+        valid: true,
+        official_description: 'COVID-19',
+        display_description: 'COVID-19',
+        uri: null,
+      },
+      {
+        code: 'BA41.0&XA7RE3&XA7NQ7',
+        normalized_code: 'BA41.0&XA7RE3&XA7NQ7',
+        kind: 'icd11',
+        valid: true,
+        official_description: 'Acute ST elevation myocardial infarction',
+        display_description: 'Acute ST elevation myocardial infarction; Anterior wall of heart',
+        uri: 'http://id.who.int/icd/entity/1403950890',
+      },
+    ]);
+
+    await icd9.ensureValidated(
+      [
+        { code: 'U07.1', kind: 'icd10' },
+        { code: 'BA41.0&XA7RE3&XA7NQ7', kind: 'icd11' },
+      ],
+      'rec-1',
+    );
+
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith('validate_icd_codes', {
+      codes: [
+        { code: 'U07.1', kind: 'icd10' },
+        { code: 'BA41.0&XA7RE3&XA7NQ7', kind: 'icd11' },
+      ],
+    });
+    expect(icd9.validationCache.get('icd10:U07.1')?.valid).toBe(true);
+    expect(icd9.validationCache.get('icd11:BA41.0&XA7RE3&XA7NQ7')?.uri).toBe(
+      'http://id.who.int/icd/entity/1403950890',
+    );
+    expect(icd9.validationError).toBe(false);
+  });
+
+  it('deduplicates concurrent and already-cached requests by (kind, normalizedCode)', async () => {
+    let resolveFirst!: (val: unknown) => void;
+    invokeMock.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveFirst = resolve; }),
+    );
+
+    const p1 = icd9.ensureValidated([{ code: 'S060X1A', kind: 'icd10' }], 'rec-1');
+    // Same normalized code (`S06.0X1A`) requested concurrently must dedup.
+    const p2 = icd9.ensureValidated([{ code: 'S06.0X1A', kind: 'icd10' }], 'rec-1');
+
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    resolveFirst([
+      {
+        code: 'S060X1A',
+        normalized_code: 'S06.0X1A',
+        kind: 'icd10',
+        valid: true,
+        official_description: 'Concussion',
+        display_description: 'Concussion',
+        uri: null,
+      },
+    ]);
+    await Promise.all([p1, p2]);
+
+    // Subsequent call for the already-cached code must not fire IPC again.
+    await icd9.ensureValidated([{ code: 'S06.0X1A', kind: 'icd10' }], 'rec-1');
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('chunks batches larger than 64 items into <= 64-item IPC calls', async () => {
+    const items = Array.from({ length: 70 }, (_, idx) => ({
+      code: `E${String(idx).padStart(2, '0')}.9`,
+      kind: 'icd10' as const,
+    }));
+    invokeMock.mockImplementation(async (_cmd: string, args: { codes: { code: string; kind: 'icd10' }[] }) =>
+      args.codes.map((c) => ({
+        code: c.code,
+        normalized_code: c.code,
+        kind: c.kind,
+        valid: true,
+        official_description: 'Test',
+        display_description: 'Test',
+        uri: null,
+      })),
+    );
+
+    await icd9.ensureValidated(items, 'rec-big');
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock.mock.calls[0][1].codes).toHaveLength(64);
+    expect(invokeMock.mock.calls[1][1].codes).toHaveLength(6);
+    expect(icd9.validationCache.size).toBe(70);
+  });
+
+  it('guards recording-switch races: stale resolve and stale reject never pollute the active recording', async () => {
+    let rejectRecA!: (err: Error) => void;
+    invokeMock
+      .mockImplementationOnce(
+        () => new Promise((_resolve, reject) => { rejectRecA = reject; }),
+      )
+      .mockResolvedValueOnce([
+        {
+          code: 'U07.1',
+          normalized_code: 'U07.1',
+          kind: 'icd10',
+          valid: true,
+          official_description: 'COVID-19',
+          display_description: 'COVID-19',
+          uri: null,
+        },
+      ]);
+
+    const pA = icd9.ensureValidated([{ code: 'BA00', kind: 'icd11' }], 'rec-A');
+    // User switches to recording B before recording A's request settles.
+    const pB = icd9.ensureValidated([{ code: 'U07.1', kind: 'icd10' }], 'rec-B');
+    await pB;
+    expect(icd9.validationCache.get('icd10:U07.1')?.valid).toBe(true);
+    expect(icd9.validationError).toBe(false);
+
+    // Recording A's stale request now fails — must NOT flip validationError on recording B.
+    rejectRecA(new Error('stale failure'));
+    await pA;
+    expect(icd9.validationError).toBe(false);
+    expect(icd9.validationCache.has('icd11:BA00')).toBe(false);
+
+    // Switching back to recording A must be able to re-fetch BA00 (not stuck in-flight).
+    invokeMock.mockResolvedValueOnce([
+      {
+        code: 'BA00',
+        normalized_code: 'BA00',
+        kind: 'icd11',
+        valid: true,
+        official_description: 'Essential hypertension',
+        display_description: 'Essential hypertension',
+        uri: 'http://id.who.int/icd/entity/761947693',
+      },
+    ]);
+    await icd9.ensureValidated([{ code: 'BA00', kind: 'icd11' }], 'rec-A');
+    expect(icd9.validationCache.get('icd11:BA00')?.valid).toBe(true);
+  });
+
+  it('leaves failed lookups neutral and recovers cleanly on retryValidation()', async () => {
+    invokeMock.mockRejectedValueOnce(new Error('IPC failure'));
+    await icd9.ensureValidated([{ code: 'BA00', kind: 'icd11' }], 'rec-retry');
+    expect(icd9.validationCache.has('icd11:BA00')).toBe(false);
+    expect(icd9.validationError).toBe(true);
+    expect(icd9.hasValidationError).toBe(true);
+
+    invokeMock.mockResolvedValueOnce([
+      {
+        code: 'BA00',
+        normalized_code: 'BA00',
+        kind: 'icd11',
+        valid: true,
+        official_description: 'Essential hypertension',
+        display_description: 'Essential hypertension',
+        uri: 'http://id.who.int/icd/entity/761947693',
+      },
+    ]);
+    await icd9.retryValidation();
+    expect(icd9.validationError).toBe(false);
+    expect(icd9.validationCache.get('icd11:BA00')?.valid).toBe(true);
+  });
+});

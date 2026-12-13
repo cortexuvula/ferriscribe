@@ -598,21 +598,22 @@ async fn chat_with_agent_inner(
         .map(convert_messages)
         .unwrap_or_default();
 
+    // Load full config so we can thread `icd_version` into the agent context
+    // and pass model/temperature/endpoint policy to pre-flight.
+    let cfg = crate::commands::load_app_config(&state.db, "chat").await?;
+    let model = cfg.ai_model.clone();
+    let temperature = cfg.temperature;
+
     let context = AgentContext {
         user_message: message,
         conversation_history: history,
         patient_context: None,
         rag_context: vec![],
         recording: None,
+        icd_version: cfg.icd_version.clone(),
     };
 
     let cancel = CancellationToken::new();
-
-    // Load full config so we can pass it to pre-flight (model/temperature are
-    // also read from here).
-    let cfg = crate::commands::load_app_config(&state.db, "chat").await?;
-    let model = cfg.ai_model.clone();
-    let temperature = cfg.temperature;
 
     // Pre-flight: probe the exact bound target before dispatching to the agent
     // orchestrator. Skipped for loopback hosts; returns EndpointOffline on

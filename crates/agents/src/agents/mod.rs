@@ -38,18 +38,13 @@ use medical_core::traits::Agent;
 use medical_core::types::ToolDef;
 use serde_json::json;
 
-/// Shared `ToolDef` for the ICD-9 lookup tool, exposing the full
-/// `search_icd_codes` parameter schema (query + version, defaulting to
-/// ICD-9 — the BC MSP billing standard).
-///
-/// All agents that advertise ICD lookup use this so the schema the model
-/// sees matches the tool's real capabilities (the earlier per-agent
-/// ToolDefs stripped the `version` parameter, leaving the model unable to
-/// request ICD-9 explicitly).
+/// Shared `ToolDef` for the ICD lookup tool, exposing the full
+/// `search_icd_codes` parameter schema (query + version across ICD-9, ICD-10,
+/// ICD-11, both, or all).
 pub(crate) fn icd_lookup_tool_def() -> ToolDef {
     ToolDef {
         name: "search_icd_codes".into(),
-        description: "Search for ICD diagnostic codes matching clinical terms. Searches the full BC MSP ICD-9 list (7,122 codes) by default.".into(),
+        description: "Search for ICD diagnostic codes matching clinical terms across the bundled offline ICD-9 (BC MSP), ICD-10-CM, and WHO ICD-11 MMS catalogs.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -59,8 +54,8 @@ pub(crate) fn icd_lookup_tool_def() -> ToolDef {
                 },
                 "version": {
                     "type": "string",
-                    "enum": ["ICD-9", "ICD-10", "both"],
-                    "description": "ICD version to search. Defaults to ICD-9 (BC MSP billing standard).",
+                    "enum": ["ICD-9", "ICD-10", "ICD-11", "both", "all"],
+                    "description": "ICD version to search. Omit to use the user's configured default ICD coding standard.",
                     "default": "ICD-9"
                 }
             },

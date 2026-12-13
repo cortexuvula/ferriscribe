@@ -8,17 +8,22 @@
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import Prompts from './Prompts.svelte';
+import About from './About.svelte';
 import type { SpecialtyPackInfo } from '../../api/specialty';
+import type { IcdMode } from '../../icd';
 import { toasts } from '../../stores/toasts.svelte';
 import { confirmDialog } from '../../stores/confirm.svelte';
 
 const mockState = vi.hoisted(() => ({
   specialty: null as string | null,
+  icd_version: 'icd9' as IcdMode,
   custom_soap_prompt: null as string | null,
   custom_referral_prompt: null as string | null,
   custom_letter_prompt: null as string | null,
   custom_synopsis_prompt: null as string | null,
   custom_peer_discussion_prompt: null as string | null,
+  auto_update_check: true,
+  tos_accepted_at: null as string | null,
 }));
 
 const mockUpdateField = vi.hoisted(() => vi.fn(async () => {}));
@@ -46,6 +51,28 @@ vi.mock('../../stores/toasts.svelte', () => ({
 vi.mock('../../stores/confirm.svelte', () => ({
   confirmDialog: vi.fn(async () => true),
 }));
+vi.mock('../../stores/updater.svelte', () => ({
+  updater: {
+    state: 'idle',
+    lastCheckedAt: null,
+    availableVersion: null,
+    downloadProgress: 0,
+    pendingRestart: null,
+    restartError: null,
+    errorMessage: null,
+    startAutoCheck: vi.fn(),
+    stopAutoCheck: vi.fn(),
+    checkForUpdate: vi.fn(),
+    downloadAndInstall: vi.fn(),
+    relaunch: vi.fn(),
+  },
+}));
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  save: vi.fn(async () => null),
+}));
+vi.mock('../../api/support', () => ({
+  exportSupportBundle: vi.fn(async () => {}),
+}));
 
 const PSYCHIATRY = {
   id: 'psychiatry',
@@ -65,6 +92,7 @@ function textarea(): HTMLTextAreaElement {
 
 function resetState() {
   mockState.specialty = null;
+  mockState.icd_version = 'icd9';
   mockState.custom_soap_prompt = null;
   mockState.custom_referral_prompt = null;
   mockState.custom_letter_prompt = null;
@@ -239,5 +267,58 @@ describe('Prompts editor prompt source', () => {
     // The editor lands in the explicit failure state (blank + toast), not a
     // half-loaded prompt pretending to be the pack.
     expect(textarea().value).toBe('');
+  });
+
+  it('renders the ICD Coding System selector with 3 options and persists changes', async () => {
+    render(Prompts);
+    const select = screen.getByLabelText('ICD Coding System') as HTMLSelectElement;
+    const values = Array.from(select.options).map((o) => o.value);
+    expect(values).toEqual(['icd9', 'icd10', 'icd11']);
+    expect(select.value).toBe('icd9');
+
+    await fireEvent.change(select, { target: { value: 'icd11' } });
+    await waitFor(() =>
+      expect(mockUpdateField).toHaveBeenCalledWith('icd_version', 'icd11'),
+    );
+
+    await fireEvent.change(select, { target: { value: 'icd10' } });
+    await waitFor(() =>
+      expect(mockUpdateField).toHaveBeenCalledWith('icd_version', 'icd10'),
+    );
+  });
+
+  it('preserves legacy "both" option only when saved icd_version is "both"', async () => {
+    mockState.icd_version = 'both';
+    render(Prompts);
+    const select = screen.getByLabelText('ICD Coding System') as HTMLSelectElement;
+    const values = Array.from(select.options).map((o) => o.value);
+    expect(values).toEqual(['icd9', 'icd10', 'icd11', 'both']);
+    expect(select.value).toBe('both');
+  });
+
+  it('shows an error toast when saving ICD Coding System fails', async () => {
+    mockUpdateField.mockRejectedValueOnce(new Error('DB write failed'));
+    render(Prompts);
+    const select = screen.getByLabelText('ICD Coding System') as HTMLSelectElement;
+    await fireEvent.change(select, { target: { value: 'icd11' } });
+    await waitFor(() =>
+      expect(vi.mocked(toasts.error)).toHaveBeenCalledWith(
+        expect.stringContaining('Could not save the ICD coding system'),
+      ),
+    );
+  });
+
+  it('About.svelte displays BC MSP, CDC/CMS ICD-10-CM, and WHO ICD-11 CC BY-ND 3.0 IGO attributions', () => {
+    vi.stubGlobal('__APP_VERSION__', '0.91.0');
+    try {
+      render(About);
+      expect(screen.getByText(/British Columbia Medical Services Plan/)).toBeTruthy();
+      expect(screen.getByText(/CDC \/ CMS FY2026 ICD-10-CM/)).toBeTruthy();
+      expect(screen.getByText(/CC BY-ND 3\.0 IGO/)).toBeTruthy();
+      expect(screen.getByText(/Official WHO titles and official WHO URIs are preserved unmodified/)).toBeTruthy();
+      expect(screen.getByText(/application-derived display helpers distinct from official WHO titles/)).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

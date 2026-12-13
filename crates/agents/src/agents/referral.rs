@@ -16,7 +16,7 @@ impl Agent for ReferralAgent {
     }
 
     fn description(&self) -> &str {
-        "Generates professional medical referral letters with appropriate specialty matching, ICD-9 codes, and clinical summaries for referring providers."
+        "Generates professional medical referral letters with appropriate specialty matching, ICD diagnostic codes, and clinical summaries for referring providers."
     }
 
     fn system_prompt(&self) -> &str {
@@ -26,8 +26,9 @@ impl Agent for ReferralAgent {
         cardiology for chest pain with EKG changes, rheumatology for inflammatory arthritis, nephrology for \
         CKD stage 3+); (2) composing formal referral letters that include patient demographics, reason for \
         referral, relevant medical history, current medications, allergies, examination findings, diagnostic \
-        results, and specific clinical questions to be answered; (3) assigning accurate ICD-9 codes for the \
-        primary diagnosis and relevant comorbidities supporting the referral; (4) including urgency level \
+        results, and specific clinical questions to be answered; (3) assigning accurate diagnostic codes in \
+        the configured ICD coding system for the primary diagnosis and relevant comorbidities supporting the \
+        referral; (4) including urgency level \
         (routine, urgent, emergent) with clinical justification; (5) ensuring referral letters meet payer \
         authorization requirements when applicable. Use professional medical correspondence format and \
         appropriate clinical terminology. You are a clinical decision support tool, not a substitute for \

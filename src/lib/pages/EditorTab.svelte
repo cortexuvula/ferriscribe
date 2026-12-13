@@ -62,10 +62,9 @@
 
   // Billing codes for the soap tab. New-format recordings carry them in
   // `metadata.icd_codes` (the note body is code-free); legacy recordings
-  // fall back to mining the note text. Validation is against the BC MSP
-  // ICD-9 list; codes not on the list render as amber. Each row also
-  // carries its explaining title (the model-written description, with the
-  // official MSP description as fallback).
+  // fall back to mining the note text. Persisted entries validate against
+  // their own stored `kind` (ICD-9 BC MSP, ICD-10-CM, or WHO ICD-11 MMS)
+  // via `icd9Store.validationCache` (populated asynchronously in `$effect`).
   const icdCodes = $derived(
     tabId === 'soap' && content
       ? resolveIcdCodes(
@@ -74,9 +73,18 @@
           icd9Store.codeSet,
           settings.state.icd_version,
           icd9Store.descriptions,
+          icd9Store.validationCache ?? null,
         )
       : []
   );
+
+  $effect(() => {
+    if (tabId !== 'soap') return;
+    void icd9Store.ensureValidated?.(
+      icdCodes.map((c) => ({ code: c.bare, kind: c.kind ?? 'icd9' })),
+      recordings.selectedRecording?.id ?? 'editor',
+    );
+  });
 
   // Structured transcript segments from recording metadata (stored by backend
   // during transcription). Used by TranscriptView for rich speaker display.
@@ -427,13 +435,13 @@
             </button>
           {/if}
         {/if}
-        {#if icd9Store.loadError && tabId === 'soap'}
+        {#if (icd9Store.loadError || icd9Store.validationError) && tabId === 'soap'}
           <button
             class="icd-validation-notice"
-            title="The BC MSP ICD-9 code list could not be loaded. Codes are not validated against the billing list."
-            onclick={() => icd9Store.retry()}
+            title="The offline ICD code catalog could not be validated. Codes are shown neutrally without billing warnings."
+            onclick={() => void (icd9Store.retryValidation ? icd9Store.retryValidation() : icd9Store.retry())}
           >
-            ICD-9 validation unavailable — click to retry
+            ICD validation unavailable — click to retry
           </button>
         {/if}
       {/if}

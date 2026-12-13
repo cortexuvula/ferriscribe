@@ -464,4 +464,70 @@ pub(crate) fn compute_report_for_test(
 #[cfg(test)]
 mod tests {
     // The 9-case acceptance matrix lives in freshness_acceptance.rs.
+    use super::*;
+    use medical_core::types::recording::Recording;
+    use medical_core::types::settings::IcdVersion;
+    use medical_db::generation_provenance::{GenerationProvenanceRepo, ProvenanceInsert};
+
+    #[test]
+    fn soap_freshness_invalidates_across_icd9_icd10_and_icd11_switches() {
+        let db = medical_db::Database::open_in_memory().expect("in-memory db");
+        let conn = db.conn().expect("conn");
+
+        let mut rec = Recording::new("Visit", "/tmp/visit.wav".into());
+        rec.transcript = Some("Patient with essential hypertension.".into());
+        rec.soap_note =
+            Some("S: HTN\nO: BP 148/92\nA: Essential hypertension\nP: Lisinopril".into());
+        medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert recording");
+
+        let mut cfg = AppConfig::default();
+        cfg.icd_version = IcdVersion::Icd9;
+        let digest_9 = soap_input_digest(&rec, &cfg, None, None, None);
+
+        cfg.icd_version = IcdVersion::Icd10;
+        let digest_10 = soap_input_digest(&rec, &cfg, None, None, None);
+
+        cfg.icd_version = IcdVersion::Icd11;
+        let digest_11 = soap_input_digest(&rec, &cfg, None, None, None);
+
+        assert_ne!(
+            digest_9, digest_10,
+            "icd9 -> icd10 must change SOAP input digest"
+        );
+        assert_ne!(
+            digest_10, digest_11,
+            "icd10 -> icd11 must change SOAP input digest"
+        );
+        assert_ne!(
+            digest_9, digest_11,
+            "icd9 -> icd11 must change SOAP input digest"
+        );
+
+        // Record provenance under ICD-9 and verify switching to ICD-10 or ICD-11 marks SOAP stale.
+        let prov = ProvenanceInsert {
+            recording_id: rec.id,
+            doc_type: "soap",
+            ai_provider: "ollama".into(),
+            ai_model: "test-model".into(),
+            input_digest: digest_9,
+            output_digest: text_digest(rec.soap_note.as_deref()).unwrap(),
+            source_digest: None,
+        };
+        GenerationProvenanceRepo::upsert(&conn, &prov).expect("upsert provenance");
+
+        let inputs = CurrentDocInputs::default();
+        cfg.icd_version = IcdVersion::Icd9;
+        let fresh = compute_report(&conn, &rec, &cfg, &inputs);
+        assert_eq!(fresh.soap.status, FreshnessStatus::Fresh);
+
+        cfg.icd_version = IcdVersion::Icd10;
+        let stale_10 = compute_report(&conn, &rec, &cfg, &inputs);
+        assert_eq!(stale_10.soap.status, FreshnessStatus::Stale);
+        assert!(stale_10.soap.reasons.contains(&"inputs_changed"));
+
+        cfg.icd_version = IcdVersion::Icd11;
+        let stale_11 = compute_report(&conn, &rec, &cfg, &inputs);
+        assert_eq!(stale_11.soap.status, FreshnessStatus::Stale);
+        assert!(stale_11.soap.reasons.contains(&"inputs_changed"));
+    }
 }

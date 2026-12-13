@@ -1,60 +1,48 @@
+// @vitest-environment jsdom
 /**
- * IcdChip — unit-level tests.
- *
- * @testing-library/svelte is not installed and the vitest environment is
- * "node", so full component rendering isn't available. These tests cover
- * the chip's tooltip/class logic by replicating the exact `$derived`
- * computation from the component. The logic is small enough that this
- * inline mirror is a faithful regression guard; if the component's
- * tooltip branch changes, the mirror here must change to match, and
- * any divergence will be caught at review time.
- *
- * The billing-critical behaviors under test:
- *   - valid === false  → amber "invalid" class + warning tooltip
- *   - valid === null   → neutral style + neutralTooltip
- *   - valid === true   → neutral style, empty tooltip
+ * IcdChip — component render tests covering version-specific amber tooltips
+ * (ICD-9 BC MSP, ICD-10-CM, WHO ICD-11), neutral state (`valid === null`),
+ * and valid state (`valid === true`).
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
+import { render, screen, cleanup } from '@testing-library/svelte';
+import IcdChip from './IcdChip.svelte';
 
-// Mirror of the component's tooltip $derived (IcdChip.svelte:16-23).
-function chipTooltip(valid: boolean | null, neutralTooltip = 'Validation unavailable'): string {
-  if (valid === false) return 'Not in BC MSP ICD-9 list — verify before billing';
-  if (valid === null) return neutralTooltip;
-  return '';
-}
+afterEach(cleanup);
 
-// Mirror of the class:invalid directive.
-function isInvalid(valid: boolean | null): boolean {
-  return valid === false;
-}
-
-describe('IcdChip tooltip + class logic', () => {
-  it('invalid code (valid===false) shows billing warning tooltip', () => {
-    expect(chipTooltip(false)).toBe('Not in BC MSP ICD-9 list — verify before billing');
-    expect(isInvalid(false)).toBe(true);
+describe('IcdChip tooltip + class behavior', () => {
+  it('invalid ICD-9 code shows BC MSP amber warning tooltip', () => {
+    render(IcdChip, { code: '999.99', valid: false, kind: 'icd9' });
+    const chip = screen.getByText('999.99');
+    expect(chip.className).toContain('invalid');
+    expect(chip.getAttribute('title')).toBe('Not in BC MSP ICD-9 list — verify before billing');
   });
 
-  it('neutral code (valid===null) shows default neutral tooltip', () => {
-    expect(chipTooltip(null)).toBe('Validation unavailable');
-    expect(isInvalid(null)).toBe(false);
+  it('invalid ICD-10 code shows ICD-10-CM amber warning tooltip', () => {
+    render(IcdChip, { code: 'Z99.999', valid: false, kind: 'icd10' });
+    const chip = screen.getByText('Z99.999');
+    expect(chip.className).toContain('invalid');
+    expect(chip.getAttribute('title')).toBe('Not in ICD-10-CM list — verify before billing');
   });
 
-  it('neutral code uses custom neutralTooltip when provided', () => {
-    expect(chipTooltip(null, 'ICD-10 — validation unavailable')).toBe(
-      'ICD-10 — validation unavailable',
-    );
+  it('invalid ICD-11 code shows WHO ICD-11 amber warning tooltip', () => {
+    render(IcdChip, { code: 'BA99.9', valid: false, kind: 'icd11' });
+    const chip = screen.getByText('BA99.9');
+    expect(chip.className).toContain('invalid');
+    expect(chip.getAttribute('title')).toBe('Not in WHO ICD-11 list — verify before billing');
+  });
+
+  it('neutral code (valid===null) shows default or custom neutralTooltip without invalid class', () => {
+    render(IcdChip, { code: 'U07.1', valid: null, kind: 'icd10' });
+    const chip = screen.getByText('U07.1');
+    expect(chip.className).not.toContain('invalid');
+    expect(chip.getAttribute('title')).toBe('Validation unavailable');
   });
 
   it('valid code (valid===true) has empty tooltip and no invalid class', () => {
-    expect(chipTooltip(true)).toBe('');
-    expect(isInvalid(true)).toBe(false);
-  });
-
-  it('only valid===false triggers the invalid (amber) class', () => {
-    // The amber warning must never appear for null or true — a false
-    // billing warning on a neutral chip would erode clinician trust.
-    expect(isInvalid(false)).toBe(true);
-    expect(isInvalid(null)).toBe(false);
-    expect(isInvalid(true)).toBe(false);
+    render(IcdChip, { code: 'BA41.0&XA7RE3', valid: true, kind: 'icd11' });
+    const chip = screen.getByText('BA41.0&XA7RE3');
+    expect(chip.className).not.toContain('invalid');
+    expect(chip.getAttribute('title')).toBe('');
   });
 });

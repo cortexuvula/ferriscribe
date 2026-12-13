@@ -1,54 +1,138 @@
 /**
- * ICD code validation against the BC MSP-accepted list.
+ * ICD code validation across ICD-9 (BC MSP), ICD-10-CM, and WHO ICD-11 MMS.
  *
- * The extraction in `rsvp/engine.ts` returns code strings that still
- * carry their `ICD-9:` / `ICD-9 Code:` prefix. This module strips the
- * prefix, normalizes the bare code (handles zero-padding differences),
- * and tests membership against the cached MSP set. It also resolves an
- * explaining title for each code — the note's own " — <description>"
- * text first (the SOAP output format emits one per code), falling back
- * to the official BC MSP description from the cached description map.
+ * New-format recordings carry structured `metadata.icd_codes` entries (with
+ * explicit `kind: 'icd9' | 'icd10' | 'icd11'`); legacy recordings fall back
+ * to mining inline `ICD-9:` / `ICD-10:` / `ICD-11:` lines from note text.
+ *
+ * `resolveIcdCodes` remains synchronous: it reads ICD-9 codes from the cached
+ * MSP set (or Rust validation cache) and ICD-10 / ICD-11 codes from the
+ * reactive Rust `validate_icd_codes` cache (`Icd9Store.validationCache`), so
+ * 74,719 ICD-10-CM and 35,339 ICD-11 MMS entries never ship over IPC to JS.
+ * Persisted `metadata.icd_codes` entries always validate against their own
+ * stored `entry.kind`, never reinterpreted after a settings change.
  */
-import { extractIcdCodes } from './rsvp/engine';
+import {
+  extractIcdCodes,
+  isValidIcd9Syntax,
+  isValidIcd10Syntax,
+  isValidIcd11ClusterSyntax,
+  isValidIcd11ExtensionSyntax,
+  isValidIcd11StemSyntax,
+  isValidIcdSyntax,
+  normalizeIcd10Code,
+  type IcdCodeKind,
+} from './rsvp/engine';
+
+export {
+  isValidIcd9Syntax,
+  isValidIcd10Syntax,
+  isValidIcd11ClusterSyntax,
+  isValidIcd11ExtensionSyntax,
+  isValidIcd11StemSyntax,
+  isValidIcdSyntax,
+  normalizeIcd10Code,
+  type IcdCodeKind,
+};
+
+/** Wire result from Rust `validate_icd_codes`. */
+export interface IcdValidationResult {
+  code: string;
+  normalized_code: string;
+  kind: IcdCodeKind;
+  valid: boolean;
+  official_description: string | null;
+  display_description: string | null;
+  uri?: string | null;
+}
+
+/** One item passed to Rust `validate_icd_codes`. */
+export interface IcdValidationRequestItem {
+  code: string;
+  kind: IcdCodeKind;
+}
 
 export interface ValidatedIcdCode {
-  /** Original extracted string, e.g. "ICD-9 Code: 401.9". */
+  /** Original extracted string, e.g. "ICD-9 Code: 401.9", "ICD-11 Code: BA41.0". */
   raw: string;
-  /** Prefix-stripped code, e.g. "401.9" — what the chip displays. */
+  /** Prefix-stripped code, e.g. "401.9", "U07.1", "BA41.0&XA7RE3" — what the chip displays. */
   bare: string;
-  /** True if the code is on the MSP list, false if not, null if we
-   *  couldn't validate (set not loaded yet). */
+  /** Authoritative code system for this entry (persisted `entry.kind` or parsed prefix). */
+  kind?: IcdCodeKind;
+  /** True if the code is on its authoritative catalog, false if not, null if
+   *  validation is pending or unavailable. */
   valid: boolean | null;
-  /** Explaining title for the code: the note's own description text when
-   *  present, otherwise the official BC MSP description, null when
-   *  neither is available (e.g. an ICD-10 code, or neither source
-   *  loaded). */
+  /** Explaining title for the code: the note's own description text first,
+   *  otherwise the Rust-validated display/official description (or MSP
+   *  description fallback for ICD-9), or null when neither is available. */
   description: string | null;
+  /** Official WHO URI for validated ICD-11 entries (preserved per WHO §1.2.2(c)). */
+  uri?: string | null;
 }
 
 /**
- * Per-line `ICD-9 Code: 847.2 — Sprain of lumbar` form the SOAP output
- * format mandates, plus common LLM variants: leading bullet/list markers
- * (`- `, `* `, `• `, `1. `), plural `Codes`, colon-separated descriptions
- * (`847.2: Lumbar sprain`), and parenthesized descriptions
- * (`847.2 (Lumbar sprain)`). Captures (code, dash/colon desc | paren desc).
- * Inline mentions like "(ICD-9: 250.0)" carry no description and are
- * intentionally unmatched — their titles come from the MSP fallback map.
+ * Per-line `ICD-9 Code: 847.2 — Sprain of lumbar` / `ICD-10 Code: U07.1 — COVID-19` /
+ * `ICD-11 Code: BA41.0&XA7RE3 — Anterior STEMI` form, plus common LLM variants:
+ * leading bullet/list markers (`- `, `* `, `• `, `1. `), plural `Codes`,
+ * colon-separated descriptions, and parenthesized descriptions.
  */
 const ICD_DESC_LINE_RE =
-  /^[ \t]*(?:(?:[-*•]|\d+\.)[ \t]+)?ICD[-\s]?\d+(?:\s+Codes?)?[\s:—–-]+([A-Z]?\d+(?:\.\d+)?[A-Z]?)[ \t]*(?:[—–:-][ \t]*(.+?)|\(\s*(.+?)\s*\))[ \t\r]*$/gimu;
+  /^[ \t]*(?:(?:[-*•]|\d+\.)[ \t]+)?ICD[-\s]?(9|10|11)(?:\s+Codes?)?[\s:—–-]+([^\s()[\],;:—–-]+)[ \t]*(?:[—–:-][ \t]*(.+?)|\(\s*(.+?)\s*\))[ \t\r]*$/gimu;
+
+function versionDigitsToKind(digits: string | undefined): IcdCodeKind {
+  if (digits === '10') return 'icd10';
+  if (digits === '11') return 'icd11';
+  return 'icd9';
+}
+
+function kindToVersionDigits(kind: IcdCodeKind): string {
+  switch (kind) {
+    case 'icd10':
+      return '10';
+    case 'icd11':
+      return '11';
+    default:
+      return '9';
+  }
+}
+
+/**
+ * Canonical normalized code key for a given ICD system:
+ * - ICD-9: zero-padded 3-digit integer for pure-numeric codes (`1.0` -> `001.0`), else trimmed uppercase.
+ * - ICD-10: canonical dotted uppercase (`s060x1a` -> `S06.0X1A`, `u07.1` -> `U07.1`).
+ * - ICD-11: trimmed uppercase (`ba41.0&xa7re3` -> `BA41.0&XA7RE3`).
+ */
+export function normalizeIcdCodeForKind(kind: IcdCodeKind, raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (kind === 'icd10') return normalizeIcd10Code(trimmed);
+  if (kind === 'icd11') return trimmed.toUpperCase();
+  const forms = normalizedForms(trimmed);
+  // Last form is the zero-padded uppercase form when applicable, else uppercase.
+  return forms[forms.length - 1] ?? trimmed.toUpperCase();
+}
+
+/** Cache key in `Icd9Store.validationCache` (and dedup key across systems). */
+export function icdValidationCacheKey(kind: IcdCodeKind, rawCode: string): string {
+  return `${kind}:${normalizeIcdCodeForKind(kind, rawCode)}`;
+}
 
 /**
  * Collect the per-code descriptions embedded in note text. Keys are
- * uppercase-normalized bare codes (first occurrence wins — a note repeats
- * a code line only when the model duplicated it).
+ * uppercase-normalized bare codes (and canonical normalized forms for ICD-10).
+ * First occurrence wins.
  */
 export function extractIcdDescriptions(text: string): Map<string, string> {
   const map = new Map<string, string>();
   for (const m of text.matchAll(ICD_DESC_LINE_RE)) {
-    const code = m[1]?.toUpperCase();
-    const desc = (m[2] ?? m[3])?.trim();
-    if (code && desc && !map.has(code)) map.set(code, desc);
+    const kind = versionDigitsToKind(m[1]);
+    const rawCode = m[2]?.replace(/\.+$/u, '');
+    const desc = (m[3] ?? m[4])?.trim();
+    if (!rawCode || !desc || !isValidIcdSyntax(kind, rawCode)) continue;
+    const upper = rawCode.toUpperCase();
+    const canonical = normalizeIcdCodeForKind(kind, rawCode);
+    if (!map.has(upper)) map.set(upper, desc);
+    if (canonical && !map.has(canonical)) map.set(canonical, desc);
   }
   return map;
 }
@@ -57,8 +141,8 @@ export function extractIcdDescriptions(text: string): Map<string, string> {
  * Soften the MSP source's ALL-CAPS descriptions ("LUMBAR",
  * "ESSENTIAL HYPERTENSION: NOT SPECIFIED AS MALIGNANT OR BENIGN") into
  * title case for the billing-code list, keeping possessives like
- * "Whipple's" readable. Note-written descriptions are already
- * sentence-cased and pass through untouched.
+ * "Whipple's" readable. Note-written descriptions and official ICD-10/ICD-11
+ * titles are already proper-cased and pass through untouched.
  */
 function toDisplayCase(desc: string): string {
   return desc
@@ -72,20 +156,31 @@ function toDisplayCase(desc: string): string {
 
 /**
  * Resolve the explaining title for a bare code: the note's own
- * description first, then the official MSP description. Both lookups try
- * the code's normalized forms (the note may emit "1.0" where the MSP
- * list keys "001.0").
+ * description first, then a cached Rust validation description, then the
+ * official MSP description (ICD-9 only).
  */
 function resolveDescription(
   bare: string,
+  kind: IcdCodeKind,
   noteDescs: ReadonlyMap<string, string>,
   mspDescriptions: ReadonlyMap<string, string> | null,
+  cached?: IcdValidationResult,
 ): string | null {
-  for (const form of normalizedForms(bare)) {
+  const candidates =
+    kind === 'icd9'
+      ? normalizedForms(bare)
+      : [bare.trim().toUpperCase(), normalizeIcdCodeForKind(kind, bare)];
+  for (const form of candidates) {
     const note = noteDescs.get(form);
     if (note) return note;
   }
-  if (mspDescriptions) {
+  if (cached) {
+    const fromCache = cached.display_description ?? cached.official_description;
+    if (fromCache) {
+      return kind === 'icd9' ? toDisplayCase(fromCache) : fromCache;
+    }
+  }
+  if (kind === 'icd9' && mspDescriptions) {
     for (const form of normalizedForms(bare)) {
       const msp = mspDescriptions.get(form);
       if (msp) return toDisplayCase(msp);
@@ -96,8 +191,9 @@ function resolveDescription(
 
 /**
  * Strip the `ICD-N` / `ICD-N Code:` prefix (including `ICD9`, `ICD 9`,
- * plural `Codes`, and `:`, `-`, `–`, `—` separators) and surrounding
- * brackets, returning the bare code (e.g. "401.9", "V70.0", "01A").
+ * `ICD-10`, `ICD-11`, plural `Codes`, and `:`, `-`, `–`, `—` separators) and
+ * surrounding brackets, returning the bare code (e.g. "401.9", "U07.1",
+ * "BA41.0&XA7RE3").
  */
 export function stripIcdPrefix(raw: string): string {
   return raw
@@ -107,7 +203,7 @@ export function stripIcdPrefix(raw: string): string {
 }
 
 /**
- * Normalize a bare code for membership comparison.
+ * Normalize a bare ICD-9 code for membership comparison.
  *
  * The MSP list uses uppercase alpha codes (`V70.0`, `01A`, `E01`) and
  * zero-padded numeric codes (`001.0`, `042`), while a model may emit
@@ -139,13 +235,11 @@ export function normalizedForms(code: string): string[] {
 }
 
 /**
- * Validate a raw extracted code against the MSP set.
+ * Validate a raw extracted ICD-9 code against the MSP set.
  *
  * @returns `true` if the bare code is on the list, `false` if it is
  *   not, or `null` if the set isn't loaded yet (can't validate), or if
- *   the stripped bare code contains no digit (a stray prose match like
- *   "ICD-9." that the loose extraction regex picks up — these render
- *   neutral rather than as a false billing warning).
+ *   the stripped bare code contains no digit (stray prose noise).
  */
 export function validateIcdCode(
   raw: string,
@@ -161,54 +255,50 @@ export function validateIcdCode(
 }
 
 /** ICD coding mode — mirrors the Rust IcdVersion enum (snake_case). */
-export type IcdMode = 'icd9' | 'icd10' | 'both';
+export type IcdMode = 'icd9' | 'icd10' | 'icd11' | 'both';
 
 /**
- * Extract and validate ICD codes from note text.
+ * Extract and validate ICD codes from legacy inline note text.
  *
- * Mode-aware: in `icd9` mode, ICD-9 codes validate against the MSP set
- * and any stray ICD-10 codes (model mislabel) render neutral without a
- * false warning. In `icd10` mode, ICD-10 codes render neutral (no
- * bundled ICD-10 list) and ICD-9 codes are NOT validated against the
- * wrong set. In `both` mode, ICD-9 codes validate, ICD-10 codes render
- * neutral. Defaults to `icd9` (the BC MSP billing standard).
- *
- * `mspDescriptions` (the official code → description map from
- * `get_icd9_descriptions`) supplies explaining titles for codes whose
- * note text carries none; null/omitted skips the fallback.
+ * Each extracted code validates against its own code system (derived from its
+ * `ICD-9` / `ICD-10` / `ICD-11` prefix):
+ * - `icd9`: uses `validationCache` when present, else the cached BC MSP `codeSet`
+ * - `icd10` / `icd11`: uses `validationCache` populated asynchronously via Rust
+ *   `validate_icd_codes` (renders neutral `valid: null` until resolved)
  */
 export function extractIcdCodesValidated(
   text: string,
   codeSet: Set<string> | null,
-  mode: IcdMode = 'icd9',
+  _mode: IcdMode = 'icd9',
   mspDescriptions: ReadonlyMap<string, string> | null = null,
+  validationCache: ReadonlyMap<string, IcdValidationResult> | null = null,
 ): ValidatedIcdCode[] {
-  const validateIcd9 = mode === 'icd9' || mode === 'both';
   const noteDescs = extractIcdDescriptions(text);
   const byKey = new Map<string, ValidatedIcdCode>();
   for (const raw of extractIcdCodes(text)) {
     const bare = stripIcdPrefix(raw);
-    const version = raw.match(/ICD[-\s]?(\d+)/i)?.[1] ?? '';
-    const isIcd9 = version === '9';
-    // Only validate ICD-9 codes when we're in a mode that uses ICD-9,
-    // and never validate ICD-10 codes (no bundled list). This prevents
-    // the wrong-set false warning (e.g. an ICD-10 code validated
-    // against the ICD-9 MSP list in pure icd10 mode).
+    const version = raw.match(/ICD[-\s]?(9|10|11)/i)?.[1] ?? '9';
+    const kind = versionDigitsToKind(version);
+    const cacheKey = icdValidationCacheKey(kind, bare);
+    const cached = validationCache?.get(cacheKey);
     const valid =
-      isIcd9 && validateIcd9 ? validateIcdCode(raw, codeSet) : null;
+      cached !== undefined
+        ? cached.valid
+        : kind === 'icd9'
+          ? validateIcdCode(raw, codeSet)
+          : null;
+    const displayBare = kind === 'icd10' ? normalizeIcd10Code(bare) : bare;
     const row: ValidatedIcdCode = {
       raw,
-      bare,
+      bare: displayBare,
+      kind,
       valid,
-      description: resolveDescription(bare, noteDescs, mspDescriptions),
+      description: resolveDescription(displayBare, kind, noteDescs, mspDescriptions, cached),
+      uri: cached?.uri ?? null,
     };
-    // Deduplicate by (version, uppercase bare code) — first occurrence wins,
-    // backfilling description if first had none (matches icdCodesFromMetadata
-    // and prevents duplicate-row rendering on legacy notes).
-    const dedupKey = `${version}:${bare.trim().toUpperCase()}`;
-    const existing = byKey.get(dedupKey);
+    const existing = byKey.get(cacheKey);
     if (!existing) {
-      byKey.set(dedupKey, row);
+      byKey.set(cacheKey, row);
     } else if (!existing.description && row.description) {
       existing.description = row.description;
     }
@@ -221,6 +311,8 @@ export function billingCodesLabel(mode: IcdMode = 'icd9'): string {
   switch (mode) {
     case 'icd10':
       return 'Billing codes (ICD-10)';
+    case 'icd11':
+      return 'Billing codes (ICD-11)';
     case 'both':
       return 'Billing codes (ICD-9/ICD-10)';
     default:
@@ -239,7 +331,7 @@ export function billingCodesLabel(mode: IcdMode = 'icd9'): string {
 export interface IcdCodeMetadataEntry {
   code: string;
   description?: string | null;
-  kind?: 'icd9' | 'icd10';
+  kind?: IcdCodeKind;
 }
 
 /**
@@ -248,10 +340,7 @@ export interface IcdCodeMetadataEntry {
  * in the note text (mined via `extractIcdCodesValidated` as fallback).
  *
  * Individual entries are validated and malformed ones are DROPPED, not
- * fatal: the mapper calls `description?.trim()` and a non-string from
- * synced or corrupted metadata would crash the render. `kind` is
- * constrained to the wire vocabulary so a garbage value can't make an
- * ICD-10 entry validate against the ICD-9 MSP list.
+ * fatal. `kind` is constrained to the wire vocabulary (`'icd9' | 'icd10' | 'icd11'`).
  */
 export function icdCodeMetadataEntries(metadata: unknown): IcdCodeMetadataEntry[] | null {
   if (typeof metadata !== 'object' || metadata === null) return null;
@@ -267,50 +356,51 @@ export function icdCodeMetadataEntries(metadata: unknown): IcdCodeMetadataEntry[
       return [];
     }
     const kind = rec['kind'];
-    if (kind !== undefined && kind !== 'icd9' && kind !== 'icd10') return [];
+    if (kind !== undefined && kind !== 'icd9' && kind !== 'icd10' && kind !== 'icd11') return [];
     return [{ code, description: description as string | null | undefined, kind }];
   });
 }
 
 /**
  * Map structured metadata codes to the list's `ValidatedIcdCode` rows.
- * Same mode/validation rules as `extractIcdCodesValidated`: ICD-9 codes
- * validate against the MSP set in icd9/both modes; ICD-10 codes render
- * neutral. Titles come from the entry's description, with the official
- * MSP description as fallback.
  *
- * Rows are keyed by code (first occurrence wins; a later duplicate only
- * backfills a missing description) — the Rust two-pass extractor could
- * emit the same code twice when it appeared both standalone and mid-line,
- * and metadata arriving via sync from an older peer can still carry
- * duplicates. Without keying, the billing list rendered the code twice.
+ * Persisted entries ALWAYS validate against their own stored `entry.kind`
+ * (defaulting to `'icd9'` for legacy entries without `kind`), never
+ * reinterpreted when the user changes their Settings ICD coding standard.
  */
 export function icdCodesFromMetadata(
   entries: IcdCodeMetadataEntry[],
   codeSet: Set<string> | null,
-  mode: IcdMode = 'icd9',
+  _mode: IcdMode = 'icd9',
   mspDescriptions: ReadonlyMap<string, string> | null = null,
+  validationCache: ReadonlyMap<string, IcdValidationResult> | null = null,
 ): ValidatedIcdCode[] {
-  const validateIcd9 = mode === 'icd9' || mode === 'both';
   const byCode = new Map<string, ValidatedIcdCode>();
   for (const entry of entries) {
-    const bare = entry.code;
-    const isIcd10 = entry.kind === 'icd10';
+    const kind: IcdCodeKind = entry.kind ?? 'icd9';
+    const bare = kind === 'icd10' ? normalizeIcd10Code(entry.code) : entry.code;
+    const cacheKey = icdValidationCacheKey(kind, bare);
+    const cached = validationCache?.get(cacheKey);
     const valid =
-      !isIcd10 && validateIcd9 ? validateIcdCode(bare, codeSet) : null;
+      cached !== undefined
+        ? cached.valid
+        : kind === 'icd9'
+          ? validateIcdCode(bare, codeSet)
+          : null;
     const description =
       entry.description?.trim() ||
-      resolveDescription(bare, new Map(), mspDescriptions);
+      resolveDescription(bare, kind, new Map(), mspDescriptions, cached);
     const row: ValidatedIcdCode = {
-      raw: `ICD-${isIcd10 ? '10' : '9'} Code: ${bare}`,
+      raw: `ICD-${kindToVersionDigits(kind)} Code: ${bare}`,
       bare,
+      kind,
       valid,
       description,
+      uri: cached?.uri ?? null,
     };
-    const dedupKey = `${isIcd10 ? '10' : '9'}:${bare.trim().toUpperCase()}`;
-    const existing = byCode.get(dedupKey);
+    const existing = byCode.get(cacheKey);
     if (!existing) {
-      byCode.set(dedupKey, row);
+      byCode.set(cacheKey, row);
     } else if (!existing.description && row.description) {
       existing.description = row.description;
     }
@@ -319,10 +409,9 @@ export function icdCodesFromMetadata(
 }
 
 /**
- * Resolve the billing codes for a recording: from `metadata.icd_codes`
- * when present (new-format recordings — the note body is code-free),
- * otherwise by mining the note text (legacy recordings whose codes are
- * inline). `noteText` may be null when only metadata is at hand.
+ * Resolve the billing codes for a recording synchronously: from
+ * `metadata.icd_codes` when present (new-format recordings — the note body is
+ * code-free), otherwise by mining the note text (legacy recordings).
  */
 export function resolveIcdCodes(
   metadata: unknown,
@@ -330,8 +419,18 @@ export function resolveIcdCodes(
   codeSet: Set<string> | null,
   mode: IcdMode = 'icd9',
   mspDescriptions: ReadonlyMap<string, string> | null = null,
+  validationCache: ReadonlyMap<string, IcdValidationResult> | null = null,
 ): ValidatedIcdCode[] {
   const entries = icdCodeMetadataEntries(metadata);
-  if (entries) return icdCodesFromMetadata(entries, codeSet, mode, mspDescriptions);
-  return noteText ? extractIcdCodesValidated(noteText, codeSet, mode, mspDescriptions) : [];
+  if (entries) {
+    return icdCodesFromMetadata(entries, codeSet, mode, mspDescriptions, validationCache);
+  }
+  return noteText
+    ? extractIcdCodesValidated(noteText, codeSet, mode, mspDescriptions, validationCache)
+    : [];
+}
+
+/** Build the batch validation request items for a resolved billing-code list. */
+export function collectValidationRequests(codes: ValidatedIcdCode[]): IcdValidationRequestItem[] {
+  return codes.map((c) => ({ code: c.bare, kind: c.kind ?? 'icd9' }));
 }

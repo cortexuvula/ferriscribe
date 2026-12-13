@@ -184,6 +184,7 @@ pub enum IcdVersion {
     #[default]
     Icd9,
     Icd10,
+    Icd11,
     Both,
 }
 
@@ -1149,6 +1150,12 @@ mod tests {
 
         let both: IcdVersion = serde_json::from_str("\"both\"").unwrap();
         assert_eq!(both, IcdVersion::Both);
+
+        let icd11 = IcdVersion::Icd11;
+        let json11 = serde_json::to_value(&icd11).unwrap();
+        assert_eq!(json11, "icd11");
+        let parsed11: IcdVersion = serde_json::from_str("\"icd11\"").unwrap();
+        assert_eq!(parsed11, IcdVersion::Icd11);
     }
 
     #[test]

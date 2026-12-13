@@ -300,6 +300,48 @@ describe('extractIcdCodes', () => {
     expect(extractIcdCodes('1. ICD-9 Code: 847.2: Lumbar sprain')).toEqual(['ICD-9 Code: 847.2']);
     expect(extractIcdCodes('Hypertension ICD-9: 401.9.')).toEqual(['ICD-9: 401.9']);
   });
+
+  it('extracts and strips ICD-10-CM (U07.1, S06.0X1A, dotless S060X1A) and WHO ICD-11 stems/clusters', () => {
+    expect(extractIcdCodes('ICD-10 Code: U07.1 — COVID-19')).toEqual(['ICD-10 Code: U07.1']);
+    expect(extractIcdCodes('ICD-10 Code: S06.0X1A — Concussion')).toEqual(['ICD-10 Code: S06.0X1A']);
+    expect(extractIcdCodes('ICD-10 Code: S060X1A — Concussion')).toEqual(['ICD-10 Code: S060X1A']);
+    expect(extractIcdCodes('ICD-11 Code: 1A00 — Cholera')).toEqual(['ICD-11 Code: 1A00']);
+    expect(extractIcdCodes('ICD-11 Code: BA41.0&XA7RE3&XA7NQ7 — Anterior STEMI')).toEqual([
+      'ICD-11 Code: BA41.0&XA7RE3&XA7NQ7',
+    ]);
+    expect(extractIcdCodes('ICD-11: 5A11/8B20')).toEqual(['ICD-11: 5A11/8B20']);
+
+    const stripped = preprocessSoap(
+      [
+        'ICD-11 Code: BA41.0&XA7RE3&XA7NQ7 — Anterior STEMI',
+        'ICD-10 Code: U07.1 — COVID-19',
+        '',
+        'Subjective:',
+        'Chest pain [ICD-11: BA00] and fever (ICD-10: S060X1A).',
+        'ICD-11 codes were reviewed.',
+      ].join('\n'),
+    );
+    expect(stripped).not.toMatch(/BA41\.0|XA7RE3|U07\.1|BA00|S060X1A/);
+    expect(stripped).toContain('Subjective:');
+    expect(stripped).toContain('Chest pain and fever.');
+    expect(stripped).toContain('ICD-11 codes were reviewed.');
+  });
+
+  it('rejects stray prose and malformed ICD-11 tokens (I/O, pos-3 letter, empty components, misplaced extensions)', () => {
+    expect(extractIcdCodes('ICD-11 codes were discussed.')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: IA00')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: BA0O')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: BAA0')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: XK9K')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: XN6P4')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: BA00&')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: /BA00')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: BA00//5A11')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: BA00&&XK9K')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: XK9K&BA00')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: BA00/XK9K')).toEqual([]);
+    expect(extractIcdCodes('ICD-11: BA00&5A11')).toEqual([]);
+  });
 });
 
 describe('detectSections', () => {

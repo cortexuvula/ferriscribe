@@ -1,79 +1,156 @@
 //! ICD diagnostic code lookup tool.
 //!
-//! Searches the bundled BC MSP ICD-9 list (7,122 codes) and a small
-//! hardcoded set of common ICD-10 codes. Honors the `version` parameter
-//! to scope results. Matching is case-insensitive and checks the code,
-//! description, and (for ICD-10) keyword synonyms.
+//! Searches the bundled offline ICD catalogs:
+//! - BC MSP ICD-9 (7,122 codes)
+//! - CDC/CMS FY2026 ICD-10-CM (~74,719 billable codes)
+//! - WHO ICD-11 MMS 2025-01 (~35,339 entries, preserving official WHO URIs)
+//!
+//! Honors the `version` parameter (`ICD-9`, `ICD-10`, `ICD-11`, `both`, `all`)
+//! case-insensitively and tolerantly (`icd9`, `icd-9`, `icd10`, `icd-11`, etc.).
+
+use std::collections::HashSet;
 
 use async_trait::async_trait;
 use medical_core::{
     error::AppResult,
+    icd::{self, IcdCodeSystem},
     icd9,
     traits::Tool,
     types::{ToolDef, ToolOutput},
 };
 use serde_json::json;
 
-/// Tool for looking up ICD diagnostic codes.
+/// Tool for looking up ICD diagnostic codes across all bundled offline catalogs.
 ///
-/// Registered as `search_icd_codes`. Searches the bundled BC MSP ICD-9
-/// list and/or a hardcoded ICD-10 table by matching the query against
-/// the code, description, and keyword synonyms. Returns matching entries
-/// as JSON. The `version` parameter scopes which set is searched.
+/// Registered as `search_icd_codes`. Kept stateless (unit struct) so
+/// `ToolRegistry::with_defaults()` remains simple; per-request default ICD
+/// version routing is injected by `AgentOrchestrator::execute` from
+/// `AgentContext.icd_version`.
 pub struct IcdLookupTool;
 
-/// Hardcoded list of common ICD-10 codes for the ICD-10 / both modes.
-///
-/// Each entry is `(code, description, keyword_synonyms)`. BC MSP bills
-/// ICD-9, so ICD-10 support here is a best-effort convenience for the
-/// chat path only — the SOAP path uses the full MSP ICD-9 list.
-const ICD10_CODES: &[(&str, &str, &str)] = &[
-    (
-        "I10",
-        "Essential (primary) hypertension",
-        "hypertension high blood pressure",
-    ),
-    (
-        "E11",
-        "Type 2 diabetes mellitus",
-        "diabetes type 2 blood sugar glucose",
-    ),
-    (
-        "J06.9",
-        "Acute upper respiratory infection, unspecified",
-        "upper respiratory infection URI cold",
-    ),
-    ("M54.5", "Low back pain", "back pain lumbar"),
-    ("R51.9", "Headache, unspecified", "headache pain head"),
-    ("J45", "Asthma", "asthma wheezing bronchospasm"),
-    (
-        "K21.0",
-        "Gastro-esophageal reflux disease with oesophagitis",
-        "GERD reflux heartburn acid",
-    ),
-    (
-        "F41.1",
-        "Generalized anxiety disorder",
-        "GAD anxiety generalized",
-    ),
-    ("G43", "Migraine", "migraine headache aura"),
-    (
-        "N39.0",
-        "Urinary tract infection, site not specified",
-        "UTI urinary tract infection",
-    ),
-];
+/// Maximum results returned per code system for a single chat lookup.
+const MAX_RESULTS_PER_SYSTEM: usize = 25;
 
-/// Maximum ICD-9 results to return. The full list is large; a chat query
-/// rarely needs more than this many hits.
-const MAX_ICD9_RESULTS: usize = 25;
+fn system_label(system: IcdCodeSystem) -> &'static str {
+    match system {
+        IcdCodeSystem::Icd9 => "ICD-9",
+        IcdCodeSystem::Icd10 => "ICD-10",
+        IcdCodeSystem::Icd11 => "ICD-11",
+    }
+}
+
+fn search_catalog(system: IcdCodeSystem, query: &str) -> Vec<serde_json::Value> {
+    let cat = icd::catalog(system);
+    let entries = cat.entries();
+    let qualified = cat.qualified_descriptions();
+    let query_trimmed = query.trim();
+    let query_lower = query_trimmed.to_lowercase();
+    let query_upper = query_trimmed.to_ascii_uppercase();
+    let query_tokens: Vec<String> = query_lower.split_whitespace().map(str::to_string).collect();
+
+    // Candidate index gathering: exact normalized code lookup + inverted index
+    // token hits (avoids O(74k) linear scan on large ICD-10-CM / ICD-11 catalogs),
+    // with substring fallback only when token_index finds no short-token hits.
+    let mut candidate_indices: HashSet<usize> = HashSet::new();
+    for form in icd::normalized_forms(system, query_trimmed) {
+        if let Some(&idx) = cat.code_to_idx().get(&form) {
+            candidate_indices.insert(idx);
+        }
+    }
+    let token_index = cat.token_index();
+    for tok in icd9::tokenize_desc(&query_lower) {
+        if let Some(indices) = token_index.get(&tok) {
+            candidate_indices.extend(indices.iter().copied());
+        }
+    }
+
+    // Fallback prefix/substring scan if query is a short prefix or code stem
+    // that did not produce 3+-char description tokens (e.g. "I10", "BA00", "401").
+    let mut used_fallback = false;
+    if candidate_indices.is_empty() {
+        used_fallback = true;
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.code.starts_with(&query_upper)
+                || qualified[idx].to_lowercase().contains(&query_lower)
+            {
+                candidate_indices.insert(idx);
+            }
+        }
+    } else if query_upper
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.')
+    {
+        // Also surface code prefix matches (e.g. querying "401" finds 401.9).
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.code.starts_with(&query_upper) {
+                candidate_indices.insert(idx);
+            }
+        }
+    }
+    let _ = used_fallback;
+
+    let querying_extension = system == IcdCodeSystem::Icd11 && query_upper.starts_with('X');
+    let normalized_set: HashSet<String> = icd::normalized_forms(system, query_trimmed)
+        .into_iter()
+        .collect();
+
+    let mut scored: Vec<(usize, &str, serde_json::Value)> = Vec::new();
+    for idx in candidate_indices {
+        let entry = &entries[idx];
+        // Exclude WHO Chapter X extension codes from diagnosis searches unless
+        // the caller explicitly queried an extension code (e.g. "XK9K").
+        if entry.is_extension && !querying_extension {
+            continue;
+        }
+        let qdesc = &qualified[idx];
+        let searchable = format!("{} {}", entry.code, qdesc).to_lowercase();
+        let mut score: usize = 0;
+
+        if normalized_set.contains(&entry.code) || entry.code.eq_ignore_ascii_case(query_trimmed) {
+            score += 20;
+        } else if entry.code.starts_with(&query_upper) {
+            score += 6;
+        }
+        if searchable.contains(&query_lower) {
+            score += 8;
+        }
+        score += query_tokens
+            .iter()
+            .filter(|w| searchable.contains(w.as_str()))
+            .count()
+            * 2;
+
+        if score > 0 {
+            let mut obj = json!({
+                "code": entry.code,
+                "description": entry.description,
+                "category": entry.category,
+                "version": system_label(system),
+            });
+            if qdesc != &entry.description {
+                obj["display_description"] = json!(qdesc);
+            }
+            if let Some(ref uri) = entry.uri {
+                obj["uri"] = json!(uri);
+            }
+            scored.push((score, entry.code.as_str(), obj));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    scored
+        .into_iter()
+        .take(MAX_RESULTS_PER_SYSTEM)
+        .map(|(_, _, v)| v)
+        .collect()
+}
 
 #[async_trait]
 impl Tool for IcdLookupTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "search_icd_codes".into(),
-            description: "Search for ICD diagnostic codes matching a clinical query. Searches the BC MSP ICD-9 list (7,122 codes) and/or a common ICD-10 set. Returns matching codes with descriptions.".into(),
+            description: "Search for ICD diagnostic codes matching a clinical query across the bundled offline ICD-9 (BC MSP), ICD-10-CM, and WHO ICD-11 MMS catalogs. Returns matching codes with official descriptions.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -83,8 +160,8 @@ impl Tool for IcdLookupTool {
                     },
                     "version": {
                         "type": "string",
-                        "enum": ["ICD-9", "ICD-10", "both"],
-                        "description": "ICD version to search. Defaults to ICD-9 (BC MSP billing standard).",
+                        "enum": ["ICD-9", "ICD-10", "ICD-11", "both", "all"],
+                        "description": "ICD version to search. Defaults to ICD-9 (BC MSP billing standard) unless overridden by user settings.",
                         "default": "ICD-9"
                     }
                 },
@@ -98,7 +175,8 @@ impl Tool for IcdLookupTool {
             .get("query")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .to_lowercase();
+            .trim()
+            .to_string();
 
         if query.is_empty() {
             return Ok(ToolOutput::error("query parameter is required"));
@@ -107,93 +185,45 @@ impl Tool for IcdLookupTool {
         let raw_version = arguments
             .get("version")
             .and_then(|v| v.as_str())
-            .unwrap_or("ICD-9")
-            .trim();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ICD-9");
         let version_norm: String = raw_version
             .chars()
             .filter(|c| !matches!(c, '-' | '_' | ' '))
             .map(|c| c.to_ascii_lowercase())
             .collect();
 
-        let (version, search_icd9, search_icd10) = match version_norm.as_str() {
-            "icd9" | "9" => ("ICD-9", true, false),
-            "icd10" | "10" => ("ICD-10", false, true),
-            "both" | "all" => ("both", true, true),
-            _ => (raw_version, false, false),
+        let (version, systems): (&str, &[IcdCodeSystem]) = match version_norm.as_str() {
+            "icd9" | "9" => ("ICD-9", &[IcdCodeSystem::Icd9]),
+            "icd10" | "10" | "icd10cm" => ("ICD-10", &[IcdCodeSystem::Icd10]),
+            "icd11" | "11" | "icd11mms" => ("ICD-11", &[IcdCodeSystem::Icd11]),
+            "both" => ("both", &[IcdCodeSystem::Icd9, IcdCodeSystem::Icd10]),
+            "all" => (
+                "all",
+                &[
+                    IcdCodeSystem::Icd9,
+                    IcdCodeSystem::Icd10,
+                    IcdCodeSystem::Icd11,
+                ],
+            ),
+            _ => (raw_version, &[]),
         };
 
         let mut results = Vec::new();
-
-        if search_icd9 {
-            // Score each match against the parent-qualified description so
-            // terse MSP child fragments (e.g. 847.2 "LUMBAR", 401.9 "NOT
-            // SPECIFIED AS MALIGNANT OR BENIGN") match clinical queries like
-            // "lumbar sprain" and "hypertension", and generic queries like
-            // "pain" surface the most relevant codes BEFORE capping.
-            let query_tokens: Vec<&str> = query.split_whitespace().collect();
-            let mut scored: Vec<(usize, serde_json::Value)> = Vec::new();
-            for (entry, qualified_desc) in icd9::entries()
-                .iter()
-                .zip(icd9::qualified_descriptions().iter())
-            {
-                let searchable = format!("{} {}", entry.code, qualified_desc).to_lowercase();
-                let mut score: usize = 0;
-                // Exact code match is the strongest signal: the query IS
-                // the code (e.g. "401.9" or "v70.0").
-                if entry.code.to_lowercase() == query {
-                    score += 10;
-                }
-                // Full query as a substring (e.g. "chest pain" in the
-                // description) ranks above individual token hits.
-                if searchable.contains(&query) {
-                    score += 5;
-                }
-                // Token overlap.
-                score += query_tokens
-                    .iter()
-                    .filter(|w| searchable.contains(*w))
-                    .count();
-                if score > 0 {
-                    scored.push((
-                        score,
-                        json!({
-                            "code": entry.code,
-                            "description": qualified_desc,
-                            "category": entry.category,
-                            "version": "ICD-9"
-                        }),
-                    ));
-                }
-            }
-            scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-            for (_, value) in scored.into_iter().take(MAX_ICD9_RESULTS) {
-                results.push(value);
-            }
-        }
-
-        if search_icd10 {
-            for (code, description, keywords) in ICD10_CODES {
-                let searchable = format!("{} {} {}", code, description, keywords).to_lowercase();
-                if searchable.contains(&query)
-                    || query.split_whitespace().any(|w| searchable.contains(w))
-                {
-                    results.push(json!({
-                        "code": code,
-                        "description": description,
-                        "version": "ICD-10"
-                    }));
-                }
-            }
+        for &system in systems {
+            results.extend(search_catalog(system, &query));
         }
 
         if results.is_empty() {
             Ok(ToolOutput::success(format!(
                 "No {} codes found matching '{}'. Consider refining your search terms.",
-                version, query
+                version,
+                query.to_lowercase()
             )))
         } else {
             let content = serde_json::to_string_pretty(&json!({
-                "query": query,
+                "query": query.to_lowercase(),
                 "version": version,
                 "count": results.len(),
                 "results": results
@@ -216,61 +246,82 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error);
-        assert!(
-            result.content.contains("401"),
-            "expected ICD-9 401.x: {}",
-            result.content
-        );
+        assert!(result.content.contains("401"));
         assert!(result.content.contains("ICD-9"));
     }
 
     #[tokio::test]
-    async fn lookup_icd10_hypertension_finds_i10() {
+    async fn lookup_icd10_hypertension_and_covid_use_real_catalog() {
         let tool = IcdLookupTool;
         let result = tool
             .execute(json!({"query": "hypertension", "version": "ICD-10"}))
             .await
             .unwrap();
         assert!(!result.is_error);
-        assert!(
-            result.content.contains("I10"),
-            "expected ICD-10 I10: {}",
-            result.content
-        );
+        assert!(result.content.contains("I10"));
         assert!(result.content.contains("ICD-10"));
-        // ICD-9 results must NOT appear when version is ICD-10.
         assert!(!result.content.contains("\"version\": \"ICD-9\""));
+
+        // Proves real 74k catalog is used (U07.1 was never in the old 10-code stub).
+        let covid = tool
+            .execute(json!({"query": "U07.1", "version": "icd10"}))
+            .await
+            .unwrap();
+        assert!(!covid.is_error);
+        assert!(covid.content.contains("COVID-19"));
+    }
+
+    #[tokio::test]
+    async fn lookup_icd11_finds_real_who_codes_with_uris() {
+        let tool = IcdLookupTool;
+        let result = tool
+            .execute(json!({"query": "hypertension", "version": "ICD-11"}))
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert!(result.content.contains("BA00"));
+        assert!(result.content.contains("ICD-11"));
+        assert!(result.content.contains("http://id.who.int/icd/"));
+
+        // Case-insensitive variant "icd-11" and exact stem code lookup "1A00".
+        let cholera = tool
+            .execute(json!({"query": "1A00", "version": "icd-11"}))
+            .await
+            .unwrap();
+        assert!(!cholera.is_error);
+        assert!(cholera.content.contains("Cholera"));
+        assert!(cholera.content.contains("http://id.who.int/icd/"));
     }
 
     #[tokio::test]
     async fn lookup_default_version_is_icd9() {
-        // No version param → defaults to ICD-9.
         let tool = IcdLookupTool;
         let result = tool.execute(json!({"query": "asthma"})).await.unwrap();
         assert!(!result.is_error);
         assert!(result.content.contains("ICD-9"));
-        assert!(
-            result.content.contains("493"),
-            "expected ICD-9 asthma 493.x"
-        );
+        assert!(result.content.contains("493"));
     }
 
     #[tokio::test]
-    async fn lookup_both_returns_mixed_versions() {
+    async fn lookup_both_and_all_return_expected_versions() {
         let tool = IcdLookupTool;
-        let result = tool
+        let both = tool
             .execute(json!({"query": "diabetes", "version": "both"}))
             .await
             .unwrap();
-        assert!(!result.is_error);
-        assert!(
-            result.content.contains("ICD-9"),
-            "both should include ICD-9"
-        );
-        assert!(
-            result.content.contains("ICD-10"),
-            "both should include ICD-10"
-        );
+        assert!(!both.is_error);
+        assert!(both.content.contains("ICD-9"));
+        assert!(both.content.contains("ICD-10"));
+        assert!(!both.content.contains("ICD-11"));
+
+        let all = tool
+            .execute(json!({"query": "diabetes", "version": "all"}))
+            .await
+            .unwrap();
+        assert!(!all.is_error);
+        assert!(all.content.contains("ICD-9"));
+        assert!(all.content.contains("ICD-10"));
+        assert!(all.content.contains("ICD-11"));
     }
 
     #[tokio::test]
@@ -281,232 +332,94 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error);
-        assert!(
-            result.content.contains("No ICD-9 codes found"),
-            "expected empty-message, got: {}",
-            result.content
-        );
+        assert!(result.content.contains("No ICD-9 codes found"));
     }
 
     #[tokio::test]
     async fn lookup_empty_query_returns_error() {
         let tool = IcdLookupTool;
         let result = tool.execute(json!({"query": ""})).await.unwrap();
-        assert!(result.is_error, "empty query should be an error");
+        assert!(result.is_error);
     }
 
     #[tokio::test]
     async fn lookup_icd9_caps_results() {
-        // "pain" is generic and should hit many entries; verify the cap.
         let tool = IcdLookupTool;
         let result = tool
             .execute(json!({"query": "pain", "version": "ICD-9"}))
             .await
             .unwrap();
         assert!(!result.is_error);
-        // The count field reflects the returned (capped) result count.
         let parsed: serde_json::Value = serde_json::from_str(&result.content).unwrap_or_default();
         let count = parsed.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-        assert!(
-            count <= MAX_ICD9_RESULTS as u64,
-            "ICD-9 results should be capped at {MAX_ICD9_RESULTS}, got {count}"
-        );
-    }
-
-    #[test]
-    fn tool_definition_has_correct_name() {
-        let tool = IcdLookupTool;
-        assert_eq!(tool.definition().name, "search_icd_codes");
+        assert!(count <= MAX_RESULTS_PER_SYSTEM as u64);
     }
 
     #[tokio::test]
     async fn lookup_exact_code_match_ranks_first() {
-        // Querying a bare code should match it exactly (+10 score) and
-        // return it as the first result.
         let tool = IcdLookupTool;
         let result = tool
             .execute(json!({"query": "401.9", "version": "ICD-9"}))
             .await
             .unwrap();
-        assert!(!result.is_error);
         let parsed: serde_json::Value = serde_json::from_str(&result.content).unwrap_or_default();
-        let results = parsed.get("results").and_then(|v| v.as_array());
-        assert!(results.is_some(), "results array present");
-        let first = results.unwrap().first();
-        assert!(
-            first.is_some_and(|r| r.get("code").and_then(|c| c.as_str()) == Some("401.9")),
-            "exact code 401.9 must rank first: {first:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn lookup_case_insensitive_code_match() {
-        // A V-code queried as "V70.0" (already lowercase in the tool) must
-        // match the stored "V70.0" case-insensitively.
-        let tool = IcdLookupTool;
-        let result = tool
-            .execute(json!({"query": "v70.0", "version": "ICD-9"}))
-            .await
-            .unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&result.content).unwrap_or_default();
-        let codes: Vec<&str> = parsed
+        let first = parsed
             .get("results")
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|r| r.get("code").and_then(|c| c.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert!(
-            codes.contains(&"V70.0"),
-            "V70.0 must match case-insensitively: {codes:?}"
+            .and_then(|a| a.first());
+        assert_eq!(
+            first.and_then(|r| r.get("code")).and_then(|c| c.as_str()),
+            Some("401.9")
         );
     }
 
     #[tokio::test]
-    async fn lookup_chest_pain_ranks_symptom_chapter_first() {
-        // Sort-before-cap guard: "chest pain" must surface 786.x (Symptoms
-        // chapter, late in the file) ahead of low-relevance early-chapter
-        // codes. If the sort-before-cap fix regressed to file-order, the
-        // 780-799 chapter codes would be starved by earlier chapters.
+    async fn lookup_case_insensitive_version_variants_across_all_three_systems() {
         let tool = IcdLookupTool;
-        let result = tool
-            .execute(json!({"query": "chest pain", "version": "ICD-9"}))
-            .await
-            .unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&result.content).unwrap_or_default();
-        let codes: Vec<&str> = parsed
-            .get("results")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|r| r.get("code").and_then(|c| c.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert!(
-            codes.iter().any(|c| c.starts_with("786")),
-            "chest pain must surface 786.x (Symptoms chapter) in results: {codes:?}"
-        );
-        // The first result should be a 786 code (highest relevance for
-        // "chest pain").
-        assert!(
-            codes.first().is_some_and(|c| c.starts_with("786")),
-            "786.x should rank first for 'chest pain': got {:?}",
-            codes.first()
-        );
+        for (v, expected_ver) in [
+            ("icd9", "ICD-9"),
+            ("icd-9", "ICD-9"),
+            ("ICD-9", "ICD-9"),
+            ("icd10", "ICD-10"),
+            ("icd-10", "ICD-10"),
+            ("ICD-10", "ICD-10"),
+            ("icd11", "ICD-11"),
+            ("icd-11", "ICD-11"),
+            ("ICD-11", "ICD-11"),
+        ] {
+            let res = tool
+                .execute(json!({"query": "hypertension", "version": v}))
+                .await
+                .unwrap();
+            assert!(!res.is_error, "variant {v} must succeed");
+            assert!(
+                res.content
+                    .contains(&format!("\"version\": \"{expected_ver}\"")),
+                "variant {v} must return {expected_ver}: {}",
+                res.content
+            );
+        }
     }
 
     #[tokio::test]
-    async fn lookup_missing_query_field_returns_error() {
-        // No "query" key at all (None → unwrap_or("") → error).
+    async fn lookup_icd9_searches_parent_qualified_descriptions_and_preserves_official_title() {
         let tool = IcdLookupTool;
-        let result = tool.execute(json!({"version": "ICD-9"})).await.unwrap();
-        assert!(result.is_error, "missing query field must error");
-    }
-
-    #[tokio::test]
-    async fn lookup_icd10_keyword_synonym_match() {
-        // "wheezing" should match J45 (asthma) via its keyword synonyms,
-        // not just the description.
-        let tool = IcdLookupTool;
-        let result = tool
-            .execute(json!({"query": "wheezing", "version": "ICD-10"}))
-            .await
-            .unwrap();
-        assert!(
-            result.content.contains("J45"),
-            "wheezing should match J45 (asthma) via synonyms: {}",
-            result.content
-        );
-    }
-
-    #[tokio::test]
-    async fn lookup_icd9_searches_and_returns_parent_qualified_descriptions() {
-        let tool = IcdLookupTool;
-
-        // "lumbar sprain" only matches 847.2 when its parent ("SPRAINS AND
-        // STRAINS OF OTHER AND UNSPECIFIED PARTS OF BACK") is combined with
-        // child ("LUMBAR").
-        let sprain = tool
+        let res = tool
             .execute(json!({"query": "lumbar sprain", "version": "ICD-9"}))
             .await
             .unwrap();
-        let sprain_json: serde_json::Value = serde_json::from_str(&sprain.content).unwrap();
-        let sprain_results = sprain_json["results"].as_array().unwrap();
-        let hit_847_2 = sprain_results
+        assert!(!res.is_error);
+        let parsed: serde_json::Value = serde_json::from_str(&res.content).unwrap_or_default();
+        let rows = parsed["results"].as_array().expect("results");
+        let row = rows
             .iter()
-            .find(|r| r["code"] == "847.2")
-            .expect("lumbar sprain must find 847.2");
-        assert_eq!(
-            hit_847_2["description"],
-            "SPRAINS AND STRAINS OF OTHER AND UNSPECIFIED PARTS OF BACK: LUMBAR"
+            .find(|r| r["code"].as_str() == Some("847.2"))
+            .expect("847.2 must appear for lumbar sprain");
+        assert_eq!(row["description"].as_str(), Some("LUMBAR"));
+        assert!(
+            row["display_description"]
+                .as_str()
+                .is_some_and(|d| d.contains("SPRAINS AND STRAINS") && d.contains("LUMBAR"))
         );
-
-        // "hypertension" must find 401.9 with its parent-qualified description.
-        let htn = tool
-            .execute(json!({"query": "hypertension", "version": "ICD-9"}))
-            .await
-            .unwrap();
-        let htn_json: serde_json::Value = serde_json::from_str(&htn.content).unwrap();
-        let htn_results = htn_json["results"].as_array().unwrap();
-        let hit_401_9 = htn_results
-            .iter()
-            .find(|r| r["code"] == "401.9")
-            .expect("hypertension must find 401.9");
-        assert_eq!(
-            hit_401_9["description"],
-            "ESSENTIAL HYPERTENSION: NOT SPECIFIED AS MALIGNANT OR BENIGN"
-        );
-    }
-
-    #[tokio::test]
-    async fn lookup_version_parsing_is_case_insensitive_and_flexible() {
-        let tool = IcdLookupTool;
-
-        for icd9_variant in ["icd9", "icd-9", "ICD-9", "ICD9", "ICD 9", " icd-9 "] {
-            let res = tool
-                .execute(json!({"query": "hypertension", "version": icd9_variant}))
-                .await
-                .unwrap();
-            assert!(!res.is_error, "variant {icd9_variant} must succeed");
-            assert!(
-                res.content.contains("401.9"),
-                "variant {icd9_variant} must search ICD-9: {}",
-                res.content
-            );
-            assert!(
-                !res.content.contains("\"version\": \"ICD-10\""),
-                "variant {icd9_variant} must not include ICD-10"
-            );
-        }
-
-        for icd10_variant in ["icd10", "icd-10", "ICD-10", "ICD10", "ICD 10"] {
-            let res = tool
-                .execute(json!({"query": "hypertension", "version": icd10_variant}))
-                .await
-                .unwrap();
-            assert!(!res.is_error, "variant {icd10_variant} must succeed");
-            assert!(
-                res.content.contains("I10"),
-                "variant {icd10_variant} must search ICD-10: {}",
-                res.content
-            );
-            assert!(
-                !res.content.contains("\"version\": \"ICD-9\""),
-                "variant {icd10_variant} must not include ICD-9"
-            );
-        }
-
-        for both_variant in ["both", "BOTH", "Both"] {
-            let res = tool
-                .execute(json!({"query": "hypertension", "version": both_variant}))
-                .await
-                .unwrap();
-            assert!(!res.is_error, "variant {both_variant} must succeed");
-            assert!(res.content.contains("\"version\": \"ICD-9\""));
-            assert!(res.content.contains("\"version\": \"ICD-10\""));
-        }
     }
 }

@@ -160,6 +160,28 @@
   </div>
 
   <div class="form-group">
+    <h3>Diagnostic Code Catalogs</h3>
+    <p class="privacy-note">
+      All diagnostic code catalogs are bundled locally and queried offline — no external coding APIs are contacted.
+    </p>
+    <ul class="attribution-list">
+      <li>
+        <strong>ICD-9 (BC MSP):</strong> British Columbia Medical Services Plan (MSP) diagnostic code list.
+      </li>
+      <li>
+        <strong>ICD-10 (ICD-10-CM):</strong> US CDC / CMS FY2026 ICD-10-CM diagnostic code set (Public Domain).
+      </li>
+      <li>
+        <strong>ICD-11 (WHO MMS):</strong> World Health Organization International Classification of Diseases
+        11th Revision (ICD-11) Mortality and Morbidity Statistics (MMS) 2025-01, licensed under
+        <strong>CC BY-ND 3.0 IGO</strong> (<code>https://icd.who.int/</code>). Official WHO titles and official WHO URIs
+        are preserved unmodified; parent-prefixed or cluster-composed display labels shown in the UI are
+        application-derived display helpers distinct from official WHO titles.
+      </li>
+    </ul>
+  </div>
+
+  <div class="form-group">
     <h3>Support</h3>
     <button
       class="btn-check"
@@ -212,4 +234,15 @@
   .restart-error { width: 100%; color: var(--danger-text); font-size: 12px; }
   .privacy-note { font-size: 11px; color: var(--text-secondary); line-height: 1.5; margin: 0; }
   .privacy-note code { font-family: var(--font-mono); }
+  .attribution-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+  .attribution-list code { font-family: var(--font-mono); }
 </style>

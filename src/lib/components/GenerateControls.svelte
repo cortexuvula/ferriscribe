@@ -94,6 +94,27 @@
       : generationState.progressStatus;
   }
 
+  const soapIcdCodes = $derived(
+    recording
+      ? resolveIcdCodes(
+          recording.metadata ?? null,
+          recording.soap_note ?? null,
+          icd9Store.codeSet,
+          settings.state.icd_version,
+          icd9Store.descriptions,
+          icd9Store.validationCache ?? null,
+        )
+      : [],
+  );
+
+  $effect(() => {
+    if (!recording) return;
+    void icd9Store.ensureValidated?.(
+      soapIcdCodes.map((c) => ({ code: c.bare, kind: c.kind ?? 'icd9' })),
+      recording.id,
+    );
+  });
+
   $effect(() => {
     const id = recording?.id;
     void id;
@@ -180,7 +201,7 @@
           anyGenerating={generationState.generating !== null}
           done={!!outputs[doc.type]}
           copyStatus={copyStatus[doc.type]}
-          icdCodes={doc.type === 'soap' && recording ? resolveIcdCodes(recording.metadata ?? null, recording.soap_note ?? null, icd9Store.codeSet, settings.state.icd_version, icd9Store.descriptions) : undefined}
+          icdCodes={doc.type === 'soap' && recording ? soapIcdCodes : undefined}
           icdLabel={billingCodesLabel(settings.state.icd_version)}
           generatedText={outputs[doc.type]}
           freshness={freshness[doc.type] ?? 'unknown'}

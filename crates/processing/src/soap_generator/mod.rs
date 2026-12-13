@@ -27,7 +27,7 @@
 //! tests encode dozens of invariants about prompt structure, section ordering,
 //! and fabrication guards.
 
-use medical_core::icd9::Icd9Entry;
+use medical_core::icd::IcdEntry;
 use medical_core::types::settings::{IcdVersion, SoapTemplate};
 
 mod postprocess;
@@ -66,21 +66,22 @@ pub struct SoapPromptConfig {
     /// with the compiled-in safety block; loses to `custom_prompt`, wins
     /// over the built-in default. `None` falls back to the default.
     pub specialty_prompt: Option<String>,
-    /// Clinically relevant BC MSP ICD-9 candidates selected from the
-    /// visit's source text. Injected into the prompt as a constrained
-    /// vocabulary so the model selects from accepted codes rather than
-    /// fabricating. Empty for ICD-10-only mode.
-    pub icd9_candidates: Vec<Icd9Entry>,
+    /// Clinically relevant diagnostic code candidates selected from the
+    /// visit's source text for the configured `icd_version` (BC MSP ICD-9,
+    /// CDC/CMS ICD-10-CM, or WHO ICD-11 MMS). Injected into the prompt as a
+    /// constrained vocabulary so the model selects from accepted codes rather
+    /// than fabricating.
+    pub icd_candidates: Vec<IcdEntry>,
 }
 
 impl Default for SoapPromptConfig {
     fn default() -> Self {
         Self {
             template: SoapTemplate::FollowUp,
-            icd_version: IcdVersion::Icd10,
+            icd_version: IcdVersion::Icd9,
             custom_prompt: None,
             specialty_prompt: None,
-            icd9_candidates: vec![],
+            icd_candidates: vec![],
         }
     }
 }

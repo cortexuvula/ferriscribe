@@ -88,4 +88,41 @@ describe('IcdCodeList', () => {
     });
     expect(screen.getAllByRole('listitem')).toHaveLength(2);
   });
+
+  it('renders ICD-10 and ICD-11 lists with version-specific amber tooltips and clusters', () => {
+    render(IcdCodeList, {
+      label: 'Billing codes (ICD-11)',
+      codes: [
+        code({
+          raw: 'ICD-11 Code: BA41.0&XA7RE3&XA7NQ7',
+          bare: 'BA41.0&XA7RE3&XA7NQ7',
+          kind: 'icd11',
+          valid: true,
+          description: 'Acute ST elevation myocardial infarction; Anterior wall of heart',
+        }),
+        code({
+          raw: 'ICD-11 Code: BA99.9',
+          bare: 'BA99.9',
+          kind: 'icd11',
+          valid: false,
+          description: 'Unlisted code',
+        }),
+        code({
+          raw: 'ICD-10 Code: Z99.999',
+          bare: 'Z99.999',
+          kind: 'icd10',
+          valid: false,
+          description: 'Invalid ICD-10',
+        }),
+      ],
+    });
+    expect(screen.getByText('Billing codes (ICD-11)')).toBeTruthy();
+    expect(screen.getByText('BA41.0&XA7RE3&XA7NQ7').className).not.toContain('invalid');
+    expect(screen.getByText('BA99.9').getAttribute('title')).toBe(
+      'Not in WHO ICD-11 list — verify before billing',
+    );
+    expect(screen.getByText('Z99.999').getAttribute('title')).toBe(
+      'Not in ICD-10-CM list — verify before billing',
+    );
+  });
 });

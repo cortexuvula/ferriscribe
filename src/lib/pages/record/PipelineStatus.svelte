@@ -46,11 +46,25 @@
 
   // Billing codes for the completed note: from `metadata.icd_codes` when
   // present, otherwise mined from the note text (legacy recordings).
-  // Official MSP descriptions back the list's explaining titles when the
-  // model-written description is missing.
+  // Reads synchronously from the reactive validation cache; `$effect` below
+  // populates ICD-10/ICD-11 validations via Rust `validate_icd_codes`.
   const icdCodes = $derived(
-    resolveIcdCodes(metadata, soapNoteText ?? null, icd9Store.codeSet, settings.state.icd_version, icd9Store.descriptions)
+    resolveIcdCodes(
+      metadata,
+      soapNoteText ?? null,
+      icd9Store.codeSet,
+      settings.state.icd_version,
+      icd9Store.descriptions,
+      icd9Store.validationCache ?? null,
+    )
   );
+
+  $effect(() => {
+    void icd9Store.ensureValidated?.(
+      icdCodes.map((c) => ({ code: c.bare, kind: c.kind ?? 'icd9' })),
+      'pipeline',
+    );
+  });
 
   function stageLabel(stage: PipelineStage): string {
     switch (stage) {

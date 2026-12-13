@@ -994,6 +994,36 @@ mod tests {
             .expect("unchanged storage_path must not block unrelated saves");
     }
 
+    #[tokio::test]
+    async fn save_settings_persists_and_reloads_icd_versions() {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+        use medical_core::types::settings::IcdVersion;
+
+        let (state, _rec_id) = build_test_state_with_recording(AppConfig::default(), "t").await;
+
+        for version in [
+            IcdVersion::Icd11,
+            IcdVersion::Icd10,
+            IcdVersion::Both,
+            IcdVersion::Icd9,
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.icd_version = version.clone();
+            save_settings_config(&state, &cfg, None)
+                .await
+                .expect("save_settings_config must persist icd_version");
+
+            let reloaded = {
+                let conn = state.db.conn().unwrap();
+                SettingsRepo::load_config(&conn).unwrap()
+            };
+            assert_eq!(
+                reloaded.icd_version, version,
+                "reloaded icd_version must match saved value"
+            );
+        }
+    }
+
     #[test]
     fn post_consent_gate_defers_until_tos_and_onboarding_then_claims_once() {
         let gate = PostConsentGate::new();
