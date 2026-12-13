@@ -1229,10 +1229,8 @@ mod cleanup_old_logs_tests {
     fn touch(path: &std::path::Path, age: Duration) {
         fs::write(path, b"x").unwrap();
         let mtime = SystemTime::now() - age;
-        let ft = filetime::FileTime::from_system_time(mtime);
-        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-        let times = fs::FileTimes::new().set_modified(ft.into());
-        file.set_times(times).unwrap();
+        let times = fs::FileTimes::new().set_modified(mtime);
+        fs::set_times(path, times).unwrap();
     }
 
     #[test]

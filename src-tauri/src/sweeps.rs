@@ -1731,13 +1731,8 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, b"RIFF fake plaintext wav bytes").expect("write wav");
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        let ft = filetime::FileTime::from_system_time(past);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .expect("backdate mtime");
-        let times = std::fs::FileTimes::new().set_modified(ft.into());
-        file.set_times(times).expect("backdate mtime");
+        let times = std::fs::FileTimes::new().set_modified(past);
+        std::fs::set_times(&path, times).expect("backdate mtime");
         path
     }
 
@@ -1868,13 +1863,8 @@ mod tests {
     /// see it (shared fixture helper for the newer sweeps).
     fn backdate(path: &Path) {
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        let ft = filetime::FileTime::from_system_time(past);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .expect("backdate mtime");
-        let times = std::fs::FileTimes::new().set_modified(ft.into());
-        file.set_times(times).expect("backdate mtime");
+        let times = std::fs::FileTimes::new().set_modified(past);
+        std::fs::set_times(path, times).expect("backdate mtime");
     }
 
     /// A purge whose audio removal FAILS (here: the path is a directory, so
@@ -3281,10 +3271,10 @@ mod tests {
         std::fs::write(&orphan_wav, b"RIFF genuine crash orphan").expect("write orphan");
 
         // Age both WAVs past the 10-minute orphan sweep guard.
-        let one_hour_ago =
-            filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() - 3600, 0);
-        filetime::set_file_mtime(&queued_wav, one_hour_ago).expect("age queued");
-        filetime::set_file_mtime(&orphan_wav, one_hour_ago).expect("age orphan");
+        let one_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let times = std::fs::FileTimes::new().set_modified(one_hour_ago);
+        std::fs::set_times(&queued_wav, times).expect("age queued");
+        std::fs::set_times(&orphan_wav, times).expect("age orphan");
 
         let db = Database::open_in_memory().expect("db");
         {
@@ -3327,8 +3317,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let wav = tmp.path().join("maybe-queued.wav");
         std::fs::write(&wav, b"RIFF plaintext").expect("write");
-        let old = filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() - 3600, 0);
-        filetime::set_file_mtime(&wav, old).expect("age");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::set_times(&wav, std::fs::FileTimes::new().set_modified(old)).expect("age");
 
         let db = Database::open_in_memory().expect("db");
         {

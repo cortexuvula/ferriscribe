@@ -2221,19 +2221,19 @@ mod tests {
     #[test]
     fn locked_staging_dir_survives_stale_cleanup_while_unlocked_stale_dir_is_removed() {
         let root = tempfile::tempdir().unwrap();
-        let old_time =
-            filetime::FileTime::from_unix_time((unix_now_secs().saturating_sub(3600)) as i64, 0);
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let old_times = std::fs::FileTimes::new().set_modified(old_time);
 
         // 1. Actively locked staging dir aged > 10 minutes MUST survive cleanup.
         let live = LockedStagingDir::create_in(root.path(), ".restore-staging-").unwrap();
         let live_path = live.path().to_path_buf();
-        filetime::set_file_mtime(&live_path, old_time).unwrap();
+        std::fs::set_times(&live_path, old_times).unwrap();
 
         // 2. Unlocked stale staging dir aged > 10 minutes MUST be removed.
         let stale_path = root.path().join(".drill-stale-test");
         std::fs::create_dir_all(&stale_path).unwrap();
         std::fs::write(stale_path.join(".staging.lock"), b"").unwrap();
-        filetime::set_file_mtime(&stale_path, old_time).unwrap();
+        std::fs::set_times(&stale_path, old_times).unwrap();
 
         // 3. Symlink masquerading as a staging dir MUST be ignored (target untouched).
         #[cfg(unix)]
