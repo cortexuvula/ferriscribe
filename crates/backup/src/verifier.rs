@@ -912,6 +912,7 @@ impl VerifierHooks {
 
 // ── the one-shot run ────────────────────────────────────────────────────
 
+#[derive(Debug)]
 struct CandidateFailure {
     stage: Stage,
     status: CandidateStatus,
@@ -1018,15 +1019,34 @@ async fn process_candidate(
                 // classification from the CURRENT anchors instead and
                 // persist it so later runs do not re-process the point.
                 Progress::AckObserved => {
-                    let readback = classify_readback(cfg, transport, item).await;
+                    let (expected_evidence_sha256, expected_coverage) =
+                        match expected_binding_from_journal(&j) {
+                            Ok(b) => b,
+                            Err(f) => return (f.status, Some(f.stage), f.detail),
+                        };
+                    let readback = classify_readback(
+                        cfg,
+                        transport,
+                        item,
+                        &expected_evidence_sha256,
+                        &expected_coverage,
+                    )
+                    .await;
                     return match readback {
                         Ok(true) => {
                             let mut done = j;
                             done.progress = Progress::Current;
                             done.write_counter += 1;
                             done.updated_at = chrono::Utc::now();
-                            let _ =
-                                write_journal_durably(&cfg.state_dir, &jpath, &done, wrapping_key);
+                            if let Err(e) =
+                                write_journal_durably(&cfg.state_dir, &jpath, &done, wrapping_key)
+                            {
+                                return fail(
+                                    Stage::Journal,
+                                    CandidateStatus::Failed,
+                                    format!("{e}"),
+                                );
+                            }
                             (
                                 CandidateStatus::Current,
                                 Some(Stage::Readback),
@@ -1038,8 +1058,15 @@ async fn process_candidate(
                             done.progress = Progress::Superseded;
                             done.write_counter += 1;
                             done.updated_at = chrono::Utc::now();
-                            let _ =
-                                write_journal_durably(&cfg.state_dir, &jpath, &done, wrapping_key);
+                            if let Err(e) =
+                                write_journal_durably(&cfg.state_dir, &jpath, &done, wrapping_key)
+                            {
+                                return fail(
+                                    Stage::Journal,
+                                    CandidateStatus::Failed,
+                                    format!("{e}"),
+                                );
+                            }
                             (
                                 CandidateStatus::Superseded,
                                 Some(Stage::Readback),
@@ -1052,7 +1079,19 @@ async fn process_candidate(
                 Progress::Current => {
                     // Re-verify against CURRENT anchors (a cached
                     // success is never current protection by itself).
-                    let readback = classify_readback(cfg, transport, item).await;
+                    let (expected_evidence_sha256, expected_coverage) =
+                        match expected_binding_from_journal(&j) {
+                            Ok(b) => b,
+                            Err(f) => return (f.status, Some(f.stage), f.detail),
+                        };
+                    let readback = classify_readback(
+                        cfg,
+                        transport,
+                        item,
+                        &expected_evidence_sha256,
+                        &expected_coverage,
+                    )
+                    .await;
                     return match readback {
                         Ok(true) => (
                             CandidateStatus::Current,
@@ -1068,7 +1107,19 @@ async fn process_candidate(
                     };
                 }
                 Progress::Superseded => {
-                    let readback = classify_readback(cfg, transport, item).await;
+                    let (expected_evidence_sha256, expected_coverage) =
+                        match expected_binding_from_journal(&j) {
+                            Ok(b) => b,
+                            Err(f) => return (f.status, Some(f.stage), f.detail),
+                        };
+                    let readback = classify_readback(
+                        cfg,
+                        transport,
+                        item,
+                        &expected_evidence_sha256,
+                        &expected_coverage,
+                    )
+                    .await;
                     return match readback {
                         Ok(false) => (
                             CandidateStatus::Superseded,
@@ -1393,48 +1444,9 @@ async fn process_candidate(
         );
     }
     let evidence_name = format!("{}-{evidence_digest}.json", item.snapshot_id);
-    {
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let p = evidence_dir.join(&evidence_name);
-            let already_identical = if p.exists() {
-                // Exact retry: the evidence file is digest-named; an
-                // existing identical file is the SAME evidence.
-                std::fs::read(&p)
-                    .map(|existing| existing == evidence_bytes)
-                    .unwrap_or(false)
-            } else {
-                false
-            };
-            if !already_identical {
-                let mut f = match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&p)
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = std::fs::remove_dir_all(&staging);
-                        return fail(Stage::Evidence, CandidateStatus::Failed, format!("{e}"));
-                    }
-                };
-                let _ = f.write_all(&evidence_bytes);
-                let _ = f.sync_all();
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let p = evidence_dir.join(&evidence_name);
-            if !p.exists() {
-                if let Err(e) = std::fs::write(&p, &evidence_bytes) {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return fail(Stage::Evidence, CandidateStatus::Failed, format!("{e}"));
-                }
-            }
-        }
+    if let Err(e) = write_evidence_durably(&evidence_dir, &evidence_name, &evidence_bytes) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return fail(Stage::Evidence, CandidateStatus::Failed, e);
     }
     {
         let j = VerifierJournal {
@@ -1583,18 +1595,16 @@ async fn submit_and_readback(
             "injected lost ACK after submit — exact request pinned for retry".into(),
         );
     }
-    {
-        let mut j = resumed.clone().unwrap_or_else(|| {
-            fresh_journal(cfg, item, req.expected_anchor_generation, &req.challenge_id)
-        });
-        j.progress = Progress::AckObserved;
-        j.ack_generation = Some(ack.generation);
-        j.ack_verified_at = Some(ack.verified_at);
-        j.write_counter += 1;
-        j.updated_at = chrono::Utc::now();
-        if let Err(e) = write_journal_durably(&cfg.state_dir, jpath, &j, wrapping_key) {
-            return fail(Stage::Journal, CandidateStatus::Failed, format!("{e}"));
-        }
+    let mut ack_journal = resumed.unwrap_or_else(|| {
+        fresh_journal(cfg, item, req.expected_anchor_generation, &req.challenge_id)
+    });
+    ack_journal.progress = Progress::AckObserved;
+    ack_journal.ack_generation = Some(ack.generation);
+    ack_journal.ack_verified_at = Some(ack.verified_at);
+    ack_journal.write_counter += 1;
+    ack_journal.updated_at = chrono::Utc::now();
+    if let Err(e) = write_journal_durably(&cfg.state_dir, jpath, &ack_journal, wrapping_key) {
+        return fail(Stage::Journal, CandidateStatus::Failed, format!("{e}"));
     }
     if hooks.fault_after_ack {
         return fail(
@@ -1603,15 +1613,15 @@ async fn submit_and_readback(
             "injected fault after ACK — readback pending on retry".into(),
         );
     }
-    match classify_readback(cfg, transport, item).await {
+    match classify_readback(cfg, transport, item, &req.evidence_sha256.0, &req.coverage).await {
         Ok(true) => {
-            let mut j = resumed.clone().unwrap_or_else(|| {
-                fresh_journal(cfg, item, req.expected_anchor_generation, &req.challenge_id)
-            });
-            j.progress = Progress::Current;
-            j.write_counter += 1;
-            j.updated_at = chrono::Utc::now();
-            let _ = write_journal_durably(&cfg.state_dir, jpath, &j, wrapping_key);
+            ack_journal.progress = Progress::Current;
+            ack_journal.write_counter += 1;
+            ack_journal.updated_at = chrono::Utc::now();
+            if let Err(e) = write_journal_durably(&cfg.state_dir, jpath, &ack_journal, wrapping_key)
+            {
+                return fail(Stage::Journal, CandidateStatus::Failed, format!("{e}"));
+            }
             (
                 CandidateStatus::Current,
                 Some(Stage::Readback),
@@ -1625,13 +1635,13 @@ async fn submit_and_readback(
             )
         }
         Ok(false) => {
-            let mut j = resumed.clone().unwrap_or_else(|| {
-                fresh_journal(cfg, item, req.expected_anchor_generation, &req.challenge_id)
-            });
-            j.progress = Progress::Superseded;
-            j.write_counter += 1;
-            j.updated_at = chrono::Utc::now();
-            let _ = write_journal_durably(&cfg.state_dir, jpath, &j, wrapping_key);
+            ack_journal.progress = Progress::Superseded;
+            ack_journal.write_counter += 1;
+            ack_journal.updated_at = chrono::Utc::now();
+            if let Err(e) = write_journal_durably(&cfg.state_dir, jpath, &ack_journal, wrapping_key)
+            {
+                return fail(Stage::Journal, CandidateStatus::Failed, format!("{e}"));
+            }
             (
                 CandidateStatus::Superseded,
                 Some(Stage::Readback),
@@ -1644,12 +1654,133 @@ async fn submit_and_readback(
     }
 }
 
-/// Read the CURRENT anchors and classify this point: exact binding ⇒
-/// current; genuinely newer point ⇒ superseded; anything else ⇒ refused.
+/// Write a digest-named evidence file atomically via a same-dir unique
+/// `0600` temp file (`O_NOFOLLOW` on Unix) + `write_all` + `sync_all` +
+/// `rename` + parent dir sync. An existing file at the digest-named path is
+/// accepted ONLY if it is a regular file with byte-for-byte identical
+/// contents; any error or mismatch propagates as a `Stage::Evidence` failure
+/// before journaling `EvidencePersisted` or submitting `/qualify`.
+fn write_evidence_durably(
+    evidence_dir: &Path,
+    evidence_name: &str,
+    evidence_bytes: &[u8],
+) -> Result<(), String> {
+    let p = evidence_dir.join(evidence_name);
+    match std::fs::symlink_metadata(&p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(
+                    "existing digest-named evidence path is not a regular file — refusing".into(),
+                );
+            }
+            // Exact retry: the evidence file is digest-named; an existing
+            // identical file is the SAME evidence.
+            let existing = std::fs::read(&p).map_err(|e| format!("read existing evidence: {e}"))?;
+            if existing == evidence_bytes {
+                return Ok(());
+            }
+            return Err(
+                "existing digest-named evidence file does not match computed evidence bytes".into(),
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat evidence path: {e}")),
+    }
+
+    let tmp = evidence_dir.join(format!(
+        ".{evidence_name}.tmp-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let write_res: std::io::Result<()> = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?;
+            f.write_all(evidence_bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("evidence write: {e}"));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &p) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("evidence rename: {e}"));
+        }
+        let df =
+            std::fs::File::open(evidence_dir).map_err(|e| format!("evidence dir open: {e}"))?;
+        df.sync_all()
+            .map_err(|e| format!("evidence dir sync: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let write_res: std::io::Result<()> = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(evidence_bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("evidence write: {e}"));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &p) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("evidence rename: {e}"));
+        }
+        Ok(())
+    }
+}
+
+/// Extract the expected `(evidence_sha256, coverage)` binding persisted in a
+/// submitted/acknowledged/terminal journal's exact `QualifyRequest` bytes.
+fn expected_binding_from_journal(
+    j: &VerifierJournal,
+) -> Result<(String, CoverageSummary), CandidateFailure> {
+    let refuse = |detail: &str| CandidateFailure {
+        stage: Stage::Journal,
+        status: CandidateStatus::Refused,
+        detail: detail.to_string(),
+    };
+    let hexs = j
+        .request_bytes_hex
+        .as_deref()
+        .ok_or_else(|| refuse("journal missing persisted request binding — refusing"))?;
+    let bytes = hex::decode(hexs)
+        .map_err(|_| refuse("journal request bytes are not valid hex — refusing"))?;
+    let req: QualifyRequest = serde_json::from_slice(&bytes)
+        .map_err(|_| refuse("journal request bytes do not decode to QualifyRequest — refusing"))?;
+    if let Some(ref jev) = j.evidence_sha256
+        && jev != &req.evidence_sha256.0
+    {
+        return Err(refuse(
+            "journal evidence_sha256 disagrees with persisted QualifyRequest — refusing",
+        ));
+    }
+    Ok((req.evidence_sha256.0, req.coverage))
+}
+
+/// Read the CURRENT anchors and classify this point: exact binding (including
+/// exact `evidence_sha256` and `coverage`, and at most one anchor per scope)
+/// ⇒ current; genuinely newer point ⇒ superseded; anything else ⇒ refused.
 async fn classify_readback(
     cfg: &VerifierConfig,
     transport: &VerifierTransport,
     item: &CandidateItem,
+    expected_evidence_sha256: &str,
+    expected_coverage: &CoverageSummary,
 ) -> Result<bool, CandidateFailure> {
     let anchors = transport
         .retention
@@ -1660,6 +1791,35 @@ async fn classify_readback(
             status: CandidateStatus::Failed,
             detail: format!("current anchor read failed (status downgraded): {e}"),
         })?;
+    classify_anchors_readback(
+        cfg,
+        &anchors,
+        item,
+        expected_evidence_sha256,
+        expected_coverage,
+    )
+}
+
+/// Pure anchor readback classifier (unit-testable): enforces protocol/identity
+/// match, single-anchor uniqueness per scope, exact `evidence_sha256` equality,
+/// and exact `coverage` equality.
+fn classify_anchors_readback(
+    cfg: &VerifierConfig,
+    anchors: &remote_retention::AnchorsResponse,
+    item: &CandidateItem,
+    expected_evidence_sha256: &str,
+    expected_coverage: &CoverageSummary,
+) -> Result<bool, CandidateFailure> {
+    if anchors.protocol_version != PROTOCOL_VERSION {
+        return Err(CandidateFailure {
+            stage: Stage::Readback,
+            status: CandidateStatus::Refused,
+            detail: format!(
+                "current anchor protocol_version {} is not supported",
+                anchors.protocol_version
+            ),
+        });
+    }
     if anchors.target_id != cfg.target_id
         || anchors.recovery_domain != cfg.recovery_domain
         || anchors.key_epoch != cfg.key_epoch
@@ -1671,29 +1831,57 @@ async fn classify_readback(
             detail: "current anchor identity does not match the verifier config".into(),
         });
     }
-    match anchors.anchors.iter().find(|a| a.scope == item.scope) {
-        Some(a)
-            if a.snapshot_id == item.snapshot_id
-                && a.envelope_sha256 == item.envelope_sha256
-                && a.commit_sequence == item.commit_sequence =>
+    let matching: Vec<_> = anchors
+        .anchors
+        .iter()
+        .filter(|a| a.scope == item.scope)
+        .collect();
+    match matching.as_slice() {
+        [] => Err(CandidateFailure {
+            stage: Stage::Readback,
+            status: CandidateStatus::Refused,
+            detail: "scope anchor vanished from the current readback".into(),
+        }),
+        [a] if a.snapshot_id == item.snapshot_id
+            && a.envelope_sha256 == item.envelope_sha256
+            && a.commit_sequence == item.commit_sequence =>
         {
-            // Exact evidence/coverage binding is required at the
-            // anchor: the journal/evidence digest must still be the
-            // anchor's evidence digest for CURRENT status.
+            // Exact evidence/coverage binding is required at the anchor:
+            // both the persisted evidence digest and the verified coverage
+            // summary must match verbatim for CURRENT status.
+            if a.evidence_sha256 != expected_evidence_sha256 {
+                return Err(CandidateFailure {
+                    stage: Stage::Readback,
+                    status: CandidateStatus::Refused,
+                    detail: "current anchor evidence_sha256 does not match persisted verifier \
+                             evidence — refusing"
+                        .into(),
+                });
+            }
+            if &a.coverage != expected_coverage {
+                return Err(CandidateFailure {
+                    stage: Stage::Readback,
+                    status: CandidateStatus::Refused,
+                    detail: "current anchor coverage does not match verified coverage summary \
+                             — refusing"
+                        .into(),
+                });
+            }
             Ok(true)
         }
-        Some(a) if a.commit_sequence > item.commit_sequence => Ok(false),
-        Some(_) => Err(CandidateFailure {
+        [a] if a.commit_sequence > item.commit_sequence => Ok(false),
+        [_] => Err(CandidateFailure {
             stage: Stage::Readback,
             status: CandidateStatus::Refused,
             detail: "current anchor does not exactly bind this point and is not a newer \
                      successor — refusing to report either current or superseded"
                 .into(),
         }),
-        None => Err(CandidateFailure {
+        _ => Err(CandidateFailure {
             stage: Stage::Readback,
             status: CandidateStatus::Refused,
-            detail: "scope anchor vanished from the current readback".into(),
+            detail: "current readback contains multiple anchors for the same scope — refusing"
+                .into(),
         }),
     }
 }
@@ -1756,10 +1944,10 @@ async fn pull_target_copy_checked(
     if receipt.file_count == 0 {
         return Err("receipt declares zero payload files — refusing empty candidate".into());
     }
-    let per_blob_cap = receipt
-        .total_bytes
-        .checked_add(1)
-        .ok_or_else(|| "receipt total overflow".to_string())?;
+    if receipt.total_bytes == 0 {
+        return Err("receipt declares zero total_bytes — refusing empty candidate".into());
+    }
+    let mut remaining_blob_budget = receipt.total_bytes;
 
     let idx_hashes: Vec<String> =
         serde_json::from_slice(&idx_bytes).map_err(|e| format!("blobs.idx malformed: {e}"))?;
@@ -1827,20 +2015,30 @@ async fn pull_target_copy_checked(
         }
     }
 
-    // Every exact referenced CAS blob into the private mirror, bounded.
+    // Every exact referenced CAS blob into the private mirror, bounded by
+    // an AGGREGATE byte budget across all blobs (`receipt.total_bytes`).
     for hash in &idx_hashes {
+        if remaining_blob_budget == 0 {
+            return Err(
+                "aggregate blob transfer budget exhausted before all referenced blobs were fetched"
+                    .into(),
+            );
+        }
         let dest = crate::agent::blob_path(target_root, hash);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("blob staging dir: {e}"))?;
         }
         let written = transport
             .raw
-            .fetch_blob_bounded(hash, &dest, per_blob_cap)
+            .fetch_blob_bounded(hash, &dest, remaining_blob_budget)
             .await
             .map_err(|e| format!("blob fetch: {e}"))?;
         if written == 0 {
             return Err("fetched blob is empty — refusing".into());
         }
+        remaining_blob_budget = remaining_blob_budget.checked_sub(written).ok_or_else(|| {
+            "aggregate blob transfer exceeded receipt total_bytes — refusing".to_string()
+        })?;
     }
     Ok(PulledCopy {
         idx_hashes,
@@ -2009,28 +2207,58 @@ pub(crate) async fn run_verifier_hooked(
     // eligible again.
     if narrow.is_none() {
         let jdir = cfg.state_dir.join("journal").join(&cfg.target_id);
-        if let Ok(entries) = std::fs::read_dir(&jdir) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                let Some(sid) = fname.to_str().and_then(|s| s.strip_suffix(".json")) else {
-                    continue;
-                };
-                if items.iter().any(|c| c.snapshot_id == sid) {
-                    continue;
+        match std::fs::read_dir(&jdir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(e) => e,
+                        Err(e) => {
+                            return failed_run(
+                                Stage::Journal,
+                                format!("journal directory entry unreadable: {e}"),
+                            );
+                        }
+                    };
+                    let fname = entry.file_name();
+                    let Some(sid) = fname.to_str().and_then(|s| s.strip_suffix(".json")) else {
+                        continue;
+                    };
+                    if items.iter().any(|c| c.snapshot_id == sid) {
+                        continue;
+                    }
+                    match read_journal(
+                        &entry.path(),
+                        &loaded.wrapping_key,
+                        (&cfg.target_id, &cfg.verifier_id, cfg.verifier_epoch, sid),
+                    ) {
+                        Ok(j)
+                            if matches!(
+                                j.progress,
+                                Progress::Submitted | Progress::AckObserved
+                            ) =>
+                        {
+                            items.push(CandidateItem {
+                                snapshot_id: j.snapshot_id.clone(),
+                                envelope_sha256: j.envelope_sha256.clone(),
+                                commit_sequence: j.commit_sequence,
+                                scope: j.scope.clone(),
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            return failed_run(
+                                Stage::Journal,
+                                format!(
+                                    "pinned journal unreadable — refusing (bytes preserved): {e}"
+                                ),
+                            );
+                        }
+                    }
                 }
-                if let Ok(j) = read_journal(
-                    &entry.path(),
-                    &loaded.wrapping_key,
-                    (&cfg.target_id, &cfg.verifier_id, cfg.verifier_epoch, sid),
-                ) && matches!(j.progress, Progress::Submitted | Progress::AckObserved)
-                {
-                    items.push(CandidateItem {
-                        snapshot_id: j.snapshot_id.clone(),
-                        envelope_sha256: j.envelope_sha256.clone(),
-                        commit_sequence: j.commit_sequence,
-                        scope: j.scope.clone(),
-                    });
-                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return failed_run(Stage::Journal, format!("journal directory unreadable: {e}"));
             }
         }
         items.sort_by_key(|c| c.commit_sequence);
@@ -5049,5 +5277,365 @@ mod verifier_tests {
             // mechanism on this platform; the launcher refuses rather
             // than pretending.
         }
+    }
+
+    // ── P1 #5, P1 #6, P2 hardening regression tests ────────────────────
+
+    fn sample_readback_fixtures() -> (
+        VerifierConfig,
+        CandidateItem,
+        String,
+        CoverageSummary,
+        remote_retention::AnchorsResponse,
+    ) {
+        let cfg = VerifierConfig {
+            version: VERIFIER_CONFIG_VERSION,
+            target_url: "https://backup.example.com".into(),
+            target_id: "0f0e0d0c-0b0a-4901-8201-030405060708".into(),
+            recovery_domain: "aa".repeat(32),
+            key_epoch: 1,
+            verifier_id: "1f0e0d0c-0b0a-4901-8201-030405060709".into(),
+            verifier_epoch: 2,
+            allowed_scopes: vec!["DEVICE".into()],
+            verifier_token: "tok".into(),
+            wrapping_key_file: PathBuf::from("/tmp/wrapping.key"),
+            state_dir: PathBuf::from("/tmp/state"),
+            max_candidates: 4,
+        };
+        let item = CandidateItem {
+            snapshot_id: "snap-20260909T123456Z-a1b2c3".into(),
+            envelope_sha256: "bb".repeat(32),
+            commit_sequence: 5,
+            scope: "DEVICE".into(),
+        };
+        let evidence_sha256 = "cc".repeat(32);
+        let coverage = CoverageSummary {
+            scope: "DEVICE".into(),
+            recording_count: 2,
+            required: 2,
+            captured: 2,
+            excluded_remote: 0,
+            pending: 0,
+            missing_required: 0,
+            unknown: 0,
+            audio_free: 0,
+            pending_reservations: 0,
+        };
+        let anchors = remote_retention::AnchorsResponse {
+            protocol_version: PROTOCOL_VERSION,
+            target_id: cfg.target_id.clone(),
+            recovery_domain: cfg.recovery_domain.clone(),
+            key_epoch: cfg.key_epoch,
+            verifier_epoch: cfg.verifier_epoch,
+            anchors: vec![remote_retention::AnchorDetail {
+                scope: "DEVICE".into(),
+                snapshot_id: item.snapshot_id.clone(),
+                envelope_sha256: item.envelope_sha256.clone(),
+                commit_sequence: item.commit_sequence,
+                generation: 1,
+                verified_at: chrono::Utc::now(),
+                evidence_sha256: evidence_sha256.clone(),
+                coverage: coverage.clone(),
+            }],
+        };
+        (cfg, item, evidence_sha256, coverage, anchors)
+    }
+
+    #[test]
+    fn p1_5_classify_readback_verifies_evidence_coverage_and_unique_scope() {
+        let (cfg, item, evidence_sha256, coverage, anchors) = sample_readback_fixtures();
+
+        // Exact match ⇒ Ok(true)
+        assert!(
+            classify_anchors_readback(&cfg, &anchors, &item, &evidence_sha256, &coverage).unwrap()
+        );
+
+        // Wrong evidence_sha256 ⇒ Refused
+        let mut wrong_ev = anchors.clone();
+        wrong_ev.anchors[0].evidence_sha256 = "dd".repeat(32);
+        let err = classify_anchors_readback(&cfg, &wrong_ev, &item, &evidence_sha256, &coverage)
+            .expect_err("evidence digest mismatch must refuse");
+        assert_eq!(err.stage, Stage::Readback);
+        assert_eq!(err.status, CandidateStatus::Refused);
+        assert!(err.detail.contains("evidence_sha256"), "{}", err.detail);
+
+        // Wrong coverage ⇒ Refused
+        let mut wrong_cov = anchors.clone();
+        wrong_cov.anchors[0].coverage.captured = 1;
+        wrong_cov.anchors[0].coverage.required = 1;
+        let err = classify_anchors_readback(&cfg, &wrong_cov, &item, &evidence_sha256, &coverage)
+            .expect_err("coverage mismatch must refuse");
+        assert_eq!(err.stage, Stage::Readback);
+        assert_eq!(err.status, CandidateStatus::Refused);
+        assert!(err.detail.contains("coverage"), "{}", err.detail);
+
+        // Duplicate anchors for the same scope ⇒ Refused
+        let mut dup = anchors.clone();
+        dup.anchors.push(dup.anchors[0].clone());
+        let err = classify_anchors_readback(&cfg, &dup, &item, &evidence_sha256, &coverage)
+            .expect_err("duplicate same-scope anchors must refuse");
+        assert_eq!(err.stage, Stage::Readback);
+        assert_eq!(err.status, CandidateStatus::Refused);
+        assert!(err.detail.contains("multiple anchors"), "{}", err.detail);
+
+        // Genuinely newer commit_sequence ⇒ Ok(false) (superseded)
+        let mut newer = anchors;
+        newer.anchors[0].commit_sequence = item.commit_sequence + 1;
+        newer.anchors[0].snapshot_id = "snap-20260910T000000Z-ffffff".into();
+        assert!(
+            !classify_anchors_readback(&cfg, &newer, &item, &evidence_sha256, &coverage).unwrap()
+        );
+    }
+
+    #[test]
+    fn p1_6_write_evidence_durably_is_atomic_strict_and_propagates_errors() {
+        let dir = scratch();
+        let ev_dir = dir.path().join("evidence");
+        std::fs::create_dir_all(&ev_dir).unwrap();
+        let name = "snap-test-abcd.json";
+        let payload = br#"{"version":1,"ok":true}"#;
+
+        write_evidence_durably(&ev_dir, name, payload).expect("atomic evidence write");
+        let path = ev_dir.join(name);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "evidence file must be 0600");
+        }
+        // No leftover temp files.
+        let entries: Vec<_> = std::fs::read_dir(&ev_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![name.to_string()]);
+
+        // Exact retry with identical bytes succeeds.
+        write_evidence_durably(&ev_dir, name, payload).expect("identical retry succeeds");
+
+        // Truncated/corrupt pre-existing file at digest-named path MUST fail.
+        let corrupt = write_evidence_durably(&ev_dir, name, b"different-bytes")
+            .expect_err("non-identical existing evidence file must fail");
+        assert!(corrupt.contains("does not match"), "{corrupt}");
+
+        // Non-existent directory propagates write error cleanly.
+        let missing = ev_dir.join("missing-subdir");
+        let io_err = write_evidence_durably(&missing, name, payload)
+            .expect_err("missing dir must return Err");
+        assert!(!io_err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn p2_journal_preserves_ack_fields_and_surfaces_corrupt_journal_when_not_narrowed() {
+        let mut env =
+            spawn_qualified(None, agent_cfg_fixture(), tempfile::tempdir().unwrap()).await;
+        let base = scratch();
+        let setup = setup_verifier(&env.cfg, base.path(), None);
+        let src = qualified_source(1);
+        let built = scratch();
+        let a = build_v4(&src, built.path());
+        push_qualified(&env, &a, built.path()).await;
+        let loaded = load(&setup);
+
+        // Full qualification run: verify final journal preserves ack fields
+        // and monotonic write_counter (evolved in-place from AckObserved).
+        let s = run_verifier_once(&loaded, &transport(&env), None).await;
+        assert_eq!(s.status, RunStatus::Completed, "{s:?}");
+        let jpath = journal_path(&loaded.cfg.state_dir, &loaded.cfg, &a.snapshot_id);
+        let final_j = read_journal(
+            &jpath,
+            &loaded.wrapping_key,
+            (
+                &loaded.cfg.target_id,
+                &loaded.cfg.verifier_id,
+                loaded.cfg.verifier_epoch,
+                &a.snapshot_id,
+            ),
+        )
+        .expect("final journal readable");
+        assert_eq!(final_j.progress, Progress::Current);
+        assert_eq!(
+            final_j.ack_generation,
+            Some(1),
+            "ack_generation must survive Current transition"
+        );
+        assert!(
+            final_j.ack_verified_at.is_some(),
+            "ack_verified_at must survive Current transition"
+        );
+        assert!(
+            final_j.write_counter >= 7,
+            "write_counter must advance monotonically through Submitted(5)->AckObserved(6)->Current(7): got {}",
+            final_j.write_counter
+        );
+
+        // Now tamper with the journal while the candidate is NO LONGER in
+        // /candidates (already promoted). A default `narrow = None` run must
+        // surface the corrupt journal at Stage::Journal rather than silently
+        // reporting CompletedNoWork.
+        let orig = std::fs::read(&jpath).unwrap();
+        std::fs::write(&jpath, &orig[..orig.len() / 2]).unwrap();
+        let s_corrupt = run_verifier_once(&loaded, &transport(&env), None).await;
+        assert_eq!(
+            s_corrupt.status,
+            RunStatus::Failed,
+            "corrupt journal with narrow=None must fail, not report NoWork: {s_corrupt:?}"
+        );
+        assert_eq!(s_corrupt.results[0].stage, Some(Stage::Journal));
+        // Tampered bytes preserved.
+        assert_eq!(std::fs::read(&jpath).unwrap().len(), orig.len() / 2);
+
+        env.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p2_aggregate_blob_budget_blocks_multi_blob_amplification() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut env =
+            spawn_qualified(None, agent_cfg_fixture(), tempfile::tempdir().unwrap()).await;
+        let base = scratch();
+        let setup = setup_verifier(&env.cfg, base.path(), None);
+        let src = qualified_source(2);
+        let built = scratch();
+        let a = build_v4(&src, built.path());
+        push_qualified(&env, &a, built.path()).await;
+        let loaded = load(&setup);
+
+        // Proxy that inflates every GET /v1/blobs/<hash> response to
+        // `receipt.total_bytes` bytes (individually <= receipt.total_bytes,
+        // but across N > 1 blobs their sum is N * total_bytes > total_bytes).
+        let inflated_len = a.total_bytes as usize;
+        let upstream = env.base_url.trim_start_matches("http://").to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let up = upstream.clone();
+                tokio::spawn(async move {
+                    let mut byte = [0u8; 1];
+                    loop {
+                        let mut head = Vec::new();
+                        loop {
+                            match client.read(&mut byte).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {
+                                    head.push(byte[0]);
+                                    if head.ends_with(b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let head_s = String::from_utf8_lossy(&head).to_string();
+                        let mut content_length = 0usize;
+                        for line in head_s.split("\r\n") {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0u8; content_length];
+                        if content_length > 0 && client.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let first_line = head_s.split("\r\n").next().unwrap_or("").to_string();
+                        if first_line.starts_with("GET /v1/blobs/") {
+                            let big = vec![b'X'; inflated_len];
+                            let resp_head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                big.len()
+                            );
+                            let _ = client.write_all(resp_head.as_bytes()).await;
+                            let _ = client.write_all(&big).await;
+                            return;
+                        }
+                        let Ok(mut upsock) = tokio::net::TcpStream::connect(&up).await else {
+                            return;
+                        };
+                        let forwarded = head_s.replace("keep-alive", "close");
+                        if upsock.write_all(forwarded.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if content_length > 0 && upsock.write_all(&body).await.is_err() {
+                            return;
+                        }
+                        let mut rhead = Vec::new();
+                        loop {
+                            match upsock.read(&mut byte).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {
+                                    rhead.push(byte[0]);
+                                    if rhead.ends_with(b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let rh = String::from_utf8_lossy(&rhead).to_string();
+                        let mut rlen: Option<usize> = None;
+                        let mut chunked = false;
+                        for line in rh.split("\r\n") {
+                            let lower = line.to_ascii_lowercase();
+                            if let Some(v) = lower.strip_prefix("content-length:") {
+                                rlen = v.trim().parse().ok();
+                            }
+                            if lower.starts_with("transfer-encoding:") {
+                                chunked = true;
+                            }
+                        }
+                        let rbody = if let Some(n) = rlen {
+                            let mut b = vec![0u8; n];
+                            if n > 0 && upsock.read_exact(&mut b).await.is_err() {
+                                return;
+                            }
+                            b
+                        } else if chunked {
+                            match read_chunked_body(&mut upsock).await {
+                                Some(b) => b,
+                                None => return,
+                            }
+                        } else {
+                            let mut b = Vec::new();
+                            let _ = upsock.read_to_end(&mut b).await;
+                            b
+                        };
+                        let (out_head, out_body) = if chunked {
+                            (reframe_with_content_length(&rh, rbody.len()), rbody)
+                        } else {
+                            (rh, rbody)
+                        };
+                        if client.write_all(out_head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if client.write_all(&out_body).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let proxy_transport = VerifierTransport::loopback_test(
+            &format!("http://{proxy_addr}"),
+            &env.cfg.verifier_token,
+        )
+        .unwrap();
+        let s = run_verifier_once(&loaded, &proxy_transport, None).await;
+        assert_eq!(s.status, RunStatus::CompletedWithFailures, "{s:?}");
+        assert_eq!(s.results[0].stage, Some(Stage::Transfer), "{s:?}");
+        assert!(
+            s.results[0].detail.contains("budget") || s.results[0].detail.contains("transfer cap"),
+            "expected aggregate transfer budget failure, got: {}",
+            s.results[0].detail
+        );
+
+        proxy_task.abort();
+        env.shutdown().await;
     }
 }

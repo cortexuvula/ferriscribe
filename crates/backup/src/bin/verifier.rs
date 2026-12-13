@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! ferriscribe-backup-verifier --config /absolute/protected/config.json \
-//!                             [--snapshot-id <UUID>]
+//!                             [--snapshot-id <SNAPSHOT_ID>]
 //! ```
 //!
 //! Contract highlights (enforced, not documented-only):
@@ -42,11 +42,12 @@ fn usage_refusal(msg: &str) -> ! {
     eprintln!(
         "ferriscribe-backup-verifier: {msg}\n\
          usage: ferriscribe-backup-verifier --config <absolute-existing-file> \
-         [--snapshot-id <UUID>]"
+         [--snapshot-id <SNAPSHOT_ID>]"
     );
     std::process::exit(2);
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct Args {
     config: PathBuf,
     snapshot_id: Option<String>,
@@ -56,10 +57,28 @@ struct Args {
     synthetic_trust_root: Option<PathBuf>,
 }
 
+/// Validate a snapshot ID locally without depending on external module edits.
+/// Accepts real `snap-YYYYMMDDTHHMMSSZ-<6hex>` IDs as well as UUIDs, while
+/// rejecting empty strings, >64 chars, path traversal/separators, and the
+/// reserved `blobs` directory name (case-insensitively).
+fn is_valid_snapshot_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.eq_ignore_ascii_case("blobs")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Strict argv parsing: unknown flags, duplicate flags, relative
-/// config paths and non-UUID snapshot ids all refuse BEFORE any file
+/// config paths and invalid snapshot ids all refuse BEFORE any file
 /// or network IO. No secret may be passed on the command line.
 fn parse_args() -> Args {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(&raw).unwrap_or_else(|msg| usage_refusal(&msg))
+}
+
+fn parse_args_from(args: &[String]) -> Result<Args, String> {
     let mut config: Option<PathBuf> = None;
     let mut snapshot_id: Option<String> = None;
     #[cfg(feature = "synthetic-verifier")]
@@ -67,95 +86,99 @@ fn parse_args() -> Args {
     #[cfg(feature = "synthetic-verifier")]
     let mut synthetic_trust_root: Option<PathBuf> = None;
 
-    let mut it = std::env::args().skip(1);
+    let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--config" => {
                 if config.is_some() {
-                    usage_refusal("--config given twice");
+                    return Err("--config given twice".into());
                 }
                 let Some(v) = it.next() else {
-                    usage_refusal("--config requires a value");
+                    return Err("--config requires a value".into());
                 };
-                let p = PathBuf::from(&v);
+                let p = PathBuf::from(v);
                 if !p.is_absolute() {
-                    usage_refusal("--config must be an absolute path");
+                    return Err("--config must be an absolute path".into());
                 }
                 config = Some(p);
             }
             "--snapshot-id" => {
                 if snapshot_id.is_some() {
-                    usage_refusal("--snapshot-id given twice");
+                    return Err("--snapshot-id given twice".into());
                 }
                 let Some(v) = it.next() else {
-                    usage_refusal("--snapshot-id requires a value");
+                    return Err("--snapshot-id requires a value".into());
                 };
-                if uuid::Uuid::parse_str(&v).is_err() {
-                    usage_refusal("--snapshot-id must be a UUID");
+                if !is_valid_snapshot_id(v) {
+                    return Err(
+                        "--snapshot-id must be 1..=64 ASCII letters, digits, '-' or '_' (not 'blobs')"
+                            .into(),
+                    );
                 }
-                snapshot_id = Some(v);
+                snapshot_id = Some(v.clone());
             }
             #[cfg(feature = "synthetic-verifier")]
             "--synthetic-endpoint" => {
                 if synthetic_endpoint.is_some() {
-                    usage_refusal("--synthetic-endpoint given twice");
+                    return Err("--synthetic-endpoint given twice".into());
                 }
                 let Some(v) = it.next() else {
-                    usage_refusal("--synthetic-endpoint requires a value");
+                    return Err("--synthetic-endpoint requires a value".into());
                 };
                 // Loopback-only adapter: refuse anything else at argv
                 // parse time, before any IO.
-                let parsed = reqwest::Url::parse(&v)
-                    .unwrap_or_else(|_| usage_refusal("--synthetic-endpoint is not a URL"));
+                let parsed = reqwest::Url::parse(v)
+                    .map_err(|_| "--synthetic-endpoint is not a URL".to_string())?;
                 let host_ok = matches!(
                     parsed.host_str(),
                     Some("127.0.0.1") | Some("::1") | Some("localhost")
                 );
                 if parsed.scheme() != "http" || !host_ok {
-                    usage_refusal(
+                    return Err(
                         "--synthetic-endpoint accepts plaintext loopback hosts only \
-                         (synthetic fixture adapter)",
+                         (synthetic fixture adapter)"
+                            .into(),
                     );
                 }
-                synthetic_endpoint = Some(v);
+                synthetic_endpoint = Some(v.clone());
             }
             #[cfg(feature = "synthetic-verifier")]
             "--synthetic-trust-root-ca" => {
                 if synthetic_trust_root.is_some() {
-                    usage_refusal("--synthetic-trust-root-ca given twice");
+                    return Err("--synthetic-trust-root-ca given twice".into());
                 }
                 let Some(v) = it.next() else {
-                    usage_refusal("--synthetic-trust-root-ca requires a value");
+                    return Err("--synthetic-trust-root-ca requires a value".into());
                 };
-                let p = PathBuf::from(&v);
+                let p = PathBuf::from(v);
                 if !p.is_absolute() {
-                    usage_refusal("--synthetic-trust-root-ca must be an absolute path");
+                    return Err("--synthetic-trust-root-ca must be an absolute path".into());
                 }
                 synthetic_trust_root = Some(p);
             }
             #[cfg(not(feature = "synthetic-verifier"))]
             "--synthetic-endpoint" | "--synthetic-trust-root-ca" => {
-                usage_refusal(&format!(
+                return Err(format!(
                     "{arg} is a synthetic-verifier feature flag — this production build has \
                      no non-HTTPS path"
                 ));
             }
             other => {
-                usage_refusal(&format!("unknown argument {other:?}"));
+                return Err(format!("unknown argument {other:?}"));
             }
         }
     }
     let Some(config) = config else {
-        usage_refusal("--config is required (no default path exists)");
+        return Err("--config is required (no default path exists)".into());
     };
-    Args {
+    Ok(Args {
         config,
         snapshot_id,
         #[cfg(feature = "synthetic-verifier")]
         synthetic_endpoint,
         #[cfg(feature = "synthetic-verifier")]
         synthetic_trust_root,
-    }
+    })
 }
 
 fn main() {
@@ -274,4 +297,108 @@ fn main() {
     }
     let _ = RunStatus::Completed; // vocabulary import anchor
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn snapshot_id_validator_accepts_real_snapshot_ids_and_uuids() {
+        assert!(is_valid_snapshot_id("snap-20260909T123456Z-a1b2c3"));
+        assert!(is_valid_snapshot_id("snap_20260909T123456Z_00ff99"));
+        assert!(is_valid_snapshot_id("0f0e0d0c-0b0a-4901-8201-030405060708"));
+        assert!(is_valid_snapshot_id(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn snapshot_id_validator_rejects_empty_overlong_blobs_and_traversal() {
+        for bad in [
+            "",
+            &"a".repeat(65),
+            "blobs",
+            "BLOBS",
+            "Blobs",
+            "..",
+            ".",
+            "../snap-1",
+            "snap/1",
+            "snap\\1",
+            "./snap-1",
+            "snap 1",
+            "snap\0id",
+            "snap.json",
+        ] {
+            assert!(
+                !is_valid_snapshot_id(bad),
+                "expected snapshot id {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_args_accepts_real_snapshot_id() {
+        let abs = if cfg!(windows) {
+            r"C:\ferriscribe\verifier.json"
+        } else {
+            "/etc/ferriscribe/verifier.json"
+        };
+        let parsed = parse_args_from(&s(&[
+            "--config",
+            abs,
+            "--snapshot-id",
+            "snap-20260909T123456Z-a1b2c3",
+        ]))
+        .expect("real snapshot ID must be accepted");
+        assert_eq!(parsed.config, PathBuf::from(abs));
+        assert_eq!(
+            parsed.snapshot_id.as_deref(),
+            Some("snap-20260909T123456Z-a1b2c3")
+        );
+    }
+
+    #[test]
+    fn parse_args_rejects_traversal_blobs_overlong_and_bad_flags() {
+        let abs = if cfg!(windows) {
+            r"C:\ferriscribe\verifier.json"
+        } else {
+            "/etc/ferriscribe/verifier.json"
+        };
+        for bad_id in ["../evil", "blobs", "BLOBS", "", &"x".repeat(65)] {
+            let err = parse_args_from(&s(&["--config", abs, "--snapshot-id", bad_id]))
+                .expect_err("invalid snapshot ID must be rejected");
+            assert!(err.contains("--snapshot-id"), "unexpected err: {err}");
+        }
+        assert!(
+            parse_args_from(&s(&["--config", "relative/config.json"]))
+                .unwrap_err()
+                .contains("absolute")
+        );
+        assert!(
+            parse_args_from(&s(&[
+                "--config",
+                abs,
+                "--snapshot-id",
+                "snap-1",
+                "--snapshot-id",
+                "snap-2"
+            ]))
+            .unwrap_err()
+            .contains("given twice")
+        );
+        assert!(
+            parse_args_from(&s(&["--config", abs, "--unknown"]))
+                .unwrap_err()
+                .contains("unknown argument")
+        );
+        assert!(
+            parse_args_from(&s(&[]))
+                .unwrap_err()
+                .contains("--config is required")
+        );
+    }
 }

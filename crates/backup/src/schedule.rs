@@ -152,53 +152,138 @@ pub fn plist_path() -> BackupResult<PathBuf> {
         .join(format!("{LAUNCHD_LABEL}.plist")))
 }
 
-/// Write the plist and (best-effort) load it with launchctl. Returns the
-/// plist path so the CLI can tell the user where it landed.
+/// Write the plist atomically and load it with launchctl (macOS only).
+/// Returns the plist path so the CLI can tell the user where it landed.
 pub fn install(cfg: &ScheduleConfig) -> BackupResult<PathBuf> {
-    let path = plist_path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if cfg.hour > 23 {
+        return Err(crate::BackupError::Setup(
+            "schedule hour must be 0-23".into(),
+        ));
     }
-    std::fs::create_dir_all(&cfg.log_dir)?;
-    std::fs::create_dir_all(&cfg.snapshots_dir)?;
-    let mut f = create_plist_file(&path)?;
-    f.write_all(render_plist(cfg).as_bytes())?;
-    f.sync_all()?;
+    if cfg.minute > 59 {
+        return Err(crate::BackupError::Setup(
+            "schedule minute must be 0-59".into(),
+        ));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cfg;
+        return Err(crate::BackupError::Setup(
+            "automatic launchd scheduling is only supported on macOS".into(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = plist_path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir_all(&cfg.log_dir)?;
+        std::fs::create_dir_all(&cfg.snapshots_dir)?;
+        let rendered = render_plist(cfg);
+        write_plist_atomically(&path, rendered.as_bytes())?;
 
-    // Best-effort load; if launchctl is missing (CI, Linux) the plist is
-    // still correct for the user to load manually.
-    let _ = std::process::Command::new("launchctl")
-        .args(["unload", &path.to_string_lossy()])
-        .status();
-    let _ = std::process::Command::new("launchctl")
-        .args(["load", &path.to_string_lossy()])
-        .status();
-    Ok(path)
+        // Unload any previous agent definition (best-effort: on first install
+        // the agent is not yet loaded and launchctl unload returns non-zero).
+        let _ = std::process::Command::new("launchctl")
+            .args(["unload", &path.to_string_lossy()])
+            .status();
+        // Load MUST succeed — never report a broken schedule as installed.
+        run_launchctl_load("launchctl", &path)?;
+        Ok(path)
+    }
 }
 
-/// Create/truncate the plist with owner-only permissions — it carries the
-/// append token in EnvironmentVariables and `~/Library/LaunchAgents` is
-/// typically world-readable (0755) with default-umask files (0644).
-fn create_plist_file(path: &Path) -> BackupResult<std::fs::File> {
+/// Invoke `launchctl load <plist>` (program injected for unit tests) and fail
+/// loudly on spawn failure or non-zero exit status.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn run_launchctl_load(program: &str, path: &Path) -> BackupResult<()> {
+    let status = std::process::Command::new(program)
+        .args(["load", &path.to_string_lossy()])
+        .status()
+        .map_err(|e| crate::BackupError::Setup(format!("failed to invoke launchctl load: {e}")))?;
+    if !status.success() {
+        return Err(crate::BackupError::Setup(format!(
+            "launchctl load failed with exit status {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Write the plist atomically via a same-dir unique `0600` temp file
+/// (`O_NOFOLLOW` on Unix) + `write_all` + `sync_all` + `rename` + parent dir
+/// sync. The plist carries the append token in EnvironmentVariables and lives
+/// in `~/Library/LaunchAgents` (typically 0755), so it must never exist on
+/// disk with looser permissions and must never follow a pre-planted symlink.
+fn write_plist_atomically(path: &Path, content: &[u8]) -> BackupResult<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| crate::BackupError::Setup("plist path has no parent directory".into()))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(crate::BackupError::Setup(
+                "refusing to write launchd plist through a symlink".into(),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "plist".to_string());
+    let tmp = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::fs::PermissionsExt;
-        // mode() applies atomically when the file is newly created; the
-        // follow-up set_permissions heals plists written by older
-        // versions of the app with looser modes.
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(file)
+        let write_res: std::io::Result<()> = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?;
+            // Enforce exact 0600 on the open descriptor regardless of umask.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(content)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        let df = std::fs::File::open(parent)?;
+        df.sync_all()?;
+        Ok(())
     }
     #[cfg(not(unix))]
     {
-        std::fs::File::create(path).map_err(Into::into)
+        let write_res: std::io::Result<()> = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(content)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
     }
 }
 
@@ -363,22 +448,31 @@ mod tests {
         assert!(!render_plist(&folder).contains("EnvironmentVariables"));
     }
 
-    /// The plist file must be owner-only — it holds the append token and
-    /// lives in a typically world-readable LaunchAgents directory.
+    /// The plist file must be written atomically with owner-only permissions
+    /// (0600), healing looser-mode legacy plists and refusing pre-planted
+    /// symlinks.
     #[test]
-    fn create_plist_file_is_owner_only() {
+    fn write_plist_atomically_is_owner_only_and_refuses_symlinks() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("agent.plist");
-        let f = create_plist_file(&path).unwrap();
-        drop(f);
+        write_plist_atomically(&path, b"<plist>v1</plist>").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"<plist>v1</plist>");
+
+        // No leftover temp sibling.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["agent.plist".to_string()]);
+
         #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "plist must be 0600");
 
-            // Re-opening a pre-existing looser-mode plist heals it.
-            use std::os::unix::fs::OpenOptionsExt;
+            // Re-writing over a pre-existing looser-mode plist heals it atomically.
             std::fs::remove_file(&path).unwrap();
             std::fs::OpenOptions::new()
                 .write(true)
@@ -387,11 +481,34 @@ mod tests {
                 .mode(0o644)
                 .open(&path)
                 .unwrap();
-            let f = create_plist_file(&path).unwrap();
-            drop(f);
+            write_plist_atomically(&path, b"<plist>v2</plist>").unwrap();
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "existing plist healed to 0600");
+            assert_eq!(std::fs::read(&path).unwrap(), b"<plist>v2</plist>");
+
+            // Pre-planted symlink must be refused without writing through it.
+            let target = dir.path().join("victim.txt");
+            std::fs::write(&target, b"untouched").unwrap();
+            let link = dir.path().join("linked.plist");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = write_plist_atomically(&link, b"<plist>evil</plist>")
+                .expect_err("symlinked plist path must be refused");
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_launchctl_load_checks_exit_status() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("agent.plist");
+        std::fs::write(&path, b"<plist/>").unwrap();
+
+        run_launchctl_load("/usr/bin/true", &path).expect("exit 0 succeeds");
+        let err = run_launchctl_load("/usr/bin/false", &path)
+            .expect_err("non-zero launchctl exit must fail");
+        assert!(err.to_string().contains("launchctl load failed"), "{err}");
     }
 
     #[test]

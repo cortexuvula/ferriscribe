@@ -167,39 +167,56 @@ impl JobFail {
     }
 }
 
-/// A lock file serializing jobs across processes (launchd sidecar vs the
-/// app's run-now). Steal-if-stale: a crashed holder's lock is taken over
-/// after `STALE_AFTER` — long enough to never race a real run (jobs are
-/// minutes), short enough to self-heal.
+/// OS-backed lock file serializing jobs across processes (launchd sidecar vs
+/// the app's run-now). The lock file inode is NEVER unlinked — the kernel
+/// releases the flock/LockFileEx automatically if a holder crashes, eliminating
+/// crash lockouts and steal-race windows.
 const LOCK_FILE: &str = "backup.lock";
-const LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-struct JobLock(PathBuf);
+struct JobLock(std::fs::File);
 impl Drop for JobLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = fs2::FileExt::unlock(&self.0);
     }
 }
 
-fn acquire_job_lock(data_dir: &Path) -> Option<JobLock> {
+enum JobLockOutcome {
+    Acquired(JobLock),
+    Contended,
+}
+
+fn acquire_job_lock(data_dir: &Path) -> std::io::Result<JobLockOutcome> {
     let path = data_dir.join(LOCK_FILE);
-    let stale = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age > LOCK_STALE_AFTER);
-    if stale {
-        // Steal: the holder crashed hours ago.
-        let _ = std::fs::remove_file(&path);
-    }
-    match std::fs::File::options()
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(_) => Some(JobLock(path)),
-        Err(_) if path.exists() => None, // live holder
-        Err(_) => None,
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+
+    // Call fs2::FileExt explicitly so WouldBlock/contention error kinds are
+    // preserved uniformly across Unix and Windows.
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(JobLockOutcome::Acquired(JobLock(file))),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+        {
+            Ok(JobLockOutcome::Contended)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -219,26 +236,64 @@ pub fn run_backup_job(
 ) -> JobOutcome {
     let mut events = Vec::new();
 
-    let Some(_lock) = acquire_job_lock(&cfg.data_dir) else {
-        events.push(step("skipped: another backup job is already running"));
-        return JobOutcome {
-            status: BackupRunStatus {
+    let _lock = match acquire_job_lock(&cfg.data_dir) {
+        Ok(JobLockOutcome::Acquired(lock)) => lock,
+        Ok(JobLockOutcome::Contended) => {
+            events.push(step("skipped: another backup job is already running"));
+            return JobOutcome {
+                status: BackupRunStatus {
+                    last_run_at: chrono::Utc::now(),
+                    snapshot_id: None,
+                    drill_passed: false,
+                    pushed_to: None,
+                    failure: Some("skipped: concurrent run".into()),
+                    destination_missing: false,
+                    coverage: None,
+                    coverage_qualification: None,
+                    verified_recovery_point: None,
+                    last_attempt_outcome: Some("skipped".into()),
+                    remote_candidate: None,
+                },
+                events,
+                skipped: true,
+                status_write_failed: None,
+            };
+        }
+        Err(e) => {
+            let msg = format!("job lock failed: {e}");
+            events.push(fail(&msg));
+            let prior = status::read_status(&cfg.data_dir);
+            let status = BackupRunStatus {
                 last_run_at: chrono::Utc::now(),
                 snapshot_id: None,
                 drill_passed: false,
                 pushed_to: None,
-                failure: Some("skipped: concurrent run".into()),
+                failure: Some(msg),
                 destination_missing: false,
                 coverage: None,
                 coverage_qualification: None,
-                verified_recovery_point: None,
-                last_attempt_outcome: Some("skipped".into()),
-                remote_candidate: None,
-            },
-            events,
-            skipped: true,
-            status_write_failed: None,
-        };
+                verified_recovery_point: prior
+                    .as_ref()
+                    .and_then(|p| p.verified_recovery_point.clone()),
+                last_attempt_outcome: Some("failed".into()),
+                remote_candidate: prior.as_ref().and_then(|p| p.remote_candidate.clone()),
+            };
+            let status_write_failed = match status::write_status(&cfg.data_dir, &status) {
+                Err(we) => {
+                    let wmsg = format!("status persistence failed: {we}");
+                    events.push(fail(&wmsg));
+                    tracing::warn!(error = %we, "backup status write failed");
+                    Some(wmsg)
+                }
+                Ok(()) => None,
+            };
+            return JobOutcome {
+                status,
+                events,
+                skipped: false,
+                status_write_failed,
+            };
+        }
     };
 
     // The re-pull staging dir lives for the whole run and is REMOVED at
@@ -621,7 +676,7 @@ pub fn run_backup_job(
                             snapshot_id: f.snapshot_id.clone(),
                             verified_at: f.verified_at,
                             scope: f.scope.clone(),
-                            coverage: summary.clone(),
+                            coverage: f.coverage.clone(),
                             envelope_sha256: f.envelope_sha256.clone(),
                             anchor_generation: f.generation,
                             destination_kind: "agent".into(),
@@ -638,11 +693,12 @@ pub fn run_backup_job(
                         let guard =
                             crate::retention::acquire_store_guard(&out_dir).map_err(busy_fail)?;
                         let pruned: Result<(), JobFail> = (|| {
-                            guard.revalidate().map_err(busy_fail)?;
-                            let pruned = crate::retention::prune_local_under_guard(
+                            let pruned = prune_agent_local_under_guard(
                                 &guard,
                                 &wrapping_key,
                                 cfg.keep_local.max(1),
+                                &f.snapshot_id,
+                                &built,
                             )
                             .map_err(|e| JobFail {
                                 msg: format!("qualified local retention refused: {e}"),
@@ -666,14 +722,17 @@ pub fn run_backup_job(
                     CurrentRead::Current(older) => {
                         // An OLDER point is still the verified current
                         // anchor while the new upload awaits verification.
-                        // Preserve its facts WITHOUT refreshing its
-                        // timestamp and DEFER any local pruning that could
-                        // evict the lastgood copy at KEEP_N=1.
+                        // Preserve its exact verified facts (including its
+                        // own verified coverage, never the unverified new
+                        // snapshot's summary) and prune excess local
+                        // snapshots past `keep_local` while protecting both
+                        // the confirmed remote anchor's local copy (if
+                        // present) and the newest pending candidate.
                         verified_point = Some(status::VerifiedRecoveryPoint {
                             snapshot_id: older.snapshot_id.clone(),
                             verified_at: older.verified_at,
                             scope: older.scope.clone(),
-                            coverage: summary.clone(),
+                            coverage: older.coverage.clone(),
                             envelope_sha256: older.envelope_sha256.clone(),
                             anchor_generation: older.generation,
                             destination_kind: "agent".into(),
@@ -688,6 +747,33 @@ pub fn run_backup_job(
                             pending.commit_sequence, older.commit_sequence
                         )));
                         attempt_awaiting = true;
+                        let guard =
+                            crate::retention::acquire_store_guard(&out_dir).map_err(busy_fail)?;
+                        let pruned: Result<(), JobFail> = (|| {
+                            let pruned = prune_agent_local_under_guard(
+                                &guard,
+                                &wrapping_key,
+                                cfg.keep_local.max(1),
+                                &older.snapshot_id,
+                                &built,
+                            )
+                            .map_err(|e| JobFail {
+                                msg: format!("qualified local retention refused: {e}"),
+                                snapshot_id: Some(built.clone()),
+                                pushed_to: pushed_to.clone(),
+                                destination_missing: false,
+                            })?;
+                            if !pruned.is_empty() {
+                                events.push(step(&format!(
+                                    "local retention: removed {} old snapshot(s) \
+                                     (confirmed remote anchor and newest pending candidate protected)",
+                                    pruned.len()
+                                )));
+                            }
+                            Ok(())
+                        })();
+                        guard.unlock();
+                        pruned?;
                         Ok(())
                     }
                     CurrentRead::NoAnchor => {
@@ -1109,6 +1195,93 @@ pub fn run_backup_job(
     }
 }
 
+/// Prune older local private-copy snapshots on Agent runs once a confirmed
+/// remote anchor exists. Always protects:
+/// - `protected_anchor` (the confirmed remote anchor's local copy, if present),
+/// - `newest_pending` (the newly built candidate `snap_id`), and
+/// - any locally-managed anchor IDs when `out_dir` also carries a managed
+///   local anchor state (refusing on corrupt/foreign local anchor state).
+fn prune_agent_local_under_guard(
+    guard: &crate::retention::StoreGuard,
+    wrapping_key: &[u8; 32],
+    keep: usize,
+    protected_anchor: &str,
+    newest_pending: &str,
+) -> Result<Vec<String>, crate::retention::RetentionError> {
+    guard.revalidate()?;
+    let root = guard.canonical_root();
+
+    let mut protected: std::collections::HashSet<String> = std::collections::HashSet::new();
+    protected.insert(protected_anchor.to_string());
+    protected.insert(newest_pending.to_string());
+
+    let managed_anchors: Vec<String> = match crate::retention::read_anchor_state(root, wrapping_key)
+    {
+        crate::retention::AnchorState::Refused(reason) => {
+            return Err(crate::retention::RetentionError::Refused(reason));
+        }
+        crate::retention::AnchorState::UnmanagedRoot => Vec::new(),
+        crate::retention::AnchorState::Managed(state) => {
+            state.anchors.into_iter().map(|a| a.snapshot_id).collect()
+        }
+    };
+    for id in &managed_anchors {
+        protected.insert(id.clone());
+    }
+
+    let mut dated: Vec<(chrono::DateTime<chrono::Utc>, PathBuf, String)> = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let dir = entry?.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.starts_with('.') {
+            continue; // hidden: lock/state/staging — never eligible
+        }
+        let Ok(bytes) = std::fs::read(dir.join(snapshot::RECEIPT_FILE)) else {
+            continue; // never delete what can't be dated/validated
+        };
+        let Ok(receipt) = serde_json::from_slice::<snapshot::SnapshotReceipt>(&bytes) else {
+            continue;
+        };
+        if receipt.snapshot_id != name {
+            continue;
+        }
+        dated.push((receipt.created_at, dir, receipt.snapshot_id));
+    }
+
+    for id in &managed_anchors {
+        if !dated.iter().any(|(_, _, d)| d == id) {
+            return Err(crate::retention::RetentionError::Refused(format!(
+                "anchored local snapshot {id} missing — refusing to prune"
+            )));
+        }
+    }
+
+    dated.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+    let keep = keep.max(1);
+    let mut budget_used = 0usize;
+    let mut pruned = Vec::new();
+    for (_, dir, id) in dated {
+        if protected.contains(&id) {
+            budget_used += 1;
+            continue;
+        }
+        if budget_used < keep {
+            budget_used += 1;
+            continue;
+        }
+        if std::fs::remove_dir_all(&dir).is_ok() {
+            pruned.push(id);
+        }
+    }
+    Ok(pruned)
+}
+
 /// Map durable promotion facts into the persisted verified-point object
 /// (`retention_qualified` — the anchor state authenticated AND bound the
 /// exact stored envelope at promotion time).
@@ -1208,10 +1381,14 @@ mod tests {
         assert!(persisted.drill_passed);
         assert!(persisted.snapshot_id.is_some());
 
-        // The lock is released when the job finishes.
+        // The OS lock is released when the job finishes (the lockfile inode
+        // is intentionally not unlinked, so a fresh acquisition succeeds immediately).
         assert!(
-            !data.path().join(LOCK_FILE).exists(),
-            "lock must be released"
+            matches!(
+                acquire_job_lock(data.path()).expect("re-acquire job lock"),
+                JobLockOutcome::Acquired(_)
+            ),
+            "OS lock must be released when the job finishes"
         );
     }
 
@@ -1878,8 +2055,11 @@ mod tests {
             remote_candidate: None,
         };
         status::write_status(data.path(), &prior).unwrap();
-        // Simulate a live holder: fresh lock file.
-        std::fs::write(data.path().join(LOCK_FILE), "held").unwrap();
+        // Simulate a live holder: hold the OS-backed exclusive job lock.
+        let _live_lock = match acquire_job_lock(data.path()).expect("acquire live lock") {
+            JobLockOutcome::Acquired(l) => l,
+            JobLockOutcome::Contended => panic!("lock should be free before test"),
+        };
 
         let (db_path, recordings) = fixture_db(data.path(), [0x51u8; 32]);
         let cfg = JobConfig {
@@ -2290,14 +2470,9 @@ mod tests {
     fn stale_lock_is_stolen() {
         let data = tempfile::tempdir().unwrap();
         let lock = data.path().join(LOCK_FILE);
+        // Simulate a crashed holder: lockfile remains on disk (even 0s old!)
+        // with no OS lock held. Recovery must be immediate — no 6h lockout.
         std::fs::write(&lock, "crashed holder").unwrap();
-        // Age it past the steal threshold.
-        let old =
-            std::time::SystemTime::now() - LOCK_STALE_AFTER - std::time::Duration::from_secs(60);
-        std::fs::File::open(&lock)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
 
         let (db_path, recordings) = fixture_db(data.path(), [0x71u8; 32]);
         let cfg = JobConfig {
@@ -2314,7 +2489,10 @@ mod tests {
         let lease =
             medical_db::ownership::try_acquire_shared(data.path()).expect("test source lease");
         let outcome = run_backup_job(&cfg, [0x71u8; 32], [0x82u8; 32], &lease);
-        assert!(!outcome.skipped, "stale lock must be stolen");
+        assert!(
+            !outcome.skipped,
+            "unlocked leftover lockfile must never block or cause a 6h lockout"
+        );
         assert!(outcome.success(), "events: {:?}", outcome.events);
     }
 
@@ -4378,6 +4556,204 @@ mod tests {
                 "unverified concurrent uploads never read back as current: {read:?}"
             );
         }
+        drop(env);
+    }
+
+    // ── P1 #7, P1 #8, P1 #9 regression tests ──────────────────────────
+
+    #[test]
+    fn p1_7_os_job_lock_surfaces_io_errors_and_only_skips_on_contention() {
+        let data = tempfile::tempdir().unwrap();
+        let (db_path, recordings) = fixture_db(data.path(), [0x55u8; 32]);
+        // Make `backup.lock` a directory so opening it for write fails with
+        // an I/O error (EISDIR / PermissionDenied) — NOT lock contention.
+        std::fs::create_dir(data.path().join(LOCK_FILE)).unwrap();
+
+        let cfg = JobConfig {
+            data_dir: data.path().to_path_buf(),
+            db_path,
+            recordings_dir: recordings,
+            keystore_path: None,
+            target: None,
+            keep_local: 14,
+            staging_root: None,
+            source_expectation: None,
+            transport_loopback_test: false,
+        };
+        let lease =
+            medical_db::ownership::try_acquire_shared(data.path()).expect("test source lease");
+        let outcome = run_backup_job(&cfg, [0x55u8; 32], [0x66u8; 32], &lease);
+        assert!(
+            !outcome.skipped,
+            "lock I/O error must NOT be misclassified as skipped"
+        );
+        assert_eq!(outcome.outcome(), JobAttemptOutcome::Failed);
+        assert!(
+            outcome
+                .status
+                .failure
+                .as_deref()
+                .is_some_and(|m| m.contains("job lock failed")),
+            "expected explicit job lock error, got: {:?}",
+            outcome.status.failure
+        );
+    }
+
+    #[test]
+    fn p1_8_agent_current_older_prunes_excess_local_copies_while_protecting_anchor_and_newest_pending()
+     {
+        let data = tempfile::tempdir().unwrap();
+        let db_key = [0xC1u8; 32];
+        let wrapping = [0xC2u8; 32];
+        let (db_path, recordings) = fixture_db(data.path(), db_key);
+        let env = spawn_k1_tls_agent(&wrapping);
+        let expect = k1_expectation(&env, &wrapping);
+        let mk_cfg = |keep: usize| JobConfig {
+            data_dir: data.path().to_path_buf(),
+            db_path: db_path.clone(),
+            recordings_dir: recordings.clone(),
+            keystore_path: None,
+            target: Some(BackupTarget::Agent {
+                url: env.https_url.clone(),
+                token: env.append.clone(),
+            }),
+            keep_local: keep,
+            staging_root: None,
+            source_expectation: Some(expect.clone()),
+            transport_loopback_test: false,
+        };
+        let lease =
+            medical_db::ownership::try_acquire_shared(data.path()).expect("test source lease");
+        let backups_dir = data.path().join("backups");
+
+        // Run 1 → promoted as confirmed remote anchor (snap1).
+        let out1 = run_backup_job(&mk_cfg(1), db_key, wrapping, &lease);
+        assert_eq!(out1.outcome(), JobAttemptOutcome::AwaitingVerification);
+        let snap1 = out1.status.snapshot_id.clone().unwrap();
+        let v1 = k1_run_independent_verifier(&env, &wrapping);
+        assert_eq!(v1.status, crate::verifier::RunStatus::Completed);
+
+        // Run 2 (keep_local=1) → snap2 pending while snap1 is anchor.
+        // Both snap1 (anchor) and snap2 (newest pending) must survive.
+        let out2 = run_backup_job(&mk_cfg(1), db_key, wrapping, &lease);
+        assert_eq!(out2.outcome(), JobAttemptOutcome::AwaitingVerification);
+        let snap2 = out2.status.snapshot_id.clone().unwrap();
+        assert!(backups_dir.join(&snap1).is_dir(), "anchor survives");
+        assert!(backups_dir.join(&snap2).is_dir(), "newest pending survives");
+
+        // Run 3 (keep_local=1) → snap3 pending while snap1 is STILL anchor.
+        // Old unverified snap2 MUST be pruned; snap1 (confirmed anchor) and
+        // snap3 (newest pending) MUST both survive.
+        let out3 = run_backup_job(&mk_cfg(1), db_key, wrapping, &lease);
+        assert_eq!(out3.outcome(), JobAttemptOutcome::AwaitingVerification);
+        let snap3 = out3.status.snapshot_id.clone().unwrap();
+        assert!(
+            backups_dir.join(&snap1).is_dir(),
+            "confirmed remote anchor local copy must remain protected"
+        );
+        assert!(
+            backups_dir.join(&snap3).is_dir(),
+            "newest pending candidate must remain protected"
+        );
+        assert!(
+            !backups_dir.join(&snap2).exists(),
+            "stale intermediate pending local snapshot must be pruned past keep_local"
+        );
+
+        // Promote newest candidate, then Run 4 (keep_local=1):
+        // snap3 becomes the confirmed anchor, snap4 is newest pending, and
+        // superseded snap1 is now pruned locally.
+        let v2 = k1_run_independent_verifier(&env, &wrapping);
+        assert_eq!(v2.status, crate::verifier::RunStatus::Completed);
+        let out4 = run_backup_job(&mk_cfg(1), db_key, wrapping, &lease);
+        assert_eq!(out4.outcome(), JobAttemptOutcome::AwaitingVerification);
+        let snap4 = out4.status.snapshot_id.clone().unwrap();
+        assert!(
+            backups_dir.join(&snap3).is_dir(),
+            "newly confirmed remote anchor survives"
+        );
+        assert!(backups_dir.join(&snap4).is_dir(), "newest pending survives");
+        assert!(
+            !backups_dir.join(&snap1).exists(),
+            "superseded older anchor is pruned locally once a newer anchor is confirmed"
+        );
+
+        drop(lease);
+        drop(env);
+    }
+
+    #[test]
+    fn p1_9_agent_verified_anchor_preserves_anchor_coverage_not_new_unverified_coverage() {
+        let data = tempfile::tempdir().unwrap();
+        let db_key = [0xD1u8; 32];
+        let wrapping = [0xD2u8; 32];
+        let (db_path, recordings) = fixture_db(data.path(), db_key);
+        let env = spawn_k1_tls_agent(&wrapping);
+        let expect = k1_expectation(&env, &wrapping);
+        let cfg = JobConfig {
+            data_dir: data.path().to_path_buf(),
+            db_path: db_path.clone(),
+            recordings_dir: recordings.clone(),
+            keystore_path: None,
+            target: Some(BackupTarget::Agent {
+                url: env.https_url.clone(),
+                token: env.append.clone(),
+            }),
+            keep_local: 2,
+            staging_root: None,
+            source_expectation: Some(expect),
+            transport_loopback_test: false,
+        };
+        let lease =
+            medical_db::ownership::try_acquire_shared(data.path()).expect("test source lease");
+
+        // Run 1 with 1 recording → promoted as verified anchor (captured = 1).
+        let out1 = run_backup_job(&cfg, db_key, wrapping, &lease);
+        assert_eq!(out1.outcome(), JobAttemptOutcome::AwaitingVerification);
+        let snap1 = out1.status.snapshot_id.clone().unwrap();
+        assert_eq!(out1.status.coverage.as_ref().unwrap().captured, 1);
+        let v1 = k1_run_independent_verifier(&env, &wrapping);
+        assert_eq!(v1.status, crate::verifier::RunStatus::Completed);
+
+        // Add a second recording BEFORE Run 2.
+        {
+            let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = database.conn().unwrap();
+            RecordingsRepo::insert(
+                &conn,
+                &Recording::new("b.enc".to_string(), recordings.join("b.enc")),
+            )
+            .unwrap();
+        }
+        let wav_key = file_crypto::derive_file_key(&db_key);
+        std::fs::write(
+            recordings.join("b.enc"),
+            file_crypto::encrypt_bytes_with_key(&wav_key, b"RIFF audio 2").unwrap(),
+        )
+        .unwrap();
+
+        // Run 2: newly built unverified snapshot has captured == 2, while
+        // the confirmed remote anchor (snap1) was verified for captured == 1.
+        let out2 = run_backup_job(&cfg, db_key, wrapping, &lease);
+        assert_eq!(out2.outcome(), JobAttemptOutcome::AwaitingVerification);
+        assert_eq!(
+            out2.status.coverage.as_ref().unwrap().captured,
+            2,
+            "new unverified snapshot's own coverage has 2 captured recordings"
+        );
+        let vp = out2
+            .status
+            .verified_recovery_point
+            .as_ref()
+            .expect("confirmed older anchor reported");
+        assert_eq!(vp.snapshot_id, snap1);
+        assert_eq!(
+            vp.coverage.captured, 1,
+            "verified anchor must preserve its own verified coverage (1), NOT the new unverified snapshot's coverage (2)"
+        );
+        assert_eq!(vp.coverage.required, 1);
+
+        drop(lease);
         drop(env);
     }
 }

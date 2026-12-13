@@ -64,6 +64,11 @@ fn run_cli(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if matches!(cmd, "--help" | "-h" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
     let flags = if cmd == "restore" {
         match parse_restore_flags(rest) {
             Ok(f) => f,
@@ -72,8 +77,18 @@ fn run_cli(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    } else if allowed_flags_for(cmd).is_some() {
+        match Flags::parse_for_command(cmd, rest) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
     } else {
-        Flags::parse(rest)
+        eprintln!("unknown subcommand: {cmd}");
+        print_usage();
+        return ExitCode::from(2);
     };
 
     let result = match cmd {
@@ -88,15 +103,7 @@ fn run_cli(args: &[String]) -> ExitCode {
         "serve" => run_blocking(cmd_serve(&flags)),
         "install-schedule" => cmd_install_schedule(&flags),
         "uninstall-schedule" => cmd_uninstall_schedule(),
-        "--help" | "-h" | "help" => {
-            print_usage();
-            Ok(())
-        }
-        other => {
-            eprintln!("unknown subcommand: {other}");
-            print_usage();
-            return ExitCode::from(2);
-        }
+        _ => unreachable!("subcommand validated above"),
     };
 
     match result {
@@ -151,28 +158,118 @@ struct Flags {
     positional: Vec<String>,
 }
 
+fn allowed_flags_for(cmd: &str) -> Option<&'static [&'static str]> {
+    match cmd {
+        "escrow" => Some(&["out-dir", "file"]),
+        "backup" => Some(&["data-dir", "recordings-dir", "out", "staging-dir"]),
+        "backup-and-push" => Some(&[
+            "data-dir",
+            "recordings-dir",
+            "out",
+            "dest",
+            "url",
+            "token",
+            "keep-local",
+            "staging-dir",
+        ]),
+        "push" => Some(&[
+            "url",
+            "token",
+            "snapshot-dir",
+            "recordings-dir",
+            "escrow-file",
+            "key-hex",
+        ]),
+        "pull" => Some(&["url", "token", "out", "id", "escrow-file", "key-hex"]),
+        "verify" => Some(&["snapshot-dir", "escrow-file", "key-hex"]),
+        "drill" => Some(&[
+            "snapshot-dir",
+            "store-dir",
+            "url",
+            "token",
+            "escrow-file",
+            "key-hex",
+        ]),
+        "serve" => Some(&["root", "bind"]),
+        "install-schedule" => Some(&["hour", "minute", "url", "token", "dest", "recordings-dir"]),
+        "uninstall-schedule" => Some(&[]),
+        _ => None,
+    }
+}
+
 impl Flags {
-    fn parse(args: &[String]) -> Self {
+    /// Strict flag parser for non-restore subcommands: supports both
+    /// `--flag VALUE` and `--flag=VALUE`, rejects unknown/duplicate flags,
+    /// missing values, and unexpected positional arguments.
+    fn parse_for_command(cmd: &str, args: &[String]) -> Result<Self, medical_backup::BackupError> {
+        let allowed = allowed_flags_for(cmd).ok_or_else(|| {
+            medical_backup::BackupError::Setup(format!("unknown subcommand '{cmd}'"))
+        })?;
+        let max_positional = usize::from(cmd == "escrow");
+
         let mut values = std::collections::HashMap::new();
         let mut positional = Vec::new();
         let mut i = 0;
         while i < args.len() {
             let a = &args[i];
-            if let Some(name) = a.strip_prefix("--") {
-                let next = args.get(i + 1);
-                if let Some(v) = next.filter(|v| !v.starts_with("--")) {
-                    values.insert(name.to_string(), v.clone());
-                    i += 2;
-                } else {
-                    values.insert(name.to_string(), String::new());
-                    i += 1;
+            if let Some(rest) = a.strip_prefix("--") {
+                if rest.is_empty() {
+                    return Err(medical_backup::BackupError::Setup(format!(
+                        "unexpected '--' for {cmd} command"
+                    )));
                 }
+                let (name, inline_val) = match rest.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (rest, None),
+                };
+                if name.is_empty() || !allowed.contains(&name) {
+                    return Err(medical_backup::BackupError::Setup(format!(
+                        "unknown flag '--{name}' for {cmd} command"
+                    )));
+                }
+                if values.contains_key(name) {
+                    return Err(medical_backup::BackupError::Setup(format!(
+                        "duplicate flag '--{name}'"
+                    )));
+                }
+                let val = if let Some(v) = inline_val {
+                    if v.is_empty() {
+                        return Err(medical_backup::BackupError::Setup(format!(
+                            "'--{name}' requires a non-empty value"
+                        )));
+                    }
+                    i += 1;
+                    v.to_string()
+                } else {
+                    let Some(v) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
+                        return Err(medical_backup::BackupError::Setup(format!(
+                            "'--{name}' requires a value argument"
+                        )));
+                    };
+                    if v.is_empty() {
+                        return Err(medical_backup::BackupError::Setup(format!(
+                            "'--{name}' requires a non-empty value"
+                        )));
+                    }
+                    i += 2;
+                    v.clone()
+                };
+                values.insert(name.to_string(), val);
+            } else if a.starts_with('-') && a.len() > 1 {
+                return Err(medical_backup::BackupError::Setup(format!(
+                    "unknown flag '{a}' for {cmd} command"
+                )));
             } else {
+                if positional.len() >= max_positional {
+                    return Err(medical_backup::BackupError::Setup(format!(
+                        "unexpected positional argument '{a}' for {cmd} command"
+                    )));
+                }
                 positional.push(a.clone());
                 i += 1;
             }
         }
-        Self { values, positional }
+        Ok(Self { values, positional })
     }
 
     fn get(&self, name: &str) -> Option<&str> {
@@ -721,45 +818,59 @@ async fn cmd_backup_and_push(flags: &Flags) -> CmdResult {
             medical_backup::job::JobEventKind::Step => println!("{}", event.line),
         }
     }
+    finish_backup_and_push_outcome(&outcome)
+}
+
+fn finish_backup_and_push_outcome(outcome: &medical_backup::job::JobOutcome) -> CmdResult {
     if outcome.skipped {
         // Another job (e.g. the daily timer vs a StartOnMount catch-up)
         // is already running — not a failure. Exit 0 so launchd doesn't
         // log spurious nightly errors; the running job owns the status.
         println!("skipped: another backup job is already running");
-        Ok(())
-    } else {
-        // Stage07 B2b2: the CLI renders the structured outcome
-        // explicitly — exit 0 for `awaitingVerification` means QUEUED
-        // UPLOAD, never "backup verified" (JobOutcome::success stays
-        // strictly verified).
-        match outcome.outcome() {
-            medical_backup::job::JobAttemptOutcome::Verified => {
-                println!("backup job passed (independently verified current)");
-                Ok(())
-            }
-            medical_backup::job::JobAttemptOutcome::AwaitingVerification => {
-                println!(
-                    "backup upload queued — awaiting independent verification (NOT \
-                     backup-verified yet)"
-                );
-                Ok(())
-            }
-            medical_backup::job::JobAttemptOutcome::Skipped => {
-                println!("skipped: another backup job is already running");
-                Ok(())
-            }
-            medical_backup::job::JobAttemptOutcome::Failed => {
-                Err(medical_backup::BackupError::Setup(format!(
-                    "backup job failed: {}",
-                    outcome
-                        .status
-                        .failure
-                        .as_deref()
-                        .unwrap_or("unknown failure")
-                )))
-            }
-        }
+        return Ok(());
     }
+    // Stage07 B2b2: the CLI renders the structured outcome
+    // explicitly — exit 0 for `awaitingVerification` means QUEUED
+    // UPLOAD, never "backup verified" (JobOutcome::success stays
+    // strictly verified).
+    let base = match outcome.outcome() {
+        medical_backup::job::JobAttemptOutcome::Verified => {
+            println!("backup job passed (independently verified current)");
+            Ok(())
+        }
+        medical_backup::job::JobAttemptOutcome::AwaitingVerification => {
+            println!(
+                "backup upload queued — awaiting independent verification (NOT \
+                 backup-verified yet)"
+            );
+            Ok(())
+        }
+        medical_backup::job::JobAttemptOutcome::Skipped => {
+            println!("skipped: another backup job is already running");
+            Ok(())
+        }
+        medical_backup::job::JobAttemptOutcome::Failed => {
+            Err(medical_backup::BackupError::Setup(format!(
+                "backup job failed: {}",
+                outcome
+                    .status
+                    .failure
+                    .as_deref()
+                    .unwrap_or("unknown failure")
+            )))
+        }
+    };
+    if let Some(status_err) = &outcome.status_write_failed {
+        return match base {
+            Ok(()) => Err(medical_backup::BackupError::Setup(format!(
+                "backup status persistence failed: {status_err}"
+            ))),
+            Err(e) => Err(medical_backup::BackupError::Setup(format!(
+                "{e} (and {status_err})"
+            ))),
+        };
+    }
+    base
 }
 
 async fn cmd_push(flags: &Flags) -> CmdResult {
@@ -1067,7 +1178,13 @@ async fn cmd_drill(flags: &Flags) -> CmdResult {
             "ferriscribe-drill-pull-{}",
             uuid::Uuid::new_v4().simple()
         ));
+        _staging_guard = Some(TempDirOnDrop(staging.clone()));
         std::fs::create_dir_all(&staging)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))?;
+        }
         let local = BackupClient::new(url, token)
             .pull_snapshot(None, &staging, &wrapping)
             .await?;
@@ -1127,10 +1244,20 @@ fn cmd_install_schedule(flags: &Flags) -> CmdResult {
         .req("hour")?
         .parse()
         .map_err(|_| medical_backup::BackupError::Escrow("--hour must be 0-23".into()))?;
+    if hour > 23 {
+        return Err(medical_backup::BackupError::Escrow(
+            "--hour must be 0-23".into(),
+        ));
+    }
     let minute: u32 = flags
         .req("minute")?
         .parse()
         .map_err(|_| medical_backup::BackupError::Escrow("--minute must be 0-59".into()))?;
+    if minute > 59 {
+        return Err(medical_backup::BackupError::Escrow(
+            "--minute must be 0-59".into(),
+        ));
+    }
     if flags.get("dest").is_some() && flags.get("url").is_some() {
         return Err(medical_backup::BackupError::Setup(
             "choose one destination: --url or --dest, not both".into(),
@@ -1589,6 +1716,111 @@ mod tests {
         assert!(
             msg.contains("--install-live-key"),
             "names the live-key option: {msg}"
+        );
+    }
+
+    // ── P2 CLI hardening tests ─────────────────────────────────────────
+
+    #[test]
+    fn flags_parse_for_command_supports_equals_form_and_rejects_unknown_flags() {
+        let f = Flags::parse_for_command(
+            "backup-and-push",
+            &[
+                "--data-dir=/tmp/data".into(),
+                "--dest".into(),
+                "/tmp/backup".into(),
+                "--keep-local=7".into(),
+            ],
+        )
+        .expect("--flag=value and --flag value must both parse");
+        assert_eq!(f.get("data-dir"), Some("/tmp/data"));
+        assert_eq!(f.get("dest"), Some("/tmp/backup"));
+        assert_eq!(f.get("keep-local"), Some("7"));
+
+        // Escrow allows one positional subcommand plus --file=VALUE.
+        let esc =
+            Flags::parse_for_command("escrow", &["verify".into(), "--file=/tmp/s.txt".into()])
+                .expect("escrow verify --file=... parses");
+        assert_eq!(esc.positional, vec!["verify"]);
+        assert_eq!(esc.get("file"), Some("/tmp/s.txt"));
+
+        // Unknown flags are rejected cleanly.
+        let err = Flags::parse_for_command(
+            "backup-and-push",
+            &[
+                "--dest".into(),
+                "/tmp/b".into(),
+                "--typo".into(),
+                "x".into(),
+            ],
+        )
+        .expect_err("unknown flag must be rejected");
+        assert!(err.to_string().contains("unknown flag '--typo'"), "{err}");
+
+        // Unknown equals-form flag is rejected cleanly.
+        let err = Flags::parse_for_command("drill", &["--bogus=1".into()])
+            .expect_err("unknown --flag=value must be rejected");
+        assert!(err.to_string().contains("unknown flag '--bogus'"), "{err}");
+
+        // Empty value in --flag= is rejected.
+        let err = Flags::parse_for_command("backup", &["--out=".into()])
+            .expect_err("empty --flag= must be rejected");
+        assert!(err.to_string().contains("non-empty value"), "{err}");
+
+        // Unexpected positional on non-escrow command is rejected.
+        let err = Flags::parse_for_command("verify", &["extra".into()])
+            .expect_err("unexpected positional must be rejected");
+        assert!(err.to_string().contains("unexpected positional"), "{err}");
+    }
+
+    #[test]
+    fn backup_and_push_outcome_fails_when_status_write_failed() {
+        let verified_with_status_err = medical_backup::job::JobOutcome {
+            status: medical_backup::status::BackupRunStatus {
+                last_run_at: chrono::Utc::now(),
+                snapshot_id: Some("snap-20260909T123456Z-a1b2c3".into()),
+                drill_passed: true,
+                pushed_to: None,
+                failure: None,
+                destination_missing: false,
+                coverage: None,
+                coverage_qualification: None,
+                verified_recovery_point: None,
+                last_attempt_outcome: Some("verified".into()),
+                remote_candidate: None,
+            },
+            events: Vec::new(),
+            skipped: false,
+            status_write_failed: Some("disk full".into()),
+        };
+        let err = finish_backup_and_push_outcome(&verified_with_status_err)
+            .expect_err("status_write_failed must produce non-zero CLI failure");
+        assert!(
+            err.to_string().contains("status persistence failed")
+                && err.to_string().contains("disk full"),
+            "unexpected error: {err}"
+        );
+
+        let clean_verified = medical_backup::job::JobOutcome {
+            status_write_failed: None,
+            ..verified_with_status_err
+        };
+        finish_backup_and_push_outcome(&clean_verified).expect("clean verified exits 0");
+    }
+
+    #[test]
+    fn temp_dir_on_drop_removes_staging_dir_on_scope_exit() {
+        let base = tempfile::tempdir().unwrap();
+        let staging = base.path().join("drill-pull-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("dummy"), b"data").unwrap();
+        {
+            let _guard = TempDirOnDrop(staging.clone());
+            assert!(staging.exists());
+        }
+        assert!(
+            !staging.exists(),
+            "TempDirOnDrop must remove the drill staging directory on exit"
         );
     }
 }
