@@ -168,9 +168,9 @@ pub fn install(cfg: &ScheduleConfig) -> BackupResult<PathBuf> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = cfg;
-        return Err(crate::BackupError::Setup(
+        Err(crate::BackupError::Setup(
             "automatic launchd scheduling is only supported on macOS".into(),
-        ));
+        ))
     }
     #[cfg(target_os = "macos")]
     {
@@ -215,6 +215,7 @@ fn run_launchctl_load(program: &str, path: &Path) -> BackupResult<()> {
 /// sync. The plist carries the append token in EnvironmentVariables and lives
 /// in `~/Library/LaunchAgents` (typically 0755), so it must never exist on
 /// disk with looser permissions and must never follow a pre-planted symlink.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn write_plist_atomically(path: &Path, content: &[u8]) -> BackupResult<()> {
     let parent = path
         .parent()

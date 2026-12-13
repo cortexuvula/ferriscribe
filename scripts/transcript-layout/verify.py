@@ -112,7 +112,7 @@ def main():
                     page.evaluate('(mode)=>document.documentElement.style.filter=mode==="grayscale"?"grayscale(1)":"none"', mode)
                     expect(page.locator('html')).to_have_attribute('data-theme', theme)
                     assert page.evaluate("matchMedia('(forced-colors: active)').matches") == (mode == 'forced')
-                    assert page.evaluate('getComputedStyle(document.documentElement).filter') == ('grayscale(1)' if mode == 'grayscale' else 'none')
+                    expect(page.locator('html')).to_have_css('filter', 'grayscale(1)' if mode == 'grayscale' else 'none')
                 def capture(name):
                     d = page.evaluate(GEOMETRY)
                     d['editEnabled'] = page.locator('.btn-edit').is_enabled()
