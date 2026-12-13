@@ -298,11 +298,23 @@ pub struct RemoteCurrentFacts {
 }
 
 impl RemoteCurrentFacts {
+    /// True when the pending candidate and this anchor share the exact
+    /// target identity, key/verifier epochs, and backup scope.
+    pub fn same_identity_and_scope(&self, pending: &crate::status::RemoteCandidateFacts) -> bool {
+        self.target_id == pending.target_id
+            && self.recovery_domain == pending.recovery_domain
+            && self.key_epoch == pending.key_epoch
+            && self.verifier_epoch == pending.verifier_epoch
+            && self.scope == pending.scope
+    }
+
     /// True when the pending candidate facts are exactly this anchor:
     /// the independent verifier promoted THE candidate this source
-    /// uploaded (exact snapshot + envelope + commit sequence).
+    /// uploaded (same identity/scope/epochs + exact snapshot + envelope +
+    /// commit sequence).
     pub fn matches_candidate(&self, pending: &crate::status::RemoteCandidateFacts) -> bool {
-        self.snapshot_id == pending.snapshot_id
+        self.same_identity_and_scope(pending)
+            && self.snapshot_id == pending.snapshot_id
             && self.envelope_sha256 == pending.envelope_sha256
             && self.commit_sequence == pending.commit_sequence
     }
@@ -394,8 +406,10 @@ fn valid_digest(s: &str) -> bool {
 /// Candidate-vs-current classification for status rendering: the
 /// pending candidate may be CURRENT (promotion observed), superseded by
 /// a genuinely newer same-scope successor (historical, NOT current), or
-/// still awaiting independent verification. A same/lower commit
-/// sequence that disagrees with the anchor refuses (contradiction).
+/// still awaiting independent verification (either no anchor yet or the
+/// current anchor has a strictly lower commit sequence than the newly
+/// uploaded pending candidate). Only a same-sequence disagreement or an
+/// identity/epoch/scope mismatch refuses (contradiction).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteCandidateState {
     AwaitingVerification,
@@ -414,15 +428,28 @@ pub fn classify_candidate(
         None => return Some(RemoteCandidateState::AwaitingVerification),
         Some(c) => c,
     };
-    if current.matches_candidate(pending) {
-        return Some(RemoteCandidateState::Current);
+    if !current.same_identity_and_scope(pending) {
+        return Some(RemoteCandidateState::Refused);
     }
-    if current.commit_sequence > pending.commit_sequence {
-        // A genuinely newer same-scope successor exists: the pending
-        // point is superseded history, never "current".
-        return Some(RemoteCandidateState::Superseded);
+    match current.commit_sequence.cmp(&pending.commit_sequence) {
+        std::cmp::Ordering::Less => {
+            // The current anchor is an older verified point; the newer
+            // pending candidate is waiting for the independent verifier.
+            Some(RemoteCandidateState::AwaitingVerification)
+        }
+        std::cmp::Ordering::Greater => {
+            // A genuinely newer same-scope successor exists: the pending
+            // point is superseded history, never "current".
+            Some(RemoteCandidateState::Superseded)
+        }
+        std::cmp::Ordering::Equal => {
+            if current.matches_candidate(pending) {
+                Some(RemoteCandidateState::Current)
+            } else {
+                Some(RemoteCandidateState::Refused)
+            }
+        }
     }
-    Some(RemoteCandidateState::Refused)
 }
 
 #[cfg(test)]
@@ -825,13 +852,81 @@ mod tests {
             classify_candidate(Some(&pending), Some(&facts)),
             Some(RemoteCandidateState::Superseded)
         );
-        // Same/lower inconsistent point refuses.
+        // Normal pending backup after anchor #1: current anchor is older
+        // (`current.commit_sequence < pending.commit_sequence`) → awaiting
+        // independent verification, NEVER refused.
+        facts.commit_sequence = 1;
+        facts.snapshot_id = "snap-1".into();
+        facts.envelope_sha256 = "00".repeat(32);
+        assert_eq!(
+            classify_candidate(Some(&pending), Some(&facts)),
+            Some(RemoteCandidateState::AwaitingVerification)
+        );
+        // Same commit_sequence with disagreeing snapshot_id or envelope refuses.
         facts.commit_sequence = 2;
         facts.snapshot_id = "snap-other".into();
+        facts.envelope_sha256 = pending.envelope_sha256.clone();
         assert_eq!(
             classify_candidate(Some(&pending), Some(&facts)),
             Some(RemoteCandidateState::Refused)
         );
+        facts.snapshot_id = pending.snapshot_id.clone();
+        facts.envelope_sha256 = "ff".repeat(32);
+        assert_eq!(
+            classify_candidate(Some(&pending), Some(&facts)),
+            Some(RemoteCandidateState::Refused)
+        );
+        // Any identity, epoch, or scope mismatch refuses regardless of commit_sequence.
+        for (label, mutate) in [
+            (
+                "target_id",
+                Box::new(|f: &mut RemoteCurrentFacts| f.target_id = "other-target".into())
+                    as Box<dyn Fn(&mut RemoteCurrentFacts)>,
+            ),
+            (
+                "recovery_domain",
+                Box::new(|f: &mut RemoteCurrentFacts| f.recovery_domain = "other-domain".into()),
+            ),
+            (
+                "key_epoch",
+                Box::new(|f: &mut RemoteCurrentFacts| f.key_epoch = 99),
+            ),
+            (
+                "verifier_epoch",
+                Box::new(|f: &mut RemoteCurrentFacts| f.verifier_epoch = 99),
+            ),
+            (
+                "scope",
+                Box::new(|f: &mut RemoteCurrentFacts| f.scope = "LIBRARY".into()),
+            ),
+        ] {
+            for seq in [1u64, 2, 3] {
+                let mut f = RemoteCurrentFacts {
+                    target_id: pending.target_id.clone(),
+                    recovery_domain: pending.recovery_domain.clone(),
+                    key_epoch: pending.key_epoch,
+                    verifier_epoch: pending.verifier_epoch,
+                    scope: pending.scope.clone(),
+                    snapshot_id: pending.snapshot_id.clone(),
+                    envelope_sha256: pending.envelope_sha256.clone(),
+                    commit_sequence: seq,
+                    generation: seq,
+                    verified_at: chrono::Utc::now(),
+                    evidence_sha256: "cd".repeat(32),
+                    coverage: facts.coverage.clone(),
+                };
+                mutate(&mut f);
+                assert_eq!(
+                    classify_candidate(Some(&pending), Some(&f)),
+                    Some(RemoteCandidateState::Refused),
+                    "mismatch on {label} at seq={seq} must refuse"
+                );
+                assert!(
+                    !f.matches_candidate(&pending),
+                    "matches_candidate must reject {label} mismatch"
+                );
+            }
+        }
         assert_eq!(classify_candidate(None, Some(&facts)), None);
     }
 }

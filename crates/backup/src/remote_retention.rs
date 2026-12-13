@@ -1433,6 +1433,21 @@ pub struct QualifiedCommitReceipt {
 
 // ── engine ───────────────────────────────────────────────────────────────
 
+/// RAII guard for an admitted in-flight blob upload. While at least one
+/// guard is live, `managed_gc_locked` defers GC so blobs uploaded by an
+/// active push can never be swept before commit — without holding the
+/// global `op_guard` mutex across the upload stream.
+pub struct InFlightBlobGuard {
+    counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for InFlightBlobGuard {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// The remote qualification engine. One per configured agent root; owns
 /// the LIFETIME root owner and serializes every state mutation through
 /// an in-process mutex (the lifetime owner excludes other cooperating
@@ -1442,6 +1457,7 @@ pub struct RemoteEngine {
     cfg: AgentQualificationConfig,
     owner: RemoteRootOwner,
     op: tokio::sync::Mutex<()>,
+    in_flight_blob_uploads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     max_snapshots: usize,
     keep_n: Option<usize>,
 }
@@ -1461,6 +1477,7 @@ impl RemoteEngine {
             cfg,
             owner,
             op: tokio::sync::Mutex::new(()),
+            in_flight_blob_uploads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_snapshots,
             keep_n,
         };
@@ -2262,6 +2279,68 @@ impl RemoteEngine {
         })
     }
 
+    /// Pre-check durable state quota bounds BEFORE freezing `.committed`
+    /// on disk (MUST run under the op guard). Prevents a target from
+    /// freezing a snapshot on disk that would immediately fail
+    /// `check_bounds(self.max_snapshots)` in `record_qualified_commit_locked`
+    /// and brick the root at `max_snapshots + 1`.
+    pub fn check_commit_bounds_locked(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        snapshot_id: &str,
+    ) -> Result<(), RouteError> {
+        self.owner
+            .revalidate()
+            .map_err(|e| RouteError::Conflict(e.to_string()))?;
+        let state = self
+            .read_state()
+            .map_err(|e| RouteError::Conflict(format!("retention state refused: {e}")))?;
+        if state.envelope_for(snapshot_id).is_some() {
+            // Exact idempotent retry already has an envelope entry.
+            return Ok(());
+        }
+        if state.next_commit_sequence.checked_add(1).is_none() {
+            return Err(RouteError::Conflict("commit sequence overflow".into()));
+        }
+        state
+            .check_bounds(self.max_snapshots)
+            .map_err(|e| RouteError::Conflict(format!("quota refused: {e}")))?;
+        if state.committed_envelopes.len() + 1 > self.max_snapshots {
+            return Err(RouteError::Conflict(format!(
+                "quota refused: committed envelope records would exceed the snapshot quota ({})",
+                self.max_snapshots
+            )));
+        }
+        Ok(())
+    }
+
+    /// Admit a qualified-mode blob upload under `op_guard`, returning an
+    /// RAII guard that defers `managed_gc_locked` until the upload ends.
+    /// Releases `op_guard` immediately after admission so concurrent
+    /// commits/challenges/qualifications are never blocked by a slow or
+    /// stalled upload stream.
+    pub async fn admit_blob_upload(&self) -> Result<InFlightBlobGuard, RouteError> {
+        let _guard = self.op_guard().await;
+        if !self.has_admitted_incoming() {
+            return Err(RouteError::Conflict(
+                "qualified-mode blob PUT refused: no admitted incoming upload (upload the \
+                 snapshot manifest first)"
+                    .into(),
+            ));
+        }
+        self.in_flight_blob_uploads
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(InFlightBlobGuard {
+            counter: std::sync::Arc::clone(&self.in_flight_blob_uploads),
+        })
+    }
+
+    /// Number of admitted blob PUT streams currently in flight.
+    pub fn in_flight_blob_uploads(&self) -> usize {
+        self.in_flight_blob_uploads
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Identity of this engine's trusted config (for commit-context
     /// comparison at the handler).
     pub fn context_identity(&self) -> QualificationContext {
@@ -2290,7 +2369,7 @@ impl RemoteEngine {
             for entry in rd.flatten() {
                 let p = entry.path();
                 if p.is_dir()
-                    && p.file_name().is_some_and(|n| n != crate::agent::BLOBS_DIR)
+                    && !crate::agent::is_blobs_dir_path(&p)
                     && !crate::agent::is_committed_marker_present(&p)
                 {
                     return true;
@@ -2309,7 +2388,7 @@ impl RemoteEngine {
     /// created_at fallback). Returns the pruned ids.
     fn managed_prune_locked(&self, keep: usize) -> Result<Vec<String>, RemoteError> {
         let root = self.owner.canonical_root();
-        let state = self.read_state()?;
+        let mut state = self.read_state()?;
         if state.anchors.is_empty() {
             return Err(RemoteError::Refused(
                 "no verified anchor yet — legacy/unqualified histories are retained".into(),
@@ -2332,7 +2411,10 @@ impl RemoteEngine {
         let mut qualified: Vec<(u64, String)> = Vec::new();
         for entry in std::fs::read_dir(root)? {
             let dir = entry?.path();
-            if !dir.is_dir() || !crate::agent::is_committed_marker_present(&dir) {
+            if crate::agent::is_blobs_dir_path(&dir)
+                || !dir.is_dir()
+                || !crate::agent::is_committed_marker_present(&dir)
+            {
                 continue;
             }
             let name = dir
@@ -2399,38 +2481,90 @@ impl RemoteEngine {
         }
         let total = legacy.len() + unqualified.len() + qualified.len();
         let budget = keep.max(protected.len());
-        if total <= budget {
-            return Ok(Vec::new());
-        }
-        let mut victims = Vec::new();
-        // Victim order: legacy (oldest created_at first), then
-        // unqualified, then qualified — each oldest commit-sequence
-        // first. An unqualified NEWER point can never evict an anchor
-        // (protected) or a newer qualified history.
-        legacy.sort_by_key(|a| a.0);
-        victims.extend(legacy.into_iter().map(|(_, id)| id));
-        unqualified.sort_by_key(|a| a.0);
-        victims.extend(unqualified.into_iter().map(|(_, id)| id));
-        qualified.sort_by_key(|a| a.0);
-        victims.extend(qualified.into_iter().map(|(_, id)| id));
         let mut pruned = Vec::new();
-        let mut excess = total - budget;
-        for id in victims {
-            if excess == 0 {
+        if total > budget {
+            let mut victims = Vec::new();
+            // Victim order: legacy (oldest created_at first), then
+            // unqualified, then qualified — each oldest commit-sequence
+            // first. An unqualified NEWER point can never evict an anchor
+            // (protected) or a newer qualified history.
+            legacy.sort_by_key(|a| a.0);
+            victims.extend(legacy.into_iter().map(|(_, id)| id));
+            unqualified.sort_by_key(|a| a.0);
+            victims.extend(unqualified.into_iter().map(|(_, id)| id));
+            qualified.sort_by_key(|a| a.0);
+            victims.extend(qualified.into_iter().map(|(_, id)| id));
+            let mut excess = total - budget;
+            for id in victims {
+                if excess == 0 {
+                    break;
+                }
+                if protected.contains(&id) {
+                    continue; // anchors + candidates never pruned
+                }
+                let dir = root.join(&id);
+                if crate::agent::unfreeze_and_remove(&dir).is_ok() {
+                    pruned.push(id);
+                    excess -= 1;
+                } else {
+                    return Err(RemoteError::Io(std::io::Error::other(format!(
+                        "failed to remove pruned snapshot {id}"
+                    ))));
+                }
+            }
+        }
+        // Keep durable state bounded alongside on-disk retention:
+        // remove pruned snapshot IDs from `committed_envelopes` (preventing
+        // ghost `/candidates` entries and quota bricking at max_snapshots+1)
+        // and trim oldest non-anchor `consumed_acks`, preserving every entry
+        // required by `RemoteRetentionState::validate()` (anchor backing
+        // acks at line 853, anchor envelopes at 864, challenge envelopes at
+        // 928).
+        let is_anchor_ack = |anchors: &[RemoteAnchorRecord], k: &ConsumedAckRecord| {
+            anchors.iter().any(|a| {
+                k.scope == a.scope
+                    && k.snapshot_id == a.snapshot_id
+                    && k.envelope_sha256 == a.envelope_sha256
+                    && k.generation == a.generation
+                    && k.commit_sequence == a.commit_sequence
+                    && k.verified_at == a.verified_at
+            })
+        };
+        let envelopes_before = state.committed_envelopes.len();
+        let acks_before = state.consumed_acks.len();
+        if !pruned.is_empty() {
+            let pruned_set: std::collections::HashSet<&str> =
+                pruned.iter().map(String::as_str).collect();
+            state.committed_envelopes.retain(|e| {
+                protected.contains(&e.snapshot_id) || !pruned_set.contains(e.snapshot_id.as_str())
+            });
+            let anchors_snapshot = state.anchors.clone();
+            state.consumed_acks.retain(|k| {
+                is_anchor_ack(&anchors_snapshot, k) || !pruned_set.contains(k.snapshot_id.as_str())
+            });
+        }
+        // Also trim oldest non-anchor consumed_acks if the collection still
+        // exceeds the active retention/quota budget (e.g., after changing
+        // keep_n or recovering from pre-existing unpruned acks).
+        let ack_cap = budget.min(self.max_snapshots);
+        while state.consumed_acks.len() > ack_cap {
+            let Some(pos) = state
+                .consumed_acks
+                .iter()
+                .position(|k| !is_anchor_ack(&state.anchors, k))
+            else {
                 break;
-            }
-            if protected.contains(&id) {
-                continue; // anchors + candidates never pruned
-            }
-            let dir = root.join(&id);
-            if crate::agent::unfreeze_and_remove(&dir).is_ok() {
-                pruned.push(id);
-                excess -= 1;
-            } else {
-                return Err(RemoteError::Io(std::io::Error::other(format!(
-                    "failed to remove pruned snapshot {id}"
-                ))));
-            }
+            };
+            state.consumed_acks.remove(pos);
+        }
+        if state.committed_envelopes.len() != envelopes_before
+            || state.consumed_acks.len() != acks_before
+        {
+            state.validate().map_err(RemoteError::State)?;
+            write_state_durably(root, &state, &self.cfg.state_key)?;
+        }
+        if pruned.is_empty() {
+            return Ok(Vec::new());
         }
         // Wholly-conservative blob GC after the dirs are gone.
         let _ = self.managed_gc_locked()?;
@@ -2448,19 +2582,24 @@ impl RemoteEngine {
 
     /// Managed blob GC (MUST run under the op guard). RefUSES WHOLLY on
     /// any malformed/missing survivor index; defers entirely while any
-    /// admitted incoming upload exists; anchor/challenge/candidate refs
-    /// are protected by the surviving snapshots' indexes; grace window
-    /// still applies to aged orphans.
+    /// admitted incoming upload or active blob PUT exists;
+    /// anchor/challenge/candidate refs are protected by the surviving
+    /// snapshots' indexes; grace window still applies to aged orphans.
     fn managed_gc_locked(&self) -> Result<usize, RemoteError> {
         let root = self.owner.canonical_root();
-        if self.has_admitted_incoming() {
-            tracing::info!("blob GC deferred: an admitted incoming upload exists");
+        if self.has_admitted_incoming() || self.in_flight_blob_uploads() > 0 {
+            tracing::info!(
+                "blob GC deferred: an admitted incoming upload or active blob PUT exists"
+            );
             return Ok(0);
         }
         let mut referenced = std::collections::HashSet::new();
         for entry in std::fs::read_dir(root)? {
             let dir = entry?.path();
-            if !dir.is_dir() || !crate::agent::is_committed_marker_present(&dir) {
+            if crate::agent::is_blobs_dir_path(&dir)
+                || !dir.is_dir()
+                || !crate::agent::is_committed_marker_present(&dir)
+            {
                 continue;
             }
             let receipt_bytes =
@@ -2927,5 +3066,337 @@ mod tests {
         let cfg = cfg_fixture();
         let state = RemoteRetentionState::fresh(&cfg);
         assert!(write_state_durably(tmp.path(), &state, &cfg.state_key).is_err());
+    }
+
+    #[tokio::test]
+    async fn r10_max_snapshots_plus_one_qualified_commits_and_ghost_candidate_pruning() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let cfg = cfg_fixture();
+        let max_snapshots = 3usize;
+        let keep_n = Some(2usize);
+
+        let agent_cfg = crate::agent::AgentConfig {
+            root: root.clone(),
+            append_token: "append-tok".into(),
+            admin_token: "admin-tok".into(),
+            max_bytes: crate::agent::DEFAULT_MAX_BYTES,
+            max_snapshots,
+            keep_n,
+            qualification: Some(cfg.clone()),
+        };
+        let app = crate::agent::router(agent_cfg).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+        let verifier = crate::client::RemoteRetentionClient::loopback_test(
+            &base,
+            &cfg.verifier_token,
+            crate::client::ClientRole::Verifier,
+        )
+        .unwrap();
+
+        let cov = crate::coverage::CoverageSummary {
+            scope: "DEVICE".to_string(),
+            required: 1,
+            captured: 1,
+            excluded_remote: 0,
+            pending: 0,
+            missing_required: 0,
+            unknown: 0,
+            audio_free: 0,
+            pending_reservations: 0,
+            recording_count: 1,
+        };
+
+        // Helper to push + qualified-commit one synthetic v4 CAS snapshot.
+        let commit_one = |id: String, idx: u8| {
+            let http = http.clone();
+            let base = base.clone();
+            let cfg = cfg.clone();
+            let cov = cov.clone();
+            async move {
+                let manifest = format!("manifest-bytes-{idx}").into_bytes();
+                let blob = format!("blob-payload-{idx}").into_bytes();
+                let blob_sha = hex::encode(Sha256::digest(&blob));
+
+                let r = http
+                    .put(format!(
+                        "{base}/v1/snapshots/{id}/file?path=manifest.json.enc"
+                    ))
+                    .bearer_auth("append-tok")
+                    .body(manifest)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+
+                let r = http
+                    .put(format!("{base}/v1/blobs/{blob_sha}"))
+                    .bearer_auth("append-tok")
+                    .body(blob)
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(
+                    r.status() == reqwest::StatusCode::CREATED
+                        || r.status() == reqwest::StatusCode::OK
+                );
+
+                let receipt = crate::snapshot::SnapshotReceipt {
+                    version: 4,
+                    snapshot_id: id.clone(),
+                    created_at: Utc::now(),
+                    file_count: 1,
+                    total_bytes: 14,
+                    recording_count: 1,
+                    hmac_tag: "f".repeat(64),
+                    coverage_summary: Some(cov),
+                };
+                let mut body = serde_json::to_value(&receipt).unwrap();
+                body["blobs"] = serde_json::json!([blob_sha]);
+                body["qualification_context"] = serde_json::json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "target_id": cfg.target_id,
+                    "recovery_domain": cfg.recovery_domain,
+                    "key_epoch": cfg.key_epoch,
+                });
+                let r = http
+                    .post(format!("{base}/v1/snapshots/{id}/commit"))
+                    .bearer_auth("append-tok")
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    r.status(),
+                    reqwest::StatusCode::CREATED,
+                    "commit {id} failed: {}",
+                    r.text().await.unwrap_or_default()
+                );
+                r.json::<QualifiedCommitReceipt>().await.unwrap()
+            }
+        };
+
+        // Run max_snapshots + 2 (5) full commit → challenge → qualify cycles
+        // with max_snapshots = 3 and keep_n = Some(2). Previously commit #4
+        // (max_snapshots + 1) permanently bricked the target because
+        // committed_envelopes and consumed_acks were never pruned.
+        for i in 1u64..=5 {
+            let id = format!("snap-q-{i}");
+            let rec = commit_one(id.clone(), i as u8).await;
+            assert_eq!(rec.commit_sequence, i);
+            let chal = verifier
+                .create_challenge(&ChallengeRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    target_id: cfg.target_id.clone(),
+                    recovery_domain: cfg.recovery_domain.clone(),
+                    key_epoch: cfg.key_epoch,
+                    snapshot_id: id.clone(),
+                    envelope_sha256: HexDigest64(rec.envelope_sha256.clone()),
+                    scope: "DEVICE".into(),
+                    expected_anchor_generation: i - 1,
+                })
+                .await
+                .unwrap();
+            let ack = verifier
+                .qualify(&QualifyRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    check_policy_version: CHECK_POLICY_VERSION,
+                    target_id: cfg.target_id.clone(),
+                    recovery_domain: cfg.recovery_domain.clone(),
+                    key_epoch: cfg.key_epoch,
+                    verifier_epoch: cfg.verifier_epoch,
+                    challenge_id: chal.challenge_id,
+                    snapshot_id: id.clone(),
+                    envelope_sha256: HexDigest64(rec.envelope_sha256.clone()),
+                    scope: "DEVICE".into(),
+                    commit_sequence: rec.commit_sequence,
+                    expected_anchor_generation: i - 1,
+                    evidence_sha256: HexDigest64("cc".repeat(32)),
+                    coverage: cov.clone(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(ack.generation, i);
+            if i >= 3 {
+                assert_eq!(ack.pruned, vec![format!("snap-q-{}", i - 2)]);
+            }
+        }
+
+        // Verify persisted state stays valid and within max_snapshots bounds.
+        let persisted = parse_state_bytes(
+            &std::fs::read(root.join(REMOTE_STATE_FILE)).unwrap(),
+            &cfg.state_key,
+        )
+        .unwrap();
+        persisted.check_bounds(max_snapshots).unwrap();
+        assert_eq!(persisted.committed_envelopes.len(), 2);
+        assert_eq!(persisted.consumed_acks.len(), 2);
+
+        // Commit an unqualified snapshot newer than the anchor, then prune it
+        // via admin prune(keep=2): it must vanish from `/v1/retention/candidates`
+        // (no ghost candidates).
+        let ghost = commit_one("snap-unqual-6".into(), 6).await;
+        assert_eq!(ghost.commit_sequence, 6);
+        let cands = verifier.candidates().await.unwrap();
+        assert_eq!(cands.candidates.len(), 1);
+        assert_eq!(cands.candidates[0].snapshot_id, "snap-unqual-6");
+
+        let r = http
+            .post(format!("{base}/v1/admin/prune?keep=2"))
+            .bearer_auth("admin-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let cands_after = verifier.candidates().await.unwrap();
+        assert!(
+            cands_after.candidates.is_empty(),
+            "pruned unqualified snapshot must not remain as a ghost candidate"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn r11_commit_prechecks_bounds_before_freezing_committed_marker() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let cfg = cfg_fixture();
+        // max_snapshots = 1, keep_n = None. Pre-seed 1 committed_envelope
+        // without a matching directory on disk so disk_usage sees 0 committed
+        // snapshots while durable state is ALREADY at `max_snapshots`.
+        let mut seeded = RemoteRetentionState::fresh(&cfg);
+        seeded.committed_envelopes.push(CommittedEnvelopeRecord {
+            snapshot_id: "snap-existing".into(),
+            envelope_sha256: "aa".repeat(32),
+            commit_sequence: 1,
+            scope: "DEVICE".into(),
+            qualified: false,
+            committed_at: Utc::now(),
+        });
+        seeded.next_commit_sequence = 2;
+        write_state_durably(&root, &seeded, &cfg.state_key).unwrap();
+        write_marker_durably(&root).unwrap();
+
+        let app = crate::agent::router(crate::agent::AgentConfig {
+            root: root.clone(),
+            append_token: "append-tok".into(),
+            admin_token: "admin-tok".into(),
+            max_bytes: crate::agent::DEFAULT_MAX_BYTES,
+            max_snapshots: 1,
+            keep_n: None,
+            qualification: Some(cfg.clone()),
+        })
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+        let manifest = b"manifest".to_vec();
+        let blob = b"blob".to_vec();
+        let blob_sha = hex::encode(Sha256::digest(&blob));
+
+        http.put(format!(
+            "{base}/v1/snapshots/snap-over-quota/file?path=manifest.json.enc"
+        ))
+        .bearer_auth("append-tok")
+        .body(manifest)
+        .send()
+        .await
+        .unwrap();
+        http.put(format!("{base}/v1/blobs/{blob_sha}"))
+            .bearer_auth("append-tok")
+            .body(blob)
+            .send()
+            .await
+            .unwrap();
+
+        let receipt = crate::snapshot::SnapshotReceipt {
+            version: 4,
+            snapshot_id: "snap-over-quota".into(),
+            created_at: Utc::now(),
+            file_count: 1,
+            total_bytes: 4,
+            recording_count: 1,
+            hmac_tag: "f".repeat(64),
+            coverage_summary: Some(crate::coverage::CoverageSummary {
+                scope: "DEVICE".into(),
+                required: 1,
+                captured: 1,
+                excluded_remote: 0,
+                pending: 0,
+                missing_required: 0,
+                unknown: 0,
+                audio_free: 0,
+                pending_reservations: 0,
+                recording_count: 1,
+            }),
+        };
+        let mut body = serde_json::to_value(&receipt).unwrap();
+        body["blobs"] = serde_json::json!([blob_sha]);
+        body["qualification_context"] = serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "target_id": cfg.target_id,
+            "recovery_domain": cfg.recovery_domain,
+            "key_epoch": cfg.key_epoch,
+        });
+        let r = http
+            .post(format!("{base}/v1/snapshots/snap-over-quota/commit"))
+            .bearer_auth("append-tok")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::CONFLICT);
+        assert!(
+            !root
+                .join("snap-over-quota")
+                .join(crate::agent::COMMITTED_MARKER)
+                .exists(),
+            "over-quota qualified commit must refuse BEFORE freezing .committed"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn r12_managed_enumerators_skip_blobs_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = cfg_fixture();
+        let owner = acquire_lifetime_owner(root).unwrap();
+        let engine = RemoteEngine::new(cfg, owner, 10, Some(1)).unwrap();
+
+        // Create a `BLOBS` directory without `.committed` — must NOT be
+        // treated as an admitted incoming snapshot dir.
+        let blobs_upper = root.join("BLOBS");
+        std::fs::create_dir_all(&blobs_upper).unwrap();
+        assert!(
+            !engine.has_admitted_incoming(),
+            "BLOBS dir must not be treated as an admitted incoming snapshot"
+        );
+
+        // Even with a rogue `.committed` file inside `BLOBS`, managed GC
+        // must skip it instead of refusing for a missing receipt.
+        std::fs::write(blobs_upper.join(crate::agent::COMMITTED_MARKER), b"1").unwrap();
+        assert_eq!(
+            engine.managed_gc_locked().unwrap(),
+            0,
+            "managed_gc_locked must skip BLOBS case-insensitively"
+        );
     }
 }

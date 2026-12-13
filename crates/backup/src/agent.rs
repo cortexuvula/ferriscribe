@@ -59,6 +59,11 @@ pub const BLOBS_DIR: &str = "blobs";
 /// to compute GC reachability.
 pub const BLOBS_IDX_FILE: &str = "blobs.idx";
 
+/// Idle read timeout per body chunk on `PUT /v1/blobs/{hash}` so a
+/// stalled peer cannot pin an in-flight upload slot or temp file forever
+/// (active slow uploads that keep delivering chunks survive).
+pub const BLOB_UPLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Agent configuration: storage root + the two credentials + growth caps.
 #[derive(Clone)]
 pub struct AgentConfig {
@@ -162,7 +167,7 @@ fn disk_usage(root: &Path) -> (u64, usize) {
                 continue;
             }
             bytes += dir_bytes(&path);
-            if is_committed(&path) {
+            if !is_blobs_dir_path(&path) && is_committed(&path) {
                 committed += 1;
             }
         }
@@ -183,7 +188,7 @@ pub fn sweep_stale_incoming(root: &Path, cutoff: std::time::SystemTime) -> Vec<S
         let path = entry.path();
         // The blob store is NOT an in-flight snapshot dir — sweeping it
         // here would delete deduplicated history wholesale.
-        if path.file_name().is_some_and(|n| n == BLOBS_DIR) {
+        if is_blobs_dir_path(&path) {
             continue;
         }
         if !path.is_dir() || is_committed(&path) {
@@ -317,6 +322,8 @@ pub struct AgentState {
     /// Lifetime root owner when the engine is absent (conservative
     /// mode still owns the root exclusively).
     owner_only: Option<std::sync::Arc<remote_retention::RemoteRootOwner>>,
+    /// Per-chunk idle timeout for `put_blob` streams (overridable in tests).
+    blob_upload_idle_timeout: std::time::Duration,
 }
 
 impl AgentState {
@@ -365,6 +372,7 @@ impl AgentState {
             locks: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             remote,
             owner_only,
+            blob_upload_idle_timeout: BLOB_UPLOAD_IDLE_TIMEOUT,
         })
     }
 
@@ -396,18 +404,14 @@ impl AgentState {
     /// tokio::sync::Mutex so the guard may be held across the handler's
     /// filesystem awaits (a std guard would make the handler !Send).
     fn lock_snapshot(&self, id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-        let lock = {
-            let mut map = self.locks.lock().expect("lock map not poisoned");
-            map.entry(id.to_string()).or_default().clone()
-        };
-        // Guard against unbounded growth: prune lock entries when the map
-        // grows past a generous bound (entries are only needed during
-        // active uploads to one id).
-        {
-            let mut map = self.locks.lock().expect("lock map not poisoned");
-            if map.len() > 10_000 {
-                map.clear();
-            }
+        let mut map = self.locks.lock().expect("lock map not poisoned");
+        let lock = map.entry(id.to_string()).or_default().clone();
+        // Guard against unbounded growth: evict ONLY idle entries (those
+        // referenced solely by the map itself, `strong_count == 1`). Active
+        // mutexes held or awaited by in-flight handlers (`strong_count > 1`,
+        // including `lock` just cloned above) are never dropped.
+        if map.len() > 10_000 {
+            map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
         }
         lock
     }
@@ -895,6 +899,15 @@ async fn commit_snapshot(
         Some(body.blobs)
     };
 
+    // Pre-check durable retention state bounds BEFORE freezing `.committed`
+    // on disk so a qualified commit at `max_snapshots + 1` refuses cleanly
+    // instead of freezing a snapshot that cannot be recorded in state.
+    if let (Some(engine), Some(guard_ref)) = (engine_for_commit.as_ref(), _remote_guard.as_ref()) {
+        engine
+            .check_commit_bounds_locked(guard_ref, &id)
+            .map_err(route_err)?;
+    }
+
     // Write the receipt, then freeze: mark everything read-only and lay
     // down the commit marker. Readers only ever list marker-bearing dirs.
     tokio::fs::write(&snap_dir.join(RECEIPT_FILE), &receipt_bytes)
@@ -989,7 +1002,7 @@ async fn list_snapshots(
     let mut rd = tokio::fs::read_dir(&cfg.root).await.map_err(internal)?;
     while let Ok(Some(entry)) = rd.next_entry().await {
         let dir = entry.path();
-        if !is_committed(&dir) {
+        if is_blobs_dir_path(&dir) || !is_committed(&dir) {
             continue;
         }
         if let Ok(bytes) = tokio::fs::read(dir.join(RECEIPT_FILE)).await
@@ -1053,10 +1066,34 @@ pub(crate) fn blob_path(root: &Path, hash: &str) -> PathBuf {
     root.join(BLOBS_DIR).join(&hash[..2]).join(hash)
 }
 
+/// RAII cleanup for a blob upload's `.tmp-*` file: unlinks the temp file on
+/// any failure, timeout, early return, or cancelled future unless disarmed
+/// after a successful atomic rename into the CAS store.
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Idempotent blob upload. The body is STREAMED to a temp sibling and
 /// renamed into place only after the received bytes hash to the claimed
-/// key — a PUT that dies mid-body leaves a temp file (swept at startup),
-/// never a truncated blob that later HEADs would report as present.
+/// key — a PUT that dies mid-body unlinks its temp file (with startup
+/// sweep as fallback), never leaving a truncated blob that later HEADs
+/// would report as present.
 async fn put_blob(
     State(state): State<AgentState>,
     headers: HeaderMap,
@@ -1075,30 +1112,14 @@ async fn put_blob(
 
     // Stage05 B2a, qualified mode: an orphan blob PUT with NO admitted
     // incoming upload is refused — the CAS must never accumulate
-    // unreachable bytes from source-side uploads that never commit, and
-    // GC deferral while an incoming upload exists must correspond to a
-    // real admitted session (incoming creation, blob admission, commit,
-    // cancel and GC are all serialized under the remote op guard).
-    //
-    // Stage06 B2b1 transport hardening: the admission check now runs
-    // under the ACTUAL op guard (acquired and held across the check and
-    // the stream), closing the check-then-stream race the B2a review
-    // carried as a fail-closed residual. No per-snapshot lock is taken
-    // under this guard (root→snapshot ordering preserved); the cost is
-    // that qualified-mode blob uploads serialize against commits on the
-    // same root, which is the intended admission semantics.
-    let engine_opt = state.remote_engine();
-    let _remote_guard = match engine_opt.as_ref() {
-        Some(engine) => {
-            let guard = engine.op_guard().await;
-            if !engine.has_admitted_incoming() {
-                return Err(conflict(
-                    "qualified-mode blob PUT refused: no admitted incoming upload (upload the \
-                     snapshot manifest first)",
-                ));
-            }
-            Some(guard)
-        }
+    // unreachable bytes from source-side uploads that never commit.
+    // Admission runs under `op_guard`, increments an RAII in-flight
+    // counter (which defers `managed_gc` for the lifetime of this upload),
+    // and IMMEDIATELY releases `op_guard` before streaming the body so a
+    // slow or stalled upload cannot block commits, challenges, or
+    // qualifications.
+    let _in_flight_guard = match state.remote_engine() {
+        Some(engine) => Some(engine.admit_blob_upload().await.map_err(route_err)?),
         None => None,
     };
 
@@ -1107,16 +1128,56 @@ async fn put_blob(
         // Write-once (R3): an existing blob is never rewritten.
         return Ok(StatusCode::OK);
     }
+    // Baseline on-disk usage before streaming so each incoming chunk can
+    // be checked incrementally against `cfg.max_bytes` (prevents unbounded
+    // temp-file disk exhaustion before the final post-stream check).
+    let (baseline_used_bytes, _) = disk_usage(&cfg.root);
+    if baseline_used_bytes > cfg.max_bytes {
+        tracing::warn!(
+            used_bytes = baseline_used_bytes,
+            max_bytes = cfg.max_bytes,
+            "blob rejected: byte cap exceeded"
+        );
+        return Err(insufficient_storage("byte cap would be exceeded"));
+    }
+
     let shard = final_path.parent().expect("blob path always has a shard");
     tokio::fs::create_dir_all(shard).await.map_err(internal)?;
     let tmp = shard.join(format!(".tmp-{hash}-{}", uuid::Uuid::new_v4().simple()));
+    let mut tmp_guard = TempFileGuard::new(tmp.clone());
 
-    let result = async {
+    {
         let mut file = tokio::fs::File::create(&tmp).await.map_err(internal)?;
         let mut hasher = Sha256::new();
         let mut stream = body.into_data_stream();
-        while let Some(chunk) = stream.next().await {
+        let mut written_bytes: u64 = 0;
+        loop {
+            let next = tokio::time::timeout(state.blob_upload_idle_timeout, stream.next())
+                .await
+                .map_err(|_| {
+                    tracing::warn!(
+                        written_bytes,
+                        "blob upload timed out waiting for body chunk"
+                    );
+                    (
+                        StatusCode::REQUEST_TIMEOUT,
+                        "blob upload timed out waiting for data".to_string(),
+                    )
+                })?;
+            let Some(chunk) = next else {
+                break;
+            };
             let chunk = chunk.map_err(|e| internal(std::io::Error::other(e)))?;
+            written_bytes = written_bytes.saturating_add(chunk.len() as u64);
+            if baseline_used_bytes.saturating_add(written_bytes) > cfg.max_bytes {
+                tracing::warn!(
+                    used_bytes = baseline_used_bytes,
+                    written_bytes,
+                    max_bytes = cfg.max_bytes,
+                    "blob rejected mid-stream: byte cap would be exceeded"
+                );
+                return Err(insufficient_storage("byte cap would be exceeded"));
+            }
             hasher.update(&chunk);
             file.write_all(&chunk).await.map_err(internal)?;
         }
@@ -1128,20 +1189,13 @@ async fn put_blob(
                 "blob bytes do not hash to the claimed key — refusing to store",
             ));
         }
-        Ok(())
-    }
-    .await;
-
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
     }
 
-    // Byte cap (R3): measured from the filesystem — the temp file lives
-    // under the root, so it is already counted.
+    // Re-check byte cap (R3) against actual filesystem usage in case
+    // concurrent uploads grew disk while this stream was in flight — the
+    // temp file lives under the root, so it is already counted.
     let (used_bytes, _) = disk_usage(&cfg.root);
     if used_bytes > cfg.max_bytes {
-        let _ = std::fs::remove_file(&tmp);
         tracing::warn!(
             used_bytes,
             max_bytes = cfg.max_bytes,
@@ -1152,14 +1206,15 @@ async fn put_blob(
 
     // A racing PUT of the same blob may have completed meanwhile. Both
     // writers validated identical content by hash, so preferring the
-    // no-op (drop our temp) is always safe — and never an overwrite.
+    // no-op (drop our temp via `tmp_guard`) is always safe — and never
+    // an overwrite.
     if final_path.is_file() {
-        let _ = std::fs::remove_file(&tmp);
         return Ok(StatusCode::OK);
     }
     tokio::fs::rename(&tmp, &final_path)
         .await
         .map_err(internal)?;
+    tmp_guard.disarm();
     set_readonly_file(&final_path);
     Ok(StatusCode::CREATED)
 }
@@ -1278,7 +1333,7 @@ fn prune_to(root: &Path, keep: usize) -> std::io::Result<Vec<String>> {
     let mut committed: Vec<(chrono::DateTime<chrono::Utc>, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(root)?.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() || !is_committed(&dir) {
+        if is_blobs_dir_path(&dir) || !dir.is_dir() || !is_committed(&dir) {
             continue;
         }
         let Ok(bytes) = std::fs::read(dir.join(RECEIPT_FILE)) else {
@@ -1326,7 +1381,7 @@ fn gc_blobs(root: &Path) -> std::io::Result<usize> {
     let mut referenced = std::collections::HashSet::new();
     for entry in std::fs::read_dir(root)?.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() || !is_committed(&dir) {
+        if is_blobs_dir_path(&dir) || !dir.is_dir() || !is_committed(&dir) {
             continue;
         }
         if let Ok(bytes) = std::fs::read(dir.join(BLOBS_IDX_FILE))
@@ -1629,6 +1684,14 @@ pub(crate) fn is_committed_marker_present(snap_dir: &Path) -> bool {
     is_committed(snap_dir)
 }
 
+/// True when `path`'s basename is the shared CAS blob directory (`blobs`),
+/// matched ASCII case-insensitively so case-insensitive filesystems
+/// (APFS/NTFS) can never alias the blob store as a snapshot directory.
+pub(crate) fn is_blobs_dir_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(BLOBS_DIR))
+}
+
 fn validate_snapshot_id(id: &str) -> Result<(), (StatusCode, String)> {
     let ok = !id.is_empty()
         && id.len() <= 64
@@ -1636,10 +1699,11 @@ fn validate_snapshot_id(id: &str) -> Result<(), (StatusCode, String)> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         // The shared blob store lives at <root>/blobs — a snapshot with
-        // this id would alias it: put_file could write unvalidated bytes
+        // this id (in ANY ASCII casing on case-insensitive filesystems like
+        // APFS/NTFS) would alias it: put_file could write unvalidated bytes
         // straight into blob paths, and a "commit" would freeze the whole
         // store read-only. Reserved, period.
-        && id != BLOBS_DIR;
+        && !id.eq_ignore_ascii_case(BLOBS_DIR);
     if ok {
         Ok(())
     } else {
@@ -1661,25 +1725,58 @@ fn validate_rel_path_read(rel: &str) -> Result<PathBuf, (StatusCode, String)> {
 }
 
 fn validate_rel_path_impl(rel: &str, allow_receipt: bool) -> Result<PathBuf, (StatusCode, String)> {
-    let path = Path::new(rel);
-    let ok = !rel.is_empty()
-        && rel.len() <= 128
-        && !path.is_absolute()
-        && rel
+    if rel.is_empty()
+        || rel.len() > 128
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains("//")
+        || !rel
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
-        // No multi-dot traversals the charset would otherwise allow.
-        && !path.components().any(|c| c.as_os_str() == "..")
-        && (allow_receipt || rel != RECEIPT_FILE)
-        && rel != ".committed"
-        // The GC reference index is commit-owned: a client-written
-        // blobs.idx could pin arbitrary hashes against pruning.
-        && rel != BLOBS_IDX_FILE;
-    if ok {
-        Ok(path.to_path_buf())
-    } else {
-        Err(bad_request("invalid file path"))
+    {
+        return Err(bad_request("invalid file path"));
     }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return Err(bad_request("invalid file path"));
+    }
+    // Require every component to be `Component::Normal` — rejects `./`,
+    // `../`, root prefixes, and any non-canonical traversal segment.
+    let mut normalized = PathBuf::new();
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return Err(bad_request("invalid file path"));
+                };
+                parts.push(s);
+                normalized.push(s);
+            }
+            _ => return Err(bad_request("invalid file path")),
+        }
+    }
+    if parts.is_empty() {
+        return Err(bad_request("invalid file path"));
+    }
+    let norm_str = parts.join("/");
+    // `Path::components()` silently strips interior `/./` segments, so also
+    // require the raw path to match the canonical `Normal`-component join
+    // byte-for-byte (rejects `payload/./f.bin` as well as `./` / `//`).
+    if norm_str != rel {
+        return Err(bad_request("invalid file path"));
+    }
+    // Commit-owned files are rejected case-insensitively on the normalized
+    // path so case-insensitive filesystems (APFS/NTFS) and `./` prefixes
+    // can never forge commit markers, receipts, or GC reference indexes.
+    if norm_str.eq_ignore_ascii_case(COMMITTED_MARKER)
+        || norm_str.eq_ignore_ascii_case(BLOBS_IDX_FILE)
+        || (norm_str.eq_ignore_ascii_case(RECEIPT_FILE)
+            && !(allow_receipt && norm_str == RECEIPT_FILE))
+    {
+        return Err(bad_request("invalid file path"));
+    }
+    Ok(normalized)
 }
 
 fn freeze_tree(dir: &Path) -> std::io::Result<()> {
@@ -1933,5 +2030,418 @@ mod tests {
         assert!(parse_keep_n(Some("0")).is_err());
         // Non-numeric junk — rejected with a clear message.
         assert!(parse_keep_n(Some("many")).is_err());
+    }
+
+    #[test]
+    fn rel_path_rejects_dot_slash_uppercase_and_non_normal_components() {
+        for bad_write in [
+            "./.committed",
+            "./receipt.json",
+            "./blobs.idx",
+            "RECEIPT.JSON",
+            "Receipt.Json",
+            ".COMMITTED",
+            ".Committed",
+            "BLOBS.IDX",
+            "Blobs.Idx",
+            "payload//f.bin",
+            "payload/",
+            "/manifest.json.enc",
+            "payload/./f.bin",
+            "payload/../receipt.json",
+            ".",
+            "..",
+        ] {
+            assert!(
+                validate_rel_path(bad_write).is_err(),
+                "write path {bad_write:?} must be rejected"
+            );
+        }
+        // Reads allow exact lowercase `receipt.json`, but still reject
+        // `./receipt.json`, uppercase `RECEIPT.JSON`, `.committed`, `blobs.idx`, etc.
+        assert!(validate_rel_path_read(RECEIPT_FILE).is_ok());
+        for bad_read in [
+            "./receipt.json",
+            "RECEIPT.JSON",
+            "./.committed",
+            ".COMMITTED",
+            "./blobs.idx",
+            "BLOBS.IDX",
+            "payload//f.bin",
+            "payload/./f.bin",
+        ] {
+            assert!(
+                validate_rel_path_read(bad_read).is_err(),
+                "read path {bad_read:?} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blobs_case_insensitive_rejected_on_upload_commit_and_prune() {
+        for alias in ["blobs", "BLOBS", "Blobs", "bLoBs"] {
+            assert!(
+                validate_snapshot_id(alias).is_err(),
+                "snapshot id {alias:?} must be rejected"
+            );
+        }
+
+        let root = tempfile::TempDir::new().unwrap();
+        let cfg = AgentConfig {
+            root: root.path().to_path_buf(),
+            append_token: "append-tok".into(),
+            admin_token: "admin-tok".into(),
+            max_bytes: DEFAULT_MAX_BYTES,
+            max_snapshots: 10,
+            keep_n: None,
+            qualification: None,
+        };
+        let app = router(cfg).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // Attempt to upload into snapshot id `BLOBS` — must fail with 400.
+        let r = http
+            .put(format!("{base}/v1/snapshots/BLOBS/file?path=payload/f.bin"))
+            .bearer_auth("append-tok")
+            .body(b"evil".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Attempt to commit snapshot id `BLOBS` — must fail with 400.
+        let fake_receipt = SnapshotReceipt {
+            version: 2,
+            snapshot_id: "BLOBS".into(),
+            created_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            file_count: 0,
+            total_bytes: 0,
+            recording_count: 0,
+            hmac_tag: "b".repeat(64),
+            coverage_summary: None,
+        };
+        let r = http
+            .post(format!("{base}/v1/snapshots/BLOBS/commit"))
+            .bearer_auth("append-tok")
+            .json(&fake_receipt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Also test `./.committed`, `./receipt.json`, `./blobs.idx`, `RECEIPT.JSON`, `.COMMITTED`
+        // over HTTP PUT to a valid snapshot id — all must return 400.
+        for bad_path in [
+            "./.committed",
+            "./receipt.json",
+            "./blobs.idx",
+            "RECEIPT.JSON",
+            ".COMMITTED",
+        ] {
+            let r = http
+                .put(format!(
+                    "{base}/v1/snapshots/snap-valid-1/file?path={bad_path}"
+                ))
+                .bearer_auth("append-tok")
+                .body(b"forged".to_vec())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "PUT path={bad_path} must return 400"
+            );
+        }
+
+        // Defense-in-depth: even if `blobs/` contains a stray `.committed`
+        // and `receipt.json` alongside a real blob, `list_snapshots`,
+        // `prune_to`, `gc_blobs`, and `sweep_stale_incoming` must skip it
+        // and never delete the shared blob store.
+        let blobs_dir = root.path().join(BLOBS_DIR);
+        let blob_hash = "c".repeat(64);
+        let blob_file = blob_path(root.path(), &blob_hash);
+        std::fs::create_dir_all(blob_file.parent().unwrap()).unwrap();
+        std::fs::write(&blob_file, b"precious-blob").unwrap();
+        std::fs::write(blobs_dir.join(COMMITTED_MARKER), b"1").unwrap();
+        std::fs::write(
+            blobs_dir.join(RECEIPT_FILE),
+            serde_json::to_vec(&fake_receipt).unwrap(),
+        )
+        .unwrap();
+
+        // Also plant one real committed snapshot so `prune_to(keep=1)` would
+        // delete any older committed dir if `blobs` were not skipped.
+        let real_snap = root.path().join("snap-real-1");
+        std::fs::create_dir_all(&real_snap).unwrap();
+        let real_receipt = SnapshotReceipt {
+            version: 3,
+            snapshot_id: "snap-real-1".into(),
+            created_at: chrono::Utc::now(),
+            file_count: 1,
+            total_bytes: 13,
+            recording_count: 1,
+            hmac_tag: "e".repeat(64),
+            coverage_summary: None,
+        };
+        std::fs::write(
+            real_snap.join(RECEIPT_FILE),
+            serde_json::to_vec(&real_receipt).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            real_snap.join(BLOBS_IDX_FILE),
+            serde_json::to_vec(&vec![blob_hash.clone()]).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(real_snap.join(COMMITTED_MARKER), b"1").unwrap();
+
+        let listed: Vec<SnapshotReceipt> = http
+            .get(format!("{base}/v1/snapshots"))
+            .bearer_auth("append-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].snapshot_id, "snap-real-1");
+
+        let pruned = prune_to(root.path(), 1).unwrap();
+        assert!(pruned.is_empty(), "blobs must never be pruned: {pruned:?}");
+        assert!(blob_file.is_file(), "shared blob store must survive prune");
+
+        server.abort();
+    }
+
+    #[test]
+    fn lock_snapshot_evicts_only_idle_entries() {
+        let root = tempfile::TempDir::new().unwrap();
+        let state = AgentState::try_new(AgentConfig {
+            root: root.path().to_path_buf(),
+            append_token: "append-tok".into(),
+            admin_token: "admin-tok".into(),
+            max_bytes: DEFAULT_MAX_BYTES,
+            max_snapshots: 100,
+            keep_n: None,
+            qualification: None,
+        })
+        .unwrap();
+
+        // Hold an active reference to `active-snap` across the 10,000-entry eviction.
+        let active = state.lock_snapshot("active-snap");
+        for i in 0..10_005 {
+            let _idle = state.lock_snapshot(&format!("idle-{i}"));
+        }
+        let map_len = state.locks.lock().unwrap().len();
+        assert!(
+            map_len <= 10,
+            "idle entries should have been evicted, found {map_len}"
+        );
+        let active_again = state.lock_snapshot("active-snap");
+        assert!(
+            std::sync::Arc::ptr_eq(&active, &active_again),
+            "active snapshot lock must not be evicted while held"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_blob_releases_op_guard_defers_gc_enforces_cap_and_timeout() {
+        use sha2::{Digest, Sha256};
+
+        let root = tempfile::TempDir::new().unwrap();
+        let qcfg = remote_retention::AgentQualificationConfig {
+            version: 1,
+            target_id: "0f0e0d0c-0b0a-4901-8201-030405060708".to_string(),
+            recovery_domain: "ab".repeat(32),
+            key_epoch: 1,
+            state_key: [0x22; 32],
+            verifier_id: "1f0e0d0c-0b0a-4901-8201-030405060709".to_string(),
+            verifier_epoch: 1,
+            verifier_token: "verifier-tok".to_string(), // foreman:allow — fixture token literal
+            allowed_scopes: vec!["DEVICE".to_string()],
+        };
+        let mut state = AgentState::try_new(AgentConfig {
+            root: root.path().to_path_buf(),
+            append_token: "append-tok".into(),
+            admin_token: "admin-tok".into(),
+            max_bytes: 512 * 1024,
+            max_snapshots: 10,
+            keep_n: None,
+            qualification: Some(qcfg),
+        })
+        .unwrap();
+        state.blob_upload_idle_timeout = std::time::Duration::from_millis(250);
+        let engine = state.remote_engine().unwrap();
+
+        // Create an admitted incoming snapshot dir so qualified-mode blob PUTs are admitted.
+        let incoming = root.path().join("snap-incoming-1");
+        std::fs::create_dir_all(&incoming).unwrap();
+
+        // Plant an aged orphan blob so we can verify managed_gc defers while an upload is active.
+        let aged_hash = "9".repeat(64);
+        let aged_path = blob_path(root.path(), &aged_hash);
+        std::fs::create_dir_all(aged_path.parent().unwrap()).unwrap();
+        std::fs::write(&aged_path, b"old-orphan").unwrap();
+        {
+            let f = std::fs::File::open(&aged_path).unwrap();
+            f.set_modified(
+                std::time::SystemTime::now() - BLOB_GC_GRACE - std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        }
+
+        let app = router_from_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // 1. Streaming upload paused mid-body: op_guard must NOT be held,
+        //    in_flight counter == 1, and managed_gc defers!
+        let part1 = b"hello-part-1-";
+        let part2 = b"hello-part-2";
+        let mut full = Vec::new();
+        full.extend_from_slice(part1);
+        full.extend_from_slice(part2);
+        let hash = hex::encode(Sha256::digest(&full));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        let put_url = format!("{base}/v1/blobs/{hash}");
+        let client_clone = http.clone();
+        let upload_task = tokio::spawn(async move {
+            client_clone
+                .put(put_url)
+                .bearer_auth("append-tok")
+                .body(reqwest::Body::wrap_stream(stream))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        });
+
+        tx.send(Ok(part1.to_vec())).await.unwrap();
+        // Wait until the server admits the upload and increments in_flight_blob_uploads.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while engine.in_flight_blob_uploads() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for in_flight_blob_uploads > 0"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // Remove the incoming dir while the blob PUT is still in flight so we
+        // prove the RAII counter alone defers managed_gc AND op_guard is NOT held!
+        std::fs::remove_dir_all(&incoming).unwrap();
+        let guard_res =
+            tokio::time::timeout(std::time::Duration::from_millis(100), engine.op_guard()).await;
+        assert!(
+            guard_res.is_ok(),
+            "op_guard must NOT be held across put_blob upload stream"
+        );
+        drop(guard_res);
+
+        let gc_count = engine.managed_gc().await.unwrap();
+        assert_eq!(
+            gc_count, 0,
+            "managed_gc must defer while blob PUT is active"
+        );
+        assert!(aged_path.is_file(), "aged orphan must survive deferred GC");
+
+        // Finish the stream.
+        tx.send(Ok(part2.to_vec())).await.unwrap();
+        drop(tx);
+        let status = upload_task.await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::CREATED);
+        assert_eq!(engine.in_flight_blob_uploads(), 0);
+        assert!(blob_path(root.path(), &hash).is_file());
+
+        // 2. Idle timeout test: stalled stream returns 408 and cleans up `.tmp-*`.
+        std::fs::create_dir_all(&incoming).unwrap();
+        let stalled_hash = "d".repeat(64);
+        let (tx_stall, mut rx_stall) =
+            tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(2);
+        let stall_stream = futures_util::stream::poll_fn(move |cx| rx_stall.poll_recv(cx));
+        let stall_resp = http
+            .put(format!("{base}/v1/blobs/{stalled_hash}"))
+            .bearer_auth("append-tok")
+            .body(reqwest::Body::wrap_stream(stall_stream))
+            .send();
+        // Send one small chunk then stall past the 250ms idle timeout.
+        tx_stall.send(Ok(b"partial".to_vec())).await.unwrap();
+        let resp = stall_resp.await.unwrap();
+        drop(tx_stall);
+        assert_eq!(resp.status(), reqwest::StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(engine.in_flight_blob_uploads(), 0);
+        let shard_d = root.path().join(BLOBS_DIR).join("dd");
+        if shard_d.is_dir() {
+            let temps: Vec<_> = std::fs::read_dir(&shard_d)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+                .collect();
+            assert!(
+                temps.is_empty(),
+                "timed-out upload must unlink .tmp-* files: {temps:?}"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn put_blob_enforces_incremental_max_bytes_and_unlinks_temp() {
+        use sha2::{Digest, Sha256};
+
+        let root = tempfile::TempDir::new().unwrap();
+        let cfg = AgentConfig {
+            root: root.path().to_path_buf(),
+            append_token: "append-tok".into(),
+            admin_token: "admin-tok".into(),
+            max_bytes: 128,
+            max_snapshots: 10,
+            keep_n: None,
+            qualification: None,
+        };
+        let app = router(cfg).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let payload = vec![0x5Au8; 512];
+        let hash = hex::encode(Sha256::digest(&payload));
+        let resp = reqwest::Client::new()
+            .put(format!("http://{addr}/v1/blobs/{hash}"))
+            .bearer_auth("append-tok")
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::INSUFFICIENT_STORAGE);
+        let shard = root.path().join(BLOBS_DIR).join(&hash[..2]);
+        if shard.is_dir() {
+            let leftovers: Vec<_> = std::fs::read_dir(&shard).unwrap().flatten().collect();
+            assert!(
+                leftovers.is_empty(),
+                "oversize upload must leave no .tmp-* or blob files: {leftovers:?}"
+            );
+        }
+        server.abort();
     }
 }

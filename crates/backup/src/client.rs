@@ -18,6 +18,13 @@ use crate::remote_retention::{
 };
 use crate::snapshot::{self, MANIFEST_FILE, PAYLOAD_DIR, RECEIPT_FILE, SnapshotReceipt};
 
+/// Upper bound on JSON responses read by the client (capabilities,
+/// snapshot listings, retention acks/challenges/candidates) so a hostile
+/// or broken server cannot OOM the client.
+const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on HTTP error response text included in diagnostics.
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+
 /// What a CAS push actually transferred, for job events and the
 /// incremental-backup acceptance tests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,6 +59,8 @@ impl BackupClient {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             .read_timeout(std::time::Duration::from_secs(120))
+            // Credentials never follow redirects.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client builds");
         Self {
@@ -109,7 +118,7 @@ impl BackupClient {
         let host = parsed
             .host_str()
             .ok_or_else(|| crate::BackupError::Setup("base URL has no host".into()))?;
-        if !matches!(host, "127.0.0.1" | "::1" | "localhost") {
+        if !is_loopback_host(&parsed) {
             return Err(crate::BackupError::Setup(format!(
                 "loopback-test policy refuses non-loopback host {host:?}"
             )));
@@ -119,7 +128,7 @@ impl BackupClient {
             .read_timeout(std::time::Duration::from_secs(120))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("reqwest client builds");
+            .map_err(|e| crate::BackupError::Setup(format!("http client build failed: {e}")))?;
         Ok(Self {
             base_url: base,
             token: append_token.into(),
@@ -168,7 +177,9 @@ impl BackupClient {
         // app/agent context; a confined run reaching it fails closed
         // rather than widening the sandbox or silently trusting a
         // bundled root set.
-        let http = builder.build().expect("reqwest client builds");
+        let http = builder
+            .build()
+            .map_err(|e| crate::BackupError::Setup(format!("http client build failed: {e}")))?;
         Ok(Self {
             base_url: base,
             token: append_token.into(),
@@ -220,13 +231,14 @@ impl BackupClient {
             .send()
             .await?;
         if !resp.status().is_success() {
+            let status = resp.status();
             return Err(crate::BackupError::Verification(format!(
                 "capabilities failed: HTTP {} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
+                status,
+                read_bounded_error_text(resp).await
             )));
         }
-        Ok(resp.json().await?)
+        read_bounded_json(resp, "capabilities").await
     }
 
     /// Qualified-protocol push (Stage05 B2a): discover capabilities
@@ -278,7 +290,11 @@ impl BackupClient {
         let (receipt, stats, qualified) = self
             .push_snapshot_impl(snapshot_dir, recordings_dir, wrapping_key, Some(expect))
             .await?;
-        let qualified = qualified.expect("a context-carrying commit returns the qualified receipt");
+        let qualified = qualified.ok_or_else(|| {
+            crate::BackupError::Verification(
+                "qualified commit response missing qualified receipt".into(),
+            )
+        })?;
         Ok((receipt, stats, qualified))
     }
 
@@ -342,17 +358,15 @@ impl BackupClient {
             .send()
             .await?;
         if !resp.status().is_success() {
+            let status = resp.status();
             return Err(crate::BackupError::Verification(format!(
                 "commit failed: HTTP {} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
+                status,
+                read_bounded_error_text(resp).await
             )));
         }
         let qualified = if qualification.is_some() {
-            let q: QualifiedCommitReceipt = resp
-                .json()
-                .await
-                .map_err(|e| crate::BackupError::Verification(format!("commit ack parse: {e}")))?;
+            let q: QualifiedCommitReceipt = read_bounded_json(resp, "commit ack").await?;
             Some(q)
         } else {
             None
@@ -468,7 +482,7 @@ impl BackupClient {
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_bounded_error_text(resp).await;
             // Exact-retry after a commit whose durable-state write failed
             // (or any re-push of an already-committed id): the target
             // refuses the upload as append-only, and the commit below
@@ -516,10 +530,11 @@ impl BackupClient {
             .send()
             .await?;
         if !resp.status().is_success() {
+            let status = resp.status();
             return Err(crate::BackupError::Verification(format!(
                 "blob upload failed: HTTP {} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
+                status,
+                read_bounded_error_text(resp).await
             )));
         }
         Ok(())
@@ -539,7 +554,7 @@ impl BackupClient {
                 resp.status()
             )));
         }
-        Ok(resp.json().await?)
+        read_bounded_json(resp, "list snapshots").await
     }
 
     /// Pull a snapshot (or the latest, when `id` is `None`) into
@@ -645,14 +660,23 @@ impl BackupClient {
             )));
         }
         let mut file = tokio::fs::File::create(dest).await?;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                crate::BackupError::Verification(format!("blob download aborted: {e}"))
-            })?;
-            file.write_all(&chunk).await?;
+        let write_res: BackupResult<()> = async {
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| {
+                    crate::BackupError::Verification(format!("blob download aborted: {e}"))
+                })?;
+                file.write_all(&chunk).await?;
+            }
+            file.sync_all().await?;
+            Ok(())
         }
-        file.sync_all().await?;
+        .await;
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -796,26 +820,36 @@ impl BackupClient {
         }
         use tokio::io::AsyncWriteExt;
         let mut file = tokio::fs::File::create(dest).await?;
-        let mut written: u64 = 0;
-        let mut stream = resp.bytes_stream();
-        use futures_util::StreamExt;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                crate::BackupError::Verification(format!("verifier blob transfer aborted: {e}"))
-            })?;
-            written = written
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| crate::BackupError::Verification("blob size overflow".into()))?;
-            if written > max_bytes {
-                let _ = tokio::fs::remove_file(dest).await;
-                return Err(crate::BackupError::Verification(
-                    "blob exceeded the transfer cap mid-stream — refusing".into(),
-                ));
+        let write_res: BackupResult<u64> = async {
+            let mut written: u64 = 0;
+            let mut stream = resp.bytes_stream();
+            use futures_util::StreamExt;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| {
+                    crate::BackupError::Verification(format!("verifier blob transfer aborted: {e}"))
+                })?;
+                written = written
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| crate::BackupError::Verification("blob size overflow".into()))?;
+                if written > max_bytes {
+                    return Err(crate::BackupError::Verification(
+                        "blob exceeded the transfer cap mid-stream — refusing".into(),
+                    ));
+                }
+                file.write_all(&chunk).await?;
             }
-            file.write_all(&chunk).await?;
+            file.sync_all().await?;
+            Ok(written)
         }
-        file.sync_all().await?;
-        Ok(written)
+        .await;
+        drop(file);
+        match write_res {
+            Ok(written) => Ok(written),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(dest).await;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -905,8 +939,7 @@ impl RemoteRetentionClient {
                 let host = parsed
                     .host_str()
                     .ok_or_else(|| crate::BackupError::Setup("base URL has no host".into()))?;
-                let loopback = matches!(host, "127.0.0.1" | "::1" | "localhost");
-                if !loopback {
+                if !is_loopback_host(&parsed) {
                     return Err(crate::BackupError::Setup(format!(
                         "loopback-test policy refuses non-loopback host {host:?}"
                     )));
@@ -928,7 +961,9 @@ impl RemoteRetentionClient {
         if let Some(cert) = extra_root {
             builder = builder.tls_certs_only([cert]);
         }
-        let http = builder.build().expect("reqwest client builds");
+        let http = builder
+            .build()
+            .map_err(|e| crate::BackupError::Setup(format!("http client build failed: {e}")))?;
         Ok(Self {
             base_url: base,
             token: token.into(),
@@ -944,13 +979,14 @@ impl RemoteRetentionClient {
             .send()
             .await?;
         if !resp.status().is_success() {
+            let status = resp.status();
             return Err(crate::BackupError::Verification(format!(
                 "GET {path} failed: HTTP {} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
+                status,
+                read_bounded_error_text(resp).await
             )));
         }
-        Ok(resp.json().await?)
+        read_bounded_json(resp, path).await
     }
 
     async fn post_json<T: serde::de::DeserializeOwned>(
@@ -966,13 +1002,14 @@ impl RemoteRetentionClient {
             .send()
             .await?;
         if !resp.status().is_success() {
+            let status = resp.status();
             return Err(crate::BackupError::Verification(format!(
                 "POST {path} failed: HTTP {} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
+                status,
+                read_bounded_error_text(resp).await
             )));
         }
-        Ok(resp.json().await?)
+        read_bounded_json(resp, path).await
     }
 
     pub async fn capabilities(&self) -> BackupResult<CapabilitiesResponse> {
@@ -1025,6 +1062,7 @@ impl RemoteRetentionClient {
     }
 
     pub async fn cancel_challenge(&self, challenge_id: &str) -> BackupResult<()> {
+        validate_challenge_id(challenge_id)?;
         let resp = self
             .http
             .post(format!(
@@ -1035,13 +1073,108 @@ impl RemoteRetentionClient {
             .send()
             .await?;
         if !resp.status().is_success() {
+            let status = resp.status();
             return Err(crate::BackupError::Verification(format!(
                 "cancel failed: HTTP {} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
+                status,
+                read_bounded_error_text(resp).await
             )));
         }
         Ok(())
+    }
+}
+
+/// True when `parsed` targets a loopback host (`localhost`, `127.0.0.0/8`,
+/// or IPv6 `::1`). Uses `parsed.host()` / bracket-unwrapped `host_str()`
+/// so IPv6 loopback URLs such as `http://[::1]:port` work cleanly.
+fn is_loopback_host(parsed: &reqwest::Url) -> bool {
+    if parsed.host().is_none() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> BackupResult<Vec<u8>> {
+    use futures_util::StreamExt;
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(crate::BackupError::Verification(format!(
+            "{label} response declares {len} bytes — over the {max_bytes}-byte cap"
+        )));
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| {
+            crate::BackupError::Verification(format!("{label} response read aborted: {e}"))
+        })?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(crate::BackupError::Verification(format!(
+                "{label} response exceeded {max_bytes}-byte cap"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_error_text(resp: reqwest::Response) -> String {
+    use futures_util::StreamExt;
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    label: &str,
+) -> BackupResult<T> {
+    let bytes = read_bounded_bytes(resp, MAX_JSON_BODY_BYTES, label).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| crate::BackupError::Verification(format!("{label} json parse: {e}")))
+}
+
+/// Challenge IDs interpolated into `/v1/retention/challenges/{id}/cancel`
+/// must be plain ASCII `[A-Za-z0-9_-]` (no `/`, `..`, `?`, `#`, or `%`).
+fn validate_challenge_id(id: &str) -> BackupResult<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::BackupError::Format(
+            "challenge_id must be plain ASCII alphanumeric, '-' or '_'".into(),
+        ))
     }
 }
 
@@ -1132,5 +1265,114 @@ mod tests {
         assert!(validate_cas_hash("abc").is_err());
         assert!(validate_cas_hash(&format!("{good}!")).is_err());
         assert!(validate_cas_hash(&good[..63]).is_err());
+    }
+
+    #[test]
+    fn loopback_host_accepts_ipv6_and_rejects_remote() {
+        assert!(BackupClient::qualified_loopback_test("http://[::1]:8080", "tok").is_ok());
+        assert!(BackupClient::qualified_loopback_test("http://127.0.0.1:8080", "tok").is_ok());
+        assert!(BackupClient::qualified_loopback_test("http://localhost:8080", "tok").is_ok());
+        assert!(BackupClient::qualified_loopback_test("http://example.com:8080", "tok").is_err());
+        assert!(
+            RemoteRetentionClient::loopback_test("http://[::1]:8080", "tok", ClientRole::Append)
+                .is_ok()
+        );
+        assert!(
+            RemoteRetentionClient::loopback_test(
+                "http://192.168.1.5:8080",
+                "tok",
+                ClientRole::Append
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_challenge_rejects_traversal_and_metacharacters() {
+        let client =
+            RemoteRetentionClient::loopback_test("http://127.0.0.1:1", "tok", ClientRole::Verifier)
+                .unwrap();
+        for bad in ["", ".", "..", "../other", "a/b", "id?x=1", "id#frag", "a.b"] {
+            let err = client
+                .cancel_challenge(bad)
+                .await
+                .expect_err("must reject invalid challenge_id before network");
+            assert!(
+                matches!(err, crate::BackupError::Format(_)),
+                "expected Format error for {bad:?}, got {err:?}"
+            );
+        }
+        assert!(validate_challenge_id("0f0e0d0c-0b0a-4901-8201-030405060708").is_ok());
+        assert!(validate_challenge_id("chal_123-ABC").is_ok());
+    }
+
+    #[tokio::test]
+    async fn legacy_client_does_not_follow_redirects() {
+        use axum::routing::get;
+        let app = axum::Router::new()
+            .route(
+                "/v1/snapshots",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/redirected")],
+                    )
+                }),
+            )
+            .route(
+                "/redirected",
+                get(|| async { axum::Json(Vec::<SnapshotReceipt>::new()) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = BackupClient::new(format!("http://{addr}"), "append-token");
+        let res = client.list_snapshots().await;
+        assert!(
+            res.is_err(),
+            "BackupClient::new must not follow 302 redirects"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn get_blob_unlinks_partial_file_on_stream_abort() {
+        use axum::routing::get;
+        let app = axum::Router::new().route(
+            "/v1/blobs/{hash}",
+            get(|| async {
+                // Declare 1024 bytes but only send 10 bytes and close — hyper
+                // surfaces an unexpected EOF stream error to the client.
+                let body = axum::body::Body::from_stream(futures_util::stream::iter(vec![Ok::<
+                    _,
+                    std::io::Error,
+                >(
+                    axum::body::Bytes::from_static(b"0123456789"),
+                )]));
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_LENGTH, "1024")],
+                    body,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("partial.blob");
+        let client = BackupClient::new(format!("http://{addr}"), "append-token");
+        let hash = "a".repeat(64);
+        let err = client.get_blob(&hash, &dest).await;
+        assert!(err.is_err(), "truncated blob stream must fail");
+        assert!(
+            !dest.exists(),
+            "partial blob file must be unlinked on stream error"
+        );
+        server.abort();
     }
 }
