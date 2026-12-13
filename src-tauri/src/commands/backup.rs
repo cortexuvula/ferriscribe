@@ -154,27 +154,300 @@ pub struct BackupStatus {
     /// The secret itself is scrubbed from `get_settings` and never sent to the
     /// webview JS heap.
     pub has_append_token: bool,
+    /// Configured folder destination path (non-secret display metadata).
+    pub dest_path: Option<String>,
+    /// Short display label for the configured folder/volume (e.g. "ClinicUSB").
+    pub dest_display_name: Option<String>,
+    /// Configured backup server URL scrubbed of any userinfo/query/fragment.
+    pub target_url: Option<String>,
+    /// Installed macOS schedule hour (0..=23), parsed from the launchd plist.
+    pub schedule_hour: Option<u32>,
+    /// Installed macOS schedule minute (0..=59), parsed from the launchd plist.
+    pub schedule_minute: Option<u32>,
+    /// Structured machine failure code for plain-English UI remediation
+    /// ("destination_missing", "already_running", "disk_full",
+    /// "permission_denied", "auth_failed", "server_unreachable",
+    /// "qualification_mismatch", "key_missing", "io_error", "unknown").
+    pub failure_code: Option<String>,
+    /// Opaque keyed recovery-domain ID derived from the EXISTING wrapping key
+    /// via `medical_backup::retention::recovery_domain` (never mints a key;
+    /// never exposes key bytes).
+    pub recovery_domain: Option<String>,
 }
 
-/// Bounded, PHI/path-free rendering of an attempt failure for the UI:
-/// path-like tokens are redacted and the text truncated.
-pub(crate) fn sanitize_failure(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(256));
-    for (i, token) in raw.split_whitespace().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        let looks_like_path = token.contains('/')
-            || token.contains('\\')
-            || token.starts_with('~')
-            || token.starts_with("…");
-        out.push_str(if looks_like_path { "[path]" } else { token });
-        if out.len() > 220 {
-            out.push('…');
-            break;
+/// Scrub a configured target URL for non-secret UI display (strip any
+/// embedded userinfo, query string, or fragment).
+pub(crate) fn scrub_url_for_display(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return Some(parsed.as_str().trim_end_matches('/').to_string());
+    }
+    // Fallback for malformed URLs: drop any userinfo and query/fragment.
+    let without_qf = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if let Some((scheme, rest)) = without_qf.split_once("://") {
+        let host_part = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
+        return Some(format!("{scheme}://{host_part}"));
+    }
+    None
+}
+
+/// Derive a short human display name for a backup folder path (leaf directory
+/// or volume name, falling back to the raw path only if leaf is absent).
+fn folder_display_name(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path.trim());
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Classify a backup failure string into a bounded machine code so the UI
+/// renders calm, static plain-English templates with 1-click actions.
+pub(crate) fn classify_failure_code(
+    raw: Option<&str>,
+    destination_missing: bool,
+) -> Option<String> {
+    if destination_missing {
+        return Some("destination_missing".into());
+    }
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let code = if lower.contains("destination not available")
+        || lower.contains("destination missing")
+        || lower.contains("no such file or directory")
+        || lower.contains("folder not found")
+        || lower.contains("volume") && lower.contains("not found")
+    {
+        "destination_missing"
+    } else if lower.contains("concurrent run")
+        || lower.contains("already running")
+        || lower.contains("skipped:")
+    {
+        "already_running"
+    } else if lower.contains("no space left")
+        || lower.contains("disk full")
+        || lower.contains("not enough space")
+        || lower.contains("enospc")
+    {
+        "disk_full"
+    } else if lower.contains("permission denied")
+        || lower.contains("read-only file system")
+        || lower.contains("access is denied")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+    {
+        "permission_denied"
+    } else if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("invalid token")
+        || lower.contains("append token")
+    {
+        "auth_failed"
+    } else if lower.contains("qualification")
+        || lower.contains("trust export")
+        || lower.contains("recovery domain")
+        || lower.contains("recovery_domain")
+        || lower.contains("target_id")
+    {
+        "qualification_mismatch"
+    } else if lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("dns")
+        || lower.contains("unreachable")
+        || lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("reqwest")
+        || lower.contains("failed to connect")
+        || lower.contains("network")
+    {
+        "server_unreachable"
+    } else if lower.contains("no backup recovery key")
+        || lower.contains("missing key")
+        || lower.contains("no database key")
+        || lower.contains("keychain")
+    {
+        "key_missing"
+    } else if lower.contains("i/o") || lower.contains("input/output") {
+        "io_error"
+    } else {
+        "unknown"
+    };
+    Some(code.into())
+}
+
+fn is_allowlisted_slash_word(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/');
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "i/o" | "and/or" | "read/write"
+    )
+}
+
+fn looks_like_url_token(token: &str) -> bool {
+    let stripped =
+        token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.'));
+    let lower = stripped.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("smb://")
+        || lower.starts_with("afp://")
+}
+
+fn looks_like_path_start(token: &str) -> bool {
+    let stripped = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+    if stripped.is_empty() || is_allowlisted_slash_word(stripped) {
+        return false;
+    }
+    let bytes = stripped.as_bytes();
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    stripped.starts_with('/')
+        || stripped.starts_with("~/")
+        || stripped == "~"
+        || stripped.starts_with("./")
+        || stripped.starts_with("../")
+        || stripped.starts_with("\\\\")
+        || stripped.starts_with('…')
+        || is_win_drive
+}
+
+fn looks_like_path_token(token: &str) -> bool {
+    if is_allowlisted_slash_word(token) {
+        return false;
+    }
+    looks_like_path_start(token) || token.contains('/') || token.contains('\\')
+}
+
+/// Redact quoted path/credential spans (`"..."` / `'...'`) BEFORE whitespace
+/// tokenization so paths containing spaces (e.g. `"/Users/Dr Jane Doe/Patients"`)
+/// never leak middle words.
+fn redact_quoted_spans(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' {
+            let quote = c;
+            let mut inner = String::new();
+            let mut closed = false;
+            for next in chars.by_ref() {
+                if next == quote {
+                    closed = true;
+                    break;
+                }
+                inner.push(next);
+            }
+            if !closed {
+                // Unclosed quote: inspect remainder conservatively.
+                if inner.contains('/')
+                    || inner.contains('\\')
+                    || inner.contains("://")
+                    || inner.starts_with('~')
+                {
+                    out.push_str("[path]");
+                } else {
+                    out.push(quote);
+                    out.push_str(&inner);
+                }
+                continue;
+            }
+            let lower = inner.to_ascii_lowercase();
+            let has_url = lower.contains("http://")
+                || lower.contains("https://")
+                || lower.contains("file://")
+                || lower.contains("smb://")
+                || lower.contains("afp://");
+            let has_path = inner.contains('/')
+                || inner.contains('\\')
+                || inner.starts_with('~')
+                || (inner.len() >= 3
+                    && inner.as_bytes()[0].is_ascii_alphabetic()
+                    && inner.as_bytes()[1] == b':');
+            if has_url {
+                out.push_str("[url]");
+            } else if has_path && !is_allowlisted_slash_word(&inner) {
+                out.push_str("[path]");
+            } else {
+                out.push(quote);
+                out.push_str(&inner);
+                out.push(quote);
+            }
+        } else {
+            out.push(c);
         }
     }
     out
+}
+
+/// Bounded, PHI/path-free rendering of an attempt failure for the UI:
+/// redacts quoted path/URL spans (including paths containing spaces),
+/// unquoted URLs with credentials, and filesystem paths while preserving
+/// benign slash words (`I/O`, `and/or`, `read/write`), then truncates cleanly
+/// on a Unicode char boundary.
+pub(crate) fn sanitize_failure(raw: &str) -> String {
+    let pre = redact_quoted_spans(raw);
+    let tokens: Vec<&str> = pre.split_whitespace().collect();
+    let mut out = String::with_capacity(pre.len().min(256));
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        let replacement = if looks_like_url_token(token) {
+            "[url]"
+        } else if looks_like_path_token(token) {
+            // If this token starts an unquoted path span and subsequent tokens
+            // continue the path (contain `/` or `\`), absorb the span into one
+            // `[path]` placeholder rather than leaking space-separated segments.
+            if looks_like_path_start(token) {
+                let mut end = i;
+                for (j, next) in tokens.iter().enumerate().skip(i + 1) {
+                    if looks_like_path_token(next) && !looks_like_path_start(next) {
+                        end = j;
+                    } else if next.ends_with(':') || next.starts_with('(') || next.ends_with(')') {
+                        break;
+                    } else if tokens.get(j + 1).is_some_and(|after| {
+                        looks_like_path_token(after) && !looks_like_path_start(after)
+                    }) {
+                        end = j;
+                    } else {
+                        break;
+                    }
+                }
+                i = end;
+            }
+            "[path]"
+        } else {
+            token
+        };
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(replacement);
+        i += 1;
+    }
+
+    const MAX_CHARS: usize = 220;
+    if out.chars().count() > MAX_CHARS {
+        let mut truncated: String = out.chars().take(MAX_CHARS).collect();
+        truncated.push('…');
+        truncated
+    } else {
+        out
+    }
 }
 
 /// Derive the live retention view for the CURRENT destination. Pure +
@@ -428,6 +701,12 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
     }
     .to_string();
     let dest_path = config.backup_dest_path.filter(|p| !p.is_empty());
+    let dest_path_for_dto = dest_path.clone();
+    let dest_display_name = dest_path.as_deref().and_then(folder_display_name);
+    let target_url_for_dto = config
+        .backup_target_url
+        .as_deref()
+        .and_then(scrub_url_for_display);
     let data_dir = state.data_dir.clone();
     let data_dir_for_blocking = data_dir.clone();
     // Everything below touches the keychain (which can prompt) and the
@@ -438,6 +717,7 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
         wrapping,
         wrapping_key_present,
         schedule_installed,
+        schedule_time,
         tool_copy_ok,
         destination_present,
         retention,
@@ -453,21 +733,22 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
                 || keychain::get_secret(keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT)
                     .map(|k| k.is_some())
                     .unwrap_or(false);
-            let schedule_installed =
-                cfg!(target_os = "macos") && schedule::plist_path().is_ok_and(|p| p.exists());
-            // Tool-copy freshness: size + mtime compare. This is a UI
-            // HINT — the authoritative copy/repair happens in
-            // ensure_binary_copy at install time, so an approximation is
-            // fine here and avoids hashing two binaries per refresh.
+            let plist_path = if cfg!(target_os = "macos") {
+                schedule::plist_path().ok().filter(|p| p.exists())
+            } else {
+                None
+            };
+            let schedule_installed = plist_path.is_some();
+            let schedule_time = plist_path
+                .as_deref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|xml| parse_plist_schedule_time(&xml));
+            // Tool-copy freshness: aligned with `schedule::copy_binary_if_changed`
+            // (executable bit + byte length + SHA-256 content hash, independent
+            // of mtime so identical-content copies never stay stuck outdated).
             let stable = data_dir.join("bin").join("ferriscribe-backup");
             let tool_copy_ok = match schedule::bundled_binary_path() {
-                Some(bundled) => {
-                    metadata_of(&stable)
-                        .zip(metadata_of(&bundled))
-                        .is_some_and(|(s, b)| {
-                            s.len() == b.len() && s.modified().ok() == b.modified().ok()
-                        })
-                }
+                Some(bundled) => schedule::binary_copy_matches(&bundled, &stable),
                 None => stable.is_file(),
             };
             let destination_present = dest_path
@@ -490,6 +771,7 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
                 wrapping,
                 wrapping_key_present,
                 schedule_installed,
+                schedule_time,
                 tool_copy_ok,
                 destination_present,
                 retention,
@@ -498,6 +780,13 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
     })
     .await
     .map_err(|e| AppError::Config(format!("status task: {e}")))?;
+
+    // Opaque keyed recovery-domain ID from the EXISTING wrapping key only
+    // (reuses `medical_backup::retention::recovery_domain`, never mints a key,
+    // never exposes key bytes).
+    let recovery_domain = wrapping
+        .as_ref()
+        .map(medical_backup::retention::recovery_domain);
 
     let (mut retention_qualified, mut verified_point, mut retention_reason) = retention;
     // Stage07 B2b2: for agent destinations the AUTHORITATIVE view is the
@@ -552,6 +841,11 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
             }
         }
     }
+    let destination_missing = run.as_ref().is_some_and(|r| r.destination_missing);
+    let failure_code = classify_failure_code(
+        run.as_ref().and_then(|r| r.failure.as_deref()),
+        destination_missing,
+    );
     Ok(BackupStatus {
         ever_ran: run.is_some(),
         stale: run.as_ref().is_none_or(|r| r.is_stale()),
@@ -566,7 +860,7 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
         schedule_supported: cfg!(target_os = "macos"),
         destination_kind,
         destination_present,
-        destination_missing: run.as_ref().is_some_and(|r| r.destination_missing),
+        destination_missing,
         coverage_qualification: run.as_ref().and_then(|r| r.coverage_qualification.clone()),
         // Stage04 B1b2: retention qualification reads the LIVE
         // authenticated anchor state for the current destination root —
@@ -584,6 +878,13 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
         remote_candidate_state,
         source_qualification_configured: config.backup_source_qualification.is_some(),
         has_append_token,
+        dest_path: dest_path_for_dto,
+        dest_display_name,
+        target_url: target_url_for_dto,
+        schedule_hour: schedule_time.map(|(h, _)| h),
+        schedule_minute: schedule_time.map(|(_, m)| m),
+        failure_code,
+        recovery_domain,
     })
 }
 
@@ -592,6 +893,9 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
 pub struct EscrowArtifacts {
     pub sheet_path: String,
     pub usb_path: String,
+    /// Opaque keyed recovery-domain ID (`medical_backup::retention::recovery_domain`)
+    /// so Clinic IT setup can generate a matching trust export right away.
+    pub recovery_domain: String,
 }
 
 /// Maximum size of a recovery escrow artifact (sheet or USB file) accepted by
@@ -627,6 +931,7 @@ pub async fn backup_escrow_init(out_dir: String) -> AppResult<EscrowArtifacts> {
         Ok(EscrowArtifacts {
             sheet_path: sheet.to_string_lossy().into_owned(),
             usb_path: usb.to_string_lossy().into_owned(),
+            recovery_domain: medical_backup::retention::recovery_domain(&wrapping),
         })
     })
     .await
@@ -683,10 +988,6 @@ fn expand_tilde(input: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(input)
-}
-
-fn metadata_of(path: &std::path::Path) -> Option<std::fs::Metadata> {
-    std::fs::metadata(path).ok()
 }
 
 /// The persisted, effective backup destination.
@@ -1435,45 +1736,346 @@ pub async fn backup_run_now(
     })
 }
 
+/// Re-stage the bundled `ferriscribe-backup` sidecar binary into the stable
+/// `data_dir/bin/` path and refresh any installed macOS launchd plist so
+/// scheduled backups run the latest tool copy.
+#[tauri::command]
+pub async fn backup_refresh_tool_copy(state: tauri::State<'_, AppState>) -> AppResult<String> {
+    if !cfg!(target_os = "macos") {
+        return Err(AppError::Config(
+            "Scheduled backup tool updates are only needed on macOS".into(),
+        ));
+    }
+    let config = load_config(&state).await?;
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || -> AppResult<String> {
+        schedule::ensure_binary_copy(&data_dir.join("bin")).map_err(backup_err)?;
+        let mut cfg = config;
+        if let Ok(dest) = merge_destination(&mut cfg, None, None, None) {
+            let _ = sync_installed_plist_if_present(&data_dir, &cfg, &dest)?;
+        }
+        Ok("Backup tool updated to the latest version".into())
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("tool refresh task: {e}")))?
+}
+
 /// Wizard-time destination probe: does the folder exist, can we write
-/// to it, and how much space is free. PHI-free by construction.
+/// to it, how much space is free, and does it pose internal-drive or
+/// self-referential app-data risks. PHI-free by construction.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DestinationProbe {
     pub writable: bool,
     pub free_bytes: Option<u64>,
     pub problem: Option<String>,
+    pub is_inside_app_data: bool,
+    pub is_removable_volume: Option<bool>,
+    pub estimated_backup_bytes: Option<u64>,
+}
+
+/// Canonicalize `path`, or when it doesn't yet exist, canonicalize its deepest
+/// existing ancestor and re-append the remaining normal components.
+fn canonicalize_or_deepest_ancestor(path: &std::path::Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(mut canon) = std::fs::canonicalize(&cur) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon);
+        }
+        let name = cur.file_name()?.to_os_string();
+        tail.push(name);
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+/// Find the deepest existing ancestor of `path` (canonicalized) for OS volume
+/// metadata queries.
+fn deepest_existing_canonical(path: &std::path::Path) -> Option<PathBuf> {
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&cur) {
+            return Some(canon);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+/// Best-effort heuristic for whether a path lives on an external/removable
+/// mount. Returns `None` when uncertain so UI can phrase guidance honestly.
+pub(crate) fn guess_removable_volume(path: &std::path::Path) -> Option<bool> {
+    let s = path.to_string_lossy();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(rest) = s.strip_prefix("/Volumes/") {
+            let vol = rest.split('/').next().unwrap_or("");
+            if !vol.is_empty() && !vol.eq_ignore_ascii_case("Macintosh HD") {
+                return Some(true);
+            }
+        }
+        if s.starts_with("/Users/") || s.starts_with("/var/") || s.starts_with("/tmp/") {
+            return Some(false);
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if s.starts_with("/media/") || s.starts_with("/run/media/") || s.starts_with("/mnt/") {
+            return Some(true);
+        }
+        if s.starts_with("/home/") || s.starts_with("/var/") || s.starts_with("/tmp/") {
+            return Some(false);
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(root) = windows_volume_root(&s) {
+            if root.starts_with("\\\\") {
+                return Some(true);
+            }
+            let sys_drive = std::env::var("SystemDrive")
+                .unwrap_or_else(|_| "C:".into())
+                .to_ascii_uppercase();
+            return Some(root != sys_drive);
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = s;
+        None
+    }
+}
+
+/// Extract a normalized Windows volume root (`"C:"` uppercase or
+/// `"\\\\server\\share"` lowercase) from a path string. Pure & testable on
+/// every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_volume_root(raw: &str) -> Option<String> {
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    if let Some(unc) = stripped
+        .strip_prefix(r"UNC\")
+        .or_else(|| stripped.strip_prefix(r"\\"))
+    {
+        let mut parts = unc.split(['\\', '/']).filter(|p| !p.is_empty());
+        let server = parts.next()?;
+        let share = parts.next()?;
+        return Some(format!(
+            "\\\\{}\\{}",
+            server.to_ascii_lowercase(),
+            share.to_ascii_lowercase()
+        ));
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()));
+    }
+    None
+}
+
+/// Bounded recursive file-size walk (PHI-free: sizes only, never logs paths).
+fn bounded_dir_bytes(root: &std::path::Path, max_entries: usize) -> u64 {
+    let mut total: u64 = 0;
+    let mut visited: usize = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > max_entries {
+                return total;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+fn estimate_backup_bytes(
+    data_dir: &std::path::Path,
+    recordings_dir: &std::path::Path,
+) -> Option<u64> {
+    let mut total: u64 = 0;
+    for name in ["medical.db", "medical.db-wal"] {
+        if let Ok(meta) = std::fs::metadata(data_dir.join(name)) {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    if recordings_dir.is_dir() {
+        total = total.saturating_add(bounded_dir_bytes(recordings_dir, 50_000));
+    }
+    Some(total)
+}
+
+pub(crate) fn probe_destination_inner(
+    dest_path: &str,
+    data_dir: &std::path::Path,
+    recordings_dir: &std::path::Path,
+) -> AppResult<DestinationProbe> {
+    let expanded = expand_tilde(dest_path);
+    let path = crate::commands::validate_user_path(&expanded.to_string_lossy())?;
+    let estimated_backup_bytes = estimate_backup_bytes(data_dir, recordings_dir);
+    if !path.is_dir() {
+        return Ok(DestinationProbe {
+            writable: false,
+            free_bytes: None,
+            problem: Some("folder not found — connect the drive and pick it again".into()),
+            is_inside_app_data: false,
+            is_removable_volume: guess_removable_volume(&path),
+            estimated_backup_bytes,
+        });
+    }
+    let canon_dest = canonicalize_or_deepest_ancestor(&path).unwrap_or_else(|| path.clone());
+    let overlaps_data = canonicalize_or_deepest_ancestor(data_dir)
+        .is_some_and(|d| canon_dest.starts_with(&d) || d.starts_with(&canon_dest));
+    let overlaps_rec = canonicalize_or_deepest_ancestor(recordings_dir)
+        .is_some_and(|r| canon_dest.starts_with(&r) || r.starts_with(&canon_dest));
+    let is_inside_app_data = overlaps_data || overlaps_rec;
+    let is_removable_volume = guess_removable_volume(&canon_dest);
+    let free_bytes = fs2::available_space(&canon_dest).ok();
+    if is_inside_app_data {
+        return Ok(DestinationProbe {
+            writable: false,
+            free_bytes,
+            problem: Some(
+                "This folder is inside FerriScribe's own data directory. Choose an external drive or a separate folder so backups don't copy themselves."
+                    .into(),
+            ),
+            is_inside_app_data: true,
+            is_removable_volume,
+            estimated_backup_bytes,
+        });
+    }
+    let writable =
+        crate::commands::validate_writable_directory(&canon_dest.to_string_lossy(), "backup")
+            .is_ok();
+    Ok(DestinationProbe {
+        writable,
+        free_bytes,
+        problem: if writable {
+            None
+        } else {
+            Some("FerriScribe can't write to this folder — check the drive's permissions".into())
+        },
+        is_inside_app_data: false,
+        is_removable_volume,
+        estimated_backup_bytes,
+    })
 }
 
 #[tauri::command]
-pub async fn backup_test_destination(dest_path: String) -> AppResult<DestinationProbe> {
-    tokio::task::spawn_blocking(move || -> AppResult<DestinationProbe> {
-        let expanded = expand_tilde(&dest_path);
-        let path = crate::commands::validate_user_path(&expanded.to_string_lossy())?;
-        if !path.is_dir() {
-            return Ok(DestinationProbe {
-                writable: false,
-                free_bytes: None,
-                problem: Some("folder not found — connect the drive and pick it again".into()),
-            });
-        }
-        let free_bytes = fs2::available_space(&path).ok();
-        let writable =
-            crate::commands::validate_writable_directory(&path.to_string_lossy(), "backup").is_ok();
-        Ok(DestinationProbe {
-            writable,
-            free_bytes,
-            problem: if writable {
-                None
-            } else {
-                Some(
-                    "FerriScribe can't write to this folder — check the drive's permissions".into(),
-                )
-            },
-        })
+pub async fn backup_test_destination(
+    state: tauri::State<'_, AppState>,
+    dest_path: String,
+) -> AppResult<DestinationProbe> {
+    let config = load_config(&state).await?;
+    let data_dir = state.data_dir.clone();
+    let recordings_dir = recordings_dir_for(&config, &data_dir);
+    tokio::task::spawn_blocking(move || {
+        probe_destination_inner(&dest_path, &data_dir, &recordings_dir)
     })
     .await
     .map_err(|e| AppError::Config(format!("probe task: {e}")))?
+}
+
+/// Result of comparing two folders to warn against storing the recovery key on
+/// the same drive/filesystem as the backups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SameVolumeCheck {
+    /// `Some(true)` if both paths reside on the same OS volume/filesystem,
+    /// `Some(false)` if they are on distinct volumes, or `None` when volume
+    /// identity could not be determined.
+    pub same_volume: Option<bool>,
+    /// True if one canonical path is identical to or nested inside the other.
+    pub overlaps_path: bool,
+}
+
+pub(crate) fn check_same_volume_inner(path_a: &str, path_b: &str) -> AppResult<SameVolumeCheck> {
+    let a_trimmed = path_a.trim();
+    let b_trimmed = path_b.trim();
+    if a_trimmed.is_empty() || b_trimmed.is_empty() {
+        return Ok(SameVolumeCheck {
+            same_volume: None,
+            overlaps_path: false,
+        });
+    }
+    let exp_a = expand_tilde(a_trimmed);
+    let exp_b = expand_tilde(b_trimmed);
+    let canon_a = canonicalize_or_deepest_ancestor(&exp_a);
+    let canon_b = canonicalize_or_deepest_ancestor(&exp_b);
+    let overlaps_path = match (&canon_a, &canon_b) {
+        (Some(a), Some(b)) => a.starts_with(b) || b.starts_with(a),
+        _ => false,
+    };
+
+    #[cfg(unix)]
+    let same_volume = {
+        use std::os::unix::fs::MetadataExt;
+        let meta_a = deepest_existing_canonical(&exp_a).and_then(|p| std::fs::metadata(p).ok());
+        let meta_b = deepest_existing_canonical(&exp_b).and_then(|p| std::fs::metadata(p).ok());
+        match (meta_a, meta_b) {
+            (Some(ma), Some(mb)) => Some(ma.dev() == mb.dev()),
+            _ => None,
+        }
+    };
+
+    #[cfg(windows)]
+    let same_volume = {
+        let ra = canon_a
+            .as_deref()
+            .and_then(|p| windows_volume_root(&p.to_string_lossy()))
+            .or_else(|| windows_volume_root(&exp_a.to_string_lossy()));
+        let rb = canon_b
+            .as_deref()
+            .and_then(|p| windows_volume_root(&p.to_string_lossy()))
+            .or_else(|| windows_volume_root(&exp_b.to_string_lossy()));
+        match (ra, rb) {
+            (Some(a), Some(b)) => Some(a == b),
+            _ => None,
+        }
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    let same_volume: Option<bool> = None;
+
+    Ok(SameVolumeCheck {
+        same_volume,
+        overlaps_path,
+    })
+}
+
+/// Compare two folder paths using canonical paths and OS volume/filesystem
+/// identity so Step 2 can warn when a clinician picks the same drive/volume
+/// for their recovery key and their backups.
+#[tauri::command]
+pub async fn backup_check_same_volume(
+    path_a: String,
+    path_b: String,
+) -> AppResult<SameVolumeCheck> {
+    tokio::task::spawn_blocking(move || check_same_volume_inner(&path_a, &path_b))
+        .await
+        .map_err(|e| AppError::Config(format!("volume check task: {e}")))?
 }
 
 /// Wizard-time agent probe (Stage07 B2b2). Two explicitly distinct
@@ -1675,7 +2277,28 @@ pub async fn backup_configure_agent(
     state: tauri::State<'_, AppState>,
     url: String,
     token: Option<String>,
-    qualification_json: String,
+    qualification_json: Option<String>,
+) -> AppResult<ConfigureAgentResultDto> {
+    configure_agent_with_plist(
+        &state.db,
+        Some(&state.data_dir),
+        &url,
+        token,
+        qualification_json,
+        None,
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn configure_agent_with_plist(
+    db: &std::sync::Arc<medical_db::Database>,
+    data_dir: Option<&std::path::Path>,
+    url: &str,
+    token: Option<String>,
+    qualification_json: Option<String>,
+    plist_override: Option<PathBuf>,
+    run_launchctl: bool,
 ) -> AppResult<ConfigureAgentResultDto> {
     let url = url.trim().trim_end_matches('/').to_string();
     if url.is_empty() {
@@ -1683,22 +2306,26 @@ pub async fn backup_configure_agent(
             "the target URL cannot be blank".into(),
         ));
     }
-    let raw = qualification_json.trim();
-    if raw.is_empty() {
-        return Err(AppError::InvalidInput(
-            "paste the admin trust export (nonsecret qualification JSON)".into(),
-        ));
-    }
-    let expect = source_remote::parse_qualification_json(raw)
-        .map_err(|e| AppError::InvalidInput(format!("trust export rejected: {e}")))?;
-    if !expect.matches_target_url(&url) {
-        return Err(AppError::InvalidInput(format!(
-            "the trust export is for target {} — it does not match {}",
-            expect.target_url, url
-        )));
-    }
-    let db = std::sync::Arc::clone(&state.db);
-    let data_dir = state.data_dir.clone();
+    let parsed_expect = match qualification_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let expect = source_remote::parse_qualification_json(raw)
+                .map_err(|e| AppError::InvalidInput(format!("trust export rejected: {e}")))?;
+            if !expect.matches_target_url(&url) {
+                return Err(AppError::InvalidInput(format!(
+                    "the trust export is for target {} — it does not match {}",
+                    expect.target_url, url
+                )));
+            }
+            Some(expect)
+        }
+        None => None,
+    };
+    let db = std::sync::Arc::clone(db);
+    let data_dir = data_dir.map(PathBuf::from);
     let token = token
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
@@ -1706,8 +2333,8 @@ pub async fn backup_configure_agent(
     tokio::task::spawn_blocking(move || -> AppResult<ConfigureAgentResultDto> {
         let _mutation = mutation;
         let conn = db.conn()?;
-        // URL-switch rule: a different target needs an explicit token —
-        // never a silently reused credential.
+        // URL-switch rule: a different target needs an explicit token AND
+        // matching trust export — never a silently reused credential.
         let mut config = SettingsRepo::load_config(&conn)?;
         config.migrate();
         let stored_url = config
@@ -1717,12 +2344,35 @@ pub async fn backup_configure_agent(
             .trim()
             .trim_end_matches('/')
             .to_string();
-        let same_target = stored_url.eq_ignore_ascii_case(&url);
+        let same_target = !stored_url.is_empty() && stored_url.eq_ignore_ascii_case(&url);
         if !same_target && token.is_none() {
             return Err(AppError::InvalidInput(
                 "switching the target URL requires entering the append token again".into(),
             ));
         }
+        let expect = match parsed_expect {
+            Some(e) => e,
+            None => {
+                // Allow rotating the append token for the SAME already-qualified
+                // target URL without forcing the clinician to re-paste the trust
+                // export JSON. Refuse on first setup or any URL change.
+                if !same_target {
+                    return Err(AppError::InvalidInput(
+                        "paste or load the admin trust export (nonsecret qualification JSON)"
+                            .into(),
+                    ));
+                }
+                match config.backup_source_qualification.clone() {
+                    Some(existing) if existing.matches_target_url(&url) => existing,
+                    _ => {
+                        return Err(AppError::InvalidInput(
+                            "paste or load the admin trust export (nonsecret qualification JSON)"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        };
         let merged = merge_destination(&mut config, Some(url.clone()), token, None)?;
         let EffectiveDestination::Agent { .. } = &merged else {
             return Err(AppError::InvalidInput(
@@ -1733,7 +2383,16 @@ pub async fn backup_configure_agent(
         // If a macOS launchd schedule is already installed, keep its URL +
         // append token in sync BEFORE committing DB so stale credentials never
         // linger in ~/Library/LaunchAgents; roll back the plist if DB commit fails.
-        let plist_rollback = sync_installed_plist_if_present(&data_dir, &config, &merged)?;
+        let plist_rollback = match (&data_dir, &plist_override) {
+            (Some(dd), Some(plist_path)) => {
+                sync_plist_at_path(plist_path, dd, &config, &merged, run_launchctl)?
+                    .map(|prev| (plist_path.clone(), prev))
+            }
+            (Some(dd), None) if run_launchctl => {
+                sync_installed_plist_if_present(dd, &config, &merged)?
+            }
+            _ => None,
+        };
         // ONE transaction: destination + expectations save or fail
         // together; a failed save leaves the old config intact.
         let commit_res: AppResult<()> = (|| {
@@ -1747,7 +2406,7 @@ pub async fn backup_configure_agent(
         })();
         if let Err(e) = commit_res {
             if let Some((plist_path, prev_bytes)) = plist_rollback {
-                restore_plist_at_path(&plist_path, Some(prev_bytes), true);
+                restore_plist_at_path(&plist_path, Some(prev_bytes), run_launchctl);
             }
             return Err(e);
         }
@@ -2118,6 +2777,13 @@ mod tests {
             remote_candidate_state: Some("awaitingVerification".into()),
             source_qualification_configured: true,
             has_append_token: true,
+            dest_path: None,
+            dest_display_name: None,
+            target_url: Some("https://t.example".into()),
+            schedule_hour: None,
+            schedule_minute: None,
+            failure_code: None,
+            recovery_domain: None,
         };
         let json = serde_json::to_value(&status).unwrap();
         let obj = json.as_object().unwrap();
@@ -2318,6 +2984,13 @@ mod tests {
             remote_candidate_state: view.candidate_state.map(str::to_string),
             source_qualification_configured: true,
             has_append_token: true,
+            dest_path: None,
+            dest_display_name: None,
+            target_url: Some("https://t.example".into()),
+            schedule_hour: None,
+            schedule_minute: None,
+            failure_code: None,
+            recovery_domain: None,
         };
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(
@@ -3806,5 +4479,285 @@ mod tests {
         let err = run_launchctl_load("/usr/bin/false", &path)
             .expect_err("non-zero launchctl exit must fail");
         assert!(err.to_string().contains("launchctl load failed"), "{err}");
+    }
+
+    #[test]
+    fn sanitize_failure_preserves_benign_slash_words_and_redacts_spaced_paths_urls_and_unicode() {
+        // Benign slash words stay readable.
+        let io = sanitize_failure("disk I/O error on read/write and/or flush");
+        assert!(io.contains("I/O"), "must keep I/O: {io}");
+        assert!(io.contains("read/write"), "must keep read/write: {io}");
+        assert!(io.contains("and/or"), "must keep and/or: {io}");
+
+        // Quoted path with spaces & synthetic patient-name sentinel: ENTIRE span redacted.
+        let quoted = sanitize_failure(
+            r#"failed to open "/Users/Dr Jane Doe/Patients/John Q Patient/file.wav": permission denied"#,
+        );
+        assert!(
+            !quoted.contains("Jane"),
+            "must redact quoted name: {quoted}"
+        );
+        assert!(
+            !quoted.contains("John"),
+            "must redact patient sentinel: {quoted}"
+        );
+        assert!(
+            !quoted.contains("Patient"),
+            "must redact middle token: {quoted}"
+        );
+        assert!(
+            quoted.contains("[path]"),
+            "must insert placeholder: {quoted}"
+        );
+        assert!(
+            quoted.contains("permission denied"),
+            "keep reason: {quoted}"
+        );
+
+        // Unquoted path with spaces.
+        let unquoted =
+            sanitize_failure("cannot write /Users/Dr Jane Doe/Backups/snap.bin (disk full)");
+        assert!(
+            !unquoted.contains("Jane"),
+            "must redact unquoted spaced path: {unquoted}"
+        );
+        assert!(unquoted.contains("[path]"), "{unquoted}");
+
+        // URL with embedded credentials.
+        let cred_url = sanitize_failure(
+            "upload failed to https://admin:SuperSecretToken123@backup.clinic.org/v1?tok=abc",
+        );
+        assert!(!cred_url.contains("SuperSecretToken123"), "{cred_url}");
+        assert!(!cred_url.contains("tok=abc"), "{cred_url}");
+        assert!(cred_url.contains("[url]"), "{cred_url}");
+
+        // Multibyte Unicode boundary truncation must never panic and stays <= 221 chars.
+        let unicode = "é".repeat(300);
+        let trunc = sanitize_failure(&unicode);
+        assert_eq!(trunc.chars().count(), 221);
+        assert!(trunc.ends_with('…'));
+    }
+
+    #[test]
+    fn scrub_url_and_failure_classifier_cover_expected_cases() {
+        assert_eq!(
+            scrub_url_for_display("https://user:pass@backup.example.org:8443/api/?q=1#frag")
+                .as_deref(),
+            Some("https://backup.example.org:8443/api")
+        );
+        assert_eq!(scrub_url_for_display("   "), None);
+
+        assert_eq!(
+            classify_failure_code(Some("anything"), true).as_deref(),
+            Some("destination_missing")
+        );
+        assert_eq!(
+            classify_failure_code(Some("No space left on device (ENOSPC)"), false).as_deref(),
+            Some("disk_full")
+        );
+        assert_eq!(
+            classify_failure_code(Some("401 Unauthorized: invalid token"), false).as_deref(),
+            Some("auth_failed")
+        );
+        assert_eq!(
+            classify_failure_code(Some("disk I/O failure"), false).as_deref(),
+            Some("io_error")
+        );
+        assert_eq!(
+            classify_failure_code(Some("skipped: concurrent run"), false).as_deref(),
+            Some("already_running")
+        );
+    }
+
+    #[test]
+    fn recovery_domain_matches_retention_hmac_and_never_exposes_key_bytes() {
+        let wrapping = [0xA7u8; 32];
+        let domain = medical_backup::retention::recovery_domain(&wrapping);
+        let raw_key_hex = hex::encode(wrapping);
+        assert_ne!(domain, raw_key_hex, "domain must not expose raw key bytes");
+        assert!(!domain.contains(&raw_key_hex[..16]));
+        // Must pass `validate_against_local` when embedded in a qualification struct.
+        let expect = medical_core::types::settings::BackupSourceQualification {
+            version: 1,
+            target_url: "https://backup.clinic.test".into(),
+            target_id: "target-1".into(),
+            recovery_domain: domain.clone(),
+            key_epoch: 1,
+            verifier_epoch: 1,
+            scope: "DEVICE".into(),
+            trust_root_pem: None,
+        };
+        source_remote::validate_against_local(&expect, "https://backup.clinic.test", &wrapping)
+            .expect("retention::recovery_domain must satisfy validate_against_local");
+    }
+
+    #[test]
+    fn check_same_volume_detects_siblings_aliases_and_windows_roots() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let a = dir.path().join("Desktop");
+        let b = dir.path().join("Backups");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        // Sibling directories on the same OS volume must be detected even without overlap.
+        let res = check_same_volume_inner(&a.to_string_lossy(), &b.to_string_lossy()).unwrap();
+        assert_eq!(res.same_volume, Some(true), "sibling dirs share volume");
+        assert!(!res.overlaps_path);
+
+        // Nested overlap is detected.
+        let child = b.join("sub");
+        let res_nested =
+            check_same_volume_inner(&b.to_string_lossy(), &child.to_string_lossy()).unwrap();
+        assert!(res_nested.overlaps_path);
+        assert_eq!(res_nested.same_volume, Some(true));
+
+        // Symlink alias resolves to the real target and detects overlap + same volume.
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias-to-backups");
+            std::os::unix::fs::symlink(&b, &alias).unwrap();
+            let res_alias =
+                check_same_volume_inner(&alias.to_string_lossy(), &b.to_string_lossy()).unwrap();
+            assert!(res_alias.overlaps_path);
+            assert_eq!(res_alias.same_volume, Some(true));
+        }
+
+        // Windows drive casing + UNC roots (platform-independent helper tests).
+        assert_eq!(
+            windows_volume_root(r"c:\Users\Doc\Desktop"),
+            windows_volume_root(r"C:\Backups")
+        );
+        assert_ne!(
+            windows_volume_root(r"C:\Users\Doc"),
+            windows_volume_root(r"E:\ClinicBackup")
+        );
+        assert_eq!(
+            windows_volume_root(r"\\ClinicNAS\Backups\a"),
+            windows_volume_root(r"\\clinicnas\backups\b")
+        );
+        assert_ne!(
+            windows_volume_root(r"\\ClinicNAS\Backups\a"),
+            windows_volume_root(r"\\ClinicNAS\OtherShare\a")
+        );
+    }
+
+    #[test]
+    fn probe_destination_blocks_inside_app_data_and_estimates_size() {
+        let base = dirs::home_dir().unwrap_or_else(|| std::env::current_dir().unwrap());
+        let root = tempfile::Builder::new()
+            .prefix(".ferriscribe-probe-test-")
+            .tempdir_in(&base)
+            .unwrap();
+        let data_dir = root.path().join("app-data");
+        let rec_dir = data_dir.join("recordings");
+        let inside = data_dir.join("backups-here");
+        let outside = root.path().join("external-dest");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(data_dir.join("medical.db"), vec![0u8; 4096]).unwrap();
+        std::fs::write(rec_dir.join("take.wav.enc"), vec![0u8; 2048]).unwrap();
+
+        let blocked =
+            probe_destination_inner(&inside.to_string_lossy(), &data_dir, &rec_dir).unwrap();
+        assert!(blocked.is_inside_app_data);
+        assert!(!blocked.writable);
+        assert!(
+            blocked
+                .problem
+                .as_deref()
+                .unwrap_or("")
+                .contains("FerriScribe's own data")
+        );
+        assert_eq!(blocked.estimated_backup_bytes, Some(6144));
+
+        let ok = probe_destination_inner(&outside.to_string_lossy(), &data_dir, &rec_dir).unwrap();
+        assert!(!ok.is_inside_app_data);
+        assert!(ok.writable);
+        assert_eq!(ok.estimated_backup_bytes, Some(6144));
+    }
+
+    #[tokio::test]
+    async fn configure_agent_allows_same_url_token_rotation_without_repasting_trust_json() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = std::sync::Arc::new(
+            medical_db::Database::open(&dir.path().join("medical.db"), None).unwrap(),
+        );
+        let wrapping = [0x33u8; 32];
+        let domain = medical_backup::retention::recovery_domain(&wrapping);
+        let target_id = uuid::Uuid::new_v4().to_string();
+        let trust_json = serde_json::json!({
+            "version": 1,
+            "target_url": "https://backup.clinic.test:8443",
+            "target_id": target_id,
+            "recovery_domain": domain,
+            "key_epoch": 1,
+            "verifier_epoch": 1,
+            "scope": "DEVICE"
+        })
+        .to_string();
+
+        // First setup requires trust JSON.
+        let err = configure_agent_with_plist(
+            &db,
+            Some(dir.path()),
+            "https://backup.clinic.test:8443",
+            Some("tok-v1".into()),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect_err("first setup without trust export must fail");
+        assert!(err.to_string().contains("trust export"));
+
+        // Initial valid save stores URL, token, and trust expectations.
+        let saved = configure_agent_with_plist(
+            &db,
+            Some(dir.path()),
+            "https://backup.clinic.test:8443",
+            Some("tok-v1".into()),
+            Some(trust_json),
+            None,
+            false,
+        )
+        .await
+        .expect("initial save succeeds");
+        assert_eq!(saved.target_id, target_id);
+
+        // Same-URL token rotation succeeds with qualification_json = None.
+        let rotated = configure_agent_with_plist(
+            &db,
+            Some(dir.path()),
+            "https://backup.clinic.test:8443",
+            Some("tok-v2".into()),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("same-URL token rotation without trust JSON succeeds");
+        assert_eq!(rotated.target_id, target_id);
+
+        let conn = db.conn().unwrap();
+        let cfg = SettingsRepo::load_config(&conn).unwrap();
+        assert_eq!(
+            cfg.backup_append_token.as_ref().map(|t| t.0.as_str()),
+            Some("tok-v2")
+        );
+
+        // Switching to a different URL without trust JSON is STILL refused.
+        let switch_err = configure_agent_with_plist(
+            &db,
+            Some(dir.path()),
+            "https://other.clinic.test:8443",
+            Some("tok-v3".into()),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect_err("URL switch without trust JSON must fail");
+        assert!(switch_err.to_string().contains("trust export"));
     }
 }

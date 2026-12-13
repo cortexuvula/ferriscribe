@@ -30,7 +30,8 @@
   import { latestTokensPerSecond } from '../utils/generationStats';
   import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
   import { useOcr } from '../composables/useOcr.svelte';
-  import { getBackupStatus, isProtected } from '../api/backup';
+  import { getBackupStatus } from '../api/backup';
+  import { shouldShowSetupNudge, snoozeBackupNudge } from '../utils/backupNudge';
   import { settingsNav } from '../stores/settingsNav.svelte';
   import { anyOverlayOpen } from '../stores/overlay';
   import { sanitizedErr } from '../utils/sanitizedErr';
@@ -136,16 +137,16 @@
   onMount(() => {
     contextTemplates.load();
     window.addEventListener('keydown', handleGlobalKeydown);
-    // Best-effort off-machine-backup nudge for EXISTING users (the
-    // onboarding wizard only reaches new installs). Hidden on any status
-    // error — never nag based on a failed fetch.
-    if (!localStorage.getItem('ferriscribe-backup-nudge-dismissed')) {
-      getBackupStatus()
-        .then((s) => {
-          if (backupNudgeAlive && !isProtected(s)) backupNudgeVisible = true;
-        })
-        .catch(() => {});
-    }
+    // Best-effort setup reminder for users who have NOT configured off-device
+    // backups yet. Uses time/note-count snooze (never permanent silence) and
+    // stays cleanly separate from configured-backup health alerts.
+    getBackupStatus()
+      .then((s) => {
+        if (backupNudgeAlive && shouldShowSetupNudge(s, recordings.list.length)) {
+          backupNudgeVisible = true;
+        }
+      })
+      .catch(() => {});
   });
 
   onDestroy(() => {
@@ -160,13 +161,11 @@
   // Guards the async status fetch against component teardown.
   let backupNudgeAlive = true;
 
-  /** ✕ — permanent dismissal. The "Set up backup" action does NOT use
-   *  this: navigating to the pane isn't completing setup, and a sticky
-   *  dismissal there would kill the only existing-user reminder while
-   *  backup is still unconfigured. */
+  /** ✕ — snooze the setup reminder for 14 days (never permanently hides
+   *  configured-backup health alerts). */
   function dismissBackupNudge() {
     backupNudgeVisible = false;
-    localStorage.setItem('ferriscribe-backup-nudge-dismissed', '1');
+    snoozeBackupNudge('banner', recordings.list.length);
   }
 
   /** "Set up backup" — hide for this session only; the banner returns on

@@ -71,7 +71,7 @@ mod vocab_remote;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use state::{AppState, InitError, RecoveryState};
+use state::{AppState, InitError, RecoveryKind, RecoveryState};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -264,7 +264,7 @@ pub fn run() {
                 data_dir = %data_dir.display(),
                 "another FerriScribe process owns the data directory; skipping initialization"
             );
-            Err(InitError::EncryptionUnavailable {
+            Err(InitError::AlreadyHeld {
                 reason: "another FerriScribe process (or an exclusive maintenance operation) \
                          already owns this FerriScribe data directory. If FerriScribe is \
                          already running, this window will hand over to it; otherwise wait \
@@ -294,7 +294,7 @@ pub fn run() {
         }
         Err(InitError::DatabaseRecoveryNeeded { reason }) => {
             tracing::warn!(%reason, "Database recovery needed");
-            recovery_state.set(reason);
+            recovery_state.set_with_kind(RecoveryKind::MissingKey, reason);
             // Do not register AppState; do not start the background subsystems.
         }
         Err(InitError::EncryptionUnavailable { reason }) => {
@@ -303,7 +303,11 @@ pub fn run() {
             // clinician sees a clear message and can act (grant keychain
             // access, free disk space, contact support).
             tracing::error!(%reason, "Database encryption unavailable");
-            recovery_state.set(reason);
+            recovery_state.set_with_kind(RecoveryKind::EncryptionUnavailable, reason);
+        }
+        Err(InitError::AlreadyHeld { reason }) => {
+            tracing::warn!(%reason, "Data directory already held by another process");
+            recovery_state.set_with_kind(RecoveryKind::AlreadyHeld, reason);
         }
         Err(InitError::Other(e)) => {
             // Fatal but not panic-worthy: surface a dialog so the user sees what
@@ -743,6 +747,8 @@ pub fn run() {
             commands::backup::backup_test_agent,
             commands::backup::backup_configure_agent,
             commands::backup::backup_configure_folder,
+            commands::backup::backup_refresh_tool_copy,
+            commands::backup::backup_check_same_volume,
             commands::providers::reinit_providers,
             commands::providers::test_lmstudio_connection,
             commands::providers::test_stt_remote_connection,
@@ -820,7 +826,10 @@ pub fn run() {
             commands::context_templates::import_context_templates_json,
             commands::context_templates::export_context_templates_json,
             commands::recovery::get_database_recovery_state,
+            commands::recovery::get_database_recovery_info,
             commands::recovery::get_fatal_error,
+            commands::recovery::restart_app_from_recovery,
+            commands::recovery::quit_app_from_recovery,
             commands::recovery::recover_database_from_path,
             commands::recovery::recover_database_wipe,
             commands::recovery::database_encryption_status,

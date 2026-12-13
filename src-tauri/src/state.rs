@@ -42,15 +42,16 @@ pub const WHISPER_IDLE_AFTER: std::time::Duration = std::time::Duration::from_se
 /// special boot conditions to the caller.
 #[derive(Debug)]
 pub enum InitError {
-    /// Encrypted DB exists but the keychain entry is missing or inaccessible.
-    /// The caller should emit a `database-recovery-needed` event and skip the
-    /// rest of normal app initialization.
+    /// Encrypted DB exists and no keychain key was found (and no pending
+    /// transition could recover it).
     DatabaseRecoveryNeeded { reason: String },
-    /// Encryption is unavailable (keychain failure, migration failure) but a
-    /// database with patient data exists. The app must NOT silently fall back
-    /// to plaintext — surface this so the clinician knows PHI is at risk and
-    /// can take action (e.g. grant keychain access, restore a backup).
+    /// Encryption is unavailable (keychain locked/denied/error, migration
+    /// failure, or ambiguous plaintext DB) while patient data exists or on
+    /// fresh install. The app must NOT silently fall back to plaintext.
     EncryptionUnavailable { reason: String },
+    /// Another FerriScribe instance or exclusive maintenance operation owns
+    /// the data directory.
+    AlreadyHeld { reason: String },
     /// Any other initialization error (treated as fatal).
     Other(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -66,6 +67,9 @@ impl std::fmt::Display for InitError {
                     f,
                     "database encryption is unavailable: {reason}. Patient data cannot be opened safely."
                 )
+            }
+            InitError::AlreadyHeld { reason } => {
+                write!(f, "data directory already in use: {reason}")
             }
             InitError::Other(e) => write!(f, "{e}"),
         }
@@ -98,27 +102,49 @@ impl From<medical_core::error::AppError> for InitError {
     }
 }
 
-/// Holds the recovery reason between boot and the frontend's mount.
+/// Typed startup recovery category surfaced to the frontend recovery dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryKind {
+    /// Encrypted DB exists, keychain entry is absent (and no pending transition recovered it).
+    MissingKey,
+    /// Keychain locked/denied/unavailable, migration failed, or ambiguous plaintext state.
+    EncryptionUnavailable,
+    /// Another FerriScribe process or maintenance operation holds the data-dir lease.
+    AlreadyHeld,
+}
+
+/// Typed recovery state payload returned by `get_database_recovery_info`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryInfo {
+    pub kind: RecoveryKind,
+    pub reason: String,
+}
+
+/// Holds the recovery reason and kind between boot and the frontend's mount.
 ///
 /// Always registered with `app.manage(...)` (regardless of which init branch
-/// fires) so the `get_database_recovery_state` command can query it without
-/// depending on `AppState`. `Some(reason)` means the frontend should render
-/// the recovery dialog; `None` means normal boot.
-///
-/// This replaces the racy 500ms-delay-and-emit pattern: the frontend invokes
-/// the query command on mount instead of subscribing to an event that may
-/// fire before the listener is registered.
+/// fires) so `get_database_recovery_state` / `get_database_recovery_info` can
+/// query it without depending on `AppState`.
 #[derive(Default)]
-pub struct RecoveryState(pub std::sync::Mutex<Option<String>>);
+pub struct RecoveryState(pub std::sync::Mutex<Option<RecoveryInfo>>);
 
 impl RecoveryState {
-    pub fn set(&self, reason: String) {
+    pub fn set_with_kind(&self, kind: RecoveryKind, reason: String) {
         if let Ok(mut guard) = self.0.lock() {
-            *guard = Some(reason);
+            *guard = Some(RecoveryInfo { kind, reason });
         }
     }
 
     pub fn get(&self) -> Option<String> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.reason.clone()))
+    }
+
+    pub fn get_info(&self) -> Option<RecoveryInfo> {
         self.0.lock().ok().and_then(|g| g.clone())
     }
 }
@@ -956,9 +982,12 @@ pub(crate) fn resolve_db_key(
             }
         }
 
-        // Encrypted DB exists, keychain access failed → recovery (user must intervene).
+        // Encrypted DB exists, keychain access failed (locked/denied/error) →
+        // EncryptionUnavailable (NOT MissingKey — the key may still be in the
+        // keychain once unlocked/permitted, so do not push the clinician toward
+        // wiping their database).
         (false, Err(e), true) => {
-            return Err(InitError::DatabaseRecoveryNeeded {
+            return Err(InitError::EncryptionUnavailable {
                 reason: format!("keychain access failed: {e}"),
             });
         }
@@ -1522,6 +1551,66 @@ mod tests {
             Err(InitError::DatabaseRecoveryNeeded { .. }) => {}
             other => panic!("missing key with encrypted DB must demand recovery, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn encrypted_store_keychain_access_error_reports_encryption_unavailable() {
+        let _guard = medical_security::keychain::serial_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("medical.db");
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            dir.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("acquire AppOwner in test");
+        let key = [0x42u8; 32];
+        let db = Database::open(&db_path, Some(key)).expect("create encrypted DB");
+        drop(db);
+
+        let resolved = resolve_db_key(
+            &db_path,
+            Err(medical_security::keychain::KeychainError::Access(
+                "keychain locked".into(),
+            )),
+            &lease,
+        );
+        match resolved {
+            Err(InitError::EncryptionUnavailable { reason }) => {
+                assert!(
+                    reason.contains("keychain access failed"),
+                    "reason should identify keychain access failure, got: {reason}"
+                );
+            }
+            other => panic!(
+                "keychain access error with encrypted DB must return EncryptionUnavailable, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn recovery_state_preserves_kind_and_legacy_reason() {
+        let st = RecoveryState::default();
+        assert!(st.get().is_none());
+        assert!(st.get_info().is_none());
+
+        st.set_with_kind(RecoveryKind::AlreadyHeld, "locked by primary".into());
+        assert_eq!(st.get().as_deref(), Some("locked by primary"));
+        assert_eq!(
+            st.get_info(),
+            Some(RecoveryInfo {
+                kind: RecoveryKind::AlreadyHeld,
+                reason: "locked by primary".into(),
+            })
+        );
+
+        st.set_with_kind(
+            RecoveryKind::EncryptionUnavailable,
+            "keychain denied".into(),
+        );
+        assert_eq!(
+            st.get_info().map(|i| i.kind),
+            Some(RecoveryKind::EncryptionUnavailable)
+        );
     }
 
     #[test]

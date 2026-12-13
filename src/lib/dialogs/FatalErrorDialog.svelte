@@ -1,10 +1,15 @@
 <script lang="ts">
+  import { invoke } from '@tauri-apps/api/core';
+  import { formatError } from '../types/errors';
+
   interface Props {
     message: string;
   }
   const { message }: Props = $props();
 
   let copied = $state(false);
+  let busy = $state(false);
+  let actionError = $state<string | null>(null);
 
   async function handleCopy() {
     try {
@@ -17,10 +22,28 @@
     }
   }
 
-  function handleQuit() {
-    // plugin-process is not currently bundled; closing the window is the
-    // simplest portable shutdown signal. The user can then restart FerriScribe.
-    window.close();
+  async function handleRestart() {
+    if (busy) return;
+    busy = true;
+    actionError = null;
+    try {
+      await invoke('restart_app_from_recovery');
+    } catch (e) {
+      actionError = formatError(e) || 'Could not restart automatically. Please quit and reopen FerriScribe.';
+      busy = false;
+    }
+  }
+
+  async function handleQuit() {
+    if (busy) return;
+    busy = true;
+    actionError = null;
+    try {
+      await invoke('quit_app_from_recovery');
+    } catch (e) {
+      actionError = formatError(e) || 'Could not quit automatically. Please close the window manually.';
+      busy = false;
+    }
   }
 </script>
 
@@ -48,8 +71,15 @@
       backup, then restart FerriScribe.
     </div>
 
+    {#if actionError}
+      <p class="action-error" role="alert">{actionError}</p>
+    {/if}
+
     <div class="actions">
-      <button class="btn-primary" onclick={handleQuit}>Quit</button>
+      <button class="btn-primary" onclick={() => void handleRestart()} disabled={busy}>
+        {busy ? 'Restarting…' : 'Restart'}
+      </button>
+      <button class="btn-secondary" onclick={() => void handleQuit()} disabled={busy}>Quit</button>
     </div>
   </div>
 </div>

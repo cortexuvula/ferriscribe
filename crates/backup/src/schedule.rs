@@ -372,14 +372,88 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Remove the plist and (best-effort) unload the agent. Idempotent.
+/// Check whether `stable` matches `bundled` using the exact same criteria as
+/// [`copy_binary_if_changed`]: regular file, executable bit present, matching
+/// byte length, and matching SHA-256 content hash (independent of mtime so
+/// identical-content copies never stay stuck as outdated after repair).
+pub fn binary_copy_matches(bundled: &Path, stable: &Path) -> bool {
+    let Ok(bundled_meta) = std::fs::metadata(bundled) else {
+        return false;
+    };
+    let Ok(stable_meta) = std::fs::metadata(stable) else {
+        return false;
+    };
+    if !bundled_meta.is_file() || !stable_meta.is_file() {
+        return false;
+    }
+    if !is_executable(stable) || bundled_meta.len() != stable_meta.len() {
+        return false;
+    }
+    match (file_hash(bundled), file_hash(stable)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Remove the plist and unload the launchd agent.
+///
+/// Idempotent when the plist file is already absent (`NotFound`). When a plist
+/// DOES exist, real `launchctl unload` failures (other than the agent already
+/// not being loaded) and plist removal errors are propagated instead of being
+/// silently swallowed, so callers never claim a schedule was removed while it
+/// remains active.
 pub fn uninstall() -> BackupResult<()> {
     let path = plist_path()?;
-    let _ = std::process::Command::new("launchctl")
+    uninstall_with(&path, run_launchctl_unload)
+}
+
+fn run_launchctl_unload(path: &Path) -> BackupResult<()> {
+    let output = std::process::Command::new("launchctl")
         .args(["unload", &path.to_string_lossy()])
-        .status();
-    let _ = std::fs::remove_file(&path);
-    Ok(())
+        .output()
+        .map_err(|e| {
+            crate::BackupError::Setup(format!("failed to invoke launchctl unload: {e}"))
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lower = stderr.to_ascii_lowercase();
+    // On macOS, unloading a plist that exists on disk but is already unloaded
+    // reports "Could not find specified service" or "No such process". Treat
+    // that benign already-unloaded state as ok so removing the plist finishes
+    // cleanly; propagate every other launchctl error.
+    if lower.contains("could not find specified service") || lower.contains("no such process") {
+        return Ok(());
+    }
+    Err(crate::BackupError::Setup(format!(
+        "launchctl unload failed with exit status {}: {}",
+        output.status,
+        stderr.trim()
+    )))
+}
+
+pub(crate) fn uninstall_with<F>(path: &Path, unload_fn: F) -> BackupResult<()>
+where
+    F: FnOnce(&Path) -> BackupResult<()>,
+{
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(crate::BackupError::Setup(format!(
+                "failed to inspect backup schedule plist: {e}"
+            )));
+        }
+    }
+    unload_fn(path)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(crate::BackupError::Setup(format!(
+            "failed to remove backup schedule plist: {e}"
+        ))),
+    }
 }
 
 fn xml_escape(s: impl AsRef<str>) -> String {
@@ -602,5 +676,77 @@ mod tests {
 
         copy_binary_if_changed(&bundled, dest_dir.path()).unwrap();
         assert!(is_executable(&dest), "exec bit must be restored");
+    }
+
+    #[test]
+    fn binary_copy_matches_ignores_mtime_and_checks_hash_and_exec() {
+        let src_dir = tempfile::TempDir::new().unwrap();
+        let bundled = src_dir.path().join("ferriscribe-backup");
+        std::fs::write(&bundled, b"same-tool-bytes").unwrap();
+
+        let dest_dir = tempfile::TempDir::new().unwrap();
+        let stable = copy_binary_if_changed(&bundled, dest_dir.path()).unwrap();
+        assert!(binary_copy_matches(&bundled, &stable));
+
+        // Identical content with different mtime (e.g. after copy/repair) still matches.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(&bundled, b"same-tool-bytes").unwrap();
+        assert!(
+            binary_copy_matches(&bundled, &stable),
+            "identical bytes with newer mtime must stay matched"
+        );
+
+        // Different bytes → mismatch; repair restores match.
+        std::fs::write(&bundled, b"newer-tool-bytes").unwrap();
+        assert!(!binary_copy_matches(&bundled, &stable));
+        copy_binary_if_changed(&bundled, dest_dir.path()).unwrap();
+        assert!(binary_copy_matches(&bundled, &stable));
+
+        // Missing exec bit → mismatch on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stable, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!binary_copy_matches(&bundled, &stable));
+            copy_binary_if_changed(&bundled, dest_dir.path()).unwrap();
+            assert!(binary_copy_matches(&bundled, &stable));
+        }
+    }
+
+    #[test]
+    fn uninstall_with_is_idempotent_when_absent_and_propagates_failures() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("missing.plist");
+        let mut unload_called = false;
+        uninstall_with(&missing, |_| {
+            unload_called = true;
+            Ok(())
+        })
+        .expect("absent plist is idempotent");
+        assert!(!unload_called, "unload must not run when plist is absent");
+
+        // Unload failure propagates and leaves the plist untouched.
+        let present = dir.path().join("present.plist");
+        std::fs::write(&present, b"<plist/>").unwrap();
+        let err = uninstall_with(&present, |_| {
+            Err(crate::BackupError::Setup("launchctl unload failed".into()))
+        })
+        .expect_err("unload failure must propagate");
+        assert!(err.to_string().contains("launchctl unload failed"));
+        assert!(present.exists(), "plist stays on disk when unload fails");
+
+        // Removal failure propagates (directory at plist path cannot be removed by remove_file).
+        let dir_as_plist = dir.path().join("dir.plist");
+        std::fs::create_dir(&dir_as_plist).unwrap();
+        let err = uninstall_with(&dir_as_plist, |_| Ok(()))
+            .expect_err("remove_file failure must propagate");
+        assert!(
+            err.to_string()
+                .contains("failed to remove backup schedule plist")
+        );
+
+        // Normal removal succeeds.
+        uninstall_with(&present, |_| Ok(())).expect("normal uninstall succeeds");
+        assert!(!present.exists());
     }
 }

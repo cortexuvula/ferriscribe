@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  classifyBackupHealth,
   configureBackupAgent,
   describeWhen,
   isFreshVerification,
@@ -66,6 +67,13 @@ function status(over: Partial<BackupStatus>): BackupStatus {
     remoteCandidateState: null,
     sourceQualificationConfigured: false,
     hasAppendToken: false,
+    destPath: '/Volumes/BK',
+    destDisplayName: 'BK',
+    targetUrl: null,
+    scheduleHour: 2,
+    scheduleMinute: 0,
+    failureCode: null,
+    recoveryDomain: null,
     ...over,
   };
 }
@@ -299,5 +307,123 @@ describe('parseTimeOfDay', () => {
     expect(parseTimeOfDay('03:60')).toBeNull();
     expect(parseTimeOfDay('around 3')).toBeNull();
     expect(parseTimeOfDay('')).toBeNull();
+  });
+});
+
+describe('classifyBackupHealth', () => {
+  const now = Date.parse('2026-12-13T12:00:00Z');
+
+  it('flags drive unplugged immediately before any failed attempt (destinationPresent=false, destinationMissing=false)', () => {
+    const h = classifyBackupHealth(
+      status({
+        destinationKind: 'folder',
+        destinationPresent: false,
+        destinationMissing: false,
+        destDisplayName: 'ClinicUSB',
+      }),
+      now,
+    );
+    expect(h.code).toBe('drive-unplugged');
+    expect(h.severity).toBe('warn');
+    expect(h.needsAttention).toBe(true);
+    expect(h.summary).toContain('ClinicUSB');
+  });
+
+  it('flags drive reconnected when destinationMissing is true and destinationPresent is true', () => {
+    const h = classifyBackupHealth(
+      status({
+        destinationKind: 'folder',
+        destinationPresent: true,
+        destinationMissing: true,
+        destDisplayName: 'ClinicUSB',
+      }),
+      now,
+    );
+    expect(h.code).toBe('drive-reconnected');
+    expect(h.needsAttention).toBe(true);
+  });
+
+  it('handles remote server unavailable and unqualified readback', () => {
+    const unavail = classifyBackupHealth(
+      status({ destinationKind: 'agent', remoteVerificationState: 'unavailable' }),
+      now,
+    );
+    expect(unavail.code).toBe('server-unreachable');
+    expect(unavail.needsAttention).toBe(true);
+
+    const unqual = classifyBackupHealth(
+      status({ destinationKind: 'agent', remoteVerificationState: 'unqualified' }),
+      now,
+    );
+    expect(unqual.code).toBe('server-unqualified');
+    expect(unqual.severity).toBe('bad');
+    expect(unqual.needsAttention).toBe(true);
+  });
+
+  it('flags future timestamp, invalid timestamp, and exact 48h boundary honestly', () => {
+    const future = classifyBackupHealth(
+      status({
+        verifiedRecoveryPoint: verifiedPoint({
+          verifiedAt: new Date(now + 60_000).toISOString(),
+        }),
+      }),
+      now,
+    );
+    expect(future.code).toBe('clock-skew');
+    expect(future.severity).toBe('warn');
+
+    const invalid = classifyBackupHealth(
+      status({
+        verifiedRecoveryPoint: verifiedPoint({ verifiedAt: 'not-a-date' }),
+      }),
+      now,
+    );
+    expect(invalid.code).toBe('time-unknown');
+    expect(invalid.severity).toBe('warn');
+
+    const exact48h = classifyBackupHealth(
+      status({
+        verifiedRecoveryPoint: verifiedPoint({
+          verifiedAt: new Date(now - FRESH_WINDOW_MS).toISOString(),
+        }),
+      }),
+      now,
+    );
+    expect(exact48h.code).toBe('stale');
+    expect(exact48h.needsAttention).toBe(true);
+  });
+
+  it('recognizes a fresh live verified anchor even when everRan is false (Stage09)', () => {
+    const h = classifyBackupHealth(
+      status({
+        everRan: false,
+        lastRunAt: null,
+        destinationKind: 'agent',
+        remoteVerificationState: 'current',
+        verifiedRecoveryPoint: verifiedPoint({
+          destinationKind: 'agent',
+          verifiedAt: new Date(now - 3_600_000).toISOString(),
+        }),
+      }),
+      now,
+    );
+    expect(h.code).toBe('protected');
+    expect(h.severity).toBe('good');
+    expect(h.needsAttention).toBe(false);
+  });
+
+  it('never styles local-only as good/green', () => {
+    const h = classifyBackupHealth(
+      status({
+        destinationKind: 'local-only',
+        verifiedRecoveryPoint: verifiedPoint({
+          destinationKind: 'local',
+          verifiedAt: new Date(now - 60_000).toISOString(),
+        }),
+      }),
+      now,
+    );
+    expect(h.code).toBe('local-only');
+    expect(h.severity).toBe('warn');
   });
 });

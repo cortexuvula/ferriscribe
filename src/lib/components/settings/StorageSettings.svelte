@@ -6,9 +6,17 @@
 </script>
 
 <section class="settings-section settings-composition">
-  <h3 class="section-title">Storage &amp; Backup</h3>
+  <h3 class="section-title">Backups &amp; Storage</h3>
+  <Backup />
+  <div class="section-divider"></div>
   <RecordingStorage />
   <DatabaseSecurity />
   <RecordingRetention />
-  <Backup />
 </section>
+
+<style>
+  .section-divider {
+    border-top: 1px solid var(--border);
+    margin: 20px 0 16px;
+  }
+</style>

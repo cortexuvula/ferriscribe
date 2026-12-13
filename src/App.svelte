@@ -15,10 +15,14 @@
   import Sidebar from './lib/components/Sidebar.svelte';
   import StatusBar from './lib/components/StatusBar.svelte';
   import UpdateBanner from './lib/components/UpdateBanner.svelte';
+  import BackupHealthBanner from './lib/components/BackupHealthBanner.svelte';
   import StatusBadge from './lib/components/StatusBadge.svelte';
   import SettingsDialog from './lib/dialogs/SettingsDialog.svelte';
-  import DatabaseRecoveryDialog from './lib/dialogs/DatabaseRecoveryDialog.svelte';
+  import DatabaseRecoveryDialog, {
+    type RecoveryKind,
+  } from './lib/dialogs/DatabaseRecoveryDialog.svelte';
   import FatalErrorDialog from './lib/dialogs/FatalErrorDialog.svelte';
+  import { backupStatusStore } from './lib/stores/backupStatus.svelte';
   import OnboardingWizard from './lib/components/OnboardingWizard.svelte';
   import TermsGate from './lib/components/TermsGate.svelte';
   import EndpointOfflineDialog from './lib/components/EndpointOfflineDialog.svelte';
@@ -82,6 +86,7 @@
   // `RecoveryState` (Some(reason) on recovery, None on normal boot), so we
   // query it on mount instead of subscribing to a timing-race event.
   let recoveryReason = $state<string | null>(null);
+  let recoveryKind = $state<RecoveryKind>('missing_key');
 
   // Fatal init-error dialog state. The backend registers `FatalErrorState`
   // (Some(message) on a non-recovery init failure, None otherwise) so a
@@ -222,6 +227,7 @@
     screenshotOcrUnlisten?.();
     screenshotOcrUnlisten = null;
     updater.stopAutoCheck();
+    backupStatusStore.stop();
     audio.destroy();
   }
 
@@ -244,6 +250,7 @@
     // Start the auto-update check (if the user has it enabled). Only runs after
     // ToS acceptance and onboarding completion (StepUpdates consent).
     updater.startAutoCheck();
+    backupStatusStore.start();
 
     onGlobalKeydown = (e: KeyboardEvent) => {
       const cmdOrCtrl = e.metaKey || e.ctrlKey;
@@ -470,10 +477,32 @@
     // Query recovery state first. If the backend signaled recovery is
     // needed, AppState was not registered, so further init calls would
     // fail. Render only the recovery dialog in that case.
+    // Query typed recovery info first, falling back to legacy string command
+    // so older mocks/callers remain compatible.
     try {
-      recoveryReason = await invoke<string | null>('get_database_recovery_state');
-    } catch (e) {
-      console.error('Failed to query recovery state:', e);
+      const info = await invoke<{ kind: RecoveryKind; reason: string } | null>(
+        'get_database_recovery_info',
+      );
+      if (info && typeof info.reason === 'string') {
+        recoveryKind = info.kind ?? 'missing_key';
+        recoveryReason = info.reason;
+      } else {
+        const legacy = await invoke<string | null>('get_database_recovery_state');
+        if (legacy) {
+          recoveryKind = 'missing_key';
+          recoveryReason = legacy;
+        }
+      }
+    } catch {
+      try {
+        const legacy = await invoke<string | null>('get_database_recovery_state');
+        if (legacy) {
+          recoveryKind = 'missing_key';
+          recoveryReason = legacy;
+        }
+      } catch (e) {
+        console.error('Failed to query recovery state:', e);
+      }
     }
     if (recoveryReason) {
       return;
@@ -522,7 +551,7 @@
 </script>
 
 {#if recoveryReason}
-  <DatabaseRecoveryDialog reason={recoveryReason} />
+  <DatabaseRecoveryDialog reason={recoveryReason} kind={recoveryKind} />
 {:else if fatalError}
   <FatalErrorDialog message={fatalError} />
 {:else if settingsLoadError}
@@ -552,6 +581,7 @@
 {:else}
 <div class="app-shell">
   <UpdateBanner />
+  <BackupHealthBanner />
   <div class="app-shell-grid">
   <aside class="app-sidebar">
     <Sidebar bind:activeTab />

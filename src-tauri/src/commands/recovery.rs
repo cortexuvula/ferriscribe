@@ -17,7 +17,11 @@ use medical_db::family_transition::{
 };
 use medical_db::ownership::{LeaseMode, try_acquire_exclusive};
 
-use crate::state::{FatalErrorState, KeychainSecretStore, PRIMARY_ACCOUNT, RecoveryState};
+use tauri::Manager;
+
+use crate::state::{
+    AppState, FatalErrorState, KeychainSecretStore, PRIMARY_ACCOUNT, RecoveryInfo, RecoveryState,
+};
 
 /// D2: serializes recovery operations. `RecoveryState` reflects the BOOT
 /// reason; this guard additionally refuses concurrent recovery commands in
@@ -43,10 +47,64 @@ impl Drop for RecoveryInFlightGuard {
 }
 
 /// Return the current recovery reason. The frontend invokes this on mount;
-/// if `Some`, it renders the recovery dialog.
+/// if `Some`, it renders the recovery dialog. Kept for backwards compatibility.
 #[tauri::command]
 pub fn get_database_recovery_state(state: tauri::State<'_, Arc<RecoveryState>>) -> Option<String> {
     state.get()
+}
+
+/// Return the typed recovery category + reason (`missing_key`,
+/// `encryption_unavailable`, `already_held`).
+#[tauri::command]
+pub fn get_database_recovery_info(
+    state: tauri::State<'_, Arc<RecoveryState>>,
+) -> Option<RecoveryInfo> {
+    state.get_info()
+}
+
+/// Atomically validate and reserve the shared recovery/exit gate so no
+/// recovery/wipe/restore worker can start after an exit commits (closing the
+/// check-then-exit TOCTOU race). Refuses when `AppState` is managed (normal
+/// mode must use coordinated `restart_app` / quit) or when a recovery
+/// operation already holds the gate.
+fn reserve_recovery_exit_gate(app_state_managed: bool) -> AppResult<RecoveryInFlightGuard> {
+    if app_state_managed {
+        return Err(AppError::InvalidInput(
+            "recovery restart/quit is only allowed outside normal app mode".into(),
+        ));
+    }
+    RecoveryInFlightGuard::try_acquire()
+}
+
+/// Relaunch FerriScribe cleanly from recovery or fatal-error boot mode
+/// (where `AppState` is unmanaged). Atomically reserves the shared recovery
+/// gate and keeps it closed permanently through termination, flushing logs
+/// and re-arming the ORT/knf exit guard before calling `app.restart()`.
+#[tauri::command]
+pub fn restart_app_from_recovery(app: tauri::AppHandle) -> AppResult<()> {
+    let gate = reserve_recovery_exit_gate(app.try_state::<AppState>().is_some())?;
+    tracing::info!("relaunching FerriScribe from recovery/fatal boot shell");
+    crate::commands::restart::flush_log_buffer();
+    crate::commands::restart::rearm_exit_guard();
+    // Committed termination: keep the gate closed permanently so no late
+    // recovery command can start before process exit.
+    std::mem::forget(gate);
+    app.restart()
+}
+
+/// Quit FerriScribe cleanly from recovery or fatal-error boot mode (where
+/// `AppState` is unmanaged). Atomically reserves the shared recovery gate and
+/// keeps it closed permanently even after asynchronous `app.exit(0)` returns.
+#[tauri::command]
+pub fn quit_app_from_recovery(app: tauri::AppHandle) -> AppResult<()> {
+    let gate = reserve_recovery_exit_gate(app.try_state::<AppState>().is_some())?;
+    tracing::info!("exiting FerriScribe from recovery/fatal boot shell");
+    crate::commands::restart::flush_log_buffer();
+    crate::commands::restart::rearm_exit_guard();
+    // Keep the gate closed after `app.exit(0)` returns asynchronously.
+    std::mem::forget(gate);
+    app.exit(0);
+    Ok(())
 }
 
 /// Return the fatal initialization error, if any. The frontend invokes this on
@@ -755,5 +813,43 @@ mod tests {
             !medical_db::encryption::is_plaintext_db(&data.join("medical.db")).expect("inspect"),
             "retry after release swaps in and migrates the backup"
         );
+    }
+
+    #[test]
+    fn recovery_exit_gate_refuses_managed_app_state_and_serializes_both_orders() {
+        let _guard = medical_security::keychain::serial_test_lock();
+        RECOVERY_IN_FLIGHT.store(false, Ordering::SeqCst);
+
+        // 1. Managed AppState is always refused without touching the gate.
+        let err = reserve_recovery_exit_gate(true)
+            .err()
+            .expect("managed AppState must be refused");
+        assert!(
+            err.to_string()
+                .contains("only allowed outside normal app mode")
+        );
+        assert!(!RECOVERY_IN_FLIGHT.load(Ordering::SeqCst));
+
+        // 2. Order A: recovery operation holds the gate → exit/restart refused.
+        {
+            let _recovery_gate = RecoveryInFlightGuard::try_acquire().expect("acquire recovery");
+            let err = reserve_recovery_exit_gate(false)
+                .err()
+                .expect("exit must be refused while recovery holds gate");
+            assert!(err.to_string().contains("already in progress"));
+        }
+        assert!(!RECOVERY_IN_FLIGHT.load(Ordering::SeqCst));
+
+        // 3. Order B: exit reserves and forgets the gate → late recovery refused.
+        let exit_gate = reserve_recovery_exit_gate(false).expect("exit acquires gate");
+        std::mem::forget(exit_gate);
+        assert!(RECOVERY_IN_FLIGHT.load(Ordering::SeqCst));
+        let err = RecoveryInFlightGuard::try_acquire()
+            .err()
+            .expect("recovery must be refused once exit owns the closed gate");
+        assert!(err.to_string().contains("already in progress"));
+
+        // Reset static gate for subsequent tests in the same binary.
+        RECOVERY_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
 }

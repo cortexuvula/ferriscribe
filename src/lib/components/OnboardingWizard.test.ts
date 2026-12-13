@@ -186,7 +186,7 @@ describe('OnboardingWizard', () => {
     expect(document.body.textContent).toContain('Step 1 of 9 — Welcome');
   });
 
-  it('walks the full Local branch (9 steps) with Next on StepFolder and wide card on StepBackup', async () => {
+  it('walks the full Local branch (9 steps) with Next on StepFolder and lightweight StepBackup', async () => {
     render(OnboardingWizard);
     await advanceToModeStep();
 
@@ -198,12 +198,9 @@ describe('OnboardingWizard', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: 'Model Next' }));
     expect(document.body.textContent).toContain('Step 8 of 9 — Audio Folder');
-    // Local mode StepFolder is NOT the last step -> shows "Next →"
     await fireEvent.click(screen.getByRole('button', { name: /Next/i }));
 
     await waitFor(() => expect(document.body.textContent).toContain('Step 9 of 9 — Backup'));
-    const dialog = screen.getByRole('dialog');
-    expect(dialog.classList.contains('wide')).toBe(true);
 
     await fireEvent.click(screen.getByRole('button', { name: 'Finish Backup' }));
     await waitFor(() =>
@@ -213,19 +210,20 @@ describe('OnboardingWizard', () => {
     );
   });
 
-  it('walks the full Server branch (7 steps) with Done CTA on StepFolder', async () => {
+  it('walks the full Server branch (8 steps) including StepBackup with pairedClient=true', async () => {
     render(OnboardingWizard);
     await advanceToModeStep();
 
     await fireEvent.click(screen.getByRole('button', { name: 'Select Server' }));
-    expect(document.body.textContent).toContain('Step 6 of 7 — Office Server');
+    expect(document.body.textContent).toContain('Step 6 of 8 — Office Server');
 
     await fireEvent.click(screen.getByRole('button', { name: 'Pair Next' }));
-    expect(document.body.textContent).toContain('Step 7 of 7 — Audio Folder');
+    expect(document.body.textContent).toContain('Step 7 of 8 — Audio Folder');
 
-    const doneBtn = screen.getByRole('button', { name: /Done — start using FerriScribe/i });
-    await fireEvent.click(doneBtn);
+    await fireEvent.click(screen.getByRole('button', { name: /Next/i }));
+    await waitFor(() => expect(document.body.textContent).toContain('Step 8 of 8 — Backup'));
 
+    await fireEvent.click(screen.getByRole('button', { name: 'Finish Backup' }));
     await waitFor(() =>
       expect(mockSaveSettings).toHaveBeenLastCalledWith(
         expect.objectContaining({ onboarding_completed: true }),
@@ -233,7 +231,7 @@ describe('OnboardingWizard', () => {
     );
   });
 
-  it('walks the full Host branch (10 steps) with wide card on StepHostServer and StepBackup', async () => {
+  it('walks the full Host branch (10 steps) with wide card on StepHostServer and lightweight StepBackup', async () => {
     render(OnboardingWizard);
     await advanceToModeStep();
 
@@ -253,7 +251,6 @@ describe('OnboardingWizard', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: /Next/i }));
     await waitFor(() => expect(document.body.textContent).toContain('Step 10 of 10 — Backup'));
-    expect(screen.getByRole('dialog').classList.contains('wide')).toBe(true);
   });
 
   it('exposes Skip remaining setup escape hatch and surfaces finishError on failure', async () => {

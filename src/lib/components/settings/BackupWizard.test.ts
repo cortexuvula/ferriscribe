@@ -77,6 +77,13 @@ function statusPayload(over: Record<string, unknown> = {}) {
     remoteCandidateState: null,
     sourceQualificationConfigured: false,
     hasAppendToken: false,
+    destPath: null,
+    destDisplayName: null,
+    targetUrl: null,
+    scheduleHour: null,
+    scheduleMinute: null,
+    failureCode: null,
+    recoveryDomain: null,
     ...over,
   };
 }
@@ -102,10 +109,10 @@ describe('BackupWizard (Stage07 B2b2)', () => {
       return Promise.resolve({});
     });
     render(BackupWizard);
-    await waitFor(() => screen.getByText('Backup server (advanced)'));
+    await waitFor(() => screen.getByText(/Backup server/));
 
     // Choose the agent card and fill URL/token/trust export.
-    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await fireEvent.click(screen.getByText(/Backup server/));
     const url = screen.getByLabelText('Target URL');
     const token = screen.getByLabelText('Append token');
     const trust = screen.getByLabelText(/Admin trust export/);
@@ -136,8 +143,8 @@ describe('BackupWizard (Stage07 B2b2)', () => {
       cmd === 'backup_status' ? Promise.resolve(statusPayload()) : Promise.resolve({}),
     );
     render(BackupWizard);
-    await waitFor(() => screen.getByText('Backup server (advanced)'));
-    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await waitFor(() => screen.getByText(/Backup server/));
+    await fireEvent.click(screen.getByText(/Backup server/));
     const save = screen.getByTestId('save-target-config') as HTMLButtonElement;
     expect(save.disabled).toBe(true);
     await fireEvent.input(screen.getByLabelText('Target URL'), {
@@ -158,8 +165,8 @@ describe('BackupWizard (Stage07 B2b2)', () => {
       return Promise.resolve({});
     });
     render(BackupWizard);
-    await waitFor(() => screen.getByText('Backup server (advanced)'));
-    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await waitFor(() => screen.getByText(/Backup server/));
+    await fireEvent.click(screen.getByText(/Backup server/));
     await fireEvent.input(screen.getByLabelText('Target URL'), {
       target: { value: 'https://backup.example.com/' },
     });
@@ -189,12 +196,12 @@ describe('BackupWizard (Stage07 B2b2)', () => {
       return Promise.resolve({});
     });
     render(BackupWizard);
-    await waitFor(() => screen.getByText('Backup server (advanced)'));
+    await waitFor(() => screen.getByText(/Backup server/));
 
     // Walk to the first-run step: destination (agent via saved config is
     // complex here — use folder path probe-free path is also complex, so
     // drive the agent path with stored token absent but token entered).
-    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await fireEvent.click(screen.getByText(/Backup server/));
     await fireEvent.input(screen.getByLabelText('Target URL'), {
       target: { value: 'https://backup.example.com/' },
     });
@@ -209,7 +216,7 @@ describe('BackupWizard (Stage07 B2b2)', () => {
 
     // escrow: already escrowed + confirm sheet retention
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    await waitFor(() => screen.getByText(/already set up on this Mac/));
+    await waitFor(() => screen.getByText(/already set up on this computer/));
     await fireEvent.click(screen.getByLabelText(/I still have my printed recovery sheet/));
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 
@@ -266,8 +273,8 @@ describe('BackupWizard (Stage09 P3/P4/P7)', () => {
   async function driveToFirstRunAndRun(run: () => Promise<unknown>, onDone: () => void = () => {}) {
     mockInvoke.mockImplementation(agentMocks(run));
     render(BackupWizard, { onDone });
-    await waitFor(() => screen.getByText('Backup server (advanced)'));
-    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await waitFor(() => screen.getByText(/Backup server/));
+    await fireEvent.click(screen.getByText(/Backup server/));
     await fireEvent.input(screen.getByLabelText('Target URL'), {
       target: { value: 'https://backup.example.com/' },
     });
@@ -280,7 +287,7 @@ describe('BackupWizard (Stage09 P3/P4/P7)', () => {
     await fireEvent.click(screen.getByTestId('save-target-config'));
     await waitFor(() => screen.getByTestId('saved-config'));
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    await waitFor(() => screen.getByText(/already set up on this Mac/));
+    await waitFor(() => screen.getByText(/already set up on this computer/));
     await fireEvent.click(screen.getByLabelText(/I still have my printed recovery sheet/));
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => screen.getByText('When should backups run?'));
@@ -547,8 +554,8 @@ describe('BackupWizard (Stage09 P3/P4/P7)', () => {
       return Promise.resolve({});
     });
     render(BackupWizard);
-    await waitFor(() => screen.getByText('Backup server (advanced)'));
-    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await waitFor(() => screen.getByText(/Backup server/));
+    await fireEvent.click(screen.getByText(/Backup server/));
     await fireEvent.input(screen.getByLabelText('Target URL'), {
       target: { value: 'https://backup.example.com/' },
     });
@@ -574,8 +581,8 @@ describe('BackupWizard (Stage09 P3/P4/P7)', () => {
     });
 
     render(BackupWizard);
-    await waitFor(() => screen.getByText('Backup server (advanced)'));
-    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await waitFor(() => screen.getByText(/Backup server/));
+    await fireEvent.click(screen.getByText(/Backup server/));
     await fireEvent.input(screen.getByLabelText('Target URL'), {
       target: { value: 'https://backup.example.com/' },
     });
@@ -638,8 +645,8 @@ describe('BackupWizard (backup pipeline hardening regressions)', () => {
       return Promise.resolve({});
     });
     render(BackupWizard);
-    await waitFor(() => screen.getByText('Backup server (advanced)'));
-    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await waitFor(() => screen.getByText(/Backup server/));
+    await fireEvent.click(screen.getByText(/Backup server/));
     await fireEvent.input(screen.getByLabelText('Target URL'), {
       target: { value: 'https://backup.example.com/' },
     });
@@ -723,7 +730,7 @@ describe('BackupWizard (backup pipeline hardening regressions)', () => {
     await fireEvent.click(screen.getByText('USB or external drive'));
     await waitFor(() => screen.getByText(/FerriScribe can write here/));
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    await waitFor(() => screen.getByText(/already set up on this Mac/));
+    await waitFor(() => screen.getByText(/already set up on this computer/));
 
     const checkbox = screen.getByLabelText(/I still have my printed recovery sheet/) as HTMLInputElement;
     const continueBtn = screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement;
@@ -884,5 +891,171 @@ describe('BackupWizard (backup pipeline hardening regressions)', () => {
     const txt = screen.getByTestId('refreshed-status').textContent ?? '';
     expect(txt).toContain('unknown time');
     expect(txt).not.toContain('Invalid Date');
+  });
+
+  it('U4: formats structured AppError cleanly (never [object Object]), distinguishes USB vs local folder cards, and warns on internal drive', async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload());
+      if (cmd === 'backup_test_destination') {
+        return Promise.resolve({
+          writable: true,
+          freeBytes: 512 * 1024 * 1024, // 512 MB (must NOT show "0 GB free")
+          problem: null,
+          isInsideAppData: false,
+          isRemovableVolume: false,
+          estimatedBackupBytes: 400 * 1024 * 1024,
+        });
+      }
+      if (cmd === 'backup_configure_agent') {
+        return Promise.reject({ kind: 'InvalidInput', message: 'Structured backend refusal' });
+      }
+      return Promise.resolve({});
+    });
+    mockOpen.mockResolvedValue('/Users/doc/Backups');
+
+    render(BackupWizard);
+    await fireEvent.click(screen.getByTestId('card-local-folder'));
+    await waitFor(() => screen.getByTestId('folder-probe-ok'));
+
+    // Distinct card highlight: local folder selected, USB NOT selected.
+    expect(screen.getByTestId('card-local-folder').className).toContain('selected');
+    expect(screen.getByTestId('card-usb').className).not.toContain('selected');
+    // Human-readable MB formatting + tight space + internal drive warnings.
+    expect(screen.getByTestId('folder-probe-ok').textContent).toContain('512 MB free');
+    expect(screen.getByTestId('low-space-warning')).toBeTruthy();
+    expect(screen.getByTestId('internal-drive-warning')).toBeTruthy();
+
+    // Structured AppError renders message, never [object Object].
+    await fireEvent.click(screen.getByTestId('card-agent'));
+    await fireEvent.input(screen.getByLabelText('Target URL'), {
+      target: { value: 'https://backup.clinic.test' },
+    });
+    await fireEvent.input(screen.getByLabelText(/Admin trust export/), {
+      target: { value: TRUST_EXPORT },
+    });
+    await fireEvent.click(screen.getByTestId('save-target-config'));
+    const err = await screen.findByTestId('save-error');
+    expect(err.textContent).toContain('Structured backend refusal');
+    expect(err.textContent).not.toContain('[object Object]');
+  });
+
+  it('U4: Step 2 native same-volume guard blocks generation until acknowledged and Step 3 Manual-only uninstalls existing schedule (withholding success on failure)', async () => {
+    let uninstallShouldFail = true;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') {
+        return Promise.resolve(
+          statusPayload({
+            scheduleSupported: true,
+            scheduleInstalled: true,
+            wrappingKeyPresent: false,
+          }),
+        );
+      }
+      if (cmd === 'backup_test_destination') {
+        return Promise.resolve({
+          writable: true,
+          freeBytes: 50_000_000_000,
+          problem: null,
+          isInsideAppData: false,
+          isRemovableVolume: true,
+          estimatedBackupBytes: 100_000,
+        });
+      }
+      if (cmd === 'backup_check_same_volume') {
+        return Promise.resolve({ sameVolume: true, overlapsPath: false });
+      }
+      if (cmd === 'backup_escrow_init') {
+        return Promise.resolve({
+          sheetPath: '/Volumes/ClinicUSB/sheet.txt',
+          usbPath: '/Volumes/ClinicUSB/key.escrow',
+          recoveryDomain: 'a'.repeat(64),
+        });
+      }
+      if (cmd === 'backup_escrow_verify') return Promise.resolve('verified');
+      if (cmd === 'backup_uninstall_schedule') {
+        if (uninstallShouldFail) {
+          return Promise.reject({ kind: 'Config', message: 'launchctl unload refused' });
+        }
+        return Promise.resolve('Scheduled backup removed');
+      }
+      if (cmd === 'backup_configure_folder') {
+        return Promise.resolve({ backup_dest_path: '/Volumes/ClinicUSB' });
+      }
+      return Promise.resolve({});
+    });
+    mockOpen.mockResolvedValue('/Volumes/ClinicUSB');
+
+    render(BackupWizard);
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith('backup_status'),
+    );
+    await fireEvent.click(screen.getByTestId('card-usb'));
+    await waitFor(() => screen.getByTestId('folder-probe-ok'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+
+    // Step 2: choose same volume → warning appears, Generate button stays disabled until ack.
+    await fireEvent.click(screen.getByRole('button', { name: /Choose where to save/i }));
+    await waitFor(() => screen.getByTestId('same-volume-warning'));
+    const genBtn = screen.getByRole('button', { name: /Generate recovery files/i }) as HTMLButtonElement;
+    expect(genBtn.disabled).toBe(true);
+
+    await fireEvent.click(screen.getByTestId('same-volume-ack'));
+    expect(genBtn.disabled).toBe(false);
+    await fireEvent.click(genBtn);
+    await waitFor(() => screen.getByLabelText(/I've printed the sheet/i));
+    await fireEvent.click(screen.getByLabelText(/I've printed the sheet/i));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+
+    // Step 3 (macOS with existing schedule): Manual-only MUST fail loudly when uninstall fails.
+    await waitFor(() => screen.getByTestId('manual-only-btn'));
+    await fireEvent.click(screen.getByTestId('manual-only-btn'));
+    const schedErr = await screen.findByTestId('schedule-error');
+    expect(schedErr.textContent).toContain('launchctl unload refused');
+    expect(screen.queryByTestId('manual-only-confirmed')).toBeNull();
+
+    // Retry once uninstall succeeds → succeeds and saves folder.
+    uninstallShouldFail = false;
+    await fireEvent.click(screen.getByTestId('manual-only-btn'));
+    await waitFor(() => screen.getByTestId('manual-only-confirmed'));
+    expect(mockInvoke).toHaveBeenCalledWith('backup_uninstall_schedule');
+    expect(mockInvoke).toHaveBeenCalledWith('backup_configure_folder', {
+      destPath: '/Volumes/ClinicUSB',
+    });
+  });
+
+  it('U4: resolves Backup Server Step 1 <-> Step 2 deadlock by generating Recovery Key first and displaying recoveryDomain', async () => {
+    const domain = 'f'.repeat(64);
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') {
+        return Promise.resolve(
+          statusPayload({ wrappingKeyPresent: false, recoveryDomain: null }),
+        );
+      }
+      if (cmd === 'backup_escrow_init') {
+        return Promise.resolve({
+          sheetPath: '/Users/doc/Desktop/sheet.txt',
+          usbPath: '/Users/doc/Desktop/key.escrow',
+          recoveryDomain: domain,
+        });
+      }
+      if (cmd === 'backup_escrow_verify') return Promise.resolve('verified');
+      return Promise.resolve({});
+    });
+    mockOpen.mockResolvedValue('/Users/doc/Desktop');
+
+    render(BackupWizard);
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('backup_status'));
+    await fireEvent.click(screen.getByTestId('card-agent'));
+    await waitFor(() => screen.getByTestId('agent-create-key-first'));
+
+    await fireEvent.click(screen.getByTestId('agent-create-key-first'));
+    await fireEvent.click(screen.getByRole('button', { name: /Choose where to save/i }));
+    await fireEvent.click(screen.getByRole('button', { name: /Generate recovery files/i }));
+    await waitFor(() => screen.getByLabelText(/I've printed the sheet/i));
+    await fireEvent.click(screen.getByLabelText(/I've printed the sheet/i));
+    await fireEvent.click(screen.getByRole('button', { name: /Back to Backup Server/i }));
+
+    const domainBox = await screen.findByTestId('recovery-domain-display');
+    expect(domainBox.textContent).toContain(domain);
   });
 });

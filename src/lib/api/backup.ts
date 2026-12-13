@@ -110,12 +110,34 @@ export interface BackupStatus {
    *  The plaintext token itself is scrubbed from `get_settings` and never
    *  sent to the webview JS heap. */
   hasAppendToken: boolean;
+  /** Configured folder destination path (non-secret display metadata). */
+  destPath: string | null;
+  /** Short human label for the configured backup folder/volume. */
+  destDisplayName: string | null;
+  /** Configured backup server URL scrubbed of credentials/query/fragment. */
+  targetUrl: string | null;
+  /** Installed macOS daily schedule hour (0..23), if any. */
+  scheduleHour: number | null;
+  /** Installed macOS daily schedule minute (0..59), if any. */
+  scheduleMinute: number | null;
+  /** Bounded failure classifier code for plain-English remediation. */
+  failureCode: string | null;
+  /** Opaque keyed recovery-domain ID (`retention::recovery_domain`, non-secret). */
+  recoveryDomain: string | null;
 }
 
 export interface DestinationProbe {
   writable: boolean;
   freeBytes: number | null;
   problem: string | null;
+  isInsideAppData: boolean;
+  isRemovableVolume: boolean | null;
+  estimatedBackupBytes: number | null;
+}
+
+export interface SameVolumeCheck {
+  sameVolume: boolean | null;
+  overlapsPath: boolean;
 }
 
 export interface AgentProbe {
@@ -129,10 +151,19 @@ export interface AgentProbe {
 export interface EscrowArtifacts {
   sheetPath: string;
   usbPath: string;
+  recoveryDomain: string;
 }
 
 export function getBackupStatus(): Promise<BackupStatus> {
   return invoke('backup_status');
+}
+
+export function refreshBackupToolCopy(): Promise<string> {
+  return invoke('backup_refresh_tool_copy');
+}
+
+export function checkBackupSameVolume(pathA: string, pathB: string): Promise<SameVolumeCheck> {
+  return invoke('backup_check_same_volume', { pathA, pathB });
 }
 
 export function escrowInit(outDir: string): Promise<EscrowArtifacts> {
@@ -188,7 +219,7 @@ export interface ConfigureAgentResult {
 export function configureBackupAgent(
   url: string,
   token: string | null,
-  qualificationJson: string,
+  qualificationJson: string | null,
 ): Promise<ConfigureAgentResult> {
   return invoke('backup_configure_agent', {
     url,
@@ -257,6 +288,254 @@ export function isProtected(s: BackupStatus, now: number = Date.now()): boolean 
   const vp = s.verifiedRecoveryPoint;
   if (!vp || vp.retentionQualified !== true) return false;
   return isFreshVerification(vp.verifiedAt, now);
+}
+
+export type BackupHealthCode =
+  | 'protected'
+  | 'drive-unplugged'
+  | 'drive-reconnected'
+  | 'server-unreachable'
+  | 'server-unqualified'
+  | 'server-unconfigured'
+  | 'awaiting-verification'
+  | 'failed'
+  | 'stale'
+  | 'clock-skew'
+  | 'time-unknown'
+  | 'not-verified'
+  | 'local-only'
+  | 'never-ran';
+
+export interface BackupHealthSummary {
+  code: BackupHealthCode;
+  /** Visual severity: `'good'` is strictly reserved for fresh, verified
+   *  off-device protection (`isProtected`). Local-only and awaiting-verification
+   *  are never `'good'`. */
+  severity: 'good' | 'warn' | 'info' | 'bad';
+  /** Short pill/banner headline (2-4 words). */
+  shortLabel: string;
+  /** One-sentence clinician-friendly status line. */
+  summary: string;
+  /** True when the global StatusBar/BackupHealthBanner should alert a user who
+   *  has configured backups. */
+  needsAttention: boolean;
+}
+
+/**
+ * Shared pure health classifier consumed by `StatusBar`, `BackupHealthBanner`,
+ * and `Backup.svelte`. Uses LIVE destination facts (`destinationPresent`,
+ * `remoteVerificationState`) and bounded verified-point freshness
+ * (`0 <= age < 48h` via `verificationAgeMs`/`isFreshVerification`, never
+ * backend `status.stale`).
+ */
+export function classifyBackupHealth(
+  s: BackupStatus,
+  now: number = Date.now(),
+): BackupHealthSummary {
+  const destName = s.destDisplayName ? `“${s.destDisplayName}”` : 'your backup folder';
+  const vp = s.verifiedRecoveryPoint;
+  const qualifiedVp = vp && vp.retentionQualified === true ? vp : null;
+  const age = qualifiedVp ? verificationAgeMs(qualifiedVp.verifiedAt, now) : null;
+  const fresh = qualifiedVp !== null && isFreshVerification(qualifiedVp.verifiedAt, now);
+
+  // 1. Live folder attachment beats stale attempt flags:
+  //    - If the drive is currently unplugged (`!destinationPresent`), alert
+  //      immediately even when `destinationMissing === false` (unplugged after
+  //      a successful run before the next scheduled attempt).
+  //    - If the last attempt saw it missing but it is now plugged back in
+  //      (`destinationMissing && destinationPresent`), prompt to run now.
+  if (s.destinationKind === 'folder') {
+    if (!s.destinationPresent) {
+      const last = qualifiedVp
+        ? `Last verified ${describeWhen(qualifiedVp.verifiedAt, now)}.`
+        : s.lastRunAt
+          ? `Last backup ${describeWhen(s.lastRunAt, now)}.`
+          : 'Connect the drive to back up.';
+      return {
+        code: 'drive-unplugged',
+        severity: 'warn',
+        shortLabel: 'Backup drive unplugged',
+        summary: `Connect ${destName} to keep your backups up to date. ${last}`,
+        needsAttention: true,
+      };
+    }
+    if (s.destinationMissing && s.destinationPresent) {
+      return {
+        code: 'drive-reconnected',
+        severity: 'warn',
+        shortLabel: 'Backup drive reconnected',
+        summary: `${destName} is connected again — click Back up now to update your backup.`,
+        needsAttention: true,
+      };
+    }
+  }
+
+  // 2. Live remote Backup Server readback states (Stage07/Stage09).
+  if (s.destinationKind === 'agent') {
+    if (s.remoteVerificationState === 'unavailable') {
+      return {
+        code: 'server-unreachable',
+        severity: 'warn',
+        shortLabel: 'Backup server unreachable',
+        summary:
+          'FerriScribe could not verify your backup server right now. Check your network or VPN connection.',
+        needsAttention: true,
+      };
+    }
+    if (s.remoteVerificationState === 'unqualified') {
+      return {
+        code: 'server-unqualified',
+        severity: 'bad',
+        shortLabel: 'Backup server mismatch',
+        summary:
+          'The backup server did not match your clinic trust export. Review Backup Settings before relying on it.',
+        needsAttention: true,
+      };
+    }
+    if (s.remoteVerificationState === 'unconfigured') {
+      return {
+        code: 'server-unconfigured',
+        severity: 'warn',
+        shortLabel: 'Backup setup incomplete',
+        summary:
+          'Finish connecting your backup server and recovery key in Backup Settings.',
+        needsAttention: true,
+      };
+    }
+  }
+
+  // 3. No local attempt AND no live verified anchor → Never ran.
+  if (!s.everRan && !qualifiedVp) {
+    if (
+      s.destinationKind === 'agent' &&
+      s.remoteVerificationState === 'noAnchor' &&
+      s.remoteCandidateState === 'awaitingVerification'
+    ) {
+      return {
+        code: 'awaiting-verification',
+        severity: 'info',
+        shortLabel: 'Awaiting server check',
+        summary: 'Your backup was uploaded and is waiting for server confirmation.',
+        needsAttention: false,
+      };
+    }
+    return {
+      code: 'never-ran',
+      severity: 'bad',
+      shortLabel: 'No backup yet',
+      summary:
+        s.destinationKind === 'folder'
+          ? `Ready for your first backup to ${destName}.`
+          : 'Run your first backup to create a verified recovery point.',
+      needsAttention: s.destinationKind !== 'local-only' || s.wrappingKeyPresent,
+    };
+  }
+
+  // 4. Last attempt failed (while honestly noting any retained verified point).
+  if (s.everRan && (s.failure || (!s.drillPassed && s.lastAttemptOutcome === 'failed'))) {
+    const retained = qualifiedVp
+      ? ` Your previous backup from ${describeWhen(qualifiedVp.verifiedAt, now)} is still safe.`
+      : '';
+    return {
+      code: 'failed',
+      severity: qualifiedVp ? 'warn' : 'bad',
+      shortLabel: 'Last backup failed',
+      summary: `The most recent backup attempt did not finish.${retained}`,
+      needsAttention: true,
+    };
+  }
+
+  // 5. Remote server uploaded a candidate awaiting server-side verification
+  //    when no current anchor exists yet.
+  if (
+    s.destinationKind === 'agent' &&
+    !qualifiedVp &&
+    (s.lastAttemptOutcome === 'awaitingVerification' ||
+      s.remoteCandidateState === 'awaitingVerification')
+  ) {
+    return {
+      code: 'awaiting-verification',
+      severity: 'info',
+      shortLabel: 'Waiting for server check',
+      summary:
+        'Your latest backup was uploaded and is waiting for confirmation from the backup server.',
+      needsAttention: false,
+    };
+  }
+
+  // 6. No qualified verified recovery point despite a run.
+  if (!qualifiedVp) {
+    return {
+      code: 'not-verified',
+      severity: 'warn',
+      shortLabel: 'Backup not verified',
+      summary: 'Your last backup has not passed a recovery check yet — run Back up now to verify.',
+      needsAttention: true,
+    };
+  }
+
+  // 7. Timestamp honesty checks on the verified recovery point (Stage07).
+  if (age === null) {
+    return {
+      code: 'time-unknown',
+      severity: 'warn',
+      shortLabel: 'Backup time unknown',
+      summary: 'FerriScribe could not read the last backup timestamp — run Back up now to refresh.',
+      needsAttention: true,
+    };
+  }
+  if (age < 0) {
+    return {
+      code: 'clock-skew',
+      severity: 'warn',
+      shortLabel: 'Clock mismatch',
+      summary: `Last backup timestamp is in the future (${describeWhen(qualifiedVp.verifiedAt, now)}). Check your system clock.`,
+      needsAttention: true,
+    };
+  }
+  if (!fresh) {
+    return {
+      code: 'stale',
+      severity: 'warn',
+      shortLabel: 'Backup overdue',
+      summary: `Last verified backup was ${describeWhen(qualifiedVp.verifiedAt, now)}. Run Back up now to protect recent notes.`,
+      needsAttention: true,
+    };
+  }
+
+  // 8. Fresh verified recovery point: distinguish genuine off-device protection
+  //    (folder/agent, with wrapping key) from local-only (amber, never green).
+  if (s.destinationKind === 'local-only') {
+    return {
+      code: 'local-only',
+      severity: 'warn',
+      shortLabel: 'On this computer only',
+      summary: `Last backup ${describeWhen(qualifiedVp.verifiedAt, now)} is stored only on this computer. Add a USB drive or server to protect against hardware loss.`,
+      needsAttention: true,
+    };
+  }
+
+  if (!s.wrappingKeyPresent) {
+    return {
+      code: 'not-verified',
+      severity: 'warn',
+      shortLabel: 'Recovery key missing',
+      summary: 'Generate and print your recovery key in Backup Settings to protect your backups.',
+      needsAttention: true,
+    };
+  }
+
+  const when = describeWhen(qualifiedVp.verifiedAt, now);
+  return {
+    code: 'protected',
+    severity: 'good',
+    shortLabel: 'Protected',
+    summary:
+      s.destinationKind === 'agent'
+        ? `Protected on backup server · last verified ${when}.`
+        : `Protected on ${destName} · last verified ${when}.`,
+    needsAttention: false,
+  };
 }
 
 /** Parse an <input type="time"> value ("HH:MM") into [hour, minute], or

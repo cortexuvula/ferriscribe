@@ -4,6 +4,10 @@
   import { audio } from '../stores/audio.svelte';
   import { settings } from '../stores/settings.svelte';
   import { remoteAi } from '../stores/remoteAi.svelte';
+  import { backupStatusStore } from '../stores/backupStatus.svelte';
+  import { settingsNav } from '../stores/settingsNav.svelte';
+  import { classifyBackupHealth } from '../api/backup';
+  import { isBackupConfigured } from '../utils/backupNudge';
   import { formatDuration } from '../utils/format';
   import EndpointHealthPill from './EndpointHealthPill.svelte';
 
@@ -31,6 +35,22 @@
       ? `Served by paired office server${remoteAi.serverLabel ? ` (${remoteAi.serverLabel})` : ''}`
       : undefined,
   );
+
+  const backupPill = $derived.by(() => {
+    const s = backupStatusStore.status;
+    if (!s || !isBackupConfigured(s)) return null;
+    const h = classifyBackupHealth(s);
+    return {
+      severity: h.severity,
+      label: h.code === 'protected' ? 'Backed up' : h.shortLabel,
+      tooltip: h.summary,
+      needsAttention: h.needsAttention,
+    };
+  });
+
+  function openBackupSettings() {
+    settingsNav.navigateTo('backup');
+  }
 
   async function refresh() {
     try {
@@ -79,6 +99,22 @@
   </div>
 
   <div class="status-right">
+    {#if backupPill}
+      <button
+        type="button"
+        class="backup-pill"
+        class:good={backupPill.severity === 'good'}
+        class:warn={backupPill.severity === 'warn' || backupPill.severity === 'info'}
+        class:bad={backupPill.severity === 'bad'}
+        title={backupPill.tooltip}
+        onclick={openBackupSettings}
+        data-testid="statusbar-backup-pill"
+      >
+        <span class="dot" aria-hidden="true"></span>
+        {backupPill.label}
+      </button>
+      <span class="status-sep">·</span>
+    {/if}
     <EndpointHealthPill {onopenSettings} />
     {#if sharing?.enabled}
       <span class="sharing-badge server" title="This machine is acting as an office server. Other paired clients can reach AI and transcription services via this device.">
@@ -137,6 +173,45 @@
 
   .status-indicator.recording {
     color: var(--danger-text);
+  }
+
+  .backup-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    line-height: 1.4;
+  }
+  .backup-pill:hover {
+    background: var(--bg-hover, rgba(128, 128, 128, 0.14));
+  }
+  .backup-pill .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .backup-pill.good {
+    color: var(--text-secondary);
+  }
+  .backup-pill.good .dot {
+    background: var(--success, #22c55e);
+  }
+  .backup-pill.warn {
+    color: var(--warning-text, #f59e0b);
+    border-color: color-mix(in srgb, var(--warning, #d97706) 40%, transparent);
+    background: color-mix(in srgb, var(--warning, #d97706) 10%, transparent);
+  }
+  .backup-pill.bad {
+    color: var(--danger-text, #ef4444);
+    border-color: color-mix(in srgb, var(--danger, #dc2626) 45%, transparent);
+    background: color-mix(in srgb, var(--danger, #dc2626) 12%, transparent);
   }
 
   .status-indicator.paused {

@@ -15,6 +15,12 @@ import * as path from 'node:path';
 const mockInvoke = vi.fn();
 const mockListen = vi.fn<(...args: unknown[]) => Promise<() => void>>(async () => () => {});
 
+const mockOpenDialog = vi.fn();
+
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: (...args: unknown[]) => mockOpenDialog(...(args as [])),
+}));
+
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...a: unknown[]) => mockInvoke(...(a as [])),
 }));
@@ -88,6 +94,13 @@ function backendStatus(over: Record<string, unknown>): Record<string, unknown> {
     remoteCandidateState: null,
     sourceQualificationConfigured: false,
     hasAppendToken: false,
+    destPath: '/Volumes/Synthetic',
+    destDisplayName: 'Synthetic',
+    targetUrl: null,
+    scheduleHour: 2,
+    scheduleMinute: 0,
+    failureCode: null,
+    recoveryDomain: null,
     ...over,
   };
 }
@@ -102,19 +115,22 @@ async function renderPane(payload: Record<string, unknown>) {
 }
 
 describe('Settings → Backup pane (Stage04 B1b2 truthful status)', () => {
-  it('folder qualified point renders "Verified recovery point in folder", never a blanket this-Mac-only warning', async () => {
+  it('folder qualified point renders Protected, never a blanket this-computer-only warning', async () => {
     await renderPane({});
     const label = screen.getByTestId('health-label');
-    expect(label.textContent).toContain('Verified recovery point in folder');
+    expect(label.textContent).toContain('Protected');
+    expect(screen.getByTestId('health-summary').textContent).toContain('Synthetic');
     expect(screen.queryByTestId('limitation-callout')).toBeNull();
-    expect(screen.queryByText(/protect this Mac only/i)).toBeNull();
+    expect(screen.queryByText(/only on this computer/i)).toBeNull();
   });
 
-  it('local verified point says "Verified on this device — not off-device protection" and shows the local-only limitation', async () => {
+  it('local verified point renders amber "On this computer only" (never green) and shows the local-only limitation', async () => {
     await renderPane({
       destinationKind: 'local-only',
       destinationPresent: false,
       pushedTo: null,
+      destPath: null,
+      destDisplayName: null,
       verifiedRecoveryPoint: {
         snapshotId: 'snap-local',
         verifiedAt: new Date().toISOString(),
@@ -132,12 +148,13 @@ describe('Settings → Backup pane (Stage04 B1b2 truthful status)', () => {
         evidenceSha256: null,
       },
     });
-    expect(screen.getByTestId('health-label').textContent).toContain(
-      'Verified on this device — not off-device protection',
-    );
-    // The ACTUAL limitation for a local-only setup is rendered.
+    const label = screen.getByTestId('health-label');
+    expect(label.textContent).toContain('On this computer only');
+    const card = label.closest('.status-card');
+    expect(card?.className).toContain('warn');
+    expect(card?.className).not.toContain('good');
     expect(screen.getByTestId('limitation-callout').textContent).toContain(
-      'protect this Mac only',
+      'only on this computer',
     );
   });
 
@@ -150,13 +167,11 @@ describe('Settings → Backup pane (Stage04 B1b2 truthful status)', () => {
       lastAttemptOutcome: null,
     });
     const label = screen.getByTestId('health-label');
-    expect(label.textContent).toContain('not retention-qualified');
-    expect(screen.queryByText(/protect this Mac only/i)).toBeNull();
+    expect(label.textContent).toContain('Backup not verified');
+    expect(label.closest('.status-card')?.className).not.toContain('good');
     expect(screen.getByTestId('limitation-callout').textContent).toContain(
       'No verified recovery point yet',
     );
-    // Legacy absent lastAttemptOutcome renders NO outcome line (absent
-    // is absent — never synthesized).
     expect(screen.queryByTestId('last-attempt-outcome')).toBeNull();
   });
 
@@ -167,6 +182,7 @@ describe('Settings → Backup pane (Stage04 B1b2 truthful status)', () => {
       failure: 'target drill failed (prior recovery points retained): payload hash mismatch',
       lastAttemptFailure: 'target drill failed (prior recovery points retained): [path]',
       lastAttemptOutcome: 'failed',
+      failureCode: 'io_error',
       verifiedRecoveryPoint: {
         snapshotId: 'snap-older-good',
         verifiedAt: older,
@@ -184,15 +200,16 @@ describe('Settings → Backup pane (Stage04 B1b2 truthful status)', () => {
         evidenceSha256: null,
       },
     });
-    const label = screen.getByTestId('health-label').textContent ?? '';
-    expect(label).toContain('Last attempt FAILED');
-    expect(label).toContain('verified point retained');
+    const label = screen.getByTestId('health-label');
+    expect(label.textContent).toContain('Last backup failed');
+    expect(label.closest('.status-card')?.className).not.toContain('good');
+    expect(screen.getByTestId('health-summary').textContent).toContain('is still safe');
     expect(screen.getByTestId('verified-point').textContent).toContain('this device');
-    expect(screen.getByText(/last attempt failed:/)).toBeTruthy();
-    expect(screen.getByTestId('last-attempt-outcome').textContent).toContain('failed');
+    expect(screen.getByText(/last attempt error:/)).toBeTruthy();
+    expect(screen.getByTestId('last-attempt-outcome').textContent).toContain('Failed');
   });
 
-  it('missing drive shows "Recovery drive unavailable — last verified …", not a fresh success', async () => {
+  it('missing drive shows "Backup drive unplugged" with last verified time, not a fresh success', async () => {
     const older = new Date(Date.now() - 6 * 3_600_000).toISOString();
     const vp = {
       snapshotId: 'snap-older-good', verifiedAt: older, scope: 'DEVICE' as const,
@@ -205,15 +222,12 @@ describe('Settings → Backup pane (Stage04 B1b2 truthful status)', () => {
       commitSequence: 2, evidenceSha256: null,
     };
     await renderPane({ destinationMissing: true, destinationPresent: false, verifiedRecoveryPoint: vp });
-    const label = screen.getByTestId('health-label').textContent ?? '';
-    expect(label).toContain('Recovery drive unavailable');
-    expect(label).toContain('last verified');
-    expect(screen.getByTestId('limitation-callout').textContent).toContain(
-      'Recovery drive unavailable',
-    );
+    expect(screen.getByTestId('health-label').textContent).toContain('Backup drive unplugged');
+    expect(screen.getByTestId('health-summary').textContent).toContain('Last verified');
+    expect(screen.getByTestId('limitation-callout').textContent).toContain('not connected');
   });
 
-  it('a stale verified timestamp is stale, not fresh', async () => {
+  it('a stale verified timestamp is overdue, not fresh', async () => {
     await renderPane({
       verifiedRecoveryPoint: {
         snapshotId: 'snap-old', verifiedAt: new Date(Date.now() - 96 * 3_600_000).toISOString(),
@@ -227,10 +241,12 @@ describe('Settings → Backup pane (Stage04 B1b2 truthful status)', () => {
         commitSequence: 5, evidenceSha256: null,
       },
     });
-    expect(screen.getByTestId('health-label').textContent).toContain('Verified point stale');
+    const label = screen.getByTestId('health-label');
+    expect(label.textContent).toContain('Backup overdue');
+    expect(label.closest('.status-card')?.className).not.toContain('good');
   });
 
-  it('an invalid verified timestamp says "verification time unavailable" — never "Invalid Date" (finding 3)', async () => {
+  it('an invalid verified timestamp flags unknown time — never "Invalid Date" (finding 3)', async () => {
     await renderPane({
       verifiedRecoveryPoint: {
         snapshotId: 'snap-bad', verifiedAt: 'not-a-time', scope: 'DEVICE',
@@ -244,7 +260,7 @@ describe('Settings → Backup pane (Stage04 B1b2 truthful status)', () => {
       },
     });
     const text = document.body.textContent ?? '';
-    expect(text).toContain('verification time unavailable');
+    expect(text).toContain('Backup time unknown');
     expect(text).not.toContain('Invalid Date');
   });
 
@@ -261,7 +277,7 @@ describe('Settings → Backup pane (Stage04 B1b2 truthful status)', () => {
         commitSequence: 6, evidenceSha256: null,
       },
     });
-    expect(screen.getByTestId('health-label').textContent).toContain('Verified recovery point in folder');
+    expect(screen.getByTestId('health-label').textContent).toContain('Protected');
     const line = screen.getByTestId('verified-point').textContent ?? '';
     expect(line).toContain('library');
     expect(line).not.toContain('this device');
@@ -275,9 +291,9 @@ describe('Settings → Backup pane (Stage04 B1b2 truthful status)', () => {
       verifiedRecoveryPoint: null,
       retentionReason: 'DB_ONLY snapshots are limited and never anchor-promoting',
     });
-    const label = screen.getByTestId('health-label').textContent ?? '';
-    expect(label).toContain('not retention-qualified');
-    expect(label).not.toContain('Verified');
+    const label = screen.getByTestId('health-label');
+    expect(label.textContent).toContain('Backup not verified');
+    expect(label.closest('.status-card')?.className).not.toContain('good');
     expect(screen.getByTestId('limitation-callout').textContent).toContain(
       'No verified recovery point yet',
     );
@@ -319,17 +335,16 @@ describe('Settings → Backup pane (Stage07 B2b2 — K5/K6 matrix)', () => {
     await new Promise((r) => setTimeout(r, 0));
   }
 
-  it('finding 1: a FUTURE verified timestamp (24h ahead) is freshness unknown — never green, never "just now"', async () => {
+  it('finding 1: a FUTURE verified timestamp (24h ahead) is clock mismatch — never green, never "just now"', async () => {
     await renderPaneFixed({
       verifiedRecoveryPoint: {
         ...backendStatus({}).verifiedRecoveryPoint as Record<string, unknown>,
         verifiedAt: new Date(NOW + 24 * 3_600_000).toISOString(),
       },
     });
-    const label = screen.getByTestId('health-label').textContent ?? '';
-    expect(label).toContain('freshness unknown');
-    expect(label).toContain('clock/time unknown');
-    expect(label).not.toContain('just now');
+    expect(screen.getByTestId('health-label').textContent).toContain('Clock mismatch');
+    expect(screen.getByTestId('health-summary').textContent).toContain('clock/time unknown');
+    expect(document.body.textContent).not.toContain('just now');
     const card = screen.getByTestId('health-label').closest('.status-card');
     expect(card?.className).not.toContain('good');
     expect(screen.queryByTestId('limitation-callout')).toBeTruthy();
@@ -342,18 +357,17 @@ describe('Settings → Backup pane (Stage07 B2b2 — K5/K6 matrix)', () => {
         verifiedAt: new Date(NOW + 1).toISOString(),
       },
     });
-    const label = screen.getByTestId('health-label').textContent ?? '';
-    expect(label).toContain('freshness unknown');
+    expect(screen.getByTestId('health-label').textContent).toContain('Clock mismatch');
   });
 
-  it('exactly 48h old is stale, 47h59m is still fresh (bounded interval)', async () => {
+  it('exactly 48h old is overdue, 47h59m is still fresh (bounded interval)', async () => {
     await renderPaneFixed({
       verifiedRecoveryPoint: {
         ...backendStatus({}).verifiedRecoveryPoint as Record<string, unknown>,
         verifiedAt: new Date(NOW - 48 * 3_600_000).toISOString(),
       },
     });
-    expect(screen.getByTestId('health-label').textContent).toContain('Verified point stale');
+    expect(screen.getByTestId('health-label').textContent).toContain('Backup overdue');
   });
 
   it('finding 2: a rejected status read shows a same-screen Retry, recovers without leaving the pane', async () => {
@@ -364,7 +378,6 @@ describe('Settings → Backup pane (Stage07 B2b2 — K5/K6 matrix)', () => {
     render(Backup);
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
-    // Rejected read: alert + retry control, no status card to misread.
     expect(screen.getByTestId('status-error')).toBeTruthy();
     const retry = screen.getByTestId('retry-status');
     expect(retry.textContent).toContain('Retry');
@@ -373,10 +386,7 @@ describe('Settings → Backup pane (Stage07 B2b2 — K5/K6 matrix)', () => {
     await fireEvent.click(retry);
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
-    // Same-screen recovery: the real card is back.
-    expect(screen.getByTestId('health-label').textContent).toContain(
-      'Verified recovery point in folder',
-    );
+    expect(screen.getByTestId('health-label').textContent).toContain('Protected');
     expect(screen.queryByTestId('status-error')).toBeNull();
   });
 
@@ -400,7 +410,7 @@ describe('Settings → Backup pane (Stage07 B2b2 — K5/K6 matrix)', () => {
     render(Backup);
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
-    expect(screen.getByTestId('health-label').textContent).toContain('Verified recovery point');
+    expect(screen.getByTestId('health-label').textContent).toContain('Protected');
 
     mockInvoke.mockRejectedValueOnce(new Error('refresh failed'));
     await fireEvent.click(screen.getByTestId('refresh-status'));
@@ -420,10 +430,8 @@ describe('Settings → Backup pane (Stage07 B2b2 — K5/K6 matrix)', () => {
     render(Backup);
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
-    expect(screen.getByTestId('health-label').textContent).toContain('Verified recovery point');
+    expect(screen.getByTestId('health-label').textContent).toContain('Protected');
 
-    // Route every later call through capturable deferreds; the run-now
-    // command resolves immediately so its finally-refresh enters play.
     const pending: Array<(v: unknown) => void> = [];
     mockInvoke.mockImplementation((cmd: string) => {
       if (cmd === 'backup_run_now')
@@ -431,20 +439,17 @@ describe('Settings → Backup pane (Stage07 B2b2 — K5/K6 matrix)', () => {
       return new Promise((resolve) => pending.push(resolve));
     });
 
-    // Refresh click (older sequence) — its reply stays pending…
     await fireEvent.click(screen.getByTestId('refresh-status'));
     await new Promise((r) => setTimeout(r, 0));
-    // …then a run-now completes; its finally-refresh is the NEWER
-    // sequence and resolves FIRST with green.
     await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
     await new Promise((r) => setTimeout(r, 0));
     expect(pending.length).toBe(2);
-    pending[1](green); // newer seq resolves
+    pending[1](green);
     await new Promise((r) => setTimeout(r, 0));
-    pending[0](stale); // older seq resolves LAST with stale data
+    pending[0](stale);
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
-    expect(screen.getByTestId('health-label').textContent).toContain('Verified recovery point');
+    expect(screen.getByTestId('health-label').textContent).toContain('Protected');
     expect(screen.queryByTestId('status-error')).toBeNull();
   });
 
@@ -456,7 +461,7 @@ describe('Settings → Backup pane (Stage07 B2b2 — K5/K6 matrix)', () => {
     render(Backup);
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
-    expect(screen.getByTestId('health-label').textContent).toContain('Verified recovery point');
+    expect(screen.getByTestId('health-label').textContent).toContain('Protected');
   });
 
   it('run-now renders the STRUCTURED outcome: queued upload is honest progress, not "verified"', async () => {
@@ -518,10 +523,13 @@ describe('Settings → Backup pane (Stage07 B2b2 — K5/K6 matrix)', () => {
         evidenceSha256: 'e'.repeat(64),
       },
     });
-    expect(screen.getByTestId('health-label').textContent).toContain('Verified on backup server');
+    expect(screen.getByTestId('health-label').textContent).toContain('Protected');
+    expect(screen.getByTestId('health-summary').textContent).toContain('backup server');
     const facts = screen.getAllByTestId('remote-fact').map((el) => el.textContent);
     expect(facts.some((f) => f?.includes('remote current anchor') && f.includes('current'))).toBe(true);
-    expect(facts.some((f) => f?.includes('pending upload') && f.includes('awaiting independent verification'))).toBe(true);
+    expect(facts.some((f) => f?.includes('pending upload') && f.includes('waiting for server confirmation'))).toBe(true);
+    // Raw camelCase enum must never leak into the UI.
+    expect(document.body.textContent).not.toContain('awaitingVerification');
   });
 
   it('agent with unreachable target shows the honest unavailable limitation, no green', async () => {
@@ -538,8 +546,9 @@ describe('Settings → Backup pane (Stage07 B2b2 — K5/K6 matrix)', () => {
       lastAttemptOutcome: 'failed',
       retentionReason: 'remote agent protection is determined by the live current-anchor read',
     });
-    const label = screen.getByTestId('health-label').textContent ?? '';
-    expect(label).toContain('FAILED');
+    const label = screen.getByTestId('health-label');
+    expect(label.textContent).toContain('Backup server unreachable');
+    expect(label.closest('.status-card')?.className).not.toContain('good');
     const facts = screen.getAllByTestId('remote-fact').map((el) => el.textContent);
     expect(facts.some((f) => f?.includes('unreachable'))).toBe(true);
     expect(
@@ -657,23 +666,19 @@ describe('Settings → Backup pane (Stage09 P1/P2 — live point without a local
       verifiedRecoveryPoint: agentVerifiedPoint(new Date(NOW - 2 * 3_600_000).toISOString()),
     });
     const label = screen.getByTestId('health-label');
-    // The live authenticated point renders on its OWN facts…
-    expect(label.textContent).toContain('Verified on backup server');
-    expect(label.textContent).not.toContain('Never ran');
+    expect(label.textContent).toContain('Protected');
+    expect(screen.getByTestId('health-summary').textContent).toContain('backup server');
+    expect(label.textContent).not.toContain('No backup yet');
     const card = label.closest('.status-card');
     expect(card?.className).toContain('good');
-    // …the verified point + coverage are visible without any attempt…
     expect(screen.getByTestId('verified-point').textContent).toContain('this device');
-    // …the remote current fact is visible…
     const facts = screen.getAllByTestId('remote-fact').map((el) => el.textContent);
     expect(facts.some((f) => f?.includes('remote current anchor') && f.includes('verified current'))).toBe(true);
-    // …and the missing LOCAL attempt record is its own honest line.
     expect(screen.getByTestId('no-attempt').textContent).toContain('no local attempt recorded');
-    // Protected on the live read → no limitation callout.
     expect(screen.queryByTestId('limitation-callout')).toBeNull();
   });
 
-  it('P1: no attempt WITHOUT any verified point stays an honest red "Never ran" + the first-backup limitation (no fabricated attempt facts)', async () => {
+  it('P1: no attempt WITHOUT any verified point stays an honest red "No backup yet" + the first-backup limitation (no fabricated attempt facts)', async () => {
     await renderPaneFixed({
       everRan: false,
       lastRunAt: null,
@@ -689,7 +694,7 @@ describe('Settings → Backup pane (Stage09 P1/P2 — live point without a local
       verifiedRecoveryPoint: null,
     });
     const label = screen.getByTestId('health-label');
-    expect(label.textContent).toContain('Never ran');
+    expect(label.textContent).toContain('No backup yet');
     const card = label.closest('.status-card');
     expect(card?.className).toContain('bad');
     expect(screen.queryByTestId('verified-point')).toBeNull();
@@ -710,19 +715,16 @@ describe('Settings → Backup pane (Stage09 P1/P2 — live point without a local
       sourceQualificationConfigured: true,
     });
     const body = document.body.textContent ?? '';
-    // Neutral pending wording: awaiting independent verification, no
-    // verified current point YET.
-    expect(body).toContain('awaiting independent verification');
+    expect(body).toContain('waiting for independent verification');
     expect(body).toContain('no verified current point yet');
-    // NEVER the trust-mismatch family of wording for noAnchor.
     expect(body).not.toContain('re-import');
     expect(body).not.toContain('does not match imported expectations');
     const facts = screen.getAllByTestId('remote-fact').map((el) => el.textContent);
     expect(facts.some((f) => f?.includes('remote current anchor') && f.includes('none yet'))).toBe(true);
     expect(facts.some((f) => f?.includes('pending upload'))).toBe(true);
-    // Not green: no verified point exists.
     const card = screen.getByTestId('health-label').closest('.status-card');
     expect(card?.className).not.toContain('good');
+    expect(card?.className).toContain('info');
   });
 
   it('P2: noAnchor WITHOUT pending honestly asks for the first backup/verification — still no trust-mismatch wording', async () => {
@@ -739,10 +741,10 @@ describe('Settings → Backup pane (Stage09 P1/P2 — live point without a local
       verifiedRecoveryPoint: null,
     });
     const body = document.body.textContent ?? '';
-    expect(body).toContain('No verified recovery point on the backup server yet');
+    expect(body).toContain('No verified backup on the backup server yet');
     expect(body).not.toContain('re-import');
     expect(body).not.toContain('does not match imported expectations');
-    expect(screen.getByTestId('health-label').textContent).toContain('FAILED');
+    expect(screen.getByTestId('health-label').textContent).toContain('Last backup failed');
   });
 
   it('P2 unchanged positive: a GENUINE wrong-target (unqualified) KEEPS the mismatch wording and re-import instruction', async () => {
@@ -759,7 +761,7 @@ describe('Settings → Backup pane (Stage09 P1/P2 — live point without a local
     });
     const body = document.body.textContent ?? '';
     expect(body).toContain('does not match the imported trust expectations');
-    expect(body).toContain('re-import the admin trust export');
+    expect(body).toContain('re-import the clinic trust export');
     const facts = screen.getAllByTestId('remote-fact').map((el) => el.textContent);
     expect(facts.some((f) => f?.includes('does not match imported expectations'))).toBe(true);
   });
@@ -777,10 +779,9 @@ describe('Settings → Backup pane (Stage09 P1/P2 — live point without a local
       verifiedRecoveryPoint: agentVerifiedPoint(new Date(NOW - 96 * 3_600_000).toISOString()),
     });
     const label = screen.getByTestId('health-label');
-    expect(label.textContent).toContain('Verified point stale');
+    expect(label.textContent).toContain('Backup overdue');
     const card = label.closest('.status-card');
     expect(card?.className).not.toContain('good');
-    // The no-attempt fact line is still present alongside.
     expect(screen.getByTestId('no-attempt')).toBeTruthy();
   });
 });
@@ -884,5 +885,112 @@ describe('Settings → Backup pane (backup pipeline hardening regressions)', () 
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
     expect(removeBtn.disabled).toBe(false);
+  });
+
+  it('U3: displays text-only (audio-free) libraries honestly without misleading "0 captured" primary text', async () => {
+    await renderPane({
+      verifiedRecoveryPoint: {
+        ...(backendStatus({}).verifiedRecoveryPoint as Record<string, unknown>),
+        coverage: {
+          scope: 'DEVICE',
+          required: 0,
+          captured: 0,
+          excludedRemote: 0,
+          pending: 0,
+          missingRequired: 0,
+          unknown: 0,
+          audioFree: 100,
+          pendingReservations: 0,
+          recordingCount: 100,
+        },
+      },
+    });
+    const cov = screen.getByTestId('coverage-summary').textContent ?? '';
+    expect(cov).toContain('100 clinical notes');
+    expect(cov).toContain('100 text-only notes');
+    expect(cov).not.toContain('0 captured');
+  });
+
+  it('U3: shows Backup drive reconnected when destinationMissing && destinationPresent', async () => {
+    await renderPane({
+      destinationKind: 'folder',
+      destinationMissing: true,
+      destinationPresent: true,
+      destDisplayName: 'ClinicUSB',
+    });
+    expect(screen.getByTestId('health-label').textContent).toContain('Backup drive reconnected');
+    expect(screen.getByTestId('health-summary').textContent).toContain('ClinicUSB');
+  });
+
+  it('U3: supports inline Change folder, Save time, 1-click Update backup tool, and plain-English failure guidance', async () => {
+    mockOpenDialog.mockResolvedValueOnce('/Volumes/NewClinicUSB');
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') {
+        return Promise.resolve(
+          JSON.parse(
+            JSON.stringify(
+              backendStatus({
+                toolCopyOk: false,
+                scheduleInstalled: true,
+                scheduleHour: 3,
+                scheduleMinute: 15,
+                failureCode: 'disk_full',
+                lastAttemptFailure: 'ENOSPC',
+              }),
+            ),
+          ),
+        );
+      }
+      if (cmd === 'backup_test_destination') {
+        return Promise.resolve({
+          writable: true,
+          freeBytes: 50_000_000_000,
+          problem: null,
+          isInsideAppData: false,
+          isRemovableVolume: true,
+          estimatedBackupBytes: 100_000,
+        });
+      }
+      if (cmd === 'backup_configure_folder') {
+        return Promise.resolve({ backup_dest_path: '/Volumes/NewClinicUSB' });
+      }
+      if (cmd === 'backup_install_schedule') return Promise.resolve('Scheduled');
+      if (cmd === 'backup_refresh_tool_copy') return Promise.resolve('Backup tool updated');
+      return Promise.resolve({});
+    });
+
+    render(Backup);
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Plain-English failure remediation card for disk_full
+    expect(screen.getByTestId('failure-guidance').textContent).toContain('Backup drive is full');
+
+    // 1-click Update backup tool
+    await fireEvent.click(screen.getByTestId('update-backup-tool'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockInvoke).toHaveBeenCalledWith('backup_refresh_tool_copy');
+
+    // Inline Change folder
+    await fireEvent.click(screen.getByTestId('change-folder-btn'));
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockInvoke).toHaveBeenCalledWith('backup_configure_folder', {
+      destPath: '/Volumes/NewClinicUSB',
+    });
+
+    // Inline Save schedule time
+    const timeInput = screen.getByTestId('inline-schedule-time') as HTMLInputElement;
+    await fireEvent.input(timeInput, { target: { value: '04:30' } });
+    await fireEvent.click(screen.getByTestId('save-schedule-time'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockInvoke).toHaveBeenCalledWith('backup_install_schedule', {
+      hour: 4,
+      minute: 30,
+      url: null,
+      token: null,
+      destPath: null,
+    });
   });
 });

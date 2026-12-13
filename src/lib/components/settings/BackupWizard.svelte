@@ -3,23 +3,28 @@
   import { open } from '@tauri-apps/plugin-dialog';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { settings } from '../../stores/settings.svelte';
+  import { formatError } from '../../types/errors';
+  import { formatBytesHuman } from '../../utils/backupErrors';
   import {
     backupConfigureFolder,
+    checkBackupSameVolume,
     configureBackupAgent,
     describeWhen,
-    getBackupStatus,
     escrowInit,
     escrowVerify,
+    getBackupStatus,
     installBackupSchedule,
     onBackupJobEvent,
     parseTimeOfDay,
     runBackupNow,
     testBackupAgent,
     testBackupDestination,
+    uninstallBackupSchedule,
     type AgentProbe,
     type BackupJobEvent,
     type BackupJobResult,
     type DestinationProbe,
+    type SameVolumeCheck,
   } from '../../api/backup';
 
   interface Props {
@@ -40,8 +45,23 @@
     { id: 'firstrun', label: 'First backup' },
   ];
 
+  // Cross-platform OS-aware labels (never hardcode "Mac"/"Finder" on Windows/Linux).
+  function detectPlatform(): 'mac' | 'windows' | 'linux' {
+    if (typeof navigator === 'undefined') return 'mac';
+    const ua = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`.toLowerCase();
+    if (ua.includes('win')) return 'windows';
+    if (ua.includes('mac')) return 'mac';
+    if (ua.includes('linux')) return 'linux';
+    return 'mac';
+  }
+  const platform = detectPlatform();
+  const fileManagerLabel =
+    platform === 'mac' ? 'Finder' : platform === 'windows' ? 'File Explorer' : 'file manager';
+
   let step = $state<Step>('destination');
   let kind = $state<'folder' | 'agent' | null>(null);
+  /** Distinct UI selection between USB drive vs local/cloud folder (both save as 'folder'). */
+  let folderSubtype = $state<'usb' | 'local-folder' | null>(null);
   let folderPath = $state('');
   let probe = $state<DestinationProbe | null>(null);
   let probing = $state(false);
@@ -52,6 +72,7 @@
   // Stage07 B2b2: manual NONSECRET admin trust-export import, saved
   // explicitly — independent of installing a schedule.
   let trustExport = $state('');
+  let trustFileInput: HTMLInputElement | undefined = $state();
   let savingConfig = $state(false);
   let saveError = $state<string | null>(null);
   let savedConfig = $state<{ targetId: string; scope: string; url: string } | null>(null);
@@ -60,18 +81,29 @@
   let persistedFolderPath = $state<string | null>(null);
   let folderProbeSeq = 0;
   let agentProbeSeq = 0;
+  let sameVolumeSeq = 0;
 
   let escrowDir = $state('');
   let escrowBusy = $state(false);
-  let escrowResult = $state<{ sheetPath: string; usbPath: string } | null>(null);
+  let escrowResult = $state<{ sheetPath: string; usbPath: string; recoveryDomain?: string } | null>(
+    null,
+  );
   let escrowVerified = $state(false);
   let escrowError = $state<string | null>(null);
   let sheetConfirmed = $state(false);
+  let sameVolumeCheck = $state<SameVolumeCheck | null>(null);
+  let sameVolumeAcknowledged = $state(false);
+  /** When Backup Server needs a recovery key first, return to Step 1 after creating it. */
+  let returnToAgentAfterEscrow = $state(false);
+  let recoveryDomain = $state<string | null>(null);
+  let copiedDomain = $state(false);
 
   let time = $state('03:30');
   let scheduleBusy = $state(false);
   let scheduleError = $state<string | null>(null);
   let scheduleInstalled = $state(false);
+  let existingScheduleInstalled = $state(false);
+  let manualOnlyChosen = $state(false);
 
   let jobLines = $state<BackupJobEvent[]>([]);
   let jobRunning = $state(false);
@@ -80,14 +112,6 @@
   let jobResult = $state<BackupJobResult | null>(null);
   let jobError = $state<string | null>(null);
 
-  // Stage09 P4: SAME-screen read-only `Refresh backup status` after a
-  // status-write failure — fenced against stale replies (monotonic
-  // sequence) and unmount. It shows the latest authoritative SAVED
-  // facts or an honest read error; it can NEVER clear the original
-  // status-write-failed warning, manufacture a repaired persistence or
-  // flip statusWriteFailed — only a NEW actual backup_run_now result
-  // without a status-write failure replaces the uncertain attempt
-  // (runFirstBackup overwrites jobResult wholesale).
   let statusRefresh = $state<{ detail: string; fresh: boolean } | null>(null);
   let refreshSeq = 0;
   let statusRefreshing = $state(false);
@@ -96,8 +120,6 @@
 
   onMount(() => {
     return () => {
-      // Cleanup after unmount: a delayed reply resolves into a disposed
-      // component and is dropped, not rendered.
       wizardDisposed = true;
     };
   });
@@ -108,7 +130,7 @@
     refreshError = null;
     try {
       const s = await getBackupStatus();
-      if (wizardDisposed || seq !== refreshSeq) return; // stale/unmounted reply
+      if (wizardDisposed || seq !== refreshSeq) return;
       const vp = s.verifiedRecoveryPoint;
       statusRefresh = {
         detail: vp
@@ -119,19 +141,12 @@
     } catch (e) {
       if (wizardDisposed || seq !== refreshSeq) return;
       statusRefresh = null;
-      refreshError = e instanceof Error ? e.message : String(e);
+      refreshError = formatError(e) || 'Could not read saved backup status.';
     } finally {
       if (!wizardDisposed && seq === refreshSeq) statusRefreshing = false;
     }
   }
 
-  // Reflected current configuration (Settings pane / onboarding both
-  // start the wizard fresh, but existing users shouldn't have to re-enter
-  // a token the app deliberately never shows again).
-  // Default `schedSupported = false` so a failed status read on Windows/Linux
-  // never locks the user onto the macOS-only schedule step.
-  // Default `skipEscrow = false` so clinicians must explicitly confirm they
-  // still have their printed recovery sheet rather than blindly skipping escrow.
   let schedSupported = $state(false);
   let alreadyEscrowed = $state(false);
   let skipEscrow = $state(false);
@@ -152,20 +167,22 @@
         if (wizardDisposed) return;
         schedSupported = status.scheduleSupported;
         alreadyEscrowed = status.wrappingKeyPresent;
+        existingScheduleInstalled = status.scheduleInstalled;
         hasStoredToken = status.hasAppendToken;
         storedQualificationConfigured = status.sourceQualificationConfigured;
-        const cfgUrl = (settings.state.backup_target_url ?? '').trim();
+        if (status.recoveryDomain) {
+          recoveryDomain = status.recoveryDomain;
+        }
+        const cfgUrl = (settings.state.backup_target_url ?? status.targetUrl ?? '').trim();
         if (status.destinationKind === 'agent' && cfgUrl) {
           storedAgentUrl = cfgUrl;
         }
-        // Only seed kind/agentUrl when the user has not already interacted.
         if (kind === null && status.destinationKind === 'agent') {
           kind = 'agent';
           agentUrl = cfgUrl;
         }
       } catch {
-        // Status fetch failing must not block the wizard — the probes at
-        // each step surface real problems.
+        // Status fetch failing must not block the wizard.
       }
     })();
   });
@@ -177,16 +194,18 @@
     return typeof selected === 'string' ? selected : null;
   }
 
-  async function chooseFolderDest() {
+  async function chooseFolderDest(subtype: 'usb' | 'local-folder') {
     const seq = ++folderProbeSeq;
     probe = null;
     folderSaveError = null;
     persistedFolderPath = null;
+    manualOnlyChosen = false;
     const p = await pickFolder();
     if (wizardDisposed || seq !== folderProbeSeq) return;
     if (!p) return;
     folderPath = p;
     kind = 'folder';
+    folderSubtype = subtype;
     probing = true;
     try {
       const res = await testBackupDestination(folderPath);
@@ -197,7 +216,10 @@
       probe = {
         writable: false,
         freeBytes: null,
-        problem: e instanceof Error ? e.message : String(e),
+        problem: formatError(e) || 'Could not check that folder.',
+        isInsideAppData: false,
+        isRemovableVolume: null,
+        estimatedBackupBytes: null,
       };
     } finally {
       if (!wizardDisposed && seq === folderProbeSeq) probing = false;
@@ -212,13 +234,40 @@
     savedConfig = null;
   }
 
+  function handleTrustFileChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string' && !wizardDisposed) {
+        trustExport = reader.result;
+        invalidateAgentEdit();
+      }
+    };
+    reader.onerror = () => {
+      if (!wizardDisposed) saveError = 'Could not read the selected trust export file.';
+    };
+    reader.readAsText(file);
+    input.value = '';
+  }
+
+  async function copyRecoveryDomain() {
+    if (!recoveryDomain) return;
+    try {
+      await navigator.clipboard.writeText(recoveryDomain);
+      copiedDomain = true;
+      setTimeout(() => (copiedDomain = false), 1500);
+    } catch {
+      // Clipboard may be unavailable; domain remains selectable in <code>.
+    }
+  }
+
   async function testAgent() {
     const seq = ++agentProbeSeq;
     agentProbe = null;
     agentTesting = true;
     try {
-      // The optional trust export travels with the probe so the target
-      // is checked against the IMPORTED expectations, not self-attested.
       const res = await testBackupAgent(
         agentUrl,
         agentToken,
@@ -228,15 +277,28 @@
       agentProbe = res;
     } catch (e) {
       if (wizardDisposed || seq !== agentProbeSeq) return;
-      agentProbe = { ok: false, problem: e instanceof Error ? e.message : String(e) };
+      agentProbe = { ok: false, problem: formatError(e) || 'Could not reach the backup server.' };
     } finally {
       if (!wizardDisposed && seq === agentProbeSeq) agentTesting = false;
     }
   }
 
+  const agentMatchesStored = $derived(
+    storedAgentUrl.length > 0 && normalizeUrl(agentUrl) === normalizeUrl(storedAgentUrl),
+  );
+  const canRotateTokenWithoutTrustJson = $derived(
+    agentMatchesStored && storedQualificationConfigured && agentToken.trim().length > 0,
+  );
+  const canSaveTargetConfig = $derived(
+    !savingConfig &&
+      agentUrl.trim().length > 0 &&
+      (trustExport.trim().length > 0 || canRotateTokenWithoutTrustJson),
+  );
+
   // Stage07 B2b2: persist destination + expectations WITHOUT installing
   // any schedule — one backend transaction; blank token keeps the stored
-  // credential for the SAME target.
+  // credential for the SAME target; blank trust export keeps stored
+  // expectations when rotating the token for the SAME already-qualified URL.
   async function saveTargetConfig() {
     saveError = null;
     savedConfig = null;
@@ -246,7 +308,7 @@
       const r = await configureBackupAgent(
         urlToSave,
         agentToken.trim() ? agentToken.trim() : null,
-        trustExport.trim(),
+        trustExport.trim() ? trustExport.trim() : null,
       );
       if (wizardDisposed) return;
       savedConfig = { targetId: r.targetId, scope: r.scope, url: urlToSave };
@@ -254,21 +316,16 @@
       storedQualificationConfigured = true;
       hasStoredToken = true;
       agentToken = '';
-      // Refresh committed settings so subsequent save_settings calls never
-      // overwrite backend-persisted backup target/qualification fields.
       await settings.load();
     } catch (e) {
       if (!wizardDisposed) {
-        saveError = e instanceof Error ? e.message : String(e);
+        saveError = formatError(e) || 'Could not save backup server settings.';
       }
     } finally {
       if (!wizardDisposed) savingConfig = false;
     }
   }
 
-  const agentMatchesStored = $derived(
-    storedAgentUrl.length > 0 && normalizeUrl(agentUrl) === normalizeUrl(storedAgentUrl),
-  );
   const agentHasUnsavedEdits = $derived(
     agentToken.trim().length > 0 || trustExport.trim().length > 0,
   );
@@ -286,10 +343,6 @@
 
   const destOk = $derived.by(() => {
     if (kind === 'folder') return probe?.writable === true;
-    // P1 #19: an agent destination may only advance once `configureBackupAgent`
-    // has actually persisted the current URL + trust expectations (or an
-    // already-configured qualified target matches the current URL with no
-    // unsaved edits). Never advance on raw unsaved inputs.
     if (kind === 'agent') {
       if (agentUrl.trim().length === 0) return false;
       return agentSavedForCurrentUrl || agentAlreadyConfigured;
@@ -297,9 +350,46 @@
     return false;
   });
 
+  const tightSpaceWarning = $derived.by(() => {
+    if (!probe || probe.freeBytes == null || probe.estimatedBackupBytes == null) return false;
+    if (probe.estimatedBackupBytes <= 0) return false;
+    return probe.freeBytes < probe.estimatedBackupBytes * 2;
+  });
+
+  const sameVolumeRisk = $derived(
+    sameVolumeCheck !== null &&
+      (sameVolumeCheck.sameVolume === true || sameVolumeCheck.overlapsPath),
+  );
+  const sameVolumeUnknown = $derived(
+    kind === 'folder' &&
+      folderPath.length > 0 &&
+      escrowDir.trim().length > 0 &&
+      sameVolumeCheck !== null &&
+      sameVolumeCheck.sameVolume === null &&
+      !sameVolumeCheck.overlapsPath,
+  );
+
+  async function refreshSameVolumeCheck(candidateEscrowDir: string) {
+    const seq = ++sameVolumeSeq;
+    sameVolumeCheck = null;
+    sameVolumeAcknowledged = false;
+    if (kind !== 'folder' || !folderPath || !candidateEscrowDir.trim()) return;
+    try {
+      const check = await checkBackupSameVolume(candidateEscrowDir.trim(), folderPath);
+      if (wizardDisposed || seq !== sameVolumeSeq) return;
+      sameVolumeCheck = check;
+    } catch {
+      if (wizardDisposed || seq !== sameVolumeSeq) return;
+      sameVolumeCheck = { sameVolume: null, overlapsPath: false };
+    }
+  }
+
   async function chooseEscrowDir() {
     const p = await pickFolder();
-    if (p) escrowDir = p;
+    if (p) {
+      escrowDir = p;
+      await refreshSameVolumeCheck(p);
+    }
   }
 
   async function runEscrow() {
@@ -310,22 +400,29 @@
     sheetConfirmed = false;
     try {
       const res = await escrowInit(escrowDir.trim());
-      // Verification of recovery material is not optional — run it for
-      // both artifacts immediately before exposing verified paths.
       await escrowVerify(res.sheetPath);
       await escrowVerify(res.usbPath);
       if (wizardDisposed) return;
       escrowResult = res;
+      if (res.recoveryDomain) {
+        recoveryDomain = res.recoveryDomain;
+      }
+      alreadyEscrowed = true;
       escrowVerified = true;
     } catch (e) {
       if (!wizardDisposed) {
         escrowResult = null;
         escrowVerified = false;
-        escrowError = e instanceof Error ? e.message : String(e);
+        escrowError = formatError(e) || 'Could not generate recovery files.';
       }
     } finally {
       if (!wizardDisposed) escrowBusy = false;
     }
+  }
+
+  function startEscrowFirstForAgent() {
+    returnToAgentAfterEscrow = true;
+    step = 'escrow';
   }
 
   async function installSchedule() {
@@ -343,9 +440,6 @@
         h,
         m,
         kind === 'agent' ? trimmedUrl : null,
-        // Blank token means "keep the stored one" — an empty string
-        // would be treated by merge_destination as an explicit override
-        // and wipe the stored secret.
         kind === 'agent' && agentToken.trim() ? agentToken.trim() : null,
         kind === 'folder' ? folderPath : null,
       );
@@ -359,14 +453,54 @@
         hasStoredToken = false;
         storedAgentUrl = '';
         storedQualificationConfigured = false;
+        persistedFolderPath = folderPath;
       }
       scheduleInstalled = true;
-      // Refresh committed settings so subsequent save_settings calls never
-      // overwrite backend-persisted backup destination/schedule fields.
+      existingScheduleInstalled = true;
+      manualOnlyChosen = false;
       await settings.load();
     } catch (e) {
       if (!wizardDisposed) {
-        scheduleError = e instanceof Error ? e.message : String(e);
+        scheduleError = formatError(e) || 'Could not install the backup schedule.';
+      }
+    } finally {
+      if (!wizardDisposed) scheduleBusy = false;
+    }
+  }
+
+  /** macOS "Manual backups only": persists the folder destination AND removes
+   *  any existing launchd schedule (propagating unload/removal failures loudly
+   *  instead of claiming manual-only success while a schedule still runs). */
+  async function chooseManualOnly() {
+    scheduleError = null;
+    folderSaveError = null;
+    scheduleBusy = true;
+    try {
+      if (existingScheduleInstalled) {
+        await uninstallBackupSchedule();
+        if (wizardDisposed) return;
+        existingScheduleInstalled = false;
+        scheduleInstalled = false;
+      }
+      if (kind === 'folder' && folderPath && persistedFolderPath !== folderPath) {
+        const committed = await backupConfigureFolder(folderPath);
+        if (wizardDisposed) return;
+        if (typeof settings.applyCommitted === 'function') {
+          settings.applyCommitted(committed);
+        } else {
+          await settings.load();
+        }
+        persistedFolderPath = folderPath;
+        savedConfig = null;
+        hasStoredToken = false;
+        storedAgentUrl = '';
+        storedQualificationConfigured = false;
+      }
+      manualOnlyChosen = true;
+    } catch (e) {
+      if (!wizardDisposed) {
+        manualOnlyChosen = false;
+        scheduleError = formatError(e) || 'Could not switch to manual backups only.';
       }
     } finally {
       if (!wizardDisposed) scheduleBusy = false;
@@ -378,11 +512,6 @@
     jobRunning = true;
     jobResult = null;
     jobError = null;
-    // Stage09 P4: a NEW actual run supersedes the previous refresh
-    // display — the status-write-failed warning itself is carried by
-    // the NEW jobResult, never silently repaired by a refresh. A
-    // refresh still in flight from BEFORE this run is fenced out
-    // (its reply predates the new attempt and is dropped).
     refreshSeq++;
     statusRefresh = null;
     refreshError = null;
@@ -393,15 +522,13 @@
           if (!wizardDisposed) jobLines.push(e);
         });
       } catch {
-        // Event subscription failure is non-fatal: run the backup anyway.
+        // Non-fatal
       }
       const res = await runBackupNow();
       if (!wizardDisposed) jobResult = res;
     } catch (e) {
-      // A rejected command is a FAILED run for UI purposes — honest,
-      // never a fabricated native success.
       if (!wizardDisposed) {
-        jobError = e instanceof Error ? e.message : String(e);
+        jobError = formatError(e) || 'Backup job could not start.';
         jobResult = { outcome: 'failed', statusWriteFailed: false };
       }
     } finally {
@@ -417,7 +544,7 @@
   const escrowStepOk = $derived(
     (escrowVerified && sheetConfirmed) || (alreadyEscrowed && skipEscrow),
   );
-  const scheduleStepOk = $derived(scheduleInstalled || !schedSupported);
+  const scheduleStepOk = $derived(scheduleInstalled || manualOnlyChosen || !schedSupported);
 
   async function ensureNonMacFolderConfigured(): Promise<boolean> {
     if (schedSupported || kind !== 'folder' || !folderPath) return true;
@@ -441,7 +568,7 @@
       return true;
     } catch (e) {
       if (!wizardDisposed) {
-        folderSaveError = e instanceof Error ? e.message : String(e);
+        folderSaveError = formatError(e) || 'Could not save the backup folder.';
       }
       return false;
     } finally {
@@ -457,15 +584,22 @@
       if (!(await ensureNonMacFolderConfigured())) return;
       step = 'escrow';
     } else if (step === 'escrow' && escrowStepOk) {
-      step = 'schedule';
+      if (returnToAgentAfterEscrow) {
+        returnToAgentAfterEscrow = false;
+        step = 'destination';
+      } else {
+        step = 'schedule';
+      }
     } else if (step === 'schedule' && scheduleStepOk) {
       if (!(await ensureNonMacFolderConfigured())) return;
       step = 'firstrun';
     }
   }
   function back() {
-    if (step === 'escrow') step = 'destination';
-    else if (step === 'schedule') step = 'escrow';
+    if (step === 'escrow') {
+      returnToAgentAfterEscrow = false;
+      step = 'destination';
+    } else if (step === 'schedule') step = 'escrow';
     else if (step === 'firstrun') step = 'schedule';
   }
 </script>
@@ -483,54 +617,116 @@
   {#if step === 'destination'}
     <h4>Where should your backups live?</h4>
     <p class="hint">
-      Backups are encrypted — they contain no patient-identifying filenames — so an external
-      drive or a cloud-synced folder is safe to carry around.
+      Backups are encrypted with zero patient-identifying filenames, so an external drive or a
+      cloud-synced folder is safe to use.
     </p>
     <div class="cards">
-      <button class="card" class:selected={kind === 'folder'} onclick={chooseFolderDest}>
+      <button
+        type="button"
+        class="card"
+        class:selected={kind === 'folder' && folderSubtype === 'usb'}
+        onclick={() => void chooseFolderDest('usb')}
+        data-testid="card-usb"
+      >
         <strong>USB or external drive</strong>
-        <span>Plug in a drive and pick it. Unplug it between backups for the strongest protection.</span>
-        {#if kind === 'folder' && folderPath}
-          <code>{folderPath}</code>
-        {/if}
-      </button>
-      <button class="card" class:selected={kind === 'folder'} onclick={chooseFolderDest}>
-        <strong>Folder on this Mac or a network drive</strong>
-        <span>Any folder — including one that syncs to iCloud Drive or Dropbox.</span>
-        {#if kind === 'folder' && folderPath}
+        <span>Recommended: plug in a drive and pick it. Unplug it between backups for strong ransomware protection.</span>
+        {#if kind === 'folder' && folderSubtype === 'usb' && folderPath}
           <code>{folderPath}</code>
         {/if}
       </button>
       <button
+        type="button"
         class="card"
+        class:selected={kind === 'folder' && folderSubtype === 'local-folder'}
+        onclick={() => void chooseFolderDest('local-folder')}
+        data-testid="card-local-folder"
+      >
+        <strong>Folder on this computer or cloud drive</strong>
+        <span>Pick a folder synced to iCloud Drive, OneDrive, Dropbox, or a network share.</span>
+        {#if kind === 'folder' && folderSubtype === 'local-folder' && folderPath}
+          <code>{folderPath}</code>
+        {/if}
+      </button>
+      <button
+        type="button"
+        class="card secondary-card"
         class:selected={kind === 'agent'}
         onclick={() => {
           folderProbeSeq++;
           probing = false;
           kind = 'agent';
+          folderSubtype = null;
         }}
+        data-testid="card-agent"
       >
-        <strong>Backup server (advanced)</strong>
-        <span>An append-only server you run on another machine. Strongest ransomware protection.</span>
+        <strong>Backup server (Clinic IT setup)</strong>
+        <span>
+          An append-only backup server managed by clinic IT (separate from FerriScribe's Office
+          Server).
+        </span>
       </button>
     </div>
+
     {#if probing}<p class="hint">Checking the folder…</p>{/if}
     {#if probe && kind === 'folder'}
       {#if probe.writable}
-        <p class="ok">
+        <p class="ok" data-testid="folder-probe-ok">
           ✓ FerriScribe can write here{probe.freeBytes != null
-            ? ` · ${Math.round(probe.freeBytes / 1e9)} GB free`
+            ? ` · ${formatBytesHuman(probe.freeBytes)} free`
+            : ''}{probe.estimatedBackupBytes != null
+            ? ` (estimated backup size: ~${formatBytesHuman(probe.estimatedBackupBytes)})`
             : ''}
         </p>
+        {#if tightSpaceWarning}
+          <p class="warn-note" role="status" data-testid="low-space-warning">
+            ⚠ Free space looks tight compared to your current recordings. Consider a larger drive.
+          </p>
+        {/if}
+        {#if probe.isRemovableVolume === false}
+          <p class="warn-note" role="status" data-testid="internal-drive-warning">
+            ⚠ This folder looks like it's on this computer's internal drive. Unless it syncs to
+            cloud storage, a hardware failure or theft would lose both live notes and backups.
+          </p>
+        {/if}
       {:else}
-        <p class="err">✗ {probe.problem ?? 'Folder is not usable.'}</p>
+        <p class="err" role="alert" data-testid="folder-probe-error">
+          ✗ {probe.problem ?? 'Folder is not usable.'}
+        </p>
       {/if}
     {/if}
     {#if folderSaveError && kind === 'folder'}
       <p class="err" role="alert" data-testid="folder-save-error">{folderSaveError}</p>
     {/if}
+
     {#if kind === 'agent'}
       <div class="form-group">
+        {#if !alreadyEscrowed && !escrowResult}
+          <div class="escrow-first-banner" data-testid="agent-escrow-first">
+            <p class="hint">
+              <strong>Need your clinic trust export?</strong> Generate your Recovery Key first so
+              FerriScribe can show your machine's Recovery Domain ID for clinic IT.
+            </p>
+            <button
+              type="button"
+              class="btn-secondary"
+              onclick={startEscrowFirstForAgent}
+              data-testid="agent-create-key-first"
+            >
+              Generate Recovery Key first
+            </button>
+          </div>
+        {:else if recoveryDomain}
+          <div class="domain-box" data-testid="recovery-domain-display">
+            <span class="hint">Recovery Domain ID (share with clinic IT for trust export):</span>
+            <div class="domain-row">
+              <code>{recoveryDomain}</code>
+              <button type="button" class="link-btn" onclick={() => void copyRecoveryDomain()}>
+                {copiedDomain ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          </div>
+        {/if}
+
         <label for="wiz-url" class="form-label">Target URL</label>
         <input
           id="wiz-url"
@@ -547,33 +743,56 @@
           type="password"
           bind:value={agentToken}
           oninput={invalidateAgentEdit}
-          placeholder="paste token"
+          placeholder={hasStoredToken && agentMatchesStored
+            ? 'leave blank to keep stored token, or paste new token to rotate'
+            : 'paste token'}
           autocomplete="off"
         />
-        <label for="wiz-trust" class="form-label">Admin trust export (nonsecret qualification JSON)</label>
+        <div class="trust-header">
+          <label for="wiz-trust" class="form-label">
+            Admin trust export (nonsecret qualification JSON)
+          </label>
+          <input
+            bind:this={trustFileInput}
+            type="file"
+            accept=".json,application/json"
+            class="sr-file-input"
+            onchange={handleTrustFileChange}
+            data-testid="trust-json-file-input"
+          />
+          <button
+            type="button"
+            class="link-btn"
+            onclick={() => trustFileInput?.click()}
+            data-testid="load-trust-json-btn"
+          >
+            Load .json file
+          </button>
+        </div>
         <textarea
           id="wiz-trust"
           class="text-input"
           rows="4"
           bind:value={trustExport}
           oninput={invalidateAgentEdit}
-          placeholder="Paste the admin trust export JSON here (nonsecret)"
+          placeholder={storedQualificationConfigured && agentMatchesStored
+            ? 'Already imported for this server — leave blank to keep when rotating token, or paste new JSON to update'
+            : 'Paste the admin trust export JSON here (or click Load .json file)'}
           spellcheck="false"
         ></textarea>
         <p class="hint">
-          Provided by whoever operates the backup server. Nonsecret: it names the target's
-          identity and the verifier's epoch — it never contains a verifier or admin token.
+          Provided by whoever operates the backup server. Nonsecret: it names the target's identity
+          and verifier epoch — it never contains a verifier or admin token.
         </p>
         <div class="agent-actions">
-          <button class="btn-secondary" onclick={testAgent} disabled={agentTesting}>
+          <button type="button" class="btn-secondary" onclick={testAgent} disabled={agentTesting}>
             {agentTesting ? 'Testing…' : 'Test connection'}
           </button>
-          <!-- Stage07 B2b2: explicit save — works WITHOUT installing any
-               schedule; a blank token keeps the stored one (same target). -->
           <button
+            type="button"
             class="btn-secondary"
             onclick={saveTargetConfig}
-            disabled={savingConfig || !agentUrl.trim() || !trustExport.trim()}
+            disabled={!canSaveTargetConfig}
             data-testid="save-target-config"
           >
             {savingConfig ? 'Saving…' : 'Save target configuration'}
@@ -586,8 +805,7 @@
                 ? ' · target presented qualified capabilities matching the trust export'
                 : agentProbe.qualified === false
                   ? ' · NOT qualified (capabilities do not match the trust export)'
-                  : ''}
-              .
+                  : ''}.
             </p>
           {:else}
             <p class="err">✗ {agentProbe.problem}</p>
@@ -611,11 +829,11 @@
   {:else if step === 'escrow'}
     <h4>Print your recovery key</h4>
     <p class="hint">
-      This sheet is the only thing that can unlock your backups on a new machine. Print it and
-      keep it somewhere safe away from this computer (a fire-safe is ideal).
+      This sheet is the only thing that can unlock your backups on a new computer. Print it and keep
+      it somewhere safe away from this computer (such as a locked cabinet or fire-safe).
     </p>
     {#if alreadyEscrowed && !escrowResult}
-      <p class="ok">✓ A recovery key is already set up on this Mac.</p>
+      <p class="ok">✓ A recovery key is already set up on this computer.</p>
       <label class="confirm">
         <input type="checkbox" bind:checked={skipEscrow} />
         I still have my printed recovery sheet
@@ -627,14 +845,41 @@
     {/if}
     {#if !escrowResult && !(alreadyEscrowed && skipEscrow)}
       <div class="form-group">
-        <button class="btn-secondary" onclick={chooseEscrowDir}>
+        <button type="button" class="btn-secondary" onclick={chooseEscrowDir}>
           {escrowDir ? 'Change folder…' : 'Choose where to save the recovery files…'}
         </button>
         {#if escrowDir}<code>{escrowDir}</code>{/if}
+
+        {#if sameVolumeRisk}
+          <div class="warn-box" role="alert" data-testid="same-volume-warning">
+            <p>
+              <strong>⚠ Same drive as your backups:</strong> Storing your recovery key on the same
+              drive as your backups means anyone who finds that drive could unlock your clinical
+              notes. Pick a different location (like your Desktop to print, then delete the file).
+            </p>
+            <label class="confirm">
+              <input
+                type="checkbox"
+                bind:checked={sameVolumeAcknowledged}
+                data-testid="same-volume-ack"
+              />
+              I understand — I will print or move the key off this drive right away
+            </label>
+          </div>
+        {:else if sameVolumeUnknown}
+          <p class="warn-note" role="status" data-testid="same-volume-unknown">
+            ⚠ FerriScribe couldn't confirm whether this folder is on a separate drive. Make sure your
+            printed recovery key is stored separately from your backup drive.
+          </p>
+        {/if}
+
         <button
+          type="button"
           class="btn-primary"
           onclick={runEscrow}
-          disabled={!escrowDir.trim() || escrowBusy}
+          disabled={!escrowDir.trim() ||
+            escrowBusy ||
+            (sameVolumeRisk && !sameVolumeAcknowledged)}
         >
           {escrowBusy ? 'Writing…' : 'Generate recovery files'}
         </button>
@@ -646,18 +891,27 @@
       <ul class="artifact-list">
         <li>
           <code>{escrowResult.sheetPath}</code> — print this
-          <button class="link-btn" onclick={() => show(escrowResult!.sheetPath)}>
-            show in Finder
+          <button
+            type="button"
+            class="link-btn"
+            onclick={() => show(escrowResult!.sheetPath)}
+          >
+            show in {fileManagerLabel}
           </button>
         </li>
         <li>
-          <code>{escrowResult.usbPath}</code> — copy to an offline USB stick (optional but
+          <code>{escrowResult.usbPath}</code> — copy to a separate offline USB stick (optional,
           recommended)
-          <button class="link-btn" onclick={() => show(escrowResult!.usbPath)}>
-            show in Finder
+          <button type="button" class="link-btn" onclick={() => show(escrowResult!.usbPath)}>
+            show in {fileManagerLabel}
           </button>
         </li>
       </ul>
+      <p class="hint">
+        Tip: If you saved these files to Desktop or a cloud-synced folder (like iCloud Drive or
+        OneDrive), delete the digital copy after printing so your master key isn't left synced
+        online.
+      </p>
       <label class="confirm">
         <input type="checkbox" bind:checked={sheetConfirmed} />
         I've printed the sheet and put it somewhere safe away from this computer.
@@ -670,25 +924,50 @@
     <h4>When should backups run?</h4>
     {#if schedSupported}
       <p class="hint">
-        Daily, even when FerriScribe is closed. If the computer is asleep at that time, the backup
-        runs when it wakes. {kind === 'folder'
-          ? 'Connect your drive before then — or any time; plugging it in triggers a catch-up backup.'
-          : ''}
+        Automatic daily backups run even when FerriScribe is closed. Or choose manual backups if you
+        prefer plugging in your USB drive yourself and clicking Back up now.
       </p>
       <div class="form-group">
-        <label for="wiz-time" class="form-label">Time</label>
+        <label for="wiz-time" class="form-label">Daily backup time</label>
         <input id="wiz-time" class="text-input time" type="time" bind:value={time} />
-        <button class="btn-primary" onclick={installSchedule} disabled={scheduleBusy}>
-          {scheduleBusy ? 'Scheduling…' : scheduleInstalled ? 'Re-schedule' : 'Turn on daily backups'}
-        </button>
-        {#if scheduleInstalled}<p class="ok" role="status">✓ Daily backups scheduled.</p>{/if}
-        {#if scheduleError}<p class="err" role="alert">{scheduleError}</p>{/if}
+        <div class="schedule-actions">
+          <button
+            type="button"
+            class="btn-primary"
+            onclick={installSchedule}
+            disabled={scheduleBusy}
+          >
+            {scheduleBusy
+              ? 'Saving…'
+              : scheduleInstalled
+                ? 'Update daily time'
+                : 'Turn on daily backups'}
+          </button>
+          <button
+            type="button"
+            class="btn-secondary"
+            onclick={() => void chooseManualOnly()}
+            disabled={scheduleBusy}
+            data-testid="manual-only-btn"
+          >
+            Manual backups only
+          </button>
+        </div>
+        {#if scheduleInstalled}
+          <p class="ok" role="status">✓ Daily backups scheduled.</p>
+        {:else if manualOnlyChosen}
+          <p class="ok" role="status" data-testid="manual-only-confirmed">
+            ✓ Saved for manual backups only (click Back up now anytime in Settings → Backup).
+          </p>
+        {/if}
+        {#if scheduleError}
+          <p class="err" role="alert" data-testid="schedule-error">{scheduleError}</p>
+        {/if}
       </div>
     {:else}
-      <p class="hint">
-        Scheduled backups are macOS-only in this build. Your protection still works — run
-        "Back up now" on the next screen (and any time from Settings → Backup). For an
-        unattended schedule on Linux, see the README's systemd timer instructions.
+      <p class="hint" data-testid="non-mac-schedule-note">
+        Automatic background scheduling is macOS-only right now. Your encrypted backup is ready to
+        use manually — run "Back up now" on the next step and anytime from Settings → Backup.
       </p>
       {#if kind === 'folder' && persistedFolderPath}
         <p class="ok" role="status" data-testid="folder-configured">
@@ -700,12 +979,16 @@
       {/if}
     {/if}
   {:else}
-    <h4>First backup + safety test</h4>
+    <h4>First backup {kind === 'agent' ? 'upload' : '+ safety check'}</h4>
     <p class="hint">
-      This runs a real backup now, then proves it can be restored — automatically. If both pass,
-      your data is protected.
+      {#if kind === 'agent'}
+        Uploads your first encrypted backup to the backup server. The server's independent verifier
+        will confirm it after upload.
+      {:else}
+        Runs your first encrypted backup now and automatically verifies that it can be restored.
+      {/if}
     </p>
-    <button class="btn-primary" onclick={runFirstBackup} disabled={jobRunning}>
+    <button type="button" class="btn-primary" onclick={runFirstBackup} disabled={jobRunning}>
       {jobRunning ? 'Running…' : 'Back up now'}
     </button>
     {#if jobLines.length > 0}
@@ -722,13 +1005,9 @@
         ✓ Your data is backed up and a test restore passed.
       </p>
     {:else if jobResult?.outcome === 'awaitingVerification' && !jobResult.statusWriteFailed}
-      <!-- Stage09 P3: queued/awaitingVerification is NEUTRAL pending —
-           no .ok green and no ✓ success glyph (those stay reserved for
-           a verified drill pass); the honest "not verified yet" text
-           is the cue. -->
       <p class="pending" role="status" data-testid="queued-message">
-        Upload queued — the backup server's independent verifier will confirm it. Not
-        verified yet; check Settings → Backup after the verifier runs.
+        Upload queued — the backup server's independent verifier will confirm it. Not verified yet;
+        check Settings → Backup after the verifier runs.
       </p>
     {:else if jobResult?.outcome === 'skipped'}
       <p class="err" role="alert" data-testid="skipped-message">
@@ -736,17 +1015,14 @@
       </p>
     {:else if jobResult}
       {#if jobResult.statusWriteFailed}
-        <!-- Stage09 P4: the run's outcome is UNCERTAIN in its recorded
-             state — never a completion affordance. Warning + same-screen
-             read-only refresh + rerun; remounting or refreshing can
-             never repair the failed write. -->
         <p class="err" role="alert" data-testid="status-write-failed">
-          ⚠ The backup ran, but saving its status FAILED — this screen cannot confirm
-          the run was recorded. Refresh reads the saved state; run the backup again to
-          replace the uncertain attempt.
+          ⚠ The backup ran, but saving its status FAILED — this screen cannot confirm the run was
+          recorded. Refresh reads the saved state; run the backup again to replace the uncertain
+          attempt.
         </p>
         <div class="swf-recovery">
           <button
+            type="button"
             class="btn-secondary"
             onclick={refreshBackupStatus}
             disabled={statusRefreshing}
@@ -757,18 +1033,18 @@
           {#if statusRefresh}
             <p class="pending" role="status" data-testid="refreshed-status">
               Saved status now shows: {statusRefresh.detail}
-              {statusRefresh.fresh ? '(retention-qualified)' : '(not retention-qualified)'}
+              {statusRefresh.fresh ? '(verified for recovery)' : '(not verified for recovery yet)'}
             </p>
           {/if}
           {#if refreshError}
             <p class="err" role="alert" data-testid="refresh-error">
-              Couldn't read the saved status: {refreshError} — try Refresh again, or run
-              the backup again.
+              Couldn't read the saved status: {refreshError} — try Refresh again, or run the backup
+              again.
             </p>
           {/if}
           <p class="hint">
-            Refreshing cannot repair the failed status write — only a new backup run
-            records a fresh result.
+            Refreshing cannot repair the failed status write — only a new backup run records a fresh
+            result.
           </p>
         </div>
       {:else}
@@ -783,6 +1059,7 @@
   <div class="nav">
     {#if step !== 'destination'}
       <button
+        type="button"
         class="btn-secondary"
         onclick={back}
         disabled={jobRunning || scheduleBusy || escrowBusy || folderSaveBusy || savingConfig}
@@ -790,16 +1067,13 @@
         Back
       </button>
     {/if}
-    <!-- Stage09 P4: a status-write-failed result NEVER exposes Done or
-         invokes onDone — for EITHER outcome (verified or queued). Only
-         a NEW actual run without a status-write failure re-enables the
-         ordinary completion (queued Done = leave setup, NOT verified). -->
     {#if step === 'firstrun' && jobResult !== null && !jobResult.statusWriteFailed && (jobResult.outcome === 'verified' || jobResult.outcome === 'awaitingVerification')}
-      <button class="btn-primary" onclick={() => onDone?.()} disabled={doneDisabled}>
+      <button type="button" class="btn-primary" onclick={() => onDone?.()} disabled={doneDisabled}>
         {doneDisabled ? 'Finishing…' : 'Done'}
       </button>
     {:else if step !== 'firstrun'}
       <button
+        type="button"
         class="btn-primary"
         onclick={() => void next()}
         disabled={folderSaveBusy ||
@@ -807,7 +1081,11 @@
           (step === 'escrow' && !escrowStepOk) ||
           (step === 'schedule' && !scheduleStepOk)}
       >
-        {folderSaveBusy ? 'Saving…' : 'Continue'}
+        {folderSaveBusy
+          ? 'Saving…'
+          : step === 'escrow' && returnToAgentAfterEscrow
+            ? 'Back to Backup Server'
+            : 'Continue'}
       </button>
     {/if}
   </div>
@@ -823,8 +1101,6 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    /* Stage09 P5: the pip row + label wrap at 320px/200% (160 CSS px)
-       instead of pushing the label off-screen. */
     flex-wrap: wrap;
   }
   .pip {
@@ -842,10 +1118,6 @@
   }
   .progress-label {
     font-size: 11px;
-    /* Stage09 P6: the inherited --text-muted measured 3.321:1 light /
-       2.693:1 dark at 11px — below the 4.5:1 floor. --text-secondary
-       measured 8.176:1 (light) / 5.525:1 (dark) in the Stage04/07
-       acceptance runs. Scoped here, no global palette change. */
     color: var(--text-secondary);
     margin-left: 6px;
   }
@@ -855,12 +1127,9 @@
   }
   .hint {
     font-size: 12px;
-    /* Stage09 P6: same scoped repair as .progress-label (was
-       --text-muted at 3.321:1 light / 2.693:1 dark). */
     color: var(--text-secondary);
-    line-height: 1.5;
     margin: 0;
-    overflow-wrap: anywhere;
+    line-height: 1.5;
   }
   .cards {
     display: flex;
@@ -870,17 +1139,21 @@
   .card {
     text-align: left;
     padding: 10px 12px;
-    background: transparent;
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
     cursor: pointer;
     display: flex;
     flex-direction: column;
-    gap: 3px;
-    color: var(--text-primary);
+    gap: 4px;
+  }
+  .card.secondary-card {
+    background: transparent;
   }
   .card.selected {
     border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
   }
   .card span {
     font-size: 12px;
@@ -888,125 +1161,120 @@
   }
   .card code {
     font-size: 11px;
-    /* Stage09 P5: long folder paths wrap inside the card. */
+    color: var(--text-primary);
     overflow-wrap: anywhere;
   }
   .form-group {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-  }
-  .agent-actions {
-    display: flex;
     gap: 8px;
-    flex-wrap: wrap;
-  }
-  textarea.text-input {
-    font-family: ui-monospace, monospace;
-    font-size: 11px;
-    resize: vertical;
   }
   .form-label {
     font-size: 12px;
-    font-weight: 600;
-  }
-  .text-input {
-    padding: 8px 10px;
-    background: var(--bg-tertiary, #374151);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    font-weight: 500;
     color: var(--text-primary);
   }
+  .trust-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .sr-file-input {
+    display: none;
+  }
+  .text-input {
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 13px;
+  }
   .text-input.time {
-    width: 120px;
+    width: 140px;
   }
-  .ok {
-    color: var(--success-text);
-    font-size: 13px;
-    margin: 4px 0;
-    overflow-wrap: anywhere;
+  .agent-actions,
+  .schedule-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
   }
-  .pending {
-    /* Stage09 P3: neutral pending cue — --text-secondary measures
-       8.176:1 light / 5.525:1 dark; deliberately NOT the success green
-       and carrying no ✓ glyph. */
-    color: var(--text-secondary);
-    font-size: 13px;
-    margin: 4px 0;
-    overflow-wrap: anywhere;
-  }
-  .err {
-    color: var(--danger-text);
-    font-size: 13px;
-    margin: 4px 0;
-    overflow-wrap: anywhere;
-  }
-  .swf-recovery {
-    /* Stage09 P4: the same-screen recovery affordances under a
-       status-write failure. */
+  .escrow-first-banner,
+  .domain-box,
+  .warn-box {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-secondary);
     display: flex;
     flex-direction: column;
     gap: 6px;
-    align-items: flex-start;
   }
-  .artifact-list {
-    margin: 8px 0;
-    padding-left: 18px;
-    font-size: 12px;
+  .warn-box {
+    border-color: color-mix(in srgb, var(--warning, #d97706) 50%, transparent);
+    background: color-mix(in srgb, var(--warning, #d97706) 10%, transparent);
+    font-size: 12.5px;
   }
-  .artifact-list code {
-    font-size: 11px;
-    /* Stage09 P5: escrow/trust-export paths wrap instead of forcing
-       horizontal overflow at narrow zoomed widths. */
-    overflow-wrap: anywhere;
+  .warn-box p {
+    margin: 0;
   }
-  .confirm {
+  .domain-row {
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 13px;
-  }
-  .nav {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 6px;
-    /* Stage09 P5: Back/Done wrap instead of clipping at 160 CSS px. */
     flex-wrap: wrap;
   }
-  .btn-secondary {
-    padding: 8px 16px;
-    background: transparent;
+  .domain-row code {
+    font-size: 11px;
+    overflow-wrap: anywhere;
+  }
+  .ok {
+    color: var(--success-text);
+    font-size: 12.5px;
+    margin: 0;
+  }
+  .warn-note {
+    color: var(--warning-text, #d97706);
+    font-size: 12.5px;
+    margin: 0;
+  }
+  .pending {
     color: var(--text-primary);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    cursor: pointer;
+    font-size: 12.5px;
+    margin: 0;
   }
-  .btn-primary {
-    padding: 8px 16px;
-    background: var(--accent-solid);
-    color: var(--text-inverse);
-    border: none;
-    border-radius: var(--radius-md);
-    cursor: pointer;
-    font-weight: 500;
+  .err {
+    color: var(--danger-text);
+    font-size: 12.5px;
+    margin: 0;
   }
-  .btn-primary:hover:not(:disabled) {
-    background: var(--accent-solid-hover);
+  .artifact-list {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 12px;
+    color: var(--text-secondary);
   }
-  .btn-primary:disabled,
-  .btn-secondary:disabled {
-    opacity: 0.5;
-    cursor: default;
+  .artifact-list li {
+    margin-bottom: 4px;
+    overflow-wrap: anywhere;
   }
   .link-btn {
-    background: none;
+    background: transparent;
     border: none;
-    color: var(--accent-solid);
+    color: var(--accent);
     cursor: pointer;
-    font-size: 11px;
-    padding: 0 4px;
+    font-size: 12px;
     text-decoration: underline;
+    padding: 0 4px;
+  }
+  .confirm {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text-primary);
+    cursor: pointer;
   }
   .job-log {
     font-family: ui-monospace, monospace;
@@ -1023,13 +1291,39 @@
   .job-line.fail {
     color: var(--danger-text);
   }
-  /* Stage11 P6: the inherited --text-muted step text measured 2.801:1 light
-     / 2.124:1 dark on the .job-log --bg-tertiary surface (sealed Stage09
-     rendered gate) — below the 4.5:1 WCAG AA floor for this meaningful 11px
-     live-region progress text. Scoped to THIS rule only: --text-primary
-     measures 13.009:1 light / 7.628:1 dark on the same tertiary surface.
-     Background, size, layout and distinct ok/fail cues unchanged. */
   .job-line.step {
     color: var(--text-primary);
+  }
+  .swf-recovery {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .nav {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .btn-primary {
+    padding: 8px 16px;
+    background: var(--accent);
+    color: var(--bg-primary);
+    border: 1px solid var(--accent);
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    font-weight: 500;
+  }
+  .btn-secondary {
+    padding: 8px 16px;
+    background: transparent;
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    cursor: pointer;
+  }
+  button:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 </style>

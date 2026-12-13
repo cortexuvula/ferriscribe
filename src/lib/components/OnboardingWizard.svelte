@@ -13,6 +13,7 @@
   import StepBackup from './onboarding/StepBackup.svelte';
   import { settings } from '../stores/settings.svelte';
   import { setOnboardingStarted } from '../api/settings';
+  import { formatError } from '../types/errors';
 
   /// Pre-branch:
   ///   0 = Welcome
@@ -44,7 +45,7 @@
 
   const PRE_BRANCH = ['Welcome', 'Updates', 'Language & Specialty', 'Microphone', 'Setup Mode'];
   const LOCAL_STEPS = [...PRE_BRANCH, 'AI Provider & Model', 'Speech-to-Text', 'Audio Folder', 'Backup'];
-  const SERVER_STEPS = [...PRE_BRANCH, 'Office Server', 'Audio Folder'];
+  const SERVER_STEPS = [...PRE_BRANCH, 'Office Server', 'Audio Folder', 'Backup'];
   const HOST_STEPS = [...PRE_BRANCH, 'AI Provider & Model', 'Speech-to-Text', 'Office Server', 'Audio Folder', 'Backup'];
 
   const stepLabels = $derived(
@@ -54,13 +55,10 @@
   const currentLabel = $derived(stepLabels[step] ?? 'Setup');
   const isFinalStep = $derived(
     (mode === 'local' && step === 8) ||
-      (mode === 'server' && step === 6) ||
+      (mode === 'server' && step === 7) ||
       (mode === 'host' && step === 9),
   );
-  const isWideStep = $derived(
-    (mode === 'local' && step === 8) ||
-      (mode === 'host' && (step === 7 || step === 9)),
-  );
+  const isWideStep = $derived(mode === 'host' && step === 7);
 
   onMount(() => {
     void setOnboardingStarted().catch((e) => {
@@ -119,15 +117,17 @@
     step = 4;
   }
 
-  async function finish(): Promise<void> {
-    if (finishing) return;
+  async function finish(): Promise<boolean> {
+    if (finishing) return false;
     finishing = true;
     finishError = null;
     try {
       await settings.updateField('onboarding_completed', true);
+      return true;
     } catch (e) {
-      finishError = e instanceof Error ? e.message : String(e);
+      finishError = formatError(e) || 'Could not save onboarding completion.';
       finishing = false; // allow retry
+      return false;
     }
     // On success, App.svelte gates on committedState.onboarding_completed and
     // unmounts this wizard once persistence confirms.
@@ -196,8 +196,10 @@
       {:else if mode === 'server' && step === 5}
         <StepPair onNext={next} onBack={back} onSkip={skip} />
       {:else if mode === 'server' && step === 6}
-        <StepFolder
-          isLastStep={true}
+        <StepFolder isLastStep={false} onNext={next} onBack={back} />
+      {:else if mode === 'server' && step === 7}
+        <StepBackup
+          pairedClient={true}
           onFinish={finish}
           onBack={back}
           {finishing}
