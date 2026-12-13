@@ -111,7 +111,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::state::AppState;
 
@@ -410,16 +410,31 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
     }
     let gate = super::edit_barrier::ExitGate;
 
-    // Step 1 — try_state, never state(): recovery/fatal boots manage
-    // no AppState and have nothing to settle (the main-window close
-    // handler is only registered on the full app, but the check is
-    // free and mirrors quit_sequence).
+    // Step 1 — try_state, never state(): recovery/fatal/restore boots manage
+    // no AppState. Still acquire the shared `RecoveryInFlightGuard` exit gate
+    // so native window close can never terminate an active restore/wipe/recovery.
     let mut frontier = None;
+    let mut recovery_gate = None;
     let refusal = match app.try_state::<AppState>() {
-        None => {
-            tracing::info!("window close with no app state (recovery/fatal boot) — closing");
-            None
-        }
+        None => match super::recovery::RecoveryInFlightGuard::try_acquire() {
+            Ok(g) => {
+                tracing::info!(
+                    "window close with no app state (recovery/fatal/restore boot) — closing"
+                );
+                recovery_gate = Some(g);
+                None
+            }
+            Err(_) => {
+                tracing::info!(
+                    "window close blocked: recovery/restore operation is currently in progress"
+                );
+                let _ = app.emit(
+                    "recovery-exit-blocked",
+                    "Wait for restore to finish before closing FerriScribe.",
+                );
+                return;
+            }
+        },
         Some(state) => {
             match prepare_quit_frontier(app, &state).await {
                 Ok(lease) => frontier = Some(lease),
@@ -491,6 +506,9 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
         if let Some(lease) = frontier {
             std::mem::forget(lease);
         }
+        if let Some(rg) = recovery_gate {
+            std::mem::forget(rg);
+        }
         std::mem::forget(gate);
     }
 }
@@ -518,17 +536,39 @@ async fn close_through_guard(window: &tauri::WebviewWindow) -> bool {
     window.destroy().is_ok()
 }
 
+/// Decide whether a recovery/restore-shell native exit (menu Quit or window
+/// close when `AppState` is absent) may proceed. Acquires the shared atomic
+/// `RecoveryInFlightGuard` gate — refusing if a restore/recovery holds it.
+pub(crate) fn try_reserve_native_recovery_exit()
+-> Result<super::recovery::RecoveryInFlightGuard, &'static str> {
+    super::recovery::RecoveryInFlightGuard::try_acquire()
+        .map_err(|_| "Wait for restore to finish before quitting FerriScribe.")
+}
+
 /// The full quit sequence (module docs, steps 1–7). Never blocks the
 /// main thread: menu events fire on the run loop, so the body is
 /// spawned by [`on_quit_requested`] and only fast, send-safe calls
 /// happen there.
 async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGate) {
-    // Step 1 — try_state, never state(): recovery/fatal boots manage
-    // RecoveryState/FatalErrorState instead and have nothing to settle.
+    // Step 1 — try_state, never state(): recovery/fatal/restore boots manage
+    // RecoveryState/FatalErrorState/RestoreModeState instead. Still acquire
+    // the shared `RecoveryInFlightGuard` exit gate so Cmd+Q / menu Quit can
+    // never kill an active restore or recovery operation.
     let Some(state) = app.try_state::<AppState>() else {
-        tracing::info!("quit requested with no app state (recovery/fatal boot) — exiting");
-        std::mem::forget(gate);
-        exit_through_guard(&app).await;
+        match try_reserve_native_recovery_exit() {
+            Ok(recovery_gate) => {
+                tracing::info!(
+                    "quit requested with no app state (recovery/fatal/restore boot) — exiting"
+                );
+                std::mem::forget(recovery_gate);
+                std::mem::forget(gate);
+                exit_through_guard(&app).await;
+            }
+            Err(msg) => {
+                tracing::info!("quit blocked: recovery/restore operation is currently in progress");
+                let _ = app.emit("recovery-exit-blocked", msg);
+            }
+        }
         return;
     };
 
@@ -1132,5 +1172,29 @@ mod tests {
             !lib.contains(&inline_stop),
             "lib.rs must not stop sharing inline on close — the shared settle owns it"
         );
+    }
+
+    #[test]
+    fn native_recovery_exit_blocks_while_restore_holds_gate_and_blocks_late_restore_when_exit_wins()
+    {
+        let _serial = medical_security::keychain::serial_test_lock();
+        // Order A: active restore/recovery holds gate -> native Quit / CloseRequested refused.
+        {
+            let _restore = super::super::recovery::RecoveryInFlightGuard::try_acquire()
+                .expect("restore acquires gate");
+            let err = try_reserve_native_recovery_exit()
+                .err()
+                .expect("native quit/close must refuse while restore holds gate");
+            assert!(err.contains("Wait for restore to finish"), "{err}");
+        }
+
+        // Order B: native exit reserves gate first -> late restore refused.
+        {
+            let _exit = try_reserve_native_recovery_exit().expect("idle native exit acquires gate");
+            let err = super::super::recovery::RecoveryInFlightGuard::try_acquire()
+                .err()
+                .expect("restore must be refused once native exit owns gate");
+            assert!(err.to_string().contains("already in progress"), "{err}");
+        }
     }
 }

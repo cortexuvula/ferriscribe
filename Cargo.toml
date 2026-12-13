@@ -100,6 +100,7 @@ urlencoding = "2"
 dirs = "7"
 tempfile = "3"
 wiremock = "0.6"
+zeroize = "1.9"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 
 [patch.crates-io]

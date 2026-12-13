@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { settings } from '../../stores/settings.svelte';
@@ -10,10 +10,12 @@
     backupConfigureFolder,
     checkBackupSameVolume,
     configureBackupAgent,
+    deleteEscrowArtifact,
     describeWhen,
     escrowInit,
     escrowVerify,
     getBackupStatus,
+    getEscrowPrintContent,
     installBackupSchedule,
     onBackupJobEvent,
     parseTimeOfDay,
@@ -101,6 +103,158 @@
   let recoveryDomain = $state<string | null>(null);
   let copiedDomain = $state(false);
 
+  // Direct in-app recovery sheet printing (monotonic seq + afterprint/5s/unmount cleanup)
+  let printSeq = 0;
+  let printBusy = $state(false);
+  let printSheetText = $state<string | null>(null);
+  let printError = $state<string | null>(null);
+  let printFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let afterPrintHandler: (() => void) | null = null;
+
+  // Post-confirmation local cleanup tracking BOTH .txt and .escrow artifacts
+  let sheetRemoved = $state(false);
+  let usbRemoved = $state(false);
+  let removeBusy = $state(false);
+  let removeError = $state<string | null>(null);
+
+  function clearPrintSheet() {
+    if (printFallbackTimer !== null) {
+      clearTimeout(printFallbackTimer);
+      printFallbackTimer = null;
+    }
+    if (afterPrintHandler && typeof window !== 'undefined') {
+      window.removeEventListener('afterprint', afterPrintHandler);
+      afterPrintHandler = null;
+    }
+    if (typeof document !== 'undefined') {
+      document.body.classList.remove('printing-recovery-sheet');
+    }
+    printSheetText = null;
+  }
+
+  async function handlePrintRecoverySheet() {
+    if (printBusy) return;
+    const seq = ++printSeq;
+    clearPrintSheet();
+    printError = null;
+    printBusy = true;
+    try {
+      const sheet = await getEscrowPrintContent();
+      if (wizardDisposed || seq !== printSeq) return;
+      printSheetText = sheet;
+      await tick();
+      if (wizardDisposed || seq !== printSeq) {
+        clearPrintSheet();
+        return;
+      }
+      if (typeof document !== 'undefined') {
+        document.body.classList.add('printing-recovery-sheet');
+      }
+      const onAfterPrint = () => {
+        if (seq === printSeq) clearPrintSheet();
+      };
+      afterPrintHandler = onAfterPrint;
+      if (typeof window !== 'undefined') {
+        window.addEventListener('afterprint', onAfterPrint, { once: true });
+      }
+      printFallbackTimer = setTimeout(() => {
+        if (seq === printSeq) clearPrintSheet();
+      }, 5000);
+      if (typeof window !== 'undefined' && typeof window.print === 'function') {
+        window.print();
+      }
+    } catch (e) {
+      if (seq === printSeq) {
+        clearPrintSheet();
+        if (!wizardDisposed) {
+          printError = formatError(e) || 'Could not prepare the recovery sheet for printing.';
+        }
+      }
+    } finally {
+      if (!wizardDisposed && seq === printSeq) printBusy = false;
+    }
+  }
+
+  async function handleRemoveLocalEscrowFiles() {
+    if (!escrowResult || removeBusy || !sheetConfirmed) return;
+    removeBusy = true;
+    removeError = null;
+    const errors: string[] = [];
+    try {
+      if (!sheetRemoved) {
+        try {
+          await deleteEscrowArtifact(escrowResult.sheetPath);
+          if (!wizardDisposed) sheetRemoved = true;
+        } catch (e) {
+          errors.push(`recovery sheet: ${formatError(e) || 'could not remove'}`);
+        }
+      }
+      if (!usbRemoved) {
+        try {
+          await deleteEscrowArtifact(escrowResult.usbPath);
+          if (!wizardDisposed) usbRemoved = true;
+        } catch (e) {
+          errors.push(`USB key file: ${formatError(e) || 'could not remove'}`);
+        }
+      }
+      if (!wizardDisposed && errors.length > 0) {
+        removeError = `Could not remove all local files (${errors.join('; ')}).`;
+      }
+    } finally {
+      if (!wizardDisposed) removeBusy = false;
+    }
+  }
+
+  function inferJobPhase(e: BackupJobEvent): 'preparing' | 'copying' | 'verifying' | 'skipped' {
+    if (e.phase) return e.phase;
+    const lower = e.line.toLowerCase();
+    if (lower.includes('skipped')) return 'skipped';
+    if (lower.includes('drill') || lower.includes('verif')) return 'verifying';
+    if (lower.includes('push') || lower.includes('upload') || lower.includes('copy')) return 'copying';
+    return 'preparing';
+  }
+
+  const wizardJobSteps = $derived.by(() => {
+    const destLabel =
+      kind === 'agent'
+        ? 'backup server'
+        : folderPath
+          ? `“${folderPath.split(/[/\\]/).filter(Boolean).pop() ?? 'backup folder'}”`
+          : 'backup folder';
+    const phasesSeen = new Set(jobLines.map(inferJobPhase));
+    const hasFailed =
+      jobResult?.outcome === 'failed' || jobLines.some((l) => l.kind === 'fail');
+    const lastPhase = jobLines.length > 0 ? inferJobPhase(jobLines[jobLines.length - 1]) : null;
+    const phaseState = (
+      id: 'preparing' | 'copying' | 'verifying',
+      nextIds: Array<'copying' | 'verifying'>,
+    ): 'done' | 'active' | 'fail' | 'pending' => {
+      if (!jobRunning && jobResult && jobResult.outcome !== 'failed' && jobResult.outcome !== 'skipped') {
+        if (phasesSeen.has(id) || id === 'preparing') return 'done';
+      }
+      if (nextIds.some((n) => phasesSeen.has(n))) return 'done';
+      if (phasesSeen.has(id)) {
+        if (hasFailed && lastPhase === id) return 'fail';
+        if (!jobRunning) return 'done';
+        return 'active';
+      }
+      if (jobRunning && id === 'preparing' && jobLines.length === 0) return 'active';
+      return 'pending';
+    };
+    return [
+      { id: 'preparing', label: 'Preparing encrypted copy…', state: phaseState('preparing', ['copying', 'verifying']) },
+      { id: 'copying', label: `Copying to ${destLabel}…`, state: phaseState('copying', ['verifying']) },
+      {
+        id: 'verifying',
+        label:
+          kind === 'agent'
+            ? 'Checking upload status on backup server…'
+            : 'Verifying backup can be restored…',
+        state: phaseState('verifying', []),
+      },
+    ];
+  });
+
   let time = $state('03:30');
   let scheduleBusy = $state(false);
   let scheduleError = $state<string | null>(null);
@@ -124,6 +278,8 @@
   onMount(() => {
     return () => {
       wizardDisposed = true;
+      printSeq++;
+      clearPrintSheet();
     };
   });
 
@@ -459,6 +615,9 @@
     escrowVerified = false;
     escrowResult = null;
     sheetConfirmed = false;
+    sheetRemoved = false;
+    usbRemoved = false;
+    removeError = null;
     try {
       const res = await escrowInit(trimmedDir);
       // Keychain/escrow mutation has committed; refresh shared status even if
@@ -973,34 +1132,102 @@
       {#if escrowVerified}
         <p class="ok" role="status">✓ Recovery files written and verified.</p>
       {/if}
-      <ul class="artifact-list">
-        <li>
-          <code>{escrowResult.sheetPath}</code> — print this
+      <div class="print-actions">
+        <button
+          type="button"
+          class="btn-primary"
+          onclick={() => void handlePrintRecoverySheet()}
+          disabled={printBusy}
+          data-testid="print-recovery-sheet-btn"
+        >
+          {printBusy ? 'Preparing print…' : 'Print recovery sheet'}
+        </button>
+        {#if printSheetText !== null}
           <button
             type="button"
-            class="link-btn"
-            onclick={() => show(escrowResult!.sheetPath)}
+            class="btn-secondary"
+            onclick={() => {
+              printSeq++;
+              clearPrintSheet();
+            }}
+            data-testid="done-printing-btn"
           >
-            show in {fileManagerLabel}
+            Done printing
           </button>
+        {/if}
+      </div>
+      {#if printError}
+        <p class="err" role="alert" data-testid="print-error">{printError}</p>
+      {/if}
+      <p class="hint">
+        Your OS print spooler may briefly cache print jobs; FerriScribe clears the printable sheet
+        from app memory immediately after printing.
+      </p>
+      <ul class="artifact-list">
+        <li>
+          <code>{escrowResult.sheetPath}</code> — printable recovery sheet
+          {#if sheetRemoved}
+            <span class="ok">(removed locally)</span>
+          {:else}
+            <button
+              type="button"
+              class="link-btn"
+              onclick={() => show(escrowResult!.sheetPath)}
+            >
+              Open saved file in {fileManagerLabel}
+            </button>
+          {/if}
         </li>
         <li>
-          <code>{escrowResult.usbPath}</code> — copy to a separate offline USB stick (optional,
-          recommended)
-          <button type="button" class="link-btn" onclick={() => show(escrowResult!.usbPath)}>
-            show in {fileManagerLabel}
-          </button>
+          <code>{escrowResult.usbPath}</code> — copy to a separate offline USB stick first (recommended)
+          {#if usbRemoved}
+            <span class="ok">(removed locally)</span>
+          {:else}
+            <button type="button" class="link-btn" onclick={() => show(escrowResult!.usbPath)}>
+              show in {fileManagerLabel}
+            </button>
+          {/if}
         </li>
       </ul>
       <p class="hint">
-        Tip: If you saved these files to Desktop or a cloud-synced folder (like iCloud Drive or
-        OneDrive), delete the digital copy after printing so your master key isn't left synced
-        online.
+        Tip: Copy the <code>.escrow</code> file to a separate offline USB drive (not your backup
+        drive) and print the recovery sheet, then remove the local copies below if this folder syncs
+        to cloud storage.
       </p>
       <label class="confirm">
         <input type="checkbox" bind:checked={sheetConfirmed} />
         I've printed the sheet and put it somewhere safe away from this computer.
       </label>
+
+      {#if sheetRemoved && usbRemoved}
+        <p class="ok" role="status" data-testid="escrow-removed-ok">
+          ✓ Local recovery files removed from this folder. If this folder syncs to iCloud Drive,
+          OneDrive, or Time Machine, also clear its trash or version history.
+        </p>
+      {:else}
+        <div class="cleanup-row">
+          <button
+            type="button"
+            class="btn-secondary"
+            onclick={() => void handleRemoveLocalEscrowFiles()}
+            disabled={!sheetConfirmed || removeBusy}
+            data-testid="remove-local-escrow-btn"
+          >
+            {removeBusy
+              ? 'Removing local files…'
+              : "I've printed / moved my copies — remove local files from this folder"}
+          </button>
+          {#if removeError}
+            <p class="err" role="alert" data-testid="remove-escrow-error">{removeError}</p>
+          {/if}
+        </div>
+      {/if}
+
+      {#if printSheetText !== null}
+        <div class="recovery-print-sheet" data-testid="recovery-print-sheet">
+          <pre>{printSheetText}</pre>
+        </div>
+      {/if}
     {/if}
     {#if escrowError}
       <p class="err" role="alert" data-testid="escrow-error">{escrowError}</p>
@@ -1076,14 +1303,29 @@
     <button type="button" class="btn-primary" onclick={runFirstBackup} disabled={jobRunning}>
       {jobRunning ? 'Running…' : 'Back up now'}
     </button>
-    {#if jobLines.length > 0}
-      <div class="job-log" aria-live="polite">
-        {#each jobLines as line, i (i)}
-          <div class="job-line {line.kind}">
-            {line.kind === 'ok' ? '✓' : line.kind === 'fail' ? '✗' : '·'} {line.line}
+    {#if jobRunning || jobLines.length > 0}
+      <div class="phase-stepper" aria-live="polite" data-testid="wizard-phase-stepper">
+        {#each wizardJobSteps as s (s.id)}
+          <div class="phase-step {s.state}">
+            <span class="phase-icon" aria-hidden="true">
+              {s.state === 'done' ? '✓' : s.state === 'fail' ? '✗' : s.state === 'active' ? '●' : '○'}
+            </span>
+            <span>{s.label}</span>
           </div>
         {/each}
       </div>
+    {/if}
+    {#if jobLines.length > 0}
+      <details class="job-log-details" data-testid="wizard-job-log-details">
+        <summary>Show technical log ({jobLines.length})</summary>
+        <div class="job-log" aria-live="polite">
+          {#each jobLines as line, i (i)}
+            <div class="job-line {line.kind}">
+              {line.kind === 'ok' ? '✓' : line.kind === 'fail' ? '✗' : '·'} {line.line}
+            </div>
+          {/each}
+        </div>
+      </details>
     {/if}
     {#if jobResult?.outcome === 'verified' && !jobResult.statusWriteFailed}
       <p class="ok" role="status" data-testid="verified-message">
@@ -1410,5 +1652,62 @@
   button:disabled {
     opacity: 0.5;
     cursor: default;
+  }
+  .print-actions,
+  .cleanup-row {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .print-actions {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .recovery-print-sheet {
+    display: none;
+  }
+  .phase-stepper {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-secondary);
+    font-size: 12.5px;
+  }
+  .phase-step {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-muted);
+  }
+  .phase-step.active {
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+  .phase-step.done {
+    color: var(--success-text);
+  }
+  .phase-step.fail {
+    color: var(--danger-text);
+    font-weight: 500;
+  }
+  .phase-icon {
+    width: 14px;
+    text-align: center;
+    flex-shrink: 0;
+  }
+  .job-log-details {
+    font-size: 12px;
+  }
+  .job-log-details summary {
+    cursor: pointer;
+    color: var(--text-secondary);
+    font-weight: 500;
+    user-select: none;
+    margin-bottom: 4px;
   }
 </style>

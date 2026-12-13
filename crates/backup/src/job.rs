@@ -220,6 +220,31 @@ fn acquire_job_lock(data_dir: &Path) -> std::io::Result<JobLockOutcome> {
     }
 }
 
+/// Collects `JobEvent`s while invoking a live progress callback as each event
+/// is produced (for in-app streaming progress without buffering until exit).
+struct EventSink<'a, F: FnMut(&JobEvent)> {
+    events: Vec<JobEvent>,
+    on_event: &'a mut F,
+}
+
+impl<'a, F: FnMut(&JobEvent)> EventSink<'a, F> {
+    fn new(on_event: &'a mut F) -> Self {
+        Self {
+            events: Vec::new(),
+            on_event,
+        }
+    }
+
+    fn push(&mut self, event: JobEvent) {
+        (self.on_event)(&event);
+        self.events.push(event);
+    }
+
+    fn into_vec(self) -> Vec<JobEvent> {
+        self.events
+    }
+}
+
 /// Run the full backup job. Never panics; failures become the status's
 /// `failure` line plus a `Fail` event. Serialized across processes by a
 /// lock file — an overlapping run returns a `skipped` outcome WITHOUT
@@ -234,7 +259,20 @@ pub fn run_backup_job(
     wrapping_key: [u8; 32],
     source_proof: &medical_db::ownership::DataDirLease,
 ) -> JobOutcome {
-    let mut events = Vec::new();
+    run_backup_job_with_progress(cfg, db_key, wrapping_key, source_proof, |_| {})
+}
+
+/// Identical to [`run_backup_job`], invoking `on_event` live as each progress
+/// event is recorded while preserving every `awaitingVerification`, `skipped`,
+/// and `status_write_failed` invariant.
+pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
+    cfg: &JobConfig,
+    db_key: [u8; 32],
+    wrapping_key: [u8; 32],
+    source_proof: &medical_db::ownership::DataDirLease,
+    mut on_event: F,
+) -> JobOutcome {
+    let mut events = EventSink::new(&mut on_event);
 
     let _lock = match acquire_job_lock(&cfg.data_dir) {
         Ok(JobLockOutcome::Acquired(lock)) => lock,
@@ -254,7 +292,7 @@ pub fn run_backup_job(
                     last_attempt_outcome: Some("skipped".into()),
                     remote_candidate: None,
                 },
-                events,
+                events: events.into_vec(),
                 skipped: true,
                 status_write_failed: None,
             };
@@ -289,7 +327,7 @@ pub fn run_backup_job(
             };
             return JobOutcome {
                 status,
-                events,
+                events: events.into_vec(),
                 skipped: false,
                 status_write_failed,
             };
@@ -315,7 +353,7 @@ pub fn run_backup_job(
     // data (two distinct facts, never one green label).
     let mut attempt_awaiting = false;
 
-    let mut run = |events: &mut Vec<JobEvent>,
+    let mut run = |events: &mut EventSink<'_, F>,
                    staging: &Path|
      -> Result<BackupRunStatus, JobFail> {
         let out_dir = cfg.data_dir.join("backups");
@@ -1189,7 +1227,7 @@ pub fn run_backup_job(
     };
     JobOutcome {
         status,
-        events,
+        events: events.into_vec(),
         skipped: false,
         status_write_failed,
     }
@@ -4755,5 +4793,48 @@ mod tests {
 
         drop(lease);
         drop(env);
+    }
+
+    #[test]
+    fn run_backup_job_with_progress_streams_ordered_events_matching_outcome() {
+        let data = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let db_key = [0x61u8; 32];
+        let wrapping = [0x62u8; 32];
+        let db_path = data.path().join("medical.db");
+        let recordings = data.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        drop(medical_db::Database::open(&db_path, Some(db_key)).unwrap());
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            data.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .unwrap();
+
+        let cfg = JobConfig {
+            data_dir: data.path().to_path_buf(),
+            db_path,
+            recordings_dir: recordings,
+            keystore_path: None,
+            target: Some(BackupTarget::Folder {
+                path: dest.path().to_path_buf(),
+            }),
+            keep_local: 5,
+            staging_root: None,
+            source_expectation: None,
+            transport_loopback_test: false,
+        };
+        let mut streamed: Vec<(JobEventKind, String)> = Vec::new();
+        let outcome = run_backup_job_with_progress(&cfg, db_key, wrapping, &lease, |ev| {
+            streamed.push((ev.kind, ev.line.clone()));
+        });
+        assert_eq!(outcome.outcome(), JobAttemptOutcome::Verified);
+        assert!(!streamed.is_empty());
+        let collected: Vec<(JobEventKind, String)> = outcome
+            .events
+            .iter()
+            .map(|e| (e.kind, e.line.clone()))
+            .collect();
+        assert_eq!(streamed, collected);
     }
 }

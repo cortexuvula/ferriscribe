@@ -8,6 +8,14 @@ fn main() {
         eprintln!("STAGE19_ADMISSION_REFUSED");
         std::process::exit(4);
     }
+    // Ordered shutdown/relaunch trampoline for exiting one-shot Maintenance
+    // Restore Mode when `--restore-mode` was originally passed on argv:
+    // waits for the exiting parent PID to release single-instance ownership
+    // before spawning the platform launcher with `--restore-mode` stripped.
+    // Runs BEFORE `run()` (zero leases, zero AppState, zero single-instance).
+    if let Some(code) = rust_medical_assistant_lib::run_relaunch_trampoline_if_requested() {
+        std::process::exit(code);
+    }
     // Hidden pill diagnostic (smoke-matrix row 11): open the OCR progress
     // pill through the production path, log its real webview URL, exit.
     if std::env::args().any(|a| a == "--pill-selftest") {

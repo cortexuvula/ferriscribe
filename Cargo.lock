@@ -3787,6 +3787,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -5890,6 +5891,8 @@ dependencies = [
  "futures-util",
  "hex",
  "hound",
+ "hyper",
+ "hyper-util",
  "image",
  "keyring",
  "libc",
@@ -5908,9 +5911,11 @@ dependencies = [
  "medical-translation",
  "medical-tts-providers",
  "rand 0.9.5",
+ "rcgen",
  "reqwest",
  "rusqlite",
  "rust-medical-assistant",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5927,6 +5932,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",
@@ -5937,6 +5943,7 @@ dependencies = [
  "uuid",
  "wiremock",
  "xcap",
+ "zeroize",
 ]
 
 [[package]]

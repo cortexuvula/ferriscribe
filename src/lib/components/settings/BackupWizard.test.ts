@@ -1362,4 +1362,86 @@ describe('BackupWizard (backup pipeline hardening regressions)', () => {
       expect(backupStatusStore.status?.retentionQualified).toBe(false);
     });
   });
+
+  it('Wave 2 U4: prints recovery sheet directly (escaped text, afterprint cleanup) and deletes BOTH local escrow artifacts after confirmation', async () => {
+    const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+    try {
+      mockOpen
+        .mockResolvedValueOnce('/Volumes/ClinicUSB')
+        .mockResolvedValueOnce('/Users/doc/Desktop');
+      mockInvoke.mockImplementation((cmd: string) => {
+        if (cmd === 'backup_status') return Promise.resolve(statusPayload({ wrappingKeyPresent: false }));
+        if (cmd === 'backup_test_destination') {
+          return Promise.resolve({
+            writable: true,
+            freeBytes: 50_000_000_000,
+            problem: null,
+            isInsideAppData: false,
+            isRemovableVolume: true,
+            estimatedBackupBytes: 100_000,
+          });
+        }
+        if (cmd === 'backup_check_same_volume') {
+          return Promise.resolve({ sameVolume: false, overlapsPath: false });
+        }
+        if (cmd === 'backup_escrow_init') {
+          return Promise.resolve({
+            sheetPath: '/Users/doc/Desktop/ferriscribe-recovery-sheet.txt',
+            usbPath: '/Users/doc/Desktop/ferriscribe-recovery-key.escrow',
+            recoveryDomain: 'a'.repeat(64),
+          });
+        }
+        if (cmd === 'backup_escrow_verify') return Promise.resolve('verified');
+        if (cmd === 'backup_escrow_print_content') {
+          return Promise.resolve('FerriScribe Backup Recovery Sheet\n<script>alert(1)</script>');
+        }
+        if (cmd === 'backup_delete_escrow_artifact') return Promise.resolve(undefined);
+        return Promise.resolve({});
+      });
+
+      render(BackupWizard);
+      await waitFor(() => screen.getByTestId('card-usb'));
+      await fireEvent.click(screen.getByTestId('card-usb'));
+      await waitFor(() => screen.getByTestId('folder-probe-ok'));
+      await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+
+      await fireEvent.click(screen.getByRole('button', { name: /Choose where to save/i }));
+      await waitFor(() => {
+        const genBtn = screen.getByRole('button', { name: 'Generate recovery files' }) as HTMLButtonElement;
+        expect(genBtn.disabled).toBe(false);
+      });
+      await fireEvent.click(screen.getByRole('button', { name: 'Generate recovery files' }));
+      await waitFor(() => screen.getByTestId('print-recovery-sheet-btn'));
+
+      // 1. Direct print renders strictly escaped text in .recovery-print-sheet and clears on afterprint
+      await fireEvent.click(screen.getByTestId('print-recovery-sheet-btn'));
+      await waitFor(() => expect(printSpy).toHaveBeenCalledTimes(1));
+      const printEl = screen.getByTestId('recovery-print-sheet');
+      expect(printEl.textContent).toContain('<script>alert(1)</script>');
+      expect(printEl.querySelector('script')).toBeNull();
+      expect(document.body.classList.contains('printing-recovery-sheet')).toBe(true);
+
+      window.dispatchEvent(new Event('afterprint'));
+      await waitFor(() => expect(screen.queryByTestId('recovery-print-sheet')).toBeNull());
+      expect(document.body.classList.contains('printing-recovery-sheet')).toBe(false);
+
+      // 2. Local cleanup stays disabled until sheetConfirmed is checked, then removes BOTH .txt and .escrow
+      const removeBtn = screen.getByTestId('remove-local-escrow-btn') as HTMLButtonElement;
+      expect(removeBtn.disabled).toBe(true);
+      await fireEvent.click(screen.getByLabelText(/I've printed the sheet/i));
+      expect(removeBtn.disabled).toBe(false);
+
+      await fireEvent.click(removeBtn);
+      await waitFor(() => screen.getByTestId('escrow-removed-ok'));
+      expect(mockInvoke).toHaveBeenCalledWith('backup_delete_escrow_artifact', {
+        path: '/Users/doc/Desktop/ferriscribe-recovery-sheet.txt',
+      });
+      expect(mockInvoke).toHaveBeenCalledWith('backup_delete_escrow_artifact', {
+        path: '/Users/doc/Desktop/ferriscribe-recovery-key.escrow',
+      });
+      expect(screen.getByTestId('escrow-removed-ok').textContent).toContain('iCloud Drive');
+    } finally {
+      printSpy.mockRestore();
+    }
+  });
 });

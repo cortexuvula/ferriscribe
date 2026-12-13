@@ -2,6 +2,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
   import { formatError } from '../types/errors';
+  import RestoreWizard from '../components/RestoreWizard.svelte';
 
   export type RecoveryKind = 'missing_key' | 'encryption_unavailable' | 'already_held';
 
@@ -15,6 +16,7 @@
   let errorMessage = $state<string | null>(null);
   let wipeConfirmText = $state('');
   let showWipeConfirm = $state(false);
+  let showRestoreWizard = $state(false);
 
   const heading = $derived.by(() => {
     switch (kind) {
@@ -98,6 +100,9 @@
   }
 </script>
 
+{#if showRestoreWizard && kind !== 'already_held'}
+  <RestoreWizard mode="recovery" onBackToDialog={() => (showRestoreWizard = false)} />
+{:else}
 <div class="recovery-overlay">
   <div class="recovery-dialog" role="dialog" aria-modal="true" aria-labelledby="recovery-dialog-title">
     <h2 id="recovery-dialog-title">{heading}</h2>
@@ -148,7 +153,15 @@
       </div>
     {:else}
       <div class="actions">
-        <button class="btn-primary" onclick={() => void handleRestart()} disabled={busy}>
+        <button
+          class="btn-primary"
+          onclick={() => (showRestoreWizard = true)}
+          disabled={busy}
+          data-testid="recovery-restore-btn"
+        >
+          Restore from a FerriScribe backup
+        </button>
+        <button class="btn-secondary" onclick={() => void handleRestart()} disabled={busy}>
           {busy ? 'Restarting…' : 'Try again'}
         </button>
         <button class="btn-secondary" onclick={() => void handleQuit()} disabled={busy}>
@@ -159,8 +172,8 @@
       <details class="advanced-box">
         <summary>Advanced recovery options</summary>
         <p class="hint">
-          If you have an encrypted FerriScribe backup on a USB drive or server, use your printed
-          recovery sheet instructions to restore it before starting fresh.
+          Use these options only if you do not have an encrypted FerriScribe backup or need to start
+          with a blank database.
         </p>
         <div class="advanced-actions">
           {#if kind === 'missing_key'}
@@ -169,7 +182,7 @@
               onclick={() => void handleRestoreLegacyPlaintext()}
               disabled={busy}
             >
-              Import unencrypted legacy SQLite file (.db)
+              Advanced: import unencrypted SQLite file (.db)
             </button>
           {/if}
           <button
@@ -184,6 +197,7 @@
     {/if}
   </div>
 </div>
+{/if}
 
 <style>
   .recovery-overlay {

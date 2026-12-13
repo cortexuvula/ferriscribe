@@ -130,10 +130,10 @@ fn print_usage() {
                                             --token may instead come from the
                                             FERRISCRIBE_BACKUP_APPEND_TOKEN env
   push --url URL --token T --snapshot-dir DIR
-  pull --url URL --token T [--id ID] --out DIR (--escrow-file F | --key-hex H)
-  verify --snapshot-dir DIR (--escrow-file F | --key-hex H)
+  pull --url URL --token T [--id ID] --out DIR (--escrow-file F | --key-hex H [--check-code C])
+  verify --snapshot-dir DIR (--escrow-file F | --key-hex H [--check-code C])
   restore (--snapshot-dir DIR | --store-dir DIR) --dest DIR
-          (--escrow-file F | --key-hex H) [--replace-destination]
+          (--escrow-file F | --key-hex H [--check-code C]) [--replace-destination]
           [--install-live-key if-absent-or-equal|overwrite]
                                             restore a snapshot (default: Skip — no
                                             keychain access; replacement and key
@@ -180,8 +180,16 @@ fn allowed_flags_for(cmd: &str) -> Option<&'static [&'static str]> {
             "escrow-file",
             "key-hex",
         ]),
-        "pull" => Some(&["url", "token", "out", "id", "escrow-file", "key-hex"]),
-        "verify" => Some(&["snapshot-dir", "escrow-file", "key-hex"]),
+        "pull" => Some(&[
+            "url",
+            "token",
+            "out",
+            "id",
+            "escrow-file",
+            "key-hex",
+            "check-code",
+        ]),
+        "verify" => Some(&["snapshot-dir", "escrow-file", "key-hex", "check-code"]),
         "drill" => Some(&[
             "snapshot-dir",
             "store-dir",
@@ -189,6 +197,7 @@ fn allowed_flags_for(cmd: &str) -> Option<&'static [&'static str]> {
             "token",
             "escrow-file",
             "key-hex",
+            "check-code",
         ]),
         "serve" => Some(&["root", "bind"]),
         "install-schedule" => Some(&["hour", "minute", "url", "token", "dest", "recordings-dir"]),
@@ -332,22 +341,13 @@ fn run_blocking<F: std::future::Future<Output = CmdResult>>(fut: F) -> CmdResult
 
 // ── key resolution ───────────────────────────────────────────────────────
 
-/// Resolve the wrapping key from --escrow-file / --key-hex / keychain.
+/// Resolve the wrapping key from --escrow-file / --key-hex (+ optional --check-code) / keychain.
 fn resolve_wrapping_key(flags: &Flags) -> medical_backup::BackupResult<[u8; 32]> {
     if let Some(file) = flags.get("escrow-file") {
         return escrow::read_key_from_artifact(Path::new(file));
     }
     if let Some(hexkey) = flags.get("key-hex") {
-        let bytes = hex::decode(hexkey)
-            .map_err(|e| medical_backup::BackupError::Escrow(format!("--key-hex: {e}")))?;
-        if bytes.len() != 32 {
-            return Err(medical_backup::BackupError::Escrow(
-                "--key-hex must be 64 hex characters".into(),
-            ));
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        return Ok(key);
+        return escrow::parse_key_hex_flexible(hexkey, flags.get("check-code"));
     }
     keys::load_wrapping_key()
 }
@@ -940,6 +940,7 @@ fn parse_restore_flags(args: &[String]) -> Result<Flags, medical_backup::BackupE
         "dest",
         "escrow-file",
         "key-hex",
+        "check-code",
         "replace-destination",
         "install-live-key",
     ]
@@ -1822,5 +1823,106 @@ mod tests {
             !staging.exists(),
             "TempDirOnDrop must remove the drill staging directory on exit"
         );
+    }
+
+    fn split_shell_tokens(line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        for ch in line.chars() {
+            match ch {
+                '"' => in_quotes = !in_quotes,
+                c if c.is_ascii_whitespace() && !in_quotes => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    #[test]
+    fn recovery_sheet_cli_examples_parse_under_strict_cli_parsers() {
+        let key = [0x5Au8; 32];
+        let sheet = escrow::render_recovery_sheet(&key);
+        let mut checked = 0usize;
+        for raw_line in sheet.lines() {
+            let trimmed = raw_line.trim();
+            let cmd_line = if let Some(rest) = trimmed.strip_prefix("To verify:") {
+                rest.trim()
+            } else if trimmed.contains("ferriscribe-backup")
+                && (trimmed.starts_with('/')
+                    || trimmed.starts_with('&')
+                    || trimmed.starts_with("ferriscribe-backup "))
+            {
+                trimmed
+            } else {
+                continue;
+            };
+
+            let mut tokens = split_shell_tokens(cmd_line);
+            if tokens.first().map(String::as_str) == Some("&") {
+                tokens.remove(0);
+            }
+            assert!(
+                tokens.len() >= 2 && tokens[0].contains("ferriscribe-backup"),
+                "unexpected CLI example line: {cmd_line}"
+            );
+            let subcmd = tokens[1].as_str();
+            let rest = &tokens[2..];
+            if subcmd == "restore" {
+                parse_restore_flags(rest).unwrap_or_else(|e| {
+                    panic!("restore example failed strict parser: {cmd_line} -> {e}")
+                });
+            } else {
+                Flags::parse_for_command(subcmd, rest).unwrap_or_else(|e| {
+                    panic!("{subcmd} example failed strict parser: {cmd_line} -> {e}")
+                });
+            }
+            checked += 1;
+        }
+        assert!(
+            checked >= 6,
+            "expected at least 6 CLI commands in recovery sheet (verify + macOS/Windows/Linux examples), checked {checked}"
+        );
+    }
+
+    #[test]
+    fn resolve_wrapping_key_supports_spaced_key_hex_and_check_code() {
+        let key = [0x42u8; 32];
+        let hex_full = hex::encode(key);
+        let canary = hex::encode(keys::escrow_canary_tag(&key));
+        let spaced = format!("{} {}", &hex_full[..32], &hex_full[32..]);
+
+        let flags = parse_restore_flags(&[
+            "--store-dir".into(),
+            "/tmp/store".into(),
+            "--dest".into(),
+            "/tmp/dest".into(),
+            "--key-hex".into(),
+            spaced.clone(),
+            "--check-code".into(),
+            canary[..16].to_string(),
+        ])
+        .expect("restore flags with --check-code parse");
+        assert_eq!(resolve_wrapping_key(&flags).unwrap(), key);
+
+        let bad_flags = parse_restore_flags(&[
+            "--store-dir".into(),
+            "/tmp/store".into(),
+            "--dest".into(),
+            "/tmp/dest".into(),
+            "--key-hex".into(),
+            spaced,
+            "--check-code".into(),
+            "0000000000000000".into(),
+        ])
+        .expect("flags parse");
+        assert!(resolve_wrapping_key(&bad_flags).is_err());
     }
 }

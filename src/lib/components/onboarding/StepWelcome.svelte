@@ -2,11 +2,36 @@
   import { tick } from 'svelte';
   import { settings } from '../../stores/settings.svelte';
   import { theme, type ThemePreference } from '../../stores/theme.svelte';
+  import { confirmDialog } from '../../stores/confirm.svelte';
+  import { enterRestoreMode } from '../../api/restore';
+  import { formatError } from '../../types/errors';
 
   interface Props {
     onContinue: () => void;
   }
   const { onContinue }: Props = $props();
+
+  let restoreBusy = $state(false);
+  let restoreError = $state<string | null>(null);
+
+  async function handleRestoreFromBackup() {
+    if (restoreBusy) return;
+    restoreError = null;
+    const ok = await confirmDialog({
+      title: 'Restore from a backup?',
+      message:
+        'FerriScribe will restart into Restore Mode so you can safely restore your notes, recordings, and settings from a USB drive, folder, or Backup Server.',
+      confirmLabel: 'Enter Restore Mode',
+    });
+    if (!ok) return;
+    restoreBusy = true;
+    try {
+      await enterRestoreMode();
+    } catch (e) {
+      restoreError = formatError(e) || 'Could not enter Restore Mode.';
+      restoreBusy = false;
+    }
+  }
 
   const THEME_OPTIONS: ReadonlyArray<{ value: ThemePreference; label: string }> = [
     { value: 'system', label: 'System' },
@@ -92,6 +117,19 @@
   </div>
 
   <button type="button" class="btn-primary" onclick={onContinue}>Let's get started →</button>
+
+  <button
+    type="button"
+    class="restore-link"
+    onclick={() => void handleRestoreFromBackup()}
+    disabled={restoreBusy}
+    data-testid="welcome-restore-btn"
+  >
+    {restoreBusy ? 'Restarting into Restore Mode…' : 'Moving from another computer? Restore from a backup'}
+  </button>
+  {#if restoreError}
+    <p class="restore-error" role="alert">{restoreError}</p>
+  {/if}
 </div>
 
 <style>
@@ -188,4 +226,22 @@
     transition: background-color 0.15s ease;
   }
   .btn-primary:hover { background-color: var(--accent-solid-hover); }
+  .restore-link {
+    background: transparent;
+    border: none;
+    color: var(--accent);
+    font-size: 12.5px;
+    cursor: pointer;
+    text-decoration: underline;
+    padding: 4px 6px;
+  }
+  .restore-link:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .restore-error {
+    color: var(--danger-text, #ef4444);
+    font-size: 12px;
+    margin: 0;
+  }
 </style>

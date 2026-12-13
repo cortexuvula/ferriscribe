@@ -197,6 +197,12 @@ pub(crate) fn clear_quitting() {
     QUITTING.store(false, Ordering::SeqCst);
 }
 
+/// Mark a committed restart (used by both `restart_app` and `enter_restore_mode`)
+/// so `start_recording` refuses any late recording between prepare and exit.
+pub(crate) fn mark_restarting() {
+    RESTARTING.store(true, Ordering::SeqCst);
+}
+
 /// Every deliberate exit this process can reach through atexit. The
 /// 2026-09-23 normal-quit SIGABRT proved this set cannot be narrowed to
 /// "just restarts": AppKit's Cmd+Q → `terminate:` → `exit()` runs the

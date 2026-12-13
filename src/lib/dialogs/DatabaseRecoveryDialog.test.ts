@@ -29,6 +29,7 @@ describe('DatabaseRecoveryDialog', () => {
     expect(screen.getByText(/already open or busy/i)).toBeTruthy();
     expect(screen.queryByText(/wipe and start fresh/i)).toBeNull();
     expect(screen.queryByText(/import unencrypted/i)).toBeNull();
+    expect(screen.queryByTestId('recovery-restore-btn')).toBeNull();
 
     await fireEvent.click(screen.getByRole('button', { name: /try again/i }));
     expect(mockInvoke).toHaveBeenCalledWith('restart_app_from_recovery');
@@ -70,5 +71,20 @@ describe('DatabaseRecoveryDialog', () => {
     await fireEvent.click(screen.getByRole('button', { name: /wipe and start fresh/i }));
     expect(mockInvoke).toHaveBeenCalledWith('recover_database_wipe');
     expect(mockInvoke).toHaveBeenCalledWith('restart_app_from_recovery');
+  });
+
+  it('missing_key and encryption_unavailable launch RestoreWizard in-place', async () => {
+    render(DatabaseRecoveryDialog, {
+      props: { kind: 'missing_key', reason: 'key missing' },
+    });
+    await fireEvent.click(screen.getByTestId('recovery-restore-btn'));
+    expect(screen.getByTestId('restore-source-folder')).toBeTruthy();
+
+    cleanup();
+    render(DatabaseRecoveryDialog, {
+      props: { kind: 'encryption_unavailable', reason: 'keychain locked' },
+    });
+    await fireEvent.click(screen.getByTestId('recovery-restore-btn'));
+    expect(screen.getByTestId('restore-source-folder')).toBeTruthy();
   });
 });

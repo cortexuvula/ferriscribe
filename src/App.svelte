@@ -22,6 +22,14 @@
     type RecoveryKind,
   } from './lib/dialogs/DatabaseRecoveryDialog.svelte';
   import FatalErrorDialog from './lib/dialogs/FatalErrorDialog.svelte';
+  import RestoreWizard from './lib/components/RestoreWizard.svelte';
+  import {
+    enterRestoreMode,
+    getRestoreModeState,
+    onRestoreModeRequested,
+  } from './lib/api/restore';
+  import { confirmDialog } from './lib/stores/confirm.svelte';
+  import { formatError } from './lib/types/errors';
   import { backupStatusStore } from './lib/stores/backupStatus.svelte';
   import OnboardingWizard from './lib/components/OnboardingWizard.svelte';
   import TermsGate from './lib/components/TermsGate.svelte';
@@ -81,6 +89,11 @@
   function onEndpointHealthOpenSettings(target: 'models' | 'audio') {
     openSettingsTo(target);
   }
+
+  // Maintenance Restore Mode shell state. When true, AppState was NOT
+  // initialized and no AppOwner lease is held — render only RestoreWizard.
+  let restoreMode = $state(false);
+  let restoreModePromptOpen = false;
 
   // Database recovery dialog state. The backend always registers
   // `RecoveryState` (Some(reason) on recovery, None on normal boot), so we
@@ -172,6 +185,7 @@
   let syncCompleteUnlisten: UnlistenFn | null = null;
   let userDictChangedUnlisten: UnlistenFn | null = null;
   let screenshotOcrUnlisten: UnlistenFn | null = null;
+  let restoreModeRequestedUnlisten: UnlistenFn | null = null;
   let deepLinkUnlisten: UnlistenFn | null = null;
   // Theme sync is handled reactively via $effect above.
   let onGlobalKeydown: ((e: KeyboardEvent) => void) | null = null;
@@ -226,6 +240,8 @@
     userDictChangedUnlisten = null;
     screenshotOcrUnlisten?.();
     screenshotOcrUnlisten = null;
+    restoreModeRequestedUnlisten?.();
+    restoreModeRequestedUnlisten = null;
     updater.stopAutoCheck();
     backupStatusStore.stop();
     audio.destroy();
@@ -454,6 +470,45 @@
       return;
     }
     screenshotOcrUnlisten = nextScreenshotOcrUnlisten;
+
+    // Second-instance `--restore-mode` requests arrive as an event so the
+    // running primary can confirm with the user and cleanly close active work
+    // through `enter_restore_mode` / `prepare_restart`.
+    try {
+      const nextRestoreModeUnlisten = await onRestoreModeRequested(() => {
+        if (restoreModePromptOpen || destroyed) return;
+        restoreModePromptOpen = true;
+        void (async () => {
+          try {
+            const ok = await confirmDialog({
+              title: 'Restart into Restore Mode?',
+              message:
+                'FerriScribe will save your state, close the live database, and restart into Restore Mode so you can restore from a backup. Any active recording must be stopped first.',
+              confirmLabel: 'Enter Restore Mode',
+            });
+            if (!ok || destroyed) return;
+            await enterRestoreMode();
+          } catch (err) {
+            if (!destroyed) {
+              toasts.add({
+                message: formatError(err) || 'Could not enter Restore Mode.',
+                type: 'error',
+                autoDismiss: false,
+              });
+            }
+          } finally {
+            restoreModePromptOpen = false;
+          }
+        })();
+      });
+      if (isStale()) {
+        nextRestoreModeUnlisten();
+        return;
+      }
+      restoreModeRequestedUnlisten = nextRestoreModeUnlisten;
+    } catch {
+      // Event subscription failing is non-fatal.
+    }
   }
 
   // Activate app-shell runtime strictly when settings loaded cleanly AND both
@@ -474,6 +529,18 @@
   });
 
   onMount(async () => {
+    // Query Maintenance Restore Mode first. When active, AppState was NOT
+    // initialized and no AppOwner lease is held — render only RestoreWizard.
+    try {
+      const active = await getRestoreModeState();
+      if (active === true) {
+        restoreMode = true;
+        return;
+      }
+    } catch {
+      // Tolerate older mocks/hosts without get_restore_mode_state.
+    }
+
     // Query recovery state first. If the backend signaled recovery is
     // needed, AppState was not registered, so further init calls would
     // fail. Render only the recovery dialog in that case.
@@ -550,7 +617,9 @@
   });
 </script>
 
-{#if recoveryReason}
+{#if restoreMode}
+  <RestoreWizard mode="standalone" />
+{:else if recoveryReason}
   <DatabaseRecoveryDialog reason={recoveryReason} kind={recoveryKind} />
 {:else if fatalError}
   <FatalErrorDialog message={fatalError} />

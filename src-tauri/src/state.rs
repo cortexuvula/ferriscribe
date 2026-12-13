@@ -174,6 +174,23 @@ impl FatalErrorState {
     }
 }
 
+/// Holds whether FerriScribe booted into DB-free Maintenance Restore Mode
+/// (via `--restore-mode` or one-shot `.enter-restore-mode` sentinel).
+/// Always managed regardless of boot branch so `get_restore_mode_state` is
+/// always callable.
+#[derive(Default)]
+pub struct RestoreModeState(pub std::sync::atomic::AtomicBool);
+
+impl RestoreModeState {
+    pub fn set(&self, active: bool) {
+        self.0.store(active, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// Wrapper to make `CaptureHandle` usable across threads.
 ///
 /// `CaptureHandle` holds a `cpal::Stream`, which cpal marks `!Send` on every

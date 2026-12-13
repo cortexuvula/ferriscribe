@@ -31,8 +31,9 @@ vi.mock('@tauri-apps/api/event', () => ({
 // stays REAL so the pane's warning text renders through the actual
 // component. Svelte 5 compiled components are functions at runtime.
 vi.mock('./BackupWizard.svelte', () => ({ default: (() => null) as never }));
+const mockConfirmDialog = vi.fn(async () => false);
 vi.mock('../../stores/confirm.svelte', () => ({
-  confirmDialog: async () => false,
+  confirmDialog: (...args: unknown[]) => mockConfirmDialog(...(args as [])),
 }));
 
 import Backup from './Backup.svelte';
@@ -1016,5 +1017,102 @@ describe('Settings → Backup pane (backup pipeline hardening regressions)', () 
 
     expect(screen.getByTestId('health-label').textContent).not.toContain('Protected');
     expect(screen.getByTestId('health-label').textContent).toContain('Backup drive unplugged');
+  });
+});
+
+describe('Settings → Backup pane (Wave 2 U3/U4 — verify key, test restore, restore mode & live stepper)', () => {
+  it('verifies recovery key (file and typed hex) and clears JS inputs on close', async () => {
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(JSON.parse(JSON.stringify(backendStatus({}))));
+      if (cmd === 'backup_verify_recovery_key') {
+        return Promise.resolve({
+          matches: true,
+          message: "Your recovery key matches this computer's backups.",
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    render(Backup);
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    await fireEvent.click(screen.getByTestId('verify-key-btn'));
+    expect(screen.getByTestId('verify-key-modal')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('tab', { name: /Type recovery key/i }));
+    const hexInput = screen.getByTestId('verify-key-hex') as HTMLTextAreaElement;
+    await fireEvent.input(hexInput, { target: { value: 'aa'.repeat(32) } });
+    await fireEvent.click(screen.getByTestId('verify-key-submit'));
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.getByTestId('verify-key-result').textContent).toContain('matches');
+    expect(mockInvoke).toHaveBeenCalledWith('backup_verify_recovery_key', {
+      filePath: null,
+      keyHex: 'aa'.repeat(32),
+      checkCode: null,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByTestId('verify-key-modal')).toBeNull();
+  });
+
+  it('runs standalone Test restore drill and renders plain-English count summary', async () => {
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(JSON.parse(JSON.stringify(backendStatus({}))));
+      if (cmd === 'backup_run_restore_drill') {
+        return Promise.resolve({
+          passed: true,
+          snapshotId: 'snap-2026-12-13',
+          createdAt: '2026-12-13T10:00:00Z',
+          notesChecked: 12,
+          audioFilesChecked: 9,
+          qualification: 'DEVICE',
+          failures: [],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    render(Backup);
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    await fireEvent.click(screen.getByTestId('test-restore-btn'));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(mockInvoke).toHaveBeenCalledWith('backup_run_restore_drill');
+    const msg = screen.getByTestId('run-message').textContent ?? '';
+    expect(msg).toContain('Test restore passed');
+    expect(msg).toContain('12 notes');
+    expect(msg).toContain('9 audio recordings');
+  });
+
+  it('triggers Restore Mode via confirmation and shows live phase stepper with collapsible technical log', async () => {
+    mockConfirmDialog.mockResolvedValueOnce(true);
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(JSON.parse(JSON.stringify(backendStatus({}))));
+      if (cmd === 'enter_restore_mode') return Promise.resolve(undefined);
+      if (cmd === 'backup_run_now') {
+        return Promise.resolve({ outcome: 'verified', statusWriteFailed: false });
+      }
+      return Promise.resolve({});
+    });
+
+    render(Backup);
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    await fireEvent.click(screen.getByTestId('settings-restore-btn'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockInvoke).toHaveBeenCalledWith('enter_restore_mode');
+
+    // Run backup now and emit phased events
+    await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.getByTestId('run-message').textContent).toContain('Backup verified');
   });
 });

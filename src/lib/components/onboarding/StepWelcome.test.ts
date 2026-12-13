@@ -4,10 +4,18 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mockGetSettings = vi.fn();
 const mockSaveSettings = vi.fn();
+const mockConfirmDialog = vi.fn();
+const mockEnterRestoreMode = vi.fn();
 vi.mock('../../api/settings', async (original) => ({
   ...(await original<typeof import('../../api/settings')>()),
   getSettings: (...args: unknown[]) => mockGetSettings(...args),
   saveSettings: (...args: unknown[]) => mockSaveSettings(...args),
+}));
+vi.mock('../../stores/confirm.svelte', () => ({
+  confirmDialog: (...args: unknown[]) => mockConfirmDialog(...args),
+}));
+vi.mock('../../api/restore', () => ({
+  enterRestoreMode: (...args: unknown[]) => mockEnterRestoreMode(...args),
 }));
 
 import StepWelcome from './StepWelcome.svelte';
@@ -51,5 +59,16 @@ describe('StepWelcome', () => {
     expect(darkRadio.getAttribute('aria-checked')).toBe('true');
     await waitFor(() => expect(mockSaveSettings).toHaveBeenCalledTimes(1));
     expect(mockSaveSettings).toHaveBeenLastCalledWith(expect.objectContaining({ theme: 'dark' }));
+  });
+
+  it('offers Restore from a backup, confirms, invokes enterRestoreMode, and formats errors', async () => {
+    mockConfirmDialog.mockResolvedValueOnce(true);
+    mockEnterRestoreMode.mockRejectedValueOnce({ kind: 'InvalidInput', message: 'Stop recording first.' });
+    render(StepWelcome, { props: { onContinue: vi.fn() } });
+
+    await fireEvent.click(screen.getByTestId('welcome-restore-btn'));
+    expect(mockConfirmDialog).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(mockEnterRestoreMode).toHaveBeenCalledTimes(1));
+    expect((await screen.findByRole('alert')).textContent).toContain('Stop recording first.');
   });
 });

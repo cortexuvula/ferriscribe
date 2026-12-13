@@ -12,13 +12,18 @@
     parseTimeOfDay,
     refreshBackupToolCopy,
     runBackupNow,
+    runRestoreDrill,
     testBackupDestination,
     uninstallBackupSchedule,
     verificationAgeMs,
+    verifyRecoveryKey,
     type BackupJobEvent,
     type BackupJobResult,
     type CoverageSummary,
+    type RestoreDrillResult,
+    type VerifyRecoveryKeyResult,
   } from '../../api/backup';
+  import { enterRestoreMode } from '../../api/restore';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import { formatError } from '../../types/errors';
   import { describeBackupFailure } from '../../utils/backupErrors';
@@ -46,7 +51,178 @@
   // Drill log lines (Back up now)
   let jobLines = $state<BackupJobEvent[]>([]);
   let jobRunning = $state(false);
+  let lastJobResult = $state<BackupJobResult | null>(null);
   let disposed = false;
+
+  // Standalone "Check my recovery key" modal state (JS inputs cleared best-effort on close/unmount)
+  let verifyModalOpen = $state(false);
+  let verifyMode = $state<'file' | 'typed'>('file');
+  let verifyFilePath = $state('');
+  let verifyKeyHex = $state('');
+  let verifyCheckCode = $state('');
+  let verifyBusy = $state(false);
+  let verifyResult = $state<VerifyRecoveryKeyResult | null>(null);
+  let verifyError = $state<string | null>(null);
+
+  // Standalone "Test restore" drill result
+  let drillResult = $state<RestoreDrillResult | null>(null);
+
+  function clearVerifyInputs() {
+    verifyFilePath = '';
+    verifyKeyHex = '';
+    verifyCheckCode = '';
+  }
+
+  function closeVerifyModal() {
+    if (verifyBusy) return;
+    verifyModalOpen = false;
+    verifyResult = null;
+    verifyError = null;
+    clearVerifyInputs();
+  }
+
+  async function pickVerifyFile() {
+    verifyError = null;
+    verifyResult = null;
+    const picked = await openDialog({
+      multiple: false,
+      filters: [{ name: 'FerriScribe recovery key', extensions: ['escrow', 'txt'] }],
+    });
+    if (typeof picked === 'string' && !disposed) {
+      verifyFilePath = picked;
+    }
+  }
+
+  async function handleVerifyKey() {
+    if (verifyBusy) return;
+    verifyError = null;
+    verifyResult = null;
+    verifyBusy = true;
+    try {
+      const res = await verifyRecoveryKey(
+        verifyMode === 'file'
+          ? { filePath: verifyFilePath.trim() }
+          : {
+              keyHex: verifyKeyHex.trim(),
+              checkCode: verifyCheckCode.trim() || null,
+            },
+      );
+      if (disposed) return;
+      verifyResult = res;
+    } catch (e) {
+      if (!disposed) {
+        verifyError = formatError(e) || 'Could not verify that recovery key.';
+      }
+    } finally {
+      if (!disposed) verifyBusy = false;
+    }
+  }
+
+  async function handleTestRestore() {
+    if (!status?.wrappingKeyPresent || jobRunning || busy !== null) return;
+    busy = 'drill';
+    message = null;
+    drillResult = null;
+    try {
+      const res = await runRestoreDrill();
+      if (disposed) return;
+      drillResult = res;
+      if (res.passed) {
+        const when = res.createdAt ? new Date(res.createdAt).toLocaleString() : res.snapshotId;
+        const noteWord = res.notesChecked === 1 ? 'note' : 'notes';
+        const audioWord = res.audioFilesChecked === 1 ? 'audio recording' : 'audio recordings';
+        message = {
+          kind: 'ok',
+          text: `✓ Test restore passed — verified ${res.notesChecked} ${noteWord} and ${res.audioFilesChecked} ${audioWord} from ${when} can be restored.`,
+        };
+      } else {
+        message = {
+          kind: 'error',
+          text: res.failures.length > 0
+            ? `Test restore failed: ${res.failures[0]}`
+            : 'Test restore did not pass — run a fresh backup and try again.',
+        };
+      }
+    } catch (e) {
+      if (!disposed) {
+        message = { kind: 'error', text: formatError(e) || 'Test restore could not run.' };
+      }
+    } finally {
+      if (!disposed) busy = null;
+    }
+  }
+
+  async function handleEnterRestoreMode() {
+    if (jobRunning || busy !== null) return;
+    busy = 'restore';
+    message = null;
+    try {
+      const ok = await confirmDialog({
+        title: 'Restore from a backup?',
+        message:
+          'FerriScribe will save its state, close the live database, and restart into Restore Mode so you can restore from a USB drive, folder, or Backup Server. Any active recording must be stopped first.',
+        confirmLabel: 'Enter Restore Mode',
+      });
+      if (!ok || disposed) return;
+      await enterRestoreMode();
+    } catch (e) {
+      if (!disposed) {
+        message = { kind: 'error', text: formatError(e) || 'Could not enter Restore Mode.' };
+      }
+    } finally {
+      if (!disposed) busy = null;
+    }
+  }
+
+  function inferPhase(e: BackupJobEvent): 'preparing' | 'copying' | 'verifying' | 'skipped' {
+    if (e.phase) return e.phase;
+    const lower = e.line.toLowerCase();
+    if (lower.includes('skipped')) return 'skipped';
+    if (lower.includes('drill') || lower.includes('verif')) return 'verifying';
+    if (lower.includes('push') || lower.includes('upload') || lower.includes('copy')) return 'copying';
+    return 'preparing';
+  }
+
+  const jobSteps = $derived.by(() => {
+    const destName = status?.destDisplayName
+      ? `“${status.destDisplayName}”`
+      : status?.destinationKind === 'agent'
+        ? 'backup server'
+        : 'backup folder';
+    const phasesSeen = new Set(jobLines.map(inferPhase));
+    const hasFailed =
+      lastJobResult?.outcome === 'failed' ||
+      jobLines.some((l) => l.kind === 'fail');
+    const lastPhase = jobLines.length > 0 ? inferPhase(jobLines[jobLines.length - 1]) : null;
+    const phaseState = (
+      id: 'preparing' | 'copying' | 'verifying',
+      nextIds: Array<'copying' | 'verifying'>,
+    ): 'done' | 'active' | 'fail' | 'pending' => {
+      if (!jobRunning && lastJobResult && lastJobResult.outcome !== 'failed' && lastJobResult.outcome !== 'skipped') {
+        if (phasesSeen.has(id) || id === 'preparing') return 'done';
+      }
+      if (nextIds.some((n) => phasesSeen.has(n))) return 'done';
+      if (phasesSeen.has(id)) {
+        if (hasFailed && lastPhase === id) return 'fail';
+        if (!jobRunning) return 'done';
+        return 'active';
+      }
+      if (jobRunning && id === 'preparing' && jobLines.length === 0) return 'active';
+      return 'pending';
+    };
+    return [
+      { id: 'preparing', label: 'Preparing encrypted copy…', state: phaseState('preparing', ['copying', 'verifying']) },
+      { id: 'copying', label: `Copying to ${destName}…`, state: phaseState('copying', ['verifying']) },
+      {
+        id: 'verifying',
+        label:
+          status?.destinationKind === 'agent'
+            ? 'Checking upload status on backup server…'
+            : 'Verifying backup can be restored…',
+        state: phaseState('verifying', []),
+      },
+    ];
+  });
 
   function pad2(n: number): string {
     return String(n).padStart(2, '0');
@@ -90,6 +266,7 @@
     })();
     return () => {
       disposed = true;
+      clearVerifyInputs();
       unlisten?.();
     };
   });
@@ -260,13 +437,19 @@
   async function handleRunNow() {
     if (!status?.wrappingKeyPresent || jobRunning || busy !== null) return;
     message = null;
+    drillResult = null;
     jobLines = [];
+    lastJobResult = null;
     jobRunning = true;
     try {
       const result = await runBackupNow();
-      if (!disposed) message = outcomeMessage(result);
+      if (!disposed) {
+        lastJobResult = result;
+        message = outcomeMessage(result);
+      }
     } catch (e) {
       if (!disposed) {
+        lastJobResult = { outcome: 'failed', statusWriteFailed: false };
         message = { kind: 'error', text: formatError(e) || 'Backup job could not start.' };
       }
     } finally {
@@ -597,6 +780,46 @@
           <button
             type="button"
             class="btn-secondary"
+            onclick={() => void handleTestRestore()}
+            disabled={jobRunning ||
+              busy !== null ||
+              !status.wrappingKeyPresent ||
+              (status.destinationKind === 'folder' && !status.destinationPresent)}
+            data-testid="test-restore-btn"
+          >
+            {busy === 'drill' ? 'Testing restore…' : 'Test restore'}
+          </button>
+        {/if}
+
+        <button
+          type="button"
+          class="btn-secondary"
+          onclick={() => {
+            verifyError = null;
+            verifyResult = null;
+            clearVerifyInputs();
+            verifyModalOpen = true;
+          }}
+          disabled={jobRunning || busy !== null || !status.wrappingKeyPresent}
+          data-testid="verify-key-btn"
+        >
+          Check my recovery key
+        </button>
+
+        <button
+          type="button"
+          class="btn-secondary"
+          onclick={() => void handleEnterRestoreMode()}
+          disabled={jobRunning || busy !== null}
+          data-testid="settings-restore-btn"
+        >
+          {busy === 'restore' ? 'Restarting…' : 'Restore from backup…'}
+        </button>
+
+        {#if status.destinationKind !== 'agent'}
+          <button
+            type="button"
+            class="btn-secondary"
             onclick={() => void handleChangeFolder()}
             disabled={jobRunning || busy !== null}
             data-testid="change-folder-btn"
@@ -695,9 +918,22 @@
       </details>
     </div>
 
+    {#if jobRunning || jobLines.length > 0}
+      <div class="phase-stepper" aria-live="polite" data-testid="backup-phase-stepper">
+        {#each jobSteps as s (s.id)}
+          <div class="phase-step {s.state}">
+            <span class="phase-icon" aria-hidden="true">
+              {s.state === 'done' ? '✓' : s.state === 'fail' ? '✗' : s.state === 'active' ? '●' : '○'}
+            </span>
+            <span>{s.label}</span>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
     {#if jobLines.length > 0}
-      <details class="job-log-details" open>
-        <summary>Backup log ({jobLines.length})</summary>
+      <details class="job-log-details" data-testid="job-log-details">
+        <summary>Show technical log ({jobLines.length})</summary>
         <div class="job-log" aria-live="polite">
           {#each jobLines as line, i (i)}
             <div class="job-line {line.kind}">
@@ -707,6 +943,141 @@
         </div>
       </details>
     {/if}
+
+    {#if drillResult && !drillResult.passed && drillResult.failures.length > 1}
+      <ul class="drill-failures" role="alert" data-testid="drill-failures">
+        {#each drillResult.failures as f, i (i)}
+          <li>{f}</li>
+        {/each}
+      </ul>
+    {/if}
+  {/if}
+
+  {#if verifyModalOpen}
+    <div class="modal-backdrop">
+      <div
+        class="verify-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="verify-key-modal-title"
+        data-testid="verify-key-modal"
+      >
+        <h4 id="verify-key-modal-title">Check my recovery key</h4>
+        <p class="subsection-hint">
+          Confirm that your saved recovery file or printed recovery sheet matches this computer's
+          backups.
+        </p>
+
+        <div class="tab-bar" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            class="tab-btn"
+            class:active={verifyMode === 'file'}
+            aria-selected={verifyMode === 'file'}
+            onclick={() => {
+              verifyMode = 'file';
+              verifyError = null;
+              verifyResult = null;
+            }}
+            disabled={verifyBusy}
+          >
+            Select recovery file
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab-btn"
+            class:active={verifyMode === 'typed'}
+            aria-selected={verifyMode === 'typed'}
+            onclick={() => {
+              verifyMode = 'typed';
+              verifyError = null;
+              verifyResult = null;
+            }}
+            disabled={verifyBusy}
+          >
+            Type recovery key
+          </button>
+        </div>
+
+        {#if verifyMode === 'file'}
+          <div class="modal-field">
+            <button
+              type="button"
+              class="btn-secondary"
+              onclick={() => void pickVerifyFile()}
+              disabled={verifyBusy}
+              data-testid="verify-pick-file"
+            >
+              {verifyFilePath ? 'Change file…' : 'Choose .escrow or .txt file…'}
+            </button>
+            {#if verifyFilePath}
+              <code class="picked-path">{verifyFilePath}</code>
+            {/if}
+          </div>
+        {:else}
+          <div class="modal-field">
+            <label for="verify-key-hex" class="field-label">Recovery key (64 hex characters)</label>
+            <textarea
+              id="verify-key-hex"
+              class="modal-input mono"
+              rows="2"
+              bind:value={verifyKeyHex}
+              placeholder="Spaces or line breaks from your printed sheet are fine"
+              disabled={verifyBusy}
+              spellcheck="false"
+              data-testid="verify-key-hex"
+            ></textarea>
+            <label for="verify-check-code" class="field-label">Check code (optional, 16 chars)</label>
+            <input
+              id="verify-check-code"
+              class="modal-input mono"
+              type="text"
+              bind:value={verifyCheckCode}
+              placeholder="Optional check code from your sheet"
+              disabled={verifyBusy}
+              spellcheck="false"
+              data-testid="verify-check-code"
+            />
+          </div>
+        {/if}
+
+        {#if verifyResult}
+          <div
+            class="message {verifyResult.matches ? 'ok' : 'error'}"
+            role="status"
+            data-testid="verify-key-result"
+          >
+            {verifyResult.matches ? '✓' : '✗'} {verifyResult.message}
+          </div>
+        {/if}
+        {#if verifyError}
+          <div class="message error" role="alert" data-testid="verify-key-error">{verifyError}</div>
+        {/if}
+
+        <div class="modal-actions">
+          <button
+            type="button"
+            class="btn-secondary"
+            onclick={closeVerifyModal}
+            disabled={verifyBusy}
+          >
+            Close
+          </button>
+          <button
+            type="button"
+            class="btn-primary"
+            onclick={() => void handleVerifyKey()}
+            disabled={verifyBusy ||
+              (verifyMode === 'file' ? !verifyFilePath.trim() : !verifyKeyHex.trim())}
+            data-testid="verify-key-submit"
+          >
+            {verifyBusy ? 'Checking…' : 'Check key'}
+          </button>
+        </div>
+      </div>
+    </div>
   {/if}
 
   {#if message}
@@ -994,5 +1365,124 @@
   }
   .callout-slot {
     margin-bottom: 10px;
+  }
+  .phase-stepper {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-secondary);
+    font-size: 12.5px;
+  }
+  .phase-step {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-muted);
+  }
+  .phase-step.active {
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+  .phase-step.done {
+    color: var(--success-text);
+  }
+  .phase-step.fail {
+    color: var(--danger-text);
+    font-weight: 500;
+  }
+  .phase-icon {
+    width: 14px;
+    text-align: center;
+    flex-shrink: 0;
+  }
+  .drill-failures {
+    margin: 6px 0 10px;
+    padding-left: 18px;
+    font-size: 12px;
+    color: var(--danger-text);
+  }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: var(--scrim, rgba(0, 0, 0, 0.55));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 9500;
+    padding: 20px;
+  }
+  .verify-modal {
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 20px;
+    max-width: 480px;
+    width: 100%;
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .verify-modal h4 {
+    margin: 0;
+    font-size: 15px;
+  }
+  .tab-bar {
+    display: flex;
+    gap: 6px;
+  }
+  .tab-btn {
+    flex: 1;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .tab-btn.active {
+    border-color: var(--accent);
+    background: var(--accent-light, rgba(59, 91, 219, 0.12));
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .modal-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .field-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+  .modal-input {
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 12.5px;
+  }
+  .modal-input.mono {
+    font-family: var(--font-mono, monospace);
+  }
+  .picked-path {
+    font-size: 11px;
+    overflow-wrap: anywhere;
+    color: var(--text-secondary);
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
   }
 </style>

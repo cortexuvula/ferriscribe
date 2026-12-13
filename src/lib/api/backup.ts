@@ -565,8 +565,48 @@ export function runBackupNow(): Promise<BackupJobResult> {
 export interface BackupJobEvent {
   kind: 'step' | 'ok' | 'fail';
   line: string;
+  phase?: 'preparing' | 'copying' | 'verifying' | 'skipped';
 }
 
 export async function onBackupJobEvent(cb: (e: BackupJobEvent) => void): Promise<UnlistenFn> {
   return listen<BackupJobEvent>('backup-job', (event) => cb(event.payload));
+}
+
+export interface VerifyRecoveryKeyResult {
+  matches: boolean;
+  message: string;
+}
+
+export function verifyRecoveryKey(params: {
+  filePath?: string | null;
+  keyHex?: string | null;
+  checkCode?: string | null;
+}): Promise<VerifyRecoveryKeyResult> {
+  return invoke('backup_verify_recovery_key', {
+    filePath: params.filePath ?? null,
+    keyHex: params.keyHex ?? null,
+    checkCode: params.checkCode ?? null,
+  });
+}
+
+export interface RestoreDrillResult {
+  passed: boolean;
+  snapshotId: string;
+  createdAt: string | null;
+  notesChecked: number;
+  audioFilesChecked: number;
+  qualification: string;
+  failures: string[];
+}
+
+export function runRestoreDrill(): Promise<RestoreDrillResult> {
+  return invoke('backup_run_restore_drill');
+}
+
+export function getEscrowPrintContent(): Promise<string> {
+  return invoke('backup_escrow_print_content');
+}
+
+export function deleteEscrowArtifact(path: string): Promise<void> {
+  return invoke('backup_delete_escrow_artifact', { path });
 }

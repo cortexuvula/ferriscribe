@@ -104,6 +104,225 @@ fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Read-only classification of the live destination directory and keychain
+/// state, used both for GUI preview and for lease-bound admission revalidation
+/// inside [`restore_with_transition_with_admission`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveDestinationState {
+    /// No user data in `dest` and no existing DB key in the keychain.
+    Empty,
+    /// No user data in `dest`, but an existing DB key already resides in the
+    /// keychain (e.g. deleted data dir or prior install) — requires explicit
+    /// confirmation before overwriting the residual key.
+    EmptyWithResidualKey,
+    /// `medical.db` exists and opens cleanly with the existing keychain key,
+    /// containing zero recordings and zero audio files (fresh first-launch app).
+    FreshZeroNotes,
+    /// `dest` contains live recordings, audio files, or non-control user data.
+    HasExistingData { recording_count: Option<u64> },
+    /// `medical.db` exists but cannot be opened (missing/mismatched keychain
+    /// key or corrupted database).
+    LockedOrUnreadable,
+}
+
+/// Decision returned by a lease-bound admission callback after inspecting
+/// `dest` and the live keychain under the held `ExclusiveMaintenance` lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreAdmissionDecision {
+    pub replace_dest: bool,
+    pub key_mode: snapshot::KeyInstall,
+}
+
+/// Whether an inspected local restore source is a multi-snapshot folder store
+/// (USB / synced folder) or a single snapshot directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RestoreSourceKind {
+    FolderStore,
+    SnapshotDir,
+}
+
+/// PHI-free summary of a single snapshot decrypted in memory during preview.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSnapshotSummary {
+    pub snapshot_id: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub recording_count: u64,
+    pub audio_file_count: u64,
+    pub audio_free_count: u64,
+    pub total_bytes: u64,
+    pub qualification: String,
+}
+
+/// Result of read-only [`inspect_restore_source`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSourcePreview {
+    pub source_kind: RestoreSourceKind,
+    pub snapshots: Vec<RestoreSnapshotSummary>,
+}
+
+fn is_control_entry_name(name: &str) -> bool {
+    name == ".ferriscribe.lock"
+        || name == ".enter-restore-mode"
+        || name.starts_with(".ferriscribe-transitions")
+        || name.starts_with(".restore-staging-")
+        || name.starts_with(".drill-")
+}
+
+/// Read-only inspection of a live destination directory + optional keychain key.
+/// Never modifies the database, filesystem, or keychain.
+pub fn inspect_live_destination(
+    dest: &Path,
+    existing_primary_key: Option<[u8; 32]>,
+) -> LiveDestinationState {
+    if !dest.exists() {
+        return if existing_primary_key.is_some() {
+            LiveDestinationState::EmptyWithResidualKey
+        } else {
+            LiveDestinationState::Empty
+        };
+    }
+
+    let db_path = dest.join("medical.db");
+    if db_path.exists() {
+        let Some(key) = existing_primary_key else {
+            return LiveDestinationState::LockedOrUnreadable;
+        };
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return LiveDestinationState::LockedOrUnreadable;
+        };
+        if medical_db::encryption::apply_pragma_key(&conn, &key).is_err() {
+            return LiveDestinationState::LockedOrUnreadable;
+        }
+        let rec_count: Result<i64, _> =
+            conn.query_row("SELECT COUNT(*) FROM recordings", [], |row| row.get(0));
+        let Ok(count) = rec_count else {
+            return LiveDestinationState::LockedOrUnreadable;
+        };
+        let audio_files = dest
+            .join("recordings")
+            .read_dir()
+            .ok()
+            .map(|iter| {
+                iter.flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                    .count()
+            })
+            .unwrap_or(0);
+        if count == 0 && audio_files == 0 {
+            return LiveDestinationState::FreshZeroNotes;
+        }
+        return LiveDestinationState::HasExistingData {
+            recording_count: Some(count.max(0) as u64),
+        };
+    }
+
+    let has_entries = std::fs::read_dir(dest)
+        .ok()
+        .map(|iter| {
+            iter.flatten()
+                .any(|entry| !is_control_entry_name(&entry.file_name().to_string_lossy()))
+        })
+        .unwrap_or(false);
+    if has_entries {
+        LiveDestinationState::HasExistingData {
+            recording_count: None,
+        }
+    } else if existing_primary_key.is_some() {
+        LiveDestinationState::EmptyWithResidualKey
+    } else {
+        LiveDestinationState::Empty
+    }
+}
+
+/// Decrypt a snapshot's `manifest.json.enc` in memory with `wrapping_key`,
+/// verify its `snapshot_id` matches `receipt`, and return a PHI-free summary.
+pub fn summarize_snapshot_metadata(
+    receipt: &snapshot::SnapshotReceipt,
+    manifest_bytes: &[u8],
+    wrapping_key: &[u8; 32],
+) -> BackupResult<RestoreSnapshotSummary> {
+    let manifest = crate::store::decrypt_manifest(manifest_bytes, wrapping_key)?;
+    if manifest.snapshot_id != receipt.snapshot_id {
+        return Err(crate::BackupError::Verification(
+            "manifest snapshot_id does not match receipt snapshot_id".into(),
+        ));
+    }
+    let audio_file_count = manifest
+        .entries
+        .iter()
+        .filter(|e| e.relative_path.starts_with("recordings/"))
+        .count() as u64;
+    let (recording_count, audio_free_count, qualification) = match &receipt.coverage_summary {
+        Some(cov) => {
+            let qual = if cov.device_qualifies() {
+                cov.scope.to_string()
+            } else {
+                format!("UNQUALIFIED({})", cov.scope)
+            };
+            (cov.recording_count, cov.audio_free, qual)
+        }
+        None => (receipt.recording_count, 0, "LEGACY".to_string()),
+    };
+    Ok(RestoreSnapshotSummary {
+        snapshot_id: receipt.snapshot_id.clone(),
+        created_at: receipt.created_at,
+        recording_count,
+        audio_file_count,
+        audio_free_count,
+        total_bytes: receipt.total_bytes,
+        qualification,
+    })
+}
+
+/// Read-only inspection of a local restore source (auto-detects a folder store
+/// vs a single snapshot directory) by decrypting ONLY `manifest.json.enc` in
+/// memory with `wrapping_key`. Never extracts payloads or writes files.
+pub fn inspect_restore_source(
+    source_path: &Path,
+    wrapping_key: &[u8; 32],
+) -> BackupResult<RestoreSourcePreview> {
+    if !source_path.is_dir() {
+        return Err(crate::BackupError::Setup(
+            "selected backup source is not an accessible directory".into(),
+        ));
+    }
+    let direct_receipt = source_path.join(snapshot::RECEIPT_FILE);
+    let direct_manifest = source_path.join(snapshot::MANIFEST_FILE);
+    if direct_receipt.is_file() && direct_manifest.is_file() {
+        let receipt: snapshot::SnapshotReceipt =
+            serde_json::from_slice(&std::fs::read(&direct_receipt)?)?;
+        let manifest_bytes = std::fs::read(&direct_manifest)?;
+        let summary = summarize_snapshot_metadata(&receipt, &manifest_bytes, wrapping_key)?;
+        return Ok(RestoreSourcePreview {
+            source_kind: RestoreSourceKind::SnapshotDir,
+            snapshots: vec![summary],
+        });
+    }
+
+    let entries = crate::store::list_folder_snapshot_entries(source_path)?;
+    if entries.is_empty() {
+        return Err(crate::BackupError::Verification(
+            "no completed FerriScribe backups were found in that folder".into(),
+        ));
+    }
+    let mut snapshots = Vec::with_capacity(entries.len());
+    for (dir, receipt) in entries {
+        let manifest_bytes = std::fs::read(dir.join(snapshot::MANIFEST_FILE))?;
+        let summary = summarize_snapshot_metadata(&receipt, &manifest_bytes, wrapping_key)?;
+        snapshots.push(summary);
+    }
+    Ok(RestoreSourcePreview {
+        source_kind: RestoreSourceKind::FolderStore,
+        snapshots,
+    })
+}
+
 /// Summary of a completed coordinator restore (CLI prints this AFTER
 /// final verification — never an ordinary-success line before the final
 /// actual validation).
@@ -143,7 +362,7 @@ pub async fn restore_with_transition(
     dest: &Path,
     key_mode: snapshot::KeyInstall,
     replace_dest: bool,
-    resolver: &dyn Fn(&Path) -> Result<bool, String>,
+    resolver: &(dyn Fn(&Path) -> Result<bool, String> + Sync),
 ) -> BackupResult<RestoreSummary> {
     restore_with_transition_hooked(
         snapshot_dir,
@@ -188,12 +407,87 @@ pub async fn restore_with_transition_hooked(
     dest: &Path,
     key_mode: snapshot::KeyInstall,
     replace_dest: bool,
-    resolver: &dyn Fn(&Path) -> Result<bool, String>,
+    resolver: &(dyn Fn(&Path) -> Result<bool, String> + Sync),
     hooks: &RestoreFaultHooks,
 ) -> BackupResult<RestoreSummary> {
+    restore_with_transition_inner(
+        snapshot_dir,
+        wrapping_key,
+        dest,
+        key_mode,
+        replace_dest,
+        resolver,
+        hooks,
+        false,
+        |_d, _k, _s| {
+            Ok(RestoreAdmissionDecision {
+                replace_dest,
+                key_mode,
+            })
+        },
+    )
+    .await
+}
+
+/// Lease-bound restore entry point: acquires `ExclusiveMaintenance` on `dest`,
+/// inspects the live destination and keychain `PRIMARY_ACCOUNT` under the held
+/// lease, and invokes `admission` BEFORE any bind/preserve/mutation. Used by
+/// the GUI restore flow so destination/keychain changes between preview and
+/// execute can never bypass replacement consent.
+#[allow(clippy::too_many_arguments)]
+pub async fn restore_with_transition_with_admission<F>(
+    snapshot_dir: &Path,
+    wrapping_key: &[u8; 32],
+    dest: &Path,
+    default_key_mode: snapshot::KeyInstall,
+    default_replace_dest: bool,
+    resolver: &(dyn Fn(&Path) -> Result<bool, String> + Sync),
+    hooks: &RestoreFaultHooks,
+    admission: F,
+) -> BackupResult<RestoreSummary>
+where
+    F: FnOnce(
+        &Path,
+        Option<[u8; 32]>,
+        LiveDestinationState,
+    ) -> BackupResult<RestoreAdmissionDecision>,
+{
+    restore_with_transition_inner(
+        snapshot_dir,
+        wrapping_key,
+        dest,
+        default_key_mode,
+        default_replace_dest,
+        resolver,
+        hooks,
+        true,
+        admission,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_with_transition_inner<F>(
+    snapshot_dir: &Path,
+    wrapping_key: &[u8; 32],
+    dest: &Path,
+    initial_key_mode: snapshot::KeyInstall,
+    _initial_replace_dest: bool,
+    resolver: &(dyn Fn(&Path) -> Result<bool, String> + Sync),
+    hooks: &RestoreFaultHooks,
+    run_admission: bool,
+    admission: F,
+) -> BackupResult<RestoreSummary>
+where
+    F: FnOnce(
+        &Path,
+        Option<[u8; 32]>,
+        LiveDestinationState,
+    ) -> BackupResult<RestoreAdmissionDecision>,
+{
     // D5: live key installation requires explicit canonical-live
     // directory confirmation.
-    if key_mode != snapshot::KeyInstall::Skip {
+    if initial_key_mode != snapshot::KeyInstall::Skip {
         let is_live = resolver(dest)
             .map_err(|e| crate::BackupError::Setup(format!("live directory check failed: {e}")))?;
         if !is_live {
@@ -209,7 +503,10 @@ pub async fn restore_with_transition_hooked(
     // the duration of the restore. Prevents concurrent app access.
     let _lease = try_acquire_exclusive(dest, LeaseMode::ExclusiveMaintenance).map_err(|e| {
         let path = dest.display();
-        crate::BackupError::Setup(format!("cannot acquire maintenance lease on {path}: {e}"))
+        crate::BackupError::Setup(format!(
+            "FerriScribe is currently running or another maintenance operation is active — \
+             quit FerriScribe first and try again (cannot acquire maintenance lease on {path}: {e})"
+        ))
     })?;
     let canonical_dest = std::fs::canonicalize(dest).map_err(|e| {
         crate::BackupError::Setup(format!(
@@ -217,6 +514,55 @@ pub async fn restore_with_transition_hooked(
             dest.display()
         ))
     })?;
+
+    // 3a. Capture `primary_at_admission` BEFORE any extraction/placement so
+    //     `commit_keys` verifies admission-to-commit generation integrity.
+    //     KeyInstall::Skip without lease-bound admission performs ZERO
+    //     secret-store accesses (D5/D6 counting-keychain contract).
+    let primary_account = medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT;
+    let mut primary_at_admission =
+        if run_admission || initial_key_mode != snapshot::KeyInstall::Skip {
+            let store = KeychainTransitionStore;
+            Some(
+                store
+                    .secret_get(primary_account)
+                    .map_err(|e| crate::BackupError::Setup(format!("keychain read: {e}")))?,
+            )
+        } else {
+            None
+        };
+
+    // 3b. Lease-bound admission hook (when requested): revalidates live
+    //     destination contents AND residual keychain key under the held lease
+    //     before any bind/preserve/mutation.
+    let decision = if run_admission {
+        let live_state = inspect_live_destination(dest, primary_at_admission.flatten());
+        admission(dest, primary_at_admission.flatten(), live_state)?
+    } else {
+        admission(dest, None, LiveDestinationState::Empty)?
+    };
+    let replace_dest = decision.replace_dest;
+    let key_mode = decision.key_mode;
+
+    if key_mode != snapshot::KeyInstall::Skip && initial_key_mode == snapshot::KeyInstall::Skip {
+        let is_live = resolver(dest)
+            .map_err(|e| crate::BackupError::Setup(format!("live directory check failed: {e}")))?;
+        if !is_live {
+            return Err(crate::BackupError::Setup(format!(
+                "--install-live-key requires a canonical live data directory dest;\n\
+                 the dest {dest:?} is not the live directory.\n\
+                 Use a backup-key escrow for a non-live destination."
+            )));
+        }
+        if primary_at_admission.is_none() {
+            let store = KeychainTransitionStore;
+            primary_at_admission = Some(
+                store
+                    .secret_get(primary_account)
+                    .map_err(|e| crate::BackupError::Setup(format!("keychain read: {e}")))?,
+            );
+        }
+    }
 
     // D5: --replace-destination is the ONLY permission to restore into a
     // non-empty/closed destination. Without it, refuse BEFORE any
@@ -230,8 +576,7 @@ pub async fn restore_with_transition_hooked(
                 let name = entry.file_name();
                 // The coordinator's own control paths + lock file do not
                 // count as destination contents.
-                let n = name.to_string_lossy();
-                n != ".ferriscribe.lock" && !n.starts_with(".ferriscribe-transitions")
+                !is_control_entry_name(&name.to_string_lossy())
             });
         if has_db || has_entries {
             return Err(crate::BackupError::Setup(
@@ -241,21 +586,6 @@ pub async fn restore_with_transition_hooked(
             ));
         }
     }
-
-    // 3b. Capture `primary_at_admission` BEFORE any extraction/placement so
-    //     `commit_keys` verifies admission-to-commit generation integrity.
-    //     KeyInstall::Skip performs ZERO secret-store accesses.
-    let primary_account = medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT;
-    let primary_at_admission = if key_mode != snapshot::KeyInstall::Skip {
-        let store = KeychainTransitionStore;
-        Some(
-            store
-                .secret_get(primary_account)
-                .map_err(|e| crate::BackupError::Setup(format!("keychain read: {e}")))?,
-        )
-    } else {
-        None
-    };
 
     // 4. Create the FamilyTransition operation.
     let mut transition =
@@ -1941,5 +2271,158 @@ mod tests {
                 "rollback must restore original config/keys.json byte-for-byte"
             );
         }
+    }
+
+    #[test]
+    fn inspect_restore_source_and_lease_bound_admission_revalidate_dest_and_residual_key() {
+        let src = tempfile::tempdir().expect("src");
+        let out = tempfile::tempdir().expect("out");
+        let store = tempfile::tempdir().expect("store");
+        let wrapping = [0x91u8; 32];
+        let db_key = [0x92u8; 32];
+
+        // Build a valid v4 snapshot and push it to a folder store.
+        let db_path = src.path().join("medical.db");
+        let rec_dir = src.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let db = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+        let conn = db.conn().unwrap();
+        let rec_id = uuid::Uuid::new_v4();
+        let audio_path = rec_dir.join(format!("{rec_id}.wav.enc"));
+        let wav_key = medical_security::file_crypto::derive_file_key(&db_key);
+        std::fs::write(
+            &audio_path,
+            medical_security::file_crypto::encrypt_bytes_with_key(&wav_key, b"RIFF-test-audio")
+                .unwrap(),
+        )
+        .unwrap();
+        let mut rec =
+            medical_core::types::recording::Recording::new(format!("{rec_id}.wav.enc"), audio_path);
+        rec.id = rec_id;
+        medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+        drop(conn);
+        drop(db);
+
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            src.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("app lease");
+        let receipt = snapshot::build_snapshot(
+            &snapshot::BuildOptions {
+                db_path,
+                recordings_dir: rec_dir,
+                keystore_path: None,
+                dest_dir: out.path().to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: snapshot::StagingMode::PrivateCopy,
+                scope: crate::coverage::BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .expect("build snapshot");
+        drop(lease);
+        let snap_dir = out.path().join(&receipt.snapshot_id);
+        crate::store::push_to_folder(&snap_dir, store.path(), None, &wrapping)
+            .expect("push to folder");
+
+        // 1. Read-only inspect on single snapshot dir + folder store.
+        let single = inspect_restore_source(&snap_dir, &wrapping).expect("inspect single");
+        assert_eq!(single.source_kind, RestoreSourceKind::SnapshotDir);
+        assert_eq!(single.snapshots.len(), 1);
+        assert_eq!(single.snapshots[0].recording_count, 1);
+        assert_eq!(single.snapshots[0].audio_file_count, 1);
+
+        let folder = inspect_restore_source(store.path(), &wrapping).expect("inspect folder");
+        assert_eq!(folder.source_kind, RestoreSourceKind::FolderStore);
+        assert_eq!(folder.snapshots.len(), 1);
+        assert_eq!(folder.snapshots[0].snapshot_id, receipt.snapshot_id);
+
+        // Wrong key fails closed on inspect.
+        assert!(inspect_restore_source(store.path(), &[0xFFu8; 32]).is_err());
+
+        // 2. Lease error mentions quitting FerriScribe first.
+        let busy_dir = tempfile::tempdir().expect("busy");
+        let _held = medical_db::ownership::try_acquire_exclusive(
+            busy_dir.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("hold app owner");
+        let busy_err = block_on(restore_with_transition(
+            &snap_dir,
+            &wrapping,
+            busy_dir.path(),
+            snapshot::KeyInstall::Skip,
+            false,
+            &|_| Ok(false),
+        ))
+        .expect_err("held lease must fail");
+        assert!(
+            busy_err.to_string().contains("quit FerriScribe first"),
+            "lease error must guide user: {busy_err}"
+        );
+
+        // 3. Lease-bound admission detects absent DB + differing residual keychain key.
+        let residual_dest = tempfile::tempdir().expect("residual");
+        let provider = TestProvider::fixed_db_key([0xAAu8; 32]);
+        let err = with_test_provider(provider, || {
+            block_on(restore_with_transition_with_admission(
+                &snap_dir,
+                &wrapping,
+                residual_dest.path(),
+                snapshot::KeyInstall::IfAbsentOrEqual,
+                false,
+                &|_| Ok(true),
+                &RestoreFaultHooks::none(),
+                |_d, _k, state| {
+                    assert_eq!(state, LiveDestinationState::EmptyWithResidualKey);
+                    Err(crate::BackupError::Setup("CONFIRMATION_REQUIRED".into()))
+                },
+            ))
+        })
+        .expect_err("residual keychain key without consent must fail");
+        assert!(err.to_string().contains("CONFIRMATION_REQUIRED"));
+
+        // 4. Post-preview DB creation is caught under the held lease.
+        let mutated_dest = tempfile::tempdir().expect("mutated");
+        let live_db =
+            medical_db::Database::open(&mutated_dest.path().join("medical.db"), Some([0xBBu8; 32]))
+                .unwrap();
+        let live_conn = live_db.conn().unwrap();
+        let rec = medical_core::types::recording::Recording::new(
+            "new-note.wav".to_string(),
+            mutated_dest.path().join("recordings/new-note.wav"),
+        );
+        medical_db::recordings::RecordingsRepo::insert(&live_conn, &rec).unwrap();
+        drop(live_conn);
+        drop(live_db);
+
+        let provider2 = TestProvider::fixed_db_key([0xBBu8; 32]);
+        let err2 = with_test_provider(provider2, || {
+            block_on(restore_with_transition_with_admission(
+                &snap_dir,
+                &wrapping,
+                mutated_dest.path(),
+                snapshot::KeyInstall::IfAbsentOrEqual,
+                false,
+                &|_| Ok(true),
+                &RestoreFaultHooks::none(),
+                |_d, _k, state| {
+                    assert_eq!(
+                        state,
+                        LiveDestinationState::HasExistingData {
+                            recording_count: Some(1)
+                        }
+                    );
+                    Err(crate::BackupError::Setup("CONFIRMATION_REQUIRED".into()))
+                },
+            ))
+        })
+        .expect_err("post-preview data without consent must fail");
+        assert!(err2.to_string().contains("CONFIRMATION_REQUIRED"));
     }
 }

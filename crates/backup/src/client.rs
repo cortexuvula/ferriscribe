@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::BackupResult;
 use crate::remote_retention::{
@@ -38,7 +39,7 @@ pub struct PushStats {
 /// HTTP client for the backup target agent.
 pub struct BackupClient {
     base_url: String,
-    token: String,
+    token: Zeroizing<String>,
     http: reqwest::Client,
     /// True ONLY for the checked constructors (Stage06 B2b1):
     /// `qualified_production`, `qualified_production_with_trust_root`,
@@ -65,7 +66,7 @@ impl BackupClient {
             .expect("reqwest client builds");
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            token: append_token.into(),
+            token: Zeroizing::new(append_token.into()),
             http,
             transport_qualified: false,
         }
@@ -131,7 +132,7 @@ impl BackupClient {
             .map_err(|e| crate::BackupError::Setup(format!("http client build failed: {e}")))?;
         Ok(Self {
             base_url: base,
-            token: append_token.into(),
+            token: Zeroizing::new(append_token.into()),
             http,
             transport_qualified: true,
         })
@@ -182,7 +183,7 @@ impl BackupClient {
             .map_err(|e| crate::BackupError::Setup(format!("http client build failed: {e}")))?;
         Ok(Self {
             base_url: base,
-            token: append_token.into(),
+            token: Zeroizing::new(append_token.into()),
             http,
             transport_qualified: true,
         })
@@ -227,7 +228,7 @@ impl BackupClient {
         let resp = self
             .http
             .get(format!("{}/v1/retention/capabilities", self.base_url))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -353,7 +354,7 @@ impl BackupClient {
                 "{}/v1/snapshots/{}/commit",
                 self.base_url, receipt.snapshot_id
             ))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .json(&body)
             .send()
             .await?;
@@ -476,7 +477,7 @@ impl BackupClient {
                 "{}/v1/snapshots/{id}/file?path={path}",
                 self.base_url
             ))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .body(body.to_vec())
             .send()
             .await?;
@@ -505,7 +506,7 @@ impl BackupClient {
         let resp = self
             .http
             .head(format!("{}/v1/blobs/{hash}", self.base_url))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .send()
             .await?;
         match resp.status() {
@@ -525,7 +526,7 @@ impl BackupClient {
         let resp = self
             .http
             .put(format!("{}/v1/blobs/{hash}", self.base_url))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .body(reqwest::Body::wrap_stream(stream))
             .send()
             .await?;
@@ -545,7 +546,7 @@ impl BackupClient {
         let resp = self
             .http
             .get(format!("{}/v1/snapshots", self.base_url))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -650,7 +651,7 @@ impl BackupClient {
         let resp = self
             .http
             .get(format!("{}/v1/blobs/{hash}", self.base_url))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -687,7 +688,7 @@ impl BackupClient {
                 "{}/v1/snapshots/{id}/file?path={path}",
                 self.base_url
             ))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -719,7 +720,7 @@ impl BackupClient {
                 "{}/v1/snapshots/{id}/file?path={name}",
                 self.base_url
             ))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -758,7 +759,7 @@ impl BackupClient {
         let resp = self
             .http
             .get(format!("{}/v1/snapshots/{id}/blobs.idx", self.base_url))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -803,7 +804,7 @@ impl BackupClient {
         let resp = self
             .http
             .get(format!("{}/v1/blobs/{hash}", self.base_url))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -883,7 +884,7 @@ pub enum TransportPolicy {
 /// Typed client for the v1 remote retention/qualification protocol.
 pub struct RemoteRetentionClient {
     base_url: String,
-    token: String,
+    token: Zeroizing<String>,
     http: reqwest::Client,
 }
 
@@ -966,7 +967,7 @@ impl RemoteRetentionClient {
             .map_err(|e| crate::BackupError::Setup(format!("http client build failed: {e}")))?;
         Ok(Self {
             base_url: base,
-            token: token.into(),
+            token: Zeroizing::new(token.into()),
             http,
         })
     }
@@ -975,7 +976,7 @@ impl RemoteRetentionClient {
         let resp = self
             .http
             .get(format!("{}{path}", self.base_url))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -997,7 +998,7 @@ impl RemoteRetentionClient {
         let resp = self
             .http
             .post(format!("{}{path}", self.base_url))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .json(body)
             .send()
             .await?;
@@ -1069,7 +1070,7 @@ impl RemoteRetentionClient {
                 "{}/v1/retention/challenges/{challenge_id}/cancel",
                 self.base_url
             ))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1374,5 +1375,23 @@ mod tests {
             "partial blob file must be unlinked on stream error"
         );
         server.abort();
+    }
+
+    #[test]
+    fn backup_client_and_retention_client_store_tokens_in_zeroizing_buffers() {
+        let client =
+            BackupClient::qualified_production("https://backup.example.test", "secret-tok")
+                .expect("client builds");
+        let token_ref: &Zeroizing<String> = &client.token;
+        assert_eq!(token_ref.as_str(), "secret-tok");
+
+        let retention = RemoteRetentionClient::production(
+            "https://backup.example.test",
+            "retention-tok",
+            ClientRole::Append,
+        )
+        .expect("retention client builds");
+        let ret_token_ref: &Zeroizing<String> = &retention.token;
+        assert_eq!(ret_token_ref.as_str(), "retention-tok");
     }
 }

@@ -44,6 +44,7 @@ extern crate self as rust_medical_assistant_lib;
 use stage19_single_instance as tauri_plugin_single_instance;
 mod cleanup_drain;
 mod commands;
+pub use commands::recovery::run_relaunch_trampoline_if_requested;
 mod conditions_remote;
 mod content_remote;
 pub mod corpus_export;
@@ -228,101 +229,122 @@ pub fn run() {
     // `panic = "abort"` (release) the old panic was a silent hard exit with
     // no UI and no recovery path for the user.
     let fatal_error_state = Arc::new(crate::state::FatalErrorState::default());
+    let restore_mode_state = Arc::new(crate::state::RestoreModeState::default());
+    let restore_sessions = Arc::new(crate::commands::recovery::RestoreSessionStore::default());
 
-    // ── Data-directory ownership (A/DB07, DB-safety plan 2026-11-05) ─────
-    //
-    // Acquire the EXCLUSIVE data-directory lease BEFORE any keychain
-    // access, `AppState::initialize`, migration, or sweep. Previously
-    // `initialize()` ran before the Tauri single-instance plugin, so a
-    // second launch performed key creation/migration/sweeps against the
-    // live clinical store in the window before the plugin exited it.
-    //
-    // On AlreadyHeld we deliberately do NOT initialize AppState and fall
-    // through to the Builder below: if the holder is the running primary,
-    // the single-instance plugin (registered later on the builder) sees
-    // it, forwards our argv/window (preserving second-instance
-    // delegation), and exits this process cleanly. If the holder is a
-    // maintenance process with no primary running, the socket is free and
-    // the app boots into the recovery dialog explaining the situation.
-    //
-    // The OCR delegate shell (`delegate_capture_ocr`) never reaches this
-    // code: it takes no lease and never initializes AppState, so it
-    // cannot steal or destroy the real owner's lease.
     let data_dir = crate::state::canonical_data_dir();
-    let ownership = medical_db::ownership::try_acquire_exclusive(
+    // Sweep unlocked stale staging/drill dirs (>10 min old); skips locked live ops and symlinks.
+    crate::commands::recovery::cleanup_stale_staging_dirs(
         &data_dir,
-        medical_db::ownership::LeaseMode::AppOwner,
+        std::time::Duration::from_secs(600),
     );
-    let init_result = match ownership {
-        Ok(lease) => {
-            #[cfg(feature = "synthetic-native")]
-            synthetic_native::launch::acquired_owner();
-            AppState::initialize(lease)
-        }
-        Err(medical_db::ownership::OwnershipError::AlreadyHeld) => {
-            tracing::warn!(
-                data_dir = %data_dir.display(),
-                "another FerriScribe process owns the data directory; skipping initialization"
-            );
-            Err(InitError::AlreadyHeld {
-                reason: "another FerriScribe process (or an exclusive maintenance operation) \
-                         already owns this FerriScribe data directory. If FerriScribe is \
-                         already running, this window will hand over to it; otherwise wait \
-                         for the running operation to finish and launch again."
-                    .into(),
-            })
-        }
-        Err(e) => Err(InitError::Other(
-            format!("cannot acquire data-directory ownership: {e}").into(),
-        )),
-    };
+
+    // One-shot Maintenance Restore Mode check BEFORE acquiring `AppOwner` or
+    // initializing `AppState` / SQLCipher / keychain.
+    let launch_args: Vec<String> = std::env::args().skip(1).collect();
+    let restore_mode_active = crate::commands::recovery::wants_restore_mode(&launch_args)
+        || crate::commands::recovery::consume_restore_mode_sentinel(&data_dir);
+
     let mut builder = tauri::Builder::default();
     let mut app_state_managed = false;
-    match init_result {
-        Ok(state) => {
-            #[cfg(feature = "synthetic-native")]
-            let state = synthetic_native::edits::configure_state(state);
-            builder = builder.manage(state);
-            app_state_managed = true;
-            // Positive readiness signal for the Release workflow's boot
-            // smoke test (and log forensics): the banner above logs BEFORE
-            // initialization, and the failure branches log warn/error —
-            // this line is the only one that proves init SUCCEEDED. The
-            // smoke gate requires it and fails on the recovery/fatal
-            // markers, so a boot that lands in a dialog can't pass.
-            tracing::info!("FerriScribe initialization complete");
-        }
-        Err(InitError::DatabaseRecoveryNeeded { reason }) => {
-            tracing::warn!(%reason, "Database recovery needed");
-            recovery_state.set_with_kind(RecoveryKind::MissingKey, reason);
-            // Do not register AppState; do not start the background subsystems.
-        }
-        Err(InitError::EncryptionUnavailable { reason }) => {
-            // Patient data exists but can't be encrypted — do NOT silently
-            // fall back to plaintext. Surface as a recovery condition so the
-            // clinician sees a clear message and can act (grant keychain
-            // access, free disk space, contact support).
-            tracing::error!(%reason, "Database encryption unavailable");
-            recovery_state.set_with_kind(RecoveryKind::EncryptionUnavailable, reason);
-        }
-        Err(InitError::AlreadyHeld { reason }) => {
-            tracing::warn!(%reason, "Data directory already held by another process");
-            recovery_state.set_with_kind(RecoveryKind::AlreadyHeld, reason);
-        }
-        Err(InitError::Other(e)) => {
-            // Fatal but not panic-worthy: surface a dialog so the user sees what
-            // went wrong and can quit / copy the error / report it. Previously
-            // this was `panic!`, which under `panic = "abort"` killed the
-            // process with no UI.
-            tracing::error!(error = %e, "Fatal application initialization error");
-            fatal_error_state.set(format!("{e}"));
+    if restore_mode_active {
+        restore_mode_state.set(true);
+        tracing::info!("FerriScribe maintenance restore shell ready");
+    } else {
+        // ── Data-directory ownership (A/DB07, DB-safety plan 2026-11-05) ─────
+        //
+        // Acquire the EXCLUSIVE data-directory lease BEFORE any keychain
+        // access, `AppState::initialize`, migration, or sweep. Previously
+        // `initialize()` ran before the Tauri single-instance plugin, so a
+        // second launch performed key creation/migration/sweeps against the
+        // live clinical store in the window before the plugin exited it.
+        //
+        // On AlreadyHeld we deliberately do NOT initialize AppState and fall
+        // through to the Builder below: if the holder is the running primary,
+        // the single-instance plugin (registered later on the builder) sees
+        // it, forwards our argv/window (preserving second-instance
+        // delegation), and exits this process cleanly. If the holder is a
+        // maintenance process with no primary running, the socket is free and
+        // the app boots into the recovery dialog explaining the situation.
+        //
+        // The OCR delegate shell (`delegate_capture_ocr`) never reaches this
+        // code: it takes no lease and never initializes AppState, so it
+        // cannot steal or destroy the real owner's lease.
+        let ownership = medical_db::ownership::try_acquire_exclusive(
+            &data_dir,
+            medical_db::ownership::LeaseMode::AppOwner,
+        );
+        let init_result = match ownership {
+            Ok(lease) => {
+                #[cfg(feature = "synthetic-native")]
+                synthetic_native::launch::acquired_owner();
+                AppState::initialize(lease)
+            }
+            Err(medical_db::ownership::OwnershipError::AlreadyHeld) => {
+                tracing::warn!(
+                    data_dir = %data_dir.display(),
+                    "another FerriScribe process owns the data directory; skipping initialization"
+                );
+                Err(InitError::AlreadyHeld {
+                    reason: "another FerriScribe process (or an exclusive maintenance operation) \
+                             already owns this FerriScribe data directory. If FerriScribe is \
+                             already running, this window will hand over to it; otherwise wait \
+                             for the running operation to finish and launch again."
+                        .into(),
+                })
+            }
+            Err(e) => Err(InitError::Other(
+                format!("cannot acquire data-directory ownership: {e}").into(),
+            )),
+        };
+        match init_result {
+            Ok(state) => {
+                #[cfg(feature = "synthetic-native")]
+                let state = synthetic_native::edits::configure_state(state);
+                builder = builder.manage(state);
+                app_state_managed = true;
+                // Positive readiness signal for the Release workflow's boot
+                // smoke test (and log forensics): the banner above logs BEFORE
+                // initialization, and the failure branches log warn/error —
+                // this line is the only one that proves init SUCCEEDED. The
+                // smoke gate requires it and fails on the recovery/fatal
+                // markers, so a boot that lands in a dialog can't pass.
+                tracing::info!("FerriScribe initialization complete");
+            }
+            Err(InitError::DatabaseRecoveryNeeded { reason }) => {
+                tracing::warn!(%reason, "Database recovery needed");
+                recovery_state.set_with_kind(RecoveryKind::MissingKey, reason);
+                // Do not register AppState; do not start the background subsystems.
+            }
+            Err(InitError::EncryptionUnavailable { reason }) => {
+                // Patient data exists but can't be encrypted — do NOT silently
+                // fall back to plaintext. Surface as a recovery condition so the
+                // clinician sees a clear message and can act (grant keychain
+                // access, free disk space, contact support).
+                tracing::error!(%reason, "Database encryption unavailable");
+                recovery_state.set_with_kind(RecoveryKind::EncryptionUnavailable, reason);
+            }
+            Err(InitError::AlreadyHeld { reason }) => {
+                tracing::warn!(%reason, "Data directory already held by another process");
+                recovery_state.set_with_kind(RecoveryKind::AlreadyHeld, reason);
+            }
+            Err(InitError::Other(e)) => {
+                // Fatal but not panic-worthy: surface a dialog so the user sees what
+                // went wrong and can quit / copy the error / report it. Previously
+                // this was `panic!`, which under `panic = "abort"` killed the
+                // process with no UI.
+                tracing::error!(error = %e, "Fatal application initialization error");
+                fatal_error_state.set(format!("{e}"));
+            }
         }
     }
 
-    // Always managed so `get_database_recovery_state` / `get_fatal_error` are
-    // always callable, even in the recovery or fatal-error boot branches.
+    // Always managed so recovery, fatal-error, and Maintenance Restore Mode
+    // commands are always callable without `AppState`.
     builder = builder.manage(recovery_state);
     builder = builder.manage(fatal_error_state);
+    builder = builder.manage(restore_mode_state);
+    builder = builder.manage(restore_sessions);
     #[cfg(feature = "synthetic-native")]
     if synthetic_native::ownership::record_startup(app_state_managed, false).is_err() {
         eprintln!("STAGE19_STARTUP_REPORT_REFUSED");
@@ -343,7 +365,22 @@ pub fn run() {
                 app.handle(),
                 medical_core::types::settings::Theme::System,
             );
+            // Protect recovery / fatal / Maintenance Restore Mode windows from
+            // native close (red X / Cmd+W) while a restore or recovery holds
+            // `RecoveryInFlightGuard`.
+            let close_handle = app.handle().clone();
             if let Some(window) = app.get_webview_window("main") {
+                let close_window = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let handle = close_handle.clone();
+                        let window = close_window.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::commands::quit::on_close_requested(&handle, &window).await;
+                        });
+                    }
+                });
                 let _ = window.show();
             }
             return Ok(());
@@ -581,6 +618,19 @@ pub fn run() {
                 tracing::debug!("second instance requested an OCR capture");
                 crate::commands::screenshot_ocr::trigger_capture(app);
             }
+        } else if crate::commands::recovery::wants_restore_mode(&argv) {
+            use tauri::{Emitter, Manager};
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            // If running in normal mode (AppState managed), ask the UI to
+            // confirm and transition through `enter_restore_mode` /
+            // `prepare_restart` so an active recording is never interrupted.
+            if app.try_state::<crate::state::AppState>().is_some() {
+                let _ = app.emit("restore-mode-requested", ());
+            }
         } else {
             use tauri::Manager;
             if let Some(window) = app.get_webview_window("main") {
@@ -749,6 +799,10 @@ pub fn run() {
             commands::backup::backup_configure_folder,
             commands::backup::backup_refresh_tool_copy,
             commands::backup::backup_check_same_volume,
+            commands::backup::backup_verify_recovery_key,
+            commands::backup::backup_run_restore_drill,
+            commands::backup::backup_escrow_print_content,
+            commands::backup::backup_delete_escrow_artifact,
             commands::providers::reinit_providers,
             commands::providers::test_lmstudio_connection,
             commands::providers::test_stt_remote_connection,
@@ -827,9 +881,15 @@ pub fn run() {
             commands::context_templates::export_context_templates_json,
             commands::recovery::get_database_recovery_state,
             commands::recovery::get_database_recovery_info,
+            commands::recovery::get_restore_mode_state,
+            commands::recovery::enter_restore_mode,
             commands::recovery::get_fatal_error,
             commands::recovery::restart_app_from_recovery,
             commands::recovery::quit_app_from_recovery,
+            commands::recovery::backup_restore_inspect_folder,
+            commands::recovery::backup_restore_inspect_server,
+            commands::recovery::backup_restore_cancel,
+            commands::recovery::backup_restore_execute,
             commands::recovery::recover_database_from_path,
             commands::recovery::recover_database_wipe,
             commands::recovery::database_encryption_status,

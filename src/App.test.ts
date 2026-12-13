@@ -332,4 +332,17 @@ describe('App.svelte first-boot gating & privacy timing', () => {
     expect(dialog.getAttribute('aria-modal')).toBe('true');
     expect(mockGetSettings).not.toHaveBeenCalled();
   });
+
+  it('renders RestoreWizard in standalone mode when get_restore_mode_state is true without loading settings', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_restore_mode_state') return true;
+      return null;
+    });
+
+    render(App);
+
+    expect(await screen.findByTestId('restore-source-folder')).toBeTruthy();
+    expect(mockGetSettings).not.toHaveBeenCalled();
+    expect(mockStartAutoCheck).not.toHaveBeenCalled();
+  });
 });

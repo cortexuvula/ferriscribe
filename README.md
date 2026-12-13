@@ -392,38 +392,39 @@ first (30-day soft-delete with undo) — that's the fast path, not the backup.
 
 For a dead or replaced machine, you need three things: the **recovery sheet**
 (printed, in the safe) or the **USB escrow file** — either alone is enough —
-plus the **backup target** running on your network, plus its **append token**
-(it lives in the target's `FERRISCRIBE_BACKUP_APPEND_TOKEN` service config).
+### Restoring on a new computer
+
+**Option 1 (Recommended — inside FerriScribe):**
+1. Install and launch FerriScribe.
+2. On the Welcome screen, click **"Restore from a backup"** (or on an existing install, open **Settings → Backup → Restore from backup…**).
+3. Choose **USB drive / backup folder** or **Backup Server (HTTPS)** (including optional Clinic IT trust export `.json` or custom CA `.pem`), unlock with your recovery sheet / `.escrow` file or typed 64-character recovery key, preview the snapshot, and click **Restore**.
+
+**Option 2 (Command-line fallback):**
+Quit FerriScribe completely first. You will need your recovery sheet or `.escrow` file (or typed recovery key), plus your USB backup folder or HTTPS backup server URL and append token (`FERRISCRIBE_BACKUP_APPEND_TOKEN`).
 
 ```bash
-# 0. Install FerriScribe from the DMG (this also gives you the tool),
-#    then make it convenient:
+# 0. Install FerriScribe (which bundles ferriscribe-backup), then alias it on macOS:
 alias ferriscribe-backup="/Applications/FerriScribe.app/Contents/MacOS/ferriscribe-backup"
 
-# 1. Pull the newest snapshot from the target. This VERIFIES it first —
-#    HMAC + per-file hashes against the escrow key — before writing
-#    anything; a corrupted or tampered snapshot fails closed.
-ferriscribe-backup pull --url http://100.64.0.2:8741 --token <append> \
-  --out ~/restored --escrow-file ~/Desktop/ferriscribe-backup-recovery-sheet.txt
-#    (For the USB escrow instead: --escrow-file /Volumes/STICK/ferriscribe-backup-key.escrow)
-#
-#    Folder destination? Skip the pull — restore straight from the drive's
-#    store (same verification, assembling + HMAC-checking every blob):
-#    ferriscribe-backup restore --store-dir /Volumes/BackupDrive --dest ...
-
-# 2. Restore into the app's data dir. This ALSO installs the snapshot's
-#    database key into this machine's keychain, so the app can open
-#    everything. Note: ~ must be OUTSIDE the quotes to expand.
+# 1a. USB / folder backup: restore directly from the drive's store (assembles + HMAC-verifies every blob):
 ferriscribe-backup restore \
-  --snapshot-dir ~/restored/<snap-id> \
-  --dest ~/"Library/Application Support/rust-medical-assistant" \
-  --escrow-file ~/Desktop/ferriscribe-backup-recovery-sheet.txt
+  --store-dir "/Volumes/BackupDrive" \
+  --dest "$HOME/Library/Application Support/rust-medical-assistant" \
+  --escrow-file "$HOME/Desktop/ferriscribe-backup-recovery-sheet.txt" \
+  --install-live-key if-absent-or-equal
 
-# 3. Prove it before trusting it: re-pull from the target, restore to a
-#    scratch dir, open the DB with the recovered key, decrypt a sample
-#    recording, diff record counts. Prints DRILL PASSED or fails loudly.
-ferriscribe-backup drill --url http://100.64.0.2:8741 --token <append> \
-  --escrow-file ~/Desktop/ferriscribe-backup-recovery-sheet.txt
+# 1b. Backup Server (HTTPS): pull the newest verified snapshot, then restore:
+ferriscribe-backup pull --url "https://backup.example.com" --token "<append>" \
+  --out "$HOME/restored" --escrow-file "$HOME/Desktop/ferriscribe-backup-recovery-sheet.txt"
+ferriscribe-backup restore \
+  --snapshot-dir "$HOME/restored/<snap-id>" \
+  --dest "$HOME/Library/Application Support/rust-medical-assistant" \
+  --escrow-file "$HOME/Desktop/ferriscribe-backup-recovery-sheet.txt" \
+  --install-live-key if-absent-or-equal
+
+# 2. Prove it before trusting it: test-restore into a scratch directory without touching live data:
+ferriscribe-backup drill --store-dir "/Volumes/BackupDrive" \
+  --escrow-file "$HOME/Desktop/ferriscribe-backup-recovery-sheet.txt"
 ```
 
 Launch FerriScribe — transcripts, notes, and encrypted recordings are all back.
@@ -432,11 +433,14 @@ schedule).
 
 **Safety details worth knowing:**
 
-- `restore` is guarded: it refuses to overwrite a *different* existing database
-  key in the keychain unless you pass `--force` — restoring an old snapshot onto
-  a working machine can never silently lock you out of your current data.
-- Escrow artifacts self-verify (embedded check code), so a transcription error
-  in the sheet is rejected at step 1, not discovered mid-restore.
+- `restore` is guarded with two independent permissions: `--replace-destination`
+  allows restoring into a non-empty data directory, and `--install-live-key
+  if-absent-or-equal|overwrite` controls live keychain installation (default:
+  skip keychain access). Restoring onto a working machine can never silently
+  overwrite an existing database or differing keychain key.
+- Escrow artifacts self-verify (embedded check code), and `--key-hex` accepts
+  spaced groups from the printed sheet with optional `--check-code` verification,
+  so transcription typos fail closed before any data is touched.
 - `drill` never touches live data or the keychain — it only ever restores into
   a scratch directory. Run it any time you're nervous.
 - Provider API keys (`config/keys.json`) restore as bytes but their keystore is

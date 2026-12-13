@@ -48,10 +48,7 @@ fn observe_mode(
             .map_err(|_| "STAGE19_READBACK_SCHEMA")?;
         let columns = header.column_count();
         let audio_column = if remapped_audio && table == "recordings" {
-            header
-                .column_names()
-                .iter()
-                .position(|name| *name == "audio_path")
+            header.column_names().position(|name| name == "audio_path")
         } else {
             None
         };

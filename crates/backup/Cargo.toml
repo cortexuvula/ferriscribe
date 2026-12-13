@@ -61,6 +61,7 @@ dirs = { workspace = true }
 libc = { workspace = true }
 # Free-space observation for the v4 capacity gate (Stage03 B1b1).
 fs2 = "0.4"
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

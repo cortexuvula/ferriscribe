@@ -7,20 +7,31 @@
 //! during recovery and `None` on normal boot) so the frontend can query the
 //! recovery reason on mount instead of subscribing to a timing-race event.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use medical_backup::client::BackupClient;
+use medical_backup::escrow;
+use medical_backup::restore_flow::{
+    self, LiveDestinationState, RestoreAdmissionDecision, RestoreFaultHooks,
+    RestoreSnapshotSummary, RestoreSourceKind,
+};
+use medical_backup::snapshot::{KeyInstall, MANIFEST_FILE};
 use medical_core::error::{AppError, AppResult};
 use medical_db::family_transition::{
     FamilyTransition, MemberRole, TransitionKind, TransitionSecretStore,
 };
 use medical_db::ownership::{LeaseMode, try_acquire_exclusive};
-
-use tauri::Manager;
+use serde::{Deserialize, Serialize};
+use tauri::{Emitter, Manager};
+use zeroize::Zeroizing;
 
 use crate::state::{
     AppState, FatalErrorState, KeychainSecretStore, PRIMARY_ACCOUNT, RecoveryInfo, RecoveryState,
+    RestoreModeState,
 };
 
 /// D2: serializes recovery operations. `RecoveryState` reflects the BOOT
@@ -28,10 +39,28 @@ use crate::state::{
 /// the same process (AlreadyHeld shell) before any filesystem/key work.
 static RECOVERY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// Non-secret one-shot sentinel file inside `data_dir` instructing the next
+/// launch to boot into DB-free Maintenance Restore Mode.
+pub(crate) const RESTORE_MODE_SENTINEL: &str = ".enter-restore-mode";
+/// CLI flag to launch directly into Maintenance Restore Mode (one-shot across
+/// restart via the ordered `--relaunch-after-pid` trampoline).
+pub(crate) const RESTORE_MODE_FLAG: &str = "--restore-mode";
+/// Pre-`run()` trampoline flag waiting for the exiting parent PID before
+/// spawning the replacement process with `--restore-mode` stripped.
+pub(crate) const RELAUNCH_AFTER_PID_FLAG: &str = "--relaunch-after-pid";
+/// Maximum age of `.enter-restore-mode` before boot ignores it.
+const RESTORE_SENTINEL_TTL_SECS: u64 = 120;
+/// Maximum lifetime of an in-memory restore inspection session.
+const RESTORE_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+/// Upper bound on `manifest.json.enc` fetched from a backup server during preview.
+const MAX_REMOTE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bound on server snapshots inspected during preview.
+const MAX_PREVIEW_SNAPSHOTS: usize = 50;
+
 /// RAII that releases the recovery in-flight guard.
-struct RecoveryInFlightGuard;
+pub(crate) struct RecoveryInFlightGuard;
 impl RecoveryInFlightGuard {
-    fn try_acquire() -> Result<Self, AppError> {
+    pub(crate) fn try_acquire() -> Result<Self, AppError> {
         if RECOVERY_IN_FLIGHT.swap(true, Ordering::SeqCst) {
             return Err(AppError::Other(
                 "a recovery operation is already in progress; wait for it to finish".into(),
@@ -44,6 +73,340 @@ impl Drop for RecoveryInFlightGuard {
     fn drop(&mut self) {
         RECOVERY_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
+}
+
+/// Private `0700` staging directory inside `data_dir` (never `/tmp`) protected
+/// by an exclusive `fs2` lock on `.staging.lock` so boot cleanup never deletes
+/// live restore or drill operations even if they run >10 minutes.
+pub(crate) struct LockedStagingDir {
+    dir: PathBuf,
+    _lock_file: std::fs::File,
+}
+
+impl LockedStagingDir {
+    pub(crate) fn create_in(data_dir: &Path, prefix: &str) -> AppResult<Self> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| AppError::Other(format!("create data dir: {e}")))?;
+        let dir = data_dir.join(format!("{prefix}{}", uuid::Uuid::new_v4().simple()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| AppError::Other(format!("create staging dir: {e}")))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&dir)
+                .map_err(|e| AppError::Other(format!("create staging dir: {e}")))?;
+        }
+        let lock_path = dir.join(".staging.lock");
+        let lock_file = open_private_rw(&lock_path)
+            .map_err(|e| AppError::Other(format!("create staging lock: {e}")))?;
+        fs2::FileExt::try_lock_exclusive(&lock_file)
+            .map_err(|e| AppError::Other(format!("lock staging dir: {e}")))?;
+        Ok(Self {
+            dir,
+            _lock_file: lock_file,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for LockedStagingDir {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self._lock_file);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn open_private_rw(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    }
+}
+
+/// Remove unlocked `.restore-staging-*` and `.drill-*` directories older than
+/// `max_age`. Refuses symlinks and skips any directory whose `.staging.lock`
+/// is currently held by a live operation (regardless of age).
+pub(crate) fn cleanup_stale_staging_dirs(data_dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with(".restore-staging-") && !name_str.starts_with(".drill-") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let lock_path = path.join(".staging.lock");
+        if let Ok(lock_meta) = std::fs::symlink_metadata(&lock_path) {
+            if lock_meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(lock_file) = open_private_rw(&lock_path) else {
+                continue;
+            };
+            match fs2::FileExt::try_lock_exclusive(&lock_file) {
+                Ok(()) => {
+                    let _ = fs2::FileExt::unlock(&lock_file);
+                }
+                Err(_) => {
+                    // Actively locked by a live restore or drill — never delete.
+                    continue;
+                }
+            }
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RestoreModeSentinelPayload {
+    created_at_unix: u64,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Atomically write the non-secret `0600` `.enter-restore-mode` sentinel inside
+/// `data_dir` without following symlinks.
+pub(crate) fn write_restore_mode_sentinel(data_dir: &Path) -> AppResult<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| AppError::Other(format!("create data dir for restore sentinel: {e}")))?;
+    let target = data_dir.join(RESTORE_MODE_SENTINEL);
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AppError::Other(
+            "refusing to write restore-mode sentinel through a symlink".into(),
+        ));
+    }
+    let tmp = data_dir.join(format!(
+        "{RESTORE_MODE_SENTINEL}.tmp-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let payload = serde_json::to_vec(&RestoreModeSentinelPayload {
+        created_at_unix: unix_now_secs(),
+    })
+    .map_err(|e| AppError::Other(format!("encode restore sentinel: {e}")))?;
+    let mut file = open_private_rw(&tmp)
+        .map_err(|e| AppError::Other(format!("create restore sentinel temp: {e}")))?;
+    file.set_len(0)
+        .and_then(|()| file.write_all(&payload))
+        .and_then(|()| file.sync_all())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            AppError::Other(format!("write restore sentinel: {e}"))
+        })?;
+    drop(file);
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        AppError::Other(format!("install restore sentinel: {e}"))
+    })?;
+    Ok(())
+}
+
+/// Consume `.enter-restore-mode` once on boot. Refuses symlinks, deletes the
+/// file immediately, and returns `true` only when the payload is valid and
+/// younger than `RESTORE_SENTINEL_TTL_SECS`.
+pub(crate) fn consume_restore_mode_sentinel(data_dir: &Path) -> bool {
+    let target = data_dir.join(RESTORE_MODE_SENTINEL);
+    let Ok(meta) = std::fs::symlink_metadata(&target) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        let _ = std::fs::remove_file(&target);
+        return false;
+    }
+    let bytes = std::fs::read(&target).ok();
+    let _ = std::fs::remove_file(&target);
+    let Some(bytes) = bytes else {
+        return false;
+    };
+    let Ok(payload) = serde_json::from_slice::<RestoreModeSentinelPayload>(&bytes) else {
+        return false;
+    };
+    let now = unix_now_secs();
+    payload.created_at_unix <= now.saturating_add(30)
+        && now.saturating_sub(payload.created_at_unix) <= RESTORE_SENTINEL_TTL_SECS
+}
+
+/// True when `argv` contains the `--restore-mode` flag.
+pub(crate) fn wants_restore_mode(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == RESTORE_MODE_FLAG)
+}
+
+/// Platform launcher matching Tauri's AppImage-aware relaunch selection.
+pub(crate) fn resolve_relaunch_launcher() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(appimage));
+    }
+    std::env::current_exe()
+}
+
+/// Strip `--restore-mode` and any prior `--relaunch-after-pid <pid> [--]`
+/// trampoline arguments so the replacement instance boots cleanly into normal
+/// mode.
+pub(crate) fn filter_relaunch_args(args: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].to_string_lossy();
+        if s == RESTORE_MODE_FLAG {
+            i += 1;
+            continue;
+        }
+        if s == RELAUNCH_AFTER_PID_FLAG {
+            i += 2; // skip flag + pid
+            if args.get(i).is_some_and(|a| a == "--") {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let wait = unsafe { WaitForSingleObject(handle, 0) };
+    unsafe { CloseHandle(handle) };
+    wait == WAIT_TIMEOUT
+}
+
+/// Wait for `parent_pid` to exit (releasing single-instance ownership) up to
+/// `timeout`, then invoke `spawn_fn`. Testable core of the `--relaunch-after-pid`
+/// trampoline.
+pub(crate) fn relaunch_after_pid_with<F>(
+    parent_pid: u32,
+    timeout: Duration,
+    spawn_fn: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce() -> std::io::Result<()>,
+{
+    let deadline = Instant::now() + timeout;
+    while is_pid_alive(parent_pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    spawn_fn()
+}
+
+/// Pre-`run()` trampoline for exiting one-shot `--restore-mode` launches.
+/// Returns `Some(exit_code)` when `--relaunch-after-pid <pid>` was passed
+/// (taking ZERO leases, ZERO `AppState`, ZERO single-instance registration),
+/// or `None` for normal execution.
+pub fn run_relaunch_trampoline_if_requested() -> Option<i32> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let idx = args.iter().position(|a| a == RELAUNCH_AFTER_PID_FLAG)?;
+    let pid_os = args.get(idx + 1)?;
+    let parent_pid = pid_os.to_string_lossy().parse::<u32>().ok()?;
+    let forwarded = filter_relaunch_args(&args);
+    let res = relaunch_after_pid_with(parent_pid, Duration::from_secs(15), || {
+        let launcher = resolve_relaunch_launcher()?;
+        std::process::Command::new(launcher)
+            .args(&forwarded)
+            .spawn()
+            .map(|_| ())
+    });
+    Some(if res.is_ok() { 0 } else { 1 })
+}
+
+/// Return whether FerriScribe booted into Maintenance Restore Mode.
+#[tauri::command]
+pub fn get_restore_mode_state(state: tauri::State<'_, Arc<RestoreModeState>>) -> bool {
+    state.is_active()
+}
+
+/// Coordinated transition from normal running mode into DB-free Maintenance
+/// Restore Mode: runs `prepare_restart` (refusing while recording/exporting or
+/// when unsaved edits cannot flush), writes the non-secret `.enter-restore-mode`
+/// sentinel, and restarts cleanly through the exit guard.
+#[tauri::command]
+pub async fn enter_restore_mode(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> AppResult<()> {
+    let frontier = super::edit_barrier::prepare_restart(&app, &state).await?;
+    write_restore_mode_sentinel(&state.data_dir)?;
+    tracing::info!("entering Maintenance Restore Mode via coordinated restart");
+    super::restart::mark_restarting();
+    super::restart::flush_log_buffer();
+    super::restart::rearm_exit_guard();
+    std::mem::forget(frontier);
+    app.restart()
 }
 
 /// Return the current recovery reason. The frontend invokes this on mount;
@@ -67,7 +430,9 @@ pub fn get_database_recovery_info(
 /// check-then-exit TOCTOU race). Refuses when `AppState` is managed (normal
 /// mode must use coordinated `restart_app` / quit) or when a recovery
 /// operation already holds the gate.
-fn reserve_recovery_exit_gate(app_state_managed: bool) -> AppResult<RecoveryInFlightGuard> {
+pub(crate) fn reserve_recovery_exit_gate(
+    app_state_managed: bool,
+) -> AppResult<RecoveryInFlightGuard> {
     if app_state_managed {
         return Err(AppError::InvalidInput(
             "recovery restart/quit is only allowed outside normal app mode".into(),
@@ -76,14 +441,44 @@ fn reserve_recovery_exit_gate(app_state_managed: bool) -> AppResult<RecoveryInFl
     RecoveryInFlightGuard::try_acquire()
 }
 
-/// Relaunch FerriScribe cleanly from recovery or fatal-error boot mode
-/// (where `AppState` is unmanaged). Atomically reserves the shared recovery
-/// gate and keeps it closed permanently through termination, flushing logs
-/// and re-arming the ORT/knf exit guard before calling `app.restart()`.
+/// Relaunch FerriScribe cleanly from recovery, fatal-error, or Maintenance
+/// Restore Mode (where `AppState` is unmanaged). Atomically reserves the shared
+/// recovery gate and keeps it closed permanently through termination.
+///
+/// One-shot `--restore-mode` guarantee:
+/// - If `--restore-mode` is NOT in argv (e.g. entered via `.enter-restore-mode`
+///   sentinel, already consumed at boot), calls Tauri's native `app.restart()`.
+/// - If `--restore-mode` IS in argv, spawns the ordered `--relaunch-after-pid`
+///   trampoline (with `APPIMAGE`-aware launcher selection and `--restore-mode`
+///   stripped) and exits cleanly so single-instance ownership is guaranteed
+///   released before replacement admission.
 #[tauri::command]
 pub fn restart_app_from_recovery(app: tauri::AppHandle) -> AppResult<()> {
     let gate = reserve_recovery_exit_gate(app.try_state::<AppState>().is_some())?;
-    tracing::info!("relaunching FerriScribe from recovery/fatal boot shell");
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let has_restore_flag = raw_args.iter().any(|a| a == RESTORE_MODE_FLAG);
+
+    if has_restore_flag {
+        let launcher = resolve_relaunch_launcher()
+            .map_err(|e| AppError::Other(format!("resolve relaunch binary: {e}")))?;
+        let filtered = filter_relaunch_args(&raw_args);
+        let mut cmd = std::process::Command::new(&launcher);
+        cmd.arg(RELAUNCH_AFTER_PID_FLAG)
+            .arg(std::process::id().to_string());
+        if !filtered.is_empty() {
+            cmd.arg("--").args(&filtered);
+        }
+        cmd.spawn()
+            .map_err(|e| AppError::Other(format!("spawn relaunch trampoline: {e}")))?;
+        tracing::info!("relaunching FerriScribe from --restore-mode via ordered PID trampoline");
+        crate::commands::restart::flush_log_buffer();
+        crate::commands::restart::rearm_exit_guard();
+        std::mem::forget(gate);
+        app.exit(0);
+        return Ok(());
+    }
+
+    tracing::info!("relaunching FerriScribe from recovery/fatal/restore boot shell");
     crate::commands::restart::flush_log_buffer();
     crate::commands::restart::rearm_exit_guard();
     // Committed termination: keep the gate closed permanently so no late
@@ -424,9 +819,667 @@ fn data_dir() -> AppResult<PathBuf> {
     Ok(crate::state::canonical_data_dir())
 }
 
+// ── Unified GUI Restore Session Store & Commands (Wave 2 U2) ─────────────
+
+enum RestoreSessionSource {
+    Folder {
+        path: PathBuf,
+        source_kind: RestoreSourceKind,
+    },
+    Server {
+        url: String,
+        token: Zeroizing<String>,
+        ca_pem: Option<String>,
+        #[cfg(test)]
+        loopback_test: bool,
+    },
+}
+
+struct ActiveRestoreSession {
+    session_id: String,
+    created_at: Instant,
+    source: RestoreSessionSource,
+    wrapping_key: Zeroizing<[u8; 32]>,
+}
+
+/// In-memory expiring session store holding decoded restore credentials behind
+/// an opaque UUIDv4 `sessionId` (15-min TTL, max 1 session, zero disk writes).
+/// Always managed by Tauri (no `AppState` dependency) so Maintenance Restore
+/// Mode, Recovery Dialog, and Fatal Error Dialog share one session contract.
+#[derive(Default)]
+pub struct RestoreSessionStore(Mutex<Option<ActiveRestoreSession>>);
+
+impl RestoreSessionStore {
+    fn put(&self, source: RestoreSessionSource, wrapping_key: Zeroizing<[u8; 32]>) -> String {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        if let Ok(mut slot) = self.0.lock() {
+            // Replacing drops and zeroizes any previous session immediately.
+            *slot = Some(ActiveRestoreSession {
+                session_id: session_id.clone(),
+                created_at: Instant::now(),
+                source,
+                wrapping_key,
+            });
+        }
+        session_id
+    }
+
+    fn cancel(&self, session_id: &str) {
+        if let Ok(mut slot) = self.0.lock() {
+            let expired_or_match = slot.as_ref().is_some_and(|s| {
+                s.session_id == session_id || s.created_at.elapsed() > RESTORE_SESSION_TTL
+            });
+            if expired_or_match {
+                *slot = None;
+            }
+        }
+    }
+
+    fn take(&self, session_id: &str) -> AppResult<ActiveRestoreSession> {
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| AppError::Other("restore session lock poisoned".into()))?;
+        let Some(session) = slot.take() else {
+            return Err(AppError::InvalidInput(
+                "Restore session expired or was cancelled — unlock your backup again.".into(),
+            ));
+        };
+        if session.created_at.elapsed() > RESTORE_SESSION_TTL {
+            return Err(AppError::InvalidInput(
+                "Restore session expired after 15 minutes — unlock your backup again.".into(),
+            ));
+        }
+        if session.session_id != session_id {
+            // Put back the different active session if still valid.
+            *slot = Some(session);
+            return Err(AppError::InvalidInput(
+                "Restore session mismatch — unlock your backup again.".into(),
+            ));
+        }
+        Ok(session)
+    }
+
+    fn put_back_if_valid(&self, session: ActiveRestoreSession) {
+        if session.created_at.elapsed() <= RESTORE_SESSION_TTL
+            && let Ok(mut slot) = self.0.lock()
+            && slot.is_none()
+        {
+            *slot = Some(session);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreInspectionDto {
+    pub session_id: String,
+    pub source_kind: String,
+    pub snapshots: Vec<RestoreSnapshotSummary>,
+    pub live_data_state: String,
+    pub existing_recording_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreExecuteResultDto {
+    pub snapshot_id: String,
+    pub files_restored: u64,
+    pub recording_files: u64,
+    pub qualification: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreProgressPayload {
+    phase: &'static str,
+    message: String,
+}
+
+fn live_state_to_dto(state: &LiveDestinationState) -> (&'static str, Option<u64>) {
+    match state {
+        LiveDestinationState::Empty => ("empty", None),
+        LiveDestinationState::EmptyWithResidualKey => ("empty_with_residual_key", None),
+        LiveDestinationState::FreshZeroNotes => ("fresh_zero_notes", Some(0)),
+        LiveDestinationState::HasExistingData { recording_count } => {
+            ("has_existing_data", *recording_count)
+        }
+        LiveDestinationState::LockedOrUnreadable => ("locked_or_unreadable", None),
+    }
+}
+
+fn decode_restore_key(
+    key_file_path: Option<String>,
+    key_hex: Option<String>,
+    check_code: Option<String>,
+) -> AppResult<Zeroizing<[u8; 32]>> {
+    let key_hex = key_hex.map(Zeroizing::new);
+    if let Some(file_path) = key_file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let key = escrow::read_key_from_artifact(Path::new(file_path)).map_err(|e| {
+            AppError::InvalidInput(format!("Could not read recovery key file: {e}"))
+        })?;
+        return Ok(Zeroizing::new(key));
+    }
+    if let Some(hex) = key_hex
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let key = escrow::parse_key_hex_flexible(hex, check_code.as_deref())
+            .map_err(|e| AppError::InvalidInput(format!("{e}")))?;
+        return Ok(Zeroizing::new(key));
+    }
+    Err(AppError::InvalidInput(
+        "Provide either a recovery key file (.escrow / .txt) or your 64-character recovery key."
+            .into(),
+    ))
+}
+
+fn normalize_https_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn resolve_server_ca_pem(
+    url: &str,
+    qualification_json: Option<&str>,
+    ca_pem: Option<&str>,
+) -> AppResult<Option<String>> {
+    let qual_pem = match qualification_json.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let parsed = medical_backup::source_remote::parse_qualification_json(raw)
+                .map_err(|e| AppError::InvalidInput(format!("Invalid trust export JSON: {e}")))?;
+            if normalize_https_url(&parsed.target_url) != normalize_https_url(url) {
+                return Err(AppError::InvalidInput(
+                    "The imported trust export belongs to a different Backup Server URL.".into(),
+                ));
+            }
+            parsed
+                .trust_root_pem
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+        }
+        None => None,
+    };
+    let explicit_pem = ca_pem
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let effective = match (qual_pem, explicit_pem) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(AppError::InvalidInput(
+                "Trust export certificate and uploaded custom CA certificate do not match.".into(),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(ref pem) = effective {
+        reqwest::Certificate::from_pem(pem.as_bytes())
+            .map_err(|e| AppError::InvalidInput(format!("Invalid CA certificate PEM: {e}")))?;
+    }
+    Ok(effective)
+}
+
+fn build_checked_restore_client(
+    url: &str,
+    token: &str,
+    ca_pem: Option<&str>,
+    staging_dir: &Path,
+    #[cfg(test)] loopback_test: bool,
+) -> AppResult<BackupClient> {
+    #[cfg(test)]
+    if loopback_test {
+        return BackupClient::qualified_loopback_test(url, token)
+            .map_err(|e| AppError::Config(format!("restore client setup failed: {e}")));
+    }
+    if let Some(pem) = ca_pem {
+        use std::io::Write;
+        let pem_path = staging_dir.join("ca-trust-root.pem");
+        let mut f = open_private_rw(&pem_path)
+            .map_err(|e| AppError::Other(format!("stage trust root: {e}")))?;
+        f.set_len(0)
+            .and_then(|()| f.write_all(pem.as_bytes()))
+            .and_then(|()| f.sync_all())
+            .map_err(|e| AppError::Other(format!("write staged trust root: {e}")))?;
+        drop(f);
+        BackupClient::qualified_production_with_trust_root(url, token, &pem_path)
+            .map_err(|e| AppError::Config(format!("Backup Server connection setup failed: {e}")))
+    } else {
+        BackupClient::qualified_production(url, token)
+            .map_err(|e| AppError::Config(format!("Backup Server connection setup failed: {e}")))
+    }
+}
+
+fn preview_live_data(data_dir: &Path) -> (String, Option<u64>) {
+    let existing_key = medical_security::keychain::get_db_key().ok().flatten();
+    let state = restore_flow::inspect_live_destination(data_dir, existing_key);
+    let (label, count) = live_state_to_dto(&state);
+    (label.to_string(), count)
+}
+
+fn inspect_folder_inner(
+    sessions: &RestoreSessionStore,
+    data_dir: &Path,
+    source_path: &str,
+    key_file_path: Option<String>,
+    key_hex: Option<String>,
+    check_code: Option<String>,
+) -> AppResult<RestoreInspectionDto> {
+    let trimmed = source_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Choose a backup folder or USB drive first.".into(),
+        ));
+    }
+    let wrapping_key = decode_restore_key(key_file_path, key_hex, check_code)?;
+    let source = PathBuf::from(trimmed);
+    let preview = restore_flow::inspect_restore_source(&source, &wrapping_key)
+        .map_err(|e| AppError::InvalidInput(format!("{e}")))?;
+    let (live_data_state, existing_recording_count) = preview_live_data(data_dir);
+    let source_kind_str = match preview.source_kind {
+        RestoreSourceKind::FolderStore => "folderStore",
+        RestoreSourceKind::SnapshotDir => "snapshotDir",
+    };
+    let session_id = sessions.put(
+        RestoreSessionSource::Folder {
+            path: source,
+            source_kind: preview.source_kind,
+        },
+        wrapping_key,
+    );
+    Ok(RestoreInspectionDto {
+        session_id,
+        source_kind: source_kind_str.to_string(),
+        snapshots: preview.snapshots,
+        live_data_state,
+        existing_recording_count,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn inspect_server_inner(
+    sessions: &RestoreSessionStore,
+    data_dir: &Path,
+    url: String,
+    token: String,
+    qualification_json: Option<String>,
+    ca_pem: Option<String>,
+    key_file_path: Option<String>,
+    key_hex: Option<String>,
+    check_code: Option<String>,
+    #[cfg(test)] loopback_test: bool,
+) -> AppResult<RestoreInspectionDto> {
+    let token = Zeroizing::new(token.trim().to_string());
+    let url = url.trim().to_string();
+    if url.is_empty() || token.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Backup Server URL and access token are required.".into(),
+        ));
+    }
+    let effective_ca =
+        resolve_server_ca_pem(&url, qualification_json.as_deref(), ca_pem.as_deref())?;
+    let wrapping_key = decode_restore_key(key_file_path, key_hex, check_code)?;
+    let staging = LockedStagingDir::create_in(data_dir, ".restore-staging-")?;
+    let client = build_checked_restore_client(
+        &url,
+        token.as_str(),
+        effective_ca.as_deref(),
+        staging.path(),
+        #[cfg(test)]
+        loopback_test,
+    )?;
+
+    let mut receipts = client
+        .list_snapshots()
+        .await
+        .map_err(|e| AppError::Config(format!("Could not list snapshots from server: {e}")))?;
+    receipts.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    receipts.truncate(MAX_PREVIEW_SNAPSHOTS);
+    if receipts.is_empty() {
+        return Err(AppError::InvalidInput(
+            "No completed snapshots were found on that Backup Server.".into(),
+        ));
+    }
+
+    let mut snapshots = Vec::with_capacity(receipts.len());
+    for receipt in &receipts {
+        let manifest_bytes = client
+            .fetch_snapshot_file_bounded(
+                &receipt.snapshot_id,
+                MANIFEST_FILE,
+                MAX_REMOTE_MANIFEST_BYTES,
+            )
+            .await
+            .map_err(|e| {
+                AppError::Config(format!(
+                    "Could not fetch snapshot metadata from server: {e}"
+                ))
+            })?;
+        let summary =
+            restore_flow::summarize_snapshot_metadata(receipt, &manifest_bytes, &wrapping_key)
+                .map_err(|e| AppError::InvalidInput(format!("{e}")))?;
+        snapshots.push(summary);
+    }
+
+    let (live_data_state, existing_recording_count) = preview_live_data(data_dir);
+    let session_id = sessions.put(
+        RestoreSessionSource::Server {
+            url,
+            token,
+            ca_pem: effective_ca,
+            #[cfg(test)]
+            loopback_test,
+        },
+        wrapping_key,
+    );
+    Ok(RestoreInspectionDto {
+        session_id,
+        source_kind: "server".to_string(),
+        snapshots,
+        live_data_state,
+        existing_recording_count,
+    })
+}
+
+/// Inspect a local USB drive, backup folder, or single snapshot directory
+/// using the supplied recovery key, creating an expiring backend session
+/// (`sessionId`) so Step 3 never needs secrets round-tripped from JS.
+#[tauri::command]
+pub async fn backup_restore_inspect_folder(
+    sessions: tauri::State<'_, Arc<RestoreSessionStore>>,
+    source_path: String,
+    key_file_path: Option<String>,
+    key_hex: Option<String>,
+    check_code: Option<String>,
+) -> AppResult<RestoreInspectionDto> {
+    let sessions = Arc::clone(&sessions);
+    tokio::task::spawn_blocking(move || {
+        let data_dir = data_dir()?;
+        inspect_folder_inner(
+            &sessions,
+            &data_dir,
+            &source_path,
+            key_file_path,
+            key_hex,
+            check_code,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("restore inspect task: {e}")))?
+}
+
+/// Inspect a remote Backup Server (HTTPS + optional Clinic IT trust export or
+/// custom CA PEM) using checked TLS constructors ONLY, creating an expiring
+/// backend session (`sessionId`).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn backup_restore_inspect_server(
+    sessions: tauri::State<'_, Arc<RestoreSessionStore>>,
+    url: String,
+    token: String,
+    qualification_json: Option<String>,
+    ca_pem: Option<String>,
+    key_file_path: Option<String>,
+    key_hex: Option<String>,
+    check_code: Option<String>,
+) -> AppResult<RestoreInspectionDto> {
+    let data_dir = data_dir()?;
+    inspect_server_inner(
+        &sessions,
+        &data_dir,
+        url,
+        token,
+        qualification_json,
+        ca_pem,
+        key_file_path,
+        key_hex,
+        check_code,
+        #[cfg(test)]
+        false,
+    )
+    .await
+}
+
+/// Drop and zeroize an active restore inspection session immediately.
+#[tauri::command]
+pub fn backup_restore_cancel(
+    sessions: tauri::State<'_, Arc<RestoreSessionStore>>,
+    session_id: String,
+) -> AppResult<()> {
+    sessions.cancel(&session_id);
+    Ok(())
+}
+
+fn validate_snapshot_id_arg(id: &str) -> AppResult<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && !id.eq_ignore_ascii_case("blobs")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(AppError::InvalidInput("Invalid snapshot ID.".into()))
+    }
+}
+
+fn canonical_live_dir_matches(dest: &Path, expected_live: &Path) -> Result<bool, String> {
+    #[cfg(all(unix, feature = "synthetic-native"))]
+    {
+        let _ = expected_live;
+        medical_backup::synthetic_native::live_dir(dest)
+    }
+    #[cfg(not(all(unix, feature = "synthetic-native")))]
+    {
+        let a = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+        let b =
+            std::fs::canonicalize(expected_live).unwrap_or_else(|_| expected_live.to_path_buf());
+        Ok(a == b)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_restore_inner<FEmit>(
+    app_state_managed: bool,
+    sessions: &RestoreSessionStore,
+    data_dir: &Path,
+    session_id: &str,
+    snapshot_id: &str,
+    confirm_replace_existing: bool,
+    mut emit_progress: FEmit,
+) -> AppResult<RestoreExecuteResultDto>
+where
+    FEmit: FnMut(&'static str, String),
+{
+    if app_state_managed {
+        return Err(AppError::InvalidInput(
+            "Restore can only run in Maintenance Restore Mode or startup recovery (close live database first).".into(),
+        ));
+    }
+    validate_snapshot_id_arg(snapshot_id)?;
+    let _in_flight = RecoveryInFlightGuard::try_acquire()?;
+    let session = sessions.take(session_id)?;
+
+    let staging = LockedStagingDir::create_in(data_dir, ".restore-staging-")?;
+    emit_progress(
+        "preparing",
+        "Preparing encrypted backup for verification…".into(),
+    );
+
+    let snapshot_dir_res: AppResult<PathBuf> = match &session.source {
+        RestoreSessionSource::Folder { path, source_kind } => match source_kind {
+            RestoreSourceKind::SnapshotDir => Ok(path.clone()),
+            RestoreSourceKind::FolderStore => {
+                let path = path.clone();
+                let snap_id = snapshot_id.to_string();
+                let out_dir = staging.path().to_path_buf();
+                let key = *session.wrapping_key;
+                tokio::task::spawn_blocking(move || {
+                    medical_backup::store::assemble_from_folder(
+                        &path,
+                        Some(&snap_id),
+                        &out_dir,
+                        &key,
+                    )
+                    .map_err(|e| AppError::Other(format!("Could not prepare backup snapshot: {e}")))
+                })
+                .await
+                .map_err(|e| AppError::Other(format!("assemble task: {e}")))?
+            }
+        },
+        RestoreSessionSource::Server {
+            url,
+            token,
+            ca_pem,
+            #[cfg(test)]
+            loopback_test,
+        } => {
+            emit_progress(
+                "preparing",
+                "Downloading and verifying encrypted backup from server…".into(),
+            );
+            let client = build_checked_restore_client(
+                url,
+                token.as_str(),
+                ca_pem.as_deref(),
+                staging.path(),
+                #[cfg(test)]
+                *loopback_test,
+            )?;
+            client
+                .pull_snapshot(Some(snapshot_id), staging.path(), &session.wrapping_key)
+                .await
+                .map_err(|e| {
+                    AppError::Other(format!("Could not download snapshot from server: {e}"))
+                })
+        }
+    };
+
+    let snapshot_dir = match snapshot_dir_res {
+        Ok(dir) => dir,
+        Err(e) => {
+            sessions.put_back_if_valid(session);
+            return Err(e);
+        }
+    };
+
+    emit_progress(
+        "verifying",
+        "Verifying backup integrity and destination safety…".into(),
+    );
+    emit_progress(
+        "restoring",
+        "Restoring clinical notes, recordings, and encryption key…".into(),
+    );
+
+    let dest_owned = data_dir.to_path_buf();
+    let expected_live = data_dir.to_path_buf();
+    let wrapping = *session.wrapping_key;
+    let restore_res = restore_flow::restore_with_transition_with_admission(
+        &snapshot_dir,
+        &wrapping,
+        &dest_owned,
+        KeyInstall::IfAbsentOrEqual,
+        false,
+        &|candidate| canonical_live_dir_matches(candidate, &expected_live),
+        &RestoreFaultHooks::none(),
+        move |_dest, _existing_key, live_state| match live_state {
+            LiveDestinationState::Empty => Ok(RestoreAdmissionDecision {
+                replace_dest: false,
+                key_mode: KeyInstall::IfAbsentOrEqual,
+            }),
+            LiveDestinationState::FreshZeroNotes => Ok(RestoreAdmissionDecision {
+                replace_dest: true,
+                key_mode: KeyInstall::Overwrite,
+            }),
+            LiveDestinationState::EmptyWithResidualKey
+            | LiveDestinationState::HasExistingData { .. }
+            | LiveDestinationState::LockedOrUnreadable => {
+                if confirm_replace_existing {
+                    Ok(RestoreAdmissionDecision {
+                        replace_dest: true,
+                        key_mode: KeyInstall::Overwrite,
+                    })
+                } else {
+                    Err(medical_backup::BackupError::Setup(
+                        "CONFIRMATION_REQUIRED: this computer has existing data or a residual \
+                         encryption key — confirm replacement to continue"
+                            .into(),
+                    ))
+                }
+            }
+        },
+    )
+    .await;
+
+    match restore_res {
+        Ok(summary) => {
+            emit_progress("done", "Restore verified and complete.".into());
+            // Session drops and zeroizes here on completion.
+            Ok(RestoreExecuteResultDto {
+                snapshot_id: summary.snapshot_id,
+                files_restored: summary.files_restored,
+                recording_files: summary.recording_files,
+                qualification: summary.qualification,
+            })
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("CONFIRMATION_REQUIRED") {
+                // Keep session alive so user can check the confirmation box without re-entering key.
+                sessions.put_back_if_valid(session);
+                return Err(AppError::InvalidInput(msg));
+            }
+            // Any other error: keep session within TTL for retry (user can cancel to zeroize).
+            sessions.put_back_if_valid(session);
+            Err(AppError::Other(msg))
+        }
+    }
+}
+
+/// Execute a verified restore using an opaque `sessionId` (ZERO secrets passed
+/// from JS). Strictly refuses when `AppState` is managed, holds
+/// `RecoveryInFlightGuard`, stages into a lock-protected `data_dir/.restore-staging-*`
+/// dir, and revalidates destination/keychain state under the held
+/// `ExclusiveMaintenance` lease before any mutation.
+#[tauri::command]
+pub async fn backup_restore_execute(
+    app: tauri::AppHandle,
+    sessions: tauri::State<'_, Arc<RestoreSessionStore>>,
+    session_id: String,
+    snapshot_id: String,
+    confirm_replace_existing: bool,
+) -> AppResult<RestoreExecuteResultDto> {
+    let app_state_managed = app.try_state::<AppState>().is_some();
+    let data_dir = data_dir()?;
+    execute_restore_inner(
+        app_state_managed,
+        &sessions,
+        &data_dir,
+        &session_id,
+        &snapshot_id,
+        confirm_replace_existing,
+        |phase, message| {
+            let _ = app.emit(
+                "restore-progress",
+                RestoreProgressPayload { phase, message },
+            );
+        },
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use medical_security::keychain::{TestProvider, with_test_provider};
 
     /// The production code serializes recovery commands through the global
     /// `RECOVERY_IN_FLIGHT` guard; concurrent tests would trip it in each
@@ -851,5 +1904,546 @@ mod tests {
 
         // Reset static gate for subsequent tests in the same binary.
         RECOVERY_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn restore_mode_sentinel_one_shot_ttl_and_symlink_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!consume_restore_mode_sentinel(dir.path()));
+
+        // Fresh sentinel is consumed once (one-shot).
+        write_restore_mode_sentinel(dir.path()).unwrap();
+        assert!(dir.path().join(RESTORE_MODE_SENTINEL).is_file());
+        assert!(consume_restore_mode_sentinel(dir.path()));
+        assert!(!dir.path().join(RESTORE_MODE_SENTINEL).exists());
+        assert!(!consume_restore_mode_sentinel(dir.path()));
+
+        // Expired sentinel (>120s) is removed and rejected.
+        let expired = serde_json::to_vec(&RestoreModeSentinelPayload {
+            created_at_unix: unix_now_secs().saturating_sub(300),
+        })
+        .unwrap();
+        std::fs::write(dir.path().join(RESTORE_MODE_SENTINEL), expired).unwrap();
+        assert!(!consume_restore_mode_sentinel(dir.path()));
+        assert!(!dir.path().join(RESTORE_MODE_SENTINEL).exists());
+
+        // Symlink sentinel is refused on both write and consume.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("decoy.json");
+            std::fs::write(&target, b"{}").unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join(RESTORE_MODE_SENTINEL)).unwrap();
+            assert!(write_restore_mode_sentinel(dir.path()).is_err());
+            assert!(!consume_restore_mode_sentinel(dir.path()));
+        }
+    }
+
+    #[test]
+    fn relaunch_trampoline_waits_for_delayed_parent_exit_and_strips_restore_mode() {
+        let filtered = filter_relaunch_args(&[
+            OsString::from("--restore-mode"),
+            OsString::from("--relaunch-after-pid"),
+            OsString::from("999"),
+            OsString::from("--"),
+            OsString::from("--custom-arg"),
+        ]);
+        assert_eq!(filtered, vec![OsString::from("--custom-arg")]);
+
+        #[cfg(unix)]
+        {
+            // Spawn a real delayed child process (simulating a dying primary
+            // releasing single-instance ownership after 250ms).
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "sleep 0.25"])
+                .spawn()
+                .expect("spawn delayed child");
+            let child_pid = child.id();
+            let started = Instant::now();
+            let mut spawned_after_exit = false;
+            // Reap the child on a background thread once it exits so it doesn't
+            // linger as a zombie (`kill(pid, 0)` returns 0 on zombies until reaped!).
+            let reaper = std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            relaunch_after_pid_with(child_pid, Duration::from_secs(5), || {
+                spawned_after_exit = !is_pid_alive(child_pid);
+                Ok(())
+            })
+            .expect("trampoline succeeds");
+            reaper.join().unwrap();
+            assert!(
+                spawned_after_exit,
+                "replacement must spawn only after parent process exits"
+            );
+            assert!(
+                started.elapsed() >= Duration::from_millis(200),
+                "trampoline must wait for delayed parent shutdown (elapsed={:?})",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn locked_staging_dir_survives_stale_cleanup_while_unlocked_stale_dir_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let old_time =
+            filetime::FileTime::from_unix_time((unix_now_secs().saturating_sub(3600)) as i64, 0);
+
+        // 1. Actively locked staging dir aged > 10 minutes MUST survive cleanup.
+        let live = LockedStagingDir::create_in(root.path(), ".restore-staging-").unwrap();
+        let live_path = live.path().to_path_buf();
+        filetime::set_file_mtime(&live_path, old_time).unwrap();
+
+        // 2. Unlocked stale staging dir aged > 10 minutes MUST be removed.
+        let stale_path = root.path().join(".drill-stale-test");
+        std::fs::create_dir_all(&stale_path).unwrap();
+        std::fs::write(stale_path.join(".staging.lock"), b"").unwrap();
+        filetime::set_file_mtime(&stale_path, old_time).unwrap();
+
+        // 3. Symlink masquerading as a staging dir MUST be ignored (target untouched).
+        #[cfg(unix)]
+        let symlink_target = {
+            let target = root.path().join("innocent-dir");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("keep.txt"), b"keep").unwrap();
+            std::os::unix::fs::symlink(&target, root.path().join(".restore-staging-link")).unwrap();
+            target
+        };
+
+        cleanup_stale_staging_dirs(root.path(), Duration::from_secs(600));
+
+        assert!(
+            live_path.exists(),
+            "locked live staging dir >10m old must survive boot cleanup"
+        );
+        assert!(
+            !stale_path.exists(),
+            "unlocked stale staging dir >10m old must be cleaned up"
+        );
+        #[cfg(unix)]
+        assert!(
+            symlink_target.join("keep.txt").exists(),
+            "symlink target must never be deleted"
+        );
+
+        drop(live);
+        assert!(!live_path.exists(), "RAII drop must remove staging dir");
+    }
+
+    fn build_test_folder_backup(
+        wrapping: [u8; 32],
+        db_key: [u8; 32],
+    ) -> (tempfile::TempDir, tempfile::TempDir, String) {
+        let src = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+
+        let db_path = src.path().join("medical.db");
+        let rec_dir = src.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let db = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+        let conn = db.conn().unwrap();
+        let rec_id = uuid::Uuid::new_v4();
+        let audio_path = rec_dir.join(format!("{rec_id}.wav.enc"));
+        let wav_key = medical_security::file_crypto::derive_file_key(&db_key);
+        std::fs::write(
+            &audio_path,
+            medical_security::file_crypto::encrypt_bytes_with_key(&wav_key, b"RIFF-audio-ok")
+                .unwrap(),
+        )
+        .unwrap();
+        let mut rec =
+            medical_core::types::recording::Recording::new(format!("{rec_id}.wav.enc"), audio_path);
+        rec.id = rec_id;
+        medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+        drop(conn);
+        drop(db);
+
+        let lease = try_acquire_exclusive(src.path(), LeaseMode::AppOwner).unwrap();
+        let receipt = medical_backup::snapshot::build_snapshot(
+            &medical_backup::snapshot::BuildOptions {
+                db_path,
+                recordings_dir: rec_dir,
+                keystore_path: None,
+                dest_dir: out.path().to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: medical_backup::snapshot::StagingMode::PrivateCopy,
+                scope: medical_backup::coverage::BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .unwrap();
+        drop(lease);
+        let snap_dir = out.path().join(&receipt.snapshot_id);
+        medical_backup::store::push_to_folder(&snap_dir, store.path(), None, &wrapping).unwrap();
+        (out, store, receipt.snapshot_id)
+    }
+
+    #[test]
+    fn restore_session_lifecycle_inspect_execute_post_preview_mutation_and_cancel() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        RECOVERY_IN_FLIGHT.store(false, Ordering::SeqCst);
+
+        let wrapping = [0x81u8; 32];
+        let db_key = [0x82u8; 32];
+        let (_out, store, snap_id) = build_test_folder_backup(wrapping, db_key);
+        let dest = tempfile::tempdir().unwrap();
+        let sessions = RestoreSessionStore::default();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        with_test_provider(TestProvider::empty(), || {
+            let inspection = inspect_folder_inner(
+                &sessions,
+                dest.path(),
+                &store.path().to_string_lossy(),
+                None,
+                Some(hex::encode(wrapping)),
+                None,
+            )
+            .expect("inspect succeeds");
+            assert_eq!(inspection.live_data_state, "empty");
+            assert_eq!(inspection.snapshots.len(), 1);
+            assert_eq!(inspection.snapshots[0].snapshot_id, snap_id);
+
+            // 1. Refuses when AppState is managed.
+            let managed_err = rt
+                .block_on(execute_restore_inner(
+                    true,
+                    &sessions,
+                    dest.path(),
+                    &inspection.session_id,
+                    &snap_id,
+                    false,
+                    |_, _| {},
+                ))
+                .expect_err("managed AppState must refuse");
+            assert!(managed_err.to_string().contains("Maintenance Restore Mode"));
+
+            // 2. Simulate post-preview mutation: a new DB appears in dest before execute.
+            let rogue =
+                medical_db::Database::open(&dest.path().join("medical.db"), Some([0x99; 32]))
+                    .unwrap();
+            drop(rogue);
+
+            let confirm_err = rt
+                .block_on(execute_restore_inner(
+                    false,
+                    &sessions,
+                    dest.path(),
+                    &inspection.session_id,
+                    &snap_id,
+                    false,
+                    |_, _| {},
+                ))
+                .expect_err("post-preview destination mutation without consent must refuse");
+            assert!(
+                confirm_err.to_string().contains("CONFIRMATION_REQUIRED"),
+                "{confirm_err}"
+            );
+
+            // 3. With explicit confirmation, the preserved session succeeds and restores cleanly.
+            let mut phases = Vec::new();
+            let result = rt
+                .block_on(execute_restore_inner(
+                    false,
+                    &sessions,
+                    dest.path(),
+                    &inspection.session_id,
+                    &snap_id,
+                    true,
+                    |phase, _| phases.push(phase),
+                ))
+                .expect("confirmed restore succeeds");
+            assert_eq!(result.snapshot_id, snap_id);
+            assert_eq!(result.recording_files, 1);
+            assert!(phases.contains(&"done"));
+
+            // 4. Session is consumed after completion; re-using it fails.
+            let reuse_err = rt
+                .block_on(execute_restore_inner(
+                    false,
+                    &sessions,
+                    dest.path(),
+                    &inspection.session_id,
+                    &snap_id,
+                    true,
+                    |_, _| {},
+                ))
+                .expect_err("consumed session must not be reusable");
+            assert!(reuse_err.to_string().contains("expired or was cancelled"));
+
+            // 5. Cancel drops session immediately.
+            let ins2 = inspect_folder_inner(
+                &sessions,
+                dest.path(),
+                &store.path().to_string_lossy(),
+                None,
+                Some(hex::encode(wrapping)),
+                None,
+            )
+            .expect("second inspect");
+            sessions.cancel(&ins2.session_id);
+            assert!(sessions.take(&ins2.session_id).is_err());
+        });
+    }
+
+    #[test]
+    fn server_restore_private_ca_tls_positive_and_bad_ca_hostname_redirect_refusals() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        RECOVERY_IN_FLIGHT.store(false, Ordering::SeqCst);
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let wrapping = [0x71u8; 32];
+        let db_key = [0x72u8; 32];
+        let (_out, store, snap_id) = build_test_folder_backup(wrapping, db_key);
+
+        // Generate a private CA + server leaf cert for SAN "localhost".
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+
+        let mut wrong_ca_params = rcgen::CertificateParams::default();
+        wrong_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let wrong_ca_key = rcgen::KeyPair::generate().unwrap();
+        let wrong_ca_pem = wrong_ca_params.self_signed(&wrong_ca_key).unwrap().pem();
+
+        let leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let cert_chain = vec![leaf_cert.der().clone()];
+        let priv_key =
+            tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
+        let tls_cfg = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, priv_key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (tls_port, redirect_port, server_handle, redirect_handle) = rt.block_on(async {
+            let router = medical_backup::agent::router(medical_backup::agent::AgentConfig {
+                root: store.path().to_path_buf(),
+                append_token: "server-tok".into(),
+                admin_token: "admin-tok".into(),
+                max_bytes: u64::MAX,
+                max_snapshots: 100,
+                keep_n: None,
+                qualification: None,
+            })
+            .expect("build test backup agent router");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let acceptor = acceptor.clone();
+                    let router = router.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls_stream) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let io = hyper_util::rt::TokioIo::new(tls_stream);
+                        let svc = hyper::service::service_fn(
+                            move |req: hyper::Request<hyper::body::Incoming>| {
+                                let mut r = router.clone();
+                                async move {
+                                    let (parts, body) = req.into_parts();
+                                    let axum_req = axum::http::Request::from_parts(
+                                        parts,
+                                        axum::body::Body::new(body),
+                                    );
+                                    tower::ServiceExt::oneshot(&mut r, axum_req).await
+                                }
+                            },
+                        );
+                        let _ = hyper_util::server::conn::auto::Builder::new(
+                            hyper_util::rt::TokioExecutor::new(),
+                        )
+                        .serve_connection(io, svc)
+                        .await;
+                    });
+                }
+            });
+
+            // Redirecting HTTPS server (must be refused by no-redirect policy).
+            let redir_app = axum::Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "https://evil.example/")],
+                )
+            });
+            let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redir_port = redir_listener.local_addr().unwrap().port();
+            let redir_tls_cfg = tokio_rustls::rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![leaf_cert.der().clone()],
+                    tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        leaf_key.serialize_der().into(),
+                    ),
+                )
+                .unwrap();
+            let redir_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(redir_tls_cfg));
+            let redir_handle = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = redir_listener.accept().await else {
+                        break;
+                    };
+                    let acceptor = redir_acceptor.clone();
+                    let app = redir_app.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls_stream) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let io = hyper_util::rt::TokioIo::new(tls_stream);
+                        let svc = hyper::service::service_fn(
+                            move |req: hyper::Request<hyper::body::Incoming>| {
+                                let mut r = app.clone();
+                                async move {
+                                    let (parts, body) = req.into_parts();
+                                    let axum_req = axum::http::Request::from_parts(
+                                        parts,
+                                        axum::body::Body::new(body),
+                                    );
+                                    tower::ServiceExt::oneshot(&mut r, axum_req).await
+                                }
+                            },
+                        );
+                        let _ = hyper_util::server::conn::auto::Builder::new(
+                            hyper_util::rt::TokioExecutor::new(),
+                        )
+                        .serve_connection(io, svc)
+                        .await;
+                    });
+                }
+            });
+
+            (port, redir_port, handle, redir_handle)
+        });
+
+        let dest = tempfile::tempdir().unwrap();
+        let sessions = RestoreSessionStore::default();
+        let valid_url = format!("https://localhost:{tls_port}");
+
+        with_test_provider(TestProvider::empty(), || {
+            // 1. Plain http:// is rejected by checked production constructor.
+            assert!(
+                rt.block_on(inspect_server_inner(
+                    &sessions,
+                    dest.path(),
+                    format!("http://localhost:{tls_port}"),
+                    "server-tok".into(),
+                    None,
+                    Some(ca_pem.clone()),
+                    None,
+                    Some(hex::encode(wrapping)),
+                    None,
+                    false,
+                ))
+                .is_err()
+            );
+
+            // 2. Wrong CA is rejected.
+            assert!(
+                rt.block_on(inspect_server_inner(
+                    &sessions,
+                    dest.path(),
+                    valid_url.clone(),
+                    "server-tok".into(),
+                    None,
+                    Some(wrong_ca_pem),
+                    None,
+                    Some(hex::encode(wrapping)),
+                    None,
+                    false,
+                ))
+                .is_err()
+            );
+
+            // 3. Hostname mismatch (127.0.0.1 vs cert SAN "localhost") is rejected.
+            assert!(
+                rt.block_on(inspect_server_inner(
+                    &sessions,
+                    dest.path(),
+                    format!("https://127.0.0.1:{tls_port}"),
+                    "server-tok".into(),
+                    None,
+                    Some(ca_pem.clone()),
+                    None,
+                    Some(hex::encode(wrapping)),
+                    None,
+                    false,
+                ))
+                .is_err()
+            );
+
+            // 4. Redirect response is rejected (credentials never follow redirects).
+            assert!(
+                rt.block_on(inspect_server_inner(
+                    &sessions,
+                    dest.path(),
+                    format!("https://localhost:{redirect_port}"),
+                    "server-tok".into(),
+                    None,
+                    Some(ca_pem.clone()),
+                    None,
+                    Some(hex::encode(wrapping)),
+                    None,
+                    false,
+                ))
+                .is_err()
+            );
+
+            // 5. Valid pinned CA + matching SAN succeeds end-to-end (inspect + execute).
+            let inspection = rt
+                .block_on(inspect_server_inner(
+                    &sessions,
+                    dest.path(),
+                    valid_url,
+                    "server-tok".into(),
+                    None,
+                    Some(ca_pem),
+                    None,
+                    Some(hex::encode(wrapping)),
+                    None,
+                    false,
+                ))
+                .expect("private-CA inspect succeeds");
+            assert_eq!(inspection.snapshots.len(), 1);
+            assert_eq!(inspection.snapshots[0].snapshot_id, snap_id);
+
+            let restored = rt
+                .block_on(execute_restore_inner(
+                    false,
+                    &sessions,
+                    dest.path(),
+                    &inspection.session_id,
+                    &snap_id,
+                    false,
+                    |_, _| {},
+                ))
+                .expect("private-CA server restore succeeds");
+            assert_eq!(restored.snapshot_id, snap_id);
+            assert_eq!(restored.recording_files, 1);
+        });
+
+        server_handle.abort();
+        redirect_handle.abort();
     }
 }

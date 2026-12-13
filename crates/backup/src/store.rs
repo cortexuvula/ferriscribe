@@ -400,7 +400,10 @@ fn write_synced_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.sync_all()
 }
 
-fn decrypt_manifest(bytes: &[u8], wrapping_key: &[u8; 32]) -> BackupResult<SnapshotManifest> {
+pub(crate) fn decrypt_manifest(
+    bytes: &[u8],
+    wrapping_key: &[u8; 32],
+) -> BackupResult<SnapshotManifest> {
     let aes_key = crate::keys::snapshot_aes_key(wrapping_key);
     let plain = medical_security::file_crypto::decrypt_bytes_with_key(&aes_key, bytes)
         .map_err(|e| crate::BackupError::Verification(format!("manifest decrypt failed: {e}")))?;

@@ -1652,6 +1652,28 @@ pub(crate) fn require_existing_wrapping_key() -> AppResult<[u8; 32]> {
     }
 }
 
+fn classify_job_event_phase(line: &str) -> &'static str {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("skipped:") {
+        "skipped"
+    } else if lower.contains("drilling the target")
+        || lower.contains("drilling the stored")
+        || lower.contains("re-assemble")
+        || lower.contains("durable recovery anchor")
+        || lower.contains("independent verifier")
+        || lower.contains("retention:")
+    {
+        "verifying"
+    } else if lower.contains("pushed to ")
+        || lower.contains("upload accepted")
+        || lower.contains("upload queued")
+    {
+        "copying"
+    } else {
+        "preparing"
+    }
+}
+
 #[tauri::command]
 pub async fn backup_run_now(
     app: tauri::AppHandle,
@@ -1661,6 +1683,7 @@ pub async fn backup_run_now(
     struct JobEventPayload {
         kind: &'static str,
         line: String,
+        phase: &'static str,
     }
 
     let mut config = load_config(&state).await?;
@@ -1732,30 +1755,32 @@ pub async fn backup_run_now(
 
     // Stage03 B1b1: the in-app job BORROWS the AppState's owner lease as
     // its source proof (never reacquires — AppOwner is exclusive), kept
-    // alive through capture inside the blocking closure.
+    // alive through capture inside the blocking closure. Events stream LIVE
+    // to the webview as each backup phase occurs.
     let app_for_job = app.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let state = app_for_job.state::<AppState>();
         let proof: &medical_db::ownership::DataDirLease = &state._data_dir_ownership;
-        job::run_backup_job(&cfg, db_key, wrapping, proof)
+        job::run_backup_job_with_progress(&cfg, db_key, wrapping, proof, |event| {
+            let kind = match event.kind {
+                job::JobEventKind::Ok => "ok",
+                job::JobEventKind::Fail => "fail",
+                job::JobEventKind::Step => "step",
+            };
+            let phase = classify_job_event_phase(&event.line);
+            let _ = app_for_job.emit(
+                "backup-job",
+                JobEventPayload {
+                    kind,
+                    line: event.line.clone(),
+                    phase,
+                },
+            );
+        })
     })
     .await
     .map_err(|e| AppError::Config(format!("job task: {e}")))?;
 
-    for event in &outcome.events {
-        let kind = match event.kind {
-            job::JobEventKind::Ok => "ok",
-            job::JobEventKind::Fail => "fail",
-            job::JobEventKind::Step => "step",
-        };
-        let _ = app.emit(
-            "backup-job",
-            JobEventPayload {
-                kind,
-                line: event.line.clone(),
-            },
-        );
-    }
     if !outcome.success() {
         warn!("in-app backup job outcome: {:?}", outcome.outcome());
     }
@@ -1763,6 +1788,325 @@ pub async fn backup_run_now(
         outcome: outcome.outcome().as_str().to_string(),
         status_write_failed: outcome.status_write_failed.is_some(),
     })
+}
+
+/// Result of standalone recovery-key verification (`backup_verify_recovery_key`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyRecoveryKeyDto {
+    pub matches: bool,
+    pub message: String,
+}
+
+fn verify_recovery_key_inner(
+    file_path: Option<String>,
+    key_hex: Option<String>,
+    check_code: Option<String>,
+    current_wrapping: &[u8; 32],
+) -> AppResult<VerifyRecoveryKeyDto> {
+    let key_hex = key_hex.map(zeroize::Zeroizing::new);
+    let submitted = zeroize::Zeroizing::new(
+        if let Some(p) = file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            escrow::read_key_from_artifact(std::path::Path::new(p)).map_err(|e| {
+                AppError::InvalidInput(format!("Could not verify recovery file: {e}"))
+            })?
+        } else if let Some(hex) = key_hex
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            escrow::parse_key_hex_flexible(hex, check_code.as_deref())
+                .map_err(|e| AppError::InvalidInput(format!("{e}")))?
+        } else {
+            return Err(AppError::InvalidInput(
+                "Choose a recovery file (.escrow / .txt) or type your 64-character recovery key."
+                    .into(),
+            ));
+        },
+    );
+    let expected_tag = keys::escrow_canary_tag(current_wrapping);
+    let actual_tag = keys::escrow_canary_tag(&submitted);
+    let mut diff = 0u8;
+    for (a, b) in expected_tag.iter().zip(actual_tag.iter()) {
+        diff |= a ^ b;
+    }
+    if diff == 0 {
+        Ok(VerifyRecoveryKeyDto {
+            matches: true,
+            message: "Your recovery key matches this computer's backups.".into(),
+        })
+    } else {
+        Ok(VerifyRecoveryKeyDto {
+            matches: false,
+            message: "That key does not match this computer's backups.".into(),
+        })
+    }
+}
+
+/// Verify a user-supplied recovery file (`.escrow` / `.txt`) or typed 64-hex key
+/// (+ optional check code) against this computer's existing wrapping key in
+/// constant time. Never mints a key; never logs or returns key bytes.
+#[tauri::command]
+pub async fn backup_verify_recovery_key(
+    file_path: Option<String>,
+    key_hex: Option<String>,
+    check_code: Option<String>,
+) -> AppResult<VerifyRecoveryKeyDto> {
+    tokio::task::spawn_blocking(move || {
+        let current = zeroize::Zeroizing::new(require_existing_wrapping_key()?);
+        verify_recovery_key_inner(file_path, key_hex, check_code, &current)
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("verify recovery key task: {e}")))?
+}
+
+/// Result of standalone non-destructive restore drill (`backup_run_restore_drill`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreDrillResultDto {
+    pub passed: bool,
+    pub snapshot_id: String,
+    pub created_at: Option<String>,
+    pub notes_checked: u64,
+    pub audio_files_checked: u64,
+    pub qualification: String,
+    pub failures: Vec<String>,
+}
+
+fn run_restore_drill_inner(
+    data_dir: &std::path::Path,
+    dest: &EffectiveDestination,
+    wrapping: &[u8; 32],
+) -> AppResult<RestoreDrillResultDto> {
+    let staging = crate::commands::recovery::LockedStagingDir::create_in(data_dir, ".drill-")?;
+    let (snapshot_dir, summary) = match dest {
+        EffectiveDestination::Folder { path } => {
+            let store_root = PathBuf::from(path);
+            let preview =
+                medical_backup::restore_flow::inspect_restore_source(&store_root, wrapping)
+                    .map_err(backup_err)?;
+            let newest = preview.snapshots.first().cloned().ok_or_else(|| {
+                AppError::Config("No completed backups found in your backup folder yet.".into())
+            })?;
+            let assembled = medical_backup::store::assemble_from_folder(
+                &store_root,
+                Some(&newest.snapshot_id),
+                staging.path(),
+                wrapping,
+            )
+            .map_err(backup_err)?;
+            (assembled, newest)
+        }
+        EffectiveDestination::LocalOnly => {
+            let backups_dir = data_dir.join("backups");
+            let mut candidates: Vec<(
+                PathBuf,
+                medical_backup::restore_flow::RestoreSnapshotSummary,
+            )> = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&backups_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir()
+                        && let Ok(prev) =
+                            medical_backup::restore_flow::inspect_restore_source(&p, wrapping)
+                        && let Some(first) = prev.snapshots.into_iter().next()
+                    {
+                        candidates.push((p, first));
+                    }
+                }
+            }
+            candidates.sort_by_key(|(_, s)| std::cmp::Reverse(s.created_at));
+            candidates.into_iter().next().ok_or_else(|| {
+                AppError::Config("No local backups exist yet — run a backup first.".into())
+            })?
+        }
+        EffectiveDestination::Agent { .. } => {
+            return Err(AppError::InvalidInput(
+                "Test restore runs locally for USB/folder and local backups; Backup Server \
+                 snapshots are verified independently by your server's verifier."
+                    .into(),
+            ));
+        }
+    };
+
+    let scratch_root = staging.path().join("drill-scratch");
+    std::fs::create_dir_all(&scratch_root)
+        .map_err(|e| AppError::Other(format!("create drill scratch root: {e}")))?;
+    let outcome =
+        medical_backup::drill::run_drill_with_scratch_root(&snapshot_dir, wrapping, &scratch_root);
+    Ok(RestoreDrillResultDto {
+        passed: outcome.passed,
+        snapshot_id: summary.snapshot_id,
+        created_at: Some(summary.created_at.to_rfc3339()),
+        notes_checked: summary.recording_count,
+        audio_files_checked: summary.audio_file_count,
+        qualification: summary.qualification,
+        failures: outcome
+            .failures
+            .into_iter()
+            .map(|f| sanitize_failure(&f))
+            .collect(),
+    })
+}
+
+/// Run a non-destructive test restore of the latest backup into a lock-protected
+/// scratch directory inside `data_dir` (`KeyInstall::Skip`, coexisting safely
+/// with the live `AppOwner` lease).
+#[tauri::command]
+pub async fn backup_run_restore_drill(
+    state: tauri::State<'_, AppState>,
+) -> AppResult<RestoreDrillResultDto> {
+    let mut config = load_config(&state).await?;
+    let dest = merge_destination(&mut config, None, None, None)?;
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let wrapping = zeroize::Zeroizing::new(require_existing_wrapping_key()?);
+        run_restore_drill_inner(&data_dir, &dest, &wrapping)
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("restore drill task: {e}")))?
+}
+
+/// Return the rendered printable recovery sheet text for direct in-app printing.
+/// Loads ONLY an existing wrapping key (never mints one).
+#[tauri::command]
+pub async fn backup_escrow_print_content() -> AppResult<String> {
+    tokio::task::spawn_blocking(|| {
+        let wrapping = zeroize::Zeroizing::new(require_existing_wrapping_key()?);
+        Ok(escrow::render_recovery_sheet(&wrapping))
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("print sheet task: {e}")))?
+}
+
+/// TOCTOU-safe, descriptor-verified local removal of a FerriScribe recovery
+/// artifact (`.txt` sheet or `.escrow` USB file).
+///
+/// Validates the raw path BEFORE any canonicalization so symlinks cannot be
+/// disguised, opens with `O_NOFOLLOW` (Unix), verifies regular-file type,
+/// bounded size, and FerriScribe header/magic through THAT open descriptor,
+/// overwrites with zeros + `sync_all()` through that descriptor, verifies
+/// `(dev, ino)` identity before unlink (Unix), and unlinks.
+pub(crate) fn delete_escrow_artifact_inner(path_str: &str) -> AppResult<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let raw = PathBuf::from(path_str.trim());
+    if !raw.is_absolute() {
+        return Err(AppError::InvalidInput(
+            "Artifact path must be absolute.".into(),
+        ));
+    }
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(AppError::InvalidInput(
+            "Artifact path must not contain '..' traversal.".into(),
+        ));
+    }
+    let parent = raw.parent().ok_or_else(|| {
+        AppError::InvalidInput("Artifact path must have a parent directory.".into())
+    })?;
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| AppError::InvalidInput(format!("Parent directory unavailable: {e}")))?;
+    crate::commands::check_unix_system_dirs(&canon_parent)?;
+    #[cfg(target_os = "windows")]
+    {
+        let parent_str = canon_parent.to_string_lossy();
+        crate::commands::check_windows_system_dirs(&parent_str)?;
+    }
+
+    let pre_meta = std::fs::symlink_metadata(&raw)
+        .map_err(|e| AppError::InvalidInput(format!("Artifact not found: {e}")))?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(AppError::InvalidInput(
+            "Refusing to remove a symbolic link.".into(),
+        ));
+    }
+
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&raw)
+            .map_err(|e| AppError::InvalidInput(format!("Refusing to open artifact: {e}")))?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&raw)
+        .map_err(|e| AppError::InvalidInput(format!("Refusing to open artifact: {e}")))?;
+
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| AppError::Other(format!("inspect artifact descriptor: {e}")))?;
+    if !fd_meta.is_file() {
+        return Err(AppError::InvalidInput(
+            "Refusing to remove non-regular file.".into(),
+        ));
+    }
+    let len = fd_meta.len();
+    if len == 0 || len > MAX_ESCROW_ARTIFACT_BYTES {
+        return Err(AppError::InvalidInput(
+            "File size does not match a FerriScribe recovery artifact.".into(),
+        ));
+    }
+
+    let mut content = zeroize::Zeroizing::new(Vec::with_capacity(len as usize));
+    file.read_to_end(&mut content)
+        .map_err(|e| AppError::Other(format!("read artifact descriptor: {e}")))?;
+
+    let is_usb_escrow = content.len() == 68 && content.starts_with(b"FBK1");
+    let is_recovery_sheet = std::str::from_utf8(&content).is_ok_and(|text| {
+        text.starts_with("FerriScribe Backup Recovery Sheet")
+            && text.contains("-----BEGIN RECOVERY KEY-----")
+            && text.contains("-----END RECOVERY KEY-----")
+    });
+    if !is_usb_escrow && !is_recovery_sheet {
+        return Err(AppError::InvalidInput(
+            "Selected file is not a recognized FerriScribe recovery sheet or .escrow key file."
+                .into(),
+        ));
+    }
+
+    let zeros = vec![0u8; content.len()];
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.write_all(&zeros))
+        .and_then(|()| file.sync_all())
+        .map_err(|e| AppError::Other(format!("overwrite artifact before removal: {e}")))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let post_meta = std::fs::symlink_metadata(&raw)
+            .map_err(|e| AppError::Other(format!("re-check artifact before unlink: {e}")))?;
+        if post_meta.file_type().is_symlink()
+            || post_meta.dev() != fd_meta.dev()
+            || post_meta.ino() != fd_meta.ino()
+        {
+            return Err(AppError::InvalidInput(
+                "Artifact changed on disk during removal — refusing to unlink.".into(),
+            ));
+        }
+    }
+    drop(file);
+    std::fs::remove_file(&raw)
+        .map_err(|e| AppError::Other(format!("remove local recovery artifact: {e}")))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn backup_delete_escrow_artifact(path: String) -> AppResult<()> {
+    tokio::task::spawn_blocking(move || delete_escrow_artifact_inner(&path))
+        .await
+        .map_err(|e| AppError::Other(format!("delete artifact task: {e}")))?
 }
 
 /// Serialized core of [`backup_refresh_tool_copy`]: acquires the shared
@@ -4926,5 +5270,159 @@ mod tests {
             }),
             "refresh must sync the post-mutation destination, never a stale snapshot"
         );
+    }
+
+    #[test]
+    fn verify_recovery_key_matches_and_rejects_wrong_key_for_file_and_typed_hex() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let current = [0x44u8; 32];
+        let other = [0x55u8; 32];
+        let sheet = dir.path().join(escrow::SHEET_FILENAME);
+        let usb = dir.path().join(escrow::USB_FILENAME);
+        escrow::write_recovery_sheet(&sheet, &current).unwrap();
+        escrow::write_usb_file(&usb, &other).unwrap();
+
+        let ok_sheet = verify_recovery_key_inner(
+            Some(sheet.to_string_lossy().into_owned()),
+            None,
+            None,
+            &current,
+        )
+        .unwrap();
+        assert!(ok_sheet.matches);
+
+        let wrong_usb = verify_recovery_key_inner(
+            Some(usb.to_string_lossy().into_owned()),
+            None,
+            None,
+            &current,
+        )
+        .unwrap();
+        assert!(!wrong_usb.matches);
+
+        let canary = hex::encode(keys::escrow_canary_tag(&current));
+        let spaced = format!(
+            "{} {}",
+            &hex::encode(current)[..32],
+            &hex::encode(current)[32..]
+        );
+        let ok_hex =
+            verify_recovery_key_inner(None, Some(spaced), Some(canary[..16].to_string()), &current)
+                .unwrap();
+        assert!(ok_hex.matches);
+    }
+
+    #[test]
+    fn restore_drill_inner_verifies_folder_backup_while_app_owner_lease_is_held() {
+        let data = tempfile::TempDir::new().unwrap();
+        let store = tempfile::TempDir::new().unwrap();
+        let db_key = [0x66u8; 32];
+        let wrapping = [0x67u8; 32];
+        let db_path = data.path().join("medical.db");
+        let rec_dir = data.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let db = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+        let conn = db.conn().unwrap();
+        let rec_id = uuid::Uuid::new_v4();
+        let audio_path = rec_dir.join(format!("{rec_id}.wav.enc"));
+        let wav_key = medical_security::file_crypto::derive_file_key(&db_key);
+        std::fs::write(
+            &audio_path,
+            medical_security::file_crypto::encrypt_bytes_with_key(&wav_key, b"RIFF-drill-audio")
+                .unwrap(),
+        )
+        .unwrap();
+        let mut rec =
+            medical_core::types::recording::Recording::new(format!("{rec_id}.wav.enc"), audio_path);
+        rec.id = rec_id;
+        medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+        drop(conn);
+        drop(db);
+
+        // Hold live AppOwner on data_dir throughout the drill (proving coexistence).
+        let _app_lease = medical_db::ownership::try_acquire_exclusive(
+            data.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .unwrap();
+        let cfg = job::JobConfig {
+            data_dir: data.path().to_path_buf(),
+            db_path,
+            recordings_dir: rec_dir,
+            keystore_path: None,
+            target: Some(job::BackupTarget::Folder {
+                path: store.path().to_path_buf(),
+            }),
+            keep_local: 5,
+            staging_root: None,
+            source_expectation: None,
+            transport_loopback_test: false,
+        };
+        let out = job::run_backup_job(&cfg, db_key, wrapping, &_app_lease);
+        assert_eq!(out.outcome(), job::JobAttemptOutcome::Verified);
+
+        let drill_res = run_restore_drill_inner(
+            data.path(),
+            &EffectiveDestination::Folder {
+                path: store.path().to_string_lossy().into_owned(),
+            },
+            &wrapping,
+        )
+        .expect("standalone restore drill passes while AppOwner lease is held");
+        assert!(drill_res.passed);
+        assert_eq!(drill_res.notes_checked, 1);
+        assert_eq!(drill_res.audio_files_checked, 1);
+        assert!(drill_res.failures.is_empty());
+    }
+
+    #[test]
+    fn delete_escrow_artifact_removes_genuine_txt_and_escrow_and_rejects_symlinks_non_escrow_and_oversized()
+     {
+        let base = dirs::home_dir().unwrap_or_else(|| std::env::current_dir().unwrap());
+        let dir = tempfile::Builder::new()
+            .prefix(".ferriscribe-escrow-del-test-")
+            .tempdir_in(&base)
+            .unwrap();
+        let key = [0x88u8; 32];
+
+        // 1. Genuine .txt recovery sheet is removed cleanly.
+        let sheet = dir.path().join(escrow::SHEET_FILENAME);
+        escrow::write_recovery_sheet(&sheet, &key).unwrap();
+        delete_escrow_artifact_inner(&sheet.to_string_lossy()).expect("delete .txt sheet");
+        assert!(!sheet.exists());
+
+        // 2. Genuine .escrow USB file is removed cleanly.
+        let usb = dir.path().join(escrow::USB_FILENAME);
+        escrow::write_usb_file(&usb, &key).unwrap();
+        delete_escrow_artifact_inner(&usb.to_string_lossy()).expect("delete .escrow");
+        assert!(!usb.exists());
+
+        // 3. Non-escrow text file is refused and untouched.
+        let normal = dir.path().join("notes.txt");
+        std::fs::write(&normal, b"do not delete my notes").unwrap();
+        assert!(delete_escrow_artifact_inner(&normal.to_string_lossy()).is_err());
+        assert_eq!(std::fs::read(&normal).unwrap(), b"do not delete my notes");
+
+        // 4. Oversized file (>64 KiB) is refused and untouched.
+        let huge = dir.path().join("huge.txt");
+        let mut huge_bytes = b"FerriScribe Backup Recovery Sheet\n-----BEGIN RECOVERY KEY-----\n-----END RECOVERY KEY-----\n".to_vec();
+        huge_bytes.resize(70 * 1024, b'A');
+        std::fs::write(&huge, &huge_bytes).unwrap();
+        assert!(delete_escrow_artifact_inner(&huge.to_string_lossy()).is_err());
+        assert!(huge.exists());
+
+        // 5. Symlink pointing to a genuine sheet is refused and target survives.
+        #[cfg(unix)]
+        {
+            let real_sheet = dir.path().join("real-sheet.txt");
+            escrow::write_recovery_sheet(&real_sheet, &key).unwrap();
+            let link = dir.path().join("symlink-sheet.txt");
+            std::os::unix::fs::symlink(&real_sheet, &link).unwrap();
+            assert!(delete_escrow_artifact_inner(&link.to_string_lossy()).is_err());
+            assert!(
+                real_sheet.exists(),
+                "symlink target must never be wiped/unlinked"
+            );
+        }
     }
 }

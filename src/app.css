@@ -431,4 +431,36 @@ pre code {
     background: #ffffff !important;
     color: #000000 !important;
   }
+
+  body.printing-recovery-sheet * {
+    visibility: hidden !important;
+  }
+
+  body.printing-recovery-sheet .recovery-print-sheet,
+  body.printing-recovery-sheet .recovery-print-sheet * {
+    visibility: visible !important;
+  }
+
+  body.printing-recovery-sheet .recovery-print-sheet {
+    position: fixed !important;
+    inset: 0 !important;
+    display: block !important;
+    margin: 0 !important;
+    padding: 24px !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    z-index: 999999 !important;
+    overflow: visible !important;
+  }
+
+  body.printing-recovery-sheet .recovery-print-sheet pre {
+    white-space: pre-wrap !important;
+    word-break: break-word !important;
+    font-family: var(--font-mono) !important;
+    font-size: 11pt !important;
+    line-height: 1.45 !important;
+    color: #000000 !important;
+    background: #ffffff !important;
+    border: none !important;
+  }
 }

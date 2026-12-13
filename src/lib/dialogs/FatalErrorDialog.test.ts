@@ -28,4 +28,10 @@ describe('FatalErrorDialog', () => {
     await fireEvent.click(screen.getByRole('button', { name: /quit/i }));
     expect(mockInvoke).toHaveBeenCalledWith('quit_app_from_recovery');
   });
+
+  it('mounts RestoreWizard in-place when clicking Restore from a FerriScribe backup', async () => {
+    render(FatalErrorDialog, { props: { message: 'corrupt schema' } });
+    await fireEvent.click(screen.getByTestId('fatal-restore-btn'));
+    expect(screen.getByTestId('restore-source-folder')).toBeTruthy();
+  });
 });

@@ -210,6 +210,46 @@ impl Runtime {
     }
 }
 
+/// Admit only explicitly recognized synthetic extra CLI flags after
+/// `--stage19-admission <manifest> <digest>`: `--capture-ocr`,
+/// `--restore-mode`, and `--relaunch-after-pid <pid> [-- <forwarded...>]`.
+pub(crate) fn validate_synthetic_extra_args(rest: &[&str]) -> bool {
+    let mut i = 0;
+    let mut seen_relaunch = false;
+    while i < rest.len() {
+        match rest[i] {
+            "--capture-ocr" | "--restore-mode" => {
+                i += 1;
+            }
+            "--relaunch-after-pid" => {
+                if seen_relaunch {
+                    return false;
+                }
+                let Some(pid_arg) = rest.get(i + 1) else {
+                    return false;
+                };
+                if pid_arg.parse::<u32>().is_err() {
+                    return false;
+                }
+                seen_relaunch = true;
+                i += 2;
+                if rest.get(i).copied() == Some("--") {
+                    i += 1;
+                }
+            }
+            "--stage19-admission" if seen_relaunch => {
+                // Forwarded admission triplet after `--relaunch-after-pid <pid> --`.
+                if rest.get(i + 1).is_none() || rest.get(i + 2).is_none() {
+                    return false;
+                }
+                i += 3;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub fn prepare() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut iter = args.iter();
@@ -218,7 +258,8 @@ pub fn prepare() -> Result<(), String> {
     }
     let path = PathBuf::from(iter.next().ok_or("manifest argument missing")?);
     let digest = iter.next().ok_or("manifest digest missing")?;
-    if iter.any(|a| a != "--capture-ocr") {
+    let rest: Vec<&str> = iter.map(String::as_str).collect();
+    if !validate_synthetic_extra_args(&rest) {
         return Err("unrecognized synthetic argument refused".into());
     }
     let exe = std::env::current_exe()
@@ -347,6 +388,27 @@ mod tests {
         let hash = write(&path, &serde_json::to_vec(&adm).unwrap());
         (root, adm, cfg, path, hash)
     }
+    #[test]
+    fn stage19_extra_args_admit_restore_mode_and_relaunch_trampoline_only() {
+        assert!(validate_synthetic_extra_args(&[]));
+        assert!(validate_synthetic_extra_args(&["--capture-ocr"]));
+        assert!(validate_synthetic_extra_args(&["--restore-mode"]));
+        assert!(validate_synthetic_extra_args(&[
+            "--relaunch-after-pid",
+            "12345",
+            "--",
+            "--stage19-admission",
+            "/tmp/manifest.json",
+            "deadbeef",
+        ]));
+        assert!(!validate_synthetic_extra_args(&["--relaunch-after-pid"]));
+        assert!(!validate_synthetic_extra_args(&[
+            "--relaunch-after-pid",
+            "not-a-pid",
+        ]));
+        assert!(!validate_synthetic_extra_args(&["--unknown-flag"]));
+    }
+
     #[test]
     fn stage19_mock_transition_accounts_preserve_distinct_keys_and_resume() {
         use medical_security::keychain::SecretProvider;
@@ -496,5 +558,30 @@ mod tests {
             .is_err(),
             "transport root injection refused"
         );
+    }
+
+    #[test]
+    fn stage19_extra_args_admits_restore_mode_and_relaunch_trampoline() {
+        assert!(validate_synthetic_extra_args(&[]));
+        assert!(validate_synthetic_extra_args(&["--capture-ocr"]));
+        assert!(validate_synthetic_extra_args(&["--restore-mode"]));
+        assert!(validate_synthetic_extra_args(&[
+            "--relaunch-after-pid",
+            "12345",
+            "--",
+            "--stage19-admission",
+            "/tmp/m.json",
+            "abcd",
+        ]));
+        assert!(!validate_synthetic_extra_args(&["--unknown-flag"]));
+        assert!(!validate_synthetic_extra_args(&[
+            "--relaunch-after-pid",
+            "not-a-pid"
+        ]));
+        assert!(!validate_synthetic_extra_args(&[
+            "--stage19-admission",
+            "/tmp/m.json",
+            "abcd",
+        ]));
     }
 }

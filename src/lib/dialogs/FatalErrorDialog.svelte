@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { formatError } from '../types/errors';
+  import RestoreWizard from '../components/RestoreWizard.svelte';
 
   interface Props {
     message: string;
@@ -10,6 +11,7 @@
   let copied = $state(false);
   let busy = $state(false);
   let actionError = $state<string | null>(null);
+  let showRestoreWizard = $state(false);
 
   async function handleCopy() {
     try {
@@ -47,6 +49,9 @@
   }
 </script>
 
+{#if showRestoreWizard}
+  <RestoreWizard mode="recovery" onBackToDialog={() => (showRestoreWizard = false)} />
+{:else}
 <div class="fatal-overlay">
   <div class="fatal-dialog" role="dialog" aria-modal="true" aria-labelledby="fatal-dialog-title">
     <div class="fatal-icon" aria-hidden="true">⚠️</div>
@@ -76,13 +81,22 @@
     {/if}
 
     <div class="actions">
-      <button class="btn-primary" onclick={() => void handleRestart()} disabled={busy}>
+      <button
+        class="btn-primary"
+        onclick={() => (showRestoreWizard = true)}
+        disabled={busy}
+        data-testid="fatal-restore-btn"
+      >
+        Restore from a FerriScribe backup
+      </button>
+      <button class="btn-secondary" onclick={() => void handleRestart()} disabled={busy}>
         {busy ? 'Restarting…' : 'Restart'}
       </button>
       <button class="btn-secondary" onclick={() => void handleQuit()} disabled={busy}>Quit</button>
     </div>
   </div>
 </div>
+{/if}
 
 <style>
   .fatal-overlay {
@@ -185,12 +199,13 @@
   .actions {
     display: flex;
     gap: 8px;
+    flex-wrap: wrap;
     justify-content: center;
     margin-top: 20px;
   }
 
   .btn-primary {
-    padding: 10px 28px;
+    padding: 10px 22px;
     border-radius: 6px;
     border: none;
     cursor: pointer;
@@ -203,5 +218,20 @@
 
   .btn-primary:hover {
     background-color: var(--accent-solid-hover);
+  }
+
+  .btn-secondary {
+    padding: 10px 18px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 500;
+    background-color: transparent;
+    color: var(--text-primary);
+  }
+
+  .btn-secondary:hover {
+    background-color: var(--bg-hover);
   }
 </style>
