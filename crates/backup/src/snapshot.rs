@@ -1751,7 +1751,14 @@ fn read_membership(
 /// identity before and after (a replaced/raced source is a refusal, not
 /// a silently incoherent copy). Returns (sha256, len). The caller renames
 /// the temp into its content-addressed name.
-fn copy_private_hashchecked(source: &Path, dest_tmp: &Path) -> BackupResult<(String, u64)> {
+///
+/// PHI rule: error messages emit only the truncated recording UUID — never
+/// the source filename or path.
+fn copy_private_hashchecked(
+    source: &Path,
+    dest_tmp: &Path,
+    recording_uuid: &str,
+) -> BackupResult<(String, u64)> {
     use std::io::{Read, Write};
     #[cfg(unix)]
     fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64, u64)> {
@@ -1763,13 +1770,13 @@ fn copy_private_hashchecked(source: &Path, dest_tmp: &Path) -> BackupResult<(Str
         // No inode identity off-unix: length is the available check.
         Some((0, 0, meta.len()))
     }
+    let short_id = &recording_uuid[..8.min(recording_uuid.len())];
     let before = std::fs::metadata(source)
         .ok()
         .and_then(|m| identity(&m))
         .ok_or_else(|| {
             BackupError::Setup(format!(
-                "cannot stat source audio {} for identity validation",
-                source.display()
+                "cannot stat source audio for recording {short_id} for identity validation"
             ))
         })?;
     let mut reader = std::io::BufReader::with_capacity(256 * 1024, fs::File::open(source)?);
@@ -1795,14 +1802,12 @@ fn copy_private_hashchecked(source: &Path, dest_tmp: &Path) -> BackupResult<(Str
         .and_then(|m| identity(&m))
         .ok_or_else(|| {
             BackupError::Setup(format!(
-                "source audio {} disappeared during private copy",
-                source.display()
+                "source audio for recording {short_id} disappeared during private copy"
             ))
         })?;
     if before != after {
         return Err(BackupError::Setup(format!(
-            "source audio {} was replaced during private copy — refusing incoherent capture",
-            source.display()
+            "source audio for recording {short_id} was replaced during private copy — refusing incoherent capture"
         )));
     }
     Ok((hex::encode(hasher.finalize()), total))
@@ -1964,6 +1969,10 @@ fn build_snapshot_v4(
             payload_sha256: None,
             payload_len: None,
         };
+        let has_audio_path = row
+            .audio_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
         let want_capture = match (
             row.obligation.as_deref(),
             row.placement.as_deref(),
@@ -1984,89 +1993,96 @@ fn build_snapshot_v4(
                 entry.disposition = RowDisposition::PendingExcluded.as_wire().into();
                 false
             }
-            // Required here + finalized (or unknown lifecycle with a
-            // present legacy path): must be privately captured.
-            (Some("REQUIRED"), Some("REQUIRED_HERE"), Some("FINALIZED"))
-            | (Some("REQUIRED"), Some("REQUIRED_HERE"), Some("UNKNOWN"))
+            // Required here + finalized: must be captured (even if audio_path
+            // is empty/whitespace, classify MissingRequired rather than Unknown).
+            (Some("REQUIRED"), Some("REQUIRED_HERE"), Some("FINALIZED")) => true,
+            // Unknown lifecycle / legacy rows: capture only when a non-empty
+            // audio path is present.
+            (Some("REQUIRED"), Some("REQUIRED_HERE"), Some("UNKNOWN"))
             | (Some("REQUIRED"), Some("UNKNOWN"), _)
             | (None, _, _)
             | (Some("UNKNOWN"), _, _)
             // Unrecognized/foreign values: no coherent evidence — treat
             // as legacy (capture only if a path is present).
-            | (Some(_), _, _) => row.audio_path.is_some(),
+            | (Some(_), _, _) => has_audio_path,
         };
         if want_capture {
-            let raw = row.audio_path.as_deref().expect("checked above");
-            let path = PathBuf::from(raw);
-            let resolved = if path.is_absolute() {
-                path
+            let raw = row.audio_path.as_deref().map(str::trim).unwrap_or("");
+            let resolved = if raw.is_empty() {
+                None
             } else {
-                opts.recordings_dir.join(path)
+                let path = PathBuf::from(raw);
+                Some(if path.is_absolute() {
+                    path
+                } else {
+                    opts.recordings_dir.join(path)
+                })
             };
-            if !resolved.exists() {
-                // Absent REQUIRED+FINALIZED is missing required audio
-                // (DEVICE cannot qualify); absent legacy stays UNKNOWN.
+            let Some(resolved) = resolved.filter(|p| p.is_file()) else {
+                // Absent, empty/whitespace, or non-regular-file (e.g. dir):
+                // REQUIRED+FINALIZED is missing required audio (DEVICE cannot
+                // qualify); absent legacy stays UNKNOWN.
                 if row.obligation.as_deref() == Some("REQUIRED")
                     && row.lifecycle.as_deref() == Some("FINALIZED")
                 {
                     entry.disposition = RowDisposition::MissingRequired.as_wire().into();
                 }
+                coverage_entries.push(entry);
+                continue;
+            };
+            let canonical_file = std::fs::canonicalize(&resolved).map_err(|e| {
+                BackupError::Setup(format!(
+                    "cannot canonicalize audio binding for recording {}: {e}",
+                    &row.recording_uuid[..8.min(row.recording_uuid.len())]
+                ))
+            })?;
+            let inside = canonical_file.starts_with(&canonical_root);
+            if !inside {
+                // Actionable INCOMPLETE: never silently omitted, never
+                // remapped by basename, and never leaks raw path/filename.
+                return Err(BackupError::Setup(format!(
+                    "recording {} has an audio binding outside the canonical recordings \
+                     root; explicit safe mapping is required before this source can \
+                     qualify — capture refused as INCOMPLETE",
+                    &row.recording_uuid[..8.min(row.recording_uuid.len())]
+                )));
+            }
+            // Private inode copy + identity validation + hash.
+            let tmp = payload_dir.join(format!(".audio-{}", uuid::Uuid::new_v4().simple()));
+            let (hash, len) = copy_private_hashchecked(&canonical_file, &tmp, &row.recording_uuid)?;
+            let dest = payload_dir.join(&hash);
+            if staged_hashes.contains(&hash) {
+                // Shared bytes across rows: one CAS blob, several
+                // logical mappings — dedup is not destructive.
+                let _ = fs::remove_file(&tmp);
             } else {
-                let canonical_file = std::fs::canonicalize(&resolved).map_err(|e| {
-                    BackupError::Setup(format!(
-                        "cannot canonicalize audio binding for recording {}: {e}",
-                        &row.recording_uuid[..8.min(row.recording_uuid.len())]
-                    ))
-                })?;
-                let inside = canonical_file.starts_with(&canonical_root);
-                if !inside {
-                    // Actionable INCOMPLETE: never silently omitted, never
-                    // remapped by basename.
-                    return Err(BackupError::Setup(format!(
-                        "recording {} has an audio binding outside the canonical recordings \
-                         root ({}); explicit safe mapping is required before this source can \
-                         qualify — capture refused as INCOMPLETE",
-                        &row.recording_uuid[..8.min(row.recording_uuid.len())],
-                        canonical_file.display()
-                    )));
-                }
-                // Private inode copy + identity validation + hash.
-                let tmp = payload_dir.join(format!(".audio-{}", uuid::Uuid::new_v4().simple()));
-                let (hash, len) = copy_private_hashchecked(&canonical_file, &tmp)?;
-                let dest = payload_dir.join(&hash);
-                if staged_hashes.contains(&hash) {
-                    // Shared bytes across rows: one CAS blob, several
-                    // logical mappings — dedup is not destructive.
-                    let _ = fs::remove_file(&tmp);
-                } else {
-                    fs::rename(&tmp, &dest)?;
-                    // Full AEAD authentication of THIS staged copy.
-                    authenticate_staged_copy(&dest, &wav_key)?;
-                    staged_hashes.insert(hash.clone());
-                }
-                let rel = canonical_file
-                    .strip_prefix(&canonical_root)
-                    .unwrap_or_else(|_| Path::new(""))
-                    .to_string_lossy()
-                    .into_owned();
-                let restored = format!("recordings/{}.enc", row.recording_uuid);
-                entry.disposition = RowDisposition::Captured.as_wire().into();
-                entry.restored_path = Some(restored.clone());
-                entry.source_rel_path = Some(rel);
-                entry.payload_sha256 = Some(hash.clone());
-                entry.payload_len = Some(len);
-                entries.push(ManifestEntry {
-                    opaque_name: hash.clone(),
-                    relative_path: restored,
-                    sha256: hash,
-                    encrypted: false,
-                });
-                total_bytes += len;
-                if let Some(observer) = &opts.capture_observer {
-                    // Deterministic barrier point: mid full-copy window,
-                    // private copy of this row staged + authenticated.
-                    observer.file_copied(&row.recording_uuid);
-                }
+                fs::rename(&tmp, &dest)?;
+                // Full AEAD authentication of THIS staged copy.
+                authenticate_staged_copy(&dest, &wav_key)?;
+                staged_hashes.insert(hash.clone());
+            }
+            let rel = canonical_file
+                .strip_prefix(&canonical_root)
+                .unwrap_or_else(|_| Path::new(""))
+                .to_string_lossy()
+                .into_owned();
+            let restored = format!("recordings/{}.enc", row.recording_uuid);
+            entry.disposition = RowDisposition::Captured.as_wire().into();
+            entry.restored_path = Some(restored.clone());
+            entry.source_rel_path = Some(rel);
+            entry.payload_sha256 = Some(hash.clone());
+            entry.payload_len = Some(len);
+            entries.push(ManifestEntry {
+                opaque_name: hash.clone(),
+                relative_path: restored,
+                sha256: hash,
+                encrypted: false,
+            });
+            total_bytes += len;
+            if let Some(observer) = &opts.capture_observer {
+                // Deterministic barrier point: mid full-copy window,
+                // private copy of this row staged + authenticated.
+                observer.file_copied(&row.recording_uuid);
             }
         }
         coverage_entries.push(entry);
@@ -2500,9 +2516,7 @@ pub fn restore_snapshot(
         if entry.relative_path == DB_KEY_ENTRY_PATH {
             let blob = fs::read(payload_dir.join(&entry.opaque_name))?;
             let plain = file_crypto::decrypt_bytes_with_key(&aes_key, &blob)?;
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&plain);
-            db_key = Some(key);
+            db_key = Some(parse_recovered_db_key(&plain)?);
             continue;
         }
         let dest = safe_join(dest_data_dir, &entry.relative_path)?;
@@ -2530,6 +2544,8 @@ pub fn restore_snapshot(
                 "v4 restore: DB key not recovered before remapping".into(),
             ));
         };
+        let canonical_dest =
+            fs::canonicalize(dest_data_dir).unwrap_or_else(|_| dest_data_dir.to_path_buf());
         let restored_db = dest_data_dir.join("medical.db");
         let conn = rusqlite::Connection::open(&restored_db)?;
         medical_db::encryption::apply_pragma_key(&conn, &key)?;
@@ -2542,7 +2558,7 @@ pub fn restore_snapshot(
                     "captured coverage entry lacks restored path during remap".into(),
                 ));
             };
-            let new_path = safe_join(dest_data_dir, restored_rel)?;
+            let new_path = safe_join(&canonical_dest, restored_rel)?;
             let updated = conn.execute(
                 "UPDATE recordings SET audio_path = ?1 WHERE id = ?2",
                 rusqlite::params![new_path.to_string_lossy().to_string(), entry.recording_uuid],
@@ -2640,13 +2656,24 @@ pub fn restore_snapshot(
 /// Result of extracting snapshot payloads into a staging directory.
 /// Contains everything needed for staged verification and subsequent
 /// coordinated placement through FamilyTransition.
-#[derive(Debug)]
 pub struct ExtractPayloadsResult {
     pub summary: SnapshotSummary,
     pub manifest: SnapshotManifest,
     pub db_key: Option<[u8; 32]>,
     pub files_restored: u64,
     pub recording_files: u64,
+}
+
+impl std::fmt::Debug for ExtractPayloadsResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtractPayloadsResult")
+            .field("summary", &self.summary)
+            .field("manifest", &"[REDACTED]")
+            .field("db_key", &self.db_key.as_ref().map(|_| "[REDACTED]"))
+            .field("files_restored", &self.files_restored)
+            .field("recording_files", &self.recording_files)
+            .finish()
+    }
 }
 
 /// Extract snapshot payloads into `staging_dir` WITHOUT keychain access
@@ -2677,9 +2704,7 @@ pub fn extract_payloads(
         if entry.relative_path == DB_KEY_ENTRY_PATH {
             let blob = fs::read(payload_dir.join(&entry.opaque_name))?;
             let plain = file_crypto::decrypt_bytes_with_key(&aes_key, &blob)?;
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&plain);
-            db_key = Some(key);
+            db_key = Some(parse_recovered_db_key(&plain)?);
             continue;
         }
         let dest = safe_join(staging_dir, &entry.relative_path)?;
@@ -2702,15 +2727,8 @@ pub fn extract_payloads(
     })
 }
 
-/// Apply audio-binding remap on an ALREADY-PLACED restored DB at
-/// `dest_data_dir`. The FamilyTransition coordinator has already placed
-/// the replacement family; this function reopens the final DB and rewrites
-/// the coverage-derived audio paths (which were relative to the staging
-/// dir) to point at the actual final destination paths.
-///
-/// Must be called AFTER FamilyTransition::park_and_place() and BEFORE
-/// final key commit — the DB is opened with the recovered `db_key` and
-/// its audio paths are relocated to the canonical `dest_data_dir`.
+/// Apply audio-binding remap on a restored DB at `dest_data_dir`, rewriting
+/// coverage-derived audio paths to point at the canonical `dest_data_dir`.
 ///
 /// Returns the number of remapped bindings. This function does NOT
 /// touch the keychain and does NOT final-verify the tree.
@@ -2719,9 +2737,33 @@ pub fn remap_audio_bindings(
     db_key: &[u8; 32],
     manifest: &SnapshotManifest,
 ) -> BackupResult<u64> {
+    let canonical_target =
+        fs::canonicalize(dest_data_dir).unwrap_or_else(|_| dest_data_dir.to_path_buf());
+    remap_audio_bindings_in_db(dest_data_dir, &canonical_target, db_key, manifest)
+}
+
+/// Remap audio bindings inside `db_dir/medical.db` so each captured
+/// recording's `audio_path` points under `target_data_dir` (canonical final
+/// destination). Allows the transition coordinator to remap the STAGED DB
+/// BEFORE `record_replacement_member` / `verify_restored_tree` /
+/// `park_and_place` so placement never mutates the placed DB in place and
+/// rollback digest checks remain intact.
+pub(crate) fn remap_audio_bindings_in_db(
+    db_dir: &Path,
+    target_data_dir: &Path,
+    db_key: &[u8; 32],
+    manifest: &SnapshotManifest,
+) -> BackupResult<u64> {
     let mut remapped_bindings: u64 = 0;
     if let Some(coverage) = manifest.coverage.as_ref() {
-        let restored_db = dest_data_dir.join("medical.db");
+        let has_captured = coverage
+            .entries
+            .iter()
+            .any(|e| e.disposition == RowDisposition::Captured.as_wire());
+        if !has_captured {
+            return Ok(0);
+        }
+        let restored_db = db_dir.join("medical.db");
         let conn = rusqlite::Connection::open(&restored_db)?;
         medical_db::encryption::apply_pragma_key(&conn, db_key)?;
         for entry in &coverage.entries {
@@ -2733,16 +2775,29 @@ pub fn remap_audio_bindings(
                     "captured coverage entry lacks restored path during remap".into(),
                 ));
             };
-            let new_path = safe_join(dest_data_dir, restored_rel)?;
+            let new_path = safe_join(target_data_dir, restored_rel)?;
             let updated = conn.execute(
                 "UPDATE recordings SET audio_path = ?1 WHERE id = ?2",
                 rusqlite::params![new_path.to_string_lossy().to_string(), entry.recording_uuid],
             )?;
             remapped_bindings += updated as u64;
         }
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         drop(conn);
     }
     Ok(remapped_bindings)
+}
+
+fn parse_recovered_db_key(plain: &[u8]) -> BackupResult<[u8; 32]> {
+    if plain.len() != 32 {
+        return Err(BackupError::Format(format!(
+            "wrapped DB key has invalid length ({} bytes, expected 32)",
+            plain.len()
+        )));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(plain);
+    Ok(key)
 }
 
 /// Decrypt + parse the manifest (shared by verify/restore).
@@ -2768,9 +2823,7 @@ pub fn recover_db_key(dir: &Path, wrapping_key: &[u8; 32]) -> BackupResult<[u8; 
     let blob = fs::read(dir.join(PAYLOAD_DIR).join(&entry.opaque_name))?;
     let aes_key = keys::snapshot_aes_key(wrapping_key);
     let plain = file_crypto::decrypt_bytes_with_key(&aes_key, &blob)?;
-    let mut db_key = [0u8; 32];
-    db_key.copy_from_slice(&plain);
-    Ok(db_key)
+    parse_recovered_db_key(&plain)
 }
 
 /// HMAC (FBTAG1) over the legacy receipt's canonical fields plus every
@@ -2960,13 +3013,30 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> BackupResult<T> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-/// Join `dest` with a manifest-relative path, rejecting traversal — a
+/// Join `dest` with a manifest-relative path, rejecting traversal, root/drive
+/// prefixes, backslashes, interior `.` / empty segments, and empty paths — a
 /// tampered manifest must never be able to write outside the destination.
-fn safe_join(dest: &Path, relative: &str) -> BackupResult<PathBuf> {
+///
+/// PHI rule: never echo `relative` verbatim in errors — emit only an opaque
+/// hash prefix.
+pub(crate) fn safe_join(dest: &Path, relative: &str) -> BackupResult<PathBuf> {
+    let bytes = relative.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     let rel = Path::new(relative);
-    if rel.is_absolute() || rel.components().any(|c| c.as_os_str() == "..") {
+    if relative.is_empty()
+        || has_drive_prefix
+        || relative.contains('\\')
+        || rel.is_absolute()
+        || relative
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        let tag = &sha256_hex(relative.as_bytes())[..8];
         return Err(BackupError::Format(format!(
-            "manifest path escapes destination: {relative}"
+            "manifest path escapes destination (path hash {tag})"
         )));
     }
     Ok(dest.join(rel))
@@ -4753,13 +4823,15 @@ mod stage03_tests {
             .prepare("SELECT id, audio_path FROM recordings WHERE audio_path IS NOT NULL")
             .unwrap();
         let mut rows = stmt.query([]).unwrap();
+        let canonical_restore_dest =
+            fs::canonicalize(restore_dest.path()).expect("canonical restore dest");
         while let Some(row) = rows.next().unwrap() {
             let id: String = row.get(0).unwrap();
             let path: String = row.get(1).unwrap();
             let p = PathBuf::from(&path);
             if captured_ids.contains(&id) {
                 assert!(
-                    p.starts_with(restore_dest.path()),
+                    p.starts_with(&canonical_restore_dest),
                     "remapped inside the fresh tree: {path}"
                 );
                 assert!(p.is_file(), "remapped path exists: {path}");
@@ -4778,7 +4850,7 @@ mod stage03_tests {
                 // Restore never rewrites or drops them silently; the
                 // captured set is what restores.
                 assert!(
-                    !p.starts_with(restore_dest.path()),
+                    !p.starts_with(&canonical_restore_dest) && !p.starts_with(restore_dest.path()),
                     "non-captured binding must not be remapped: {path}"
                 );
                 kept_original += 1;
@@ -6365,4 +6437,223 @@ mod stage03_tests {
 
     /// R8 helper: pre-snapshot identity per recording id.
     type PreSnapshotIdentity = std::collections::HashMap<String, (String, Vec<(String, i64)>)>;
+
+    #[test]
+    fn p1_14_phi_filenames_never_leak_into_errors_and_safe_join_rejects_prefixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phi_name = "Patient_Jane_Doe_DOB_1985.enc";
+        let missing = tmp.path().join(phi_name);
+        let dest_tmp = tmp.path().join("out.tmp");
+        let uuid = "12345678-1111-2222-3333-444444444444";
+        let err = copy_private_hashchecked(&missing, &dest_tmp, uuid).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("Jane_Doe") && !msg.contains("1985"),
+            "PHI filename must never leak into copy_private_hashchecked error: {msg}"
+        );
+        assert!(
+            msg.contains("12345678"),
+            "error should still carry truncated recording UUID: {msg}"
+        );
+
+        // safe_join rejects traversal, absolute, backslash, Windows drive prefix, empty, dot
+        // and never echoes the raw relative path (potential PHI filename).
+        for bad in [
+            format!("../{phi_name}"),
+            format!("/tmp/{phi_name}"),
+            format!("C:{phi_name}"),
+            format!("C:/{phi_name}"),
+            format!("recordings\\{phi_name}"),
+            "".to_string(),
+            ".".to_string(),
+        ] {
+            let err = safe_join(tmp.path(), &bad).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("Jane_Doe"),
+                "PHI filename must never leak into safe_join error: {msg}"
+            );
+        }
+
+        // build_snapshot_v4 with outside-root PHI filename must not leak the filename.
+        let src = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let db_key = [0x31u8; 32];
+        let wrapping = [0x42u8; 32];
+        let db_path = src.path().join("medical.db");
+        let recordings = src.path().join("recordings");
+        fs::create_dir_all(&recordings).unwrap();
+        let wav_key = file_crypto::derive_file_key(&db_key);
+        let outside_file = outside.path().join(phi_name);
+        fs::write(
+            &outside_file,
+            file_crypto::encrypt_bytes_with_key(&wav_key, b"RIFF phi").unwrap(),
+        )
+        .unwrap();
+        {
+            let db = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = db.conn().unwrap();
+            let rec = medical_core::types::recording::Recording::new(
+                phi_name.to_string(),
+                outside_file.clone(),
+            );
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+        }
+        let dest = tempfile::tempdir().unwrap();
+        let lease = medical_db::ownership::try_acquire_shared(src.path()).unwrap();
+        let err = build_snapshot(
+            &BuildOptions {
+                db_path,
+                recordings_dir: recordings,
+                keystore_path: None,
+                dest_dir: dest.path().to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: StagingMode::PrivateCopy,
+                scope: crate::coverage::BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("Jane_Doe") && !msg.contains("1985"),
+            "outside-root capture error must never leak raw recording filename: {msg}"
+        );
+    }
+
+    #[test]
+    fn p1_15_extract_payloads_result_debug_redacts_secrets_and_manifest() {
+        let result = ExtractPayloadsResult {
+            summary: SnapshotSummary {
+                receipt: SnapshotReceipt {
+                    version: 4,
+                    snapshot_id: "snap-debug-test".into(),
+                    created_at: Utc::now(),
+                    file_count: 1,
+                    total_bytes: 10,
+                    recording_count: 0,
+                    hmac_tag: "00".repeat(32),
+                    coverage_summary: None,
+                },
+                files_checked: 1,
+                total_bytes: 10,
+            },
+            manifest: SnapshotManifest {
+                snapshot_id: "snap-debug-test".into(),
+                created_at: Utc::now(),
+                entries: vec![ManifestEntry {
+                    opaque_name: "aa".repeat(32),
+                    relative_path: "recordings/Patient_Secret_Name.enc".into(),
+                    sha256: "aa".repeat(32),
+                    encrypted: false,
+                }],
+                coverage: None,
+            },
+            db_key: Some([0xCDu8; 32]),
+            files_restored: 1,
+            recording_files: 0,
+        };
+        let rendered = format!("{result:?}");
+        assert!(
+            rendered.contains("[REDACTED]"),
+            "Debug must redact sensitive fields: {rendered}"
+        );
+        assert!(
+            !rendered.contains("205, 205"),
+            "Debug must never print raw db_key bytes: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Patient_Secret_Name"),
+            "Debug must not expose manifest entry paths: {rendered}"
+        );
+    }
+
+    #[test]
+    fn p2_parse_recovered_db_key_validates_length_and_empty_audio_path_avoids_eisdir() {
+        // Malformed db-key.bin length returns Format error instead of panicking.
+        assert!(matches!(
+            parse_recovered_db_key(&[0u8; 16]),
+            Err(BackupError::Format(_))
+        ));
+        assert!(matches!(
+            parse_recovered_db_key(&[0u8; 64]),
+            Err(BackupError::Format(_))
+        ));
+        assert_eq!(parse_recovered_db_key(&[0x5Au8; 32]).unwrap(), [0x5Au8; 32]);
+
+        // Empty or whitespace audio_path on a recording must not hit EISDIR.
+        let src = tempfile::tempdir().unwrap();
+        let db_key = [0x41u8; 32];
+        let wrapping = [0x52u8; 32];
+        let db_path = src.path().join("medical.db");
+        let recordings = src.path().join("recordings");
+        fs::create_dir_all(&recordings).unwrap();
+        {
+            let db = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = db.conn().unwrap();
+            let rec1 =
+                medical_core::types::recording::Recording::new("blank.enc", PathBuf::from("   "));
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec1).unwrap();
+            let wav_key = file_crypto::derive_file_key(&db_key);
+            let fake_blob =
+                file_crypto::encrypt_bytes_with_key(&wav_key, b"RIFF placeholder").unwrap();
+            let res = AudioArtifactsRepo::reserve(
+                &conn,
+                &rec1.id,
+                Obl::Required,
+                Pl::RequiredHere,
+                Ev::LocalCapture,
+                None,
+            )
+            .unwrap();
+            let binding_gen = AudioArtifactsRepo::publish_binding(
+                &conn,
+                &rec1.id,
+                &recordings.join("blank.enc"),
+                Some(fake_blob.len() as u64),
+                &res.generation,
+                Ev::LocalCapture,
+                None,
+            )
+            .unwrap();
+            AudioArtifactsRepo::finalize(
+                &conn,
+                &rec1.id,
+                &binding_gen,
+                &VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&fake_blob),
+                Ev::LocalCapture,
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE recordings SET audio_path = '   ' WHERE id = ?1",
+                rusqlite::params![rec1.id.to_string()],
+            )
+            .unwrap();
+        }
+        let dest = tempfile::tempdir().unwrap();
+        let lease = medical_db::ownership::try_acquire_shared(src.path()).unwrap();
+        let receipt = build_snapshot(
+            &BuildOptions {
+                db_path,
+                recordings_dir: recordings,
+                keystore_path: None,
+                dest_dir: dest.path().to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: StagingMode::PrivateCopy,
+                scope: crate::coverage::BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .expect("whitespace audio_path must classify MissingRequired instead of hitting EISDIR");
+        let summary = receipt.coverage_summary.expect("v4 coverage summary");
+        assert_eq!(summary.missing_required, 1);
+    }
 }

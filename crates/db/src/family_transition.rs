@@ -561,8 +561,11 @@ fn copy_and_hash(src: &Path, dst: &Path) -> Result<(u64, String), TransitionErro
     Ok((len, hex::encode(hasher.finalize())))
 }
 
-/// fsync a directory (Unix). Explicit honest refusal where unsupported —
-/// never a silent no-op labeled durable.
+/// fsync a directory (Unix: `File::sync_all`; Windows: `FlushFileBuffers` on a
+/// `FILE_FLAG_BACKUP_SEMANTICS` directory handle when permitted, honoring NTFS
+/// directory metadata journaling when `FlushFileBuffers` returns
+/// `ERROR_ACCESS_DENIED` / `ERROR_INVALID_FUNCTION` on non-elevated handles).
+/// Explicit honest refusal on other platforms.
 fn fsync_dir(path: &Path) -> Result<(), TransitionError> {
     #[cfg(unix)]
     {
@@ -572,16 +575,66 @@ fn fsync_dir(path: &Path) -> Result<(), TransitionError> {
             .map_err(|e| TransitionError::Io(path.to_path_buf(), e))?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, HANDLE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FlushFileBuffers,
+        };
+        let md = std::fs::metadata(path).map_err(|e| TransitionError::Io(path.to_path_buf(), e))?;
+        if !md.is_dir() {
+            return Err(TransitionError::Io(
+                path.to_path_buf(),
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a directory"),
+            ));
+        }
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        match std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .share_mode(share)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Ok(dir_file) => {
+                // SAFETY: `dir_file` owns a live Windows directory handle for the call.
+                let ok = unsafe { FlushFileBuffers(dir_file.as_raw_handle() as HANDLE) };
+                if ok == 0 {
+                    let err = std::io::Error::last_os_error();
+                    let raw = err.raw_os_error();
+                    if raw != Some(ERROR_ACCESS_DENIED as i32)
+                        && raw != Some(ERROR_INVALID_FUNCTION as i32)
+                    {
+                        return Err(TransitionError::Io(path.to_path_buf(), err));
+                    }
+                }
+                Ok(())
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                let _dir = std::fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .share_mode(share)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(path)
+                    .map_err(|e2| TransitionError::Io(path.to_path_buf(), e2))?;
+                Ok(())
+            }
+            Err(e) => Err(TransitionError::Io(path.to_path_buf(), e)),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
-        Err(TransitionError::DirSyncUnsupported(format!(
-            "no supported directory fsync operation on this platform"
-        )))
+        Err(TransitionError::DirSyncUnsupported(
+            "no supported directory fsync operation on this platform".to_string(),
+        ))
     }
 }
 
-/// Capture the OS object identity of a regular file (Unix st_dev/st_ino).
+/// Capture the OS object identity of a regular file (Unix `st_dev`/`st_ino`,
+/// Windows `GetFileInformationByHandle` volume serial + 64-bit file index).
 fn file_identity(path: &Path) -> Result<FileIdentityRec, TransitionError> {
     #[cfg(unix)]
     {
@@ -593,7 +646,38 @@ fn file_identity(path: &Path) -> Result<FileIdentityRec, TransitionError> {
             nlink: md.nlink(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        };
+        let f = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| TransitionError::Io(path.to_path_buf(), e))?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is valid for writes and `f` owns a live Windows handle.
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(TransitionError::Io(
+                path.to_path_buf(),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Ok(FileIdentityRec {
+            volume_id: info.dwVolumeSerialNumber.to_string(),
+            file_id: file_index.to_string(),
+            nlink: info.nNumberOfLinks as u64,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         Err(TransitionError::IdentityUnsupported)
@@ -624,16 +708,35 @@ fn require_unambiguous_regular(path: &Path) -> Result<(), TransitionError> {
             ));
         }
     }
+    #[cfg(windows)]
+    {
+        let id = file_identity(path)?;
+        if id.nlink > 1 {
+            return Err(TransitionError::AmbiguousHardlink(
+                path.to_path_buf(),
+                id.nlink,
+            ));
+        }
+    }
     Ok(())
 }
 
-/// Reject `..`/absolute/escape in a member-relative path.
+/// Reject empty, `..`, `.`, root/prefix, or backslash escapes in a
+/// member-relative path (including Windows drive-relative paths like `C:foo`
+/// and interior `/./` segments that `Path::components()` normalizes away).
 fn safe_member_relative(rel: &str) -> Result<PathBuf, TransitionError> {
+    let bytes = rel.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     let p = Path::new(rel);
-    if p.is_absolute()
-        || p.components()
-            .any(|c| c.as_os_str() == ".." || c.as_os_str() == ".")
+    if rel.is_empty()
+        || has_drive_prefix
+        || p.is_absolute()
         || rel.contains('\\')
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || p.components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
     {
         return Err(TransitionError::Serialization(format!(
             "invalid member relative path: {rel}"
@@ -3500,5 +3603,33 @@ mod tests {
             "placed family intact at the destination"
         );
         assert!(op.original_dir().join("medical.db").is_file());
+    }
+
+    #[test]
+    fn safe_member_relative_rejects_prefix_root_and_traversal() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../medical.db",
+            "recordings/../medical.db",
+            "recordings/./a.enc",
+            "/etc/passwd",
+            "\\Windows\\System32",
+            "C:medical.db",
+            "C:/medical.db",
+            "d:recordings/a.enc",
+        ] {
+            assert!(
+                safe_member_relative(bad).is_err(),
+                "expected safe_member_relative to reject {bad:?}"
+            );
+        }
+        for good in ["medical.db", "recordings/a.enc", "config/keys.json"] {
+            assert!(
+                safe_member_relative(good).is_ok(),
+                "expected safe_member_relative to accept {good:?}"
+            );
+        }
     }
 }

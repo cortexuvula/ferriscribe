@@ -9,11 +9,12 @@
 //! is exactly ONE coordinator flow for every restore path (snapshot dir
 //! and folder store alike).
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 
 use crate::snapshot;
 use medical_db::family_transition::{
-    FamilyTransition, KeyCommitPolicy, MemberRole, TransitionKind, TransitionSecretStore,
+    FamilyTransition, KeyCommitPolicy, MemberRole, Stage, TransitionKind, TransitionSecretStore,
 };
 use medical_db::ownership::{LeaseMode, try_acquire_exclusive};
 
@@ -35,19 +36,66 @@ impl TransitionSecretStore for KeychainTransitionStore {
     }
 }
 
+/// Canonicalize `path`, or — when `path` does not yet exist (e.g. a clean
+/// machine before first app launch) — canonicalize its deepest existing
+/// ancestor and append the remaining normal path components.
+fn canonicalize_or_ancestor(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot resolve current directory: {e}"))?
+            .join(path)
+    };
+    let mut cur = abs;
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&cur) {
+            Ok(mut canon) => {
+                for comp in missing.into_iter().rev() {
+                    canon.push(comp);
+                }
+                return Ok(canon);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match cur.components().next_back() {
+                    Some(Component::Normal(name)) => {
+                        missing.push(name.to_os_string());
+                        cur.pop();
+                    }
+                    Some(Component::CurDir) => {
+                        cur.pop();
+                    }
+                    _ => {
+                        return Err(format!("cannot canonicalize {}: {e}", path.display()));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!("cannot canonicalize {}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+fn live_dir_matches(dest: &Path, expected_live: &Path) -> Result<bool, String> {
+    let expected_canon = canonicalize_or_ancestor(expected_live)
+        .map_err(|e| format!("cannot canonicalize default data dir: {e}"))?;
+    let dest_canon =
+        canonicalize_or_ancestor(dest).map_err(|e| format!("cannot canonicalize dest: {e}"))?;
+    Ok(dest_canon == expected_canon)
+}
+
 /// Check whether `dest` is the canonical live data directory.
 /// Production: resolves the default data dir.
 /// Tests: inject an alternative closure via the `resolver` parameter.
 ///
 /// D5: live key installation is accepted ONLY when the canonical
-/// destination is positively the actual live directory.
+/// destination is positively the actual live directory. Supports clean
+/// machines where neither `default_data_dir()` nor `dest` exists yet by
+/// canonicalizing the deepest existing ancestor.
 pub fn default_live_dir_check(dest: &Path) -> Result<bool, String> {
-    let canonical = default_data_dir();
-    let canonicalized = std::fs::canonicalize(&canonical)
-        .map_err(|e| format!("cannot canonicalize default data dir: {e}"))?;
-    let dest_canon =
-        std::fs::canonicalize(dest).map_err(|e| format!("cannot canonicalize dest: {e}"))?;
-    Ok(dest_canon == canonicalized)
+    live_dir_matches(dest, &default_data_dir())
 }
 
 fn default_data_dir() -> PathBuf {
@@ -149,12 +197,11 @@ pub async fn restore_with_transition_hooked(
         let is_live = resolver(dest)
             .map_err(|e| crate::BackupError::Setup(format!("live directory check failed: {e}")))?;
         if !is_live {
-            return Err(crate::BackupError::Setup(
+            return Err(crate::BackupError::Setup(format!(
                 "--install-live-key requires a canonical live data directory dest;\n\
                  the dest {dest:?} is not the live directory.\n\
                  Use a backup-key escrow for a non-live destination."
-                    .into(),
-            ));
+            )));
         }
     }
 
@@ -163,6 +210,12 @@ pub async fn restore_with_transition_hooked(
     let _lease = try_acquire_exclusive(dest, LeaseMode::ExclusiveMaintenance).map_err(|e| {
         let path = dest.display();
         crate::BackupError::Setup(format!("cannot acquire maintenance lease on {path}: {e}"))
+    })?;
+    let canonical_dest = std::fs::canonicalize(dest).map_err(|e| {
+        crate::BackupError::Setup(format!(
+            "cannot canonicalize destination {}: {e}",
+            dest.display()
+        ))
     })?;
 
     // D5: --replace-destination is the ONLY permission to restore into a
@@ -189,29 +242,29 @@ pub async fn restore_with_transition_hooked(
         }
     }
 
+    // 3b. Capture `primary_at_admission` BEFORE any extraction/placement so
+    //     `commit_keys` verifies admission-to-commit generation integrity.
+    //     KeyInstall::Skip performs ZERO secret-store accesses.
+    let primary_account = medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT;
+    let primary_at_admission = if key_mode != snapshot::KeyInstall::Skip {
+        let store = KeychainTransitionStore;
+        Some(
+            store
+                .secret_get(primary_account)
+                .map_err(|e| crate::BackupError::Setup(format!("keychain read: {e}")))?,
+        )
+    } else {
+        None
+    };
+
     // 4. Create the FamilyTransition operation.
     let mut transition =
         FamilyTransition::begin(dest, TransitionKind::SnapshotRestore).map_err(|e| {
             crate::BackupError::Setup(format!("cannot begin snapshot restore transition: {e}"))
         })?;
 
-    // 5. Bind destination members (record what exists) and preserve.
-    {
-        // Members that may exist in a data directory.
-        let members: [(&str, MemberRole); 3] = [
-            ("medical.db", MemberRole::Main),
-            ("medical.db-wal", MemberRole::Wal),
-            ("medical.db-shm", MemberRole::Shm),
-        ];
-        transition
-            .bind_destination(&members)
-            .map_err(|e| crate::BackupError::Setup(format!("bind destination: {e}")))?;
-        transition
-            .preserve_original()
-            .map_err(|e| crate::BackupError::Setup(format!("preserve originals: {e}")))?;
-    }
-
-    // 6. Extract payloads into the operation's staging area.
+    // 5. Extract payloads into the operation's staging area BEFORE binding
+    //    destination members so we know every manifest target path too.
     let staging = transition.replacement_dir();
     let extraction =
         snapshot::extract_payloads(snapshot_dir, wrapping_key, &staging).map_err(|e| {
@@ -220,8 +273,76 @@ pub async fn restore_with_transition_hooked(
             e
         })?;
 
+    // 5b. Pre-check key install requirements & KeyCommitPolicy BEFORE any
+    //     destructive parking/placement so a differing live key under
+    //     `if-absent-or-equal` refuses without touching `dest`.
+    let db_key = extraction.db_key;
+    if key_mode != snapshot::KeyInstall::Skip {
+        let Some(recovered_key) = db_key else {
+            let msg = "key install requested but no DB key recovered from snapshot";
+            transition.mark_needs_reconciliation(msg);
+            return Err(crate::BackupError::Verification(msg.into()));
+        };
+        if key_mode == snapshot::KeyInstall::IfAbsentOrEqual
+            && let Some(Some(existing_key)) = primary_at_admission
+            && existing_key != recovered_key
+        {
+            let msg = "primary account holds a differing key; explicit overwrite not granted";
+            transition.mark_needs_reconciliation(msg);
+            return Err(crate::BackupError::Setup(msg.into()));
+        }
+    }
+
+    // 6. Bind destination members (record what exists) and preserve originals.
+    //    Under `--replace-destination`, also bind every existing file under
+    //    `recordings/` and `config/` plus any other colliding manifest target
+    //    so `park_and_place` parks them cleanly before placing replacements.
+    {
+        let mut to_bind: Vec<(String, MemberRole)> = vec![
+            ("medical.db".into(), MemberRole::Main),
+            ("medical.db-wal".into(), MemberRole::Wal),
+            ("medical.db-shm".into(), MemberRole::Shm),
+        ];
+        let mut seen: HashSet<String> = to_bind.iter().map(|(p, _)| p.clone()).collect();
+        if replace_dest {
+            for (subdir, role) in [
+                ("recordings", MemberRole::Audio),
+                ("config", MemberRole::Other),
+            ] {
+                collect_existing_subdir_members(dest, subdir, role, &mut seen, &mut to_bind)?;
+            }
+            for entry in &extraction.manifest.entries {
+                if entry.relative_path == snapshot::DB_KEY_ENTRY_PATH
+                    || seen.contains(&entry.relative_path)
+                {
+                    continue;
+                }
+                let candidate = snapshot::safe_join(dest, &entry.relative_path)?;
+                if std::fs::symlink_metadata(&candidate).is_ok() {
+                    let role = if entry.relative_path == "medical.db" {
+                        MemberRole::Main
+                    } else if entry.relative_path.starts_with("recordings/") {
+                        MemberRole::Audio
+                    } else {
+                        MemberRole::Other
+                    };
+                    seen.insert(entry.relative_path.clone());
+                    to_bind.push((entry.relative_path.clone(), role));
+                }
+            }
+        }
+        let member_refs: Vec<(&str, MemberRole)> =
+            to_bind.iter().map(|(p, r)| (p.as_str(), *r)).collect();
+        transition
+            .bind_destination(&member_refs)
+            .map_err(|e| crate::BackupError::Setup(format!("bind destination: {e}")))?;
+        transition
+            .preserve_original()
+            .map_err(|e| crate::BackupError::Setup(format!("preserve originals: {e}")))?;
+    }
+
     // 6b. Q8/Q11 deterministic fault point: corrupt the staged DB after
-    //     extraction, before staged verification. No-op in production.
+    //     extraction, before remap and staged verification. No-op in production.
     if hooks.corrupt_staged_db {
         let staged_db = staging.join("medical.db");
         let mut bytes = std::fs::read(&staged_db)
@@ -232,11 +353,25 @@ pub async fn restore_with_transition_hooked(
             .map_err(|e| crate::BackupError::Setup(format!("fault hook write staged db: {e}")))?;
     }
 
-    // 7. Verify the staged tree BEFORE marking verified (D3/D6/Q4):
-    //    validate DB key, schema, integrity, FKs, payloads, audio.
-    //    This must pass BEFORE park_and_place. Redundant with the
-    //    final_verify step but catches wrong key / corrupt data early.
-    let restored_key = extraction.db_key.unwrap_or([0u8; 32]);
+    // 7. Remap audio bindings on the STAGED DB against canonical `dest`
+    //    BEFORE staged verification, `record_replacement_member`, and
+    //    `park_and_place`. That way the placed DB is never mutated in place
+    //    and `rollback()` digest checks stay valid.
+    let remapped = if let Some(key) = db_key {
+        snapshot::remap_audio_bindings_in_db(&staging, &canonical_dest, &key, &extraction.manifest)
+            .map_err(|e| {
+                let msg = format!("staged audio remap failed: {e}");
+                transition.mark_needs_reconciliation(&msg);
+                crate::BackupError::Verification(msg)
+            })?
+    } else {
+        0u64
+    };
+
+    // 7b. Verify the staged tree BEFORE marking verified (D3/D6/Q4):
+    //     validate DB key, schema, integrity, FKs, payloads, audio on the
+    //     exact remapped DB that will be placed.
+    let restored_key = db_key.unwrap_or([0u8; 32]);
     let staged_verification = snapshot::verify_restored_tree(
         &staging,
         wrapping_key,
@@ -253,10 +388,8 @@ pub async fn restore_with_transition_hooked(
         ));
     }
 
-    // 8. Record replacement members from the staged data. The staged
-    //    directory has the same layout as the actual dest (medical.db,
-    //    recordings/, config/), so we can map back from the manifest.
-    let db_key = extraction.db_key;
+    // 8. Record replacement members from the staged data (after remap so
+    //    `medical.db`'s recorded digest matches the exact placed bytes).
     for entry in &extraction.manifest.entries {
         if entry.relative_path == snapshot::DB_KEY_ENTRY_PATH {
             continue; // extracted inline above, never a filesystem member
@@ -277,57 +410,60 @@ pub async fn restore_with_transition_hooked(
         .map_err(|e| crate::BackupError::Setup(format!("mark verified: {e}")))?;
 
     // 9. Park originals, place replacements (late-writer check,
-    //    unknown-member check inside).
-    transition.park_and_place().map_err(|e| {
+    //    unknown-member check inside). If placement fails after parking
+    //    began, roll back so the original destination is restored.
+    if let Err(e) = transition.park_and_place() {
         let msg = format!("park and place failed: {e}");
+        if matches!(
+            transition.stage(),
+            Stage::OriginalParked
+                | Stage::ReplacementPlaced
+                | Stage::KeyCommitted
+                | Stage::NeedsReconciliation
+        ) {
+            return match transition.rollback(Some(&msg)) {
+                Ok(_) => Err(crate::BackupError::Setup(format!(
+                    "{e}; original destination restored via rollback"
+                ))),
+                Err(rb) => Err(crate::BackupError::Setup(format!(
+                    "{e}; rollback failed ({rb}) — retained for reconciliation"
+                ))),
+            };
+        }
         transition.mark_needs_reconciliation(&msg);
-        crate::BackupError::Setup(format!("{}", e))
-    })?;
+        return Err(crate::BackupError::Setup(format!("{e}")));
+    }
 
-    // 10. Remap audio bindings on the final dest (the placement is done,
-    //     the DB is at its final location now).
-    let remapped = if let Some(key) = db_key {
-        snapshot::remap_audio_bindings(dest, &key, &extraction.manifest)?
-    } else {
-        0u64
-    };
-
-    // 11. Commit the recovered key into the OS keychain through the
-    //     coordinator (D6 protected account lifecycle). The key was
-    //     already verified in step 7. Skip NEVER touches any account.
+    // 10. Commit the recovered key into the OS keychain through the
+    //     coordinator (D6 protected account lifecycle). `primary_at_admission`
+    //     was captured in step 3b so any concurrent keychain mutation between
+    //     admission and commit is rejected and triggers rollback. Skip NEVER
+    //     touches any account.
     if key_mode != snapshot::KeyInstall::Skip {
-        let Some(key) = db_key else {
-            return Err(crate::BackupError::Verification(
-                "key install requested but no DB key recovered from snapshot".into(),
-            ));
-        };
+        let key = db_key.expect("checked before placement");
+        let admitted = primary_at_admission.expect("captured at admission");
         let store = KeychainTransitionStore;
-        let primary_account = medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT;
-        let primary_now = store
-            .secret_get(primary_account)
-            .map_err(|e| crate::BackupError::Setup(format!("keychain read: {e}")))?;
         let policy = match key_mode {
             snapshot::KeyInstall::Skip => KeyCommitPolicy::InstallIfAbsentOrEqual,
             snapshot::KeyInstall::IfAbsentOrEqual => KeyCommitPolicy::InstallIfAbsentOrEqual,
             snapshot::KeyInstall::Overwrite => KeyCommitPolicy::InstallOverwrite,
         };
-        transition
-            .commit_keys(
-                &store,
-                primary_account,
-                primary_now,
-                primary_now,
-                key,
-                policy,
-            )
-            .map_err(|e| {
-                let msg = format!("key commit failed: {e}");
-                transition.mark_needs_reconciliation(&msg);
-                crate::BackupError::Setup(format!("{}", e))
-            })?;
+        if let Err(e) =
+            transition.commit_keys(&store, primary_account, admitted, admitted, key, policy)
+        {
+            let msg = format!("key commit failed: {e}");
+            return match transition.rollback(Some(&msg)) {
+                Ok(_) => Err(crate::BackupError::Setup(format!(
+                    "{e}; original destination restored via rollback"
+                ))),
+                Err(rb) => Err(crate::BackupError::Setup(format!(
+                    "{e}; rollback failed ({rb}) — retained for reconciliation"
+                ))),
+            };
+        }
     }
 
-    // 12. Final verify on the placed family.
+    // 11. Final verify on the placed family. Roll back on post-placement failure.
     let final_verification = snapshot::verify_restored_tree(
         dest,
         wrapping_key,
@@ -336,16 +472,16 @@ pub async fn restore_with_transition_hooked(
         &extraction.summary,
     );
     if !final_verification.passed {
-        transition
-            .final_verify(&|_| Err(final_verification.failures.join("; ")))
-            .ok();
-        return Err(crate::BackupError::Verification(
-            final_verification.failures.join("; "),
-        ));
+        let failure_msg = final_verification.failures.join("; ");
+        let _ = transition.final_verify(&|_| Err(failure_msg.clone()));
+        let _ = transition.rollback(Some(&failure_msg));
+        return Err(crate::BackupError::Verification(failure_msg));
     }
-    transition
-        .final_verify(&|_| Ok(()))
-        .map_err(|e| crate::BackupError::Setup(format!("final verify journal: {e}")))?;
+    if let Err(e) = transition.final_verify(&|_| Ok(())) {
+        let msg = format!("final verify journal: {e}");
+        let _ = transition.rollback(Some(&msg));
+        return Err(crate::BackupError::Setup(msg));
+    }
 
     tracing::info!(
         snapshot_id = %extraction.manifest.snapshot_id,
@@ -363,6 +499,52 @@ pub async fn restore_with_transition_hooked(
         remapped,
         qualification: staged_verification.qualification.clone(),
     })
+}
+
+/// Recursively collect existing non-directory members under `dest/<subdir>`
+/// as forward-slash relative paths so `FamilyTransition::bind_destination`
+/// preserves and parks them cleanly under `--replace-destination`.
+fn collect_existing_subdir_members(
+    dest: &Path,
+    subdir: &str,
+    role: MemberRole,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<(String, MemberRole)>,
+) -> BackupResult<()> {
+    let root = dest.join(subdir);
+    let meta = match std::fs::symlink_metadata(&root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(crate::BackupError::Setup(format!(
+            "refusing symlink destination subdirectory {subdir}"
+        )));
+    }
+    if !meta.is_dir() {
+        if seen.insert(subdir.to_string()) {
+            out.push((subdir.to_string(), role));
+        }
+        return Ok(());
+    }
+    let mut stack: Vec<(PathBuf, String)> = vec![(root, subdir.to_string())];
+    while let Some((dir, rel_prefix)) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = format!("{rel_prefix}/{name}");
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                stack.push((path, rel));
+            } else if seen.insert(rel.clone()) {
+                out.push((rel, role));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1368,5 +1550,396 @@ mod tests {
             .expect("unrelated live DB still opens with its key");
         assert_eq!(n, 7);
         let _ = db_key;
+    }
+
+    /// Build a realistic v4 snapshot containing a captured encrypted recording
+    /// AND a `config/keys.json` keystore member. Returns `(keep_alive, snap_dir,
+    /// wrapping_key, db_key, recording_id, new_audio_bytes, new_keys_bytes)`.
+    #[allow(clippy::type_complexity)]
+    fn v4_snapshot_with_recording_and_keystore() -> (
+        (tempfile::TempDir, tempfile::TempDir),
+        PathBuf,
+        [u8; 32],
+        [u8; 32],
+        String,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
+        let src = tempfile::tempdir().expect("src tempdir");
+        let db_key = [0xA5u8; 32];
+        let wrapping = [0xB6u8; 32];
+        let db_path = src.path().join("medical.db");
+        let recordings = src.path().join("recordings");
+        let config_dir = src.path().join("config");
+        std::fs::create_dir_all(&recordings).expect("recordings dir");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+
+        let wav_key = medical_security::file_crypto::derive_file_key(&db_key);
+        let audio_bytes =
+            medical_security::file_crypto::encrypt_bytes_with_key(&wav_key, b"RIFF restored audio")
+                .expect("encrypt audio");
+        let audio_file = recordings.join("visit-1.enc");
+        std::fs::write(&audio_file, &audio_bytes).expect("write audio");
+
+        let keys_bytes = br#"{"keystore":"restored-v1"}"#.to_vec();
+        let keystore_path = config_dir.join("keys.json");
+        std::fs::write(&keystore_path, &keys_bytes).expect("write keystore");
+
+        let rec_id = {
+            let db = medical_db::Database::open(&db_path, Some(db_key)).expect("open db");
+            let conn = db.conn().expect("conn");
+            let rec = medical_core::types::recording::Recording::new(
+                "visit-1.enc".to_string(),
+                audio_file.clone(),
+            );
+            let id = rec.id.to_string();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert rec");
+            let res = medical_db::audio_artifacts::AudioArtifactsRepo::reserve(
+                &conn,
+                &rec.id,
+                medical_db::audio_artifacts::AudioObligation::Required,
+                medical_db::audio_artifacts::AudioPlacement::RequiredHere,
+                medical_db::audio_artifacts::EvidenceCategory::LocalCapture,
+                None,
+            )
+            .expect("reserve audio");
+            let binding_gen = medical_db::audio_artifacts::AudioArtifactsRepo::publish_binding(
+                &conn,
+                &rec.id,
+                &audio_file,
+                Some(audio_bytes.len() as u64),
+                &res.generation,
+                medical_db::audio_artifacts::EvidenceCategory::LocalCapture,
+                None,
+            )
+            .expect("publish audio");
+            medical_db::audio_artifacts::AudioArtifactsRepo::finalize(
+                &conn,
+                &rec.id,
+                &binding_gen,
+                &medical_db::audio_artifacts::VerifiedAeadEvidence::from_fully_authenticated_ciphertext(
+                    &audio_bytes,
+                ),
+                medical_db::audio_artifacts::EvidenceCategory::LocalCapture,
+            )
+            .expect("finalize audio");
+            id
+        };
+
+        let dest = tempfile::tempdir().expect("snap dest");
+        let lease = medical_db::ownership::try_acquire_exclusive(src.path(), LeaseMode::AppOwner)
+            .expect("source lease");
+        let receipt = crate::snapshot::build_snapshot(
+            &BuildOptions {
+                db_path,
+                recordings_dir: recordings,
+                keystore_path: Some(keystore_path),
+                dest_dir: dest.path().to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: StagingMode::PrivateCopy,
+                scope: BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .expect("build v4 snapshot");
+        let snap_dir = dest.path().join(&receipt.snapshot_id);
+        (
+            (src, dest),
+            snap_dir,
+            wrapping,
+            db_key,
+            rec_id,
+            audio_bytes,
+            keys_bytes,
+        )
+    }
+
+    /// P1 #10: `restore_with_transition --replace-destination` succeeds when
+    /// `dest` already holds colliding `recordings/<uuid>.enc`, extra old
+    /// recordings, and `config/keys.json` — parking and preserving all of them
+    /// coherently and placing the new family with canonical remapped paths.
+    #[test]
+    fn p1_10_replace_destination_parks_existing_recordings_and_config_keys() {
+        let _guard = serial_test_lock();
+        let ((_src, _snap_root), snap, wrapping, db_key, rec_id, new_audio, new_keys) =
+            v4_snapshot_with_recording_and_keystore();
+
+        let dest = tempfile::tempdir().expect("dest");
+        let old_db = b"previous-live-db-bytes".to_vec();
+        let old_colliding_audio = b"previous-colliding-audio-bytes".to_vec();
+        let old_stale_audio = b"previous-stale-audio-bytes".to_vec();
+        let old_keys = br#"{"keystore":"previous-keys"}"#.to_vec();
+        std::fs::create_dir_all(dest.path().join("recordings")).unwrap();
+        std::fs::create_dir_all(dest.path().join("config")).unwrap();
+        std::fs::write(dest.path().join("medical.db"), &old_db).unwrap();
+        let colliding_rel = format!("recordings/{rec_id}.enc");
+        std::fs::write(dest.path().join(&colliding_rel), &old_colliding_audio).unwrap();
+        std::fs::write(
+            dest.path().join("recordings/stale-old.enc"),
+            &old_stale_audio,
+        )
+        .unwrap();
+        std::fs::write(dest.path().join("config/keys.json"), &old_keys).unwrap();
+
+        let summary = with_test_provider(TestProvider::empty(), || {
+            block_on(restore_with_transition(
+                &snap,
+                &wrapping,
+                dest.path(),
+                snapshot::KeyInstall::Skip,
+                true,
+                &|_d| Err("resolver must not be consulted for Skip".into()),
+            ))
+        })
+        .expect("--replace-destination with existing recordings/ + config/keys.json must succeed");
+
+        assert_eq!(summary.remapped, 1);
+        assert_eq!(
+            std::fs::read(dest.path().join(&colliding_rel)).unwrap(),
+            new_audio,
+            "colliding recording replaced with restored audio"
+        );
+        assert!(
+            !dest.path().join("recordings/stale-old.enc").exists(),
+            "stale old recording must be parked away from live recordings/"
+        );
+        assert_eq!(
+            std::fs::read(dest.path().join("config/keys.json")).unwrap(),
+            new_keys,
+            "colliding config/keys.json replaced with restored keystore"
+        );
+
+        // Verify the restored DB's audio_path was remapped to canonical dest.
+        let conn = open_with_key(&dest.path().join("medical.db"), db_key);
+        let stored_path: String = conn
+            .query_row(
+                "SELECT audio_path FROM recordings WHERE id = ?1",
+                rusqlite::params![&rec_id],
+                |r| r.get(0),
+            )
+            .expect("read remapped audio_path");
+        let canonical_dest = std::fs::canonicalize(dest.path()).unwrap();
+        assert_eq!(
+            PathBuf::from(&stored_path),
+            canonical_dest.join(&colliding_rel),
+            "audio_path must point to canonical destination"
+        );
+
+        // Verify originals were preserved byte-identically under the transition op dir.
+        let transitions = dest
+            .path()
+            .join(medical_db::family_transition::TRANSITIONS_DIR_NAME);
+        let op_dir = std::fs::read_dir(&transitions)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().is_dir())
+            .expect("transition op dir")
+            .path();
+        assert_eq!(
+            std::fs::read(op_dir.join("original").join(&colliding_rel)).unwrap(),
+            old_colliding_audio
+        );
+        assert_eq!(
+            std::fs::read(op_dir.join("original").join("recordings/stale-old.enc")).unwrap(),
+            old_stale_audio
+        );
+        assert_eq!(
+            std::fs::read(op_dir.join("original").join("config/keys.json")).unwrap(),
+            old_keys
+        );
+    }
+
+    /// P1 #11: clean-machine live-directory check succeeds even when neither
+    /// `default_data_dir()` nor `dest` exists yet (canonicalizes deepest
+    /// existing ancestor + appends remaining normal components), and non-live
+    /// error messages format `{dest:?}` properly.
+    #[test]
+    fn p1_11_live_dir_check_handles_nonexistent_clean_machine_paths() {
+        let _guard = serial_test_lock();
+        let root = tempfile::tempdir().expect("temp root");
+        let nonexistent_live = root
+            .path()
+            .join("Application Support")
+            .join("rust-medical-assistant");
+        assert!(!nonexistent_live.exists());
+        assert!(
+            live_dir_matches(&nonexistent_live, &nonexistent_live).unwrap(),
+            "identical non-existent live paths must match"
+        );
+        let other = root.path().join("Application Support").join("other-dir");
+        assert!(
+            !live_dir_matches(&other, &nonexistent_live).unwrap(),
+            "different non-existent paths must not match"
+        );
+
+        // End-to-end clean-machine restore into a NOT-YET-EXISTENT live dir.
+        let ((_src, _snap_root), snap, wrapping, db_key) = empty_v4_snapshot();
+        with_test_provider(TestProvider::empty(), || {
+            block_on(restore_with_transition(
+                &snap,
+                &wrapping,
+                &nonexistent_live,
+                snapshot::KeyInstall::IfAbsentOrEqual,
+                false,
+                &|d| live_dir_matches(d, &nonexistent_live),
+            ))
+            .expect("clean-machine live restore into non-existent dest succeeds");
+            assert_eq!(get_db_key().unwrap(), Some(db_key));
+        });
+
+        // Non-live refusal must format the actual dest path (no literal `{dest:?}`).
+        let err = with_test_provider(TestProvider::empty(), || {
+            block_on(restore_with_transition(
+                &snap,
+                &wrapping,
+                &other,
+                snapshot::KeyInstall::IfAbsentOrEqual,
+                false,
+                &|d| live_dir_matches(d, &nonexistent_live),
+            ))
+        })
+        .expect_err("non-live dest must refuse");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("{dest:?}"),
+            "error message must format dest path, not print literal {{dest:?}}: {msg}"
+        );
+        assert!(
+            msg.contains("other-dir"),
+            "error message must include actual dest path: {msg}"
+        );
+    }
+
+    /// P1 #12:
+    /// (a) differing primary + IfAbsentOrEqual refuses BEFORE parking/placement
+    ///     leaving existing dest files completely untouched;
+    /// (b) concurrent primary mutation between admission and commit_keys is
+    ///     caught (not neutralized by re-reading at step 11) AND triggers
+    ///     `transition.rollback()` cleanly even for snapshots WITH recordings
+    ///     (because audio remapping ran on the staged DB before placement).
+    #[test]
+    fn p1_12_precheck_key_policy_and_rollback_on_concurrent_primary_change() {
+        let _guard = serial_test_lock();
+        let ((_src, _snap_root), snap, wrapping, _db_key, rec_id, _new_audio, _new_keys) =
+            v4_snapshot_with_recording_and_keystore();
+
+        // (a) Differing primary at admission under IfAbsentOrEqual refuses BEFORE placement.
+        {
+            let dest = tempfile::tempdir().expect("dest a");
+            let old_db = b"untouched-original-db".to_vec();
+            std::fs::write(dest.path().join("medical.db"), &old_db).unwrap();
+            let err = with_test_provider(TestProvider::fixed_db_key([0x99u8; 32]), || {
+                block_on(restore_with_transition(
+                    &snap,
+                    &wrapping,
+                    dest.path(),
+                    snapshot::KeyInstall::IfAbsentOrEqual,
+                    true,
+                    &|_d| Ok(true),
+                ))
+            })
+            .expect_err("differing primary must refuse before placement");
+            assert!(
+                err.to_string().contains("differing key"),
+                "expected differing-key refusal: {err}"
+            );
+            assert_eq!(
+                std::fs::read(dest.path().join("medical.db")).unwrap(),
+                old_db,
+                "original DB must remain untouched when key policy refuses before placement"
+            );
+        }
+
+        // (b) Concurrent primary change AFTER admission: primary was absent at
+        //     admission, then a concurrent actor wrote [0x42; 32] before
+        //     commit_keys. Must fail with PrimaryGenerationChanged AND roll
+        //     back the placed family (including remapped medical.db + recordings + config).
+        {
+            struct MutatingPrimaryProvider {
+                inner: TestProvider,
+                primary_reads: AtomicUsize,
+            }
+            impl SecretProvider for MutatingPrimaryProvider {
+                fn get_secret(
+                    &self,
+                    account: &str,
+                ) -> medical_security::keychain::KeychainResult<Option<[u8; 32]>> {
+                    if account == medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT {
+                        let n = self.primary_reads.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            // Absent at admission.
+                            return Ok(None);
+                        }
+                        // Concurrent writer appeared before commit_keys.
+                        return Ok(Some([0x42u8; 32]));
+                    }
+                    self.inner.get_secret(account)
+                }
+                fn set_secret(
+                    &self,
+                    account: &str,
+                    key: [u8; 32],
+                ) -> medical_security::keychain::KeychainResult<()> {
+                    self.inner.set_secret(account, key)
+                }
+                fn delete_secret(
+                    &self,
+                    account: &str,
+                ) -> medical_security::keychain::KeychainResult<()> {
+                    self.inner.delete_secret(account)
+                }
+            }
+
+            let dest = tempfile::tempdir().expect("dest b");
+            let old_db = b"original-live-db-before-rollback".to_vec();
+            let old_audio = b"original-live-audio-before-rollback".to_vec();
+            let old_keys = br#"{"keystore":"original-before-rollback"}"#.to_vec();
+            std::fs::create_dir_all(dest.path().join("recordings")).unwrap();
+            std::fs::create_dir_all(dest.path().join("config")).unwrap();
+            std::fs::write(dest.path().join("medical.db"), &old_db).unwrap();
+            let colliding_rel = format!("recordings/{rec_id}.enc");
+            std::fs::write(dest.path().join(&colliding_rel), &old_audio).unwrap();
+            std::fs::write(dest.path().join("config/keys.json"), &old_keys).unwrap();
+
+            let provider = MutatingPrimaryProvider {
+                inner: TestProvider::empty(),
+                primary_reads: AtomicUsize::new(0),
+            };
+            let err = with_test_provider(provider, || {
+                block_on(restore_with_transition(
+                    &snap,
+                    &wrapping,
+                    dest.path(),
+                    snapshot::KeyInstall::IfAbsentOrEqual,
+                    true,
+                    &|_d| Ok(true),
+                ))
+            })
+            .expect_err("concurrent primary change must fail and roll back");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("restored via rollback"),
+                "post-placement commit failure must roll back cleanly: {msg}"
+            );
+            assert_eq!(
+                std::fs::read(dest.path().join("medical.db")).unwrap(),
+                old_db,
+                "rollback must restore original medical.db byte-for-byte"
+            );
+            assert_eq!(
+                std::fs::read(dest.path().join(&colliding_rel)).unwrap(),
+                old_audio,
+                "rollback must restore original recording byte-for-byte"
+            );
+            assert_eq!(
+                std::fs::read(dest.path().join("config/keys.json")).unwrap(),
+                old_keys,
+                "rollback must restore original config/keys.json byte-for-byte"
+            );
+        }
     }
 }

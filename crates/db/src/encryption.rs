@@ -74,7 +74,6 @@ use crate::family_transition::{
 use crate::ownership::DataDirLease;
 
 /// Outcome of a successful [`migrate_plaintext_to_encrypted`] call.
-#[derive(Debug)]
 pub struct MigrationOutcome {
     /// Final path of the encrypted database (same as the input path on success).
     pub encrypted_path: PathBuf,
@@ -92,6 +91,18 @@ pub struct MigrationOutcome {
     /// The coordinating operation id (journal + retained artifacts live
     /// under `.ferriscribe-transitions/<operation id>/`).
     pub operation_id: String,
+}
+
+impl std::fmt::Debug for MigrationOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MigrationOutcome")
+            .field("encrypted_path", &self.encrypted_path)
+            .field("backup_deleted", &self.backup_deleted)
+            .field("plaintext_recovery_copy", &self.plaintext_recovery_copy)
+            .field("db_key", &"[REDACTED]")
+            .field("operation_id", &self.operation_id)
+            .finish()
+    }
 }
 
 /// Generate a fresh 32-byte candidate key from the OS RNG (two v4 UUIDs —
@@ -355,9 +366,20 @@ fn run_migration_stages(
         .map_err(|e| crate::DbError::Other(format!("protected candidate key store: {e}")))?;
     match secrets.secret_get(&new_account) {
         Ok(Some(k)) if k == *candidate => {}
-        other => {
+        Ok(Some(_)) => {
+            return Err(crate::DbError::Other(
+                "protected candidate key readback mismatch: stored key differs from candidate"
+                    .into(),
+            ));
+        }
+        Ok(None) => {
+            return Err(crate::DbError::Other(
+                "protected candidate key readback mismatch: key absent after store".into(),
+            ));
+        }
+        Err(e) => {
             return Err(crate::DbError::Other(format!(
-                "protected candidate key readback mismatch: {other:?}"
+                "protected candidate key readback failed: {e}"
             )));
         }
     }
@@ -1212,5 +1234,66 @@ mod tests {
             .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 2, "the foreign commit survives the refusal");
+    }
+
+    #[test]
+    fn migration_outcome_debug_redacts_db_key() {
+        let outcome = MigrationOutcome {
+            encrypted_path: PathBuf::from("/tmp/medical.db"),
+            backup_deleted: false,
+            plaintext_recovery_copy: None,
+            db_key: [0xDEu8; 32],
+            operation_id: "op-123".into(),
+        };
+        let rendered = format!("{outcome:?}");
+        assert!(
+            rendered.contains("[REDACTED]"),
+            "Debug must redact db_key: {rendered}"
+        );
+        assert!(
+            !rendered.contains("222, 222"),
+            "Debug must never format raw key bytes: {rendered}"
+        );
+    }
+
+    #[test]
+    fn protected_candidate_key_readback_mismatch_never_leaks_key_bytes() {
+        struct BadReadbackStore {
+            inner: MemStore,
+            wrong_key: [u8; 32],
+        }
+        impl TransitionSecretStore for BadReadbackStore {
+            fn secret_get(&self, account: &str) -> Result<Option<[u8; 32]>, String> {
+                if account.contains(KEY_ACCOUNT_PREFIX) {
+                    Ok(Some(self.wrong_key))
+                } else {
+                    self.inner.secret_get(account)
+                }
+            }
+            fn secret_set(&self, account: &str, key: [u8; 32]) -> Result<(), String> {
+                self.inner.secret_set(account, key)
+            }
+            fn secret_delete(&self, account: &str) -> Result<(), String> {
+                self.inner.secret_delete(account)
+            }
+        }
+
+        let _g = MigGuard::acquire();
+        let fx = fixture("readback-redaction");
+        let store = BadReadbackStore {
+            inner: MemStore::default(),
+            wrong_key: [0xABu8; 32],
+        };
+        let err = migrate_plaintext_to_encrypted(&fx.db, &fx._lease, &store, PRIMARY)
+            .expect_err("readback mismatch must fail");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("readback mismatch"),
+            "error must report readback mismatch: {msg}"
+        );
+        assert!(
+            !msg.contains("171, 171"),
+            "error must never format raw key bytes: {msg}"
+        );
     }
 }

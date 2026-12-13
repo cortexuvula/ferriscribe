@@ -157,6 +157,16 @@ fn run_drill_with_scratch(
         Some(root) => drill_scratch_dir_under(root, &snapshot_id),
         None => drill_scratch_dir(&snapshot_id),
     };
+    // RAII cleanup guard declared BEFORE `_scratch_lease` so that on any
+    // early return (including lease acquisition failure), the lease drops
+    // first and the scratch directory is unconditionally removed.
+    struct ScratchGuard(PathBuf);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _scratch_guard = ScratchGuard(scratch.clone());
     // D1/Q6: the shared restore API consumes an exclusive proof. The
     // drill is a closed-app context operating on its own private scratch,
     // so it acquires exclusive maintenance on the scratch root itself.
@@ -181,7 +191,6 @@ fn run_drill_with_scratch(
         Ok(r) => r,
         Err(e) => {
             failures.push(format!("restore failed: {e}"));
-            let _ = std::fs::remove_dir_all(&scratch);
             return DrillOutcome {
                 passed: false,
                 snapshot_id,
@@ -259,7 +268,8 @@ fn run_drill_with_scratch(
         failures.push(format!("coverage not qualified: {qualification}"));
     }
 
-    let _ = std::fs::remove_dir_all(&scratch);
+    drop(_scratch_lease);
+    drop(_scratch_guard);
     let passed = failures.is_empty();
     if !passed {
         failures.insert(0, "DRILL FAILED — this backup cannot be restored".into());
@@ -436,12 +446,7 @@ fn failed(dir: &Path, checks: Vec<String>, failures: Vec<String>) -> DrillOutcom
 }
 
 fn drill_scratch_dir(snapshot_id: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "ferriscribe-drill-{snapshot_id}-{}",
-        Uuid::new_v4().simple()
-    ));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    drill_scratch_dir_under(&std::env::temp_dir(), snapshot_id)
 }
 
 /// Unique mode-0700 scratch dir BELOW an explicit private root (B2b1
@@ -451,11 +456,17 @@ fn drill_scratch_dir_under(root: &Path, snapshot_id: &str) -> PathBuf {
         "ferriscribe-drill-{snapshot_id}-{}",
         Uuid::new_v4().simple()
     ));
-    let _ = std::fs::create_dir_all(&dir);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        let _ = builder.create(&dir);
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(&dir);
     }
     dir
 }
@@ -576,6 +587,44 @@ mod tests {
                 .failures
                 .iter()
                 .any(|f| f.contains("verification failed"))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn drill_scratch_dir_is_0700_and_cleaned_up_on_lease_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = drill_scratch_dir("snap-perm-test");
+        let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(mode, 0o700, "drill_scratch_dir must be owner-only 0700");
+
+        // Build a healthy snapshot, then point scratch_root at a read-only dir
+        // so lease acquisition fails and verify no scratch dir is left behind.
+        let src = tempfile::tempdir().unwrap();
+        let db_key = [0x6Bu8; 32];
+        let wrapping = [0x7Au8; 32];
+        let (db_path, recordings) = fixture(src.path(), db_key);
+        let dest = tempfile::tempdir().unwrap();
+        let lease =
+            medical_db::ownership::try_acquire_shared(src.path()).expect("fixture source lease");
+        let receipt = build_snapshot(
+            &opts(dest.path(), db_key, wrapping, recordings, db_path),
+            &lease,
+        )
+        .expect("build");
+        let ro_root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(ro_root.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let outcome = run_drill_with_scratch_root(
+            &dest.path().join(&receipt.snapshot_id),
+            &wrapping,
+            ro_root.path(),
+        );
+        std::fs::set_permissions(ro_root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!outcome.passed);
+        assert!(
+            std::fs::read_dir(ro_root.path()).unwrap().next().is_none(),
+            "failed drill must not leak scratch dirs"
         );
     }
 }

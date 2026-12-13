@@ -23,6 +23,47 @@ use crate::snapshot::{
 /// Default snapshot retention on a folder destination.
 pub const DEFAULT_FOLDER_KEEP: usize = 30;
 
+/// Strict snapshot-ID validator shared by folder store & folder/local
+/// retention: `[A-Za-z0-9_-]`, length `1..=64`, and never `blobs` (in any
+/// ASCII case, protecting case-insensitive filesystems like APFS/NTFS).
+pub(crate) fn is_valid_snapshot_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.eq_ignore_ascii_case(BLOBS_DIR)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn validate_snapshot_id_local(id: &str) -> BackupResult<()> {
+    if is_valid_snapshot_id(id) {
+        Ok(())
+    } else {
+        Err(crate::BackupError::Format("invalid snapshot id".into()))
+    }
+}
+
+/// RAII cleanup guard for temporary staging/assembly directories.
+struct TempDirGuard(Option<PathBuf>);
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = agent::unfreeze_and_remove(&p);
+        }
+    }
+}
+
 /// Push a built v3 snapshot into the folder store at `store_root`,
 /// mirroring the agent's CAS commit: every unique blob is copied at most
 /// once and hash-checked while copying (a corrupt source can never poison
@@ -38,6 +79,16 @@ pub fn push_to_folder(
 ) -> BackupResult<(SnapshotReceipt, PushStats)> {
     let receipt: SnapshotReceipt =
         serde_json::from_slice(&std::fs::read(snapshot_dir.join(RECEIPT_FILE))?)?;
+    validate_snapshot_id_local(&receipt.snapshot_id)?;
+    let dir_name = snapshot_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| crate::BackupError::Format("snapshot directory has invalid name".into()))?;
+    if dir_name != receipt.snapshot_id {
+        return Err(crate::BackupError::Format(
+            "snapshot directory name does not match receipt snapshot_id".into(),
+        ));
+    }
     if receipt.version < 3 {
         return Err(crate::BackupError::Format(
             "folder destinations support v3 (CAS) snapshots only".into(),
@@ -45,6 +96,11 @@ pub fn push_to_folder(
     }
     let manifest_bytes = std::fs::read(snapshot_dir.join(MANIFEST_FILE))?;
     let manifest = decrypt_manifest(&manifest_bytes, wrapping_key)?;
+    if manifest.snapshot_id != receipt.snapshot_id {
+        return Err(crate::BackupError::Verification(
+            "manifest snapshot_id does not match receipt snapshot_id".into(),
+        ));
+    }
 
     // The store root must already exist: never CREATE the destination
     // itself. If the drive was unplugged between the job's pre-flight
@@ -106,79 +162,135 @@ pub fn push_to_folder(
     let snap_dir = store_root.join(&id);
     let tmp = store_root.join(format!(".tmp-{id}-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp)?;
-    std::fs::write(tmp.join(RECEIPT_FILE), serde_json::to_vec_pretty(&receipt)?)?;
-    std::fs::write(tmp.join(MANIFEST_FILE), &manifest_bytes)?;
+    let mut tmp_guard = TempDirGuard::new(tmp.clone());
+    write_synced_file(
+        &tmp.join(RECEIPT_FILE),
+        &serde_json::to_vec_pretty(&receipt)?,
+    )?;
+    write_synced_file(&tmp.join(MANIFEST_FILE), &manifest_bytes)?;
     let mut hashes: Vec<&String> = seen.iter().collect();
     hashes.sort();
-    std::fs::write(
-        tmp.join(BLOBS_IDX_FILE),
-        serde_json::to_vec_pretty(&hashes)?,
+    write_synced_file(
+        &tmp.join(BLOBS_IDX_FILE),
+        &serde_json::to_vec_pretty(&hashes)?,
     )?;
-    std::fs::write(tmp.join(COMMITTED_MARKER), b"1")?;
+    write_synced_file(&tmp.join(COMMITTED_MARKER), b"1")?;
     set_readonly_tree_files(&tmp);
     std::fs::rename(&tmp, &snap_dir)?;
+    tmp_guard.disarm();
     Ok((receipt, stats))
 }
 
-/// List committed snapshots in a folder store, newest first (by receipt
-/// `created_at`). Skips incomplete dirs and stray `.tmp-` push leftovers.
-pub fn list_folder_snapshots(store_root: &Path) -> BackupResult<Vec<SnapshotReceipt>> {
-    let mut committed: Vec<SnapshotReceipt> = Vec::new();
+/// Enumerate committed snapshots in a folder store with their actual on-disk
+/// directory `PathBuf`, newest first. Enforces strict snapshot-ID validation
+/// and `dir_name == receipt.snapshot_id` so crafted receipts can never pivot
+/// callers onto arbitrary paths.
+pub(crate) fn list_folder_snapshot_entries(
+    store_root: &Path,
+) -> BackupResult<Vec<(PathBuf, SnapshotReceipt)>> {
+    let mut committed: Vec<(PathBuf, SnapshotReceipt)> = Vec::new();
     for entry in std::fs::read_dir(store_root)? {
         let dir = entry?.path();
         if !dir.is_dir() || !dir.join(COMMITTED_MARKER).exists() {
             continue;
         }
+        let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_valid_snapshot_id(dir_name) {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(dir.join(RECEIPT_FILE)) else {
             continue;
         };
-        if let Ok(receipt) = serde_json::from_slice::<SnapshotReceipt>(&bytes) {
-            committed.push(receipt);
+        if let Ok(receipt) = serde_json::from_slice::<SnapshotReceipt>(&bytes)
+            && is_valid_snapshot_id(&receipt.snapshot_id)
+            && receipt.snapshot_id == dir_name
+        {
+            committed.push((dir, receipt));
         }
     }
-    committed.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    committed.sort_by_key(|(_, r)| std::cmp::Reverse(r.created_at));
     Ok(committed)
+}
+
+/// List committed snapshots in a folder store, newest first (by receipt
+/// `created_at`). Skips incomplete dirs, mismatched/invalid snapshot ids,
+/// and stray `.tmp-` push leftovers.
+pub fn list_folder_snapshots(store_root: &Path) -> BackupResult<Vec<SnapshotReceipt>> {
+    Ok(list_folder_snapshot_entries(store_root)?
+        .into_iter()
+        .map(|(_, receipt)| receipt)
+        .collect())
 }
 
 /// The pull side for folder stores: assemble a verified local snapshot
 /// directory (`out_dir/<snap-id>/`) from the store's receipt, encrypted
 /// manifest, and CAS blobs. The assembled tree must pass full HMAC
-/// verification (`snapshot::verify_snapshot`) before it is returned —
-/// the same fail-closed contract as the HTTP client's `pull_snapshot`.
+/// verification (`snapshot::verify_snapshot`) before it is renamed into
+/// place — the same fail-closed contract as the HTTP client's `pull_snapshot`.
 pub fn assemble_from_folder(
     store_root: &Path,
     id: Option<&str>,
     out_dir: &Path,
     wrapping_key: &[u8; 32],
 ) -> BackupResult<PathBuf> {
-    let receipts = list_folder_snapshots(store_root)?;
-    let receipt = match id {
-        Some(wanted) => receipts
+    if let Some(wanted) = id {
+        validate_snapshot_id_local(wanted)?;
+    }
+    let entries = list_folder_snapshot_entries(store_root)?;
+    let (store_snap_dir, receipt) = match id {
+        Some(wanted) => entries
             .iter()
-            .find(|r| r.snapshot_id == wanted)
+            .find(|(_, r)| r.snapshot_id == wanted)
             .ok_or_else(|| {
                 crate::BackupError::Verification(format!("snapshot {wanted} not found in store"))
             })?,
-        None => receipts.first().ok_or_else(|| {
+        None => entries.first().ok_or_else(|| {
             crate::BackupError::Verification("folder store has no snapshots".into())
         })?,
     };
-    let store_snap_dir = store_root.join(&receipt.snapshot_id);
-    let local_dir = out_dir.join(&receipt.snapshot_id);
-    std::fs::create_dir_all(local_dir.join(PAYLOAD_DIR))?;
+    validate_snapshot_id_local(&receipt.snapshot_id)?;
+    if store_snap_dir.file_name().and_then(|n| n.to_str()) != Some(receipt.snapshot_id.as_str()) {
+        return Err(crate::BackupError::Format(
+            "snapshot directory name does not match receipt snapshot_id".into(),
+        ));
+    }
+
+    std::fs::create_dir_all(out_dir)?;
+    let tmp_dir = out_dir.join(format!(
+        ".tmp-assemble-{}-{}",
+        receipt.snapshot_id,
+        uuid::Uuid::new_v4().simple()
+    ));
+    let tmp_payload_dir = tmp_dir.join(PAYLOAD_DIR);
+    std::fs::create_dir_all(&tmp_payload_dir)?;
+    let mut tmp_guard = TempDirGuard::new(tmp_dir.clone());
+
     std::fs::write(
-        local_dir.join(RECEIPT_FILE),
+        tmp_dir.join(RECEIPT_FILE),
         std::fs::read(store_snap_dir.join(RECEIPT_FILE))?,
     )?;
     let manifest_bytes = std::fs::read(store_snap_dir.join(MANIFEST_FILE))?;
-    std::fs::write(local_dir.join(MANIFEST_FILE), &manifest_bytes)?;
+    std::fs::write(tmp_dir.join(MANIFEST_FILE), &manifest_bytes)?;
     let manifest = decrypt_manifest(&manifest_bytes, wrapping_key)?;
 
     let mut fetched = std::collections::HashSet::new();
     for entry in &manifest.entries {
+        validate_blob_hash(&entry.sha256)?;
+        let dest = snapshot::safe_join(&tmp_payload_dir, &entry.opaque_name)?;
+        if std::path::Path::new(&entry.opaque_name)
+            .components()
+            .count()
+            != 1
+        {
+            return Err(crate::BackupError::Format(
+                "manifest payload opaque_name must be a single filename".into(),
+            ));
+        }
         // CAS: one shared blob serves every entry referencing it
         // (opaque_name == hash in v3).
-        if !fetched.insert(entry.sha256.clone()) {
+        if !fetched.insert((entry.sha256.clone(), entry.opaque_name.clone())) {
             continue;
         }
         let src = agent::blob_path(store_root, &entry.sha256);
@@ -188,15 +300,18 @@ pub fn assemble_from_folder(
                 &entry.sha256[..8.min(entry.sha256.len())]
             )));
         }
-        let dest = local_dir.join(PAYLOAD_DIR).join(&entry.opaque_name);
         std::fs::copy(&src, &dest)?;
         // Store blobs are 0444 (tamper-evidence) and fs::copy propagates
         // the mode — but assembled copies are disposable working material,
         // and the restored DB must be writable for SQLite to open it.
         agent::make_writable_file(&dest);
     }
-    // Fail closed: the assembled snapshot must verify before use.
-    snapshot::verify_snapshot(&local_dir, wrapping_key)?;
+    // Fail closed: the assembled snapshot must verify BEFORE rename into out_dir.
+    snapshot::verify_snapshot(&tmp_dir, wrapping_key)?;
+
+    let local_dir = out_dir.join(&receipt.snapshot_id);
+    std::fs::rename(&tmp_dir, &local_dir)?;
+    tmp_guard.disarm();
     Ok(local_dir)
 }
 
@@ -279,6 +394,12 @@ fn sweep_commit_temps(store_root: &Path) {
 
 // ── helpers ─────────────────────────────────────────────────────────────
 
+fn write_synced_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
 fn decrypt_manifest(bytes: &[u8], wrapping_key: &[u8; 32]) -> BackupResult<SnapshotManifest> {
     let aes_key = crate::keys::snapshot_aes_key(wrapping_key);
     let plain = medical_security::file_crypto::decrypt_bytes_with_key(&aes_key, bytes)
@@ -348,7 +469,11 @@ fn gc_blobs(store_root: &Path) -> std::io::Result<usize> {
     let mut referenced = std::collections::HashSet::new();
     for entry in std::fs::read_dir(store_root)?.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() || !dir.join(COMMITTED_MARKER).exists() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case(BLOBS_DIR)
+            || !dir.is_dir()
+            || !dir.join(COMMITTED_MARKER).exists()
+        {
             continue;
         }
         if let Ok(bytes) = std::fs::read(dir.join(BLOBS_IDX_FILE))
@@ -654,5 +779,119 @@ mod tests {
         // The surviving snapshot still assembles (its blobs were kept).
         let out = tempfile::tempdir().unwrap();
         assert!(assemble_from_folder(store.path(), None, out.path(), &wrapping).is_ok());
+    }
+
+    #[test]
+    fn list_and_push_reject_invalid_or_mismatched_snapshot_ids() {
+        let store = tempfile::tempdir().unwrap();
+        let make_fake = |dir_name: &str, receipt_id: &str| {
+            let d = store.path().join(dir_name);
+            std::fs::create_dir_all(&d).unwrap();
+            let receipt = SnapshotReceipt {
+                version: 3,
+                snapshot_id: receipt_id.to_string(),
+                created_at: chrono::Utc::now(),
+                file_count: 1,
+                total_bytes: 10,
+                recording_count: 0,
+                hmac_tag: "00".repeat(32),
+                coverage_summary: None,
+            };
+            std::fs::write(d.join(RECEIPT_FILE), serde_json::to_vec(&receipt).unwrap()).unwrap();
+            std::fs::write(d.join(COMMITTED_MARKER), b"1").unwrap();
+        };
+
+        make_fake("evil-rel", "../victim");
+        make_fake("evil-abs", "/tmp/victim");
+        make_fake("BLOBS", "BLOBS");
+        make_fake("dir-mismatch", "snap-other-valid");
+
+        assert!(
+            list_folder_snapshots(store.path()).unwrap().is_empty(),
+            "crafted, mismatched, and BLOBS-aliased snapshots must be excluded"
+        );
+
+        // push_to_folder rejects mismatched directory name vs receipt.snapshot_id.
+        let built = tempfile::tempdir().unwrap();
+        let (r1, wrapping, _) = fixture_snapshot(built.path(), 0x51, None);
+        let renamed = built.path().join("different-dir-name");
+        std::fs::rename(built.path().join(&r1.snapshot_id), &renamed).unwrap();
+        let dest_store = tempfile::tempdir().unwrap();
+        assert!(
+            push_to_folder(&renamed, dest_store.path(), None, &wrapping).is_err(),
+            "push_to_folder must reject dir_name != receipt.snapshot_id"
+        );
+    }
+
+    #[test]
+    fn assemble_cleans_temp_dir_on_failure_and_rejects_bad_manifest_entries() {
+        let built = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let (r1, wrapping, _) = fixture_snapshot(built.path(), 0x62, None);
+        push_to_folder(
+            &built.path().join(&r1.snapshot_id),
+            store.path(),
+            None,
+            &wrapping,
+        )
+        .unwrap();
+
+        // Corrupt a blob so verify_snapshot fails inside assemble_from_folder.
+        let idx: Vec<String> = serde_json::from_str(
+            &std::fs::read_to_string(store.path().join(&r1.snapshot_id).join(BLOBS_IDX_FILE))
+                .unwrap(),
+        )
+        .unwrap();
+        let victim = agent::blob_path(store.path(), &idx[0]);
+        agent::make_writable_file(&victim);
+        let mut bytes = std::fs::read(&victim).unwrap();
+        bytes[0] ^= 0xFF;
+        std::fs::write(&victim, &bytes).unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        assert!(assemble_from_folder(store.path(), None, out.path(), &wrapping).is_err());
+        assert!(
+            std::fs::read_dir(out.path()).unwrap().next().is_none(),
+            "failed assemble must not leave snapshot dir or temp dir behind in out_dir"
+        );
+
+        // Crafted encrypted manifest with traversal opaque_name must be rejected
+        // and write nothing outside out_dir.
+        let bad_manifest = SnapshotManifest {
+            snapshot_id: r1.snapshot_id.clone(),
+            created_at: r1.created_at,
+            entries: vec![snapshot::ManifestEntry {
+                opaque_name: "../../escaped.bin".into(),
+                relative_path: "medical.db".into(),
+                sha256: idx[0].clone(),
+                encrypted: false,
+            }],
+            coverage: None,
+        };
+        let aes_key = crate::keys::snapshot_aes_key(&wrapping);
+        let enc = medical_security::file_crypto::encrypt_bytes_with_key(
+            &aes_key,
+            &serde_json::to_vec(&bad_manifest).unwrap(),
+        )
+        .unwrap();
+        let manifest_path = store.path().join(&r1.snapshot_id).join(MANIFEST_FILE);
+        agent::make_writable_file(&manifest_path);
+        std::fs::write(&manifest_path, enc).unwrap();
+
+        let parent = tempfile::tempdir().unwrap();
+        let out_sub = parent.path().join("out");
+        std::fs::create_dir_all(&out_sub).unwrap();
+        assert!(
+            assemble_from_folder(store.path(), None, &out_sub, &wrapping).is_err(),
+            "traversal opaque_name must be rejected"
+        );
+        assert!(
+            !parent.path().join("escaped.bin").exists(),
+            "no file may be written outside out_dir"
+        );
+        assert!(
+            std::fs::read_dir(&out_sub).unwrap().next().is_none(),
+            "failed assemble leaves out_dir completely clean"
+        );
     }
 }

@@ -94,9 +94,10 @@ pub fn write_recovery_sheet(path: &Path, wrapping: &[u8; 32]) -> std::io::Result
          Full check code:\n\
          {canary}\n\
          \n\
-         To verify:  ferriscribe-backup escrow verify --sheet <this-file>\n\
+         To verify:  ferriscribe-backup escrow verify --file <this-file>\n\
          To restore: ferriscribe-backup restore --escrow-file <this-file> \\\n\
-                       --snapshot-dir <snapshot> --dest <empty-dir>\n",
+                       --snapshot-dir <snapshot> --dest <live-data-dir> \\\n\
+                       --install-live-key if-absent-or-equal\n",
         canary_prefix = &canary[..16],
     );
     let mut f = create_private_file(path)?;
@@ -349,5 +350,25 @@ mod tests {
         assert!(result.is_err());
         // And passes when it matches.
         assert!(verify_artifact(&path, Some(&[0x55u8; 32])).is_ok());
+    }
+
+    #[test]
+    fn recovery_sheet_cli_hints_match_real_flags() {
+        let dir = tmp();
+        let path = dir.path().join(SHEET_FILENAME);
+        write_recovery_sheet(&path, &[0x77u8; 32]).expect("write sheet");
+        let text = std::fs::read_to_string(&path).expect("read sheet");
+        assert!(
+            text.contains("escrow verify --file"),
+            "sheet must advertise --file, not --sheet"
+        );
+        assert!(
+            !text.contains("--sheet"),
+            "stale --sheet flag must be removed"
+        );
+        assert!(
+            text.contains("--install-live-key if-absent-or-equal"),
+            "sheet must include --install-live-key if-absent-or-equal"
+        );
     }
 }

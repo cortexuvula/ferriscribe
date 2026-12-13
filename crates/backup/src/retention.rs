@@ -1314,56 +1314,28 @@ pub fn prune_folder_under_guard(
             Ok(pruned)
         }
         AnchorState::Managed(state) => {
-            let mut committed = crate::store::list_folder_snapshots(root)
-                .map_err(|e| RetentionError::State(format!("list store: {e}")))?;
-            let mut pruned = Vec::new();
-            if committed.len() > keep.max(1) {
-                // Anchor ids always survive.
-                let anchor_ids: std::collections::HashSet<String> = state
-                    .anchors
-                    .iter()
-                    .map(|a| a.snapshot_id.clone())
-                    .collect();
-                // Every anchored snapshot MUST exist and be committed —
-                // a missing anchor point disables destructive ops wholly.
-                for id in &anchor_ids {
-                    if !committed.iter().any(|r| &r.snapshot_id == id) {
-                        return Err(RetentionError::Refused(format!(
-                            "anchored snapshot {id} missing from the store — refusing to prune"
-                        )));
-                    }
-                }
-                committed.sort_by(|a, b| {
-                    b.created_at
-                        .cmp(&a.created_at)
-                        .then_with(|| b.snapshot_id.cmp(&a.snapshot_id))
-                });
-                // Newest-first budgeting: anchors CONSUME the keep budget
-                // but are never prunable (an unqualified point with a
-                // forged newer created_at can never displace them).
-                let keep = keep.max(1);
-                let mut budget_used = 0usize;
-                for r in &committed {
-                    if anchor_ids.contains(&r.snapshot_id) {
-                        budget_used += 1;
-                        continue;
-                    }
-                    if budget_used < keep {
-                        budget_used += 1;
-                        continue;
-                    }
-                    // oldest, beyond budget
-                    let dir = root.join(&r.snapshot_id);
-                    if crate::agent::unfreeze_and_remove(&dir).is_ok() {
-                        pruned.push(r.snapshot_id.clone());
-                    }
-                }
+            if state.anchors.is_empty() {
+                return Err(RetentionError::Refused(
+                    "managed folder store has no verified recovery anchors — refusing to prune"
+                        .into(),
+                ));
             }
-            // Reference integrity gate BEFORE any blob deletion: every
-            // SURVIVING committed snapshot must have a well-formed index.
+            // Reference integrity gate BEFORE any snapshot or blob deletion:
+            // every committed snapshot directory must have a well-formed,
+            // non-empty blob index.
             for entry in std::fs::read_dir(root)? {
                 let dir = entry?.path();
-                if !dir.is_dir() || !dir.join(crate::agent::COMMITTED_MARKER).exists() {
+                if !dir.is_dir() {
+                    continue;
+                }
+                let name = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if name.starts_with('.') || name.eq_ignore_ascii_case(crate::agent::BLOBS_DIR) {
+                    continue;
+                }
+                if !dir.join(crate::agent::COMMITTED_MARKER).exists() {
                     continue;
                 }
                 let idx = dir.join(crate::agent::BLOBS_IDX_FILE);
@@ -1379,6 +1351,50 @@ pub fn prune_folder_under_guard(
                     )));
                 }
             }
+            let mut committed = crate::store::list_folder_snapshot_entries(root)
+                .map_err(|e| RetentionError::State(format!("list store: {e}")))?;
+            // Anchor ids always survive.
+            let anchor_ids: std::collections::HashSet<String> = state
+                .anchors
+                .iter()
+                .map(|a| a.snapshot_id.clone())
+                .collect();
+            // Every anchored snapshot MUST exist and be committed —
+            // a missing anchor point disables destructive ops wholly.
+            for id in &anchor_ids {
+                if !committed.iter().any(|(_, r)| &r.snapshot_id == id) {
+                    return Err(RetentionError::Refused(format!(
+                        "anchored snapshot {id} missing from the store — refusing to prune"
+                    )));
+                }
+            }
+            let mut pruned = Vec::new();
+            if committed.len() > keep.max(1) {
+                committed.sort_by(|(_, a), (_, b)| {
+                    b.created_at
+                        .cmp(&a.created_at)
+                        .then_with(|| b.snapshot_id.cmp(&a.snapshot_id))
+                });
+                // Newest-first budgeting: anchors CONSUME the keep budget
+                // but are never prunable (an unqualified point with a
+                // forged newer created_at can never displace them).
+                let keep = keep.max(1);
+                let mut budget_used = 0usize;
+                for (dir, r) in &committed {
+                    if anchor_ids.contains(&r.snapshot_id) {
+                        budget_used += 1;
+                        continue;
+                    }
+                    if budget_used < keep {
+                        budget_used += 1;
+                        continue;
+                    }
+                    // Delete the actual enumerated directory PathBuf (never root.join(&r.snapshot_id)).
+                    if crate::agent::unfreeze_and_remove(dir).is_ok() {
+                        pruned.push(r.snapshot_id.clone());
+                    }
+                }
+            }
             let _removed = crate::store::gc_folder_blobs(root);
             sweep_commit_temps(root);
             let _staging = sweep_dead_staging(root);
@@ -1389,13 +1405,12 @@ pub fn prune_folder_under_guard(
 
 /// Historical keep-N folder prune (unmanaged legacy roots only).
 fn legacy_folder_prune(root: &Path, keep: usize) -> RetentionResult<Vec<String>> {
-    let mut committed = crate::store::list_folder_snapshots(root)
+    let mut committed = crate::store::list_folder_snapshot_entries(root)
         .map_err(|e| RetentionError::State(format!("list store: {e}")))?;
     let keep = keep.max(1);
     let mut pruned = Vec::new();
     while committed.len() > keep {
-        let victim = committed.pop().expect("len > keep"); // list is newest-first; pop = oldest
-        let dir = root.join(&victim.snapshot_id);
+        let (dir, victim) = committed.pop().expect("len > keep"); // list is newest-first; pop = oldest
         if crate::agent::unfreeze_and_remove(&dir).is_ok() {
             pruned.push(victim.snapshot_id);
         }
@@ -1420,6 +1435,12 @@ pub fn prune_local_under_guard(
             Ok(pruned)
         }
         AnchorState::Managed(state) => {
+            if state.anchors.is_empty() {
+                return Err(RetentionError::Refused(
+                    "managed local store has no verified recovery anchors — refusing to prune"
+                        .into(),
+                ));
+            }
             let mut dated: Vec<(chrono::DateTime<Utc>, PathBuf, String)> = Vec::new();
             for entry in std::fs::read_dir(root)? {
                 let dir = entry?.path();
@@ -1430,8 +1451,8 @@ pub fn prune_local_under_guard(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if name.starts_with('.') {
-                    continue; // hidden: lock/state/staging — never eligible
+                if name.starts_with('.') || !crate::store::is_valid_snapshot_id(&name) {
+                    continue; // hidden or invalid snapshot dir name — never eligible
                 }
                 let Ok(bytes) = std::fs::read(dir.join(snapshot::RECEIPT_FILE)) else {
                     continue; // never delete what can't be dated/validated
@@ -1439,6 +1460,9 @@ pub fn prune_local_under_guard(
                 let Ok(receipt) = serde_json::from_slice::<SnapshotReceipt>(&bytes) else {
                     continue;
                 };
+                if receipt.snapshot_id != name {
+                    continue;
+                }
                 dated.push((receipt.created_at, dir, receipt.snapshot_id));
             }
             let anchor_ids: std::collections::HashSet<String> = state
@@ -1481,7 +1505,7 @@ pub fn prune_local_under_guard(
 
 fn legacy_local_prune(root: &Path, keep: usize) -> Vec<String> {
     // Historical behavior (dirs without a parseable receipt are left
-    // alone), but skipping hidden management files/dirs.
+    // alone), but skipping hidden management files/dirs and mismatched IDs.
     let mut dated: Vec<(chrono::DateTime<Utc>, PathBuf, String)> = Vec::new();
     let Ok(rd) = std::fs::read_dir(root) else {
         return Vec::new();
@@ -1495,7 +1519,7 @@ fn legacy_local_prune(root: &Path, keep: usize) -> Vec<String> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if name.starts_with('.') {
+        if name.starts_with('.') || !crate::store::is_valid_snapshot_id(&name) {
             continue;
         }
         let Ok(bytes) = std::fs::read(dir.join(snapshot::RECEIPT_FILE)) else {
@@ -1504,6 +1528,9 @@ fn legacy_local_prune(root: &Path, keep: usize) -> Vec<String> {
         let Ok(receipt) = serde_json::from_slice::<SnapshotReceipt>(&bytes) else {
             continue;
         };
+        if receipt.snapshot_id != name {
+            continue;
+        }
         dated.push((receipt.created_at, dir, receipt.snapshot_id));
     }
     dated.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -2213,5 +2240,172 @@ mod tests {
         drop(guard);
         assert!(!dead_dir.exists(), "dead staging swept");
         live.cleanup();
+    }
+
+    #[test]
+    fn p0_crafted_receipt_snapshot_id_cannot_delete_outside_store_root() {
+        let outer = tempfile::tempdir().unwrap();
+        let store_root = outer.path().join("store");
+        let victim_rel = outer.path().join("victim-rel");
+        let victim_abs_tmp = tempfile::tempdir().unwrap();
+        let victim_abs = victim_abs_tmp.path().join("victim-abs");
+        std::fs::create_dir_all(&store_root).unwrap();
+        std::fs::create_dir_all(&victim_rel).unwrap();
+        std::fs::create_dir_all(&victim_abs).unwrap();
+        std::fs::write(victim_rel.join("keep.txt"), b"important-rel").unwrap();
+        std::fs::write(victim_abs.join("keep.txt"), b"important-abs").unwrap();
+
+        // Push a legitimate snapshot so keep=1 would prune older entries.
+        let built = tempfile::tempdir().unwrap();
+        let (real_receipt, wrapping) = build_one(built.path(), 0x71);
+        crate::store::push_to_folder(
+            &built.path().join(&real_receipt.snapshot_id),
+            &store_root,
+            None,
+            &wrapping,
+        )
+        .unwrap();
+
+        // Plant crafted committed dirs with ancient created_at and traversal/absolute snapshot_ids.
+        for (dir_name, crafted_id) in [
+            ("evil-rel", "../victim-rel".to_string()),
+            ("evil-abs", victim_abs.to_string_lossy().into_owned()),
+        ] {
+            let d = store_root.join(dir_name);
+            std::fs::create_dir_all(&d).unwrap();
+            let crafted = SnapshotReceipt {
+                version: 3,
+                snapshot_id: crafted_id,
+                created_at: chrono::DateTime::from_timestamp(100, 0).unwrap(),
+                file_count: 1,
+                total_bytes: 1,
+                recording_count: 0,
+                hmac_tag: "00".repeat(32),
+                coverage_summary: None,
+            };
+            std::fs::write(
+                d.join(snapshot::RECEIPT_FILE),
+                serde_json::to_vec(&crafted).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                d.join(crate::agent::BLOBS_IDX_FILE),
+                serde_json::to_vec(&vec!["00".repeat(32)]).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(d.join(crate::agent::COMMITTED_MARKER), b"1").unwrap();
+        }
+
+        // Unmanaged (legacy_folder_prune) must NOT delete either victim.
+        let guard = acquire_store_guard(&store_root).unwrap();
+        let _ = prune_folder_under_guard(&guard, &wrapping, 1).unwrap();
+        assert!(
+            victim_rel.join("keep.txt").is_file(),
+            "relative traversal victim survived"
+        );
+        assert!(
+            victim_abs.join("keep.txt").is_file(),
+            "absolute path victim survived"
+        );
+
+        // Promote to Managed and prune again with keep=1: still must NOT touch victims.
+        promote(
+            &guard,
+            &store_root,
+            StoreLayout::Folder,
+            &real_receipt.snapshot_id,
+            &wrapping,
+        );
+        let _ = prune_folder_under_guard(&guard, &wrapping, 1).unwrap();
+        drop(guard);
+        assert!(
+            victim_rel.join("keep.txt").is_file(),
+            "relative victim survived managed prune"
+        );
+        assert!(
+            victim_abs.join("keep.txt").is_file(),
+            "absolute victim survived managed prune"
+        );
+    }
+
+    #[test]
+    fn managed_prune_refuses_when_anchors_empty() {
+        let wrapping = [0x42u8; 32];
+        for layout in [StoreLayout::Folder, StoreLayout::Local] {
+            let dir = tempfile::tempdir().unwrap();
+            let guard = acquire_store_guard(dir.path()).unwrap();
+            let root = guard.canonical_root();
+            let empty_state = RetentionState {
+                version: STATE_VERSION,
+                root_id: uuid::Uuid::new_v4().to_string(),
+                recovery_domain: recovery_domain(&wrapping),
+                next_commit_sequence: 2,
+                anchor_generation: 0,
+                anchors: Vec::new(),
+                in_flight: Vec::new(),
+            };
+            write_state_durably(root, &empty_state, &wrapping).unwrap();
+            std::fs::write(root.join(MANAGED_MARKER), b"v1\n").unwrap();
+
+            let res = match layout {
+                StoreLayout::Folder => prune_folder_under_guard(&guard, &wrapping, 1),
+                StoreLayout::Local => prune_local_under_guard(&guard, &wrapping, 1),
+            };
+            assert!(
+                matches!(res, Err(RetentionError::Refused(_))),
+                "managed store with empty anchors must refuse pruning ({layout:?}): {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_folder_prune_runs_blobs_idx_check_before_deleting_snapshots() {
+        let store = tempfile::tempdir().unwrap();
+        let built1 = tempfile::tempdir().unwrap();
+        let built2 = tempfile::tempdir().unwrap();
+        let (r1, wrapping) = build_one(built1.path(), 0x81);
+        crate::store::push_to_folder(
+            &built1.path().join(&r1.snapshot_id),
+            store.path(),
+            None,
+            &wrapping,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let (r2, _) = build_one(built2.path(), 0x81);
+        crate::store::push_to_folder(
+            &built2.path().join(&r2.snapshot_id),
+            store.path(),
+            None,
+            &wrapping,
+        )
+        .unwrap();
+
+        let guard = acquire_store_guard(store.path()).unwrap();
+        promote(
+            &guard,
+            store.path(),
+            StoreLayout::Folder,
+            &r2.snapshot_id,
+            &wrapping,
+        );
+
+        // Corrupt the anchor's blobs.idx; keep=1 would otherwise delete r1.
+        let idx = store
+            .path()
+            .join(&r2.snapshot_id)
+            .join(crate::agent::BLOBS_IDX_FILE);
+        crate::agent::make_writable_file(&idx);
+        std::fs::write(&idx, b"not-valid-json").unwrap();
+
+        let res = prune_folder_under_guard(&guard, &wrapping, 1);
+        assert!(
+            matches!(res, Err(RetentionError::Refused(_))),
+            "corrupt blobs.idx must refuse prune wholly: {res:?}"
+        );
+        assert!(
+            store.path().join(&r1.snapshot_id).is_dir(),
+            "older snapshot r1 must NOT be deleted when blobs.idx integrity gate fails"
+        );
     }
 }
