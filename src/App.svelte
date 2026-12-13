@@ -127,10 +127,18 @@
   // sets loadError=true. We surface a retryable error screen instead of a
   // permanent blank — without this the user gets an unresponsive window.
   const settingsLoadError = $derived(settings.loadError);
+  // True once settings loaded without error AND the user has accepted ToS.
+  // The edit participant starts here (including during Onboarding / StepWelcome)
+  // so coordinated transitions like Welcome → Restore Mode (`prepare_restart`)
+  // have a ready frontend participant without starting background subsystems
+  // (updater, sync, audio, pipeline, global shortcuts) before onboarding ends.
+  const editParticipantAllowed = $derived(
+    settingsLoaded && !settingsLoadError && termsAccepted,
+  );
   // True only once settings loaded without error AND the user has accepted ToS
   // and finished onboarding. All runtime subsystems (auto-update check,
-  // background sync, editor participant, global shortcuts, event listeners)
-  // activate strictly behind this gate.
+  // background sync, global shortcuts, event listeners) activate strictly
+  // behind this gate.
   const appReady = $derived(
     settingsLoaded && !settingsLoadError && termsAccepted && onboardingComplete,
   );
@@ -190,6 +198,7 @@
   // Theme sync is handled reactively via $effect above.
   let onGlobalKeydown: ((e: KeyboardEvent) => void) | null = null;
   let runtimeActive = false;
+  let editParticipantActive = false;
   let runtimeEpoch = 0;
   let destroyed = false;
 
@@ -216,7 +225,6 @@
   function stopAppRuntime() {
     runtimeActive = false;
     ++runtimeEpoch;
-    editParticipant.stop();
     if (onGlobalKeydown) {
       window.removeEventListener('keydown', onGlobalKeydown);
       onGlobalKeydown = null;
@@ -253,9 +261,6 @@
     runtimeActive = true;
     const epoch = ++runtimeEpoch;
     const isStale = () => destroyed || epoch !== runtimeEpoch;
-
-    // App-owned listener/session readiness; errors leave all editor input disabled.
-    void editParticipant.start().catch(() => {});
 
     // Load the BC MSP ICD-9 code set for post-generation validation of
     // SOAP-note codes. Non-blocking — chips render neutrally until it
@@ -511,6 +516,21 @@
     }
   }
 
+  // Keep the local edit participant ready as soon as ToS is accepted (including
+  // during Onboarding so StepWelcome → Restore Mode passes `prepare_restart`),
+  // while keeping all background subsystems gated behind `appReady` below.
+  $effect(() => {
+    if (editParticipantAllowed) {
+      if (!editParticipantActive && !destroyed) {
+        editParticipantActive = true;
+        void editParticipant.start().catch(() => {});
+      }
+    } else if (editParticipantActive) {
+      editParticipantActive = false;
+      editParticipant.stop();
+    }
+  });
+
   // Activate app-shell runtime strictly when settings loaded cleanly AND both
   // TermsGate and OnboardingWizard are committed complete. Re-runs automatically
   // if retrySettingsLoad() recovers or after onboarding finishes; tears down if
@@ -612,6 +632,10 @@
   onDestroy(() => {
     destroyed = true;
     stopAppRuntime();
+    if (editParticipantActive) {
+      editParticipantActive = false;
+      editParticipant.stop();
+    }
     deepLinkUnlisten?.();
     deepLinkUnlisten = null;
   });

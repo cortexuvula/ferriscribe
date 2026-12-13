@@ -222,19 +222,20 @@
           ? `“${folderPath.split(/[/\\]/).filter(Boolean).pop() ?? 'backup folder'}”`
           : 'backup folder';
     const phasesSeen = new Set(jobLines.map(inferJobPhase));
+    const phasesFailed = new Set(jobLines.filter((l) => l.kind === 'fail').map(inferJobPhase));
     const hasFailed =
-      jobResult?.outcome === 'failed' || jobLines.some((l) => l.kind === 'fail');
+      jobResult?.outcome === 'failed' || phasesFailed.size > 0;
     const lastPhase = jobLines.length > 0 ? inferJobPhase(jobLines[jobLines.length - 1]) : null;
     const phaseState = (
       id: 'preparing' | 'copying' | 'verifying',
       nextIds: Array<'copying' | 'verifying'>,
     ): 'done' | 'active' | 'fail' | 'pending' => {
+      if (phasesFailed.has(id) || (hasFailed && lastPhase === id)) return 'fail';
       if (!jobRunning && jobResult && jobResult.outcome !== 'failed' && jobResult.outcome !== 'skipped') {
         if (phasesSeen.has(id) || id === 'preparing') return 'done';
       }
       if (nextIds.some((n) => phasesSeen.has(n))) return 'done';
       if (phasesSeen.has(id)) {
-        if (hasFailed && lastPhase === id) return 'fail';
         if (!jobRunning) return 'done';
         return 'active';
       }

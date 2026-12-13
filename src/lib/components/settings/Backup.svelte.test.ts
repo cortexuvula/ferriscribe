@@ -1115,4 +1115,53 @@ describe('Settings → Backup pane (Wave 2 U3/U4 — verify key, test restore, r
     await new Promise((r) => setTimeout(r, 0));
     expect(screen.getByTestId('run-message').textContent).toContain('Backup verified');
   });
+
+  it('marks verifying step as failed (never done) when verification fails mid-run', async () => {
+    const jobHandlers: Array<(e: { payload: { kind: string; line: string; phase: string } }) => void> = [];
+    mockListen.mockImplementation(async (eventName: unknown, cb: unknown) => {
+      if (eventName === 'backup-job') {
+        jobHandlers.push(cb as (e: { payload: { kind: string; line: string; phase: string } }) => void);
+      }
+      return () => {};
+    });
+
+    let resolveRun!: (v: unknown) => void;
+    const runPromise = new Promise((r) => {
+      resolveRun = r;
+    });
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(JSON.parse(JSON.stringify(backendStatus({}))));
+      if (cmd === 'backup_run_now') return runPromise;
+      return Promise.resolve({});
+    });
+
+    render(Backup);
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    const emit = (payload: { kind: string; line: string; phase: string }) => {
+      for (const h of jobHandlers) h({ payload });
+    };
+    emit({ kind: 'step', line: 'building v4 snapshot…', phase: 'preparing' });
+    emit({ kind: 'step', line: 'copying encrypted snapshot…', phase: 'copying' });
+    await new Promise((r) => setTimeout(r, 0));
+    const stepper = screen.getByTestId('backup-phase-stepper');
+    expect(stepper.querySelectorAll('.phase-step')[1]?.className).toContain('active');
+
+    emit({ kind: 'step', line: 'drilling the target copy…', phase: 'verifying' });
+    emit({ kind: 'fail', line: 'corrupt blob checksum', phase: 'verifying' });
+    resolveRun({ outcome: 'failed', statusWriteFailed: false });
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    const steps = screen.getByTestId('backup-phase-stepper').querySelectorAll('.phase-step');
+    expect(steps[0]?.className).toContain('done');
+    expect(steps[1]?.className).toContain('done');
+    expect(steps[2]?.className).toContain('fail');
+    expect(steps[2]?.className).not.toContain('done');
+  });
 });

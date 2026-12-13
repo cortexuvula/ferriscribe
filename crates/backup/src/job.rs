@@ -55,11 +55,34 @@ pub struct JobConfig {
 // stored-point/re-assembled exhaustive drill → authenticated anchor
 // promotion → anchor-aware prune/GC under the store-wide guard).
 
+/// Coarse progress phase attached to every [`JobEvent`] so live UI steppers
+/// stay accurately synced with the actual stage in progress (including checks
+/// and errors inside that stage) instead of guessing from text substrings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobPhase {
+    Preparing,
+    Copying,
+    Verifying,
+    Skipped,
+}
+
+impl JobPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Copying => "copying",
+            Self::Verifying => "verifying",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
 /// Human-facing progress lines (also emitted as app events). PHI-free.
 #[derive(Debug, Clone)]
 pub struct JobEvent {
     pub line: String,
     pub kind: JobEventKind,
+    pub phase: JobPhase,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +248,7 @@ fn acquire_job_lock(data_dir: &Path) -> std::io::Result<JobLockOutcome> {
 struct EventSink<'a, F: FnMut(&JobEvent)> {
     events: Vec<JobEvent>,
     on_event: &'a mut F,
+    current_phase: JobPhase,
 }
 
 impl<'a, F: FnMut(&JobEvent)> EventSink<'a, F> {
@@ -232,10 +256,16 @@ impl<'a, F: FnMut(&JobEvent)> EventSink<'a, F> {
         Self {
             events: Vec::new(),
             on_event,
+            current_phase: JobPhase::Preparing,
         }
     }
 
-    fn push(&mut self, event: JobEvent) {
+    fn set_phase(&mut self, phase: JobPhase) {
+        self.current_phase = phase;
+    }
+
+    fn push(&mut self, mut event: JobEvent) {
+        event.phase = self.current_phase;
         (self.on_event)(&event);
         self.events.push(event);
     }
@@ -277,6 +307,7 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
     let _lock = match acquire_job_lock(&cfg.data_dir) {
         Ok(JobLockOutcome::Acquired(lock)) => lock,
         Ok(JobLockOutcome::Contended) => {
+            events.set_phase(JobPhase::Skipped);
             events.push(step("skipped: another backup job is already running"));
             return JobOutcome {
                 status: BackupRunStatus {
@@ -608,6 +639,8 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
                 // (b) Qualified upload + bounded CURRENT readback over the
                 // checked transport — no store/DB/artifact locks held
                 // across the network (Stage07 B2b2 §3–4).
+                events.set_phase(JobPhase::Copying);
+                events.push(step("uploading encrypted snapshot to backup server…"));
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -697,6 +730,8 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
                         // (c) Bounded CURRENT readback — an observation of the
                         // INDEPENDENT verifier's promotion, never a wait, never
                         // a spawn, never a challenge.
+                        events.set_phase(JobPhase::Verifying);
+                        events.push(step("checking remote verification status…"));
                         let current =
                             source_remote::read_current(&transport.retention, expect).await;
                         Ok(Some((pending, current)))
@@ -868,6 +903,8 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
                     })?;
                     // CAS publication from the PRIVATE payloads only (no
                     // later reads from live audio).
+                    events.set_phase(JobPhase::Copying);
+                    events.push(step("copying encrypted snapshot to backup folder…"));
                     let (_pushed, push_stats) = crate::store::push_to_folder(
                         &local_dir,
                         path,
@@ -891,6 +928,10 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
                     pushed_to = Some(path.display().to_string());
 
                     // Exact re-assembled TARGET copy + exhaustive drill.
+                    events.set_phase(JobPhase::Verifying);
+                    events.push(step(
+                        "drilling the target copy (re-assembled + exhaustive v4)",
+                    ));
                     std::fs::create_dir_all(staging).map_err(|e| JobFail {
                         msg: format!("drill staging: {e}"),
                         snapshot_id: Some(built.clone()),
@@ -909,9 +950,6 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
                         pushed_to: pushed_to.clone(),
                         destination_missing: false,
                     })?;
-                    events.push(step(
-                        "drilling the target copy (re-assembled + exhaustive v4)",
-                    ));
                     #[cfg(all(unix, feature = "synthetic-native"))]
                     crate::synthetic_native::before_target_drill(&assembled).map_err(|_| {
                         JobFail {
@@ -1016,6 +1054,8 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
                     // Commit: same-volume rename of the private staged
                     // candidate into the eligible local namespace — the
                     // store guard is held across the rename.
+                    events.set_phase(JobPhase::Copying);
+                    events.push(step("committing encrypted snapshot to local backup store…"));
                     let committed = out_dir.join(&built);
                     std::fs::rename(&local_dir, &committed).map_err(|e| JobFail {
                         msg: format!("local commit failed: {e}"),
@@ -1025,6 +1065,7 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
                     })?;
                     // Exhaustive drill on the STORED local point (not the
                     // staged copy) immediately before promotion.
+                    events.set_phase(JobPhase::Verifying);
                     events.push(step("drilling the stored local point (exhaustive v4)"));
                     let stored_drill = drill::run_drill(&committed, &wrapping_key);
                     for check in &stored_drill.checks {
@@ -1346,18 +1387,21 @@ fn step(line: &str) -> JobEvent {
     JobEvent {
         line: line.into(),
         kind: JobEventKind::Step,
+        phase: JobPhase::Preparing,
     }
 }
 fn ok(line: &str) -> JobEvent {
     JobEvent {
         line: line.into(),
         kind: JobEventKind::Ok,
+        phase: JobPhase::Preparing,
     }
 }
 fn fail(line: &str) -> JobEvent {
     JobEvent {
         line: line.into(),
         kind: JobEventKind::Fail,
+        phase: JobPhase::Preparing,
     }
 }
 
@@ -4824,17 +4868,47 @@ mod tests {
             source_expectation: None,
             transport_loopback_test: false,
         };
-        let mut streamed: Vec<(JobEventKind, String)> = Vec::new();
+        let mut streamed: Vec<(JobPhase, JobEventKind, String)> = Vec::new();
         let outcome = run_backup_job_with_progress(&cfg, db_key, wrapping, &lease, |ev| {
-            streamed.push((ev.kind, ev.line.clone()));
+            streamed.push((ev.phase, ev.kind, ev.line.clone()));
         });
         assert_eq!(outcome.outcome(), JobAttemptOutcome::Verified);
         assert!(!streamed.is_empty());
-        let collected: Vec<(JobEventKind, String)> = outcome
+        let collected: Vec<(JobPhase, JobEventKind, String)> = outcome
             .events
             .iter()
-            .map(|e| (e.kind, e.line.clone()))
+            .map(|e| (e.phase, e.kind, e.line.clone()))
             .collect();
         assert_eq!(streamed, collected);
+
+        // Phases must progress monotonically Preparing -> Copying -> Verifying,
+        // with an explicit Copying start event BEFORE transfer completion and
+        // every subsequent target-drill check staying in Verifying (never
+        // reverting to Preparing).
+        let copy_start_idx = streamed
+            .iter()
+            .position(|(p, k, l)| {
+                *p == JobPhase::Copying && *k == JobEventKind::Step && l.contains("copying")
+            })
+            .expect("explicit copying phase-start event before transfer");
+        let copy_ok_idx = streamed
+            .iter()
+            .position(|(p, k, l)| {
+                *p == JobPhase::Copying && *k == JobEventKind::Ok && l.contains("pushed to")
+            })
+            .expect("copying completion event");
+        assert!(copy_start_idx < copy_ok_idx);
+
+        let verify_start_idx = streamed
+            .iter()
+            .position(|(p, k, _)| *p == JobPhase::Verifying && *k == JobEventKind::Step)
+            .expect("explicit verifying phase-start event");
+        assert!(copy_ok_idx < verify_start_idx);
+        assert!(
+            streamed[verify_start_idx..]
+                .iter()
+                .all(|(p, _, _)| *p == JobPhase::Verifying),
+            "all post-transfer drill checks and anchor events must stay in Verifying: {streamed:?}"
+        );
     }
 }

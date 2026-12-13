@@ -345,4 +345,26 @@ describe('App.svelte first-boot gating & privacy timing', () => {
     expect(mockGetSettings).not.toHaveBeenCalled();
     expect(mockStartAutoCheck).not.toHaveBeenCalled();
   });
+
+  it('starts editParticipant during onboarding (after ToS) so Welcome → Restore Mode succeeds without starting other subsystems', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: false,
+      auto_update_check: true,
+      sync_content: true,
+    });
+
+    render(App);
+    await screen.findByTestId('onboarding-wizard');
+
+    // Edit participant MUST be started during onboarding so prepare_restart succeeds.
+    await waitFor(() => expect(mockEditStart).toHaveBeenCalledTimes(1));
+
+    // All other subsystems MUST remain inactive during onboarding.
+    expect(mockStartAutoCheck).not.toHaveBeenCalled();
+    expect(mockStartBackgroundSync).not.toHaveBeenCalled();
+    expect(mockPipelineInit).not.toHaveBeenCalled();
+    expect(mockSubscribeContentSync).not.toHaveBeenCalled();
+  });
 });

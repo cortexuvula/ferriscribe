@@ -583,5 +583,40 @@ mod tests {
             "/tmp/m.json",
             "abcd",
         ]));
+
+        // Verify the complete generated trampoline invocation from
+        // `commands::recovery::build_relaunch_trampoline_args` passes
+        // `launch::prepare()` admission ordering (`--stage19-admission` first).
+        let raw = vec![
+            std::ffi::OsString::from("--stage19-admission"),
+            std::ffi::OsString::from("/tmp/m.json"),
+            std::ffi::OsString::from("abcd"),
+            std::ffi::OsString::from("--restore-mode"),
+        ];
+        let generated = crate::commands::recovery::build_relaunch_trampoline_args(&raw, 4242);
+        assert_eq!(generated[0], "--stage19-admission");
+        assert_eq!(generated[1], "/tmp/m.json");
+        assert_eq!(generated[2], "abcd");
+        let rest: Vec<String> = generated[3..]
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+        assert!(
+            validate_synthetic_extra_args(&rest_refs),
+            "generated synthetic trampoline invocation must pass launch::prepare(): {generated:?}"
+        );
+        let (pid, forwarded) =
+            crate::commands::recovery::parse_relaunch_trampoline_args(&generated)
+                .expect("trampoline parses generated synthetic invocation");
+        assert_eq!(pid, 4242);
+        assert_eq!(
+            forwarded,
+            vec![
+                std::ffi::OsString::from("--stage19-admission"),
+                std::ffi::OsString::from("/tmp/m.json"),
+                std::ffi::OsString::from("abcd"),
+            ]
+        );
     }
 }

@@ -313,6 +313,47 @@ pub(crate) fn filter_relaunch_args(args: &[OsString]) -> Vec<OsString> {
     out
 }
 
+/// Build the argument vector for the `--relaunch-after-pid` trampoline.
+///
+/// When the exiting process was launched under `synthetic-native` with a
+/// leading `--stage19-admission <manifest> <digest>` triplet, preserves that
+/// triplet at position 0 so `main.rs`'s `synthetic_native::launch::prepare()`
+/// admits the trampoline BEFORE `run_relaunch_trampoline_if_requested()` runs.
+/// The forwarded tail after `--` carries the filtered normal-mode args (with
+/// `--restore-mode` and any prior `--relaunch-after-pid` stripped).
+pub(crate) fn build_relaunch_trampoline_args(
+    raw_args: &[OsString],
+    parent_pid: u32,
+) -> Vec<OsString> {
+    let filtered = filter_relaunch_args(raw_args);
+    let mut out = Vec::with_capacity(filtered.len() + 6);
+    if filtered.len() >= 3 && filtered[0] == "--stage19-admission" {
+        out.extend_from_slice(&filtered[..3]);
+    }
+    out.push(OsString::from(RELAUNCH_AFTER_PID_FLAG));
+    out.push(OsString::from(parent_pid.to_string()));
+    if !filtered.is_empty() {
+        out.push(OsString::from("--"));
+        out.extend(filtered);
+    }
+    out
+}
+
+/// Parse `--relaunch-after-pid <pid> [-- <forwarded...>]` from process args
+/// (ignoring any leading `--stage19-admission <manifest> <digest>` prefix
+/// consumed earlier by `synthetic_native::launch::prepare()`).
+pub(crate) fn parse_relaunch_trampoline_args(args: &[OsString]) -> Option<(u32, Vec<OsString>)> {
+    let idx = args.iter().position(|a| a == RELAUNCH_AFTER_PID_FLAG)?;
+    let pid_os = args.get(idx + 1)?;
+    let parent_pid = pid_os.to_string_lossy().parse::<u32>().ok()?;
+    let mut tail_start = idx + 2;
+    if args.get(tail_start).is_some_and(|a| a == "--") {
+        tail_start += 1;
+    }
+    let forwarded = filter_relaunch_args(&args[tail_start..]);
+    Some((parent_pid, forwarded))
+}
+
 #[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -347,8 +388,10 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 /// Wait for `parent_pid` to exit (releasing single-instance ownership) up to
-/// `timeout`, then invoke `spawn_fn`. Testable core of the `--relaunch-after-pid`
-/// trampoline.
+/// `timeout`, then invoke `spawn_fn`. If the parent is still alive when
+/// `timeout` expires, returns `Err(ErrorKind::TimedOut)` WITHOUT calling
+/// `spawn_fn` so a replacement never races a live single-instance owner and
+/// disappears.
 pub(crate) fn relaunch_after_pid_with<F>(
     parent_pid: u32,
     timeout: Duration,
@@ -358,7 +401,16 @@ where
     F: FnOnce() -> std::io::Result<()>,
 {
     let deadline = Instant::now() + timeout;
-    while is_pid_alive(parent_pid) && Instant::now() < deadline {
+    while is_pid_alive(parent_pid) {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "parent pid {parent_pid} remained alive past relaunch deadline; \
+                     refusing to spawn replacement while single-instance ownership is held"
+                ),
+            ));
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     spawn_fn()
@@ -370,10 +422,7 @@ where
 /// or `None` for normal execution.
 pub fn run_relaunch_trampoline_if_requested() -> Option<i32> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let idx = args.iter().position(|a| a == RELAUNCH_AFTER_PID_FLAG)?;
-    let pid_os = args.get(idx + 1)?;
-    let parent_pid = pid_os.to_string_lossy().parse::<u32>().ok()?;
-    let forwarded = filter_relaunch_args(&args);
+    let (parent_pid, forwarded) = parse_relaunch_trampoline_args(&args)?;
     let res = relaunch_after_pid_with(parent_pid, Duration::from_secs(15), || {
         let launcher = resolve_relaunch_launcher()?;
         std::process::Command::new(launcher)
@@ -461,14 +510,10 @@ pub fn restart_app_from_recovery(app: tauri::AppHandle) -> AppResult<()> {
     if has_restore_flag {
         let launcher = resolve_relaunch_launcher()
             .map_err(|e| AppError::Other(format!("resolve relaunch binary: {e}")))?;
-        let filtered = filter_relaunch_args(&raw_args);
-        let mut cmd = std::process::Command::new(&launcher);
-        cmd.arg(RELAUNCH_AFTER_PID_FLAG)
-            .arg(std::process::id().to_string());
-        if !filtered.is_empty() {
-            cmd.arg("--").args(&filtered);
-        }
-        cmd.spawn()
+        let trampoline_args = build_relaunch_trampoline_args(&raw_args, std::process::id());
+        std::process::Command::new(&launcher)
+            .args(&trampoline_args)
+            .spawn()
             .map_err(|e| AppError::Other(format!("spawn relaunch trampoline: {e}")))?;
         tracing::info!("relaunching FerriScribe from --restore-mode via ordered PID trampoline");
         crate::commands::restart::flush_log_buffer();
@@ -846,13 +891,65 @@ struct ActiveRestoreSession {
 /// an opaque UUIDv4 `sessionId` (15-min TTL, max 1 session, zero disk writes).
 /// Always managed by Tauri (no `AppState` dependency) so Maintenance Restore
 /// Mode, Recovery Dialog, and Fatal Error Dialog share one session contract.
-#[derive(Default)]
-pub struct RestoreSessionStore(Mutex<Option<ActiveRestoreSession>>);
+///
+/// Actively schedules session-specific timed eviction so an idle preview
+/// drops and zeroizes its wrapping key and server token at TTL even if no
+/// subsequent IPC command ever arrives.
+pub struct RestoreSessionStore {
+    slot: Arc<Mutex<Option<ActiveRestoreSession>>>,
+    ttl: Duration,
+}
+
+impl Default for RestoreSessionStore {
+    fn default() -> Self {
+        Self::with_ttl(RESTORE_SESSION_TTL)
+    }
+}
 
 impl RestoreSessionStore {
+    pub(crate) fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(None)),
+            ttl,
+        }
+    }
+
+    fn schedule_eviction(&self, session_id: String) {
+        let slot = Arc::clone(&self.slot);
+        let ttl = self.ttl;
+        let evict = move || {
+            if let Ok(mut guard) = slot.lock()
+                && guard
+                    .as_ref()
+                    .is_some_and(|s| s.session_id == session_id && s.created_at.elapsed() >= ttl)
+            {
+                // Dropping the session zeroizes `wrapping_key` and `token`.
+                *guard = None;
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(ttl).await;
+                evict();
+            });
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("restore-session-evict".into())
+                .spawn(move || {
+                    std::thread::sleep(ttl);
+                    evict();
+                });
+        }
+    }
+
+    #[cfg(test)]
+    fn has_active_session(&self) -> bool {
+        self.slot.lock().is_ok_and(|g| g.is_some())
+    }
+
     fn put(&self, source: RestoreSessionSource, wrapping_key: Zeroizing<[u8; 32]>) -> String {
         let session_id = uuid::Uuid::new_v4().to_string();
-        if let Ok(mut slot) = self.0.lock() {
+        if let Ok(mut slot) = self.slot.lock() {
             // Replacing drops and zeroizes any previous session immediately.
             *slot = Some(ActiveRestoreSession {
                 session_id: session_id.clone(),
@@ -861,14 +958,15 @@ impl RestoreSessionStore {
                 wrapping_key,
             });
         }
+        self.schedule_eviction(session_id.clone());
         session_id
     }
 
     fn cancel(&self, session_id: &str) {
-        if let Ok(mut slot) = self.0.lock() {
-            let expired_or_match = slot.as_ref().is_some_and(|s| {
-                s.session_id == session_id || s.created_at.elapsed() > RESTORE_SESSION_TTL
-            });
+        if let Ok(mut slot) = self.slot.lock() {
+            let expired_or_match = slot
+                .as_ref()
+                .is_some_and(|s| s.session_id == session_id || s.created_at.elapsed() >= self.ttl);
             if expired_or_match {
                 *slot = None;
             }
@@ -877,7 +975,7 @@ impl RestoreSessionStore {
 
     fn take(&self, session_id: &str) -> AppResult<ActiveRestoreSession> {
         let mut slot = self
-            .0
+            .slot
             .lock()
             .map_err(|_| AppError::Other("restore session lock poisoned".into()))?;
         let Some(session) = slot.take() else {
@@ -885,7 +983,7 @@ impl RestoreSessionStore {
                 "Restore session expired or was cancelled — unlock your backup again.".into(),
             ));
         };
-        if session.created_at.elapsed() > RESTORE_SESSION_TTL {
+        if session.created_at.elapsed() >= self.ttl {
             return Err(AppError::InvalidInput(
                 "Restore session expired after 15 minutes — unlock your backup again.".into(),
             ));
@@ -901,8 +999,8 @@ impl RestoreSessionStore {
     }
 
     fn put_back_if_valid(&self, session: ActiveRestoreSession) {
-        if session.created_at.elapsed() <= RESTORE_SESSION_TTL
-            && let Ok(mut slot) = self.0.lock()
+        if session.created_at.elapsed() < self.ttl
+            && let Ok(mut slot) = self.slot.lock()
             && slot.is_none()
         {
             *slot = Some(session);
@@ -1115,7 +1213,13 @@ async fn inspect_server_inner(
     check_code: Option<String>,
     #[cfg(test)] loopback_test: bool,
 ) -> AppResult<RestoreInspectionDto> {
-    let token = Zeroizing::new(token.trim().to_string());
+    // Wrap the incoming String allocation in Zeroizing BEFORE any trimming so
+    // both the original raw buffer and any normalized copy are wiped on drop.
+    let mut token = Zeroizing::new(token);
+    if token.trim().len() != token.len() {
+        let normalized = Zeroizing::new(token.trim().to_string());
+        token = normalized;
+    }
     let url = url.trim().to_string();
     if url.is_empty() || token.is_empty() {
         return Err(AppError::InvalidInput(
@@ -1980,7 +2084,138 @@ mod tests {
                 "trampoline must wait for delayed parent shutdown (elapsed={:?})",
                 started.elapsed()
             );
+
+            // 2. Parent that outlives the deadline must return TimedOut WITHOUT
+            //    spawning a replacement (preventing single-instance self-termination).
+            let mut long_parent = std::process::Command::new("sleep")
+                .arg("5")
+                .spawn()
+                .expect("spawn long-lived parent");
+            let long_pid = long_parent.id();
+            let mut spawned_on_timeout = false;
+            let timeout_err = relaunch_after_pid_with(long_pid, Duration::from_millis(120), || {
+                spawned_on_timeout = true;
+                Ok(())
+            })
+            .expect_err("parent outliving deadline must fail closed");
+            let _ = long_parent.kill();
+            let _ = long_parent.wait();
+            assert_eq!(timeout_err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(
+                !spawned_on_timeout,
+                "replacement MUST NOT spawn while parent remains alive at timeout"
+            );
         }
+
+        // 3. Synthetic-native trampoline preserves `--stage19-admission <m> <d>`
+        //    at position 0 so `launch::prepare()` succeeds before the trampoline
+        //    parses `--relaunch-after-pid`, and parses back exactly one triplet
+        //    with `--restore-mode` stripped.
+        let synthetic_raw = vec![
+            OsString::from("--stage19-admission"),
+            OsString::from("/tmp/manifest.json"),
+            OsString::from("deadbeef"),
+            OsString::from("--restore-mode"),
+        ];
+        let trampoline_args = build_relaunch_trampoline_args(&synthetic_raw, 4242);
+        assert_eq!(trampoline_args[0], "--stage19-admission");
+        assert_eq!(trampoline_args[1], "/tmp/manifest.json");
+        assert_eq!(trampoline_args[2], "deadbeef");
+        assert_eq!(trampoline_args[3], "--relaunch-after-pid");
+        assert_eq!(trampoline_args[4], "4242");
+        assert_eq!(trampoline_args[5], "--");
+        assert_eq!(trampoline_args[6], "--stage19-admission");
+        let (parsed_pid, forwarded) = parse_relaunch_trampoline_args(&trampoline_args)
+            .expect("trampoline parses synthetic invocation");
+        assert_eq!(parsed_pid, 4242);
+        assert_eq!(
+            forwarded,
+            vec![
+                OsString::from("--stage19-admission"),
+                OsString::from("/tmp/manifest.json"),
+                OsString::from("deadbeef"),
+            ],
+            "forwarded args must preserve single admission triplet and strip --restore-mode"
+        );
+    }
+
+    #[test]
+    fn restore_session_store_actively_evicts_idle_session_at_ttl_without_further_calls() {
+        let store = RestoreSessionStore::with_ttl(Duration::from_millis(60));
+        let sid = store.put(
+            RestoreSessionSource::Server {
+                url: "https://backup.example.test".into(),
+                token: Zeroizing::new("secret-token".into()),
+                ca_pem: None,
+                loopback_test: false,
+            },
+            Zeroizing::new([0x33u8; 32]),
+        );
+        assert!(store.has_active_session());
+
+        // Wait past TTL without invoking take/cancel/put.
+        std::thread::sleep(Duration::from_millis(180));
+        assert!(
+            !store.has_active_session(),
+            "idle session must be actively dropped and zeroized at TTL without another command"
+        );
+        assert!(store.take(&sid).is_err());
+    }
+
+    #[test]
+    fn welcome_onboarding_transition_requires_ready_participant_and_commits_sentinel() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            medical_db::Database::open(&data_dir.path().join("medical.db"), None).unwrap(),
+        );
+        let coord = Arc::new(crate::edit_coordinator::EditCoordinator::new(db));
+        let ctx = crate::edit_coordinator::TrustedContext {
+            webview_label: "main".into(),
+        };
+
+        rt.block_on(async {
+            // Without an edit participant registered on "main", frontier check refuses.
+            assert!(
+                coord
+                    .check_frontier_webviews(&["main".to_string()])
+                    .await
+                    .is_err(),
+                "unready webview must be refused before participant starts"
+            );
+
+            // Once onboarding starts editParticipant on "main" and readies the frontier,
+            // freeze + ack + flush + commit succeeds cleanly and writes the sentinel.
+            let info = coord.begin_session(&ctx).await.unwrap();
+            coord.ready_frontier(&ctx, info.session_id).await.unwrap();
+            coord
+                .check_frontier_webviews(&["main".to_string()])
+                .await
+                .expect("ready onboarding participant satisfies frontier check");
+            let (attempt, owner) = coord.begin_frontier().await.unwrap();
+            assert!(owner);
+            coord.acknowledge_frontier(&ctx, attempt).await.unwrap();
+            assert!(matches!(
+                coord.frontier_phase(attempt).await,
+                crate::edit_coordinator::FrontierPhase::Sealed
+            ));
+            let mut flush = coord.start_frontier_flush(attempt).await.unwrap();
+            let settled = loop {
+                if let Some(res) = *flush.borrow_and_update() {
+                    break res;
+                }
+                flush.changed().await.unwrap();
+            };
+            assert!(settled, "empty onboarding frontier must flush cleanly");
+            coord.commit_frontier(attempt).await.unwrap();
+        });
+
+        write_restore_mode_sentinel(data_dir.path()).expect("write sentinel after frontier commit");
+        assert!(consume_restore_mode_sentinel(data_dir.path()));
+        assert!(!consume_restore_mode_sentinel(data_dir.path()));
     }
 
     #[test]

@@ -190,20 +190,20 @@
         ? 'backup server'
         : 'backup folder';
     const phasesSeen = new Set(jobLines.map(inferPhase));
+    const phasesFailed = new Set(jobLines.filter((l) => l.kind === 'fail').map(inferPhase));
     const hasFailed =
-      lastJobResult?.outcome === 'failed' ||
-      jobLines.some((l) => l.kind === 'fail');
+      lastJobResult?.outcome === 'failed' || phasesFailed.size > 0;
     const lastPhase = jobLines.length > 0 ? inferPhase(jobLines[jobLines.length - 1]) : null;
     const phaseState = (
       id: 'preparing' | 'copying' | 'verifying',
       nextIds: Array<'copying' | 'verifying'>,
     ): 'done' | 'active' | 'fail' | 'pending' => {
+      if (phasesFailed.has(id) || (hasFailed && lastPhase === id)) return 'fail';
       if (!jobRunning && lastJobResult && lastJobResult.outcome !== 'failed' && lastJobResult.outcome !== 'skipped') {
         if (phasesSeen.has(id) || id === 'preparing') return 'done';
       }
       if (nextIds.some((n) => phasesSeen.has(n))) return 'done';
       if (phasesSeen.has(id)) {
-        if (hasFailed && lastPhase === id) return 'fail';
         if (!jobRunning) return 'done';
         return 'active';
       }

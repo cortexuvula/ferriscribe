@@ -1652,28 +1652,6 @@ pub(crate) fn require_existing_wrapping_key() -> AppResult<[u8; 32]> {
     }
 }
 
-fn classify_job_event_phase(line: &str) -> &'static str {
-    let lower = line.to_ascii_lowercase();
-    if lower.contains("skipped:") {
-        "skipped"
-    } else if lower.contains("drilling the target")
-        || lower.contains("drilling the stored")
-        || lower.contains("re-assemble")
-        || lower.contains("durable recovery anchor")
-        || lower.contains("independent verifier")
-        || lower.contains("retention:")
-    {
-        "verifying"
-    } else if lower.contains("pushed to ")
-        || lower.contains("upload accepted")
-        || lower.contains("upload queued")
-    {
-        "copying"
-    } else {
-        "preparing"
-    }
-}
-
 #[tauri::command]
 pub async fn backup_run_now(
     app: tauri::AppHandle,
@@ -1767,7 +1745,7 @@ pub async fn backup_run_now(
                 job::JobEventKind::Fail => "fail",
                 job::JobEventKind::Step => "step",
             };
-            let phase = classify_job_event_phase(&event.line);
+            let phase = event.phase.as_str();
             let _ = app_for_job.emit(
                 "backup-job",
                 JobEventPayload {
@@ -1983,15 +1961,47 @@ pub async fn backup_escrow_print_content() -> AppResult<String> {
     .map_err(|e| AppError::Config(format!("print sheet task: {e}")))?
 }
 
+/// Cross-platform testable check for Windows handle file attributes:
+/// rejects any reparse point (symlink, junction, mount point) or non-regular file.
+#[cfg(any(windows, test))]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(any(windows, test))]
+fn validate_windows_handle_attributes(file_attributes: u32, is_file: bool) -> AppResult<()> {
+    if (file_attributes & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(AppError::InvalidInput(
+            "Refusing to remove a symbolic link or reparse point.".into(),
+        ));
+    }
+    if !is_file {
+        return Err(AppError::InvalidInput(
+            "Refusing to remove non-regular file.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// TOCTOU-safe, descriptor-verified local removal of a FerriScribe recovery
 /// artifact (`.txt` sheet or `.escrow` USB file).
 ///
 /// Validates the raw path BEFORE any canonicalization so symlinks cannot be
-/// disguised, opens with `O_NOFOLLOW` (Unix), verifies regular-file type,
-/// bounded size, and FerriScribe header/magic through THAT open descriptor,
-/// overwrites with zeros + `sync_all()` through that descriptor, verifies
-/// `(dev, ino)` identity before unlink (Unix), and unlinks.
+/// disguised, opens with non-following semantics (`O_NOFOLLOW` on Unix;
+/// `FILE_FLAG_OPEN_REPARSE_POINT` + exclusive `share_mode(0)` + `DELETE` access
+/// on Windows), verifies regular-file type, bounded size, and FerriScribe
+/// header/magic through THAT open descriptor/handle, overwrites with zeros +
+/// `sync_all()` through that descriptor/handle, and deletes safely:
+/// - Unix: re-verifies `(dev, ino)` identity before unlink.
+/// - Windows: verifies non-reparse handle identity via `GetFileInformationByHandle`
+///   and deletes directly through that verified handle via
+///   `SetFileInformationByHandle(FileDispositionInfo)` (no pathname reopen).
 pub(crate) fn delete_escrow_artifact_inner(path_str: &str) -> AppResult<()> {
+    delete_escrow_artifact_with_hook(path_str, |_| {})
+}
+
+fn delete_escrow_artifact_with_hook<F: FnOnce(&std::path::Path)>(
+    path_str: &str,
+    before_unlink: F,
+) -> AppResult<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let raw = PathBuf::from(path_str.trim());
     if !raw.is_absolute() {
@@ -2037,7 +2047,23 @@ pub(crate) fn delete_escrow_artifact_inner(path_str: &str) -> AppResult<()> {
             .open(&raw)
             .map_err(|e| AppError::InvalidInput(format!("Refusing to open artifact: {e}")))?
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const DELETE_ACCESS: u32 = 0x0001_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE_ACCESS)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&raw)
+            .map_err(|e| AppError::InvalidInput(format!("Refusing to open artifact: {e}")))?
+    };
+    #[cfg(not(any(unix, windows)))]
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2047,6 +2073,12 @@ pub(crate) fn delete_escrow_artifact_inner(path_str: &str) -> AppResult<()> {
     let fd_meta = file
         .metadata()
         .map_err(|e| AppError::Other(format!("inspect artifact descriptor: {e}")))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        validate_windows_handle_attributes(fd_meta.file_attributes(), fd_meta.is_file())?;
+    }
+    #[cfg(not(windows))]
     if !fd_meta.is_file() {
         return Err(AppError::InvalidInput(
             "Refusing to remove non-regular file.".into(),
@@ -2082,6 +2114,75 @@ pub(crate) fn delete_escrow_artifact_inner(path_str: &str) -> AppResult<()> {
         .and_then(|()| file.sync_all())
         .map_err(|e| AppError::Other(format!("overwrite artifact before removal: {e}")))?;
 
+    before_unlink(&raw);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct FileDispositionInfo {
+            delete_file: u8,
+        }
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: FileTime,
+            last_access_time: FileTime,
+            last_write_time: FileTime,
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                handle: *mut std::ffi::c_void,
+                info: *mut ByHandleFileInformation,
+            ) -> i32;
+            fn SetFileInformationByHandle(
+                handle: *mut std::ffi::c_void,
+                class: u32,
+                info: *const std::ffi::c_void,
+                size: u32,
+            ) -> i32;
+        }
+        let mut handle_info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        let ok_info =
+            unsafe { GetFileInformationByHandle(file.as_raw_handle(), handle_info.as_mut_ptr()) };
+        if ok_info == 0 {
+            return Err(AppError::Other(
+                "verify Windows handle identity before deletion failed".into(),
+            ));
+        }
+        let handle_info = unsafe { handle_info.assume_init() };
+        validate_windows_handle_attributes(handle_info.file_attributes, true)?;
+        let disp = FileDispositionInfo { delete_file: 1 };
+        let ok_del = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO_CLASS,
+                (&disp as *const FileDispositionInfo).cast(),
+                std::mem::size_of::<FileDispositionInfo>() as u32,
+            )
+        };
+        if ok_del == 0 {
+            return Err(AppError::Other(format!(
+                "mark verified Windows handle for deletion failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        drop(file);
+        return Ok(());
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -2096,10 +2197,13 @@ pub(crate) fn delete_escrow_artifact_inner(path_str: &str) -> AppResult<()> {
             ));
         }
     }
-    drop(file);
-    std::fs::remove_file(&raw)
-        .map_err(|e| AppError::Other(format!("remove local recovery artifact: {e}")))?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        drop(file);
+        std::fs::remove_file(&raw)
+            .map_err(|e| AppError::Other(format!("remove local recovery artifact: {e}")))?;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -5422,6 +5526,46 @@ mod tests {
             assert!(
                 real_sheet.exists(),
                 "symlink target must never be wiped/unlinked"
+            );
+        }
+
+        // 6. Windows handle attribute validator rejects reparse points and non-regular files.
+        assert!(validate_windows_handle_attributes(0x0080, true).is_ok());
+        assert!(
+            validate_windows_handle_attributes(WIN_FILE_ATTRIBUTE_REPARSE_POINT, true).is_err()
+        );
+        assert!(validate_windows_handle_attributes(0x0080, false).is_err());
+
+        // 7. Concurrent path swap before unlink is refused (Unix) or blocked by exclusive handle (Windows),
+        //    leaving the replacement file intact.
+        let raced = dir.path().join("raced-sheet.txt");
+        let replacement = dir.path().join("replacement.txt");
+        escrow::write_recovery_sheet(&raced, &key).unwrap();
+        std::fs::write(&replacement, b"precious clinical note").unwrap();
+        let swap_err = delete_escrow_artifact_with_hook(&raced.to_string_lossy(), |p| {
+            let _ = std::fs::rename(&replacement, p);
+        });
+        #[cfg(unix)]
+        {
+            assert!(
+                swap_err.is_err(),
+                "concurrent path swap before unlink must be refused"
+            );
+            assert_eq!(
+                std::fs::read(&raced).unwrap(),
+                b"precious clinical note",
+                "swapped-in file must NOT be unlinked"
+            );
+        }
+        #[cfg(windows)]
+        {
+            // Under exclusive share_mode(0), the concurrent rename is rejected by Windows
+            // and the verified handle is deleted while `replacement` survives intact.
+            swap_err.expect("exclusive handle deletion completes");
+            assert!(!raced.exists());
+            assert_eq!(
+                std::fs::read(&replacement).unwrap(),
+                b"precious clinical note"
             );
         }
     }
