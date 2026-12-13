@@ -313,6 +313,20 @@ describe('extractIcdCodesValidated', () => {
     expect(result[0].valid).toBe(true);
     expect(result[1].valid).toBeNull();
   });
+
+  it('keeps legacy descriptions scoped to each code system when bare codes overlap', () => {
+    const rows = extractIcdCodesValidated(
+      'ICD-9 Code: E02 — Eye diagnosis\nICD-10 Code: E02 — Thyroid diagnosis',
+      new Set(['E02']), 'both',
+    );
+    expect(rows.map((row) => row.description)).toEqual(['Eye diagnosis', 'Thyroid diagnosis']);
+
+    const withoutTitle = extractIcdCodesValidated(
+      'ICD-9 Code: E02 — Eye diagnosis\nICD-10 Code: E02',
+      new Set(['E02']), 'both',
+    );
+    expect(withoutTitle[1].description).toBeNull();
+  });
 });
 
 describe('extractIcdDescriptions', () => {
@@ -498,6 +512,21 @@ describe('billingCodesLabel', () => {
 
   it('defaults to the BC MSP ICD-9 label', () => {
     expect(billingCodesLabel()).toBe('Billing codes (ICD-9)');
+  });
+
+  it('labels persisted codes by their own kinds after the settings mode changes', () => {
+    const codes = resolveIcdCodes(
+      { icd_codes: [{ code: '401.9', kind: 'icd9' }] },
+      null, new Set(['401.9']), 'icd11',
+    );
+    expect(billingCodesLabel('icd11', codes)).toBe('Billing codes (ICD-9)');
+
+    const mixed = resolveIcdCodes(
+      { icd_codes: [{ code: 'BA00', kind: 'icd11' }, { code: 'I10', kind: 'icd10' }] },
+      null, null, 'icd9',
+    );
+    expect(billingCodesLabel('icd9', mixed)).toBe('Billing codes (ICD-10/ICD-11)');
+    expect(billingCodesLabel('icd11', [])).toBe('Billing codes (ICD-11)');
   });
 });
 

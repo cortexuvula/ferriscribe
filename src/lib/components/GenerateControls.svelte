@@ -202,7 +202,7 @@
           done={!!outputs[doc.type]}
           copyStatus={copyStatus[doc.type]}
           icdCodes={doc.type === 'soap' && recording ? soapIcdCodes : undefined}
-          icdLabel={billingCodesLabel(settings.state.icd_version)}
+          icdLabel={billingCodesLabel(settings.state.icd_version, soapIcdCodes)}
           generatedText={outputs[doc.type]}
           freshness={freshness[doc.type] ?? 'unknown'}
           progressText={liveProgressText(doc.type)}

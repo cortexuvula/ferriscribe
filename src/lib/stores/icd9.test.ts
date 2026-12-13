@@ -287,4 +287,28 @@ describe('Icd9Store — async validate_icd_codes cache lifecycle (integration U4
     expect(icd9.validationError).toBe(false);
     expect(icd9.validationCache.get('icd11:BA00')?.valid).toBe(true);
   });
+
+  it('validates a shared code after switching recordings while the old request is pending', async () => {
+    let finishOld!: (value: unknown) => void;
+    const result = {
+      code: 'BA00',
+      normalized_code: 'BA00',
+      kind: 'icd11',
+      valid: true,
+      official_description: 'Essential hypertension',
+      display_description: 'Essential hypertension',
+      uri: 'http://id.who.int/icd/entity/1172695424',
+    };
+    invokeMock
+      .mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }))
+      .mockResolvedValueOnce([result]);
+
+    const oldRequest = icd9.ensureValidated([{ code: 'BA00', kind: 'icd11' }], 'rec-A');
+    await icd9.ensureValidated([{ code: 'BA00', kind: 'icd11' }], 'rec-B');
+    finishOld([result]);
+    await oldRequest;
+
+    expect(icd9.validationCache.get('icd11:BA00')?.valid).toBe(true);
+    expect(icd9.validationError).toBe(false);
+  });
 });

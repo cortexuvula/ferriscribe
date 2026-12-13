@@ -120,12 +120,14 @@ export function icdValidationCacheKey(kind: IcdCodeKind, rawCode: string): strin
 /**
  * Collect the per-code descriptions embedded in note text. Keys are
  * uppercase-normalized bare codes (and canonical normalized forms for ICD-10).
- * First occurrence wins.
+ * First occurrence wins. When `kindFilter` is supplied, descriptions from
+ * other code systems are excluded even if their bare codes coincide.
  */
-export function extractIcdDescriptions(text: string): Map<string, string> {
+export function extractIcdDescriptions(text: string, kindFilter?: IcdCodeKind): Map<string, string> {
   const map = new Map<string, string>();
   for (const m of text.matchAll(ICD_DESC_LINE_RE)) {
     const kind = versionDigitsToKind(m[1]);
+    if (kindFilter !== undefined && kind !== kindFilter) continue;
     const rawCode = m[2]?.replace(/\.+$/u, '');
     const desc = (m[3] ?? m[4])?.trim();
     if (!rawCode || !desc || !isValidIcdSyntax(kind, rawCode)) continue;
@@ -273,12 +275,17 @@ export function extractIcdCodesValidated(
   mspDescriptions: ReadonlyMap<string, string> | null = null,
   validationCache: ReadonlyMap<string, IcdValidationResult> | null = null,
 ): ValidatedIcdCode[] {
-  const noteDescs = extractIcdDescriptions(text);
+  const descriptionsByKind = new Map<IcdCodeKind, Map<string, string>>();
   const byKey = new Map<string, ValidatedIcdCode>();
   for (const raw of extractIcdCodes(text)) {
     const bare = stripIcdPrefix(raw);
     const version = raw.match(/ICD[-\s]?(9|10|11)/i)?.[1] ?? '9';
     const kind = versionDigitsToKind(version);
+    let noteDescs = descriptionsByKind.get(kind);
+    if (!noteDescs) {
+      noteDescs = extractIcdDescriptions(text, kind);
+      descriptionsByKind.set(kind, noteDescs);
+    }
     const cacheKey = icdValidationCacheKey(kind, bare);
     const cached = validationCache?.get(cacheKey);
     const valid =
@@ -306,8 +313,17 @@ export function extractIcdCodesValidated(
   return [...byKey.values()];
 }
 
-/** Heading for the billing-code list, matching the configured ICD mode. */
-export function billingCodesLabel(mode: IcdMode = 'icd9'): string {
+/** Heading for the displayed codes, falling back to settings for an empty list. */
+export function billingCodesLabel(
+  mode: IcdMode = 'icd9',
+  codes: readonly ValidatedIcdCode[] = [],
+): string {
+  if (codes.length > 0) {
+    const present = new Set(codes.map((code) => code.kind ?? 'icd9'));
+    const kinds: IcdCodeKind[] = ['icd9', 'icd10', 'icd11'];
+    const labels = kinds.filter((kind) => present.has(kind)).map((kind) => `ICD-${kind.slice(3)}`);
+    return `Billing codes (${labels.join('/')})`;
+  }
   switch (mode) {
     case 'icd10':
       return 'Billing codes (ICD-10)';

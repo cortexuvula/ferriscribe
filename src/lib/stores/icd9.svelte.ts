@@ -96,6 +96,11 @@ class Icd9Store {
     if (contextKey !== undefined && contextKey !== this.activeContextKey) {
       this.activeContextKey = contextKey;
       this.contextGen += 1;
+      // Previous-context results will be discarded below, so they cannot
+      // satisfy a new context's requests for the same keys. Let the new
+      // context fetch them; token checks keep stale cleanup from removing
+      // the replacement requests' markers.
+      this.inFlightTokens.clear();
       this.validationError = false;
     }
     const reqGen = this.contextGen;

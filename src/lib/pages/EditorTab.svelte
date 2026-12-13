@@ -464,7 +464,7 @@
 
   {#if icdCodes.length > 0}
     <div class="icd-strip">
-      <IcdCodeList codes={icdCodes} label={billingCodesLabel(settings.state.icd_version)} />
+      <IcdCodeList codes={icdCodes} label={billingCodesLabel(settings.state.icd_version, icdCodes)} />
     </div>
   {/if}
 
