@@ -9,6 +9,28 @@ export const BANNER_SNOOZE_DAYS = 14;
 
 const DAY_MS = 24 * 3_600_000;
 
+const snoozeListeners = new Set<() => void>();
+
+function notifySnoozeListeners(): void {
+  for (const listener of snoozeListeners) {
+    try {
+      listener();
+    } catch {
+      // Never let one subscriber break others.
+    }
+  }
+}
+
+/** Subscribe to in-app snooze writes/clears so mounted setup nudges react
+ *  immediately (for example when onboarding finishes before its async
+ *  recording-count lookup resolves). */
+export function onBackupNudgeSnoozeChange(listener: () => void): () => void {
+  snoozeListeners.add(listener);
+  return () => {
+    snoozeListeners.delete(listener);
+  };
+}
+
 export interface BackupNudgeSnooze {
   source: 'onboarding' | 'banner' | 'legacy';
   snoozedAt: number;
@@ -94,6 +116,7 @@ export function snoozeBackupNudge(
   } catch {
     // Ignore storage failures in restricted contexts.
   }
+  notifySnoozeListeners();
 }
 
 export function clearBackupNudgeSnooze(): void {
@@ -103,6 +126,7 @@ export function clearBackupNudgeSnooze(): void {
   } catch {
     // Ignore storage failures.
   }
+  notifySnoozeListeners();
 }
 
 /**

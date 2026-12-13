@@ -33,9 +33,10 @@
   }
 
   async function remindMeLater() {
+    const countPromise = resolveAuthoritativeRecordingCount();
     const committed = await onFinish();
     if (!committed) return;
-    const currentCount = await resolveAuthoritativeRecordingCount();
+    const currentCount = await countPromise;
     snoozeBackupNudge('onboarding', currentCount);
   }
 </script>

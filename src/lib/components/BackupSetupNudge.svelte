@@ -3,7 +3,11 @@
   import { backupStatusStore } from '../stores/backupStatus.svelte';
   import { recordings } from '../stores/recordings.svelte';
   import { settingsNav } from '../stores/settingsNav.svelte';
-  import { shouldShowSetupNudge, snoozeBackupNudge } from '../utils/backupNudge';
+  import {
+    onBackupNudgeSnoozeChange,
+    shouldShowSetupNudge,
+    snoozeBackupNudge,
+  } from '../utils/backupNudge';
 
   /** Session-only hide after clicking "Set up backup" (returns on next launch
    *  until backup is genuinely configured). */
@@ -18,6 +22,12 @@
     if (!backupStatusStore.status && !backupStatusStore.loading) {
       void backupStatusStore.refresh();
     }
+    const unsubscribeSnooze = onBackupNudgeSnoozeChange(() => {
+      snoozeVersion++;
+    });
+    return () => {
+      unsubscribeSnooze();
+    };
   });
 
   // Authoritative active recording count (never paginated `recordings.list.length`)

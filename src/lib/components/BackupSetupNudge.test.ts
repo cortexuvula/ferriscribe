@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, fireEvent } from '@testing-library/svelte';
+import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BackupStatus } from '../api/backup';
 import { readBackupNudgeSnooze, snoozeBackupNudge } from '../utils/backupNudge';
 
 const mockNavigateTo = vi.fn();
+const mockCountRecordings = vi.fn<() => Promise<number>>(async () => 100);
 
 vi.mock('../stores/settingsNav.svelte', () => ({
   settingsNav: {
@@ -16,11 +17,12 @@ vi.mock('../api/recordings', async () => {
   const actual = await vi.importActual<typeof import('../api/recordings')>('../api/recordings');
   return {
     ...actual,
-    countRecordings: vi.fn(async () => 100),
+    countRecordings: (...args: unknown[]) => mockCountRecordings(...(args as [])),
   };
 });
 
 import BackupSetupNudge from './BackupSetupNudge.svelte';
+import StepBackup from './onboarding/StepBackup.svelte';
 import { backupStatusStore } from '../stores/backupStatus.svelte';
 import { recordings } from '../stores/recordings.svelte';
 
@@ -64,6 +66,8 @@ function unconfiguredStatus(): BackupStatus {
 beforeEach(() => {
   localStorage.clear();
   mockNavigateTo.mockReset();
+  mockCountRecordings.mockReset();
+  mockCountRecordings.mockResolvedValue(100);
   backupStatusStore.reset();
   recordings.list = [];
   recordings.activeTotal = null;
@@ -132,5 +136,44 @@ describe('BackupSetupNudge — authoritative count + reactive re-evaluation', ()
     };
     await Promise.resolve();
     expect(screen.queryByTestId('backup-setup-nudge')).toBeNull();
+  });
+
+  it('hides immediately when delayed onboarding countRecordings resolves after BackupSetupNudge already mounted', async () => {
+    let resolveCount!: (n: number) => void;
+    const delayedCount = new Promise<number>((resolve) => {
+      resolveCount = resolve;
+    });
+    mockCountRecordings.mockReturnValueOnce(delayedCount);
+
+    backupStatusStore.status = unconfiguredStatus();
+    recordings.activeTotal = 100;
+
+    // 1. User clicks "Remind me later" in onboarding; onFinish commits immediately
+    // while countRecordings() is still in flight.
+    const onFinish = vi.fn(async () => true);
+    render(StepBackup, {
+      props: {
+        onFinish,
+        onBack: vi.fn(),
+        finishing: false,
+        finishError: null,
+      },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Remind me later' }));
+    await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1));
+
+    // 2. Main app mounts BackupSetupNudge BEFORE countRecordings() resolves:
+    // no snooze has been written yet so the nudge renders initially.
+    render(BackupSetupNudge);
+    expect(screen.getByTestId('backup-setup-nudge')).toBeTruthy();
+
+    // 3. Delayed countRecordings() resolves -> StepBackup writes the snooze and
+    // BackupSetupNudge must reactively hide without remounting!
+    resolveCount(100);
+    await waitFor(() => {
+      expect(screen.queryByTestId('backup-setup-nudge')).toBeNull();
+    });
+    expect(readBackupNudgeSnooze()?.source).toBe('onboarding');
+    expect(readBackupNudgeSnooze()?.recordingCountAtSnooze).toBe(100);
   });
 });

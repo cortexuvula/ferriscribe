@@ -38,6 +38,7 @@ vi.mock('../../stores/settings.svelte', () => ({
 }));
 
 import BackupWizard from './BackupWizard.svelte';
+import { backupStatusStore } from '../../stores/backupStatus.svelte';
 
 const TRUST_EXPORT = JSON.stringify({
   version: 1,
@@ -90,6 +91,7 @@ function statusPayload(over: Record<string, unknown> = {}) {
 
 afterEach(() => {
   cleanup();
+  backupStatusStore.reset();
   mockInvoke.mockReset();
   mockOpen.mockReset();
   mockSettingsLoad.mockClear();
@@ -1104,5 +1106,108 @@ describe('BackupWizard (backup pipeline hardening regressions)', () => {
     resolveSameVolume({ sameVolume: true, overlapsPath: true });
     await waitFor(() => screen.getByTestId('same-volume-warning'));
     expect(genBtn.disabled).toBe(true);
+  });
+
+  it('U4: refreshes shared backupStatusStore after wizard mutations and failed first runs so stale Protected clears immediately', async () => {
+    // Seed global store with a previously Protected destination.
+    backupStatusStore.status = statusPayload({
+      everRan: true,
+      destinationKind: 'folder',
+      destinationPresent: true,
+      retentionQualified: true,
+      destPath: '/Volumes/OldUSB',
+      destDisplayName: 'OldUSB',
+      pushedTo: '/Volumes/OldUSB',
+    }) as never;
+
+    let currentBackendStatus = statusPayload({
+      everRan: true,
+      destinationKind: 'folder',
+      destinationPresent: true,
+      retentionQualified: true,
+      destPath: '/Volumes/OldUSB',
+      destDisplayName: 'OldUSB',
+      pushedTo: '/Volumes/OldUSB',
+      scheduleSupported: false,
+      wrappingKeyPresent: true,
+    });
+
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve({ ...currentBackendStatus });
+      if (cmd === 'backup_configure_agent') {
+        currentBackendStatus = statusPayload({
+          everRan: false,
+          destinationKind: 'agent',
+          destinationPresent: false,
+          retentionQualified: false,
+          remoteVerificationState: 'noAnchor',
+          sourceQualificationConfigured: true,
+          hasAppendToken: true,
+          targetUrl: 'https://backup.example.com/',
+          destPath: null,
+          destDisplayName: null,
+          scheduleSupported: false,
+          wrappingKeyPresent: true,
+        });
+        return Promise.resolve({
+          configured: true,
+          targetId: '0f0e0d0c-0b0a-4901-8201-030405060708',
+          scope: 'DEVICE',
+        });
+      }
+      if (cmd === 'backup_run_now') {
+        currentBackendStatus = statusPayload({
+          everRan: true,
+          destinationKind: 'agent',
+          destinationPresent: false,
+          retentionQualified: false,
+          remoteVerificationState: 'unavailable',
+          lastAttemptOutcome: 'failed',
+          lastAttemptFailure: 'connection refused',
+          failureCode: 'network_unreachable',
+          sourceQualificationConfigured: true,
+          hasAppendToken: true,
+          targetUrl: 'https://backup.example.com/',
+          scheduleSupported: false,
+          wrappingKeyPresent: true,
+        });
+        return Promise.resolve({ outcome: 'failed', statusWriteFailed: false });
+      }
+      return Promise.resolve({});
+    });
+
+    render(BackupWizard);
+    await waitFor(() => screen.getByTestId('card-agent'));
+
+    // Switching destination via Save target configuration immediately refreshes backupStatusStore.
+    await fireEvent.click(screen.getByTestId('card-agent'));
+    await fireEvent.input(screen.getByLabelText('Target URL'), {
+      target: { value: 'https://backup.example.com/' },
+    });
+    await fireEvent.input(screen.getByLabelText('Append token'), {
+      target: { value: 'tok-new' },
+    });
+    await fireEvent.input(screen.getByLabelText(/Admin trust export/), {
+      target: { value: TRUST_EXPORT },
+    });
+    await fireEvent.click(screen.getByTestId('save-target-config'));
+
+    await waitFor(() => {
+      expect(backupStatusStore.status?.destinationKind).toBe('agent');
+      expect(backupStatusStore.status?.retentionQualified).toBe(false);
+    });
+
+    // Advance to Step 4 and run a failing backup without clicking Done:
+    // backupStatusStore must immediately reflect the failed run.
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await fireEvent.click(screen.getByLabelText(/I still have my printed recovery sheet/i));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+
+    await waitFor(() => {
+      expect(backupStatusStore.status?.lastAttemptOutcome).toBe('failed');
+      expect(backupStatusStore.status?.remoteVerificationState).toBe('unavailable');
+    });
   });
 });

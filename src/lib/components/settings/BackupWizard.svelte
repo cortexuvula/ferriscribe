@@ -3,6 +3,7 @@
   import { open } from '@tauri-apps/plugin-dialog';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { settings } from '../../stores/settings.svelte';
+  import { backupStatusStore } from '../../stores/backupStatus.svelte';
   import { formatError } from '../../types/errors';
   import { formatBytesHuman } from '../../utils/backupErrors';
   import {
@@ -131,8 +132,15 @@
     statusRefreshing = true;
     refreshError = null;
     try {
-      const s = await getBackupStatus();
+      const s = await backupStatusStore.refresh();
       if (wizardDisposed || seq !== refreshSeq) return;
+      if (!s) {
+        if (backupStatusStore.error) {
+          statusRefresh = null;
+          refreshError = backupStatusStore.error;
+        }
+        return;
+      }
       const vp = s.verifiedRecoveryPoint;
       statusRefresh = {
         detail: vp
@@ -325,6 +333,7 @@
       hasStoredToken = true;
       agentToken = '';
       await settings.load();
+      void backupStatusStore.refresh();
     } catch (e) {
       if (!wizardDisposed) {
         saveError = formatError(e) || 'Could not save backup server settings.';
@@ -454,6 +463,7 @@
       }
       alreadyEscrowed = true;
       escrowVerified = true;
+      void backupStatusStore.refresh();
     } catch (e) {
       if (!wizardDisposed) {
         escrowResult = null;
@@ -504,6 +514,7 @@
       existingScheduleInstalled = true;
       manualOnlyChosen = false;
       await settings.load();
+      void backupStatusStore.refresh();
     } catch (e) {
       if (!wizardDisposed) {
         scheduleError = formatError(e) || 'Could not install the backup schedule.';
@@ -520,15 +531,18 @@
     scheduleError = null;
     folderSaveError = null;
     scheduleBusy = true;
+    let mutated = false;
     try {
       if (existingScheduleInstalled) {
         await uninstallBackupSchedule();
+        mutated = true;
         if (wizardDisposed) return;
         existingScheduleInstalled = false;
         scheduleInstalled = false;
       }
       if (kind === 'folder' && folderPath && persistedFolderPath !== folderPath) {
         const committed = await backupConfigureFolder(folderPath);
+        mutated = true;
         if (wizardDisposed) return;
         if (typeof settings.applyCommitted === 'function') {
           settings.applyCommitted(committed);
@@ -549,6 +563,7 @@
       }
     } finally {
       if (!wizardDisposed) scheduleBusy = false;
+      if (mutated) void backupStatusStore.refresh();
     }
   }
 
@@ -579,6 +594,7 @@
     } finally {
       unlisten?.();
       if (!wizardDisposed) jobRunning = false;
+      void backupStatusStore.refresh();
     }
   }
 
@@ -610,6 +626,7 @@
         storedAgentUrl = '';
         storedQualificationConfigured = false;
       }
+      void backupStatusStore.refresh();
       return true;
     } catch (e) {
       if (!wizardDisposed) {
