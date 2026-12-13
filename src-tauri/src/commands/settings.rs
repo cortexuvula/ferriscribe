@@ -194,6 +194,17 @@ pub async fn get_settings(state: tauri::State<'_, AppState>) -> AppResult<AppCon
     get_settings_inner(&state.db).await
 }
 
+/// Scrub secret fields from an `AppConfig` before returning it over Tauri IPC
+/// so plaintext secrets never reach the webview JS heap.
+///
+/// Every `#[tauri::command]` returning `AppConfig` must call this helper before
+/// returning. Callers that need to know whether a backup append token is stored
+/// read `BackupStatus.has_append_token`; `save_settings_config_locked` preserves
+/// the DB copy unconditionally.
+pub(crate) fn scrub_config_secrets(cfg: &mut AppConfig) {
+    cfg.backup_append_token = None;
+}
+
 /// Testable core of [`get_settings`].
 ///
 /// Distinguishes a missing `app_config` row (fresh install), a corrupt JSON
@@ -226,11 +237,7 @@ pub(crate) async fn get_settings_inner(db: &Arc<medical_db::Database>) -> AppRes
             config.onboarding_completed = true;
             SettingsRepo::save_config(&conn, &config)?;
         }
-        // Scrub the backup append token before returning over IPC so the
-        // plaintext secret never reaches the webview JS heap. Callers that need
-        // to know whether a token is stored read `BackupStatus.has_append_token`.
-        // (`save_settings_config_locked` preserves the DB copy unconditionally.)
-        config.backup_append_token = None;
+        scrub_config_secrets(&mut config);
         Ok(config)
     })
     .await

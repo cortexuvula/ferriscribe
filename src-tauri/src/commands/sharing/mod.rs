@@ -1242,7 +1242,7 @@ pub(crate) async fn use_paired_ai_provider_inner(
     let worker_token = token.clone();
     let worker_host = canonical_paired_host(&original, &winning_host);
 
-    let (updated_cfg, ai_handles) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+    let (mut updated_cfg, ai_handles) = tokio::task::spawn_blocking(move || -> AppResult<_> {
         let _mutation = worker_mutation;
         let conn = db.conn()?;
         let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)?;
@@ -1329,6 +1329,7 @@ pub(crate) async fn use_paired_ai_provider_inner(
         proxy_port,
         "adopted paired office server AI provider"
     );
+    crate::commands::settings::scrub_config_secrets(&mut updated_cfg);
     Ok(updated_cfg)
 }
 
@@ -2553,6 +2554,83 @@ mod remote_ai_capabilities_tests {
             .expect("clear ocr_model");
         assert_eq!(cleared.ocr_model, None);
         assert_eq!(cleared.ai_model, "Qwen3-32B");
+
+        test_unpair();
+    }
+
+    /// P1 #16: `use_paired_ai_provider_inner` must scrub `backup_append_token`
+    /// from its returned `AppConfig` so the plaintext secret never crosses
+    /// Tauri IPC into the webview JS heap, while keeping the SQLite copy intact.
+    #[tokio::test]
+    async fn use_paired_ai_provider_scrubs_backup_append_token_while_preserving_db_copy() {
+        use medical_core::types::settings::SecretString;
+
+        let _serial = test_app_data_guard().await;
+        let control = MockServer::start().await;
+        let omlx_proxy = MockServer::start().await;
+        let omlx_port = omlx_proxy.address().port();
+
+        Mock::given(method("GET"))
+            .and(path("/ports"))
+            .and(header("authorization", format!("Bearer {BEARER}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ollama": 11435,
+                "whisper": 8081,
+                "pairing": control.address().port(),
+                "lmstudio": null,
+                "omlx": omlx_port
+            })))
+            .mount(&control)
+            .await;
+
+        let config = AppConfig {
+            ai_provider: "ollama".into(),
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: 11435,
+            omlx_host: "localhost".into(),
+            omlx_port: 8000,
+            backup_target_url: Some("https://backup.clinic.local:8443".into()),
+            backup_append_token: Some(SecretString("super-secret-append-token".into())),
+            ..Default::default()
+        };
+        let ports = PairPorts {
+            ollama: 11435,
+            whisper: 8081,
+            pairing: control.address().port(),
+            lmstudio: None,
+            omlx: Some(omlx_port),
+            vocab: None,
+        };
+        let (state, _strings) =
+            paired_ai_state("127.0.0.1", None, ports, config, &["ollama_api_key"]).await;
+
+        let updated = use_paired_ai_provider_inner(
+            &state,
+            AiProviderId::Omlx,
+            Some("Qwen3-32B".into()),
+            None,
+        )
+        .await
+        .expect("switch to omlx");
+
+        assert_eq!(updated.ai_provider, "omlx");
+        assert!(
+            updated.backup_append_token.is_none(),
+            "plaintext backup_append_token must never be returned over IPC"
+        );
+        assert_eq!(
+            updated.backup_target_url.as_deref(),
+            Some("https://backup.clinic.local:8443")
+        );
+
+        let conn = state.db.conn().unwrap();
+        let persisted = medical_db::settings::SettingsRepo::load_config(&conn).unwrap();
+        assert_eq!(persisted.ai_provider, "omlx");
+        assert_eq!(
+            persisted.backup_append_token.as_ref().map(|s| s.0.as_str()),
+            Some("super-secret-append-token"),
+            "SQLite copy of backup_append_token must remain intact"
+        );
 
         test_unpair();
     }

@@ -893,13 +893,29 @@ fn parse_plist_binary_path(xml: &str) -> Option<PathBuf> {
     (!unescaped.trim().is_empty()).then(|| PathBuf::from(unescaped))
 }
 
-/// Atomically write raw plist bytes with owner-only (0600) permissions on Unix.
+/// Atomically write raw plist bytes with owner-only (0600) permissions on Unix,
+/// refusing pre-planted symlink destinations and syncing the parent directory
+/// after rename (matching `crates/backup/src/schedule.rs::write_plist_atomically`).
 fn write_plist_bytes_private(path: &std::path::Path, bytes: &[u8]) -> AppResult<()> {
     let parent = path
         .parent()
         .ok_or_else(|| AppError::Config("plist path has no parent directory".into()))?;
     std::fs::create_dir_all(parent)
         .map_err(|e| AppError::Config(format!("plist parent dir: {e}")))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(AppError::Config(
+                "refusing to write launchd plist through a symlink".into(),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(AppError::Config(format!(
+                "plist metadata check failed: {e}"
+            )));
+        }
+    }
     let tmp = parent.join(format!(
         ".ferriscribe-plist-{}.tmp",
         uuid::Uuid::new_v4().simple()
@@ -908,12 +924,16 @@ fn write_plist_bytes_private(path: &std::path::Path, bytes: &[u8]) -> AppResult<
         use std::io::Write;
         #[cfg(unix)]
         let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(&tmp)?
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?;
+            // Enforce exact 0600 on the open descriptor regardless of umask.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file
         };
         #[cfg(not(unix))]
         let mut f = std::fs::OpenOptions::new()
@@ -932,19 +952,41 @@ fn write_plist_bytes_private(path: &std::path::Path, bytes: &[u8]) -> AppResult<
         let _ = std::fs::remove_file(&tmp);
         return Err(AppError::Config(format!("plist rename failed: {e}")));
     }
+    #[cfg(unix)]
+    {
+        let df = std::fs::File::open(parent)
+            .map_err(|e| AppError::Config(format!("plist parent dir open failed: {e}")))?;
+        df.sync_all()
+            .map_err(|e| AppError::Config(format!("plist parent dir sync failed: {e}")))?;
+    }
     Ok(())
 }
 
-/// Reload a launchd plist via `launchctl` (best-effort, mirroring `schedule::install`).
+/// Invoke `launchctl load <plist>` (program injected for unit tests) and fail
+/// loudly on spawn failure or non-zero exit status, matching `schedule::install`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn reload_launchd_plist(path: &std::path::Path) {
+fn run_launchctl_load(program: &str, path: &std::path::Path) -> AppResult<()> {
+    let status = std::process::Command::new(program)
+        .args(["load", &path.to_string_lossy()])
+        .status()
+        .map_err(|e| AppError::Config(format!("failed to invoke launchctl load: {e}")))?;
+    if !status.success() {
+        return Err(AppError::Config(format!(
+            "launchctl load failed with exit status {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Reload a launchd plist via `launchctl` (best-effort unload, strict load —
+/// matching `schedule::install`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn reload_launchd_plist(path: &std::path::Path) -> AppResult<()> {
     let p = path.to_string_lossy();
     let _ = std::process::Command::new("launchctl")
         .args(["unload", &p])
         .status();
-    let _ = std::process::Command::new("launchctl")
-        .args(["load", &p])
-        .status();
+    run_launchctl_load("launchctl", path)
 }
 
 /// Roll back a plist file after a DB commit failure: restore previous bytes if
@@ -958,8 +1000,8 @@ fn restore_plist_at_path(
         Some(bytes) => {
             if let Err(e) = write_plist_bytes_private(plist_path, &bytes) {
                 warn!(error = %e, "failed to roll back backup schedule plist");
-            } else if run_launchctl {
-                reload_launchd_plist(plist_path);
+            } else if run_launchctl && let Err(e) = reload_launchd_plist(plist_path) {
+                warn!(error = %e, "failed to reload rolled-back backup schedule plist");
             }
         }
         None => {
@@ -1017,8 +1059,19 @@ fn sync_plist_at_path(
     destination: &EffectiveDestination,
     run_launchctl: bool,
 ) -> AppResult<Option<Vec<u8>>> {
-    if !plist_path.exists() {
-        return Ok(None);
+    match std::fs::symlink_metadata(plist_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(AppError::Config(
+                "refusing to sync launchd plist through a symlink".into(),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(AppError::Config(format!(
+                "failed to inspect installed backup schedule: {e}"
+            )));
+        }
     }
     let prev_bytes = std::fs::read(plist_path)
         .map_err(|e| AppError::Config(format!("failed to read installed backup schedule: {e}")))?;
@@ -1045,8 +1098,16 @@ fn sync_plist_at_path(
     );
     let rendered = schedule::render_plist(&cfg);
     write_plist_bytes_private(plist_path, rendered.as_bytes())?;
-    if run_launchctl {
-        reload_launchd_plist(plist_path);
+    if run_launchctl && let Err(e) = reload_launchd_plist(plist_path) {
+        if let Err(rb_err) = write_plist_bytes_private(plist_path, &prev_bytes) {
+            warn!(
+                error = %rb_err,
+                "failed to roll back backup schedule plist after launchctl load failure"
+            );
+        } else {
+            let _ = reload_launchd_plist(plist_path);
+        }
+        return Err(e);
     }
     Ok(Some(prev_bytes))
 }
@@ -1786,6 +1847,7 @@ pub(crate) async fn backup_configure_folder_with_plist(
                 }
                 return Err(e);
             }
+            crate::commands::settings::scrub_config_secrets(&mut config);
             Ok(config)
         },
     )
@@ -3685,5 +3747,64 @@ mod tests {
         assert!(!updated_folder_xml.contains("FERRISCRIBE_BACKUP_APPEND_TOKEN"));
         assert!(!updated_folder_xml.contains("fresh-rotated-tok"));
         assert!(!updated_folder_xml.contains("https://new.example:8443"));
+    }
+
+    #[test]
+    fn write_plist_bytes_private_is_owner_only_and_refuses_symlinks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("agent.plist");
+        write_plist_bytes_private(&path, b"<plist>v1</plist>").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"<plist>v1</plist>");
+
+        // No leftover temp sibling.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["agent.plist".to_string()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "plist must be 0600");
+
+            // Re-writing over a pre-existing looser-mode plist heals it atomically.
+            std::fs::remove_file(&path).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o644)
+                .open(&path)
+                .unwrap();
+            write_plist_bytes_private(&path, b"<plist>v2</plist>").unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "existing plist healed to 0600");
+            assert_eq!(std::fs::read(&path).unwrap(), b"<plist>v2</plist>");
+
+            // Pre-planted symlink must be refused without modifying its target.
+            let target = dir.path().join("victim.txt");
+            std::fs::write(&target, b"untouched").unwrap();
+            let link = dir.path().join("linked.plist");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = write_plist_bytes_private(&link, b"<plist>evil</plist>")
+                .expect_err("symlinked plist path must be refused");
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_launchctl_load_checks_exit_status() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("agent.plist");
+        std::fs::write(&path, b"<plist/>").unwrap();
+
+        run_launchctl_load("/usr/bin/true", &path).expect("exit 0 succeeds");
+        let err = run_launchctl_load("/usr/bin/false", &path)
+            .expect_err("non-zero launchctl exit must fail");
+        assert!(err.to_string().contains("launchctl load failed"), "{err}");
     }
 }
