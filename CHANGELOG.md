@@ -9,6 +9,44 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.92.0] — 2026-12-12 — Offline ICD-10-CM and WHO ICD-11 MMS coding support
+
+Adds full offline ICD-10-CM (US CDC/CMS FY2026) and WHO ICD-11 MMS (2025-01)
+diagnostic coding support alongside BC MSP ICD-9 (default), with an ICD Coding
+System selector in Settings → Prompts & Specialties and end-to-end pipeline
+wiring across SOAP generation, post-generation validation, and clinical agents.
+
+### Added
+- **Bundled offline ICD-10-CM & WHO ICD-11 MMS catalogs (`medical-core::icd`):**
+  Compressed, checksum-verified offline catalogs for FY2026 CDC/CMS ICD-10-CM
+  (74,719 billable codes, Public Domain) and WHO ICD-11 MMS 2025-01 (35,339
+  entries: 18,481 stems + 16,858 Chapter X extensions, CC BY-ND 3.0 IGO,
+  retaining unmodified official WHO titles and official WHO URIs with
+  parent-qualified/cluster-composed display labels kept separate). Lazy
+  per-system loading ensures unused catalogs consume zero runtime RAM.
+- **Settings → Prompts & Specialties ICD selector & About attributions:**
+  Choose between `ICD-9 (BC MSP)`, `ICD-10 (ICD-10-CM)`, and `ICD-11 (WHO MMS)`
+  (preserving legacy `"both"` configs if loaded), with BC MSP, CDC/CMS, and WHO
+  CC BY-ND 3.0 IGO attributions in Settings → About.
+- **Multi-standard SOAP generation & extraction:** Added `IcdVersion::Icd11` and
+  `IcdKind::Icd11`, generalized candidate selection and prompt assembly across
+  all nine bundled specialty packs (zero BC MSP leakage in ICD-10/ICD-11 modes
+  while preserving verbatim custom prompts and `SAFETY_BLOCK`), and added
+  strict ICD-10-CM (`U07.1`, dotless `S060X1A` → `S06.0X1A`) and WHO ICD-11 MMS
+  stem/extension/`&`/`/` postcoordination cluster parsing.
+- **Bounded `validate_icd_codes` IPC & per-request agent routing:** Added
+  bounded Rust batch validation (≤64 codes, ≤128 chars/code) backing reactive
+  frontend validation keyed by each persisted code's recorded `kind`, wired
+  per-request `AgentContext.icd_version` routing into `AgentOrchestrator` and
+  `chat_with_agent`, and replaced the 10-code agent lookup stub with real
+  3-catalog indexed `search_icd_codes`.
+
+### Fixed
+- Hardened the BC MSP ICD-9 pipeline (candidate selection, parent-qualified
+  descriptions, prompt templates, extractor edge cases, and UI parity).
+- Fixed ICD validation recording-switch races, per-code-kind billing-list
+  headings after Settings changes, and mixed-system inline description lookups.
+
 ## [0.90.0] — 2026-12-11 — Paired remote LLM and OCR capability discovery
 
 Extends the paired Office Server discovery pattern from STT to LLM and OCR
