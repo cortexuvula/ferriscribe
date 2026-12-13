@@ -107,8 +107,15 @@
       });
       if (!ok || disposed) return;
       message = null;
-      message = { kind: 'ok', text: await uninstallBackupSchedule() };
-      if (!disposed) await refresh();
+      const msg = await uninstallBackupSchedule();
+      // Backend mutation committed; refresh shared store even if pane unmounts.
+      const statusRefresh = backupStatusStore.refresh();
+      if (disposed) {
+        void statusRefresh;
+        return;
+      }
+      message = { kind: 'ok', text: msg };
+      await statusRefresh;
     } catch (e) {
       if (!disposed) {
         message = { kind: 'error', text: formatError(e) || 'schedule removal failed' };
@@ -147,10 +154,14 @@
         if (!proceed || disposed) return;
       }
       const updated = await backupConfigureFolder(picked);
-      if (disposed) return;
       settings.applyCommitted(updated);
+      const statusRefresh = backupStatusStore.refresh();
+      if (disposed) {
+        void statusRefresh;
+        return;
+      }
       message = { kind: 'ok', text: 'Backup folder updated.' };
-      await refresh();
+      await statusRefresh;
     } catch (e) {
       if (!disposed) {
         message = { kind: 'error', text: formatError(e) || 'Could not update backup folder.' };
@@ -172,13 +183,17 @@
     try {
       const [hour, minute] = parsed;
       await installBackupSchedule(hour, minute, null, null, null);
-      if (disposed) return;
+      const statusRefresh = backupStatusStore.refresh();
+      if (disposed) {
+        void statusRefresh;
+        return;
+      }
       scheduleTimeDirty = false;
       message = {
         kind: 'ok',
         text: `Daily backup time updated to ${pad2(hour)}:${pad2(minute)}.`,
       };
-      await refresh();
+      await statusRefresh;
     } catch (e) {
       if (!disposed) {
         message = { kind: 'error', text: formatError(e) || 'Could not update schedule time.' };
@@ -194,9 +209,13 @@
     message = null;
     try {
       const text = await refreshBackupToolCopy();
-      if (disposed) return;
+      const statusRefresh = backupStatusStore.refresh();
+      if (disposed) {
+        void statusRefresh;
+        return;
+      }
       message = { kind: 'ok', text };
-      await refresh();
+      await statusRefresh;
     } catch (e) {
       if (!disposed) {
         message = { kind: 'error', text: formatError(e) || 'Could not update the backup tool.' };
@@ -253,8 +272,8 @@
     } finally {
       if (!disposed) {
         jobRunning = false;
-        await refresh();
       }
+      await backupStatusStore.refresh();
     }
   }
 

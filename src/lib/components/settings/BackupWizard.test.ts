@@ -1210,4 +1210,156 @@ describe('BackupWizard (backup pipeline hardening regressions)', () => {
       expect(backupStatusStore.status?.remoteVerificationState).toBe('unavailable');
     });
   });
+
+  it('U4: still refreshes backupStatusStore when wizard unmounts while configureBackupAgent or installBackupSchedule is pending', async () => {
+    // 1. Deferred configureBackupAgent with unmount before resolution.
+    let resolveAgentSave!: (value: { configured: boolean; targetId: string; scope: string }) => void;
+    const pendingAgentSave = new Promise<{ configured: boolean; targetId: string; scope: string }>(
+      (resolve) => {
+        resolveAgentSave = resolve;
+      },
+    );
+
+    backupStatusStore.status = statusPayload({
+      everRan: true,
+      destinationKind: 'folder',
+      destinationPresent: true,
+      retentionQualified: true,
+      destPath: '/Volumes/OldUSB',
+      destDisplayName: 'OldUSB',
+    }) as never;
+
+    let backendStatus = statusPayload({
+      everRan: true,
+      destinationKind: 'folder',
+      destinationPresent: true,
+      retentionQualified: true,
+      destPath: '/Volumes/OldUSB',
+      destDisplayName: 'OldUSB',
+      scheduleSupported: true,
+      wrappingKeyPresent: true,
+    });
+
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve({ ...backendStatus });
+      if (cmd === 'backup_configure_agent') return pendingAgentSave;
+      return Promise.resolve({});
+    });
+
+    const first = render(BackupWizard);
+    await waitFor(() => screen.getByTestId('card-agent'));
+    await fireEvent.click(screen.getByTestId('card-agent'));
+    await fireEvent.input(screen.getByLabelText('Target URL'), {
+      target: { value: 'https://backup.example.com/' },
+    });
+    await fireEvent.input(screen.getByLabelText('Append token'), {
+      target: { value: 'tok-unmount' },
+    });
+    await fireEvent.input(screen.getByLabelText(/Admin trust export/), {
+      target: { value: TRUST_EXPORT },
+    });
+    await fireEvent.click(screen.getByTestId('save-target-config'));
+
+    // Unmount Settings while configureBackupAgent is still in flight.
+    first.unmount();
+
+    // Commit finishes after unmount -> shared backupStatusStore MUST refresh.
+    backendStatus = statusPayload({
+      everRan: false,
+      destinationKind: 'agent',
+      destinationPresent: false,
+      retentionQualified: false,
+      remoteVerificationState: 'noAnchor',
+      targetUrl: 'https://backup.example.com/',
+      destPath: null,
+      destDisplayName: null,
+      scheduleSupported: true,
+      wrappingKeyPresent: true,
+    });
+    resolveAgentSave({
+      configured: true,
+      targetId: '0f0e0d0c-0b0a-4901-8201-030405060708',
+      scope: 'DEVICE',
+    });
+
+    await waitFor(() => {
+      expect(backupStatusStore.status?.destinationKind).toBe('agent');
+      expect(backupStatusStore.status?.retentionQualified).toBe(false);
+    });
+
+    // 2. Deferred installBackupSchedule with unmount before resolution.
+    let resolveSchedule!: (value: string) => void;
+    const pendingSchedule = new Promise<string>((resolve) => {
+      resolveSchedule = resolve;
+    });
+
+    backupStatusStore.status = statusPayload({
+      everRan: true,
+      destinationKind: 'folder',
+      destinationPresent: true,
+      retentionQualified: true,
+      destPath: '/Volumes/OldUSB',
+      destDisplayName: 'OldUSB',
+      scheduleSupported: true,
+      wrappingKeyPresent: true,
+    }) as never;
+
+    backendStatus = statusPayload({
+      everRan: true,
+      destinationKind: 'folder',
+      destinationPresent: true,
+      retentionQualified: true,
+      destPath: '/Volumes/OldUSB',
+      destDisplayName: 'OldUSB',
+      scheduleSupported: true,
+      wrappingKeyPresent: true,
+    });
+
+    mockOpen.mockResolvedValue('/Volumes/NewUSB');
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve({ ...backendStatus });
+      if (cmd === 'backup_test_destination') {
+        return Promise.resolve({
+          writable: true,
+          freeBytes: 50_000_000_000,
+          problem: null,
+          isInsideAppData: false,
+          isRemovableVolume: true,
+          estimatedBackupBytes: 100_000,
+        });
+      }
+      if (cmd === 'backup_install_schedule') return pendingSchedule;
+      return Promise.resolve({});
+    });
+
+    const second = render(BackupWizard);
+    await waitFor(() => screen.getByTestId('card-usb'));
+    await fireEvent.click(screen.getByTestId('card-usb'));
+    await waitFor(() => screen.getByTestId('folder-probe-ok'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await fireEvent.click(screen.getByLabelText(/I still have my printed recovery sheet/i));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Turn on daily backups' }));
+
+    // Unmount Settings while installBackupSchedule is still in flight.
+    second.unmount();
+
+    backendStatus = statusPayload({
+      everRan: false,
+      destinationKind: 'folder',
+      destinationPresent: true,
+      retentionQualified: false,
+      destPath: '/Volumes/NewUSB',
+      destDisplayName: 'NewUSB',
+      scheduleInstalled: true,
+      scheduleSupported: true,
+      wrappingKeyPresent: true,
+    });
+    resolveSchedule('Daily backup scheduled');
+
+    await waitFor(() => {
+      expect(backupStatusStore.status?.destPath).toBe('/Volumes/NewUSB');
+      expect(backupStatusStore.status?.retentionQualified).toBe(false);
+    });
+  });
 });

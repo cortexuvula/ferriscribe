@@ -326,14 +326,21 @@
         agentToken.trim() ? agentToken.trim() : null,
         trustExport.trim() ? trustExport.trim() : null,
       );
-      if (wizardDisposed) return;
+      // Backend commit already landed — refresh shared global stores BEFORE
+      // checking disposal so closing Settings mid-save never leaves stale
+      // Protected status behind.
+      void backupStatusStore.refresh();
+      const settingsReload = settings.load();
+      if (wizardDisposed) {
+        void settingsReload;
+        return;
+      }
       savedConfig = { targetId: r.targetId, scope: r.scope, url: urlToSave };
       storedAgentUrl = urlToSave;
       storedQualificationConfigured = true;
       hasStoredToken = true;
       agentToken = '';
-      await settings.load();
-      void backupStatusStore.refresh();
+      await settingsReload;
     } catch (e) {
       if (!wizardDisposed) {
         saveError = formatError(e) || 'Could not save backup server settings.';
@@ -454,6 +461,9 @@
     sheetConfirmed = false;
     try {
       const res = await escrowInit(trimmedDir);
+      // Keychain/escrow mutation has committed; refresh shared status even if
+      // the wizard closes before verification finishes.
+      void backupStatusStore.refresh();
       await escrowVerify(res.sheetPath);
       await escrowVerify(res.usbPath);
       if (wizardDisposed) return;
@@ -463,7 +473,6 @@
       }
       alreadyEscrowed = true;
       escrowVerified = true;
-      void backupStatusStore.refresh();
     } catch (e) {
       if (!wizardDisposed) {
         escrowResult = null;
@@ -498,7 +507,14 @@
         kind === 'agent' && agentToken.trim() ? agentToken.trim() : null,
         kind === 'folder' ? folderPath : null,
       );
-      if (wizardDisposed) return;
+      // Schedule/destination commit already landed — refresh shared stores
+      // BEFORE checking disposal so closing Settings mid-save stays truthful.
+      void backupStatusStore.refresh();
+      const settingsReload = settings.load();
+      if (wizardDisposed) {
+        void settingsReload;
+        return;
+      }
       agentToken = '';
       if (kind === 'agent') {
         hasStoredToken = true;
@@ -513,8 +529,7 @@
       scheduleInstalled = true;
       existingScheduleInstalled = true;
       manualOnlyChosen = false;
-      await settings.load();
-      void backupStatusStore.refresh();
+      await settingsReload;
     } catch (e) {
       if (!wizardDisposed) {
         scheduleError = formatError(e) || 'Could not install the backup schedule.';
@@ -543,12 +558,12 @@
       if (kind === 'folder' && folderPath && persistedFolderPath !== folderPath) {
         const committed = await backupConfigureFolder(folderPath);
         mutated = true;
-        if (wizardDisposed) return;
         if (typeof settings.applyCommitted === 'function') {
           settings.applyCommitted(committed);
         } else {
-          await settings.load();
+          void settings.load();
         }
+        if (wizardDisposed) return;
         persistedFolderPath = folderPath;
         savedConfig = null;
         hasStoredToken = false;
@@ -614,19 +629,19 @@
     folderSaveBusy = true;
     try {
       const committed = await backupConfigureFolder(folderPath);
+      if (typeof settings.applyCommitted === 'function') {
+        settings.applyCommitted(committed);
+      } else {
+        void settings.load();
+      }
+      void backupStatusStore.refresh();
       if (!wizardDisposed) {
-        if (typeof settings.applyCommitted === 'function') {
-          settings.applyCommitted(committed);
-        } else {
-          await settings.load();
-        }
         persistedFolderPath = folderPath;
         savedConfig = null;
         hasStoredToken = false;
         storedAgentUrl = '';
         storedQualificationConfigured = false;
       }
-      void backupStatusStore.refresh();
       return true;
     } catch (e) {
       if (!wizardDisposed) {
