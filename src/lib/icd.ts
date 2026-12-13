@@ -28,35 +28,46 @@ export interface ValidatedIcdCode {
 
 /**
  * Per-line `ICD-9 Code: 847.2 — Sprain of lumbar` form the SOAP output
- * format mandates. Captures (code, description). Inline mentions like
- * "(ICD-9: 250.0)" carry no description and are intentionally unmatched —
- * their titles come from the MSP fallback map instead.
+ * format mandates, plus common LLM variants: leading bullet/list markers
+ * (`- `, `* `, `• `, `1. `), plural `Codes`, colon-separated descriptions
+ * (`847.2: Lumbar sprain`), and parenthesized descriptions
+ * (`847.2 (Lumbar sprain)`). Captures (code, dash/colon desc | paren desc).
+ * Inline mentions like "(ICD-9: 250.0)" carry no description and are
+ * intentionally unmatched — their titles come from the MSP fallback map.
  */
 const ICD_DESC_LINE_RE =
-  /^[ \t]*ICD[-\s]?\d+(?:\s+Code)?[\s:—–-]+([A-Z]?[\d.]+[A-Z]?)[ \t]*[—–-][ \t]*(.+?)[ \t]*$/gimu;
+  /^[ \t]*(?:(?:[-*•]|\d+\.)[ \t]+)?ICD[-\s]?\d+(?:\s+Codes?)?[\s:—–-]+([A-Z]?\d+(?:\.\d+)?[A-Z]?)[ \t]*(?:[—–:-][ \t]*(.+?)|\(\s*(.+?)\s*\))[ \t\r]*$/gimu;
 
 /**
- * Collect the per-code descriptions embedded in note text. Keys are the
- * bare codes exactly as captured (first occurrence wins — a note repeats
+ * Collect the per-code descriptions embedded in note text. Keys are
+ * uppercase-normalized bare codes (first occurrence wins — a note repeats
  * a code line only when the model duplicated it).
  */
 export function extractIcdDescriptions(text: string): Map<string, string> {
   const map = new Map<string, string>();
   for (const m of text.matchAll(ICD_DESC_LINE_RE)) {
-    const code = m[1];
-    const desc = m[2]?.trim();
+    const code = m[1]?.toUpperCase();
+    const desc = (m[2] ?? m[3])?.trim();
     if (code && desc && !map.has(code)) map.set(code, desc);
   }
   return map;
 }
 
 /**
- * Soften the MSP source's ALL-CAPS descriptions ("LUMBAR") into title
- * case for the billing-code list. Note-written descriptions are already
+ * Soften the MSP source's ALL-CAPS descriptions ("LUMBAR",
+ * "ESSENTIAL HYPERTENSION: NOT SPECIFIED AS MALIGNANT OR BENIGN") into
+ * title case for the billing-code list, keeping possessives like
+ * "Whipple's" readable. Note-written descriptions are already
  * sentence-cased and pass through untouched.
  */
 function toDisplayCase(desc: string): string {
-  return desc.toLowerCase().replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  return desc
+    .toLowerCase()
+    .replace(/\b[a-z]/g, (c, offset: number, str: string) =>
+      offset >= 2 && str[offset - 1] === "'" && /[a-z]/.test(str[offset - 2])
+        ? c
+        : c.toUpperCase(),
+    );
 }
 
 /**
@@ -84,12 +95,13 @@ function resolveDescription(
 }
 
 /**
- * Strip the `ICD-N` / `ICD-N Code:` prefix and surrounding brackets,
- * returning the bare code (e.g. "401.9", "V70.0", "01A").
+ * Strip the `ICD-N` / `ICD-N Code:` prefix (including `ICD9`, `ICD 9`,
+ * plural `Codes`, and `:`, `-`, `–`, `—` separators) and surrounding
+ * brackets, returning the bare code (e.g. "401.9", "V70.0", "01A").
  */
 export function stripIcdPrefix(raw: string): string {
   return raw
-    .replace(/^\(?\[?\s*ICD-\d+\s*(?:Code)?\s*:?\s*/iu, '')
+    .replace(/^\(?\[?\s*ICD[-\s]?\d+(?:\s*Codes?\b)?[\s:—–-]*/iu, '')
     .replace(/^[()[\s]+|[)\]\s]+$/gu, '')
     .trim();
 }
@@ -97,30 +109,32 @@ export function stripIcdPrefix(raw: string): string {
 /**
  * Normalize a bare code for membership comparison.
  *
- * The MSP list uses zero-padded numeric codes (`001.0`, `042`), but a
- * model may emit a trimmed form (`1.0`, `42`). This returns the set of
- * candidate forms to try (original + zero-padded) so callers can test
- * membership with any of them. Alpha-suffixed MSP codes (`01A`) and
- * V/E codes are returned unchanged.
+ * The MSP list uses uppercase alpha codes (`V70.0`, `01A`, `E01`) and
+ * zero-padded numeric codes (`001.0`, `042`), while a model may emit
+ * lowercase (`v70.0`, `01a`, `e01`) or trimmed numeric forms (`1.0`,
+ * `42`). Returns the deduplicated candidate forms to try (original,
+ * uppercase when different, and zero-padded numeric when different).
  */
 export function normalizedForms(code: string): string[] {
   const trimmed = code.trim();
   const forms = [trimmed];
+  const upper = trimmed.toUpperCase();
+  if (upper !== trimmed) forms.push(upper);
   // Pure-numeric codes: zero-pad the integer part to 3 digits.
-  const dotIdx = trimmed.indexOf('.');
+  const dotIdx = upper.indexOf('.');
   let padded: string | undefined;
   if (dotIdx > 0) {
-    const intPart = trimmed.slice(0, dotIdx);
-    const rest = trimmed.slice(dotIdx);
-    const n = Number(intPart);
-    if (Number.isInteger(n)) padded = String(n).padStart(3, '0') + rest;
-  } else {
-    const n = Number(trimmed);
-    if (Number.isInteger(n)) padded = String(n).padStart(3, '0');
+    const intPart = upper.slice(0, dotIdx);
+    const rest = upper.slice(dotIdx);
+    if (/^\d+$/.test(intPart)) {
+      padded = String(Number(intPart)).padStart(3, '0') + rest;
+    }
+  } else if (/^\d+$/.test(upper)) {
+    padded = String(Number(upper)).padStart(3, '0');
   }
   // Only include the padded form when it differs — avoids duplicates like
   // ["780","780"] for already-3-digit numeric codes.
-  if (padded !== undefined && padded !== trimmed) forms.push(padded);
+  if (padded !== undefined && !forms.includes(padded)) forms.push(padded);
   return forms;
 }
 
@@ -171,17 +185,35 @@ export function extractIcdCodesValidated(
 ): ValidatedIcdCode[] {
   const validateIcd9 = mode === 'icd9' || mode === 'both';
   const noteDescs = extractIcdDescriptions(text);
-  return extractIcdCodes(text).map((raw) => {
+  const byKey = new Map<string, ValidatedIcdCode>();
+  for (const raw of extractIcdCodes(text)) {
     const bare = stripIcdPrefix(raw);
-    const isIcd9 = /ICD-9/i.test(raw);
+    const version = raw.match(/ICD[-\s]?(\d+)/i)?.[1] ?? '';
+    const isIcd9 = version === '9';
     // Only validate ICD-9 codes when we're in a mode that uses ICD-9,
     // and never validate ICD-10 codes (no bundled list). This prevents
     // the wrong-set false warning (e.g. an ICD-10 code validated
     // against the ICD-9 MSP list in pure icd10 mode).
     const valid =
       isIcd9 && validateIcd9 ? validateIcdCode(raw, codeSet) : null;
-    return { raw, bare, valid, description: resolveDescription(bare, noteDescs, mspDescriptions) };
-  });
+    const row: ValidatedIcdCode = {
+      raw,
+      bare,
+      valid,
+      description: resolveDescription(bare, noteDescs, mspDescriptions),
+    };
+    // Deduplicate by (version, uppercase bare code) — first occurrence wins,
+    // backfilling description if first had none (matches icdCodesFromMetadata
+    // and prevents duplicate-row rendering on legacy notes).
+    const dedupKey = `${version}:${bare.trim().toUpperCase()}`;
+    const existing = byKey.get(dedupKey);
+    if (!existing) {
+      byKey.set(dedupKey, row);
+    } else if (!existing.description && row.description) {
+      existing.description = row.description;
+    }
+  }
+  return [...byKey.values()];
 }
 
 /** Heading for the billing-code list, matching the configured ICD mode. */
@@ -275,9 +307,10 @@ export function icdCodesFromMetadata(
       valid,
       description,
     };
-    const existing = byCode.get(bare);
+    const dedupKey = `${isIcd10 ? '10' : '9'}:${bare.trim().toUpperCase()}`;
+    const existing = byCode.get(dedupKey);
     if (!existing) {
-      byCode.set(bare, row);
+      byCode.set(dedupKey, row);
     } else if (!existing.description && row.description) {
       existing.description = row.description;
     }

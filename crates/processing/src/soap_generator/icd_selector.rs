@@ -14,9 +14,11 @@
 //!    tokens).
 //! 3. Score each entry: count of source tokens present in its
 //!    description-token set; +3 if a source token equals the bare code.
-//! 4. Always include a curated primary-care baseline and the routine-
-//!    encounter V-codes.
-//! 5. Sort by score desc, dedupe, cap at [`MAX_CANDIDATES`].
+//! 4. Prioritize strong transcript-scored matches, then fill remaining slots
+//!    from a curated primary-care baseline (preserving full baseline coverage
+//!    on sparse/empty visits without starving specialty or multi-problem visits).
+//! 5. Sort deterministically by score desc then code asc, dedupe, cap at
+//!    [`MAX_CANDIDATES`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -25,14 +27,30 @@ use medical_core::icd9::{self, Icd9Entry};
 use medical_core::types::PatientContext;
 
 /// Maximum candidate codes to inject into the prompt (~1.5-2.5k tokens).
-/// The baseline occupies guaranteed slots; the remainder are filled by
-/// transcript-scored matches.
-const MAX_CANDIDATES: usize = 40;
+const MAX_CANDIDATES: usize = 50;
 
-/// Compiled once — matches code-like substrings (dotted numeric or V/E codes)
-/// in the lowercased source text. Previously recompiled on every SOAP generation.
+/// Maximum slots reserved ahead of unmatched primary-care baseline entries
+/// for strong transcript-scored matches (`score >= 3`, i.e. multi-token
+/// description matches or verbatim code mentions).
+///
+/// Even when a transcript contains only single-token matches (`score <= 2`),
+/// raising `MAX_CANDIDATES` to 50 still gives at least 21 non-baseline slots
+/// (up from 11); when strong multi-token / verbatim specialty matches exist,
+/// they can claim up to 30 slots ahead of unmatched baseline entries while
+/// keeping at least 20 baseline slots on dense transcripts and all 29 on
+/// sparse/empty visits.
+const MAX_STRONG_SCORED_FIRST: usize = 30;
+
+/// Compiled once — matches code-like substrings in the lowercased source text:
+/// - dotted numeric codes (`401.9`, `786.5`, `053.20`)
+/// - dotted or nodot V/E codes (`V70.0`, `V67.51`, `V70`, `E01`, `E99`)
+/// - BC MSP alpha-suffixed codes (`01A`–`66B`)
+///
+/// Every match is validated against `code_to_idx` before inclusion, so
+/// non-code text matching these shapes (e.g. `"25a"`, `"e11"`) is ignored.
 static CODE_LIKE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?:\d{3}\.\d+[a-z]?|[ve]\d+\.\d+)").expect("code-like regex compiles")
+    regex::Regex::new(r"\b(?:\d{3}\.\d+[a-z]?|[ve]\d{2,3}(?:\.\d+)?|\d{2}[a-z])\b")
+        .expect("code-like regex compiles")
 });
 
 /// Single alternation regex matching any clinical abbreviation with word
@@ -65,6 +83,7 @@ const CLINICAL_ABBREVIATIONS: &[(&str, &str)] = &[
     ("MI", "myocardial infarction"),
     ("CP", "chest pain"),
     ("DM", "diabetes mellitus"),
+    ("HTN", "hypertension"),
     ("UTI", "urinary tract infection"),
     ("GERD", "gastroesophageal reflux"),
     ("COPD", "chronic obstructive pulmonary disease"),
@@ -84,15 +103,16 @@ const CLINICAL_ABBREVIATIONS: &[(&str, &str)] = &[
     ("IBD", "inflammatory bowel disease"),
 ];
 
-/// High-frequency BC primary-care codes, always included as a floor so
-/// the selector never blanks out common presentations.
+/// High-frequency BC primary-care codes, included as a fallback floor so
+/// the selector never blanks out common presentations on sparse/empty visits.
 ///
 /// Verified against the bundled MSP list — these codes all exist. Where
 /// the MSP list uses parent codes without trailing zeros (e.g. `786.5`
 /// not `786.50`), the MSP form is used.
 ///
-/// Kept to **29 entries** so the guaranteed slots never overflow
-/// [`MAX_CANDIDATES`] and leave room for transcript-scored additions.
+/// Strong transcript-scored matches (`score >= 3`) can claim up to
+/// [`MAX_STRONG_SCORED_FIRST`] slots ahead of unmatched baseline entries;
+/// on sparse/empty visits all **29 entries** fit well inside [`MAX_CANDIDATES`].
 ///
 /// **Clinical review note:** curated for a BC family-practice context.
 /// V70.0 (routine exam) is intentionally NOT in the baseline — MSP
@@ -247,16 +267,40 @@ pub fn select_icd9_candidates(
         }
     }
 
-    // 3. Always-include baseline — these survive the cap regardless of
-    //    score, so common presentations are never blanked out by
-    //    incidental noise.
-    let baseline_floor = 1;
-    let mut baseline: Vec<(usize, &'static Icd9Entry)> = Vec::new();
-    let mut seen_codes: HashSet<String> = HashSet::new();
+    // 3. Sort scored entries deterministically by score desc, then code asc
+    //    (candidate_indices is a HashSet whose iteration order is randomized).
+    scored.sort_by_key(|(score, entry)| (std::cmp::Reverse(*score), entry.code.as_str()));
+
     // Build a quick lookup from scored entries for baseline score retrieval.
     let scored_map: HashMap<&str, usize> =
         scored.iter().map(|(s, e)| (e.code.as_str(), *s)).collect();
+
+    let mut selected: Vec<(usize, &'static Icd9Entry)> = Vec::with_capacity(MAX_CANDIDATES);
+    let mut seen_codes: HashSet<String> = HashSet::with_capacity(MAX_CANDIDATES);
+
+    // 4a. Prioritize strong transcript-scored matches (`score >= 3`:
+    //     multi-token matches with specificity or verbatim code mentions) up
+    //     to MAX_STRONG_SCORED_FIRST so multi-problem and non-family-medicine
+    //     specialty visits are not starved by the 29-code primary-care baseline,
+    //     without letting noisy single-token matches (e.g. "fever" → typhoid)
+    //     evict baseline codes.
+    for (score, entry) in &scored {
+        if *score < 3 || selected.len() >= MAX_STRONG_SCORED_FIRST {
+            break;
+        }
+        if seen_codes.insert(entry.code.clone()) {
+            selected.push((*score, entry));
+        }
+    }
+
+    // 4b. Fill remaining slots from the primary-care baseline (preserving all
+    //     29 baseline codes on empty/sparse transcripts and providing a core
+    //     floor on dense transcripts).
+    let baseline_floor = 1;
     for code in PRIMARY_CARE_BASELINE {
+        if selected.len() >= MAX_CANDIDATES {
+            break;
+        }
         if let Some(entry) = icd9::find_by_code(code)
             && seen_codes.insert(entry.code.clone())
         {
@@ -264,17 +308,12 @@ pub fn select_icd9_candidates(
                 .get(entry.code.as_str())
                 .copied()
                 .unwrap_or(baseline_floor);
-            baseline.push((score, entry));
+            selected.push((score, entry));
         }
     }
 
-    // 4. Add transcript-scored entries not already in the baseline.
-    //    Sort scored entries by score desc BEFORE capping — otherwise low-
-    //    relevance entries that happen to appear early in the 7,122-entry
-    //    file would fill the non-baseline slots and push out higher-scoring
-    //    codes that appear later (e.g. the 780-799 Symptoms chapter).
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    let mut selected: Vec<(usize, &'static Icd9Entry)> = baseline;
+    // 4c. Fill any still-unused slots under MAX_CANDIDATES with remaining
+    //     transcript-scored matches (overflow strong matches or score == 1).
     for (score, entry) in &scored {
         if selected.len() >= MAX_CANDIDATES {
             break;
@@ -284,9 +323,10 @@ pub fn select_icd9_candidates(
         }
     }
 
-    // 5. Final sort by score desc for prompt presentation (baseline entries
-    //    that also scored well float to the top alongside scored matches).
-    selected.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    // 5. Final deterministic sort by score desc, then code asc for prompt
+    //    presentation (baseline entries that also scored well float to the
+    //    top alongside scored matches).
+    selected.sort_by_key(|(score, entry)| (std::cmp::Reverse(*score), entry.code.as_str()));
 
     selected.into_iter().map(|(_, e)| e.clone()).collect()
 }
@@ -307,12 +347,21 @@ fn tokenize(text: &str) -> Vec<String> {
     // tokens. The single-alternation regex borrows the input when nothing
     // matches — no per-pattern full-source copies.
     let expanded = ABBREV_ALTERNATION.replace_all(text, |caps: &regex::Captures| {
+        let m = caps.get(1).expect("capture group 1 always matches");
+        let abbr_lower = m.as_str().to_lowercase();
+        // Guard "PE" when used as a Physical Exam header/context ("PE: lungs
+        // clear", "PE - normal", "On PE, ...") so it does not falsely inject
+        // pulmonary embolism (415.1). Leaving it unexpanded causes the <3-char
+        // token filter below to drop it.
+        if abbr_lower == "pe" && is_physical_exam_pe(text, m.start(), m.end()) {
+            return m.as_str().to_string();
+        }
         // The alternation only matches listed abbreviations, so the lookup
         // always succeeds; the identity fallback is purely defensive.
         ABBREV_EXPANSIONS
-            .get(caps[1].to_lowercase().as_str())
-            .map(|expansion| expansion.to_string())
-            .unwrap_or_else(|| caps[1].to_string())
+            .get(abbr_lower.as_str())
+            .map(|expansion| (*expansion).to_string())
+            .unwrap_or_else(|| m.as_str().to_string())
     });
 
     expanded
@@ -328,6 +377,76 @@ fn tokenize(text: &str) -> Vec<String> {
         })
         .map(|s| s.to_lowercase())
         .collect()
+}
+
+/// Returns `true` when a matched `"PE"` token is used as the clinical
+/// "Physical Exam" section header or phrase rather than "pulmonary embolism".
+///
+/// Recognizes:
+/// - Section headers: `"PE: ..."`, `"PE : ..."`, `"PE - ..."`, `"PE — ..."`,
+///   `"PE – ..."`, or standalone `"PE\n..."`
+/// - Exam-descriptor phrases: `"PE normal"`, `"PE unremarkable"`,
+///   `"PE benign"`, `"PE deferred"`, `"PE findings"`, `"PE exam"`,
+///   `"PE examination"`, `"PE wnl"`
+/// - Preceded by `"on"` (`"on PE, lungs clear"`, `"on PE today"`), except when
+///   followed by pulmonary-embolism management terms (`"protocol"`,
+///   `"prophylaxis"`, `"workup"`, `"treatment"`, `"therapy"`).
+fn is_physical_exam_pe(text: &str, match_start: usize, match_end: usize) -> bool {
+    let before = &text[..match_start];
+    let after = &text[match_end..];
+    let after_hspace = after.trim_start_matches([' ', '\t']);
+
+    // 1. Section-header punctuation immediately following PE ("PE:", "PE - ...").
+    if after_hspace.starts_with(':') {
+        return true;
+    }
+    for dash in ['-', '–', '—'] {
+        if let Some(rest) = after_hspace.strip_prefix(dash)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return true;
+        }
+    }
+
+    // 2. Standalone header line ("PE\nLungs clear...").
+    let before_trimmed = before.trim_end_matches([' ', '\t']);
+    let line_start = before_trimmed.is_empty() || before_trimmed.ends_with('\n');
+    let line_end = after_hspace.starts_with('\n') || after_hspace.starts_with("\r\n");
+    if line_start && line_end {
+        return true;
+    }
+
+    // 3. Followed immediately by physical-exam descriptor words.
+    let next_word = after_hspace
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        next_word.as_str(),
+        "normal"
+            | "unremarkable"
+            | "benign"
+            | "deferred"
+            | "findings"
+            | "exam"
+            | "examination"
+            | "wnl"
+    ) {
+        return true;
+    }
+
+    // 4. Preceded by "on" ("on PE, abdomen soft"), unless followed by a
+    //    pulmonary-embolism management term ("on PE prophylaxis").
+    let prev_word = before_trimmed
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("");
+    prev_word.eq_ignore_ascii_case("on")
+        && !matches!(
+            next_word.as_str(),
+            "protocol" | "prophylaxis" | "workup" | "treatment" | "therapy"
+        )
 }
 
 /// Extract every maximal `[A-Za-z0-9.]+` run from the lowercased source,
@@ -399,11 +518,11 @@ fn code_mentioned(code: &str, mentioned: &HashSet<String>) -> bool {
 ///
 /// MSP prefers specific codes over vague ones. This function returns a
 /// small bonus or penalty:
-/// - **+1** for 4-5 digit codes (e.g. 250.40, 401.9) — more specific
-/// - **+1** for V-screening / family-history codes (V77.x, V16.x, V17.x,
+/// - **+1** for 4-5 digit dotted codes (e.g. 401.9, 250.3, 053.20) — more specific
+/// - **+1** for V-screening / family-history codes (V81.x, V77.x, V16.x, V17.x,
 ///   V18.x, V20.x) — preferred for wellness visits over V70.x
-/// - **-1** for V70.x codes — routine exam, MSP's least preferred
-/// - **0** for everything else (3-digit unspecified, other V/E codes)
+/// - **-1** for V70 / V70.x codes — routine exam, MSP's least preferred
+/// - **0** for everything else (3-digit unspecified, nodot V/E/alpha codes)
 fn specificity_adjustment(code: &str) -> i32 {
     if code.starts_with("V70.") || code == "V70" {
         return -1; // Non-specific routine exam
@@ -418,12 +537,14 @@ fn specificity_adjustment(code: &str) -> i32 {
     {
         return 1;
     }
-    // 4-5 digit numeric codes (has a dot and at least 2 digits after)
+    // 4-5 digit dotted codes (has a dot and at least 1 digit after).
+    // In BC MSP, 5,699 codes are 4-digit (XXX.X / VXX.X) and 360 are 5-digit
+    // (XXX.XX / VXX.XX); all specific dotted codes (except V70.* above) earn +1.
     let dot_count = code.matches('.').count();
     if dot_count == 1 {
         let after_dot = code.split('.').nth(1).unwrap_or("");
-        if after_dot.len() >= 2 {
-            return 1; // e.g. 250.40, 401.90
+        if !after_dot.is_empty() && after_dot.chars().all(|c| c.is_ascii_digit()) {
+            return 1; // e.g. 401.9, 250.3, 053.20, V72.0
         }
     }
     0
@@ -601,12 +722,14 @@ mod tests {
 
     #[test]
     fn tokenize_drops_stopwords_and_short_tokens() {
-        let tokens = tokenize("The patient has HTN and is ok");
+        let tokens = tokenize("The patient has HTN and cough and is ok");
         // "The", "and", "is", "ok", "patient" are stopwords/short.
         assert!(!tokens.iter().any(|t| t.eq_ignore_ascii_case("the")));
         assert!(!tokens.iter().any(|t| t.eq_ignore_ascii_case("patient")));
         assert!(!tokens.iter().any(|t| t.eq_ignore_ascii_case("ok")));
-        assert!(tokens.iter().any(|t| t.eq_ignore_ascii_case("htn")));
+        // "HTN" expands to "hypertension"; non-abbreviation terms stay as-is.
+        assert!(tokens.iter().any(|t| t == "hypertension"));
+        assert!(tokens.iter().any(|t| t == "cough"));
     }
 
     // ---- Regression guards for BUG-1 / BUG-2 ----
@@ -799,6 +922,305 @@ mod tests {
         assert!(
             codes.contains(&"723.1"),
             "723.1 (CERVICALGIA) must be in candidates for a neck-pain transcript. Got: {codes:?}"
+        );
+    }
+
+    // ---- Issue #5: Deterministic tie-breaking ----
+
+    #[test]
+    fn selection_is_deterministic_across_repeated_calls() {
+        // Transcript with many single-token matches that produce large tie groups.
+        let transcript = "Patient has fracture, dermatitis, neoplasm, and ulcer.";
+        let first: Vec<String> = select_icd9_candidates(transcript, None, None)
+            .into_iter()
+            .map(|e| e.code)
+            .collect();
+        for run in 1..20 {
+            let next: Vec<String> = select_icd9_candidates(transcript, None, None)
+                .into_iter()
+                .map(|e| e.code)
+                .collect();
+            assert_eq!(
+                first, next,
+                "selection differed on run {run} — tie-breaking must be deterministic"
+            );
+        }
+    }
+
+    #[test]
+    fn tied_scores_sort_by_code_ascending() {
+        // Empty transcript gives every baseline entry the same floor score (1),
+        // so the entire result must be strictly sorted by code ascending.
+        let selected = select_icd9_candidates("", None, None);
+        let codes: Vec<&str> = selected.iter().map(|e| e.code.as_str()).collect();
+        assert!(
+            codes.windows(2).all(|w| w[0] < w[1]),
+            "tied baseline entries must sort deterministically by code asc: {codes:?}"
+        );
+    }
+
+    // ---- Issue #6: specificity_adjustment rewards 4-digit BC MSP codes ----
+
+    #[test]
+    fn specificity_adjustment_rewards_four_and_five_digit_codes() {
+        // 4-digit dotted codes (the vast majority of BC MSP specific codes)
+        assert_eq!(specificity_adjustment("401.9"), 1);
+        assert_eq!(specificity_adjustment("250.3"), 1);
+        assert_eq!(specificity_adjustment("786.5"), 1);
+        assert_eq!(specificity_adjustment("V72.0"), 1);
+
+        // 5-digit dotted codes
+        assert_eq!(specificity_adjustment("053.20"), 1);
+        assert_eq!(specificity_adjustment("V67.51"), 1);
+
+        // V-screening / family-history codes keep +1 boost
+        assert_eq!(specificity_adjustment("V77.0"), 1);
+        assert_eq!(specificity_adjustment("V81.0"), 1);
+        assert_eq!(specificity_adjustment("V16.0"), 1);
+        assert_eq!(specificity_adjustment("V17.3"), 1);
+        assert_eq!(specificity_adjustment("V18.0"), 1);
+        assert_eq!(specificity_adjustment("V20.2"), 1);
+
+        // V70 routine exam penalty stays -1
+        assert_eq!(specificity_adjustment("V70.0"), -1);
+        assert_eq!(specificity_adjustment("V70"), -1);
+
+        // 3-digit unspecified and nodot alpha/E/V codes stay 0
+        assert_eq!(specificity_adjustment("401"), 0);
+        assert_eq!(specificity_adjustment("250"), 0);
+        assert_eq!(specificity_adjustment("477"), 0);
+        assert_eq!(specificity_adjustment("01A"), 0);
+        assert_eq!(specificity_adjustment("E01"), 0);
+
+        // Explicit 4-digit vs 3-digit preference
+        assert!(specificity_adjustment("401.9") > specificity_adjustment("401"));
+        assert!(specificity_adjustment("250.3") > specificity_adjustment("250"));
+    }
+
+    #[test]
+    fn four_digit_codes_rank_above_three_digit_parents_in_selection() {
+        // 250.0 (4-digit) should outrank 250 (3-digit) for "diabetes mellitus".
+        let dm = select_icd9_candidates("Follow-up for diabetes mellitus.", None, None);
+        let dm_codes: Vec<&str> = dm.iter().map(|e| e.code.as_str()).collect();
+        let pos_250_0 = dm_codes
+            .iter()
+            .position(|&c| c == "250.0")
+            .expect("250.0 should be selected");
+        if let Some(pos_250) = dm_codes.iter().position(|&c| c == "250") {
+            assert!(
+                pos_250_0 < pos_250,
+                "4-digit 250.0 should rank before 3-digit 250: {dm_codes:?}"
+            );
+        }
+
+        // 250.3 (4-digit) should outrank 250 (3-digit) for diabetic renal disease.
+        let dm_renal = select_icd9_candidates(
+            "Patient has diabetes with renal manifestations.",
+            None,
+            None,
+        );
+        let renal_codes: Vec<&str> = dm_renal.iter().map(|e| e.code.as_str()).collect();
+        let pos_250_3 = renal_codes
+            .iter()
+            .position(|&c| c == "250.3")
+            .expect("250.3 should be selected");
+        if let Some(pos_250) = renal_codes.iter().position(|&c| c == "250") {
+            assert!(
+                pos_250_3 < pos_250,
+                "4-digit 250.3 should rank before 3-digit 250: {renal_codes:?}"
+            );
+        }
+
+        // 401.9 (4-digit) should outrank 401 (3-digit) for essential hypertension.
+        let htn = select_icd9_candidates("Patient has essential hypertension.", None, None);
+        let htn_codes: Vec<&str> = htn.iter().map(|e| e.code.as_str()).collect();
+        let pos_401_9 = htn_codes
+            .iter()
+            .position(|&c| c == "401.9")
+            .expect("401.9 should be selected");
+        if let Some(pos_401) = htn_codes.iter().position(|&c| c == "401") {
+            assert!(
+                pos_401_9 < pos_401,
+                "4-digit 401.9 should rank before 3-digit 401: {htn_codes:?}"
+            );
+        }
+    }
+
+    // ---- Issue #7: Specialty / multi-problem visits not starved by baseline ----
+
+    #[test]
+    fn rich_specialty_transcript_gets_more_than_15_non_baseline_candidates() {
+        // Multi-problem specialty transcript spanning cardiology, psychiatry,
+        // orthopedics, dermatology, OB/GYN, and surgery — none in the 29-code
+        // family-medicine baseline. Previously capped at 11 non-baseline slots.
+        let transcript = "\
+            Patient presents with atrial fibrillation, pericarditis, mitral stenosis, \
+            congestive heart failure, bipolar disorder, panic disorder, schizophrenia, \
+            rotator cuff sprain, carpal tunnel syndrome, rheumatoid arthritis, \
+            plantar fasciitis, gout, psoriasis, cellulitis, eczema, endometriosis, \
+            preeclampsia, appendicitis, cholelithiasis, diverticulitis, ulcerative colitis, \
+            peptic ulcer disease, chronic kidney disease, sleep apnea, and iron deficiency anemia.";
+        let selected = select_icd9_candidates(transcript, None, None);
+        assert!(
+            selected.len() <= MAX_CANDIDATES,
+            "must respect MAX_CANDIDATES cap"
+        );
+
+        let baseline_codes: HashSet<&str> = PRIMARY_CARE_BASELINE.iter().copied().collect();
+        let non_baseline: Vec<&str> = selected
+            .iter()
+            .map(|e| e.code.as_str())
+            .filter(|code| !baseline_codes.contains(code))
+            .collect();
+        assert!(
+            non_baseline.len() > 15,
+            "rich specialty transcript should receive >15 non-baseline candidates \
+             (was previously starved at 11); got {}: {non_baseline:?}",
+            non_baseline.len()
+        );
+    }
+
+    #[test]
+    fn sparse_transcript_preserves_full_primary_care_baseline() {
+        let selected = select_icd9_candidates(
+            "Routine annual wellness check, labs reviewed, feeling fine.",
+            None,
+            None,
+        );
+        let codes: HashSet<&str> = selected.iter().map(|e| e.code.as_str()).collect();
+        for baseline in PRIMARY_CARE_BASELINE {
+            assert!(
+                codes.contains(baseline),
+                "sparse transcript must preserve baseline code {baseline}; got {codes:?}"
+            );
+        }
+    }
+
+    // ---- Issue #9: CODE_LIKE_RE and CLINICAL_ABBREVIATIONS ----
+
+    #[test]
+    fn code_like_regex_captures_alpha_suffix_and_nodot_e_and_v_codes() {
+        // Alpha-suffixed BC MSP additional code (01A: DIZZINESS, VERTIGO, INSOMNIA)
+        let alpha = select_icd9_candidates("Prior visit billed under 01A.", None, None);
+        let alpha_codes: Vec<&str> = alpha.iter().map(|e| e.code.as_str()).collect();
+        assert!(
+            alpha_codes.contains(&"01A"),
+            "alpha-suffixed code 01A mentioned verbatim must be selected: {alpha_codes:?}"
+        );
+
+        // Nodot BC MSP E-code (E01: HIGH REFRACTIVE ERROR)
+        let ecode = select_icd9_candidates("Optometry referral documented E01.", None, None);
+        let ecode_codes: Vec<&str> = ecode.iter().map(|e| e.code.as_str()).collect();
+        assert!(
+            ecode_codes.contains(&"E01"),
+            "nodot E-code E01 mentioned verbatim must be selected: {ecode_codes:?}"
+        );
+
+        // Nodot V-code (V70: GENERAL MEDICAL EXAMINATION)
+        let vcode = select_icd9_candidates("Previous chart referenced V70.", None, None);
+        let vcode_codes: Vec<&str> = vcode.iter().map(|e| e.code.as_str()).collect();
+        assert!(
+            vcode_codes.contains(&"V70"),
+            "nodot V-code V70 mentioned verbatim must be selected: {vcode_codes:?}"
+        );
+
+        // Non-existent code-like strings are safely ignored via code_to_idx lookup.
+        let bogus = select_icd9_candidates("Room 25a, corridor e11, suite v99.", None, None);
+        let bogus_codes: Vec<&str> = bogus.iter().map(|e| e.code.as_str()).collect();
+        assert!(!bogus_codes.contains(&"25A"));
+        assert!(!bogus_codes.contains(&"E11"));
+        assert!(!bogus_codes.contains(&"V99"));
+
+        // Word-boundary guard: embedded substrings inside larger words do not match.
+        assert!(CODE_LIKE_RE.find("level01a").is_none());
+        assert!(CODE_LIKE_RE.find("five70").is_none());
+    }
+
+    #[test]
+    fn htn_abbreviation_expands_to_hypertension() {
+        let tokens = tokenize("Patient has poorly controlled HTN");
+        assert!(
+            tokens.iter().any(|t| t == "hypertension"),
+            "HTN must expand to hypertension, got: {tokens:?}"
+        );
+
+        let selected = select_icd9_candidates("Follow-up for HTN, refilling ramipril.", None, None);
+        let codes: Vec<&str> = selected.iter().map(|e| e.code.as_str()).collect();
+        assert!(
+            codes.contains(&"401.9"),
+            "HTN transcript must surface 401.9: {codes:?}"
+        );
+        // 401.9 should rank ahead of unmatched baseline floor entries (e.g. V16.0).
+        let pos_401_9 = codes.iter().position(|&c| c == "401.9").unwrap();
+        let pos_v16_0 = codes.iter().position(|&c| c == "V16.0").unwrap();
+        assert!(
+            pos_401_9 < pos_v16_0,
+            "HTN-scored 401.9 should rank above unmatched baseline V16.0: {codes:?}"
+        );
+    }
+
+    #[test]
+    fn pe_physical_exam_does_not_inject_pulmonary_embolism() {
+        for sample in [
+            "PE: lungs clear, heart regular",
+            "PE : BP 120/80, HR 72",
+            "PE - normal heart and lungs",
+            "PE — unremarkable",
+            "PE – benign abdomen",
+            "PE\nGeneral: well appearing",
+            "On PE, lungs are clear bilaterally",
+            "PE normal, no distress",
+            "PE unremarkable today",
+            "PE deferred",
+        ] {
+            let tokens = tokenize(sample);
+            assert!(
+                !tokens.iter().any(|t| t == "pulmonary" || t == "embolism"),
+                "Physical exam sample {sample:?} must NOT expand PE to pulmonary embolism; got {tokens:?}"
+            );
+        }
+
+        let selected = select_icd9_candidates(
+            "PE: lungs clear, heart regular, abdomen soft and nontender.",
+            None,
+            None,
+        );
+        let codes: Vec<&str> = selected.iter().map(|e| e.code.as_str()).collect();
+        assert!(
+            !codes.contains(&"415.1"),
+            "PE: physical exam header must NOT inject pulmonary embolism (415.1): {codes:?}"
+        );
+    }
+
+    #[test]
+    fn pe_pulmonary_embolism_context_still_expands() {
+        for sample in [
+            "Rule out PE",
+            "History of PE and DVT",
+            "Suspected acute PE",
+            "Patient on PE prophylaxis",
+            "PE-related dyspnea",
+        ] {
+            let tokens = tokenize(sample);
+            assert!(
+                tokens.iter().any(|t| t == "pulmonary") && tokens.iter().any(|t| t == "embolism"),
+                "Pulmonary embolism sample {sample:?} should expand PE; got {tokens:?}"
+            );
+        }
+
+        let selected_ro = select_icd9_candidates("Acute dyspnea, rule out PE.", None, None);
+        let codes_ro: Vec<&str> = selected_ro.iter().map(|e| e.code.as_str()).collect();
+        assert!(
+            codes_ro.contains(&"415.1"),
+            "'rule out PE' should select 415.1 (pulmonary embolism): {codes_ro:?}"
+        );
+
+        let selected_hx =
+            select_icd9_candidates("History of PE, continuing anticoagulation.", None, None);
+        let codes_hx: Vec<&str> = selected_hx.iter().map(|e| e.code.as_str()).collect();
+        assert!(
+            codes_hx.contains(&"415.1"),
+            "'history of PE' should select 415.1 (pulmonary embolism): {codes_hx:?}"
         );
     }
 }

@@ -52,8 +52,11 @@ static BULLET_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" (- [A-Z
 
 /// SOAP section headers (lowercase) that should be separated by blank lines.
 const SECTION_HEADERS: &[&str] = &[
+    "icd-9 codes",
     "icd-9 code",
+    "icd-10 codes",
     "icd-10 code",
+    "icd codes",
     "icd code",
     "subjective",
     "objective",
@@ -168,7 +171,10 @@ pub fn postprocess_soap(raw: &str) -> (String, Vec<ExtractedIcdCode>) {
     let formatted = format_soap_paragraphs(&stripped);
     let (note, late_codes) = extract_icd_codes(&formatted);
     for late in late_codes {
-        match codes.iter_mut().find(|c| c.code == late.code) {
+        match codes
+            .iter_mut()
+            .find(|c| c.code.eq_ignore_ascii_case(&late.code) && c.kind == late.kind)
+        {
             Some(existing) => {
                 if existing.description.is_none() {
                     existing.description = late.description;
@@ -206,19 +212,93 @@ pub enum IcdKind {
     Icd10,
 }
 
-/// Per-line ICD code entry: `ICD-9 Code: 847.2 — Sprain of lumbar`. The
-/// description suffix is optional. Mirrors the frontend extractor's
-/// regex (`src/lib/icd.ts`) — keep the two in sync. Tolerates the
-/// prompt's documented variants: `ICD-9:`/`ICD9`/`ICD-9 Code:` prefixes,
-/// em-dash/en-dash/hyphen/colon separators, and optional surrounding
-/// whitespace. Stray prose ("ICD-9 codes were reviewed.") has no code
-/// body after the separator and does not match.
-static ICD_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+/// Matches a line beginning with an optional bullet/list prefix (`- `, `* `,
+/// `+ `, `• `, `1. `, `1) `) followed by an ICD-9 / ICD-10 label (`ICD-9:`,
+/// `ICD9`, `ICD-9 Code:`, `ICD-9 Codes:`, etc.) and a non-empty payload.
+/// Mirrors the frontend extractor's tolerance (`src/lib/icd.ts`).
+static ICD_LINE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?im)^[ \t]*ICD[-\s]?(?P<ver>9|10)(?:\s+Code)?[\s:—–-]+(?P<code>[A-Z]?[\d.]+[A-Z]?)(?:[ \t]*[—–-][ \t]*(?P<desc>.*))?[ \t\r]*$",
+        r"(?i)^[ \t]*(?:(?:[-*+•]|[0-9]+[.)])[ \t]*)?ICD[-\s]?(?P<ver>9|10)(?:\s+Codes?)?[\s:—–-]+(?P<rest>.+?)[ \t\r]*$",
     )
     .unwrap()
 });
+
+/// Matches one ICD code item with an optional description delimited by a dash
+/// (`—`/`–`/`-`), colon (`:`), or outer parentheses (`(...)`). Stray prose
+/// ("ICD-9 codes were reviewed." or "ICD-9 code 401.9 was discussed.") fails
+/// to match because it does not conform to this structure.
+static ICD_SINGLE_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?P<code>[A-Z]?\d{1,3}(?:\.[\dA-Z]{1,4})?[A-Z]?)(?:[ \t]*(?:[—–-][ \t]*(?P<dash_desc>.*)|:[ \t]*(?P<colon_desc>.*)|\((?P<paren_desc>[^)]*)\)))?$",
+    )
+    .unwrap()
+});
+
+/// Detects the start of a subsequent code item immediately after a comma or
+/// semicolon in a multi-code line (e.g. `401.9, 250.0` or
+/// `401.9 — Hypertension, 250.0 — Diabetes`) without splitting commas that
+/// appear inside a single description (`401.9 — Essential hypertension, unspecified`).
+static NEXT_CODE_ITEM_START_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[A-Z]?\d{1,3}(?:\.[\dA-Z]{1,4})?[A-Z]?(?:$|[ \t]*[,;—–\-:(])").unwrap()
+});
+
+/// Split a multi-code payload at commas/semicolons that lie outside
+/// parentheses and are immediately followed by another code item.
+fn split_icd_items(rest: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut paren_depth: usize = 0;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ',' | ';' if paren_depth == 0 => {
+                let after = rest[idx + ch.len_utf8()..].trim_start();
+                if NEXT_CODE_ITEM_START_RE.is_match(after) {
+                    parts.push(rest[start..idx].trim());
+                    start = idx + ch.len_utf8();
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.push(rest[start..].trim());
+    parts
+}
+
+/// Parse one SOAP line into one or more canonical [`ExtractedIcdCode`] items,
+/// or `None` if the line is regular prose rather than an ICD code line.
+fn parse_icd_line(line: &str) -> Option<Vec<ExtractedIcdCode>> {
+    let caps = ICD_LINE_PREFIX_RE.captures(line)?;
+    let kind = if &caps["ver"] == "10" {
+        IcdKind::Icd10
+    } else {
+        IcdKind::Icd9
+    };
+    let rest = caps["rest"].trim();
+    let items = split_icd_items(rest);
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let item_caps = ICD_SINGLE_ITEM_RE.captures(item)?;
+        let code = item_caps["code"].to_ascii_uppercase();
+        let description = item_caps
+            .name("dash_desc")
+            .or_else(|| item_caps.name("colon_desc"))
+            .or_else(|| item_caps.name("paren_desc"))
+            .map(|d| d.as_str().trim().to_string())
+            .filter(|d| !d.is_empty());
+        parsed.push(ExtractedIcdCode {
+            code,
+            description,
+            kind,
+        });
+    }
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
 
 /// Extract the per-line ICD codes from a generated SOAP note and return
 /// the note with those lines removed.
@@ -229,41 +309,36 @@ static ICD_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// stripped block leaves behind and trims leading/trailing blanks. A
 /// note with no matching lines is returned byte-for-byte unchanged.
 pub fn extract_icd_codes(note: &str) -> (String, Vec<ExtractedIcdCode>) {
-    if !ICD_LINE_RE.is_match(note) {
-        return (note.to_string(), Vec::new());
-    }
-
     let mut codes: Vec<ExtractedIcdCode> = Vec::new();
     let mut kept: Vec<&str> = Vec::new();
+    let mut matched_any = false;
+
     for line in note.split('\n') {
-        if let Some(caps) = ICD_LINE_RE.captures(line) {
-            let kind = if &caps["ver"] == "10" {
-                IcdKind::Icd10
-            } else {
-                IcdKind::Icd9
-            };
-            let description = caps
-                .name("desc")
-                .map(|d| d.as_str().trim().to_string())
-                .filter(|d| !d.is_empty());
-            let code = caps["code"].to_string();
-            // Deduplicate by code (a model may repeat a line; the billing
-            // list keys rows by code). First occurrence wins, but a later
-            // duplicate's description is adopted when the first had none.
-            if let Some(existing) = codes.iter_mut().find(|c| c.code == code) {
-                if existing.description.is_none() {
-                    existing.description = description;
+        if let Some(items) = parse_icd_line(line) {
+            matched_any = true;
+            for item in items {
+                // Deduplicate case-insensitively by (code, kind) so e.g.
+                // `v70.0` and `V70.0` collapse while an ICD-9 and ICD-10
+                // entry in `both` mode stay distinct. First occurrence wins,
+                // adopting a later duplicate's description if the first had none.
+                if let Some(existing) = codes
+                    .iter_mut()
+                    .find(|c| c.code.eq_ignore_ascii_case(&item.code) && c.kind == item.kind)
+                {
+                    if existing.description.is_none() {
+                        existing.description = item.description;
+                    }
+                } else {
+                    codes.push(item);
                 }
-            } else {
-                codes.push(ExtractedIcdCode {
-                    code,
-                    description,
-                    kind,
-                });
             }
         } else {
             kept.push(line);
         }
+    }
+
+    if !matched_any {
+        return (note.to_string(), Vec::new());
     }
 
     // Collapse consecutive blank lines (the removed block's separator
@@ -527,5 +602,138 @@ mod tests {
         assert_eq!(arr[0]["kind"], "icd9");
         assert_eq!(arr[1]["kind"], "icd10");
         assert!(arr[1]["description"].is_null());
+    }
+
+    #[test]
+    fn extract_tolerates_leading_bullets_and_numbered_prefixes() {
+        let note = "\
+- ICD-9 Code: 847.2 — Lumbar sprain
+* ICD-9 Code: 401.9 — Essential hypertension
+• ICD-9 Code: 250.0 — Diabetes mellitus
+1. ICD-9 Code: 786.5 — Chest pain
+
+Subjective:
+- Chief complaint: back pain";
+        let (clean, codes) = postprocess_soap(note);
+        assert!(
+            !clean.contains("ICD-9"),
+            "all bulleted/numbered ICD lines must be stripped: {clean}"
+        );
+        assert!(
+            clean.starts_with("Subjective:"),
+            "no orphaned bullets or numbers left behind: {clean}"
+        );
+        let extracted: Vec<(&str, Option<&str>)> = codes
+            .iter()
+            .map(|c| (c.code.as_str(), c.description.as_deref()))
+            .collect();
+        assert_eq!(
+            extracted,
+            vec![
+                ("847.2", Some("Lumbar sprain")),
+                ("401.9", Some("Essential hypertension")),
+                ("250.0", Some("Diabetes mellitus")),
+                ("786.5", Some("Chest pain")),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_tolerates_parenthesized_and_colon_descriptions() {
+        let note = "\
+ICD-9 Code: 847.2 (Lumbar sprain)
+ICD-9 Code: 401.9: Essential hypertension
+ICD-9 Code: 250.3 — Diabetes with renal manifestations (chronic)
+ICD-9 Code: 780.6 ()
+
+Subjective:
+- Chief complaint: fever";
+        let (clean, codes) = postprocess_soap(note);
+        assert!(!clean.contains("ICD-9"), "note must be code-free: {clean}");
+        assert_eq!(codes.len(), 4);
+        assert_eq!(codes[0].code, "847.2");
+        assert_eq!(codes[0].description.as_deref(), Some("Lumbar sprain"));
+        assert_eq!(codes[1].code, "401.9");
+        assert_eq!(
+            codes[1].description.as_deref(),
+            Some("Essential hypertension")
+        );
+        // Dash-delimited description keeps internal parentheses intact.
+        assert_eq!(codes[2].code, "250.3");
+        assert_eq!(
+            codes[2].description.as_deref(),
+            Some("Diabetes with renal manifestations (chronic)")
+        );
+        // Empty parens normalize to None.
+        assert_eq!(codes[3].code, "780.6");
+        assert_eq!(codes[3].description, None);
+    }
+
+    #[test]
+    fn extract_tolerates_plural_codes_and_comma_separated_lists() {
+        let note = "\
+ICD-9 Codes: 401.9, 250.0
+- ICD-9 Codes: 847.2 (Lumbar sprain), 724.2 (Lumbago)
+ICD-9 Codes: 786.5 — Chest pain, unspecified, 780.6 — Fever
+ICD-9 Codes: V77.0 — Thyroid screening
+
+Subjective:
+- Chief complaint: checkup";
+        let (clean, codes) = postprocess_soap(note);
+        assert!(!clean.contains("ICD-9"), "note must be code-free: {clean}");
+        assert!(clean.starts_with("Subjective:"), "clean body: {clean}");
+        let extracted: Vec<(&str, Option<&str>)> = codes
+            .iter()
+            .map(|c| (c.code.as_str(), c.description.as_deref()))
+            .collect();
+        assert_eq!(
+            extracted,
+            vec![
+                ("401.9", None),
+                ("250.0", None),
+                ("847.2", Some("Lumbar sprain")),
+                ("724.2", Some("Lumbago")),
+                ("786.5", Some("Chest pain, unspecified")),
+                ("780.6", Some("Fever")),
+                ("V77.0", Some("Thyroid screening")),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_rejects_stray_icd_prose_even_with_bullets() {
+        let note = "\
+Assessment:
+- ICD-9 codes were reviewed.
+- ICD-9 code 401.9 was discussed with the patient.
+- ICD-9 Code: 847.2 (Lumbar sprain) was ruled out today.";
+        let (clean, codes) = extract_icd_codes(note);
+        assert!(codes.is_empty(), "prose must not be extracted: {codes:?}");
+        assert_eq!(clean, note, "prose note returned byte-for-byte unchanged");
+    }
+
+    #[test]
+    fn extract_uppercases_and_dedupes_codes_case_insensitively() {
+        let note = "\
+ICD-9 Code: v70.0
+ICD-9 Code: V70.0 — Routine general medical examination
+ICD-9 Code: 01a — Dizziness
+ICD-10 Code: z00.00 — General exam
+
+Assessment:
+- Exam ok ICD-9 Code: v70.0 — Ignored duplicate";
+        let (clean, codes) = postprocess_soap(note);
+        assert!(!clean.contains("ICD-9"), "note must be code-free: {clean}");
+        assert_eq!(codes.len(), 3, "v70.0/V70.0 must collapse: {codes:?}");
+        assert_eq!(codes[0].code, "V70.0");
+        assert_eq!(
+            codes[0].description.as_deref(),
+            Some("Routine general medical examination")
+        );
+        assert_eq!(codes[0].kind, IcdKind::Icd9);
+        assert_eq!(codes[1].code, "01A");
+        assert_eq!(codes[1].description.as_deref(), Some("Dizziness"));
+        assert_eq!(codes[2].code, "Z00.00");
+        assert_eq!(codes[2].kind, IcdKind::Icd10);
     }
 }

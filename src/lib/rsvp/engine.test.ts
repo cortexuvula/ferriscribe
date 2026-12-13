@@ -202,6 +202,25 @@ describe('preprocessSoap', () => {
     expect(out).not.toMatch(/401/);
   });
 
+  it('strips bulleted, numbered, parenthesized, and colon-description ICD lines', () => {
+    const block = [
+      '- ICD-9 Code: 847.2 — Lumbar sprain',
+      '* ICD-9 Code: 724.5 (Lumbago)',
+      '• ICD-9 Code: 401.9: Essential hypertension',
+      '1. ICD-9 Codes: 250.0 (Diabetes mellitus)',
+      '',
+      'Subjective:',
+      '- Chief complaint: back pain',
+      '- ICD-9 codes were reviewed.',
+    ].join('\n');
+    const out = preprocessSoap(block);
+    expect(out).not.toMatch(/847\.2|724\.5|401\.9|250\.0/);
+    expect(out).not.toMatch(/Lumbar sprain|Lumbago|Essential hypertension|Diabetes mellitus/);
+    expect(out).toContain('Subjective:');
+    expect(out).toContain('Chief complaint: back pain');
+    expect(out).toContain('ICD-9 codes were reviewed.');
+  });
+
   it('extracts code followed immediately by newline', () => {
     // The regex trailing \s* is greedy and could consume the newline;
     // extraction must still return the code cleanly.
@@ -272,6 +291,14 @@ describe('extractIcdCodes', () => {
 
   it('extracts with no space after colon (F14 robustness)', () => {
     expect(extractIcdCodes('ICD-9:401.9')).toContain('ICD-9:401.9');
+  });
+
+  it('extracts space-separated, plural Codes, bulleted, and parenthesized/colon description lines', () => {
+    expect(extractIcdCodes('ICD 9: 401.9')).toEqual(['ICD 9: 401.9']);
+    expect(extractIcdCodes('ICD-9 Codes: 401.9')).toEqual(['ICD-9 Codes: 401.9']);
+    expect(extractIcdCodes('- ICD-9 Code: 847.2 (Lumbar sprain)')).toEqual(['ICD-9 Code: 847.2']);
+    expect(extractIcdCodes('1. ICD-9 Code: 847.2: Lumbar sprain')).toEqual(['ICD-9 Code: 847.2']);
+    expect(extractIcdCodes('Hypertension ICD-9: 401.9.')).toEqual(['ICD-9: 401.9']);
   });
 });
 

@@ -74,4 +74,18 @@ describe('IcdCodeList', () => {
     expect(screen.getByRole('list')).toBeTruthy();
     expect(screen.queryByRole('listitem')).toBeNull();
   });
+
+  it('does not crash with Svelte each_key_duplicate when given duplicate raw entries', () => {
+    // Defense-in-depth: even if a caller passes raw fixtures with identical
+    // `raw` strings, the composite list key prevents Svelte 5 from throwing
+    // `each_key_duplicate`.
+    render(IcdCodeList, {
+      label: 'Billing codes (ICD-9)',
+      codes: [
+        code({ raw: 'ICD-9 Code: 401.9', bare: '401.9', description: 'Essential hypertension' }),
+        code({ raw: 'ICD-9 Code: 401.9', bare: '401.9', description: 'Essential hypertension' }),
+      ],
+    });
+    expect(screen.getAllByRole('listitem')).toHaveLength(2);
+  });
 });

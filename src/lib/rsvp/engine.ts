@@ -92,20 +92,23 @@ export function tokenize(text: string): Token[] {
 // "ICD-9 Code: V70.0", "ICD-10 Code: Z00.00" (SOAP template output format),
 // and BC MSP-additional alpha-suffix codes like "ICD-9: 01A" (the trailing
 // [A-Z]? captures the suffix that distinguishes 01A from bare 01).
-// Tolerates ICD9 (no hyphen), ICD-9 - 847.2 / ICD-9 — 847.2 (dash/em-dash
-// separator instead of colon), and no-space forms like ICD-9:401.9.
-const ICD_RE = /\s*[\(\[]?\s*ICD[-\s]?\d+(?:\s+Code)?[\s:—–-]+[A-Z]?[\d\.]+[A-Z]?\s*[\)\]]?/giu;
+// Tolerates ICD9 (no hyphen), ICD 9 (space), plural Codes, ICD-9 - 847.2 /
+// ICD-9 — 847.2 (dash/em-dash separator instead of colon), and no-space forms
+// like ICD-9:401.9.
+const ICD_RE =
+  /\s*[([]?\s*ICD[-\s]?\d+(?:\s+Codes?)?[\s:—–-]+[A-Z]?\d+(?:\.\d+)?[A-Z]?\s*[)\]]?/giu;
 
-// Strips a full ICD code LINE including any trailing " — <description>"
-// (the format the SOAP prompt teaches). Used by preprocessSoap so the
-// speed-reader doesn't show orphaned description fragments glued together
-// when 3 per-code lines are emitted. ICD_RE alone only consumes the code
-// prefix/body, leaving " — Sprain of lumbar" behind.
-const ICD_LINE_RE = /^[ \t]*ICD[-\s]?\d+(?:\s+Code)?[\s:—–-]+[A-Z]?[\d\.]+[A-Z]?.*$/gimu;
+// Strips a full ICD code LINE including any leading bullet/list marker
+// (`- `, `* `, `• `, `1. `) and trailing description (` — <desc>`,
+// `: <desc>`, ` (<desc>)`). Used by preprocessSoap so the speed-reader
+// doesn't show orphaned description fragments glued together when multiple
+// per-code lines are emitted. ICD_RE alone only consumes the code prefix/body.
+const ICD_LINE_RE =
+  /^[ \t]*(?:(?:[-*•]|\d+\.)[ \t]+)?ICD[-\s]?\d+(?:\s+Codes?)?[\s:—–-]+[A-Z]?\d+(?:\.\d+)?[A-Z]?.*$/gimu;
 
 /** Extract all ICD codes from text, returning cleaned-up code strings. */
 export function extractIcdCodes(text: string): string[] {
-  return text.match(ICD_RE)?.map(s => s.replace(/^[\(\[\s]+|[\)\]\s]+$/g, '')) ?? [];
+  return text.match(ICD_RE)?.map(s => s.replace(/^([([\s]+)|([)\]\s]+)$/g, '')) ?? [];
 }
 const NOT_DISCUSSED_LINE_RE = /^.*?:\s*Not discussed.*$/gimu;
 const LEADING_BULLET_RE = /^[-•*]\s+/gmu;

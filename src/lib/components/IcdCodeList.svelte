@@ -21,7 +21,7 @@
 
 <div class="icd-list" role="list" aria-label={label}>
   <span class="icd-list-label">{label}</span>
-  {#each codes as code (code.raw)}
+  {#each codes as code, i (`${i}:${code.raw}`)}
     <div class="icd-row" role="listitem">
       <IcdChip code={code.bare} valid={code.valid} />
       {#if code.description}

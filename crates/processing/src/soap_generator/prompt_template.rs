@@ -52,21 +52,28 @@ fn icd_candidates_block(icd_version: IcdVersion, candidates: &[Icd9Entry]) -> St
     if !inject_icd9 || candidates.is_empty() {
         return String::new();
     }
-    let mut out = String::with_capacity(candidates.len() * 48);
-    out.push_str("ICD-9 CODE SELECTION — choose up to 3 ICD-9 codes from this BC MSP-accepted list, one per line, ordered by clinical complexity (most complex first). Use the most specific code available (4- or 5-digit preferred). Prefer screening codes (V81.x, V77.x, V16.x) for wellness/preventive visits. Avoid non-specific codes like V70.x unless the visit truly has no diagnosable complaint. If none fits, choose the closest unspecified \".9\" variant:\n");
+    let mut out = String::with_capacity(candidates.len() * 80);
+    out.push_str("ICD-9 CODE SELECTION — choose up to 3 ICD-9 codes from this BC MSP-accepted list, one per line, ordered by clinical complexity (most complex first). Use the most specific code available (4- or 5-digit preferred). Prefer screening codes (V77.x for endocrine/metabolic such as V77.0 thyroid or V77.1 diabetes, V81.x for cardiovascular/respiratory/genitourinary, V16.x for family history of cancer) for wellness/preventive visits. Avoid non-specific codes like V70.x unless the visit truly has no diagnosable complaint. If none fits, choose the closest unspecified \".9\" variant:\n");
     for entry in candidates {
+        // Use the parent-qualified description so terse BC MSP child fragments
+        // (e.g. 847.2 "LUMBAR", 401.9 "NOT SPECIFIED AS MALIGNANT OR BENIGN")
+        // carry their clinical subject in the prompt.
+        let qualified = medical_core::icd9::qualified_description_for(entry);
         // Sanitize description as a defense-in-depth measure against prompt
         // injection (the ICD data is trusted government data compiled at
         // build time, but this prevents future regressions if the source
         // changes). Applied before truncation so a sanitizer that strips
         // content cannot push a suffix past the truncation boundary.
-        let sanitized = crate::soap_generator::user_prompt::sanitize_prompt(&entry.description);
-        // Truncate long descriptions to keep the prompt lean. Truncate by
-        // char count (not byte index) — MSP descriptions contain en-dashes
-        // and other multi-byte chars that would panic a byte slice.
+        let sanitized = crate::soap_generator::user_prompt::sanitize_prompt(&qualified);
+        // Truncate long descriptions to keep the prompt lean while leaving
+        // room for both parent and child segments of parent-qualified MSP
+        // descriptions. Truncate by char count (not byte index) — MSP
+        // descriptions contain en-dashes and other multi-byte chars that
+        // would panic a byte slice.
+        const MAX_DESC_CHARS: usize = 100;
         let char_count = sanitized.chars().count();
-        let desc = if char_count > 60 {
-            let head: String = sanitized.chars().take(57).collect();
+        let desc = if char_count > MAX_DESC_CHARS {
+            let head: String = sanitized.chars().take(MAX_DESC_CHARS - 1).collect();
             format!("{head}…")
         } else {
             sanitized
@@ -81,13 +88,13 @@ fn icd_candidates_block(icd_version: IcdVersion, candidates: &[Icd9Entry]) -> St
 /// biller in either case). Encodes the CPSBC "up to 3 codes, complexity-
 /// ordered, most-specific available" guidance plus an explicit under-coding
 /// guard so a trivial visit is not padded to reach 3.
-const ICD9_MULTI_CODE_BODY: &str = "ICD-9 Codes (up to 3, one per line, most clinically complex first): [List each code on its own line as \"ICD-9 Code: <code> — <brief description>\". Use the most specific code available (4- or 5-digit preferred over 3-digit) — e.g., 250.40 (diabetes with renal manifestations) rather than 250.00 (diabetes without complication). Include every distinct condition actively addressed, assessed, or managed at this visit — not just the primary complaint. When a chronic condition (diabetes, hypertension, COPD, heart failure, depression, etc.) is managed or reviewed, include its code even if it is not the primary reason for the visit. When a definitive diagnosis is established, use the disease-specific code rather than a symptom code; if workup is still in progress, use the most specific symptom code for the presenting complaint. Do not use 780 (General Symptoms) as a catch-all. Avoid non-specific routine-exam codes (V70.x) — prefer screening codes (V81.x for thyroid, V77.x for diabetes, V16.x for family history of cancer) when the visit is a screening or wellness encounter. Prefer fewer codes for simple visits — a single acute complaint with no comorbidities managed at the visit correctly uses one code; do not pad to reach 3.]";
+const ICD9_MULTI_CODE_BODY: &str = "ICD-9 Codes (up to 3, one per line, most clinically complex first): [List each code on its own line as \"ICD-9 Code: <code> — <brief description>\". Use the most specific code available (4- or 5-digit preferred over 3-digit) — e.g., 250.3 (diabetes with renal manifestations) rather than 250.0 (diabetes without mention of complication). Include every distinct condition actively addressed, assessed, or managed at this visit — not just the primary complaint. When a chronic condition (diabetes, hypertension, COPD, heart failure, depression, etc.) is managed or reviewed, include its code even if it is not the primary reason for the visit. When a definitive diagnosis is established, use the disease-specific code rather than a symptom code; if workup is still in progress, use the most specific symptom code for the presenting complaint. Do not use 780 (General Symptoms) as a catch-all. Avoid non-specific routine-exam codes (V70.x) — prefer screening codes (V77.0 for thyroid, V77.1 for diabetes, V81.x for cardiovascular/respiratory/genitourinary, V16.x for family history of cancer) when the visit is a screening or wellness encounter. Prefer fewer codes for simple visits — a single acute complaint with no comorbidities managed at the visit correctly uses one code; do not pad to reach 3.]";
 
 /// The `both`-mode label: the ICD-9 multi-code body followed by the
 /// single-code ICD-10 line. Pre-composed as a const so the function can
 /// return `&'static str` without allocating.
 const ICD9_AND_10_LABEL: &str = concat!(
-    "ICD-9 Codes (up to 3, one per line, most clinically complex first): [List each code on its own line as \"ICD-9 Code: <code> — <brief description>\". Use the most specific code available (4- or 5-digit preferred over 3-digit) — e.g., 250.40 (diabetes with renal manifestations) rather than 250.00 (diabetes without complication). Include every distinct condition actively addressed, assessed, or managed at this visit — not just the primary complaint. When a chronic condition (diabetes, hypertension, COPD, heart failure, depression, etc.) is managed or reviewed, include its code even if it is not the primary reason for the visit. When a definitive diagnosis is established, use the disease-specific code rather than a symptom code; if workup is still in progress, use the most specific symptom code for the presenting complaint. Do not use 780 (General Symptoms) as a catch-all. Avoid non-specific routine-exam codes (V70.x) — prefer screening codes (V81.x for thyroid, V77.x for diabetes, V16.x for family history of cancer) when the visit is a screening or wellness encounter. Prefer fewer codes for simple visits — a single acute complaint with no comorbidities managed at the visit correctly uses one code; do not pad to reach 3.]",
+    "ICD-9 Codes (up to 3, one per line, most clinically complex first): [List each code on its own line as \"ICD-9 Code: <code> — <brief description>\". Use the most specific code available (4- or 5-digit preferred over 3-digit) — e.g., 250.3 (diabetes with renal manifestations) rather than 250.0 (diabetes without mention of complication). Include every distinct condition actively addressed, assessed, or managed at this visit — not just the primary complaint. When a chronic condition (diabetes, hypertension, COPD, heart failure, depression, etc.) is managed or reviewed, include its code even if it is not the primary reason for the visit. When a definitive diagnosis is established, use the disease-specific code rather than a symptom code; if workup is still in progress, use the most specific symptom code for the presenting complaint. Do not use 780 (General Symptoms) as a catch-all. Avoid non-specific routine-exam codes (V70.x) — prefer screening codes (V77.0 for thyroid, V77.1 for diabetes, V81.x for cardiovascular/respiratory/genitourinary, V16.x for family history of cancer) when the visit is a screening or wellness encounter. Prefer fewer codes for simple visits — a single acute complaint with no comorbidities managed at the visit correctly uses one code; do not pad to reach 3.]",
     "\nICD-10 Code: [specific code reflecting the visit's primary issue.]"
 );
 
@@ -934,24 +941,45 @@ mod tests {
     }
 
     #[test]
-    fn icd_candidates_block_formats_entries() {
-        let cands = vec![entry("847.2", "LUMBAR"), entry("V70.0", "ROUTINE EXAM")];
+    fn icd_candidates_block_formats_entries_with_parent_qualification() {
+        let cands = vec![
+            medical_core::icd9::find_by_code("847.2")
+                .expect("847.2 exists")
+                .clone(),
+            medical_core::icd9::find_by_code("401.9")
+                .expect("401.9 exists")
+                .clone(),
+            medical_core::icd9::find_by_code("V77.0")
+                .expect("V77.0 exists")
+                .clone(),
+        ];
         let block = icd_candidates_block(IcdVersion::Icd9, &cands);
         assert!(block.contains("ICD-9 CODE SELECTION"), "header present");
-        assert!(block.contains("847.2 — LUMBAR"), "first entry formatted");
         assert!(
-            block.contains("V70.0 — ROUTINE EXAM"),
-            "second entry formatted"
+            block.contains(
+                "847.2 — SPRAINS AND STRAINS OF OTHER AND UNSPECIFIED PARTS OF BACK: LUMBAR"
+            ),
+            "847.2 must carry parent-qualified description with both sprain/back and lumbar: {block}"
+        );
+        assert!(
+            block.contains("401.9 — ESSENTIAL HYPERTENSION: NOT SPECIFIED AS MALIGNANT OR BENIGN"),
+            "401.9 must carry parent-qualified description: {block}"
+        );
+        assert!(
+            block.contains(
+                "V77.0 — SPECIAL SCREENING FOR ENDOCRINE, NUTRITIONAL, METABOLIC AND IMMUNITY: THYROID DISORDERS"
+            ),
+            "V77.0 must survive without truncation: {block}"
         );
     }
 
     #[test]
     fn icd_candidates_block_truncates_long_descriptions() {
-        // 61 chars (including spaces) — must truncate to 57 chars + "…".
-        let long_desc = "THIS IS A VERY LONG DESCRIPTION THAT EXCEEDS SIXTY CHARACTERS";
+        // 105 chars (including spaces) — must truncate to 99 chars + "…".
+        let long_desc = "THIS IS A VERY LONG SYNTHETIC DESCRIPTION THAT EXCEEDS ONE HUNDRED CHARACTERS SO IT MUST BE TRUNCATED NOW";
         assert!(
-            long_desc.chars().count() > 60,
-            "test setup: desc must be >60 chars"
+            long_desc.chars().count() > 100,
+            "test setup: desc must be >100 chars"
         );
         let cands = vec![entry("999.9", long_desc)];
         let block = icd_candidates_block(IcdVersion::Icd9, &cands);
@@ -968,13 +996,15 @@ mod tests {
 
     #[test]
     fn icd_candidates_block_keeps_short_descriptions_intact() {
-        // Exactly 60 chars — must NOT be truncated (the boundary is >60).
-        let exact_60 = "EXACTLY SIXTY CHARACTERS LONG DESCRIPTION HERE FOR TEST!!"; // 58 chars — under, should be intact
-        let cands = vec![entry("401.9", exact_60)];
+        // Under 100 chars — must NOT be truncated (the boundary is >100).
+        let under_100 =
+            "A SYNTHETIC DESCRIPTION WELL UNDER THE ONE HUNDRED CHARACTER LIMIT FOR THIS TEST";
+        assert!(under_100.chars().count() <= 100, "test setup");
+        let cands = vec![entry("999.9", under_100)];
         let block = icd_candidates_block(IcdVersion::Icd9, &cands);
         assert!(
-            block.contains(exact_60),
-            "description under 60 chars must appear verbatim"
+            block.contains(under_100),
+            "description under 100 chars must appear verbatim"
         );
         assert!(
             !block.contains("…"),
@@ -987,10 +1017,10 @@ mod tests {
         // MSP descriptions contain en-dashes (–, 3 bytes) and the output
         // uses em-dashes (—, 3 bytes). A byte-index truncation would panic
         // or corrupt; char-based truncation must handle this cleanly.
-        // 65 chars including en-dashes near the 57-char boundary.
-        let multibyte = "DIABETES WITH NEUROLOGICAL MANIFESTATIONS – TYPE II UNSPECIFIED";
-        assert!(multibyte.chars().count() > 60, "test setup");
-        let cands = vec![entry("250.60", multibyte)];
+        // >100 chars including en-dashes near the 99-char boundary.
+        let multibyte = "DIABETES WITH NEUROLOGICAL MANIFESTATIONS – TYPE II UNSPECIFIED – EXTENDED CLINICAL QUALIFIER – EXTRA DETAIL";
+        assert!(multibyte.chars().count() > 100, "test setup");
+        let cands = vec![entry("999.9", multibyte)];
         let block = icd_candidates_block(IcdVersion::Icd9, &cands);
         // Must not panic (the test reaching this assertion is the guard)
         // and must contain the ellipsis.
@@ -998,7 +1028,7 @@ mod tests {
             block.contains("…"),
             "multibyte long description must truncate safely"
         );
-        assert!(block.contains("250.60"), "code present");
+        assert!(block.contains("999.9"), "code present");
     }
 
     #[test]
@@ -1028,13 +1058,65 @@ mod tests {
             "placeholder must be resolved"
         );
         assert!(
-            prompt.contains("847.2 — LUMBAR"),
-            "candidate appears in full prompt"
+            prompt.contains(
+                "847.2 — SPRAINS AND STRAINS OF OTHER AND UNSPECIFIED PARTS OF BACK: LUMBAR"
+            ),
+            "candidate appears in full prompt with parent qualification"
         );
         assert!(
             prompt.contains("ICD-9 CODE SELECTION"),
             "selection header in prompt"
         );
+    }
+
+    #[test]
+    fn prompt_uses_valid_bc_msp_examples_and_accurate_screening_codes() {
+        let config = SoapPromptConfig {
+            icd_version: IcdVersion::Icd9,
+            icd9_candidates: vec![
+                medical_core::icd9::find_by_code("250.3")
+                    .expect("250.3 exists")
+                    .clone(),
+            ],
+            ..Default::default()
+        };
+        let prompt = build_soap_prompt(&config);
+
+        // Both-mode const must never drift from ICD9_MULTI_CODE_BODY.
+        assert!(
+            ICD9_AND_10_LABEL.starts_with(ICD9_MULTI_CODE_BODY),
+            "ICD9_AND_10_LABEL must share exact ICD9_MULTI_CODE_BODY prefix"
+        );
+
+        // Valid BC MSP diabetes examples (250.3 renal, 250.0 uncomplicated),
+        // not non-existent US 5-digit codes.
+        assert!(prompt.contains("250.3 (diabetes with renal manifestations)"));
+        assert!(prompt.contains("250.0 (diabetes without mention of complication)"));
+        assert!(!prompt.contains("250.40"));
+        assert!(!prompt.contains("250.00"));
+
+        // Accurate screening code guidance (V77.0 thyroid, V77.1 diabetes,
+        // V81.x cardiovascular/respiratory/genitourinary).
+        assert!(prompt.contains("V77.0 for thyroid"));
+        assert!(prompt.contains("V77.1 for diabetes"));
+        assert!(prompt.contains("V81.x for cardiovascular/respiratory/genitourinary"));
+        assert!(!prompt.contains("V81.x for thyroid"));
+
+        // Valid BC MSP symptom examples in family-medicine prompt (786.5, 780.6).
+        assert!(prompt.contains("786.5 chest pain"));
+        assert!(prompt.contains("780.6 fever"));
+        assert!(!prompt.contains("786.50"));
+        assert!(!prompt.contains("780.60"));
+
+        // Every example code mentioned must exist in the bundled BC MSP list.
+        for code in [
+            "250.3", "250.0", "V77.0", "V77.1", "786.5", "780.6", "784.0",
+        ] {
+            assert!(
+                medical_core::icd9::find_by_code(code).is_some(),
+                "prompt example code {code} must exist in BC MSP icd9_codes.json"
+            );
+        }
     }
 
     #[test]

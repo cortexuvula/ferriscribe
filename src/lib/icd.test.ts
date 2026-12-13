@@ -35,6 +35,21 @@ describe('stripIcdPrefix', () => {
   it('handles lowercase', () => {
     expect(stripIcdPrefix('icd-9: 401.9')).toBe('401.9');
   });
+
+  it('strips hyphenless, space-separated, and plural-Codes prefixes', () => {
+    expect(stripIcdPrefix('ICD9: 401.9')).toBe('401.9');
+    expect(stripIcdPrefix('ICD 9: 401.9')).toBe('401.9');
+    expect(stripIcdPrefix('ICD9 847.2')).toBe('847.2');
+    expect(stripIcdPrefix('ICD-9:401.9')).toBe('401.9');
+    expect(stripIcdPrefix('ICD-9 Codes: 401.9')).toBe('401.9');
+  });
+
+  it('strips hyphen, en-dash, and em-dash separators cleanly', () => {
+    expect(stripIcdPrefix('ICD-9 - 847.2')).toBe('847.2');
+    expect(stripIcdPrefix('ICD-9 – 847.2')).toBe('847.2');
+    expect(stripIcdPrefix('ICD-9 — 847.2')).toBe('847.2');
+    expect(stripIcdPrefix('ICD-9 Code — 847.2')).toBe('847.2');
+  });
 });
 
 describe('normalizedForms', () => {
@@ -64,10 +79,20 @@ describe('normalizedForms', () => {
     const forms = normalizedForms('V70.0');
     expect(forms).toEqual(['V70.0']);
   });
+
+  it('includes uppercase form for lowercase alpha codes', () => {
+    expect(normalizedForms('v70.0')).toEqual(['v70.0', 'V70.0']);
+    expect(normalizedForms('01a')).toEqual(['01a', '01A']);
+    expect(normalizedForms('e01')).toEqual(['e01', 'E01']);
+  });
+
+  it('does not zero-pad empty string into 000', () => {
+    expect(normalizedForms('')).toEqual(['']);
+  });
 });
 
 describe('validateIcdCode', () => {
-  const mspSet = new Set(['401.9', '847.2', '250.0', 'V70.0', '01A', '001.0']);
+  const mspSet = new Set(['401.9', '847.2', '250.0', 'V70.0', '01A', 'E01', '001.0']);
 
   it('returns true for a code on the list', () => {
     expect(validateIcdCode('ICD-9: 401.9', mspSet)).toBe(true);
@@ -92,6 +117,20 @@ describe('validateIcdCode', () => {
 
   it('validates alpha-suffix MSP codes', () => {
     expect(validateIcdCode('ICD-9: 01A', mspSet)).toBe(true);
+  });
+
+  it('validates lowercase alpha codes against uppercase MSP set', () => {
+    expect(validateIcdCode('ICD-9: v70.0', mspSet)).toBe(true);
+    expect(validateIcdCode('ICD-9: 01a', mspSet)).toBe(true);
+    expect(validateIcdCode('ICD-9: e01', mspSet)).toBe(true);
+  });
+
+  it('validates hyphenless, space-separated, and dash-separated prefixes', () => {
+    expect(validateIcdCode('ICD9: 401.9', mspSet)).toBe(true);
+    expect(validateIcdCode('ICD 9: 401.9', mspSet)).toBe(true);
+    expect(validateIcdCode('ICD-9 — 847.2', mspSet)).toBe(true);
+    expect(validateIcdCode('ICD-9 – 847.2', mspSet)).toBe(true);
+    expect(validateIcdCode('ICD-9 - 847.2', mspSet)).toBe(true);
   });
 
   it('returns null for stray prose with no digit (extraction noise)', () => {
@@ -212,6 +251,59 @@ describe('extractIcdCodesValidated', () => {
     const result = extractIcdCodesValidated(text, mspSet, 'icd10');
     expect(result.every((r) => r.valid === null)).toBe(true);
   });
+
+  it('validates ICD9, ICD 9, and em-dash separated ICD-9 variants instead of skipping or failing', () => {
+    const text = [
+      'ICD9: 401.9',
+      'ICD 9: 847.2',
+      'ICD-9 — 847.2',
+      'ICD10: Z00.00',
+    ].join('\n');
+    const result = extractIcdCodesValidated(text, mspSet, 'both');
+    expect(result).toHaveLength(3);
+    expect(result[0]).toMatchObject({ bare: '401.9', valid: true });
+    expect(result[1]).toMatchObject({ bare: '847.2', valid: true });
+    expect(result[2]).toMatchObject({ bare: 'Z00.00', valid: null });
+  });
+
+  it('validates em-dash separated ICD-9 code directly without false amber warning', () => {
+    const result = extractIcdCodesValidated('ICD-9 — 847.2', mspSet, 'icd9');
+    expect(result).toHaveLength(1);
+    expect(result[0].bare).toBe('847.2');
+    expect(result[0].valid).toBe(true);
+  });
+
+  it('deduplicates repeated codes in legacy notes (identical raw, different prefix, or different case)', () => {
+    const setWithV = new Set(['401.9', 'V70.0']);
+    const text = [
+      'ICD-9 Code: 401.9',
+      'Assessment: Hypertension (ICD-9: 401.9)',
+      'ICD-9 Code: 401.9 — Essential hypertension',
+      'ICD-9 Code: v70.0',
+      'ICD-9 Code: V70.0 — Routine general medical exam',
+    ].join('\n');
+    const result = extractIcdCodesValidated(text, setWithV, 'icd9');
+    expect(result).toHaveLength(2);
+    expect(result[0]).toMatchObject({
+      bare: '401.9',
+      valid: true,
+      description: 'Essential hypertension',
+    });
+    expect(result[1]).toMatchObject({
+      bare: 'v70.0',
+      valid: true,
+      description: 'Routine general medical exam',
+    });
+  });
+
+  it('keeps ICD-9 and ICD-10 entries with the same bare code distinct in both mode', () => {
+    const setWithE = new Set(['E01']);
+    const text = 'ICD-9 Code: E01\nICD-10 Code: E01';
+    const result = extractIcdCodesValidated(text, setWithE, 'both');
+    expect(result).toHaveLength(2);
+    expect(result[0].valid).toBe(true);
+    expect(result[1].valid).toBeNull();
+  });
 });
 
 describe('extractIcdDescriptions', () => {
@@ -230,6 +322,27 @@ describe('extractIcdDescriptions', () => {
   it('accepts the colon-less "ICD9 847.2 — desc" variant', () => {
     const map = extractIcdDescriptions('ICD9 847.2 — Sprain of lumbar');
     expect(map.get('847.2')).toBe('Sprain of lumbar');
+  });
+
+  it('accepts leading bullet/numbered prefixes and parenthesized or colon descriptions', () => {
+    const text = [
+      '- ICD-9 Code: 847.2 — Lumbar sprain',
+      '* ICD-9 Code: 724.5 (Lumbago)',
+      '• ICD-9 Code: 401.9: Essential hypertension',
+      '1. ICD-9 Codes: 250.0 (Diabetes mellitus)',
+      'ICD-9 Code: v70.0: Routine exam',
+    ].join('\n');
+    const map = extractIcdDescriptions(text);
+    expect(map.get('847.2')).toBe('Lumbar sprain');
+    expect(map.get('724.5')).toBe('Lumbago');
+    expect(map.get('401.9')).toBe('Essential hypertension');
+    expect(map.get('250.0')).toBe('Diabetes mellitus');
+    expect(map.get('V70.0')).toBe('Routine exam');
+  });
+
+  it('ignores bulleted stray prose mentioning ICD-9 codes', () => {
+    const map = extractIcdDescriptions('- ICD-9 codes were reviewed.');
+    expect(map.size).toBe(0);
   });
 
   it('skips description-less code lines (inline mentions)', () => {
@@ -317,6 +430,53 @@ describe('extractIcdCodesValidated — bare code + explaining title', () => {
     const descs = new Map([['266.2', 'OTHER B-COMPLEX DEFICIENCIES']]);
     const result = extractIcdCodesValidated('ICD-9 Code: 266.2', null, 'icd9', descs);
     expect(result[0].description).toBe('Other B-Complex Deficiencies');
+  });
+
+  it('formats parent-qualified MSP descriptions and possessives cleanly', () => {
+    const descs = new Map([
+      ['401.9', 'ESSENTIAL HYPERTENSION: NOT SPECIFIED AS MALIGNANT OR BENIGN'],
+      ['847.2', 'SPRAINS AND STRAINS OF OTHER AND UNSPECIFIED PARTS OF BACK: LUMBAR'],
+      ['040.2', "WHIPPLE'S DISEASE"],
+      ['002.1', "PARATYPHOID FEVER 'A'"],
+    ]);
+    const text = [
+      'ICD-9 Code: 401.9',
+      'ICD-9 Code: 847.2',
+      'ICD-9 Code: 040.2',
+      'ICD-9 Code: 002.1',
+    ].join('\n');
+    const result = extractIcdCodesValidated(text, null, 'icd9', descs);
+    expect(result[0].description).toBe(
+      'Essential Hypertension: Not Specified As Malignant Or Benign',
+    );
+    expect(result[1].description).toBe(
+      'Sprains And Strains Of Other And Unspecified Parts Of Back: Lumbar',
+    );
+    expect(result[2].description).toBe("Whipple's Disease");
+    expect(result[3].description).toBe("Paratyphoid Fever 'A'");
+  });
+
+  it('resolves MSP description and validates lowercase alpha codes from note text', () => {
+    const set = new Set(['V70.0', '01A', 'E01']);
+    const descs = new Map([
+      ['V70.0', 'ROUTINE GENERAL MEDICAL EXAMINATION'],
+      ['01A', 'COUNSELLING'],
+      ['E01', 'EXTERNAL CAUSE'],
+    ]);
+    const result = extractIcdCodesValidated(
+      'ICD-9 Code: v70.0\nICD-9 Code: 01a\nICD-9 Code: e01',
+      set,
+      'icd9',
+      descs,
+    );
+    expect(result).toHaveLength(3);
+    expect(result[0]).toMatchObject({
+      bare: 'v70.0',
+      valid: true,
+      description: 'Routine General Medical Examination',
+    });
+    expect(result[1]).toMatchObject({ bare: '01a', valid: true, description: 'Counselling' });
+    expect(result[2]).toMatchObject({ bare: 'e01', valid: true, description: 'External Cause' });
   });
 });
 
@@ -473,6 +633,44 @@ describe('icdCodesFromMetadata — structured codes to list rows', () => {
   it('valid=null when the set is not loaded', () => {
     const rows = icdCodesFromMetadata([{ code: '847.2', kind: 'icd9' }], null, 'icd9');
     expect(rows[0].valid).toBeNull();
+  });
+
+  it('validates and deduplicates lowercase alpha codes case-insensitively', () => {
+    const rows = icdCodesFromMetadata(
+      [
+        { code: 'v70.0', description: null, kind: 'icd9' },
+        { code: 'V70.0', description: 'Routine exam', kind: 'icd9' },
+      ],
+      mspSet,
+      'icd9',
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].valid).toBe(true);
+    expect(rows[0].description).toBe('Routine exam');
+
+    const withMspDesc = icdCodesFromMetadata(
+      [{ code: 'v70.0', kind: 'icd9' }],
+      mspSet,
+      'icd9',
+      mspDescs,
+    );
+    expect(withMspDesc[0].valid).toBe(true);
+    expect(withMspDesc[0].description).toBe('Routine General Medical Examination');
+  });
+
+  it('keeps ICD-9 and ICD-10 entries with the same bare code distinct in both mode', () => {
+    const setWithE = new Set(['E01']);
+    const rows = icdCodesFromMetadata(
+      [
+        { code: 'E01', description: 'ICD-9 external cause', kind: 'icd9' },
+        { code: 'E01', description: 'ICD-10 iodine deficiency', kind: 'icd10' },
+      ],
+      setWithE,
+      'both',
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ raw: 'ICD-9 Code: E01', valid: true });
+    expect(rows[1]).toMatchObject({ raw: 'ICD-10 Code: E01', valid: null });
   });
 });
 
