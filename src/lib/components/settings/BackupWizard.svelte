@@ -92,6 +92,8 @@
   let escrowError = $state<string | null>(null);
   let sheetConfirmed = $state(false);
   let sameVolumeCheck = $state<SameVolumeCheck | null>(null);
+  let sameVolumeChecking = $state(false);
+  let sameVolumeCheckedPair = $state<string | null>(null);
   let sameVolumeAcknowledged = $state(false);
   /** When Backup Server needs a recovery key first, return to Step 1 after creating it. */
   let returnToAgentAfterEscrow = $state(false);
@@ -206,6 +208,12 @@
     folderPath = p;
     kind = 'folder';
     folderSubtype = subtype;
+    // Invalidate any prior same-volume check since the backup destination changed.
+    sameVolumeSeq++;
+    sameVolumeCheck = null;
+    sameVolumeCheckedPair = null;
+    sameVolumeChecking = false;
+    sameVolumeAcknowledged = false;
     probing = true;
     try {
       const res = await testBackupDestination(folderPath);
@@ -356,31 +364,57 @@
     return probe.freeBytes < probe.estimatedBackupBytes * 2;
   });
 
+  const requiresSameVolumeCheck = $derived(
+    kind === 'folder' && folderPath.length > 0 && escrowDir.trim().length > 0,
+  );
+  const currentSameVolumePair = $derived(
+    requiresSameVolumeCheck ? `${escrowDir.trim()}\0${folderPath}` : null,
+  );
+  const sameVolumePending = $derived(
+    requiresSameVolumeCheck &&
+      (sameVolumeChecking || sameVolumeCheckedPair !== currentSameVolumePair),
+  );
   const sameVolumeRisk = $derived(
     sameVolumeCheck !== null &&
+      !sameVolumePending &&
       (sameVolumeCheck.sameVolume === true || sameVolumeCheck.overlapsPath),
   );
   const sameVolumeUnknown = $derived(
-    kind === 'folder' &&
-      folderPath.length > 0 &&
-      escrowDir.trim().length > 0 &&
+    requiresSameVolumeCheck &&
+      !sameVolumePending &&
       sameVolumeCheck !== null &&
       sameVolumeCheck.sameVolume === null &&
       !sameVolumeCheck.overlapsPath,
   );
 
-  async function refreshSameVolumeCheck(candidateEscrowDir: string) {
+  async function refreshSameVolumeCheck(candidateEscrowDir: string): Promise<SameVolumeCheck | null> {
     const seq = ++sameVolumeSeq;
+    const trimmed = candidateEscrowDir.trim();
     sameVolumeCheck = null;
+    sameVolumeCheckedPair = null;
     sameVolumeAcknowledged = false;
-    if (kind !== 'folder' || !folderPath || !candidateEscrowDir.trim()) return;
+    if (kind !== 'folder' || !folderPath || !trimmed) {
+      sameVolumeChecking = false;
+      return null;
+    }
+    const pair = `${trimmed}\0${folderPath}`;
+    sameVolumeChecking = true;
     try {
-      const check = await checkBackupSameVolume(candidateEscrowDir.trim(), folderPath);
-      if (wizardDisposed || seq !== sameVolumeSeq) return;
+      const check = await checkBackupSameVolume(trimmed, folderPath);
+      if (wizardDisposed || seq !== sameVolumeSeq) return null;
       sameVolumeCheck = check;
+      sameVolumeCheckedPair = pair;
+      return check;
     } catch {
-      if (wizardDisposed || seq !== sameVolumeSeq) return;
-      sameVolumeCheck = { sameVolume: null, overlapsPath: false };
+      if (wizardDisposed || seq !== sameVolumeSeq) return null;
+      const fallback: SameVolumeCheck = { sameVolume: null, overlapsPath: false };
+      sameVolumeCheck = fallback;
+      sameVolumeCheckedPair = pair;
+      return fallback;
+    } finally {
+      if (!wizardDisposed && seq === sameVolumeSeq) {
+        sameVolumeChecking = false;
+      }
     }
   }
 
@@ -393,13 +427,24 @@
   }
 
   async function runEscrow() {
+    const trimmedDir = escrowDir.trim();
+    if (!trimmedDir || escrowBusy) return;
+    // Defense-in-depth: never write recovery files while a same-volume check
+    // for the current (escrowDir, folderPath) pair is still pending or
+    // unacknowledged.
+    if (requiresSameVolumeCheck && sameVolumePending) {
+      const check = await refreshSameVolumeCheck(trimmedDir);
+      if (wizardDisposed || !check) return;
+    }
+    if (sameVolumeRisk && !sameVolumeAcknowledged) return;
+
     escrowError = null;
     escrowBusy = true;
     escrowVerified = false;
     escrowResult = null;
     sheetConfirmed = false;
     try {
-      const res = await escrowInit(escrowDir.trim());
+      const res = await escrowInit(trimmedDir);
       await escrowVerify(res.sheetPath);
       await escrowVerify(res.usbPath);
       if (wizardDisposed) return;
@@ -583,6 +628,9 @@
     if (step === 'destination' && destOk) {
       if (!(await ensureNonMacFolderConfigured())) return;
       step = 'escrow';
+      if (requiresSameVolumeCheck && sameVolumeCheckedPair !== currentSameVolumePair) {
+        void refreshSameVolumeCheck(escrowDir);
+      }
     } else if (step === 'escrow' && escrowStepOk) {
       if (returnToAgentAfterEscrow) {
         returnToAgentAfterEscrow = false;
@@ -850,7 +898,11 @@
         </button>
         {#if escrowDir}<code>{escrowDir}</code>{/if}
 
-        {#if sameVolumeRisk}
+        {#if sameVolumeChecking}
+          <p class="hint" role="status" data-testid="same-volume-checking">
+            Checking whether this folder is on the same drive as your backups…
+          </p>
+        {:else if sameVolumeRisk}
           <div class="warn-box" role="alert" data-testid="same-volume-warning">
             <p>
               <strong>⚠ Same drive as your backups:</strong> Storing your recovery key on the same
@@ -879,6 +931,7 @@
           onclick={runEscrow}
           disabled={!escrowDir.trim() ||
             escrowBusy ||
+            sameVolumePending ||
             (sameVolumeRisk && !sameVolumeAcknowledged)}
         >
           {escrowBusy ? 'Writing…' : 'Generate recovery files'}

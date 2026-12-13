@@ -1058,4 +1058,51 @@ describe('BackupWizard (backup pipeline hardening regressions)', () => {
     const domainBox = await screen.findByTestId('recovery-domain-display');
     expect(domainBox.textContent).toContain(domain);
   });
+
+  it('U4: disables Generate recovery files while same-volume check is in flight', async () => {
+    let resolveSameVolume!: (value: { sameVolume: boolean; overlapsPath: boolean }) => void;
+    const sameVolumePromise = new Promise<{ sameVolume: boolean; overlapsPath: boolean }>(
+      (resolve) => {
+        resolveSameVolume = resolve;
+      },
+    );
+
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload({ wrappingKeyPresent: false }));
+      if (cmd === 'backup_test_destination') {
+        return Promise.resolve({
+          writable: true,
+          freeBytes: 50_000_000_000,
+          problem: null,
+          isInsideAppData: false,
+          isRemovableVolume: true,
+          estimatedBackupBytes: 100_000,
+        });
+      }
+      if (cmd === 'backup_check_same_volume') return sameVolumePromise;
+      return Promise.resolve({});
+    });
+    mockOpen.mockResolvedValueOnce('/Volumes/ClinicUSB').mockResolvedValueOnce('/Volumes/ClinicUSB/key');
+
+    render(BackupWizard);
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('backup_status'));
+    await fireEvent.click(screen.getByTestId('card-usb'));
+    await waitFor(() => screen.getByTestId('folder-probe-ok'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+
+    // Trigger folder pick; same-volume check remains pending.
+    await fireEvent.click(screen.getByRole('button', { name: /Choose where to save/i }));
+    await waitFor(() => screen.getByTestId('same-volume-checking'));
+
+    const genBtn = screen.getByRole('button', {
+      name: /Generate recovery files/i,
+    }) as HTMLButtonElement;
+    expect(genBtn.disabled).toBe(true);
+    expect(mockInvoke).not.toHaveBeenCalledWith('backup_escrow_init', expect.anything());
+
+    // Resolve with sameVolume: true → warning appears and button STILL stays disabled until acknowledged.
+    resolveSameVolume({ sameVolume: true, overlapsPath: true });
+    await waitFor(() => screen.getByTestId('same-volume-warning'));
+    expect(genBtn.disabled).toBe(true);
+  });
 });

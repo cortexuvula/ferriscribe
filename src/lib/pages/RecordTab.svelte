@@ -30,9 +30,7 @@
   import { latestTokensPerSecond } from '../utils/generationStats';
   import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
   import { useOcr } from '../composables/useOcr.svelte';
-  import { getBackupStatus } from '../api/backup';
-  import { shouldShowSetupNudge, snoozeBackupNudge } from '../utils/backupNudge';
-  import { settingsNav } from '../stores/settingsNav.svelte';
+  import BackupSetupNudge from '../components/BackupSetupNudge.svelte';
   import { anyOverlayOpen } from '../stores/overlay';
   import { sanitizedErr } from '../utils/sanitizedErr';
 
@@ -137,43 +135,14 @@
   onMount(() => {
     contextTemplates.load();
     window.addEventListener('keydown', handleGlobalKeydown);
-    // Best-effort setup reminder for users who have NOT configured off-device
-    // backups yet. Uses time/note-count snooze (never permanent silence) and
-    // stays cleanly separate from configured-backup health alerts.
-    getBackupStatus()
-      .then((s) => {
-        if (backupNudgeAlive && shouldShowSetupNudge(s, recordings.list.length)) {
-          backupNudgeVisible = true;
-        }
-      })
-      .catch(() => {});
   });
 
   onDestroy(() => {
-    backupNudgeAlive = false;
     window.removeEventListener('keydown', handleGlobalKeydown);
   });
 
   // Import flow state
   let importedRecordingId = $state<string | null>(null);
-  // Off-machine-backup nudge (existing users; dismissed is sticky via localStorage)
-  let backupNudgeVisible = $state(false);
-  // Guards the async status fetch against component teardown.
-  let backupNudgeAlive = true;
-
-  /** ✕ — snooze the setup reminder for 14 days (never permanently hides
-   *  configured-backup health alerts). */
-  function dismissBackupNudge() {
-    backupNudgeVisible = false;
-    snoozeBackupNudge('banner', recordings.list.length);
-  }
-
-  /** "Set up backup" — hide for this session only; the banner returns on
-   *  the next launch until backup is genuinely configured. */
-  function openBackupSettings() {
-    backupNudgeVisible = false;
-    settingsNav.navigateTo('backup');
-  }
 
   let importedFilename = $state<string | null>(null);
   let importing = $state(false);
@@ -618,23 +587,7 @@
 </script>
 
 <div class="record-tab">
-  {#if backupNudgeVisible}
-    <div class="backup-nudge" role="status">
-      <span>
-        Your recordings and notes currently exist only on this machine.
-        Set up an encrypted backup to a drive or server to survive a disk failure.
-      </span>
-      <button
-        class="nudge-action"
-        onclick={openBackupSettings}
-      >
-        Set up backup
-      </button>
-      <button class="nudge-dismiss" onclick={dismissBackupNudge} title="Dismiss" aria-label="Dismiss backup reminder">
-        ✕
-      </button>
-    </div>
-  {/if}
+  <BackupSetupNudge />
 
   <RecordingHeader
     {onopenSettings}
@@ -705,42 +658,6 @@
 />
 
 <style>
-  .backup-nudge {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 10px 14px;
-    margin-bottom: 10px;
-    border: 1px solid var(--warning, #d97706);
-    border-radius: var(--radius-md);
-    background: var(--warning-bg);
-    font-size: 13px;
-    color: var(--text-primary);
-  }
-  .backup-nudge span { flex: 1; }
-  .nudge-action {
-    flex-shrink: 0;
-    padding: 6px 14px;
-    background: var(--accent-solid);
-    color: var(--text-inverse);
-    border: none;
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-    font-size: 12px;
-    font-weight: 500;
-  }
-  .nudge-action:hover {
-    background: var(--accent-solid-hover);
-  }
-  .nudge-dismiss {
-    flex-shrink: 0;
-    background: none;
-    border: none;
-    color: var(--text-secondary);
-    cursor: pointer;
-    font-size: 13px;
-    padding: 2px 6px;
-  }
   .record-tab {
     flex: 1;
     display: flex;

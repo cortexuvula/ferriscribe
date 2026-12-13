@@ -36,9 +36,11 @@ vi.mock('../../stores/confirm.svelte', () => ({
 }));
 
 import Backup from './Backup.svelte';
+import { backupStatusStore } from '../../stores/backupStatus.svelte';
 
 afterEach(() => {
   cleanup();
+  backupStatusStore.reset();
   vi.useRealTimers();
 });
 
@@ -992,5 +994,27 @@ describe('Settings → Backup pane (backup pipeline hardening regressions)', () 
       token: null,
       destPath: null,
     });
+  });
+
+  it('U3: global backupStatusStore refresh updates Settings immediately without staying stale green', async () => {
+    await renderPane({ destinationPresent: true, destinationMissing: false });
+    expect(screen.getByTestId('health-label').textContent).toContain('Protected');
+
+    // Simulate a global focus/timer refresh reporting the drive was unplugged.
+    mockInvoke.mockResolvedValueOnce(
+      JSON.parse(
+        JSON.stringify(
+          backendStatus({
+            destinationPresent: false,
+            destinationMissing: true,
+          }),
+        ),
+      ),
+    );
+    await backupStatusStore.refresh();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(screen.getByTestId('health-label').textContent).not.toContain('Protected');
+    expect(screen.getByTestId('health-label').textContent).toContain('Backup drive unplugged');
   });
 });

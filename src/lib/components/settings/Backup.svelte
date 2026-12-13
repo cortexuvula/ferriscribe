@@ -5,7 +5,6 @@
     backupConfigureFolder,
     classifyBackupHealth,
     describeWhen,
-    getBackupStatus,
     installBackupSchedule,
     isFreshVerification,
     isProtected,
@@ -18,7 +17,6 @@
     verificationAgeMs,
     type BackupJobEvent,
     type BackupJobResult,
-    type BackupStatus,
     type CoverageSummary,
   } from '../../api/backup';
   import type { UnlistenFn } from '@tauri-apps/api/event';
@@ -30,22 +28,20 @@
   import Callout from './Callout.svelte';
   import { confirmDialog } from '../../stores/confirm.svelte';
 
-  let status = $state<BackupStatus | null>(null);
-  let statusError = $state<string | null>(null);
+  // Stage07 B2b2 (finding 2 + statusError authority) + Wave 1 single source
+  // of truth: derive status/error/loading directly from `backupStatusStore`
+  // so every global refresh (focus, timer, banner) and Settings refresh share
+  // one monotonic sequence fence and Settings never stays stale green.
+  const status = $derived(backupStatusStore.status);
+  const statusError = $derived(backupStatusStore.error);
+  const refreshing = $derived(backupStatusStore.loading);
+
   let busy = $state<string | null>(null); // which action is running
   let message = $state<{ kind: 'ok' | 'info' | 'error'; text: string } | null>(null);
 
   // Inline schedule time editor (macOS)
   let scheduleTimeValue = $state('02:00');
   let scheduleTimeDirty = $state(false);
-
-  // Stage07 B2b2 (finding 2 + statusError authority): each refresh gets
-  // a monotonic sequence number; a STALE out-of-order reply can never
-  // overwrite a newer result, and a FAILED refresh drops the previously
-  // loaded card (the old card is not evidence — an unknown state must
-  // not stay green).
-  let refreshSeq = 0;
-  let refreshing = $state(false);
 
   // Drill log lines (Back up now)
   let jobLines = $state<BackupJobEvent[]>([]);
@@ -56,31 +52,16 @@
     return String(n).padStart(2, '0');
   }
 
+  $effect(() => {
+    const s = backupStatusStore.status;
+    if (!scheduleTimeDirty && s && s.scheduleHour != null && s.scheduleMinute != null) {
+      scheduleTimeValue = `${pad2(s.scheduleHour)}:${pad2(s.scheduleMinute)}`;
+    }
+  });
+
   async function refresh() {
     if (disposed) return;
-    const seq = ++refreshSeq;
-    refreshing = true;
-    try {
-      const s = await getBackupStatus();
-      if (disposed || seq !== refreshSeq) return; // a newer request superseded this reply
-      status = s;
-      statusError = null;
-      // Keep the global StatusBar / BackupHealthBanner store in sync.
-      backupStatusStore.status = s;
-      backupStatusStore.error = null;
-      if (!scheduleTimeDirty && s.scheduleHour != null && s.scheduleMinute != null) {
-        scheduleTimeValue = `${pad2(s.scheduleHour)}:${pad2(s.scheduleMinute)}`;
-      }
-    } catch (e) {
-      if (disposed || seq !== refreshSeq) return;
-      // Authoritative unknown: the stale card goes away entirely.
-      status = null;
-      statusError = formatError(e) || 'failed to read backup status';
-      backupStatusStore.status = null;
-      backupStatusStore.error = statusError;
-    } finally {
-      if (!disposed && seq === refreshSeq) refreshing = false;
-    }
+    await backupStatusStore.refresh();
   }
 
   onMount(() => {

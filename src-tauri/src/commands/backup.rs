@@ -394,11 +394,23 @@ fn redact_quoted_spans(raw: &str) -> String {
     out
 }
 
+fn ends_path_clause(token: &str) -> bool {
+    token.ends_with([':', ';', ',', ')', ']', '}'])
+        || (token.ends_with('.') && !token.ends_with(".."))
+}
+
+fn is_clause_separator(token: &str) -> bool {
+    token.starts_with(['(', '[', '{'])
+        || matches!(token, "-" | "--" | "—" | "–" | "|" | "->" | "=>" | ":")
+        || looks_like_url_token(token)
+}
+
 /// Bounded, PHI/path-free rendering of an attempt failure for the UI:
 /// redacts quoted path/URL spans (including paths containing spaces),
-/// unquoted URLs with credentials, and filesystem paths while preserving
-/// benign slash words (`I/O`, `and/or`, `read/write`), then truncates cleanly
-/// on a Unicode char boundary.
+/// unquoted URLs with credentials, and filesystem paths (including terminal
+/// space-separated directory/volume names) while preserving benign slash words
+/// (`I/O`, `and/or`, `read/write`), then truncates cleanly on a Unicode char
+/// boundary.
 pub(crate) fn sanitize_failure(raw: &str) -> String {
     let pre = redact_quoted_spans(raw);
     let tokens: Vec<&str> = pre.split_whitespace().collect();
@@ -406,37 +418,54 @@ pub(crate) fn sanitize_failure(raw: &str) -> String {
     let mut i = 0;
     while i < tokens.len() {
         let token = tokens[i];
-        let replacement = if looks_like_url_token(token) {
-            "[url]"
+        let replacement: std::borrow::Cow<'_, str> = if looks_like_url_token(token) {
+            std::borrow::Cow::Borrowed("[url]")
         } else if looks_like_path_token(token) {
-            // If this token starts an unquoted path span and subsequent tokens
-            // continue the path (contain `/` or `\`), absorb the span into one
-            // `[path]` placeholder rather than leaking space-separated segments.
-            if looks_like_path_start(token) {
-                let mut end = i;
+            // If this token starts an unquoted path span and hasn't already
+            // reached a clause boundary, absorb all trailing space-separated
+            // components up to a structural delimiter so terminal multi-word
+            // folder/volume/patient names (e.g. `/Volumes/John Q Patient`)
+            // never leak.
+            let mut end = i;
+            if looks_like_path_start(token) && !ends_path_clause(token) {
                 for (j, next) in tokens.iter().enumerate().skip(i + 1) {
-                    if looks_like_path_token(next) && !looks_like_path_start(next) {
-                        end = j;
-                    } else if next.ends_with(':') || next.starts_with('(') || next.ends_with(')') {
+                    if is_clause_separator(next) {
                         break;
-                    } else if tokens.get(j + 1).is_some_and(|after| {
-                        looks_like_path_token(after) && !looks_like_path_start(after)
-                    }) {
-                        end = j;
-                    } else {
+                    }
+                    end = j;
+                    if ends_path_clause(next) {
                         break;
                     }
                 }
-                i = end;
             }
-            "[path]"
+            let open_delim = token
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '(' | '[' | '{'));
+            let last_tok = tokens[end];
+            let close_delim = last_tok
+                .chars()
+                .last()
+                .filter(|c| matches!(c, ')' | ']' | '}'));
+            let trailing_punct = last_tok
+                .chars()
+                .last()
+                .filter(|c| matches!(c, ':' | ';' | ','));
+            i = end;
+            match (open_delim, close_delim, trailing_punct) {
+                (Some(open), Some(close), _) => {
+                    std::borrow::Cow::Owned(format!("{open}[path]{close}"))
+                }
+                (_, _, Some(punct)) => std::borrow::Cow::Owned(format!("[path]{punct}")),
+                _ => std::borrow::Cow::Borrowed("[path]"),
+            }
         } else {
-            token
+            std::borrow::Cow::Borrowed(token)
         };
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(replacement);
+        out.push_str(&replacement);
         i += 1;
     }
 
@@ -1736,6 +1765,42 @@ pub async fn backup_run_now(
     })
 }
 
+/// Serialized core of [`backup_refresh_tool_copy`]: acquires the shared
+/// settings mutation lock BEFORE reading `AppConfig` from SQLite and holds it
+/// across both sidecar staging and launchd plist sync so concurrent destination
+/// changes or token rotations can never be overwritten with a stale snapshot.
+async fn refresh_tool_copy_serialized<FStage, FSync>(
+    db: std::sync::Arc<medical_db::Database>,
+    data_dir: PathBuf,
+    stage_binary_fn: FStage,
+    sync_plist_fn: FSync,
+) -> AppResult<String>
+where
+    FStage: FnOnce(&std::path::Path) -> AppResult<PathBuf> + Send + 'static,
+    FSync: FnOnce(
+            &std::path::Path,
+            &medical_core::types::settings::AppConfig,
+            &EffectiveDestination,
+        ) -> AppResult<()>
+        + Send
+        + 'static,
+{
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+    tokio::task::spawn_blocking(move || -> AppResult<String> {
+        let _mutation = mutation;
+        stage_binary_fn(&data_dir.join("bin"))?;
+        let conn = db.conn()?;
+        let mut cfg = SettingsRepo::load_config(&conn)?;
+        cfg.migrate();
+        if let Ok(dest) = merge_destination(&mut cfg, None, None, None) {
+            sync_plist_fn(&data_dir, &cfg, &dest)?;
+        }
+        Ok("Backup tool updated to the latest version".into())
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("tool refresh task: {e}")))?
+}
+
 /// Re-stage the bundled `ferriscribe-backup` sidecar binary into the stable
 /// `data_dir/bin/` path and refresh any installed macOS launchd plist so
 /// scheduled backups run the latest tool copy.
@@ -1746,18 +1811,18 @@ pub async fn backup_refresh_tool_copy(state: tauri::State<'_, AppState>) -> AppR
             "Scheduled backup tool updates are only needed on macOS".into(),
         ));
     }
-    let config = load_config(&state).await?;
+    let db = std::sync::Arc::clone(&state.db);
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || -> AppResult<String> {
-        schedule::ensure_binary_copy(&data_dir.join("bin")).map_err(backup_err)?;
-        let mut cfg = config;
-        if let Ok(dest) = merge_destination(&mut cfg, None, None, None) {
-            let _ = sync_installed_plist_if_present(&data_dir, &cfg, &dest)?;
-        }
-        Ok("Backup tool updated to the latest version".into())
-    })
+    refresh_tool_copy_serialized(
+        db,
+        data_dir,
+        |bin_dir| schedule::ensure_binary_copy(bin_dir).map_err(backup_err),
+        |dir, cfg, dest| {
+            let _ = sync_installed_plist_if_present(dir, cfg, dest)?;
+            Ok(())
+        },
+    )
     .await
-    .map_err(|e| AppError::Config(format!("tool refresh task: {e}")))?
 }
 
 /// Wizard-time destination probe: does the folder exist, can we write
@@ -4522,6 +4587,43 @@ mod tests {
             "must redact unquoted spaced path: {unquoted}"
         );
         assert!(unquoted.contains("[path]"), "{unquoted}");
+        assert!(unquoted.contains("(disk full)"), "{unquoted}");
+
+        // Unquoted path ending in space-separated components (no trailing slash).
+        let unquoted_terminal =
+            sanitize_failure("backup destination not available: /Volumes/John Q Patient");
+        assert!(!unquoted_terminal.contains("John"), "{unquoted_terminal}");
+        assert!(!unquoted_terminal.contains("Q"), "{unquoted_terminal}");
+        assert!(
+            !unquoted_terminal.contains("Patient"),
+            "{unquoted_terminal}"
+        );
+        assert_eq!(
+            unquoted_terminal,
+            "backup destination not available: [path]"
+        );
+
+        let unquoted_paren =
+            sanitize_failure("backup destination not available: /Volumes/John Q Patient (site 3)");
+        assert!(!unquoted_paren.contains("John"), "{unquoted_paren}");
+        assert!(!unquoted_paren.contains("Patient"), "{unquoted_paren}");
+        assert_eq!(
+            unquoted_paren,
+            "backup destination not available: [path] (site 3)"
+        );
+
+        let unquoted_colon =
+            sanitize_failure("cannot open /Volumes/John Q Patient: permission denied");
+        assert!(!unquoted_colon.contains("John"), "{unquoted_colon}");
+        assert!(!unquoted_colon.contains("Patient"), "{unquoted_colon}");
+        assert_eq!(unquoted_colon, "cannot open [path]: permission denied");
+
+        let unquoted_windows =
+            sanitize_failure(r"failed to open C:\Users\Dr Jane Doe\Clinic Notes");
+        assert!(!unquoted_windows.contains("Jane"), "{unquoted_windows}");
+        assert!(!unquoted_windows.contains("Clinic"), "{unquoted_windows}");
+        assert!(!unquoted_windows.contains("Notes"), "{unquoted_windows}");
+        assert_eq!(unquoted_windows, "failed to open [path]");
 
         // URL with embedded credentials.
         let cred_url = sanitize_failure(
@@ -4759,5 +4861,70 @@ mod tests {
         .await
         .expect_err("URL switch without trust JSON must fail");
         assert!(switch_err.to_string().contains("trust export"));
+    }
+
+    #[tokio::test]
+    async fn refresh_tool_copy_waits_for_settings_lock_and_syncs_latest_destination() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = std::sync::Arc::new(
+            medical_db::Database::open(&dir.path().join("medical.db"), None).unwrap(),
+        );
+        // Seed an initial destination before the concurrent mutation begins.
+        {
+            let conn = db.conn().unwrap();
+            let mut initial = AppConfig::default();
+            initial.backup_dest_path = Some("/Volumes/OldDrive".into());
+            SettingsRepo::save_config(&conn, &initial).unwrap();
+        }
+
+        // Hold the shared settings mutation lock (as `backup_configure_folder` /
+        // `backup_configure_agent` does) while launching tool refresh.
+        let guard = medical_stt_providers::models::cohere_settings_lock().await;
+        let seen_dest = std::sync::Arc::new(std::sync::Mutex::new(None::<EffectiveDestination>));
+        let seen_dest_clone = std::sync::Arc::clone(&seen_dest);
+        let db_clone = std::sync::Arc::clone(&db);
+        let data_dir = dir.path().to_path_buf();
+
+        let refresh_task = tokio::spawn(async move {
+            refresh_tool_copy_serialized(
+                db_clone,
+                data_dir,
+                |bin_dir| Ok(bin_dir.join("ferriscribe-backup")),
+                move |_dir, _cfg, dest| {
+                    *seen_dest_clone.lock().unwrap() = Some(dest.clone());
+                    Ok(())
+                },
+            )
+            .await
+        });
+
+        // Give the spawned refresh task time to block on `cohere_settings_lock()`.
+        tokio::task::yield_now().await;
+        assert!(
+            seen_dest.lock().unwrap().is_none(),
+            "refresh must wait while another settings mutation holds the lock"
+        );
+
+        // Commit the newer destination before releasing the lock.
+        {
+            let conn = db.conn().unwrap();
+            let mut updated = SettingsRepo::load_config(&conn).unwrap();
+            updated.backup_dest_path = Some("/Volumes/NewDrive".into());
+            SettingsRepo::save_config(&conn, &updated).unwrap();
+        }
+        drop(guard);
+
+        let msg = refresh_task
+            .await
+            .expect("refresh task join")
+            .expect("refresh succeeds");
+        assert!(msg.contains("updated"), "{msg}");
+        assert_eq!(
+            seen_dest.lock().unwrap().clone(),
+            Some(EffectiveDestination::Folder {
+                path: "/Volumes/NewDrive".into(),
+            }),
+            "refresh must sync the post-mutation destination, never a stale snapshot"
+        );
     }
 }

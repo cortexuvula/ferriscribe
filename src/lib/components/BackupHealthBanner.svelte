@@ -1,17 +1,23 @@
 <script lang="ts">
-  import { classifyBackupHealth, runBackupNow } from '../api/backup';
+  import { classifyBackupHealth, runBackupNow, type BackupJobResult } from '../api/backup';
   import { backupStatusStore } from '../stores/backupStatus.svelte';
   import { settingsNav } from '../stores/settingsNav.svelte';
   import { formatError } from '../types/errors';
   import { isBackupConfigured } from '../utils/backupNudge';
 
+  interface RunNotice {
+    severity: 'bad' | 'warn';
+    label: string;
+    text: string;
+  }
+
   let runningNow = $state(false);
-  let runError = $state<string | null>(null);
+  let runNotice = $state<RunNotice | null>(null);
 
   const status = $derived(backupStatusStore.status);
   const health = $derived(status ? classifyBackupHealth(status) : null);
 
-  const shouldShow = $derived.by(() => {
+  const healthAttentionVisible = $derived.by(() => {
     if (!status || !health) return false;
     if (!isBackupConfigured(status)) return false;
     if (!health.needsAttention) return false;
@@ -19,25 +25,72 @@
     return true;
   });
 
+  const shouldShow = $derived(healthAttentionVisible || runNotice !== null);
+
+  const bannerSeverity = $derived<'bad' | 'warn'>(
+    runNotice?.severity === 'bad' || (healthAttentionVisible && health?.severity === 'bad')
+      ? 'bad'
+      : 'warn',
+  );
+
   const canRunDirectly = $derived.by(() => {
-    if (!status || !health) return false;
-    if (!status.wrappingKeyPresent) return false;
-    return (
-      health.code === 'drive-reconnected' ||
-      health.code === 'stale' ||
-      health.code === 'failed' ||
-      health.code === 'never-ran'
-    );
+    if (!status || !status.wrappingKeyPresent) return false;
+    if (healthAttentionVisible && health) {
+      return (
+        health.code === 'drive-reconnected' ||
+        health.code === 'stale' ||
+        health.code === 'failed' ||
+        health.code === 'never-ran'
+      );
+    }
+    return runNotice !== null;
   });
+
+  function noticeFromRunResult(result: BackupJobResult): RunNotice | null {
+    if (result.statusWriteFailed) {
+      return {
+        severity: 'bad',
+        label: 'Backup status not saved',
+        text: 'The backup ran, but saving its status failed — open Backup Settings and refresh to confirm.',
+      };
+    }
+    switch (result.outcome) {
+      case 'verified':
+        return null;
+      case 'awaitingVerification':
+        return {
+          severity: 'warn',
+          label: 'Upload queued',
+          text: 'Waiting for independent verification on the backup server (not verified yet).',
+        };
+      case 'skipped':
+        return {
+          severity: 'warn',
+          label: 'Backup skipped',
+          text: 'Another backup was already running — try again shortly.',
+        };
+      default:
+        return {
+          severity: 'bad',
+          label: 'Backup failed',
+          text: 'The backup did not complete — open Backup Settings for details.',
+        };
+    }
+  }
 
   async function handleRunNow() {
     if (runningNow) return;
     runningNow = true;
-    runError = null;
+    runNotice = null;
     try {
-      await runBackupNow();
+      const result = await runBackupNow();
+      runNotice = noticeFromRunResult(result);
     } catch (e) {
-      runError = formatError(e) || 'Backup could not be started.';
+      runNotice = {
+        severity: 'bad',
+        label: 'Backup failed',
+        text: formatError(e) || 'Backup could not be started.',
+      };
     } finally {
       runningNow = false;
       await backupStatusStore.refresh();
@@ -49,25 +102,33 @@
   }
 
   function dismissForSession() {
-    if (health) {
+    runNotice = null;
+    if (health && health.needsAttention) {
       backupStatusStore.dismissBannerFor(health.code);
     }
   }
 </script>
 
-{#if shouldShow && health}
+{#if shouldShow}
   <div
     class="backup-health-banner"
-    class:severity-bad={health.severity === 'bad'}
-    class:severity-warn={health.severity === 'warn'}
+    class:severity-bad={bannerSeverity === 'bad'}
+    class:severity-warn={bannerSeverity === 'warn'}
     role="status"
     data-testid="backup-health-banner"
   >
     <span class="banner-text">
-      <strong>{health.shortLabel}:</strong>
-      {health.summary}
-      {#if runError}
-        <span class="banner-err"> — {runError}</span>
+      {#if healthAttentionVisible && health}
+        <strong>{health.shortLabel}:</strong>
+        {health.summary}
+        {#if runNotice}
+          <span class:banner-err={runNotice.severity === 'bad'} data-testid="banner-run-notice">
+            — {runNotice.text}
+          </span>
+        {/if}
+      {:else if runNotice}
+        <strong data-testid="banner-run-notice-label">{runNotice.label}:</strong>
+        <span data-testid="banner-run-notice">{runNotice.text}</span>
       {/if}
     </span>
     <span class="banner-actions">
