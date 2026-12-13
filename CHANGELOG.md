@@ -9,6 +9,61 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.93.0] — 2026-12-13 — Guided in-app backup restore, plain-English backup UX & live progress
+
+Completes Backup UX & Usability Waves 1 and 2: turns disaster recovery into a
+guided in-app workflow (USB/folder and HTTPS Backup Server with optional Clinic
+IT trust export / custom CA), clarifies backup health across the app, adds
+standalone key verification and non-destructive test restore tools, enables
+direct in-app recovery sheet printing with local cleanup, and streams live
+backup progress phases.
+
+### Added
+- **Guided in-app Restore Wizard & Maintenance Restore Mode (`RestoreWizard.svelte`, `commands/recovery.rs`, `lib.rs`, `main.rs`):**
+  - 3-step guided restore flow supporting both USB/folder backups and HTTPS
+    Backup Servers (including optional Clinic IT trust export `.json` or custom
+    CA `.pem` import via checked TLS constructors with no redirects).
+  - Wired across all 4 entry points: Maintenance Restore Mode (`--restore-mode`
+    / `.enter-restore-mode` sentinel), `DatabaseRecoveryDialog` (preserving
+    `already_held` restrictions), `FatalErrorDialog`, onboarding `StepWelcome`,
+    and Settings → Backup.
+  - Expiring in-memory `RestoreSessionStore` (15-min TTL with active timed
+    eviction, opaque `sessionId`, `zeroize`-backed key/token buffers) so secrets
+    never round-trip from JS on Step 3 or touch disk during restore handoff.
+  - Lease-bound `restore_with_transition_with_admission` revalidating live
+    destination contents and residual keychain state under `ExclusiveMaintenance`
+    before placement, with ordered `--relaunch-after-pid` shutdown/relaunch
+    handoff and native Quit / window-close protection while restore is active.
+- **Standalone verification, direct print & local cleanup (`Backup.svelte`, `BackupWizard.svelte`, `commands/backup.rs`):**
+  - **"Check my recovery key"** modal verifying `.escrow`/`.txt` files or typed
+    64-hex keys (+ optional 16-char check code) in constant time.
+  - **"Test restore"** button running a non-destructive restore drill in a
+    liveness-locked private scratch dir while FerriScribe stays open.
+  - Direct in-app **"Print recovery sheet"** (`@media print` isolation,
+    escaped `<pre>`, `afterprint`/fallback/unmount cleanup) plus optional
+    post-confirmation local removal of both `.txt` and `.escrow` artifacts via
+    non-following descriptor/handle-verified deletion.
+- **Global backup health alerts & plain-English backup UX (`StatusBar.svelte`, `BackupHealthBanner.svelte`, `Backup.svelte`, `BackupWizard.svelte`):**
+  - Shared `backupStatusStore` with live StatusBar pill, dismissible top health
+    banner, plain-English failure remediation guidance, 1-click inline folder
+    change, macOS daily schedule time editor, 1-click sidecar refresh, low-space
+    / internal-drive / same-volume escrow warnings, and live step-by-step backup
+    progress (`Preparing` → `Copying` → `Verifying`) with collapsible raw logs.
+
+### Changed & Fixed
+- **Recovery sheet & CLI ergonomics (`crates/backup` `escrow.rs`, `main.rs`, `README.md`):**
+  Recovery sheet now leads with GUI restore (Option 1) followed by separate
+  macOS, Windows PowerShell, and Linux single-line CLI fallback commands; added
+  flexible whitespace/hyphenated `--key-hex` parsing, optional `--check-code`,
+  `zeroize` across `BackupClient.token` and escrow readers, and clearer
+  `"quit FerriScribe first"` lease guidance.
+- **Crash-safe recovery dialog exits & onboarding (`DatabaseRecoveryDialog.svelte`, `FatalErrorDialog.svelte`, `StepBackup.svelte`, `App.svelte`):**
+  Typed `missing_key` / `encryption_unavailable` / `already_held` recovery
+  classification, crash-safe `restart_app_from_recovery` /
+  `quit_app_from_recovery` serialized against `RECOVERY_IN_FLIGHT`, onboarding
+  backup setup step with honest paired-client copy, and onboarding
+  `editParticipant` readiness so Welcome → Restore Mode transitions cleanly.
+
 ## [0.92.1] — 2026-12-13 — Backup pipeline security and reliability hardening
 
 Closes 3 critical (P0) and 19 high-severity (P1) security, data-loss,

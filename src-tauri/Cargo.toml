@@ -1,6 +1,6 @@
 [package]
 name = "rust-medical-assistant"
-version = "0.92.1"
+version = "0.93.0"
 description = "FerriScribe"
 authors = []
 edition = "2024"
