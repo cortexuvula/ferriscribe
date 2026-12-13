@@ -9,6 +9,55 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.92.1] — 2026-12-13 — Backup pipeline security and reliability hardening
+
+Closes 3 critical (P0) and 19 high-severity (P1) security, data-loss,
+restore, verifier, and UI issues across the local and remote backup pipeline.
+
+### Security
+- **Folder store & retention traversal hardening (`store.rs`, `retention.rs`):**
+  Enforced `dir_name == receipt.snapshot_id` and strict snapshot-ID validation,
+  switched folder pruning to delete enumerated directory paths directly, staged
+  folder assembly in a temporary directory with RAII cleanup before
+  `verify_snapshot`, refused anchorless prunes, and gated `blobs.idx` integrity
+  before deleting snapshot directories.
+- **Remote agent path & CAS isolation (`agent.rs`, `remote_retention.rs`):**
+  Rejected case-insensitive `blobs` snapshot IDs across upload/commit and all
+  snapshot enumerators, and tightened `validate_rel_path_impl` to require
+  canonical `Component::Normal` segments with case-insensitive reserved-name
+  rejection (blocking `./.committed`, `./receipt.json`, and `./blobs.idx`
+  bypasses).
+- **IPC secret scrubbing & PHI redaction (`commands/{settings,backup,sharing}`, `snapshot.rs`, `encryption.rs`):**
+  Scrubbed `backup_append_token` on every `AppConfig`-returning Tauri IPC
+  command (`get_settings`, `use_paired_ai_provider`, `backup_configure_folder`)
+  and exposed boolean `hasAppendToken` on `BackupStatus`; cleared stored append
+  tokens when switching target URLs and enforced bare HTTPS origins; stopped
+  leaking recording paths into `BackupError` / `backup-status.json` and raw
+  32-byte DB keys into `DbError` / `Debug` output.
+
+### Fixed
+- **Remote retention & streaming (`remote_retention.rs`, `agent.rs`, `source_remote.rs`, `client.rs`):**
+  Pruned removed snapshot IDs from `committed_envelopes` and trimmed old
+  non-anchor `consumed_acks` so targets no longer brick at `max_snapshots + 1`;
+  moved `put_blob` streaming outside `op_guard` with incremental `max_bytes`
+  enforcement and idle timeouts; fixed `classify_candidate` so pending backups
+  after anchor #1 report `AwaitingVerification` (and surfaced `'unqualified'`
+  in Settings → Backup).
+- **Restore & cross-platform reliability (`restore_flow.rs`, `family_transition.rs`, `drill.rs`, `escrow.rs`):**
+  Fixed `--replace-destination` parking and rollback with existing
+  `recordings/` and `config/keys.json`, clean-machine ancestor canonicalization
+  for `--install-live-key`, pre-placement key-policy checks and staged audio
+  binding remapping, real Windows `GetFileInformationByHandle` / `fsync_dir`
+  support, `0700` drill scratch directories, and recovery-sheet CLI syntax.
+- **Backup job, verifier & wizard safeguards (`job.rs`, `verifier.rs`, `bin/verifier.rs`, `schedule.rs`, `Backup*.svelte`):**
+  Fixed verifier `--snapshot-id` validation for real snapshot IDs, readback
+  `evidence_sha256`/`coverage`/duplicate-scope checks, and atomic `0600`
+  evidence persistence; replaced 6-hour mtime lockfiles with OS `flock`
+  (`fs2::try_lock_exclusive`); enabled local retention pruning and preserved
+  verified anchor coverage on Agent targets; blocked un-escrowed `Back up now`
+  runs, defaulted `skipEscrow = false`, gated Step 1 agent advancement on
+  persisted config, and hardened macOS launchd plist sync.
+
 ## [0.92.0] — 2026-12-12 — Offline ICD-10-CM and WHO ICD-11 MMS coding support
 
 Adds full offline ICD-10-CM (US CDC/CMS FY2026) and WHO ICD-11 MMS (2025-01)
