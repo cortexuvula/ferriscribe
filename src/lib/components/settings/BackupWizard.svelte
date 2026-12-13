@@ -6,6 +6,7 @@
   import {
     backupConfigureFolder,
     configureBackupAgent,
+    describeWhen,
     getBackupStatus,
     escrowInit,
     escrowVerify,
@@ -24,10 +25,12 @@
   interface Props {
     /** Tighter chrome when rendered inside onboarding. */
     embedded?: boolean;
+    /** Disable the Done button while an outer host (e.g. onboarding) is finishing. */
+    doneDisabled?: boolean;
     /** Called when the user finishes the flow. */
     onDone?: () => void;
   }
-  const { embedded = false, onDone }: Props = $props();
+  const { embedded = false, doneDisabled = false, onDone }: Props = $props();
 
   type Step = 'destination' | 'escrow' | 'schedule' | 'firstrun';
   const STEPS: { id: Step; label: string }[] = [
@@ -51,10 +54,12 @@
   let trustExport = $state('');
   let savingConfig = $state(false);
   let saveError = $state<string | null>(null);
-  let savedConfig = $state<{ targetId: string; scope: string } | null>(null);
+  let savedConfig = $state<{ targetId: string; scope: string; url: string } | null>(null);
   let folderSaveBusy = $state(false);
   let folderSaveError = $state<string | null>(null);
   let persistedFolderPath = $state<string | null>(null);
+  let folderProbeSeq = 0;
+  let agentProbeSeq = 0;
 
   let escrowDir = $state('');
   let escrowBusy = $state(false);
@@ -107,7 +112,7 @@
       const vp = s.verifiedRecoveryPoint;
       statusRefresh = {
         detail: vp
-          ? `verified point ${vp.snapshotId} (${vp.scope.toLowerCase()} scope, ${new Date(vp.verifiedAt).toLocaleString()})`
+          ? `verified point ${vp.snapshotId} (${vp.scope.toLowerCase()} scope, ${describeWhen(vp.verifiedAt)})`
           : 'no verified recovery point in the saved status',
         fresh: vp ? s.retentionQualified === true : false,
       };
@@ -123,23 +128,41 @@
   // Reflected current configuration (Settings pane / onboarding both
   // start the wizard fresh, but existing users shouldn't have to re-enter
   // a token the app deliberately never shows again).
-  let schedSupported = $state(true);
+  // Default `schedSupported = false` so a failed status read on Windows/Linux
+  // never locks the user onto the macOS-only schedule step.
+  // Default `skipEscrow = false` so clinicians must explicitly confirm they
+  // still have their printed recovery sheet rather than blindly skipping escrow.
+  let schedSupported = $state(false);
   let alreadyEscrowed = $state(false);
-  let skipEscrow = $state(true);
+  let skipEscrow = $state(false);
   let hasStoredToken = $state(false);
+  let storedAgentUrl = $state('');
+  let storedQualificationConfigured = $state(false);
+
+  function normalizeUrl(u: string): string {
+    return u.trim().replace(/\/+$/, '').toLowerCase();
+  }
 
   onMount(() => {
     void (async () => {
       if (!settings.loaded) await settings.load();
+      if (wizardDisposed) return;
       try {
         const status = await getBackupStatus();
+        if (wizardDisposed) return;
         schedSupported = status.scheduleSupported;
         alreadyEscrowed = status.wrappingKeyPresent;
-        if (status.destinationKind === 'agent') {
-          kind = 'agent';
-          agentUrl = settings.state.backup_target_url ?? '';
+        hasStoredToken = status.hasAppendToken;
+        storedQualificationConfigured = status.sourceQualificationConfigured;
+        const cfgUrl = (settings.state.backup_target_url ?? '').trim();
+        if (status.destinationKind === 'agent' && cfgUrl) {
+          storedAgentUrl = cfgUrl;
         }
-        hasStoredToken = settings.state.backup_append_token != null;
+        // Only seed kind/agentUrl when the user has not already interacted.
+        if (kind === null && status.destinationKind === 'agent') {
+          kind = 'agent';
+          agentUrl = cfgUrl;
+        }
       } catch {
         // Status fetch failing must not block the wizard — the probes at
         // each step surface real problems.
@@ -155,42 +178,59 @@
   }
 
   async function chooseFolderDest() {
+    const seq = ++folderProbeSeq;
     probe = null;
     folderSaveError = null;
     persistedFolderPath = null;
     const p = await pickFolder();
+    if (wizardDisposed || seq !== folderProbeSeq) return;
     if (!p) return;
     folderPath = p;
     kind = 'folder';
     probing = true;
     try {
-      probe = await testBackupDestination(folderPath);
+      const res = await testBackupDestination(folderPath);
+      if (wizardDisposed || seq !== folderProbeSeq) return;
+      probe = res;
     } catch (e) {
+      if (wizardDisposed || seq !== folderProbeSeq) return;
       probe = {
         writable: false,
         freeBytes: null,
         problem: e instanceof Error ? e.message : String(e),
       };
     } finally {
-      probing = false;
+      if (!wizardDisposed && seq === folderProbeSeq) probing = false;
     }
   }
 
+  function invalidateAgentEdit() {
+    agentProbeSeq++;
+    agentTesting = false;
+    agentProbe = null;
+    saveError = null;
+    savedConfig = null;
+  }
+
   async function testAgent() {
+    const seq = ++agentProbeSeq;
     agentProbe = null;
     agentTesting = true;
     try {
       // The optional trust export travels with the probe so the target
       // is checked against the IMPORTED expectations, not self-attested.
-      agentProbe = await testBackupAgent(
+      const res = await testBackupAgent(
         agentUrl,
         agentToken,
         trustExport.trim() ? trustExport.trim() : null,
       );
+      if (wizardDisposed || seq !== agentProbeSeq) return;
+      agentProbe = res;
     } catch (e) {
+      if (wizardDisposed || seq !== agentProbeSeq) return;
       agentProbe = { ok: false, problem: e instanceof Error ? e.message : String(e) };
     } finally {
-      agentTesting = false;
+      if (!wizardDisposed && seq === agentProbeSeq) agentTesting = false;
     }
   }
 
@@ -201,34 +241,59 @@
     saveError = null;
     savedConfig = null;
     savingConfig = true;
+    const urlToSave = agentUrl.trim();
     try {
       const r = await configureBackupAgent(
-        agentUrl.trim(),
+        urlToSave,
         agentToken.trim() ? agentToken.trim() : null,
         trustExport.trim(),
       );
-      savedConfig = { targetId: r.targetId, scope: r.scope };
+      if (wizardDisposed) return;
+      savedConfig = { targetId: r.targetId, scope: r.scope, url: urlToSave };
+      storedAgentUrl = urlToSave;
+      storedQualificationConfigured = true;
       hasStoredToken = true;
+      agentToken = '';
       // Refresh committed settings so subsequent save_settings calls never
       // overwrite backend-persisted backup target/qualification fields.
       await settings.load();
     } catch (e) {
-      saveError = e instanceof Error ? e.message : String(e);
+      if (!wizardDisposed) {
+        saveError = e instanceof Error ? e.message : String(e);
+      }
     } finally {
-      savingConfig = false;
+      if (!wizardDisposed) savingConfig = false;
     }
   }
 
+  const agentMatchesStored = $derived(
+    storedAgentUrl.length > 0 && normalizeUrl(agentUrl) === normalizeUrl(storedAgentUrl),
+  );
+  const agentHasUnsavedEdits = $derived(
+    agentToken.trim().length > 0 || trustExport.trim().length > 0,
+  );
+  const agentSavedForCurrentUrl = $derived(
+    savedConfig !== null &&
+      normalizeUrl(agentUrl) === normalizeUrl(savedConfig.url) &&
+      agentToken.trim().length === 0,
+  );
+  const agentAlreadyConfigured = $derived(
+    agentMatchesStored &&
+      hasStoredToken &&
+      storedQualificationConfigured &&
+      !agentHasUnsavedEdits,
+  );
+
   const destOk = $derived.by(() => {
     if (kind === 'folder') return probe?.writable === true;
-    // A saved configuration (this session) or a stored token satisfies
-    // the agent destination: reinstalling to change the time must not
-    // force re-pasting a secret the app never shows again.
-    if (kind === 'agent')
-      return (
-        agentUrl.trim().length > 0 &&
-        (agentToken.trim().length > 0 || hasStoredToken || savedConfig !== null)
-      );
+    // P1 #19: an agent destination may only advance once `configureBackupAgent`
+    // has actually persisted the current URL + trust expectations (or an
+    // already-configured qualified target matches the current URL with no
+    // unsaved edits). Never advance on raw unsaved inputs.
+    if (kind === 'agent') {
+      if (agentUrl.trim().length === 0) return false;
+      return agentSavedForCurrentUrl || agentAlreadyConfigured;
+    }
     return false;
   });
 
@@ -241,18 +306,25 @@
     escrowError = null;
     escrowBusy = true;
     escrowVerified = false;
+    escrowResult = null;
+    sheetConfirmed = false;
     try {
-      escrowResult = await escrowInit(escrowDir.trim());
+      const res = await escrowInit(escrowDir.trim());
       // Verification of recovery material is not optional — run it for
-      // both artifacts immediately (the old manual verify buttons are
-      // gone).
-      await escrowVerify(escrowResult.sheetPath);
-      await escrowVerify(escrowResult.usbPath);
+      // both artifacts immediately before exposing verified paths.
+      await escrowVerify(res.sheetPath);
+      await escrowVerify(res.usbPath);
+      if (wizardDisposed) return;
+      escrowResult = res;
       escrowVerified = true;
     } catch (e) {
-      escrowError = e instanceof Error ? e.message : String(e);
+      if (!wizardDisposed) {
+        escrowResult = null;
+        escrowVerified = false;
+        escrowError = e instanceof Error ? e.message : String(e);
+      }
     } finally {
-      escrowBusy = false;
+      if (!wizardDisposed) escrowBusy = false;
     }
   }
 
@@ -266,28 +338,38 @@
     const [h, m] = parsed;
     scheduleBusy = true;
     try {
+      const trimmedUrl = agentUrl.trim();
       await installBackupSchedule(
         h,
         m,
-        kind === 'agent' ? agentUrl.trim() : null,
+        kind === 'agent' ? trimmedUrl : null,
         // Blank token means "keep the stored one" — an empty string
         // would be treated by merge_destination as an explicit override
         // and wipe the stored secret.
         kind === 'agent' && agentToken.trim() ? agentToken.trim() : null,
         kind === 'folder' ? folderPath : null,
       );
+      if (wizardDisposed) return;
       agentToken = '';
-      // A freshly-pasted token is now persisted; destOk must keep
-      // passing on back-navigation even though the field is cleared.
-      if (kind === 'agent') hasStoredToken = true;
+      if (kind === 'agent') {
+        hasStoredToken = true;
+        storedAgentUrl = trimmedUrl;
+      } else if (kind === 'folder') {
+        savedConfig = null;
+        hasStoredToken = false;
+        storedAgentUrl = '';
+        storedQualificationConfigured = false;
+      }
       scheduleInstalled = true;
       // Refresh committed settings so subsequent save_settings calls never
       // overwrite backend-persisted backup destination/schedule fields.
       await settings.load();
     } catch (e) {
-      scheduleError = e instanceof Error ? e.message : String(e);
+      if (!wizardDisposed) {
+        scheduleError = e instanceof Error ? e.message : String(e);
+      }
     } finally {
-      scheduleBusy = false;
+      if (!wizardDisposed) scheduleBusy = false;
     }
   }
 
@@ -306,16 +388,25 @@
     refreshError = null;
     let unlisten: (() => void) | null = null;
     try {
-      unlisten = await onBackupJobEvent((e) => jobLines.push(e));
-      jobResult = await runBackupNow();
+      try {
+        unlisten = await onBackupJobEvent((e) => {
+          if (!wizardDisposed) jobLines.push(e);
+        });
+      } catch {
+        // Event subscription failure is non-fatal: run the backup anyway.
+      }
+      const res = await runBackupNow();
+      if (!wizardDisposed) jobResult = res;
     } catch (e) {
       // A rejected command is a FAILED run for UI purposes — honest,
       // never a fabricated native success.
-      jobError = e instanceof Error ? e.message : String(e);
-      jobResult = { outcome: 'failed', statusWriteFailed: false };
+      if (!wizardDisposed) {
+        jobError = e instanceof Error ? e.message : String(e);
+        jobResult = { outcome: 'failed', statusWriteFailed: false };
+      }
     } finally {
       unlisten?.();
-      jobRunning = false;
+      if (!wizardDisposed) jobRunning = false;
     }
   }
 
@@ -342,6 +433,10 @@
           await settings.load();
         }
         persistedFolderPath = folderPath;
+        savedConfig = null;
+        hasStoredToken = false;
+        storedAgentUrl = '';
+        storedQualificationConfigured = false;
       }
       return true;
     } catch (e) {
@@ -406,7 +501,15 @@
           <code>{folderPath}</code>
         {/if}
       </button>
-      <button class="card" class:selected={kind === 'agent'} onclick={() => (kind = 'agent')}>
+      <button
+        class="card"
+        class:selected={kind === 'agent'}
+        onclick={() => {
+          folderProbeSeq++;
+          probing = false;
+          kind = 'agent';
+        }}
+      >
         <strong>Backup server (advanced)</strong>
         <span>An append-only server you run on another machine. Strongest ransomware protection.</span>
       </button>
@@ -434,6 +537,7 @@
           class="text-input"
           type="text"
           bind:value={agentUrl}
+          oninput={invalidateAgentEdit}
           placeholder="https://backup.example.com"
         />
         <label for="wiz-token" class="form-label">Append token</label>
@@ -442,6 +546,7 @@
           class="text-input"
           type="password"
           bind:value={agentToken}
+          oninput={invalidateAgentEdit}
           placeholder="paste token"
           autocomplete="off"
         />
@@ -451,6 +556,7 @@
           class="text-input"
           rows="4"
           bind:value={trustExport}
+          oninput={invalidateAgentEdit}
           placeholder="Paste the admin trust export JSON here (nonsecret)"
           spellcheck="false"
         ></textarea>
@@ -494,6 +600,11 @@
           </p>
         {/if}
         {#if saveError}<p class="err" role="alert" data-testid="save-error">{saveError}</p>{/if}
+        {#if !destOk}
+          <p class="hint" data-testid="agent-save-required-hint">
+            Save the target configuration before continuing.
+          </p>
+        {/if}
         <p class="hint">Token stored encrypted; never shown again after saving.</p>
       </div>
     {/if}
@@ -503,17 +614,18 @@
       This sheet is the only thing that can unlock your backups on a new machine. Print it and
       keep it somewhere safe away from this computer (a fire-safe is ideal).
     </p>
-    {#if alreadyEscrowed && skipEscrow && !escrowResult}
+    {#if alreadyEscrowed && !escrowResult}
       <p class="ok">✓ A recovery key is already set up on this Mac.</p>
       <label class="confirm">
         <input type="checkbox" bind:checked={skipEscrow} />
         I still have my printed recovery sheet
       </label>
       <p class="hint">
-        Lost the sheet? Uncheck to write replacement files — the key stays the same, so print
-        and replace the old sheet.
+        Confirm you still have your printed recovery sheet to continue, or write replacement
+        recovery files below — the key stays the same, so print and replace the old sheet.
       </p>
-    {:else if !escrowResult}
+    {/if}
+    {#if !escrowResult && !(alreadyEscrowed && skipEscrow)}
       <div class="form-group">
         <button class="btn-secondary" onclick={chooseEscrowDir}>
           {escrowDir ? 'Change folder…' : 'Choose where to save the recovery files…'}
@@ -526,9 +638,8 @@
         >
           {escrowBusy ? 'Writing…' : 'Generate recovery files'}
         </button>
-        {#if escrowError}<p class="err">{escrowError}</p>{/if}
       </div>
-    {:else}
+    {:else if escrowResult}
       {#if escrowVerified}
         <p class="ok" role="status">✓ Recovery files written and verified.</p>
       {/if}
@@ -551,6 +662,9 @@
         <input type="checkbox" bind:checked={sheetConfirmed} />
         I've printed the sheet and put it somewhere safe away from this computer.
       </label>
+    {/if}
+    {#if escrowError}
+      <p class="err" role="alert" data-testid="escrow-error">{escrowError}</p>
     {/if}
   {:else if step === 'schedule'}
     <h4>When should backups run?</h4>
@@ -668,14 +782,22 @@
 
   <div class="nav">
     {#if step !== 'destination'}
-      <button class="btn-secondary" onclick={back}>Back</button>
+      <button
+        class="btn-secondary"
+        onclick={back}
+        disabled={jobRunning || scheduleBusy || escrowBusy || folderSaveBusy || savingConfig}
+      >
+        Back
+      </button>
     {/if}
     <!-- Stage09 P4: a status-write-failed result NEVER exposes Done or
          invokes onDone — for EITHER outcome (verified or queued). Only
          a NEW actual run without a status-write failure re-enables the
          ordinary completion (queued Done = leave setup, NOT verified). -->
     {#if step === 'firstrun' && jobResult !== null && !jobResult.statusWriteFailed && (jobResult.outcome === 'verified' || jobResult.outcome === 'awaitingVerification')}
-      <button class="btn-primary" onclick={() => onDone?.()}>Done</button>
+      <button class="btn-primary" onclick={() => onDone?.()} disabled={doneDisabled}>
+        {doneDisabled ? 'Finishing…' : 'Done'}
+      </button>
     {:else if step !== 'firstrun'}
       <button
         class="btn-primary"

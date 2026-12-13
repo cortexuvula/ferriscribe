@@ -76,6 +76,7 @@ function statusPayload(over: Record<string, unknown> = {}) {
     remoteVerificationState: 'notApplicable',
     remoteCandidateState: null,
     sourceQualificationConfigured: false,
+    hasAppendToken: false,
     ...over,
   };
 }
@@ -209,6 +210,7 @@ describe('BackupWizard (Stage07 B2b2)', () => {
     // escrow: already escrowed + confirm sheet retention
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => screen.getByText(/already set up on this Mac/));
+    await fireEvent.click(screen.getByLabelText(/I still have my printed recovery sheet/));
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 
     // schedule step: skip is NOT offered on macOS-supported builds
@@ -279,6 +281,7 @@ describe('BackupWizard (Stage09 P3/P4/P7)', () => {
     await waitFor(() => screen.getByTestId('saved-config'));
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => screen.getByText(/already set up on this Mac/));
+    await fireEvent.click(screen.getByLabelText(/I still have my printed recovery sheet/));
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => screen.getByText('When should backups run?'));
     await fireEvent.click(screen.getByRole('button', { name: 'Turn on daily backups' }));
@@ -588,6 +591,7 @@ describe('BackupWizard (Stage09 P3/P4/P7)', () => {
     await waitFor(() => screen.getByText(/FerriScribe can write here/));
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => screen.getByText(/Print your recovery key/));
+    await fireEvent.click(screen.getByLabelText(/I still have my printed recovery sheet/));
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => screen.getByRole('button', { name: 'Turn on daily backups' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Turn on daily backups' }));
@@ -618,5 +622,267 @@ describe('BackupWizard (Stage09 P3/P4/P7)', () => {
       destPath: '/mnt/usb-backup',
     });
     expect(mockApplyCommitted).toHaveBeenCalledWith(committedCfg);
+  });
+});
+
+describe('BackupWizard (backup pipeline hardening regressions)', () => {
+  it('P1 #19 & P2 #9: blocks Continue on unsaved agent inputs (incl. non-macOS) and clears agentToken after Save', async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload({ scheduleSupported: false }));
+      if (cmd === 'backup_configure_agent')
+        return Promise.resolve({
+          configured: true,
+          targetId: '0f0e0d0c-0b0a-4901-8201-030405060708',
+          scope: 'DEVICE',
+        });
+      return Promise.resolve({});
+    });
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('Backup server (advanced)'));
+    await fireEvent.click(screen.getByText('Backup server (advanced)'));
+    await fireEvent.input(screen.getByLabelText('Target URL'), {
+      target: { value: 'https://backup.example.com/' },
+    });
+    const tokenInput = screen.getByLabelText('Append token') as HTMLInputElement;
+    await fireEvent.input(tokenInput, { target: { value: 'append-tok' } });
+
+    // Even with URL + token filled, Continue MUST stay disabled until saved.
+    const continueBtn = screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement;
+    expect(continueBtn.disabled).toBe(true);
+    expect(screen.getByTestId('agent-save-required-hint')).toBeTruthy();
+
+    await fireEvent.input(screen.getByLabelText(/Admin trust export/), {
+      target: { value: TRUST_EXPORT },
+    });
+    expect(continueBtn.disabled).toBe(true);
+
+    await fireEvent.click(screen.getByTestId('save-target-config'));
+    await waitFor(() => screen.getByTestId('saved-config'));
+    expect(continueBtn.disabled).toBe(false);
+    // P2 #9: token cleared from DOM input after successful save.
+    expect(tokenInput.value).toBe('');
+  });
+
+  it('P1 #16 & P1 #17: reads hasAppendToken from BackupStatus and invalidates savedConfig/probe/stored-token reuse on agentUrl edit', async () => {
+    const { settings } = await import('../../stores/settings.svelte');
+    settings.state.backup_target_url = 'https://backup.example.com/';
+    settings.state.backup_append_token = null; // scrubbed from IPC
+
+    try {
+      mockInvoke.mockImplementation((cmd: string) => {
+        if (cmd === 'backup_status')
+          return Promise.resolve(
+            statusPayload({
+              destinationKind: 'agent',
+              hasAppendToken: true,
+              sourceQualificationConfigured: true,
+            }),
+          );
+        if (cmd === 'backup_test_agent')
+          return Promise.resolve({ ok: true, problem: null, qualified: true });
+        return Promise.resolve({});
+      });
+
+      render(BackupWizard);
+      await waitFor(() => {
+        const urlInput = screen.getByLabelText('Target URL') as HTMLInputElement;
+        expect(urlInput.value).toBe('https://backup.example.com/');
+      });
+
+      // Already-configured qualified agent with status.hasAppendToken=true allows Continue
+      // even though settings.state.backup_append_token is null.
+      const continueBtn = screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement;
+      expect(continueBtn.disabled).toBe(false);
+
+      // Run a probe, then edit agentUrl: probe and stored-token reuse MUST both invalidate.
+      await fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+      await waitFor(() => screen.getByText(/Backup server reachable/));
+
+      await fireEvent.input(screen.getByLabelText('Target URL'), {
+        target: { value: 'https://evil.example.com/' },
+      });
+      expect(continueBtn.disabled).toBe(true);
+      expect(screen.queryByText(/Backup server reachable/)).toBeNull();
+    } finally {
+      settings.state.backup_target_url = null;
+      settings.state.backup_append_token = null;
+    }
+  });
+
+  it('P1 #18: skipEscrow defaults to false so Continue stays disabled until clinician confirms or regenerates', async () => {
+    mockOpen.mockResolvedValue('/Volumes/ClinicUSB');
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(statusPayload({ wrappingKeyPresent: true }));
+      if (cmd === 'backup_test_destination')
+        return Promise.resolve({ writable: true, freeBytes: 25e9, problem: null });
+      return Promise.resolve({});
+    });
+
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('USB or external drive'));
+    await fireEvent.click(screen.getByText('USB or external drive'));
+    await waitFor(() => screen.getByText(/FerriScribe can write here/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByText(/already set up on this Mac/));
+
+    const checkbox = screen.getByLabelText(/I still have my printed recovery sheet/) as HTMLInputElement;
+    const continueBtn = screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement;
+    expect(checkbox.checked).toBe(false);
+    expect(continueBtn.disabled).toBe(true);
+    // Replacement-file generator is visible while unchecked.
+    expect(screen.getByRole('button', { name: 'Generate recovery files' })).toBeTruthy();
+
+    await fireEvent.click(checkbox);
+    expect(continueBtn.disabled).toBe(false);
+  });
+
+  it('P2 #7: Step 2 surfaces escrowError and stays retryable if escrowVerify fails after escrowInit', async () => {
+    mockOpen.mockResolvedValueOnce('/Volumes/ClinicUSB').mockResolvedValueOnce('/Users/doc/Desktop');
+    let verifyFail = true;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status')
+        return Promise.resolve(statusPayload({ wrappingKeyPresent: false }));
+      if (cmd === 'backup_test_destination')
+        return Promise.resolve({ writable: true, freeBytes: 25e9, problem: null });
+      if (cmd === 'backup_escrow_init')
+        return Promise.resolve({
+          sheetPath: '/Users/doc/Desktop/recovery-sheet.txt',
+          usbPath: '/Users/doc/Desktop/recovery-key.bin',
+        });
+      if (cmd === 'backup_escrow_verify')
+        return verifyFail
+          ? Promise.reject(new Error('keychain access denied'))
+          : Promise.resolve('escrow artifact verified');
+      return Promise.resolve({});
+    });
+
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('USB or external drive'));
+    await fireEvent.click(screen.getByText('USB or external drive'));
+    await waitFor(() => screen.getByText(/FerriScribe can write here/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByText(/Print your recovery key/));
+
+    await fireEvent.click(screen.getByRole('button', { name: /Choose where to save/ }));
+    await waitFor(() => screen.getByText('/Users/doc/Desktop'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Generate recovery files' }));
+
+    await waitFor(() => screen.getByTestId('escrow-error'));
+    expect(screen.getByTestId('escrow-error').textContent).toContain('keychain access denied');
+    // Not dead-ended: Generate button is still present and Continue stays disabled.
+    const genBtn = screen.getByRole('button', { name: 'Generate recovery files' }) as HTMLButtonElement;
+    expect(genBtn.disabled).toBe(false);
+    expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Retry succeeds and shows verified paths.
+    verifyFail = false;
+    await fireEvent.click(genBtn);
+    await waitFor(() => screen.getByText(/Recovery files written and verified/));
+    expect(screen.queryByTestId('escrow-error')).toBeNull();
+  });
+
+  it('P2 #9: defaults schedSupported=false on mount fetch failure, protects user input from slow mount, and avoids Invalid Date in refreshBackupStatus', async () => {
+    // 1. Mount status failure defaults schedSupported to false (does not lock non-macOS users).
+    mockOpen.mockResolvedValue('/mnt/usb');
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.reject(new Error('status offline'));
+      if (cmd === 'backup_test_destination')
+        return Promise.resolve({ writable: true, freeBytes: 10e9, problem: null });
+      if (cmd === 'backup_configure_folder')
+        return Promise.resolve({ backup_dest_path: '/mnt/usb' });
+      return Promise.resolve({});
+    });
+    render(BackupWizard);
+    await waitFor(() => screen.getByText('USB or external drive'));
+    await fireEvent.click(screen.getByText('USB or external drive'));
+    await waitFor(() => screen.getByText(/FerriScribe can write here/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    // Because schedSupported stayed false, folder was persisted via backup_configure_folder.
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith('backup_configure_folder', { destPath: '/mnt/usb' }),
+    );
+    cleanup();
+    mockInvoke.mockReset();
+
+    // 2. Slow mount reply must NOT overwrite user's chosen destination.
+    let resolveStatus: ((v: unknown) => void) | undefined;
+    mockOpen.mockResolvedValue('/Volumes/MyDrive');
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status')
+        return new Promise((r) => {
+          resolveStatus = r;
+        });
+      if (cmd === 'backup_test_destination')
+        return Promise.resolve({ writable: true, freeBytes: 10e9, problem: null });
+      return Promise.resolve({});
+    });
+    render(BackupWizard);
+    await fireEvent.click(screen.getByText('USB or external drive'));
+    await waitFor(() => screen.getByText(/FerriScribe can write here/));
+    resolveStatus?.(
+      statusPayload({
+        destinationKind: 'agent',
+        hasAppendToken: true,
+        sourceQualificationConfigured: true,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByLabelText('Target URL')).toBeNull();
+    expect(screen.getAllByText('/Volumes/MyDrive').length).toBeGreaterThan(0);
+    cleanup();
+    mockInvoke.mockReset();
+
+    // 3. Malformed verifiedAt in Refresh backup status renders "unknown time", never "Invalid Date".
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status')
+        return Promise.resolve(
+          statusPayload({
+            scheduleSupported: false,
+            wrappingKeyPresent: true,
+            retentionQualified: true,
+            verifiedRecoveryPoint: {
+              snapshotId: 'snap-malformed',
+              verifiedAt: 'not-a-timestamp',
+              scope: 'DEVICE',
+              coverage: {
+                scope: 'DEVICE', required: 1, captured: 1, excludedRemote: 0, pending: 0,
+                missingRequired: 0, unknown: 0, audioFree: 0, pendingReservations: 0, recordingCount: 1,
+              },
+              envelopeSha256: 'a'.repeat(64),
+              anchorGeneration: 1,
+              destinationKind: 'folder',
+              rootId: 'r',
+              retentionQualified: true,
+              commitSequence: 1,
+              evidenceSha256: null,
+            },
+          }),
+        );
+      if (cmd === 'backup_test_destination')
+        return Promise.resolve({ writable: true, freeBytes: 10e9, problem: null });
+      if (cmd === 'backup_configure_folder')
+        return Promise.resolve({ backup_dest_path: '/Volumes/MyDrive' });
+      if (cmd === 'backup_run_now')
+        return Promise.resolve({ outcome: 'verified', statusWriteFailed: true });
+      return Promise.resolve({});
+    });
+    mockOpen.mockResolvedValue('/Volumes/MyDrive');
+    render(BackupWizard);
+    await fireEvent.click(screen.getByText('USB or external drive'));
+    await waitFor(() => screen.getByText(/FerriScribe can write here/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByLabelText(/I still have my printed recovery sheet/));
+    await fireEvent.click(screen.getByLabelText(/I still have my printed recovery sheet/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByText('When should backups run?'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByRole('button', { name: 'Back up now' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+    await waitFor(() => screen.getByTestId('refresh-backup-status'));
+    await fireEvent.click(screen.getByTestId('refresh-backup-status'));
+    await waitFor(() => screen.getByTestId('refreshed-status'));
+    const txt = screen.getByTestId('refreshed-status').textContent ?? '';
+    expect(txt).toContain('unknown time');
+    expect(txt).not.toContain('Invalid Date');
   });
 });

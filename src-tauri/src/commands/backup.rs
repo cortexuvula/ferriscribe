@@ -145,11 +145,15 @@ pub struct BackupStatus {
     /// anchor yet — NOT a trust mismatch) or "current".
     pub remote_verification_state: String,
     /// Stage07 B2b2: pending candidate state — null (no pending facts),
-    /// "awaitingVerification", "current" or "superseded".
+    /// "awaitingVerification", "current", "superseded" or "unqualified".
     pub remote_candidate_state: Option<String>,
     /// Stage07 B2b2: imported source expectations present for the
     /// saved agent target (Wizard affordance, nonsecret).
     pub source_qualification_configured: bool,
+    /// Whether a non-empty backup append token is stored in the encrypted DB.
+    /// The secret itself is scrubbed from `get_settings` and never sent to the
+    /// webview JS heap.
+    pub has_append_token: bool,
 }
 
 /// Bounded, PHI/path-free rendering of an attempt failure for the UI:
@@ -402,11 +406,15 @@ fn recordings_dir_for(
 #[tauri::command]
 pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<BackupStatus> {
     let config = load_config(&state).await?;
+    let has_append_token = config
+        .backup_append_token
+        .as_ref()
+        .is_some_and(|t| !t.0.trim().is_empty());
     let has_agent = config
         .backup_target_url
         .as_deref()
-        .is_some_and(|u| !u.is_empty())
-        && config.backup_append_token.is_some();
+        .is_some_and(|u| !u.trim().is_empty())
+        && has_append_token;
     let destination_kind = if has_agent {
         "agent"
     } else if config
@@ -537,9 +545,10 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
             _ => {
                 retention_qualified = false;
                 verified_point = None;
-                retention_reason =
-                    Some("remote target not fully configured (expectations, credential or                          recovery key missing)"
-                        .into());
+                retention_reason = Some(
+                    "remote target not fully configured (expectations, credential or recovery key missing)"
+                        .into(),
+                );
             }
         }
     }
@@ -574,6 +583,7 @@ pub async fn backup_status(state: tauri::State<'_, AppState>) -> AppResult<Backu
         remote_verification_state,
         remote_candidate_state,
         source_qualification_configured: config.backup_source_qualification.is_some(),
+        has_append_token,
     })
 }
 
@@ -584,52 +594,85 @@ pub struct EscrowArtifacts {
     pub usb_path: String,
 }
 
+/// Maximum size of a recovery escrow artifact (sheet or USB file) accepted by
+/// `backup_escrow_verify`. A USB artifact is 76 bytes and a printable recovery
+/// sheet is ~1.5 KiB, so 64 KiB leaves generous headroom while blocking huge
+/// files or special devices from OOMing the process.
+const MAX_ESCROW_ARTIFACT_BYTES: u64 = 64 * 1024;
+
 /// Generate (first run) or re-emit the escrow artifacts into `out_dir`.
 /// The frontend MUST tell the user to print the sheet and copy the USB
 /// file — a key in the keychain without escrow copies is NOT off-machine.
 #[tauri::command]
 pub async fn backup_escrow_init(out_dir: String) -> AppResult<EscrowArtifacts> {
-    // Expand a leading `~` (the UI placeholder suggests ~/Desktop), then
-    // validate BEFORE writing key material: the path must resolve to an
-    // absolute, existing directory — never scatter recovery artifacts
-    // relative to the process CWD.
-    let expanded = expand_tilde(&out_dir);
-    let out = crate::commands::validate_user_path(&expanded.to_string_lossy())?;
-    if !out.is_dir() {
+    // Expand a leading `~` (the UI placeholder suggests ~/Desktop), validate
+    // BEFORE writing key material, and keep keychain + sync_all FS I/O off the
+    // Tokio async worker.
+    tokio::task::spawn_blocking(move || -> AppResult<EscrowArtifacts> {
+        let expanded = expand_tilde(&out_dir);
+        let out = crate::commands::validate_user_path(&expanded.to_string_lossy())?;
+        if !out.is_dir() {
+            return Err(AppError::InvalidInput(format!(
+                "not a directory: {}",
+                out.display()
+            )));
+        }
+        let wrapping = keys::load_or_create_wrapping_key().map_err(backup_err)?;
+        let sheet = out.join(escrow::SHEET_FILENAME);
+        let usb = out.join(escrow::USB_FILENAME);
+        escrow::write_recovery_sheet(&sheet, &wrapping)
+            .map_err(|e| AppError::Config(format!("escrow: {e}")))?;
+        escrow::write_usb_file(&usb, &wrapping)
+            .map_err(|e| AppError::Config(format!("escrow: {e}")))?;
+        Ok(EscrowArtifacts {
+            sheet_path: sheet.to_string_lossy().into_owned(),
+            usb_path: usb.to_string_lossy().into_owned(),
+        })
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("escrow task: {e}")))?
+}
+
+/// Testable synchronous core of [`backup_escrow_verify`]. Validates the path
+/// (absolute, canonical, non-system, regular file within size cap) and
+/// propagates non-`MissingKey` keychain errors instead of silently skipping
+/// the local key match.
+pub(crate) fn verify_escrow_file_inner(file: &str) -> AppResult<String> {
+    let trimmed = file.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "escrow file path cannot be blank".into(),
+        ));
+    }
+    let expanded = expand_tilde(trimmed);
+    let path = crate::commands::validate_user_path(&expanded.to_string_lossy())?;
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| AppError::InvalidInput(format!("escrow file not readable: {e}")))?;
+    if !meta.is_file() {
+        return Err(AppError::InvalidInput(
+            "escrow artifact path must be a regular file".into(),
+        ));
+    }
+    if meta.len() > MAX_ESCROW_ARTIFACT_BYTES {
         return Err(AppError::InvalidInput(format!(
-            "not a directory: {}",
-            out.display()
+            "escrow artifact exceeds the {} KiB size limit",
+            MAX_ESCROW_ARTIFACT_BYTES / 1024
         )));
     }
-    // Keychain access can prompt; keep it off the async worker.
-    let wrapping = tokio::task::spawn_blocking(keys::load_or_create_wrapping_key)
-        .await
-        .map_err(|e| AppError::Config(format!("escrow task: {e}")))?
-        .map_err(backup_err)?;
-    let sheet = out.join(escrow::SHEET_FILENAME);
-    let usb = out.join(escrow::USB_FILENAME);
-    escrow::write_recovery_sheet(&sheet, &wrapping)
-        .map_err(|e| AppError::Config(format!("escrow: {e}")))?;
-    escrow::write_usb_file(&usb, &wrapping)
-        .map_err(|e| AppError::Config(format!("escrow: {e}")))?;
-    Ok(EscrowArtifacts {
-        sheet_path: sheet.to_string_lossy().into_owned(),
-        usb_path: usb.to_string_lossy().into_owned(),
-    })
+    let expected = match keys::load_wrapping_key() {
+        Ok(key) => Some(key),
+        Err(medical_backup::BackupError::MissingKey(_)) => None,
+        Err(e) => return Err(backup_err(e)),
+    };
+    escrow::verify_artifact(&path, expected.as_ref()).map_err(backup_err)
 }
 
 /// Verify an escrow artifact (sheet or USB). Returns a status message.
 #[tauri::command]
 pub async fn backup_escrow_verify(file: String) -> AppResult<String> {
-    let path = PathBuf::from(&file);
-    let expected = tokio::task::spawn_blocking(keys::load_wrapping_key)
+    tokio::task::spawn_blocking(move || verify_escrow_file_inner(&file))
         .await
         .map_err(|e| AppError::Config(format!("escrow task: {e}")))?
-        .ok();
-    tokio::task::spawn_blocking(move || escrow::verify_artifact(&path, expected.as_ref()))
-        .await
-        .map_err(|e| AppError::Config(format!("escrow task: {e}")))?
-        .map_err(backup_err)
 }
 
 /// Expand a leading `~/` to the user's home directory.
@@ -654,13 +697,54 @@ enum EffectiveDestination {
     Folder { path: String },
 }
 
+/// Enforce that a backup agent target URL is a bare HTTPS origin (no plaintext
+/// `http://`, no userinfo, no query/fragment, path empty or `/`). Matches
+/// `BackupSourceQualification::validate`.
+fn validate_https_origin(raw: &str) -> AppResult<()> {
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|e| AppError::InvalidInput(format!("invalid backup target URL: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(AppError::InvalidInput(
+            "backup target URL must be an HTTPS origin (https://…)".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::InvalidInput(
+            "backup target URL must not include userinfo".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AppError::InvalidInput(
+            "backup target URL must not include a query or fragment".into(),
+        ));
+    }
+    match parsed.path() {
+        "" | "/" => {}
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "backup target URL path must be empty or / (got {other:?})"
+            )));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err(AppError::InvalidInput(
+            "backup target URL must include a host".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Merge install-time destination args into the persisted config and
 /// validate. `None` KEEPS the stored value (the UI never re-populates
 /// the token field, so a time-only reinstall must not erase the
 /// credential); a URL without any token (passed or stored) is rejected —
 /// the scheduled job would otherwise push with an empty credential,
-/// failing unattended. Exactly one destination shape may be configured;
-/// choosing the other side clears the stale one (last choice wins).
+/// failing unattended. Switching to a DIFFERENT target URL clears BOTH
+/// `backup_source_qualification` and `backup_append_token` so the old
+/// server's credential can never leak onto the new server. Exactly one
+/// destination shape may be configured; choosing the other side clears
+/// the stale one (last choice wins). Rejected calls leave `config`
+/// untouched.
 fn merge_destination(
     config: &mut medical_core::types::settings::AppConfig,
     url: Option<String>,
@@ -681,31 +765,32 @@ fn merge_destination(
             "choose one destination: the backup server (URL + token) or a folder — not both".into(),
         ));
     }
+    // Mutate a staging clone so validation failures never leave `config`
+    // partially overwritten.
+    let mut next = config.clone();
     // An actively-passed choice wins over a stale stored one of the other
     // kind (last choice wins); the loser's fields are cleared so the
     // persisted config can never hold both.
-    if url.is_some() {
-        config.backup_dest_path = None;
-        // Stage07 B2b2: expectations bind ONE target URL — a URL change
-        // invalidates them (the caller either supplies fresh ones or the
-        // job refuses before any upload). Both sides are normalized the
-        // SAME way (case-insensitive, trailing '/' ignored) so a
-        // same-target reinstall never counts as a switch.
-        if config.backup_target_url.as_deref().is_some_and(|old| {
+    if let Some(new_url) = url {
+        validate_https_origin(&new_url)?;
+        next.backup_dest_path = None;
+        // Stage07 B2b2 + P1 #17: expectations AND credentials bind ONE
+        // target URL — a URL change invalidates BOTH so the old server's
+        // append token can never be leaked onto a different target. Both
+        // sides are normalized the SAME way (case-insensitive, trailing
+        // '/' ignored) so a same-target reinstall never counts as a switch.
+        if next.backup_target_url.as_deref().is_some_and(|old| {
             let a = old.trim().trim_end_matches('/');
-            let b = url
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .trim_end_matches('/');
+            let b = new_url.trim().trim_end_matches('/');
             !a.eq_ignore_ascii_case(b)
         }) {
-            config.backup_source_qualification = None;
+            next.backup_source_qualification = None;
+            next.backup_append_token = None;
         }
-        config.backup_target_url = url;
+        next.backup_target_url = Some(new_url);
     }
-    if token.is_some() {
-        config.backup_append_token = token.map(SecretString);
+    if let Some(tok) = token {
+        next.backup_append_token = Some(SecretString(tok));
     }
     if let Some(d) = dest {
         let trimmed = d.trim();
@@ -716,18 +801,28 @@ fn merge_destination(
         }
         // Actively choosing a folder: stale agent credentials AND the
         // remote expectations lose (Stage07 B2b2).
-        config.backup_target_url = None;
-        config.backup_append_token = None;
-        config.backup_source_qualification = None;
-        config.backup_dest_path = Some(trimmed.to_string());
+        next.backup_target_url = None;
+        next.backup_append_token = None;
+        next.backup_source_qualification = None;
+        next.backup_dest_path = Some(trimmed.to_string());
     }
-    let eff_url = config.backup_target_url.clone().unwrap_or_default();
-    let eff_token = config
+    let eff_url = next
+        .backup_target_url
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let eff_token = next
         .backup_append_token
         .as_ref()
-        .map(|t| t.0.clone())
+        .map(|t| t.0.trim().to_string())
         .unwrap_or_default();
-    let eff_dest = config.backup_dest_path.clone().unwrap_or_default();
+    let eff_dest = next
+        .backup_dest_path
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
     if !eff_url.is_empty() && !eff_token.is_empty() && !eff_dest.is_empty() {
         // Only reachable when BOTH kinds linger in stored config and the
         // call passed neither — an ambiguous state no UI flow creates.
@@ -735,34 +830,324 @@ fn merge_destination(
             "choose one destination: the backup server (URL + token) or a folder — not both".into(),
         ));
     }
-    if !eff_url.is_empty() && eff_token.is_empty() {
-        return Err(AppError::InvalidInput(
-            "a target URL needs an append token — paste the target's \
-             FERRISCRIBE_BACKUP_APPEND_TOKEN"
-                .into(),
-        ));
-    }
     if !eff_url.is_empty() {
+        validate_https_origin(&eff_url)?;
+        if eff_token.is_empty() {
+            return Err(AppError::InvalidInput(
+                "a target URL needs an append token — paste the target's \
+                 FERRISCRIBE_BACKUP_APPEND_TOKEN"
+                    .into(),
+            ));
+        }
         // Switching to the agent clears a stale folder destination.
-        config.backup_dest_path = None;
+        next.backup_dest_path = None;
+        *config = next;
         Ok(EffectiveDestination::Agent {
             url: eff_url,
             token: eff_token,
         })
     } else if !eff_dest.is_empty() {
-        // Switching to a folder clears stale agent credentials.
-        config.backup_target_url = None;
-        config.backup_append_token = None;
+        // Switching to a folder clears stale agent credentials and expectations.
+        next.backup_target_url = None;
+        next.backup_append_token = None;
+        next.backup_source_qualification = None;
+        *config = next;
         Ok(EffectiveDestination::Folder { path: eff_dest })
     } else {
+        *config = next;
         Ok(EffectiveDestination::LocalOnly)
     }
 }
 
+/// Extract an integer value immediately following `<key>{key}</key>` in a
+/// launchd plist rendered by `schedule::render_plist`.
+fn parse_plist_integer(xml: &str, key: &str) -> Option<u32> {
+    let needle = format!("<key>{key}</key>");
+    let after_key = xml.split_once(&needle)?.1;
+    let after_open = after_key.split_once("<integer>")?.1;
+    let digits = after_open.split_once("</integer>")?.0.trim();
+    digits.parse::<u32>().ok()
+}
+
+/// Extract `(hour, minute)` from an installed FerriScribe launchd plist so
+/// destination/credential updates preserve the clinician's chosen schedule time.
+pub(crate) fn parse_plist_schedule_time(xml: &str) -> Option<(u32, u32)> {
+    let section = xml.split_once("<key>StartCalendarInterval</key>")?.1;
+    let hour = parse_plist_integer(section, "Hour")?;
+    let minute = parse_plist_integer(section, "Minute")?;
+    (hour <= 23 && minute <= 59).then_some((hour, minute))
+}
+
+/// Extract the first `ProgramArguments` string (the staged sidecar path) from
+/// an installed FerriScribe launchd plist.
+fn parse_plist_binary_path(xml: &str) -> Option<PathBuf> {
+    let section = xml.split_once("<key>ProgramArguments</key>")?.1;
+    let arr = section.split_once("<array>")?.1;
+    let first = arr.split_once("<string>")?.1.split_once("</string>")?.0;
+    let unescaped = first
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    (!unescaped.trim().is_empty()).then(|| PathBuf::from(unescaped))
+}
+
+/// Atomically write raw plist bytes with owner-only (0600) permissions on Unix.
+fn write_plist_bytes_private(path: &std::path::Path, bytes: &[u8]) -> AppResult<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::Config("plist path has no parent directory".into()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| AppError::Config(format!("plist parent dir: {e}")))?;
+    let tmp = parent.join(format!(
+        ".ferriscribe-plist-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write;
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(AppError::Config(format!("plist write failed: {e}")));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(AppError::Config(format!("plist rename failed: {e}")));
+    }
+    Ok(())
+}
+
+/// Reload a launchd plist via `launchctl` (best-effort, mirroring `schedule::install`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn reload_launchd_plist(path: &std::path::Path) {
+    let p = path.to_string_lossy();
+    let _ = std::process::Command::new("launchctl")
+        .args(["unload", &p])
+        .status();
+    let _ = std::process::Command::new("launchctl")
+        .args(["load", &p])
+        .status();
+}
+
+/// Roll back a plist file after a DB commit failure: restore previous bytes if
+/// a plist existed beforehand, otherwise remove the newly installed plist.
+fn restore_plist_at_path(
+    plist_path: &std::path::Path,
+    prev_bytes: Option<Vec<u8>>,
+    run_launchctl: bool,
+) {
+    match prev_bytes {
+        Some(bytes) => {
+            if let Err(e) = write_plist_bytes_private(plist_path, &bytes) {
+                warn!(error = %e, "failed to roll back backup schedule plist");
+            } else if run_launchctl {
+                reload_launchd_plist(plist_path);
+            }
+        }
+        None => {
+            if run_launchctl {
+                let p = plist_path.to_string_lossy();
+                let _ = std::process::Command::new("launchctl")
+                    .args(["unload", &p])
+                    .status();
+            }
+            let _ = std::fs::remove_file(plist_path);
+        }
+    }
+}
+
+/// Build a `ScheduleConfig` from an `EffectiveDestination` and app paths.
+fn build_schedule_config(
+    binary_path: PathBuf,
+    hour: u32,
+    minute: u32,
+    destination: &EffectiveDestination,
+    data_dir: &std::path::Path,
+    recordings_dir: PathBuf,
+) -> schedule::ScheduleConfig {
+    schedule::ScheduleConfig {
+        binary_path,
+        hour,
+        minute,
+        url: match destination {
+            EffectiveDestination::Agent { url, .. } => url.clone(),
+            _ => String::new(),
+        },
+        token: match destination {
+            EffectiveDestination::Agent { token, .. } => token.clone(),
+            _ => String::new(),
+        },
+        dest_dir: match destination {
+            EffectiveDestination::Folder { path } => Some(PathBuf::from(path)),
+            _ => None,
+        },
+        snapshots_dir: data_dir.join("backups"),
+        recordings_dir,
+        log_dir: data_dir.join("logs"),
+    }
+}
+
+/// If a launchd schedule plist already exists at `plist_path`, rewrite it to
+/// reflect the updated destination/credentials while preserving the scheduled
+/// `(hour, minute)`. Returns `Ok(Some(previous_bytes))` when an existing plist
+/// was updated (so the caller can roll back on DB failure), or `Ok(None)` when
+/// no plist was installed (never installs a new schedule).
+fn sync_plist_at_path(
+    plist_path: &std::path::Path,
+    data_dir: &std::path::Path,
+    config: &medical_core::types::settings::AppConfig,
+    destination: &EffectiveDestination,
+    run_launchctl: bool,
+) -> AppResult<Option<Vec<u8>>> {
+    if !plist_path.exists() {
+        return Ok(None);
+    }
+    let prev_bytes = std::fs::read(plist_path)
+        .map_err(|e| AppError::Config(format!("failed to read installed backup schedule: {e}")))?;
+    let xml = String::from_utf8_lossy(&prev_bytes);
+    let (hour, minute) = parse_plist_schedule_time(&xml).ok_or_else(|| {
+        AppError::Config(
+            "installed backup schedule plist could not be parsed — remove and reinstall the \
+             schedule so updated destination/credentials take effect"
+                .into(),
+        )
+    })?;
+    let binary_path = schedule::ensure_binary_copy(&data_dir.join("bin"))
+        .ok()
+        .or_else(|| parse_plist_binary_path(&xml))
+        .unwrap_or_else(|| data_dir.join("bin").join("ferriscribe-backup"));
+    let recordings_dir = recordings_dir_for(config, data_dir);
+    let cfg = build_schedule_config(
+        binary_path,
+        hour,
+        minute,
+        destination,
+        data_dir,
+        recordings_dir,
+    );
+    let rendered = schedule::render_plist(&cfg);
+    write_plist_bytes_private(plist_path, rendered.as_bytes())?;
+    if run_launchctl {
+        reload_launchd_plist(plist_path);
+    }
+    Ok(Some(prev_bytes))
+}
+
+/// macOS-only production wrapper around [`sync_plist_at_path`]. No-op on
+/// non-macOS platforms or when no schedule plist is installed.
+fn sync_installed_plist_if_present(
+    data_dir: &std::path::Path,
+    config: &medical_core::types::settings::AppConfig,
+    destination: &EffectiveDestination,
+) -> AppResult<Option<(PathBuf, Vec<u8>)>> {
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
+    }
+    let plist_path = schedule::plist_path().map_err(backup_err)?;
+    match sync_plist_at_path(&plist_path, data_dir, config, destination, true)? {
+        Some(prev) => Ok(Some((plist_path, prev))),
+        None => Ok(None),
+    }
+}
+
+/// Testable core of [`backup_install_schedule`]: validates destination
+/// writability and merges destination args, runs `install_fn` to stage the
+/// sidecar + install the plist BEFORE committing SQLite, and invokes
+/// `rollback_fn` if the DB commit fails so DB and plist never diverge.
+#[allow(clippy::too_many_arguments)]
+fn install_schedule_inner<F, R>(
+    db: &medical_db::Database,
+    data_dir: &std::path::Path,
+    hour: u32,
+    minute: u32,
+    url: Option<String>,
+    token: Option<String>,
+    dest_path: Option<String>,
+    install_fn: F,
+    rollback_fn: R,
+) -> AppResult<(PathBuf, String)>
+where
+    F: FnOnce(&schedule::ScheduleConfig) -> AppResult<(PathBuf, String)>,
+    R: FnOnce(),
+{
+    if hour > 23 || minute > 59 {
+        return Err(AppError::InvalidInput(
+            "time must be a valid 24h hour/minute".into(),
+        ));
+    }
+    let validated_dest = match dest_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        Some(d) => {
+            let expanded = expand_tilde(d);
+            let canonical = crate::commands::validate_writable_directory(
+                &expanded.to_string_lossy(),
+                "backup",
+            )?;
+            Some(canonical.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
+
+    let conn = db.conn()?;
+    let mut config = SettingsRepo::load_config(&conn)?;
+    config.migrate();
+    let destination = merge_destination(&mut config, url, token, validated_dest)?;
+    let recordings_dir = recordings_dir_for(&config, data_dir);
+
+    // Stage binary + install plist BEFORE committing DB so a failed install
+    // never leaves SQLite pointing at an unscheduled/invalid destination.
+    let placeholder_cfg = build_schedule_config(
+        data_dir.join("bin").join("ferriscribe-backup"),
+        hour,
+        minute,
+        &destination,
+        data_dir,
+        recordings_dir,
+    );
+    let (binary_path, plist_name) = install_fn(&placeholder_cfg)?;
+
+    let commit_res: AppResult<()> = (|| {
+        let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+        SettingsRepo::save_config(&tx, &config)?;
+        if !config.onboarding_completed {
+            SettingsRepo::set(&tx, "onboarding_started", "1")?;
+        }
+        tx.commit().map_err(medical_db::DbError::from)?;
+        Ok(())
+    })();
+    if let Err(e) = commit_res {
+        rollback_fn();
+        return Err(e);
+    }
+    Ok((binary_path, plist_name))
+}
+
 /// Install the daily launchd agent (macOS only). Stages the bundled
-/// sidecar to the stable `bin/` copy the plist points at, persists the
-/// target URL + append token to AppConfig (encrypted DB) so "Back up now"
-/// reuses them, then writes + loads the plist.
+/// sidecar to the stable `bin/` copy the plist points at, writes + loads
+/// the plist BEFORE committing the target URL + append token to AppConfig
+/// (encrypted DB) so a failed install leaves the previous config intact
+/// and a failed DB commit rolls back the plist.
 #[tauri::command]
 pub async fn backup_install_schedule(
     state: tauri::State<'_, AppState>,
@@ -782,99 +1167,46 @@ pub async fn backup_install_schedule(
             "time must be a valid 24h hour/minute".into(),
         ));
     }
-    // A folder destination must be absolute AND attached at install time —
-    // a typo'd, relative, or unplugged path must fail HERE, not at 3am (or
-    // worse, silently). A relative path is rejected outright: launchd
-    // resolves it against ITS working directory, not the user's.
-    // validate_user_path enforces absolute + canonical + no system dirs
-    // (a relative path would be resolved by launchd against ITS working
-    // directory, not the user's), and the NORMALIZED path is what gets
-    // persisted and baked into the plist — not the raw input.
-    let dest_path = match dest_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-    {
-        Some(d) => {
-            let expanded = expand_tilde(d);
-            let path = crate::commands::validate_user_path(&expanded.to_string_lossy())?;
-            if !path.is_dir() {
-                return Err(AppError::InvalidInput(
-                    "backup folder not found — connect the drive and pick it again".into(),
-                ));
-            }
-            Some(path.to_string_lossy().into_owned())
-        }
-        None => None,
-    };
 
-    // Persist the destination FIRST so the schedule and the in-app
-    // "Back up now" share one source of truth. MERGE semantics: the UI
-    // never re-populates the token field ("never shown again after
-    // saving"), so a `None` argument must NOT erase a stored credential —
-    // a time-only reinstall would otherwise wipe the token and the new
-    // plist would push with an empty token, failing unattended.
-    let destination = {
-        let db = std::sync::Arc::clone(&state.db);
-        let url = url.clone();
-        let token = token.clone();
-        let dest_path = dest_path.clone();
-        let mutation = medical_stt_providers::models::cohere_settings_lock().await;
-        tokio::task::spawn_blocking(move || -> AppResult<EffectiveDestination> {
-            let _mutation = mutation;
-            let conn = db.conn()?;
-            let mut config = SettingsRepo::load_config(&conn)?;
-            config.migrate();
-            let merged = merge_destination(&mut config, url, token, dest_path)?;
-            let tx = medical_db::unchecked_transaction_immediate(&conn)?;
-            SettingsRepo::save_config(&tx, &config)?;
-            if !config.onboarding_completed {
-                SettingsRepo::set(&tx, "onboarding_started", "1")?;
-            }
-            tx.commit().map_err(medical_db::DbError::from)?;
-            Ok(merged)
-        })
-        .await
-        .map_err(|e| AppError::Config(format!("config task: {e}")))??
-    };
-
-    // Resolve the recordings dir from AppConfig (storage path when set)
-    // and BAKE it into the schedule: the nightly CLI run must not need to
-    // open the encrypted DB to discover it — without this, custom-folder
-    // installs would silently back up an empty default recordings dir.
-    let config = load_config(&state).await?;
-    let recordings_dir = recordings_dir_for(&config, &state.data_dir);
-
+    let db = std::sync::Arc::clone(&state.db);
     let data_dir = state.data_dir.clone();
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     let (binary_path, plist_name) =
         tokio::task::spawn_blocking(move || -> AppResult<(PathBuf, String)> {
-            let binary = schedule::ensure_binary_copy(&data_dir.join("bin")).map_err(backup_err)?;
-            let cfg = schedule::ScheduleConfig {
-                binary_path: binary.clone(),
+            let _mutation = mutation;
+            let plist_target = schedule::plist_path().map_err(backup_err)?;
+            let prev_plist_bytes = std::fs::read(&plist_target).ok();
+            install_schedule_inner(
+                &db,
+                &data_dir,
                 hour,
                 minute,
-                url: match &destination {
-                    EffectiveDestination::Agent { url, .. } => url.clone(),
-                    _ => String::new(),
+                url,
+                token,
+                dest_path,
+                |template| {
+                    let binary =
+                        schedule::ensure_binary_copy(&data_dir.join("bin")).map_err(backup_err)?;
+                    let cfg = schedule::ScheduleConfig {
+                        binary_path: binary.clone(),
+                        hour: template.hour,
+                        minute: template.minute,
+                        url: template.url.clone(),
+                        token: template.token.clone(),
+                        dest_dir: template.dest_dir.clone(),
+                        snapshots_dir: template.snapshots_dir.clone(),
+                        recordings_dir: template.recordings_dir.clone(),
+                        log_dir: template.log_dir.clone(),
+                    };
+                    let plist = schedule::install(&cfg).map_err(backup_err)?;
+                    let name = plist
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    Ok((binary, name))
                 },
-                token: match &destination {
-                    EffectiveDestination::Agent { token, .. } => token.clone(),
-                    _ => String::new(),
-                },
-                dest_dir: match &destination {
-                    EffectiveDestination::Folder { path } => Some(PathBuf::from(path)),
-                    _ => None,
-                },
-                snapshots_dir: data_dir.join("backups"),
-                recordings_dir,
-                log_dir: data_dir.join("logs"),
-            };
-            let plist = schedule::install(&cfg).map_err(backup_err)?;
-            let name = plist
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            Ok((binary, name))
+                || restore_plist_at_path(&plist_target, prev_plist_bytes, true),
+            )
         })
         .await
         .map_err(|e| AppError::Config(format!("schedule task: {e}")))??;
@@ -913,6 +1245,22 @@ pub struct BackupJobResultDto {
     pub status_write_failed: bool,
 }
 
+/// Load the EXISTING backup wrapping key for `backup_run_now`. Never mints a
+/// fresh key silently — an un-escrowed wrapping key in the keychain with no
+/// printed recovery sheet or USB file would make backups permanently
+/// unrecoverable after machine loss (P1 #18).
+pub(crate) fn require_existing_wrapping_key() -> AppResult<[u8; 32]> {
+    match keys::load_wrapping_key() {
+        Ok(key) => Ok(key),
+        Err(medical_backup::BackupError::MissingKey(_)) => Err(AppError::Config(
+            "no backup recovery key is set up yet — generate and print your recovery sheet \
+             in Settings → Backup before running a backup"
+                .into(),
+        )),
+        Err(e) => Err(backup_err(e)),
+    }
+}
+
 #[tauri::command]
 pub async fn backup_run_now(
     app: tauri::AppHandle,
@@ -948,10 +1296,9 @@ pub async fn backup_run_now(
                     .into(),
             )
         })?;
-    let wrapping = tokio::task::spawn_blocking(keys::load_or_create_wrapping_key)
+    let wrapping = tokio::task::spawn_blocking(require_existing_wrapping_key)
         .await
-        .map_err(|e| AppError::Config(format!("keychain task: {e}")))?
-        .map_err(backup_err)?;
+        .map_err(|e| AppError::Config(format!("keychain task: {e}")))??;
 
     let data_dir = state.data_dir.clone();
     // Stage07 B2b2: the in-app job consumes the SAME saved expectations
@@ -1039,21 +1386,20 @@ pub struct DestinationProbe {
 
 #[tauri::command]
 pub async fn backup_test_destination(dest_path: String) -> AppResult<DestinationProbe> {
-    let expanded = expand_tilde(&dest_path);
-    let path = crate::commands::validate_user_path(&expanded.to_string_lossy())?;
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> AppResult<DestinationProbe> {
+        let expanded = expand_tilde(&dest_path);
+        let path = crate::commands::validate_user_path(&expanded.to_string_lossy())?;
         if !path.is_dir() {
-            return DestinationProbe {
+            return Ok(DestinationProbe {
                 writable: false,
                 free_bytes: None,
                 problem: Some("folder not found — connect the drive and pick it again".into()),
-            };
+            });
         }
         let free_bytes = fs2::available_space(&path).ok();
-        let probe = path.join(".ferriscribe-probe");
         let writable =
-            std::fs::write(&probe, b"probe").is_ok() && std::fs::remove_file(&probe).is_ok();
-        DestinationProbe {
+            crate::commands::validate_writable_directory(&path.to_string_lossy(), "backup").is_ok();
+        Ok(DestinationProbe {
             writable,
             free_bytes,
             problem: if writable {
@@ -1063,10 +1409,10 @@ pub async fn backup_test_destination(dest_path: String) -> AppResult<Destination
                     "FerriScribe can't write to this folder — check the drive's permissions".into(),
                 )
             },
-        }
+        })
     })
     .await
-    .map_err(|e| AppError::Config(format!("probe task: {e}")))
+    .map_err(|e| AppError::Config(format!("probe task: {e}")))?
 }
 
 /// Wizard-time agent probe (Stage07 B2b2). Two explicitly distinct
@@ -1291,6 +1637,7 @@ pub async fn backup_configure_agent(
         )));
     }
     let db = std::sync::Arc::clone(&state.db);
+    let data_dir = state.data_dir.clone();
     let token = token
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
@@ -1322,14 +1669,27 @@ pub async fn backup_configure_agent(
             ));
         };
         config.backup_source_qualification = Some(expect.clone());
+        // If a macOS launchd schedule is already installed, keep its URL +
+        // append token in sync BEFORE committing DB so stale credentials never
+        // linger in ~/Library/LaunchAgents; roll back the plist if DB commit fails.
+        let plist_rollback = sync_installed_plist_if_present(&data_dir, &config, &merged)?;
         // ONE transaction: destination + expectations save or fail
         // together; a failed save leaves the old config intact.
-        let tx = medical_db::unchecked_transaction_immediate(&conn)?;
-        SettingsRepo::save_config(&tx, &config)?;
-        if !config.onboarding_completed {
-            SettingsRepo::set(&tx, "onboarding_started", "1")?;
+        let commit_res: AppResult<()> = (|| {
+            let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+            SettingsRepo::save_config(&tx, &config)?;
+            if !config.onboarding_completed {
+                SettingsRepo::set(&tx, "onboarding_started", "1")?;
+            }
+            tx.commit().map_err(medical_db::DbError::from)?;
+            Ok(())
+        })();
+        if let Err(e) = commit_res {
+            if let Some((plist_path, prev_bytes)) = plist_rollback {
+                restore_plist_at_path(&plist_path, Some(prev_bytes), true);
+            }
+            return Err(e);
         }
-        tx.commit().map_err(medical_db::DbError::from)?;
         Ok(ConfigureAgentResultDto {
             configured: true,
             target_id: expect.target_id.clone(),
@@ -1344,20 +1704,36 @@ pub async fn backup_configure_agent(
 /// platforms (Windows, Linux, and macOS) without requiring a macOS `launchd`
 /// schedule install. Validates the destination with `validate_user_path` +
 /// directory existence + a write-permission probe, clears any stale remote
-/// agent credentials/expectations via `merge_destination`, and returns the
-/// committed `AppConfig` so the frontend store stays synchronized.
+/// agent credentials/expectations via `merge_destination`, syncs any already-
+/// installed macOS launchd plist so stale agent credentials never linger, and
+/// returns the committed `AppConfig` so the frontend store stays synchronized.
 #[tauri::command]
 pub async fn backup_configure_folder(
     state: tauri::State<'_, AppState>,
     dest_path: String,
 ) -> AppResult<medical_core::types::settings::AppConfig> {
-    backup_configure_folder_inner(&state.db, &dest_path).await
+    backup_configure_folder_with_plist(&state.db, Some(&state.data_dir), &dest_path, None, true)
+        .await
 }
 
-/// Testable core of [`backup_configure_folder`].
+/// Testable core of [`backup_configure_folder`] (does not touch the host user's
+/// `~/Library/LaunchAgents` plist).
+#[cfg(test)]
 pub(crate) async fn backup_configure_folder_inner(
     db: &std::sync::Arc<medical_db::Database>,
     dest_path: &str,
+) -> AppResult<medical_core::types::settings::AppConfig> {
+    backup_configure_folder_with_plist(db, None, dest_path, None, false).await
+}
+
+/// Shared implementation of [`backup_configure_folder`] with optional plist
+/// sync target (for macOS production and isolated unit tests).
+pub(crate) async fn backup_configure_folder_with_plist(
+    db: &std::sync::Arc<medical_db::Database>,
+    data_dir: Option<&std::path::Path>,
+    dest_path: &str,
+    plist_path_override: Option<PathBuf>,
+    run_launchctl: bool,
 ) -> AppResult<medical_core::types::settings::AppConfig> {
     let trimmed = dest_path.trim();
     if trimmed.is_empty() {
@@ -1368,6 +1744,7 @@ pub(crate) async fn backup_configure_folder_inner(
     let expanded = expand_tilde(trimmed);
     let expanded_str = expanded.to_string_lossy().into_owned();
     let db = std::sync::Arc::clone(db);
+    let data_dir = data_dir.map(PathBuf::from);
     let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     tokio::task::spawn_blocking(
         move || -> AppResult<medical_core::types::settings::AppConfig> {
@@ -1376,20 +1753,39 @@ pub(crate) async fn backup_configure_folder_inner(
             let canonical_str = canonical.to_string_lossy().into_owned();
 
             let conn = db.conn()?;
-            let tx = medical_db::unchecked_transaction_immediate(&conn)?;
-            let mut config = SettingsRepo::load_config(&tx)?;
+            let mut config = SettingsRepo::load_config(&conn)?;
             config.migrate();
             let merged = merge_destination(&mut config, None, None, Some(canonical_str))?;
-            let EffectiveDestination::Folder { .. } = merged else {
+            let EffectiveDestination::Folder { .. } = &merged else {
                 return Err(AppError::InvalidInput(
                     "expected a folder destination after merge".into(),
                 ));
             };
-            SettingsRepo::save_config(&tx, &config)?;
-            if !config.onboarding_completed {
-                SettingsRepo::set(&tx, "onboarding_started", "1")?;
+            // Keep any already-installed launchd plist in sync BEFORE committing
+            // DB so old agent URL / append token never linger on disk.
+            let plist_rollback = match (plist_path_override, data_dir.as_deref()) {
+                (Some(plist_path), Some(dir)) => {
+                    sync_plist_at_path(&plist_path, dir, &config, &merged, run_launchctl)?
+                        .map(|prev| (plist_path, prev))
+                }
+                (None, Some(dir)) => sync_installed_plist_if_present(dir, &config, &merged)?,
+                _ => None,
+            };
+            let commit_res: AppResult<()> = (|| {
+                let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+                SettingsRepo::save_config(&tx, &config)?;
+                if !config.onboarding_completed {
+                    SettingsRepo::set(&tx, "onboarding_started", "1")?;
+                }
+                tx.commit().map_err(medical_db::DbError::from)?;
+                Ok(())
+            })();
+            if let Err(e) = commit_res {
+                if let Some((plist_path, prev_bytes)) = plist_rollback {
+                    restore_plist_at_path(&plist_path, Some(prev_bytes), run_launchctl);
+                }
+                return Err(e);
             }
-            tx.commit().map_err(medical_db::DbError::from)?;
             Ok(config)
         },
     )
@@ -1659,6 +2055,7 @@ mod tests {
             remote_verification_state: "current".into(),
             remote_candidate_state: Some("awaitingVerification".into()),
             source_qualification_configured: true,
+            has_append_token: true,
         };
         let json = serde_json::to_value(&status).unwrap();
         let obj = json.as_object().unwrap();
@@ -1667,9 +2064,11 @@ mod tests {
             "remoteVerificationState",
             "remoteCandidateState",
             "sourceQualificationConfigured",
+            "hasAppendToken",
         ] {
             assert!(obj.contains_key(key), "camelCase {key} present");
         }
+        assert_eq!(obj["hasAppendToken"], serde_json::json!(true));
         // Older contract fields unchanged.
         for key in [
             "retentionQualified",
@@ -1707,7 +2106,12 @@ mod tests {
             let j = serde_json::to_value(&s).unwrap();
             assert_eq!(j["remoteVerificationState"], serde_json::json!(v));
         }
-        for v in ["awaitingVerification", "current", "superseded"] {
+        for v in [
+            "awaitingVerification",
+            "current",
+            "superseded",
+            "unqualified",
+        ] {
             let mut s = status.clone();
             s.remote_candidate_state = Some(v.into());
             let j = serde_json::to_value(&s).unwrap();
@@ -1851,6 +2255,7 @@ mod tests {
             remote_verification_state: view.state.to_string(),
             remote_candidate_state: view.candidate_state.map(str::to_string),
             source_qualification_configured: true,
+            has_append_token: true,
         };
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(
@@ -1877,14 +2282,14 @@ mod tests {
     #[test]
     fn merge_destination_preserves_stored_values_on_none_args() {
         let mut config = AppConfig::default();
-        config.backup_target_url = Some("http://t:8741".into());
+        config.backup_target_url = Some("https://t.example:8741".into());
         config.backup_append_token = Some(SecretString("secret".into()));
 
         let d = merge_destination(&mut config, None, None, None).expect("merge");
         assert_eq!(
             d,
             EffectiveDestination::Agent {
-                url: "http://t:8741".into(),
+                url: "https://t.example:8741".into(),
                 token: "secret".into()
             }
         );
@@ -1901,7 +2306,7 @@ mod tests {
     #[test]
     fn merge_destination_blank_strings_keep_stored_values() {
         let mut config = AppConfig::default();
-        config.backup_target_url = Some("http://t:8741".into());
+        config.backup_target_url = Some("https://t.example:8741".into());
         config.backup_append_token = Some(SecretString("secret".into()));
 
         let d = merge_destination(&mut config, Some("  ".into()), Some("".into()), None)
@@ -1909,7 +2314,7 @@ mod tests {
         assert_eq!(
             d,
             EffectiveDestination::Agent {
-                url: "http://t:8741".into(),
+                url: "https://t.example:8741".into(),
                 token: "secret".into()
             }
         );
@@ -1922,10 +2327,10 @@ mod tests {
     #[test]
     fn merge_destination_updates_when_provided() {
         let mut config = AppConfig::default();
-        config.backup_target_url = Some("http://old:1".into());
+        config.backup_target_url = Some("https://old.example:8443".into());
         let d = merge_destination(
             &mut config,
-            Some("http://new:2".into()),
+            Some("https://new.example:8443".into()),
             Some("tok".into()),
             None,
         )
@@ -1933,7 +2338,7 @@ mod tests {
         assert_eq!(
             d,
             EffectiveDestination::Agent {
-                url: "http://new:2".into(),
+                url: "https://new.example:8443".into(),
                 token: "tok".into()
             }
         );
@@ -1944,21 +2349,40 @@ mod tests {
     #[test]
     fn merge_destination_rejects_url_without_token() {
         let mut config = AppConfig::default();
-        let err = merge_destination(&mut config, Some("http://t:8741".into()), None, None);
+        let err = merge_destination(
+            &mut config,
+            Some("https://t.example:8741".into()),
+            None,
+            None,
+        );
         assert!(err.is_err(), "fresh config + URL + no token must fail");
 
         // Also when a token was never stored and only the URL is re-sent.
-        config.backup_target_url = Some("http://t:8741".into());
+        config.backup_target_url = Some("https://t.example:8741".into());
         config.backup_append_token = None;
-        assert!(merge_destination(&mut config, Some("http://t:8741".into()), None, None).is_err());
+        assert!(
+            merge_destination(
+                &mut config,
+                Some("https://t.example:8741".into()),
+                None,
+                None
+            )
+            .is_err()
+        );
 
         // A stored token satisfies the requirement.
         config.backup_append_token = Some(SecretString("kept".into()));
-        let d = merge_destination(&mut config, Some("http://t:8741".into()), None, None).unwrap();
+        let d = merge_destination(
+            &mut config,
+            Some("https://t.example:8741".into()),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             d,
             EffectiveDestination::Agent {
-                url: "http://t:8741".into(),
+                url: "https://t.example:8741".into(),
                 token: "kept".into()
             }
         );
@@ -1977,7 +2401,7 @@ mod tests {
     #[test]
     fn merge_destination_switching_to_folder_clears_agent() {
         let mut config = AppConfig::default();
-        config.backup_target_url = Some("http://t:8741".into());
+        config.backup_target_url = Some("https://t.example:8741".into());
         config.backup_append_token = Some(SecretString("tok".into()));
         let d =
             merge_destination(&mut config, None, None, Some("/Volumes/BK".into())).expect("switch");
@@ -1997,7 +2421,7 @@ mod tests {
         config.backup_dest_path = Some("/Volumes/BK".into());
         let d = merge_destination(
             &mut config,
-            Some("http://t:8741".into()),
+            Some("https://t.example:8741".into()),
             Some("tok".into()),
             None,
         )
@@ -2005,7 +2429,7 @@ mod tests {
         assert_eq!(
             d,
             EffectiveDestination::Agent {
-                url: "http://t:8741".into(),
+                url: "https://t.example:8741".into(),
                 token: "tok".into()
             }
         );
@@ -2015,12 +2439,15 @@ mod tests {
     #[test]
     fn merge_destination_rejects_blank_dest() {
         let mut config = AppConfig::default();
-        config.backup_target_url = Some("http://t:8741".into());
+        config.backup_target_url = Some("https://t.example:8741".into());
         config.backup_append_token = Some(SecretString("tok".into()));
         // A whitespace-only dest must neither switch destinations nor
         // clear the stored agent credentials.
         assert!(merge_destination(&mut config, None, None, Some("   ".into())).is_err());
-        assert_eq!(config.backup_target_url.as_deref(), Some("http://t:8741"));
+        assert_eq!(
+            config.backup_target_url.as_deref(),
+            Some("https://t.example:8741")
+        );
         assert!(config.backup_append_token.is_some());
     }
 
@@ -2030,7 +2457,7 @@ mod tests {
         assert!(
             merge_destination(
                 &mut config,
-                Some("http://t:8741".into()),
+                Some("https://t.example:8741".into()),
                 None,
                 Some("/Volumes/BK".into())
             )
@@ -2041,7 +2468,7 @@ mod tests {
     #[test]
     fn merge_destination_rejects_both_lingering_in_stored_config() {
         let mut config = AppConfig::default();
-        config.backup_target_url = Some("http://t:8741".into());
+        config.backup_target_url = Some("https://t.example:8741".into());
         config.backup_append_token = Some(SecretString("tok".into()));
         config.backup_dest_path = Some("/Volumes/BK".into());
         assert!(merge_destination(&mut config, None, None, None).is_err());
@@ -2870,5 +3297,393 @@ mod tests {
                 .as_deref(),
             Some("1")
         );
+    }
+
+    /// P1 #17: switching target URL without a fresh append token MUST be
+    /// rejected (never leaking the old server's credential onto the new URL),
+    /// must leave the existing config untouched on rejection, and must enforce
+    /// a bare HTTPS origin.
+    #[test]
+    fn p1_17_merge_destination_blocks_url_switch_token_leak_and_enforces_https_origin() {
+        let mut config = AppConfig::default();
+        config.backup_target_url = Some("https://old.example:8443".into());
+        config.backup_append_token = Some(SecretString("old-server-secret".into()));
+        config.backup_source_qualification = Some(
+            source_remote::parse_qualification_json(
+                r#"{"version":1,"target_url":"https://old.example:8443/","target_id":"0f0e0d0c-0b0a-4901-8201-030405060708","recovery_domain":"a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8","key_epoch":1,"verifier_epoch":1,"scope":"DEVICE","trust_root_pem":null}"#,
+            )
+            .expect("valid qualification"),
+        );
+
+        // Switching URL with None or blank token MUST fail and NOT leak old token.
+        for tok in [None, Some(String::new()), Some("   ".into())] {
+            let mut candidate = config.clone();
+            let err = merge_destination(
+                &mut candidate,
+                Some("https://evil.example:8443".into()),
+                tok,
+                None,
+            )
+            .expect_err("URL switch without fresh token must be rejected");
+            assert!(
+                err.to_string().contains("append token"),
+                "actionable error: {err}"
+            );
+            assert_eq!(
+                candidate.backup_target_url.as_deref(),
+                Some("https://old.example:8443"),
+                "rejected merge must not mutate stored URL"
+            );
+            assert_eq!(
+                candidate.backup_append_token.as_ref().map(|t| t.0.as_str()),
+                Some("old-server-secret"),
+                "rejected merge must not mutate stored token"
+            );
+            assert!(
+                candidate.backup_source_qualification.is_some(),
+                "rejected merge must not mutate stored qualification"
+            );
+        }
+
+        // Same URL (different case + trailing slash) with None token preserves both.
+        let mut same = config.clone();
+        let d = merge_destination(
+            &mut same,
+            Some("https://OLD.EXAMPLE:8443/".into()),
+            None,
+            None,
+        )
+        .expect("same-target reinstall preserves token");
+        assert_eq!(
+            d,
+            EffectiveDestination::Agent {
+                url: "https://OLD.EXAMPLE:8443/".into(),
+                token: "old-server-secret".into(),
+            }
+        );
+        assert!(same.backup_source_qualification.is_some());
+
+        // Non-HTTPS and non-origin URLs are all rejected.
+        for bad_url in [
+            "http://backup.example:8443",
+            "https://user:pass@backup.example:8443",
+            "https://backup.example:8443/subpath",
+            "https://backup.example:8443/?q=1",
+            "https://backup.example:8443/#frag",
+            "not-a-url",
+        ] {
+            let mut c = AppConfig::default();
+            assert!(
+                merge_destination(&mut c, Some(bad_url.into()), Some("tok".into()), None).is_err(),
+                "bad URL must be rejected: {bad_url}"
+            );
+        }
+    }
+
+    /// P1 #18: `require_existing_wrapping_key` refuses with an actionable
+    /// error when no wrapping key exists and performs ZERO keychain writes
+    /// (never silently mints an un-escrowed key).
+    #[test]
+    fn p1_18_require_existing_wrapping_key_refuses_and_never_mints() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _serial = medical_security::keychain::serial_test_lock();
+        let writes = Arc::new(AtomicUsize::new(0));
+        struct EmptyCountingProvider {
+            writes: Arc<AtomicUsize>,
+        }
+        impl medical_security::keychain::SecretProvider for EmptyCountingProvider {
+            fn get_secret(
+                &self,
+                _account: &str,
+            ) -> Result<Option<[u8; 32]>, medical_security::keychain::KeychainError> {
+                Ok(None)
+            }
+            fn set_secret(
+                &self,
+                _account: &str,
+                _key: [u8; 32],
+            ) -> Result<(), medical_security::keychain::KeychainError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn delete_secret(
+                &self,
+                _account: &str,
+            ) -> Result<(), medical_security::keychain::KeychainError> {
+                Ok(())
+            }
+        }
+        let writes_clone = Arc::clone(&writes);
+        medical_security::keychain::with_test_provider(
+            EmptyCountingProvider {
+                writes: writes_clone,
+            },
+            || {
+                let err = require_existing_wrapping_key()
+                    .expect_err("missing wrapping key must be refused");
+                let msg = err.to_string().to_lowercase();
+                assert!(
+                    msg.contains("recovery"),
+                    "error must direct user to generate/print recovery key: {msg}"
+                );
+            },
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            0,
+            "run-now must NEVER silently mint a wrapping key"
+        );
+    }
+
+    /// P2: `verify_escrow_file_inner` validates paths (rejects relative/system/
+    /// non-regular/oversized files) and propagates keychain errors instead of
+    /// swallowing them with `.ok()`.
+    #[test]
+    fn p2_verify_escrow_file_validates_path_size_cap_and_propagates_keychain_errors() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        #[cfg(unix)]
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let base = tempfile::tempdir().unwrap();
+
+        // Rejects blank, relative, system, directory, and oversized files.
+        assert!(verify_escrow_file_inner("   ").is_err());
+        assert!(verify_escrow_file_inner("relative/sheet.txt").is_err());
+        assert!(verify_escrow_file_inner("/etc/hosts").is_err());
+        assert!(verify_escrow_file_inner(&base.path().to_string_lossy()).is_err());
+
+        let huge = base.path().join("huge.txt");
+        std::fs::write(&huge, vec![b'A'; (MAX_ESCROW_ARTIFACT_BYTES + 1) as usize]).unwrap();
+        let err = verify_escrow_file_inner(&huge.to_string_lossy()).unwrap_err();
+        assert!(
+            err.to_string().contains("size limit"),
+            "oversized file must hit size cap: {err}"
+        );
+
+        // Write a real escrow sheet for key [0x42; 32].
+        let key = [0x42u8; 32];
+        let sheet = base.path().join("recovery-sheet.txt");
+        escrow::write_recovery_sheet(&sheet, &key).unwrap();
+
+        // Keychain error MUST propagate — never silently downgraded to None.
+        struct FailingKeychain;
+        impl medical_security::keychain::SecretProvider for FailingKeychain {
+            fn get_secret(
+                &self,
+                _account: &str,
+            ) -> Result<Option<[u8; 32]>, medical_security::keychain::KeychainError> {
+                Err(medical_security::keychain::KeychainError::Access(
+                    "user denied keychain access".into(),
+                ))
+            }
+            fn set_secret(
+                &self,
+                _account: &str,
+                _key: [u8; 32],
+            ) -> Result<(), medical_security::keychain::KeychainError> {
+                Ok(())
+            }
+            fn delete_secret(
+                &self,
+                _account: &str,
+            ) -> Result<(), medical_security::keychain::KeychainError> {
+                Ok(())
+            }
+        }
+        medical_security::keychain::with_test_provider(FailingKeychain, || {
+            let err = verify_escrow_file_inner(&sheet.to_string_lossy())
+                .expect_err("keychain failure must propagate");
+            assert!(
+                err.to_string().contains("keychain"),
+                "keychain error surfaced: {err}"
+            );
+        });
+
+        // Matching key verifies cleanly; missing key (clean machine) verifies too.
+        struct FixedKey(Option<[u8; 32]>);
+        impl medical_security::keychain::SecretProvider for FixedKey {
+            fn get_secret(
+                &self,
+                _account: &str,
+            ) -> Result<Option<[u8; 32]>, medical_security::keychain::KeychainError> {
+                Ok(self.0)
+            }
+            fn set_secret(
+                &self,
+                _account: &str,
+                _key: [u8; 32],
+            ) -> Result<(), medical_security::keychain::KeychainError> {
+                Ok(())
+            }
+            fn delete_secret(
+                &self,
+                _account: &str,
+            ) -> Result<(), medical_security::keychain::KeychainError> {
+                Ok(())
+            }
+        }
+        medical_security::keychain::with_test_provider(FixedKey(Some(key)), || {
+            let msg = verify_escrow_file_inner(&sheet.to_string_lossy()).expect("matching key");
+            assert!(msg.contains("verified"));
+        });
+        medical_security::keychain::with_test_provider(FixedKey(Some([0x99u8; 32])), || {
+            assert!(verify_escrow_file_inner(&sheet.to_string_lossy()).is_err());
+        });
+        medical_security::keychain::with_test_provider(FixedKey(None), || {
+            let msg = verify_escrow_file_inner(&sheet.to_string_lossy()).expect("clean machine");
+            assert!(msg.contains("verified"));
+        });
+    }
+
+    /// P2: `install_schedule_inner` validates folder writability and stages/
+    /// installs the plist BEFORE mutating SQLite, and `sync_plist_at_path`
+    /// updates existing plists on reconfiguration without creating new ones.
+    #[tokio::test]
+    async fn p2_schedule_install_stages_before_db_and_reconfig_syncs_existing_plist() {
+        let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
+        {
+            let conn = db.conn().unwrap();
+            let mut initial = AppConfig::default();
+            initial.backup_target_url = Some("https://old.example:8443".into());
+            initial.backup_append_token = Some(SecretString("old-tok".into()));
+            SettingsRepo::save_config(&conn, &initial).unwrap();
+        }
+        #[cfg(unix)]
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // 1. Failing plist installer leaves SQLite completely untouched.
+        let folder = base.path().join("bk-folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let err = install_schedule_inner(
+            &db,
+            &data_dir,
+            4,
+            15,
+            None,
+            None,
+            Some(folder.to_string_lossy().into_owned()),
+            |_cfg| Err(AppError::Config("simulated sidecar staging failure".into())),
+            || {},
+        )
+        .expect_err("failed installer must return error");
+        assert!(err.to_string().contains("simulated"));
+        {
+            let conn = db.conn().unwrap();
+            let persisted = SettingsRepo::load_config(&conn).unwrap();
+            assert_eq!(
+                persisted.backup_target_url.as_deref(),
+                Some("https://old.example:8443"),
+                "failed schedule install must NOT mutate DB"
+            );
+            assert_eq!(
+                persisted.backup_append_token.as_ref().map(|t| t.0.as_str()),
+                Some("old-tok")
+            );
+            assert!(persisted.backup_dest_path.is_none());
+        }
+
+        // 2. Non-existent folder fails BEFORE install_fn is invoked.
+        let missing = base.path().join("missing-bk");
+        let mut installer_called = false;
+        assert!(
+            install_schedule_inner(
+                &db,
+                &data_dir,
+                4,
+                15,
+                None,
+                None,
+                Some(missing.to_string_lossy().into_owned()),
+                |_cfg| {
+                    installer_called = true;
+                    Ok((PathBuf::from("/bin/true"), "p.plist".into()))
+                },
+                || {},
+            )
+            .is_err()
+        );
+        assert!(
+            !installer_called,
+            "invalid folder must reject before staging/install"
+        );
+
+        // 3. `sync_plist_at_path`: no-op when no plist exists (never creates one).
+        let plist_path = base.path().join("com.cortexuvula.ferriscribe.backup.plist");
+        let cfg_initial = SettingsRepo::load_config(&db.conn().unwrap()).unwrap();
+        let none_synced = sync_plist_at_path(
+            &plist_path,
+            &data_dir,
+            &cfg_initial,
+            &EffectiveDestination::Agent {
+                url: "https://new.example:8443".into(),
+                token: "new-tok".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(none_synced.is_none());
+        assert!(!plist_path.exists());
+
+        // 4. Write an existing agent plist at 04:15 with old credentials, then
+        //    sync to a new agent URL/token and verify 04:15 preserved + old token gone.
+        let initial_plist = schedule::render_plist(&build_schedule_config(
+            data_dir.join("bin").join("ferriscribe-backup"),
+            4,
+            15,
+            &EffectiveDestination::Agent {
+                url: "https://old.example:8443".into(),
+                token: "old-tok".into(),
+            },
+            &data_dir,
+            data_dir.join("recordings"),
+        ));
+        write_plist_bytes_private(&plist_path, initial_plist.as_bytes()).unwrap();
+        assert_eq!(parse_plist_schedule_time(&initial_plist), Some((4, 15)));
+
+        let prev = sync_plist_at_path(
+            &plist_path,
+            &data_dir,
+            &cfg_initial,
+            &EffectiveDestination::Agent {
+                url: "https://new.example:8443".into(),
+                token: "fresh-rotated-tok".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(prev.is_some());
+        let updated_agent_xml = std::fs::read_to_string(&plist_path).unwrap();
+        assert_eq!(parse_plist_schedule_time(&updated_agent_xml), Some((4, 15)));
+        assert!(updated_agent_xml.contains("https://new.example:8443"));
+        assert!(updated_agent_xml.contains("fresh-rotated-tok"));
+        assert!(!updated_agent_xml.contains("old-tok"));
+        assert!(!updated_agent_xml.contains("https://old.example:8443"));
+
+        // 5. Reconfiguring to a folder via `backup_configure_folder_with_plist`
+        //    updates the existing plist to --dest and strips URL + append token.
+        backup_configure_folder_with_plist(
+            &db,
+            Some(&data_dir),
+            &folder.to_string_lossy(),
+            Some(plist_path.clone()),
+            false,
+        )
+        .await
+        .expect("folder reconfig with plist sync");
+        let updated_folder_xml = std::fs::read_to_string(&plist_path).unwrap();
+        assert_eq!(
+            parse_plist_schedule_time(&updated_folder_xml),
+            Some((4, 15))
+        );
+        assert!(updated_folder_xml.contains("--dest"));
+        assert!(!updated_folder_xml.contains("FERRISCRIBE_BACKUP_APPEND_TOKEN"));
+        assert!(!updated_folder_xml.contains("fresh-rotated-tok"));
+        assert!(!updated_folder_xml.contains("https://new.example:8443"));
     }
 }

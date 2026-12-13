@@ -35,7 +35,7 @@
 {/if}
 
 <div class="wizard-holder">
-  <BackupWizard embedded onDone={() => void onBackupDone()} />
+  <BackupWizard embedded doneDisabled={finishing} onDone={() => void onBackupDone()} />
 </div>
 
 <div class="actions">

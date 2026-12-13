@@ -35,22 +35,24 @@
   // Drill log lines (Back up now)
   let jobLines = $state<BackupJobEvent[]>([]);
   let jobRunning = $state(false);
+  let disposed = false;
 
   async function refresh() {
+    if (disposed) return;
     const seq = ++refreshSeq;
     refreshing = true;
     try {
       const s = await getBackupStatus();
-      if (seq !== refreshSeq) return; // a newer request superseded this reply
+      if (disposed || seq !== refreshSeq) return; // a newer request superseded this reply
       status = s;
       statusError = null;
     } catch (e) {
-      if (seq !== refreshSeq) return;
+      if (disposed || seq !== refreshSeq) return;
       // Authoritative unknown: the stale card goes away entirely.
       status = null;
       statusError = formatError(e) || 'failed to read backup status';
     } finally {
-      if (seq === refreshSeq) refreshing = false;
+      if (!disposed && seq === refreshSeq) refreshing = false;
     }
   }
 
@@ -58,11 +60,14 @@
     // Stage07 B2b2: unmount-before-listen-safe teardown, and a listener
     // failure must NOT prevent the initial status load/retry (the
     // refresh is unconditional, not chained after the subscription).
-    let disposed = false;
     let unlisten: UnlistenFn | null = null;
     void (async () => {
       try {
-        const stop = await onBackupJobEvent((e) => jobLines.push(e));
+        const stop = await onBackupJobEvent((e) => {
+          // Gate on `jobRunning` so events from the embedded BackupWizard's
+          // runs never cross-talk into the pane's own job log.
+          if (!disposed && jobRunning) jobLines.push(e);
+        });
         if (disposed) {
           stop(); // unmounted while the listen promise was in flight
           return;
@@ -72,6 +77,7 @@
         // Event subscription failing is non-fatal: the pane still
         // loads and can retry (progress lines are a bonus, not a gate).
       }
+      if (disposed) return;
       await refresh();
     })();
     return () => {
@@ -81,23 +87,26 @@
   });
 
   async function handleUninstallSchedule() {
-    const ok = await confirmDialog({
-      title: 'Remove backup schedule?',
-      message:
-        'Remove the daily backup schedule? Backups will stop running automatically. Existing backups are kept.',
-      confirmLabel: 'Remove schedule',
-      danger: true,
-    });
-    if (!ok) return;
-    message = null;
+    if (jobRunning || busy !== null) return;
     busy = 'schedule';
     try {
+      const ok = await confirmDialog({
+        title: 'Remove backup schedule?',
+        message:
+          'Remove the daily backup schedule? Backups will stop running automatically. Existing backups are kept.',
+        confirmLabel: 'Remove schedule',
+        danger: true,
+      });
+      if (!ok || disposed) return;
+      message = null;
       message = { kind: 'ok', text: await uninstallBackupSchedule() };
-      await refresh();
+      if (!disposed) await refresh();
     } catch (e) {
-      message = { kind: 'error', text: formatError(e) || 'schedule removal failed' };
+      if (!disposed) {
+        message = { kind: 'error', text: formatError(e) || 'schedule removal failed' };
+      }
     } finally {
-      busy = null;
+      if (!disposed) busy = null;
     }
   }
 
@@ -127,16 +136,22 @@
   }
 
   async function handleRunNow() {
+    if (!status?.wrappingKeyPresent || jobRunning || busy !== null) return;
     message = null;
     jobLines = [];
     jobRunning = true;
     try {
-      message = outcomeMessage(await runBackupNow());
+      const result = await runBackupNow();
+      if (!disposed) message = outcomeMessage(result);
     } catch (e) {
-      message = { kind: 'error', text: formatError(e) || 'backup job failed to start' };
+      if (!disposed) {
+        message = { kind: 'error', text: formatError(e) || 'backup job failed to start' };
+      }
     } finally {
-      jobRunning = false;
-      await refresh();
+      if (!disposed) {
+        jobRunning = false;
+        await refresh();
+      }
     }
   }
 
@@ -248,9 +263,13 @@
         case 'noAnchor':
           // Stage09 P2: authenticated target, no verified point YET —
           // never worded as a trust mismatch or a re-import fix.
-          return status.remoteCandidateState === 'awaitingVerification'
-            ? 'Upload queued — awaiting independent verification on the server. There is no verified current point yet.'
-            : 'No verified recovery point on the backup server yet — run a backup to create one.';
+          if (status.remoteCandidateState === 'awaitingVerification') {
+            return 'Upload queued — awaiting independent verification on the server. There is no verified current point yet.';
+          }
+          if (status.remoteCandidateState === 'unqualified') {
+            return 'The last pending upload failed remote candidate validation — check the target configuration and run a fresh backup.';
+          }
+          return 'No verified recovery point on the backup server yet — run a backup to create one.';
         case 'unqualified':
           return 'Remote target does not match the imported trust expectations — re-import the admin trust export.';
         case 'current':
@@ -304,8 +323,20 @@
       case 'superseded':
         facts.push({ label: 'pending upload: superseded by a newer point', cls: '' });
         break;
+      case 'unqualified':
+        facts.push({
+          label: 'pending upload: rejected (unqualified candidate does not match target expectations)',
+          cls: 'fail-line',
+        });
+        break;
       case null:
       case undefined:
+        break;
+      default:
+        facts.push({
+          label: `pending upload: unrecognized candidate state (${String(status.remoteCandidateState)})`,
+          cls: 'fail-line',
+        });
         break;
     }
     return facts;
@@ -423,9 +454,18 @@
           <li class="fail-line">backup tool outdated — reinstall the schedule to update it</li>
         {/if}
       </ul>
-      <button class="btn-secondary" onclick={handleRunNow} disabled={jobRunning || busy !== null}>
+      <button
+        class="btn-secondary"
+        onclick={handleRunNow}
+        disabled={jobRunning || busy !== null || !status.wrappingKeyPresent}
+      >
         {jobRunning ? 'Running…' : 'Back up now'}
       </button>
+      {#if !status.wrappingKeyPresent}
+        <p class="fail-line escrow-required-hint" data-testid="escrow-required-hint">
+          Generate and print your recovery key in the setup wizard below before running a backup.
+        </p>
+      {/if}
     </div>
 
     {#if jobLines.length > 0}
@@ -450,7 +490,7 @@
       <button
         class="btn-secondary danger"
         onclick={handleUninstallSchedule}
-        disabled={busy !== null}
+        disabled={busy !== null || jobRunning}
       >
         Remove schedule
       </button>
@@ -482,6 +522,7 @@
   .status-facts li { overflow-wrap: anywhere; }
   .status-facts code { font-size: 11px; overflow-wrap: anywhere; }
   .fail-line { color: var(--danger-text); }
+  .escrow-required-hint { font-size: 12px; margin: 8px 0 0; }
   .job-log {
     font-family: ui-monospace, monospace;
     font-size: 11px;

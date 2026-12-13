@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 
 const mockInvoke = vi.fn();
-const mockListen = vi.fn(async () => () => {});
+const mockListen = vi.fn<(...args: unknown[]) => Promise<() => void>>(async () => () => {});
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...a: unknown[]) => mockInvoke(...(a as [])),
@@ -87,6 +87,7 @@ function backendStatus(over: Record<string, unknown>): Record<string, unknown> {
     remoteVerificationState: 'notApplicable',
     remoteCandidateState: null,
     sourceQualificationConfigured: false,
+    hasAppendToken: false,
     ...over,
   };
 }
@@ -781,5 +782,107 @@ describe('Settings → Backup pane (Stage09 P1/P2 — live point without a local
     expect(card?.className).not.toContain('good');
     // The no-attempt fact line is still present alongside.
     expect(screen.getByTestId('no-attempt')).toBeTruthy();
+  });
+});
+
+describe('Settings → Backup pane (backup pipeline hardening regressions)', () => {
+  it('P1 #18: disables Back up now and prompts for escrow when wrappingKeyPresent is false', async () => {
+    await renderPane({
+      wrappingKeyPresent: false,
+      everRan: false,
+      retentionQualified: false,
+      verifiedRecoveryPoint: null,
+    });
+    const runBtn = screen.getByRole('button', { name: 'Back up now' }) as HTMLButtonElement;
+    expect(runBtn.disabled).toBe(true);
+    expect(screen.getByTestId('escrow-required-hint').textContent).toContain('recovery key');
+
+    await fireEvent.click(runBtn);
+    const cmds = mockInvoke.mock.calls.map((c) => c[0]);
+    expect(cmds).not.toContain('backup_run_now');
+  });
+
+  it('P1 #3: renders explicit fail-line for unqualified remoteCandidateState and defensive fallback for unknown states', async () => {
+    await renderPane({
+      destinationKind: 'agent',
+      pushedTo: 'https://t.example/',
+      remoteVerificationState: 'current',
+      remoteCandidateState: 'unqualified',
+      sourceQualificationConfigured: true,
+      verifiedRecoveryPoint: {
+        snapshotId: 'snap-agent',
+        verifiedAt: new Date().toISOString(),
+        scope: 'DEVICE',
+        coverage: {
+          scope: 'DEVICE', required: 2, captured: 2, excludedRemote: 0, pending: 0,
+          missingRequired: 0, unknown: 0, audioFree: 0, pendingReservations: 0, recordingCount: 2,
+        },
+        envelopeSha256: '3'.repeat(64),
+        anchorGeneration: 7,
+        destinationKind: 'agent',
+        rootId: 'target-uuid',
+        retentionQualified: true,
+        commitSequence: 9,
+        evidenceSha256: 'e'.repeat(64),
+      },
+    });
+    const facts = screen.getAllByTestId('remote-fact');
+    const candidate = facts.find((el) => el.textContent?.includes('pending upload'));
+    expect(candidate).toBeTruthy();
+    expect(candidate?.className).toContain('fail-line');
+    expect(candidate?.textContent).toContain('unqualified');
+
+    cleanup();
+    await renderPane({
+      destinationKind: 'agent',
+      pushedTo: 'https://t.example/',
+      remoteVerificationState: 'noAnchor',
+      remoteCandidateState: 'futureUnexpectedState',
+      retentionQualified: false,
+      verifiedRecoveryPoint: null,
+    });
+    const fallbackFacts = screen.getAllByTestId('remote-fact');
+    const fallback = fallbackFacts.find((el) => el.textContent?.includes('unrecognized candidate state'));
+    expect(fallback).toBeTruthy();
+    expect(fallback?.className).toContain('fail-line');
+  });
+
+  it('P2/P3: gates backup-job listener on jobRunning and disables Remove schedule while running', async () => {
+    let emitJobEvent: ((ev: { payload: { kind: string; line: string } }) => void) | undefined;
+    mockListen.mockReset();
+    mockListen.mockImplementation(async (...args: unknown[]) => {
+      emitJobEvent = args[1] as (ev: { payload: { kind: string; line: string } }) => void;
+      return () => {};
+    });
+
+    let resolveRun: ((v: unknown) => void) | undefined;
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') return Promise.resolve(JSON.parse(JSON.stringify(backendStatus({ scheduleInstalled: true }))));
+      if (cmd === 'backup_run_now') return new Promise((resolve) => { resolveRun = resolve; });
+      return Promise.resolve({});
+    });
+
+    render(Backup);
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Events emitted while Backup.svelte is NOT running (e.g. from BackupWizard) are ignored.
+    emitJobEvent?.({ payload: { kind: 'step', line: 'wizard-only-line' } });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.body.textContent).not.toContain('wizard-only-line');
+
+    // Start a run from Backup.svelte: Remove schedule is disabled and events ARE captured.
+    await fireEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+    const removeBtn = screen.getByRole('button', { name: 'Remove schedule' }) as HTMLButtonElement;
+    expect(removeBtn.disabled).toBe(true);
+    emitJobEvent?.({ payload: { kind: 'step', line: 'pane-run-line' } });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.body.textContent).toContain('pane-run-line');
+
+    resolveRun?.({ outcome: 'verified', statusWriteFailed: false });
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(removeBtn.disabled).toBe(false);
   });
 });

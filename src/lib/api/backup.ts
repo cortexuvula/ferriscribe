@@ -55,8 +55,13 @@ export type RemoteVerificationState =
 
 /** Durable pending-candidate state — TWO facts alongside the verified
  *  point: a newer upload may await verification while the older anchor
- *  is still the live current one. */
-export type RemoteCandidateState = 'awaitingVerification' | 'current' | 'superseded';
+ *  is still the live current one. `'unqualified'` surfaces a candidate
+ *  contradiction/refusal instead of dropping it silently. */
+export type RemoteCandidateState =
+  | 'awaitingVerification'
+  | 'current'
+  | 'superseded'
+  | 'unqualified';
 
 /** Stage07 B2b2: the structured outcome of one backup run. Exactly the
  *  Rust `BackupJobResultDto` wire form — a boolean never represented
@@ -101,6 +106,10 @@ export interface BackupStatus {
   remoteVerificationState: RemoteVerificationState;
   remoteCandidateState: RemoteCandidateState | null;
   sourceQualificationConfigured: boolean;
+  /** True when a non-empty append token is stored in the encrypted DB.
+   *  The plaintext token itself is scrubbed from `get_settings` and never
+   *  sent to the webview JS heap. */
+  hasAppendToken: boolean;
 }
 
 export interface DestinationProbe {

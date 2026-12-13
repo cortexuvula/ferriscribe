@@ -226,6 +226,11 @@ pub(crate) async fn get_settings_inner(db: &Arc<medical_db::Database>) -> AppRes
             config.onboarding_completed = true;
             SettingsRepo::save_config(&conn, &config)?;
         }
+        // Scrub the backup append token before returning over IPC so the
+        // plaintext secret never reaches the webview JS heap. Callers that need
+        // to know whether a token is stored read `BackupStatus.has_append_token`.
+        // (`save_settings_config_locked` preserves the DB copy unconditionally.)
+        config.backup_append_token = None;
         Ok(config)
     })
     .await
@@ -1052,6 +1057,71 @@ mod tests {
             !gate.try_claim(&cfg),
             "subsequent consented claim must not double-start subsystems"
         );
+    }
+
+    /// P1 #16: `get_settings_inner` must scrub `backup_append_token` before
+    /// returning over IPC while leaving the encrypted DB copy intact —
+    /// including when the legacy onboarding auto-mark path saves the config.
+    #[tokio::test]
+    async fn get_settings_scrubs_backup_append_token_while_preserving_db_copy() {
+        use medical_core::types::settings::SecretString;
+        use medical_db::Database;
+
+        // 1. Standard onboarded install.
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        {
+            let conn = db.conn().unwrap();
+            let mut cfg = AppConfig::default();
+            cfg.onboarding_completed = true;
+            cfg.backup_target_url = Some("https://backup.clinic.local:8443".into());
+            cfg.backup_append_token = Some(SecretString("super-secret-append-token".into()));
+            SettingsRepo::save_config(&conn, &cfg).unwrap();
+        }
+        let returned = get_settings_inner(&db).await.unwrap();
+        assert!(
+            returned.backup_append_token.is_none(),
+            "plaintext append token must never be sent over IPC"
+        );
+        assert_eq!(
+            returned.backup_target_url.as_deref(),
+            Some("https://backup.clinic.local:8443")
+        );
+        {
+            let conn = db.conn().unwrap();
+            let persisted = SettingsRepo::load_config(&conn).unwrap();
+            assert_eq!(
+                persisted.backup_append_token.as_ref().map(|s| s.0.as_str()),
+                Some("super-secret-append-token"),
+                "DB copy of append token must remain intact"
+            );
+        }
+
+        // 2. Legacy auto-mark path (saves config before scrubbing).
+        let db_legacy = Arc::new(Database::open_in_memory().unwrap());
+        {
+            let conn = db_legacy.conn().unwrap();
+            let mut cfg = AppConfig::default();
+            cfg.onboarding_completed = false;
+            cfg.tos_accepted_at = None;
+            cfg.backup_append_token = Some(SecretString("legacy-secret-token".into()));
+            SettingsRepo::save_config(&conn, &cfg).unwrap();
+        }
+        let legacy_returned = get_settings_inner(&db_legacy).await.unwrap();
+        assert!(legacy_returned.onboarding_completed);
+        assert!(
+            legacy_returned.backup_append_token.is_none(),
+            "legacy auto-mark path must also scrub append token from IPC return"
+        );
+        {
+            let conn = db_legacy.conn().unwrap();
+            let persisted = SettingsRepo::load_config(&conn).unwrap();
+            assert!(persisted.onboarding_completed);
+            assert_eq!(
+                persisted.backup_append_token.as_ref().map(|s| s.0.as_str()),
+                Some("legacy-secret-token"),
+                "legacy auto-mark save must not wipe the stored append token"
+            );
+        }
     }
 }
 

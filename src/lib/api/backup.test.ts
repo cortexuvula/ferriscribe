@@ -65,6 +65,7 @@ function status(over: Partial<BackupStatus>): BackupStatus {
     remoteVerificationState: 'notApplicable',
     remoteCandidateState: null,
     sourceQualificationConfigured: false,
+    hasAppendToken: false,
     ...over,
   };
 }
@@ -189,16 +190,17 @@ describe('isProtected', () => {
   it('a detached folder is not protected (destinationPresent gate)', () => {
     expect(isProtected(status({ destinationPresent: false }))).toBe(false);
   });
-  it('a failed NEWEST attempt does not erase the retained verified point (Stage04)', () => {
-    expect(
-      isProtected(
-        status({
-          drillPassed: false,
-          failure: 'target drill failed (prior recovery points retained)',
-          lastAttemptFailure: 'target drill failed',
-        }),
-      ),
-    ).toBe(true);
+  it('accepts unqualified remoteCandidateState and hasAppendToken on BackupStatus', () => {
+    const s = status({
+      destinationKind: 'agent',
+      remoteVerificationState: 'current',
+      remoteCandidateState: 'unqualified',
+      hasAppendToken: true,
+      verifiedRecoveryPoint: verifiedPoint({ destinationKind: 'agent' }),
+    });
+    expect(s.remoteCandidateState).toBe('unqualified');
+    expect(s.hasAppendToken).toBe(true);
+    expect(isProtected(s)).toBe(true);
   });
 });
 

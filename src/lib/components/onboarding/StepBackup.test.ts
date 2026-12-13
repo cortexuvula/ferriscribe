@@ -3,11 +3,13 @@ import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/sv
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let capturedBackupDone: (() => void) | undefined;
+let capturedDoneDisabled: boolean | undefined;
 
 vi.mock('../settings/BackupWizard.svelte', async () => {
   return {
-    default: vi.fn((_anchor: unknown, props: { onDone?: () => void }) => {
+    default: vi.fn((_anchor: unknown, props: { onDone?: () => void; doneDisabled?: boolean }) => {
       capturedBackupDone = props.onDone;
+      capturedDoneDisabled = props.doneDisabled;
     }),
   };
 });
@@ -18,6 +20,7 @@ describe('StepBackup.svelte', () => {
   beforeEach(() => {
     localStorage.clear();
     capturedBackupDone = undefined;
+    capturedDoneDisabled = undefined;
   });
 
   afterEach(() => cleanup());
@@ -62,5 +65,6 @@ describe('StepBackup.svelte', () => {
     expect(alert.textContent).toContain('Disk full while saving settings');
     expect((screen.getByRole('button', { name: /Back/i }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: /Finishing/i }) as HTMLButtonElement).disabled).toBe(true);
+    expect(capturedDoneDisabled).toBe(true);
   });
 });
