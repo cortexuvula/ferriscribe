@@ -2726,6 +2726,7 @@ mod tests {
                     ];
                 }
                 let ca = ca_params.self_signed(&ca_key).expect("ca cert");
+                let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
                 let server_key = rcgen::KeyPair::generate().expect("server key");
                 let mut server_params =
                     rcgen::CertificateParams::new(sans.clone()).unwrap();
@@ -2741,7 +2742,7 @@ mod tests {
                     ];
                 }
                 let server_cert = server_params
-                    .signed_by(&server_key, &ca, &ca_key)
+                    .signed_by(&server_key, &ca_issuer)
                     .expect("server cert");
 
                 let scratch = tempfile::tempdir().unwrap();

@@ -4291,6 +4291,7 @@ mod verifier_tests {
                 ];
             }
             let ca = ca_params.self_signed(&ca_key).expect("ca cert");
+            let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
             let server_key = rcgen::KeyPair::generate().expect("server key");
             let mut server_params = rcgen::CertificateParams::new(vec![
                 "localhost".to_string(),
@@ -4311,7 +4312,7 @@ mod verifier_tests {
                 ];
             }
             let server_cert = server_params
-                .signed_by(&server_key, &ca, &ca_key)
+                .signed_by(&server_key, &ca_issuer)
                 .expect("server cert");
 
             let scratch_dir = scratch();
@@ -4443,7 +4444,7 @@ mod verifier_tests {
                     dn.push(rcgen::DnType::CommonName, "wrong.host.test");
                     wrong_params.distinguished_name = dn;
                 }
-                let wrong_cert = wrong_params.signed_by(&wrong_key, &ca, &ca_key).unwrap();
+                let wrong_cert = wrong_params.signed_by(&wrong_key, &ca_issuer).unwrap();
                 let wc: Vec<CertificateDer> =
                     rustls_pemfile::certs(&mut wrong_cert.pem().as_bytes())
                         .collect::<Result<Vec<_>, _>>()
@@ -5036,6 +5037,7 @@ mod verifier_tests {
                 ];
             }
             let probe_ca = probe_ca_params.self_signed(&probe_ca_key).unwrap();
+            let probe_ca_issuer = rcgen::Issuer::new(probe_ca_params, probe_ca_key);
             let wrong_ca_key = rcgen::KeyPair::generate().unwrap();
             let mut wrong_ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
             {
@@ -5065,7 +5067,7 @@ mod verifier_tests {
                 ];
             }
             let probe_server_cert = probe_server_params
-                .signed_by(&probe_server_key, &probe_ca, &probe_ca_key)
+                .signed_by(&probe_server_key, &probe_ca_issuer)
                 .unwrap();
             std::fs::write(root.join("probe-ca.pem"), probe_ca.pem()).unwrap();
             std::fs::write(root.join("probe-wrong-ca.pem"), wrong_ca.pem()).unwrap();

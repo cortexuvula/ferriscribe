@@ -101,7 +101,7 @@ xcap = "=0.9.8"
 [dev-dependencies]
 tempfile = { workspace = true }
 wiremock = { workspace = true }
-rcgen = "0.13"
+rcgen = "0.14"
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
 hyper = { version = "1", features = ["server", "http1"] }
