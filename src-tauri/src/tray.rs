@@ -168,9 +168,9 @@ pub fn init_tray(app: &tauri::AppHandle) {
     // The built tray stays registered in the app (retrieved later via
     // `app.tray_by_id(TRAY_ID)`); the returned handle itself is not kept.
     let built = TrayIconBuilder::with_id(TRAY_ID)
-        // Non-template: colour IS the signal (green idle / red recording);
-        // template icons are forced monochrome by the OS.
-        .icon_as_template(false)
+        // Non-template (`icon`, not `icon_templated`): colour IS the signal
+        // (green idle / red recording); template icons are forced monochrome
+        // by macOS.
         .icon(idle.icon)
         // Tooltip is ignored on Linux — the disabled status menu line is
         // the status surface there.
