@@ -164,7 +164,7 @@ impl OpenAiCompatibleClient {
     /// `ChatResponse` and mapped to one or more [`StreamChunk`] items:
     ///
     /// - `delta.content` → `StreamChunk::Delta { text }`
-    /// - `delta.reasoning_content` → `StreamChunk::ReasoningDelta { len }` (length only)
+    /// - `delta.reasoning_content` / `delta.reasoning` / `delta.thinking` → `StreamChunk::ReasoningDelta { len }` (length only)
     /// - `delta.tool_calls` → `StreamChunk::ToolCallDelta { id, name, arguments_delta }`
     /// - `usage` (separate event) → `StreamChunk::Usage(...)` followed by `StreamChunk::Done`
     ///
@@ -352,9 +352,17 @@ fn map_chat_event(resp: &ChatResponse) -> Vec<AppResult<StreamChunk>> {
         }
         // Reasoning/"thinking" delta — length only, never the text itself
         // (PHI: reasoning can echo clinical content; lengths are safe to emit).
-        if let Some(reasoning) = &delta.reasoning_content
-            && !reasoning.is_empty()
-        {
+        // Check `reasoning_content` (LM Studio/vLLM/oMLX), `reasoning` (Ollama
+        // `/v1/chat/completions` and newer OpenAI-compat servers), and `thinking`
+        // (Ollama-compatible proxies). Take the first populated field so servers
+        // that alias two fields in one delta are not double-counted.
+        let reasoning = delta
+            .reasoning_content
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| delta.reasoning.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| delta.thinking.as_deref().filter(|s| !s.is_empty()));
+        if let Some(reasoning) = reasoning {
             out.push(Ok(StreamChunk::ReasoningDelta {
                 len: reasoning.len(),
             }));
@@ -550,13 +558,24 @@ mod tests {
 
     #[test]
     fn maps_reasoning_delta_to_length_only() {
-        let raw = r#"{"choices":[{"delta":{"reasoning_content":"abc"}}]}"#;
-        let resp: ChatResponse = serde_json::from_str(raw).unwrap();
-        let chunks = map_chat_event(&resp);
-        assert!(matches!(
-            chunks[0],
-            Ok(StreamChunk::ReasoningDelta { len: 3 })
-        ));
+        for (raw, expected_len) in [
+            (r#"{"choices":[{"delta":{"reasoning_content":"abc"}}]}"#, 3),
+            (r#"{"choices":[{"delta":{"reasoning":"abcd"}}]}"#, 4),
+            (r#"{"choices":[{"delta":{"thinking":"abcde"}}]}"#, 5),
+            // Dual-aliased fields in one delta must not double-count.
+            (
+                r#"{"choices":[{"delta":{"reasoning_content":"abc","reasoning":"abc"}}]}"#,
+                3,
+            ),
+        ] {
+            let resp: ChatResponse = serde_json::from_str(raw).unwrap();
+            let chunks = map_chat_event(&resp);
+            assert_eq!(chunks.len(), 1, "raw={raw}");
+            assert!(
+                matches!(chunks[0], Ok(StreamChunk::ReasoningDelta { len }) if len == expected_len),
+                "raw={raw}, chunks={chunks:?}"
+            );
+        }
     }
 
     #[test]

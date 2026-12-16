@@ -11,10 +11,19 @@ use medical_core::types::{CompletionRequest, CompletionResponse, StreamChunk, Us
 
 use super::GenerationProgressStats;
 
-/// No data from the model for this long → stalled. Generous enough for
-/// reasoning pauses; the request itself is capped at 1h by the provider
-/// layer (`STREAM_TOTAL_TIMEOUT` in ai-providers methods.rs).
+/// No data from the model for this long once streaming has started → stalled.
+/// Reasoning deltas (`delta.reasoning_content`, `delta.reasoning`, and
+/// stripped inlined `<think>…</think>` bytes) all reset this timer; the
+/// request itself is capped at 1h by the provider layer (`STREAM_TOTAL_TIMEOUT`
+/// in ai-providers methods.rs).
 pub(super) const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Budget to receive the FIRST chunk from the model (cold model load,
+/// queued local inference requests, and prompt prefill on long clinical
+/// transcripts). Servers that flush HTTP 200 SSE headers immediately (oMLX,
+/// LM Studio, llama.cpp) emit no data until prefill finishes, which can
+/// legitimately exceed the mid-stream idle timeout.
+pub(super) const STREAM_FIRST_CHUNK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(600);
 /// Minimum spacing between on_progress callbacks.
 const PROGRESS_THROTTLE: std::time::Duration = std::time::Duration::from_millis(500);
 /// Rough bytes-per-token for the live progress estimate. Counting stream
@@ -33,16 +42,25 @@ pub(super) async fn stream_to_completion(
     mut on_progress: impl FnMut(&GenerationProgressStats),
     request: CompletionRequest,
 ) -> AppResult<CompletionResponse> {
-    stream_with_idle_timeout(provider, &mut on_progress, request, STREAM_IDLE_TIMEOUT).await
+    stream_with_timeouts(
+        provider,
+        &mut on_progress,
+        request,
+        STREAM_FIRST_CHUNK_TIMEOUT,
+        STREAM_IDLE_TIMEOUT,
+    )
+    .await
 }
 
-/// Testable core with an injectable idle budget. The callback stays generic
-/// (not erased to `dyn FnMut`) so a `Send` closure at the call site keeps the
-/// whole future `Send` — Tauri command futures must be.
-async fn stream_with_idle_timeout(
+/// Testable core with injectable first-chunk and mid-stream idle budgets.
+/// The callback stays generic (not erased to `dyn FnMut`) so a `Send`
+/// closure at the call site keeps the whole future `Send` — Tauri command
+/// futures must be.
+async fn stream_with_timeouts(
     provider: &Arc<dyn AiProvider>,
     on_progress: &mut impl FnMut(&GenerationProgressStats),
     request: CompletionRequest,
+    first_chunk_timeout: std::time::Duration,
     idle: std::time::Duration,
 ) -> AppResult<CompletionResponse> {
     use futures_util::StreamExt;
@@ -60,11 +78,23 @@ async fn stream_with_idle_timeout(
     let mut last_emit: Option<std::time::Instant> = None;
 
     loop {
-        let chunk = match tokio::time::timeout(idle, stream.next()).await {
+        let waiting_for_first = first_chunk_at.is_none();
+        let budget = if waiting_for_first {
+            first_chunk_timeout
+        } else {
+            idle
+        };
+        let chunk = match tokio::time::timeout(budget, stream.next()).await {
             Err(_) => {
+                if waiting_for_first {
+                    return Err(AppError::ai_provider(format!(
+                        "model did not start responding within {}s (still loading or processing prompt)",
+                        budget.as_secs()
+                    )));
+                }
                 return Err(AppError::ai_provider(format!(
                     "generation stalled — no data from the model for {}s",
-                    idle.as_secs()
+                    budget.as_secs()
                 )));
             }
             Ok(None) => break, // stream ended (with or without a Done chunk)
@@ -209,15 +239,98 @@ mod tests {
     #[tokio::test]
     async fn idle_timeout_errors_when_stalled() {
         let p = provider(vec![Ok(StreamChunk::Delta { text: "x".into() })], true);
-        let err = stream_with_idle_timeout(
+        let err = stream_with_timeouts(
             &p,
             &mut |_| {},
             req(),
+            std::time::Duration::from_secs(5),
             std::time::Duration::from_millis(100),
         )
         .await
         .expect_err("must stall");
         assert!(err.to_string().contains("stalled"));
+    }
+
+    #[tokio::test]
+    async fn first_chunk_timeout_is_distinct_from_mid_stream_idle_timeout() {
+        // Stall before the VERY FIRST chunk: must use `first_chunk_timeout`,
+        // not `idle`, and report a clear startup/prefill timeout message.
+        let p = provider(vec![], true);
+        let err = stream_with_timeouts(
+            &p,
+            &mut |_| {},
+            req(),
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect_err("must time out waiting for first chunk");
+        assert!(
+            err.to_string().contains("did not start responding"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_first_chunk_exceeding_idle_budget_still_succeeds() {
+        use async_trait::async_trait;
+        use futures_util::Stream;
+        use medical_core::types::{ModelInfo, ToolCompletionResponse, ToolDef};
+
+        struct SlowFirstChunkProvider {
+            initial_delay: std::time::Duration,
+        }
+
+        #[async_trait]
+        impl AiProvider for SlowFirstChunkProvider {
+            fn name(&self) -> &str {
+                "slow-first-chunk"
+            }
+            async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+                Ok(vec![])
+            }
+            async fn complete(&self, _req: CompletionRequest) -> AppResult<CompletionResponse> {
+                unreachable!()
+            }
+            async fn complete_stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>>
+            {
+                let delay = self.initial_delay;
+                let stream = async_stream::stream! {
+                    tokio::time::sleep(delay).await;
+                    yield Ok(StreamChunk::ReasoningDelta { len: 120 });
+                    yield Ok(StreamChunk::Delta {
+                        text: "SOAP note".into(),
+                    });
+                    yield Ok(StreamChunk::Done);
+                };
+                Ok(Box::new(Box::pin(stream)))
+            }
+            async fn complete_with_tools(
+                &self,
+                _req: CompletionRequest,
+                _tools: Vec<ToolDef>,
+            ) -> AppResult<ToolCompletionResponse> {
+                unreachable!()
+            }
+        }
+
+        let p: Arc<dyn AiProvider> = Arc::new(SlowFirstChunkProvider {
+            initial_delay: std::time::Duration::from_millis(120),
+        });
+        // First chunk takes 120ms (> 60ms idle budget), but < 500ms first-chunk budget.
+        let resp = stream_with_timeouts(
+            &p,
+            &mut |_| {},
+            req(),
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(60),
+        )
+        .await
+        .expect("slow prefill within first-chunk budget must succeed");
+        assert_eq!(resp.content, "SOAP note");
     }
 
     #[tokio::test]

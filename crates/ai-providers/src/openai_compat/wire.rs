@@ -144,10 +144,19 @@ pub(super) struct ChatResponseMessage {
 #[derive(Debug, Deserialize)]
 pub(super) struct ChatDelta {
     pub content: Option<String>,
-    /// Reasoning/"thinking" delta (LM Studio and friends). Used ONLY to
-    /// compute a length for progress counting — never surfaced as text.
+    /// Reasoning/"thinking" delta (LM Studio, oMLX, vLLM, llama.cpp). Used
+    /// ONLY to compute a length for progress counting — never surfaced as text.
     #[serde(default)]
     pub reasoning_content: Option<String>,
+    /// Alternate reasoning field emitted by Ollama (`/v1/chat/completions`)
+    /// and newer OpenAI-compatible servers. Same length-only rule as
+    /// `reasoning_content`.
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    /// Alternate reasoning field emitted by some Ollama-compatible proxies.
+    /// Same length-only rule as `reasoning_content`.
+    #[serde(default)]
+    pub thinking: Option<String>,
     pub tool_calls: Option<Vec<ApiToolCallDelta>>,
 }
 
@@ -249,6 +258,19 @@ mod tests {
         let delta = resp.choices[0].delta.as_ref().expect("delta present");
         assert_eq!(delta.reasoning_content.as_deref(), Some("thinking hard"));
         assert_eq!(delta.content, None);
+
+        // Ollama `/v1/chat/completions` and newer OpenAI-compat servers emit `delta.reasoning`.
+        let raw_ollama = r#"{"choices":[{"delta":{"reasoning":"ollama thinking"}}]}"#;
+        let resp_ollama: ChatResponse = serde_json::from_str(raw_ollama).expect("parse");
+        let delta_ollama = resp_ollama.choices[0].delta.as_ref().expect("delta");
+        assert_eq!(delta_ollama.reasoning.as_deref(), Some("ollama thinking"));
+        assert_eq!(delta_ollama.reasoning_content, None);
+
+        // Some Ollama-compatible proxies emit `delta.thinking`.
+        let raw_thinking = r#"{"choices":[{"delta":{"thinking":"proxy thinking"}}]}"#;
+        let resp_thinking: ChatResponse = serde_json::from_str(raw_thinking).expect("parse");
+        let delta_thinking = resp_thinking.choices[0].delta.as_ref().expect("delta");
+        assert_eq!(delta_thinking.thinking.as_deref(), Some("proxy thinking"));
     }
 
     #[test]

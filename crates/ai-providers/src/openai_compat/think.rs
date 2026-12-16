@@ -74,14 +74,27 @@ pub(super) struct ThinkFilter {
     buf: String,
 }
 
+/// Output of one [`ThinkFilter::push`] call: visible answer text (possibly
+/// empty) plus the byte length of any stripped inlined `<think>…</think>`
+/// reasoning consumed during this step. Reasoning text is never returned
+/// (PHI rule); only its byte length is surfaced so downstream stream drivers
+/// keep their idle timers alive and report live progress during thinking.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ThinkFilterOutput {
+    pub(super) text: String,
+    pub(super) reasoning_len: usize,
+}
+
 impl ThinkFilter {
     pub(super) fn new() -> Self {
         Self::default()
     }
 
-    /// Feed one text delta; returns the text safe to emit now.
-    pub(super) fn push(&mut self, text: &str) -> String {
+    /// Feed one text delta; returns visible answer text plus the byte length
+    /// of any stripped reasoning consumed by this delta.
+    pub(super) fn push(&mut self, text: &str) -> ThinkFilterOutput {
         self.buf.push_str(text);
+        let mut reasoning_len = 0usize;
         loop {
             match self.state {
                 ThinkState::Undecided => {
@@ -89,7 +102,10 @@ impl ThinkFilter {
                     if trimmed.is_empty() || THINK_OPEN.starts_with(trimmed) {
                         // Whitespace or a partial `<think>` prefix — could
                         // still become a think block, keep holding.
-                        return String::new();
+                        return ThinkFilterOutput {
+                            text: String::new(),
+                            reasoning_len,
+                        };
                     }
                     if let Some(rest) = trimmed.strip_prefix(THINK_OPEN) {
                         // Leading think block confirmed — everything held so
@@ -101,10 +117,14 @@ impl ThinkFilter {
                     // Definitively not a think block — flush verbatim
                     // (leading whitespace included, like the strip helper).
                     self.state = ThinkState::Passthrough;
-                    return std::mem::take(&mut self.buf);
+                    return ThinkFilterOutput {
+                        text: std::mem::take(&mut self.buf),
+                        reasoning_len,
+                    };
                 }
                 ThinkState::Thinking => {
                     if let Some(pos) = self.buf.find(THINK_CLOSE) {
+                        reasoning_len += pos;
                         self.buf.drain(..pos + THINK_CLOSE.len());
                         self.state = ThinkState::AnswerWhitespace;
                         continue;
@@ -116,20 +136,37 @@ impl ThinkFilter {
                         keep += 1;
                     }
                     self.buf.drain(..keep);
-                    return String::new();
+                    reasoning_len += keep;
+                    return ThinkFilterOutput {
+                        text: String::new(),
+                        reasoning_len,
+                    };
                 }
                 ThinkState::AnswerWhitespace => match self.buf.find(|c: char| !c.is_whitespace()) {
                     Some(i) => {
                         self.buf.drain(..i);
                         self.state = ThinkState::Passthrough;
-                        return std::mem::take(&mut self.buf);
+                        return ThinkFilterOutput {
+                            text: std::mem::take(&mut self.buf),
+                            reasoning_len,
+                        };
                     }
                     // Whitespace-only so far — hold until the answer starts
                     // (a pure-whitespace remainder is dropped, like the
                     // strip helper's trim_start).
-                    None => return String::new(),
+                    None => {
+                        return ThinkFilterOutput {
+                            text: String::new(),
+                            reasoning_len,
+                        };
+                    }
                 },
-                ThinkState::Passthrough => return std::mem::take(&mut self.buf),
+                ThinkState::Passthrough => {
+                    return ThinkFilterOutput {
+                        text: std::mem::take(&mut self.buf),
+                        reasoning_len,
+                    };
+                }
             }
         }
     }
@@ -193,26 +230,32 @@ where
                     this.done = true;
                     let rest = this.filter.finish();
                     if !rest.is_empty() {
-                        this.queue.push_front(Ok(StreamChunk::Delta { text: rest }));
+                        this.queue.push_back(Ok(StreamChunk::Delta { text: rest }));
                     }
                 }
                 Poll::Ready(Some(item)) => match item {
                     Ok(StreamChunk::Delta { text }) => {
                         let out = this.filter.push(&text);
-                        if !out.is_empty() {
-                            this.queue.push_front(Ok(StreamChunk::Delta { text: out }));
+                        if out.reasoning_len > 0 {
+                            this.queue.push_back(Ok(StreamChunk::ReasoningDelta {
+                                len: out.reasoning_len,
+                            }));
+                        }
+                        if !out.text.is_empty() {
+                            this.queue
+                                .push_back(Ok(StreamChunk::Delta { text: out.text }));
                         }
                     }
                     Ok(marker @ (StreamChunk::Usage(_) | StreamChunk::Done)) => {
                         // Terminal marker: any still-ambiguous held text is
                         // real content and must precede the marker.
                         let held = this.filter.finish();
-                        this.queue.push_front(Ok(marker));
                         if !held.is_empty() {
-                            this.queue.push_front(Ok(StreamChunk::Delta { text: held }));
+                            this.queue.push_back(Ok(StreamChunk::Delta { text: held }));
                         }
+                        this.queue.push_back(Ok(marker));
                     }
-                    other => this.queue.push_front(other),
+                    other => this.queue.push_back(other),
                 },
             }
         }
@@ -241,18 +284,42 @@ mod tests {
     #[test]
     fn filter_strips_split_tags_across_deltas() {
         let mut f = ThinkFilter::new();
-        assert_eq!(f.push("<th"), "");
-        assert_eq!(f.push("ink>the patient has"), "");
-        assert_eq!(f.push(" chest pain</th"), "");
-        assert_eq!(f.push("ink>\n\nS: cough"), "S: cough");
+        let o1 = f.push("<th");
+        assert_eq!(o1.text, "");
+        assert_eq!(o1.reasoning_len, 0);
+
+        let o2 = f.push("ink>the patient has");
+        assert_eq!(o2.text, "");
+
+        let o3 = f.push(" chest pain</th");
+        assert_eq!(o3.text, "");
+
+        let o4 = f.push("ink>\n\nS: cough");
+        assert_eq!(o4.text, "S: cough");
+        assert_eq!(
+            o2.reasoning_len + o3.reasoning_len + o4.reasoning_len,
+            "the patient has chest pain".len()
+        );
         assert_eq!(f.finish(), "");
     }
 
     #[test]
     fn filter_passes_normal_text_through_immediately() {
         let mut f = ThinkFilter::new();
-        assert_eq!(f.push("Dear Dr. Smith,"), "Dear Dr. Smith,");
-        assert_eq!(f.push(" hi"), " hi");
+        assert_eq!(
+            f.push("Dear Dr. Smith,"),
+            ThinkFilterOutput {
+                text: "Dear Dr. Smith,".into(),
+                reasoning_len: 0,
+            }
+        );
+        assert_eq!(
+            f.push(" hi"),
+            ThinkFilterOutput {
+                text: " hi".into(),
+                reasoning_len: 0,
+            }
+        );
         assert_eq!(f.finish(), "");
     }
 
@@ -261,44 +328,48 @@ mod tests {
         // "<think" alone is ambiguous; once it grows into something else,
         // everything flows through untouched.
         let mut f = ThinkFilter::new();
-        assert_eq!(f.push("  <think"), "");
-        assert_eq!(f.push("ing of you>"), "  <thinking of you>");
+        assert_eq!(f.push("  <think").text, "");
+        assert_eq!(f.push("ing of you>").text, "  <thinking of you>");
         assert_eq!(f.finish(), "");
     }
 
     #[test]
     fn filter_drops_unterminated_block() {
         let mut f = ThinkFilter::new();
-        assert_eq!(f.push("<think>reasoning that never ends"), "");
+        let out = f.push("<think>reasoning that never ends");
+        assert_eq!(out.text, "");
+        assert!(out.reasoning_len > 0);
         assert_eq!(f.finish(), "");
     }
 
     #[test]
     fn filter_drops_whitespace_only_answer() {
         let mut f = ThinkFilter::new();
-        assert_eq!(f.push("<think>r</think>\n\n"), "");
+        let out = f.push("<think>r</think>\n\n");
+        assert_eq!(out.text, "");
+        assert_eq!(out.reasoning_len, 1);
         assert_eq!(f.finish(), "");
     }
 
     #[test]
     fn filter_flushes_undecided_buffer_at_finish() {
         let mut f = ThinkFilter::new();
-        assert_eq!(f.push("hi <th"), "hi <th"); // not a leading tag — immediate
+        assert_eq!(f.push("hi <th").text, "hi <th"); // not a leading tag — immediate
         let mut f2 = ThinkFilter::new();
-        assert_eq!(f2.push("  <thi"), ""); // still ambiguous at end of stream
+        assert_eq!(f2.push("  <thi").text, ""); // still ambiguous at end of stream
         assert_eq!(f2.finish(), "  <thi");
     }
 
     #[test]
     fn filter_mid_text_tag_passes_through() {
         let mut f = ThinkFilter::new();
-        assert_eq!(f.push("SOAP note "), "SOAP note ");
-        assert_eq!(f.push("<think>late</think>"), "<think>late</think>");
+        assert_eq!(f.push("SOAP note ").text, "SOAP note ");
+        assert_eq!(f.push("<think>late</think>").text, "<think>late</think>");
         assert_eq!(f.finish(), "");
     }
 
     #[tokio::test]
-    async fn stream_adapter_strips_think_and_keeps_marker_order() {
+    async fn stream_adapter_strips_think_and_emits_reasoning_lengths_in_order() {
         use futures_util::StreamExt;
         use medical_core::types::UsageInfo;
 
@@ -321,14 +392,27 @@ mod tests {
         let stripped = ThinkStripStream::new(tokio_stream::iter(chunks));
         let out: Vec<AppResult<StreamChunk>> = stripped.collect().await;
 
-        assert_eq!(
-            out.len(),
-            3,
-            "expect Delta, Usage, Done — reasoning dropped"
-        );
-        assert!(matches!(&out[0], Ok(StreamChunk::Delta { text }) if text == "Answer"));
-        assert!(matches!(&out[1], Ok(StreamChunk::Usage(u)) if u.total_tokens == 3));
-        assert!(matches!(out[2], Ok(StreamChunk::Done)));
+        // Every reasoning delta is reduced to length only (no text crosses the
+        // boundary), and precedes the answer Delta, Usage, and Done markers.
+        let mut total_reasoning = 0usize;
+        let mut non_reasoning = Vec::new();
+        for item in out {
+            match item {
+                Ok(StreamChunk::ReasoningDelta { len }) => {
+                    assert!(
+                        non_reasoning.is_empty(),
+                        "reasoning length must precede answer and terminal markers"
+                    );
+                    total_reasoning += len;
+                }
+                other => non_reasoning.push(other),
+            }
+        }
+        assert_eq!(total_reasoning, "reasoning".len());
+        assert_eq!(non_reasoning.len(), 3, "expect Delta, Usage, Done");
+        assert!(matches!(&non_reasoning[0], Ok(StreamChunk::Delta { text }) if text == "Answer"));
+        assert!(matches!(&non_reasoning[1], Ok(StreamChunk::Usage(u)) if u.total_tokens == 3));
+        assert!(matches!(non_reasoning[2], Ok(StreamChunk::Done)));
     }
 
     #[tokio::test]
@@ -352,7 +436,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_adapter_passes_errors_and_unterminated_block_drops_everything() {
+    async fn stream_adapter_passes_errors_and_unterminated_block_emits_no_delta_text() {
         use futures_util::StreamExt;
 
         let chunks: Vec<AppResult<StreamChunk>> = vec![
@@ -366,11 +450,13 @@ mod tests {
         let stripped = ThinkStripStream::new(tokio_stream::iter(chunks));
         let out: Vec<AppResult<StreamChunk>> = stripped.collect().await;
 
-        assert_eq!(
-            out.len(),
-            1,
-            "no Delta — the error is forwarded, text is not"
+        // No Delta text ever leaks — only a ReasoningDelta length (keeping
+        // live streams from tripping idle timeouts) followed by the error.
+        assert!(
+            out.iter()
+                .all(|item| !matches!(item, Ok(StreamChunk::Delta { .. }))),
+            "unterminated think block must never emit Delta text"
         );
-        assert!(out[0].is_err());
+        assert!(matches!(out.last(), Some(Err(_))));
     }
 }
