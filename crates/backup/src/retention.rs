@@ -810,24 +810,31 @@ fn write_state_durably(
         "{STATE_FILE}.{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
-    {
-        #[cfg(unix)]
-        let mut out = {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true).mode(0o600);
-            opts.open(&tmp)?
-        };
-        #[cfg(not(unix))]
-        let mut out = std::fs::File::create(&tmp)?;
-        out.write_all(&bytes)?;
-        out.flush()?;
-        out.sync_all()?;
+    let prep = (|| -> RetentionResult<()> {
+        {
+            #[cfg(unix)]
+            let mut out = {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true).mode(0o600);
+                opts.open(&tmp)?
+            };
+            #[cfg(not(unix))]
+            let mut out = std::fs::File::create(&tmp)?;
+            out.write_all(&bytes)?;
+            out.flush()?;
+            sync_file(&out)?;
+        }
+        // Platform-correct directory durability for the temp creation, then
+        // the atomic same-dir replace, then again for the rename.
+        sync_dir(canonical_root)?;
+        std::fs::rename(&tmp, &final_path)?;
+        Ok(())
+    })();
+    if let Err(e) = prep {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    // Platform-correct directory durability for the temp creation, then
-    // the atomic same-dir replace, then again for the rename.
-    sync_dir(canonical_root)?;
-    std::fs::rename(&tmp, &final_path)?;
     sync_dir(canonical_root)?;
     // Exact read-back: reconcile the post-rename state before reporting.
     let reread = parse_state_file(&final_path, wrapping_key)
@@ -849,30 +856,146 @@ fn write_marker_durably(canonical_root: &Path) -> RetentionResult<()> {
         "{MANAGED_MARKER}.{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
-    {
-        #[cfg(unix)]
-        let mut out = {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true).mode(0o600);
-            opts.open(&tmp)?
-        };
-        #[cfg(not(unix))]
-        let mut out = std::fs::File::create(&tmp)?;
-        out.write_all(STATE_FILE.as_bytes())?;
-        out.flush()?;
-        out.sync_all()?;
+    let prep = (|| -> RetentionResult<()> {
+        {
+            #[cfg(unix)]
+            let mut out = {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true).mode(0o600);
+                opts.open(&tmp)?
+            };
+            #[cfg(not(unix))]
+            let mut out = std::fs::File::create(&tmp)?;
+            out.write_all(STATE_FILE.as_bytes())?;
+            out.flush()?;
+            sync_file(&out)?;
+        }
+        std::fs::rename(&tmp, &marker)?;
+        Ok(())
+    })();
+    if let Err(e) = prep {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, &marker)?;
     sync_dir(canonical_root)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn is_sync_unsupported(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == libc::ENOTSUP
+                || code == libc::EOPNOTSUPP
+                || code == libc::EINVAL
+                || code == libc::ENOTTY
+    )
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+#[cfg(unix)]
+fn posix_fsync(f: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    loop {
+        // SAFETY: `f` owns a valid open file descriptor for the duration of this call.
+        let rc = unsafe { libc::fsync(f.as_raw_fd()) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+#[cfg(unix)]
+fn sync_file_with<F1, F2>(try_sync_all: F1, try_posix_fsync: F2) -> std::io::Result<()>
+where
+    F1: FnOnce() -> std::io::Result<()>,
+    F2: FnOnce() -> std::io::Result<()>,
+{
+    match try_sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if is_sync_unsupported(&err) => try_posix_fsync(),
+        Err(err) => Err(err),
+    }
+}
+
+/// Flush file data + metadata to durable storage. On Apple platforms,
+/// `File::sync_all` uses `fcntl(F_FULLFSYNC)`, which returns `ENOTSUP`
+/// (os error 45) on some non-APFS filesystems (e.g. SMB, exFAT, FAT32,
+/// WebDAV); fall back to POSIX `fsync(2)` rather than failing, while still
+/// propagating any `fsync` error.
+pub(crate) fn sync_file(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        sync_file_with(|| f.sync_all(), || posix_fsync(f))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        f.sync_all()
+    }
+}
+
+#[cfg(unix)]
+fn sync_dir_with<F1, F2>(try_sync_all: F1, try_posix_fsync: Option<F2>) -> std::io::Result<()>
+where
+    F1: FnOnce() -> std::io::Result<()>,
+    F2: FnOnce() -> std::io::Result<()>,
+{
+    match try_sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if is_sync_unsupported(&err) => {
+            if let Some(fallback) = try_posix_fsync {
+                match fallback() {
+                    Ok(()) => return Ok(()),
+                    Err(fsync_err) if is_sync_unsupported(&fsync_err) => {
+                        tracing::debug!(
+                            code = ?fsync_err.raw_os_error(),
+                            "directory fsync unsupported on backup store filesystem; \
+                             relying on file-level syncs"
+                        );
+                        return Ok(());
+                    }
+                    Err(fsync_err) => return Err(fsync_err),
+                }
+            }
+            tracing::debug!(
+                code = ?err.raw_os_error(),
+                "directory fsync unsupported on backup store filesystem; \
+                 relying on file-level syncs"
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn sync_dir(dir: &Path) -> RetentionResult<()> {
     #[cfg(unix)]
     {
         let f = std::fs::File::open(dir)?;
-        f.sync_all()?;
+        #[cfg(target_vendor = "apple")]
+        {
+            // On macOS, `File::sync_all` invokes `fcntl(F_FULLFSYNC)`,
+            // which returns `ENOTSUP` (os error 45) on directory fds over
+            // `smbfs` and some external/network mounts where POSIX
+            // `fsync(2)` succeeds (or where directory fsync is unsupported
+            // altogether, like exFAT/FAT32/WebDAV).
+            sync_dir_with(|| f.sync_all(), Some(|| posix_fsync(&f)))?;
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            sync_dir_with(|| f.sync_all(), None::<fn() -> std::io::Result<()>>)?;
+        }
     }
     #[cfg(not(unix))]
     {
@@ -2407,5 +2530,119 @@ mod tests {
             store.path().join(&r1.snapshot_id).is_dir(),
             "older snapshot r1 must NOT be deleted when blobs.idx integrity gate fails"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_falls_back_from_enotsup_to_posix_fsync_and_fails_closed_on_real_io_errors() {
+        let mut fallback_called = false;
+        sync_dir_with(
+            || Ok(()),
+            Some(|| {
+                fallback_called = true;
+                Ok(())
+            }),
+        )
+        .unwrap();
+        assert!(
+            !fallback_called,
+            "fallback must not run when sync_all succeeds"
+        );
+
+        // macOS smbfs shape: F_FULLFSYNC returns ENOTSUP (os error 45), POSIX fsync succeeds.
+        let mut fallback_called = false;
+        sync_dir_with(
+            || Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+            Some(|| {
+                fallback_called = true;
+                Ok(())
+            }),
+        )
+        .unwrap();
+        assert!(fallback_called, "ENOTSUP must invoke POSIX fsync fallback");
+
+        // Filesystems without directory fsync (e.g. exFAT/FAT32/WebDAV): both return unsupported/EINVAL.
+        sync_dir_with(
+            || Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+            Some(|| Err(std::io::Error::from_raw_os_error(libc::EINVAL))),
+        )
+        .unwrap();
+
+        // Non-Apple Unix where sync_all IS fsync and returns EINVAL/ENOTSUP.
+        sync_dir_with(
+            || Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+            None::<fn() -> std::io::Result<()>>,
+        )
+        .unwrap();
+
+        // Real I/O errors (EIO) must fail closed immediately without invoking fallback.
+        let mut fallback_called = false;
+        let err = sync_dir_with(
+            || Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            Some(|| {
+                fallback_called = true;
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(!fallback_called, "real EIO must not invoke fallback");
+
+        // Real I/O error from POSIX fsync fallback must also fail closed.
+        let err = sync_dir_with(
+            || Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+            Some(|| Err(std::io::Error::from_raw_os_error(libc::EIO))),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_file_falls_back_from_enotsup_to_posix_fsync_but_never_swallows_fsync_errors() {
+        let mut fallback_called = false;
+        sync_file_with(
+            || Ok(()),
+            || {
+                fallback_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!fallback_called);
+
+        let mut fallback_called = false;
+        sync_file_with(
+            || Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+            || {
+                fallback_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(fallback_called);
+
+        // Regular files must propagate errors if POSIX fsync also fails.
+        let err = sync_file_with(
+            || Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+            || Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTSUP));
+
+        let err = sync_file_with(
+            || Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+
+        // Real dir + file posix_fsync smoke check.
+        let dir = tempfile::tempdir().unwrap();
+        let df = std::fs::File::open(dir.path()).unwrap();
+        posix_fsync(&df).unwrap();
+        let fp = dir.path().join("probe");
+        let f = std::fs::File::create(&fp).unwrap();
+        posix_fsync(&f).unwrap();
     }
 }

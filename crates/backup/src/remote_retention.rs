@@ -1014,7 +1014,12 @@ fn remote_sync_dir(dir: &Path) -> Result<(), RemoteError> {
     #[cfg(unix)]
     {
         let f = std::fs::File::open(dir)?;
-        f.sync_all()?;
+        // On Apple platforms, `File::sync_all` calls `fcntl(F_FULLFSYNC)`,
+        // which returns `ENOTSUP` on directory fds over SMB/external mounts
+        // even when POSIX `fsync(2)` succeeds. `sync_file` falls back to
+        // `fsync(2)` on unsupported `F_FULLFSYNC` and still fails closed if
+        // `fsync(2)` itself fails.
+        crate::retention::sync_file(&f)?;
     }
     #[cfg(not(unix))]
     {

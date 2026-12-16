@@ -397,7 +397,7 @@ fn sweep_commit_temps(store_root: &Path) {
 fn write_synced_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = std::fs::File::create(path)?;
     f.write_all(bytes)?;
-    f.sync_all()
+    crate::retention::sync_file(&f)
 }
 
 pub(crate) fn decrypt_manifest(
@@ -446,7 +446,7 @@ fn copy_blob_hashchecked(source: &Path, dest: &Path) -> BackupResult<()> {
         writer.write_all(&buf[..n])?;
     }
     writer.flush()?;
-    writer.get_ref().sync_all()?;
+    crate::retention::sync_file(writer.get_ref())?;
     let hash = hex::encode(hasher.finalize());
     let claimed = dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if !hash.eq_ignore_ascii_case(claimed) {
