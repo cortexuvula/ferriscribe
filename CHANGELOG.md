@@ -9,6 +9,40 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.93.1] — 2026-12-16 — Backup SMB durability, recovery sheet printing & AI stream stall fixes
+
+Fixes three user-facing reliability bugs across backup anchor promotion on network
+drives, macOS in-app recovery sheet printing, and local LLM SOAP generation
+streams, alongside dependency and CI maintenance since v0.93.0.
+
+### Fixed
+- **Backup anchor promotion on SMB and external drives (`crates/backup` `retention.rs`, `store.rs`, `remote_retention.rs`):**
+  On macOS `smbfs` and other non-APFS volumes, `File::sync_all()` (`F_FULLFSYNC`)
+  returns `ENOTSUP` (os error 45) on directory descriptors, causing durable anchor
+  promotion to fail after a verified backup drill. `sync_dir` and `sync_file` now
+  fall back to POSIX `fsync(2)` when `F_FULLFSYNC` is unsupported (degrading
+  directory sync cleanly on filesystems that lack directory `fsync`, while still
+  failing closed on real I/O errors), and pre-rename temp files are cleaned up on
+  write failure.
+- **False 120s AI streaming stall timeouts during reasoning and prompt prefill (`crates/ai-providers` `wire.rs`, `methods.rs`, `think.rs`, `src-tauri` `generation/stream.rs`):**
+  - Deserialized `delta.reasoning` (Ollama `/v1/chat/completions` and newer
+    OpenAI-compatible servers) and `delta.thinking` alongside
+    `delta.reasoning_content` as length-only `ReasoningDelta` progress events.
+  - Emitted length-only `ReasoningDelta` events from `ThinkStripStream` while
+    stripping inlined `<think>…</think>` blocks so active reasoning resets the
+    idle timer and updates live token progress without leaking reasoning text.
+  - Separated `STREAM_FIRST_CHUNK_TIMEOUT` (600s for cold model load, queued
+    requests, and long transcript prefill) from the 120s mid-stream idle timeout.
+- **In-app recovery sheet printing (`BackupWizard.svelte`, `app.css`, `capabilities/default.json`):**
+  Granted `core:webview:allow-print` on the main window, awaited `window.print()`
+  promises to surface IPC errors, portaled the print sheet directly under
+  `document.body` so `@media print` hides `#app` cleanly without modal clipping,
+  and extended fallback cleanup while clearing on step change.
+
+### Maintenance
+- Upgraded `rusqlite` to 0.43 (`r2d2_sqlite` 0.38), `rcgen` to 0.14, and applied
+  Dependabot and CI fixes (`#198`, `#199`).
+
 ## [0.93.0] — 2026-12-13 — Guided in-app backup restore, plain-English backup UX & live progress
 
 Completes Backup UX & Usability Waves 1 and 2: turns disaster recovery into a
