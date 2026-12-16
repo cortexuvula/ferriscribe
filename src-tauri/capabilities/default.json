@@ -6,6 +6,7 @@
   "permissions": [
     "core:default",
     "core:window:allow-set-theme",
+    "core:webview:allow-print",
     "opener:default",
     "dialog:default",
     "clipboard-manager:allow-write-text",

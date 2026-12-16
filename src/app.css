@@ -408,6 +408,10 @@ pre code {
 
 /* ── Print ────────────────────────────────────────────────────────────────── */
 
+.recovery-print-sheet {
+  display: none;
+}
+
 @media print {
   :root,
   [data-theme='light'],
@@ -432,24 +436,19 @@ pre code {
     color: #000000 !important;
   }
 
-  body.printing-recovery-sheet * {
-    visibility: hidden !important;
-  }
-
-  body.printing-recovery-sheet .recovery-print-sheet,
-  body.printing-recovery-sheet .recovery-print-sheet * {
-    visibility: visible !important;
+  body.printing-recovery-sheet > :not(.recovery-print-sheet) {
+    display: none !important;
   }
 
   body.printing-recovery-sheet .recovery-print-sheet {
-    position: fixed !important;
-    inset: 0 !important;
     display: block !important;
+    position: static !important;
+    width: auto !important;
+    height: auto !important;
     margin: 0 !important;
     padding: 24px !important;
     background: #ffffff !important;
     color: #000000 !important;
-    z-index: 999999 !important;
     overflow: visible !important;
   }
 
@@ -457,8 +456,9 @@ pre code {
     white-space: pre-wrap !important;
     word-break: break-word !important;
     font-family: var(--font-mono) !important;
-    font-size: 11pt !important;
-    line-height: 1.45 !important;
+    font-size: 10pt !important;
+    line-height: 1.4 !important;
+    margin: 0 !important;
     color: #000000 !important;
     background: #ffffff !important;
     border: none !important;

@@ -1413,10 +1413,11 @@ describe('BackupWizard (backup pipeline hardening regressions)', () => {
       await fireEvent.click(screen.getByRole('button', { name: 'Generate recovery files' }));
       await waitFor(() => screen.getByTestId('print-recovery-sheet-btn'));
 
-      // 1. Direct print renders strictly escaped text in .recovery-print-sheet and clears on afterprint
+      // 1. Direct print renders strictly escaped text in .recovery-print-sheet (portaled to body) and clears on afterprint
       await fireEvent.click(screen.getByTestId('print-recovery-sheet-btn'));
       await waitFor(() => expect(printSpy).toHaveBeenCalledTimes(1));
       const printEl = screen.getByTestId('recovery-print-sheet');
+      expect(printEl.parentElement).toBe(document.body);
       expect(printEl.textContent).toContain('<script>alert(1)</script>');
       expect(printEl.querySelector('script')).toBeNull();
       expect(document.body.classList.contains('printing-recovery-sheet')).toBe(true);
@@ -1440,6 +1441,80 @@ describe('BackupWizard (backup pipeline hardening regressions)', () => {
         path: '/Users/doc/Desktop/ferriscribe-recovery-key.escrow',
       });
       expect(screen.getByTestId('escrow-removed-ok').textContent).toContain('iCloud Drive');
+    } finally {
+      printSpy.mockRestore();
+    }
+  });
+
+  it('surfaces async window.print() rejection (macOS Tauri IPC) and clears print sheet on step navigation', async () => {
+    // Tauri overrides `window.print` on macOS to return a Promise from `plugin:webview|print`.
+    const printSpy = vi
+      .spyOn(window, 'print')
+      .mockImplementationOnce(() => Promise.reject(new Error('webview.print not allowed')) as unknown as void)
+      .mockImplementationOnce(() => Promise.resolve() as unknown as void);
+    try {
+      mockOpen
+        .mockResolvedValueOnce('/Volumes/ClinicUSB')
+        .mockResolvedValueOnce('/Users/doc/Desktop');
+      mockInvoke.mockImplementation((cmd: string) => {
+        if (cmd === 'backup_status') return Promise.resolve(statusPayload({ wrappingKeyPresent: false }));
+        if (cmd === 'backup_test_destination') {
+          return Promise.resolve({
+            writable: true,
+            freeBytes: 50_000_000_000,
+            problem: null,
+            isInsideAppData: false,
+            isRemovableVolume: true,
+            estimatedBackupBytes: 100_000,
+          });
+        }
+        if (cmd === 'backup_check_same_volume') {
+          return Promise.resolve({ sameVolume: false, overlapsPath: false });
+        }
+        if (cmd === 'backup_escrow_init') {
+          return Promise.resolve({
+            sheetPath: '/Users/doc/Desktop/ferriscribe-recovery-sheet.txt',
+            usbPath: '/Users/doc/Desktop/ferriscribe-recovery-key.escrow',
+            recoveryDomain: 'a'.repeat(64),
+          });
+        }
+        if (cmd === 'backup_escrow_verify') return Promise.resolve('verified');
+        if (cmd === 'backup_escrow_print_content') {
+          return Promise.resolve('FerriScribe Backup Recovery Sheet\nKEY-BLOCK');
+        }
+        return Promise.resolve({});
+      });
+
+      render(BackupWizard);
+      await waitFor(() => screen.getByTestId('card-usb'));
+      await fireEvent.click(screen.getByTestId('card-usb'));
+      await waitFor(() => screen.getByTestId('folder-probe-ok'));
+      await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+
+      await fireEvent.click(screen.getByRole('button', { name: /Choose where to save/i }));
+      await waitFor(() => {
+        const genBtn = screen.getByRole('button', { name: 'Generate recovery files' }) as HTMLButtonElement;
+        expect(genBtn.disabled).toBe(false);
+      });
+      await fireEvent.click(screen.getByRole('button', { name: 'Generate recovery files' }));
+      await waitFor(() => screen.getByTestId('print-recovery-sheet-btn'));
+
+      // 1. Rejected async window.print() surfaces print-error and cleans up DOM/body class
+      await fireEvent.click(screen.getByTestId('print-recovery-sheet-btn'));
+      await waitFor(() => expect(screen.getByTestId('print-error').textContent).toContain('webview.print not allowed'));
+      expect(screen.queryByTestId('recovery-print-sheet')).toBeNull();
+      expect(document.body.classList.contains('printing-recovery-sheet')).toBe(false);
+      expect((screen.getByTestId('print-recovery-sheet-btn') as HTMLButtonElement).disabled).toBe(false);
+
+      // 2. Subsequent async print mounts on document.body and clears immediately when leaving the step
+      await fireEvent.click(screen.getByTestId('print-recovery-sheet-btn'));
+      await waitFor(() => expect(printSpy).toHaveBeenCalledTimes(2));
+      expect(screen.getByTestId('recovery-print-sheet').parentElement).toBe(document.body);
+      expect(document.body.classList.contains('printing-recovery-sheet')).toBe(true);
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+      await waitFor(() => expect(screen.queryByTestId('recovery-print-sheet')).toBeNull());
+      expect(document.body.classList.contains('printing-recovery-sheet')).toBe(false);
     } finally {
       printSpy.mockRestore();
     }

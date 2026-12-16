@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { settings } from '../../stores/settings.svelte';
@@ -103,13 +103,30 @@
   let recoveryDomain = $state<string | null>(null);
   let copiedDomain = $state(false);
 
-  // Direct in-app recovery sheet printing (monotonic seq + afterprint/5s/unmount cleanup)
+  // Direct in-app recovery sheet printing (monotonic seq + afterprint/60s/step-change/unmount cleanup)
+  const PRINT_FALLBACK_CLEANUP_MS = 60_000;
   let printSeq = 0;
   let printBusy = $state(false);
   let printSheetText = $state<string | null>(null);
   let printError = $state<string | null>(null);
   let printFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let afterPrintHandler: (() => void) | null = null;
+
+  /**
+   * Mount the recovery print sheet directly under `document.body` so `@media print`
+   * can hide `#app` completely and paginate the sheet in normal static flow without
+   * being clipped by Settings' `overflow: hidden` / `container-type: inline-size` modal.
+   */
+  function portalToBody(node: HTMLElement) {
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.appendChild(node);
+    }
+    return {
+      destroy() {
+        node.remove();
+      },
+    };
+  }
 
   // Post-confirmation local cleanup tracking BOTH .txt and .escrow artifacts
   let sheetRemoved = $state(false);
@@ -159,9 +176,13 @@
       }
       printFallbackTimer = setTimeout(() => {
         if (seq === printSeq) clearPrintSheet();
-      }, 5000);
+      }, PRINT_FALLBACK_CLEANUP_MS);
       if (typeof window !== 'undefined' && typeof window.print === 'function') {
-        window.print();
+        // On macOS, Tauri overrides `window.print()` with an async IPC invoke
+        // (`plugin:webview|print`), so await any returned Promise to surface errors.
+        await Promise.resolve(window.print() as unknown);
+      } else {
+        throw new Error('Printing is not available in this window.');
       }
     } catch (e) {
       if (seq === printSeq) {
@@ -352,6 +373,17 @@
         // Status fetch failing must not block the wizard.
       }
     })();
+  });
+
+  $effect(() => {
+    if (step !== 'escrow') {
+      untrack(() => {
+        if (printSheetText !== null || printBusy) {
+          printSeq++;
+          clearPrintSheet();
+        }
+      });
+    }
   });
 
   const stepIndex = $derived(STEPS.findIndex((s) => s.id === step));
@@ -1225,7 +1257,7 @@
       {/if}
 
       {#if printSheetText !== null}
-        <div class="recovery-print-sheet" data-testid="recovery-print-sheet">
+        <div class="recovery-print-sheet" data-testid="recovery-print-sheet" use:portalToBody>
           <pre>{printSheetText}</pre>
         </div>
       {/if}

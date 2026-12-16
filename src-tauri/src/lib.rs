@@ -987,6 +987,28 @@ mod stage19_builder_tests {
         };
         assert!(message.contains("updater") && message.contains("invalid type: null"));
     }
+
+    #[test]
+    fn default_capability_allows_webview_print_for_main_window() {
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let windows = cap["windows"]
+            .as_array()
+            .expect("capabilities/default.json must list windows");
+        assert!(
+            windows.iter().any(|w| w.as_str() == Some("main")),
+            "default capability must apply to the main window"
+        );
+        let permissions = cap["permissions"]
+            .as_array()
+            .expect("capabilities/default.json must list permissions");
+        assert!(
+            permissions
+                .iter()
+                .any(|p| p.as_str() == Some("core:webview:allow-print")),
+            "default capability must grant core:webview:allow-print so macOS window.print() (plugin:webview|print) works"
+        );
+    }
 }
 
 /// Build the app [`tauri::Context`]. The `generate_context!` macro may be

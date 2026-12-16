@@ -11,7 +11,7 @@
       "capabilities": [{
         "identifier": "stage19-synthetic",
         "windows": ["main", "screen-region-overlay"],
-        "permissions": ["core:default", "opener:default", "dialog:default", "clipboard-manager:allow-write-text", "process:default"]
+        "permissions": ["core:default", "core:webview:allow-print", "opener:default", "dialog:default", "clipboard-manager:allow-write-text", "process:default"]
       }]
     }
   },
