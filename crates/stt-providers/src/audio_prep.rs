@@ -188,6 +188,17 @@ pub fn trim_trailing_silence(samples: &[f32], threshold: f32) -> Vec<f32> {
         pos -= WINDOW;
     }
 
+    // Inspect any leading partial window (< WINDOW samples) that the full-window
+    // backward scan did not reach, so short utterances followed by >= 1 s of
+    // trailing silence are not mistaken for an all-silent recording.
+    if last_audible_end.is_none() && pos > 0 {
+        let window = &samples[..pos];
+        let rms = (window.iter().map(|s| s * s).sum::<f32>() / pos as f32).sqrt();
+        if rms >= threshold {
+            last_audible_end = Some(pos);
+        }
+    }
+
     match last_audible_end {
         None => {
             // Entire audio is silent. Return a minimal stub.
@@ -525,6 +536,30 @@ mod tests {
             trimmed.len() <= 8_000,
             "near-silence should still trim to the stub, got {}",
             trimmed.len()
+        );
+    }
+
+    #[test]
+    fn trim_preserves_speech_in_leading_partial_window() {
+        // 1.94 s clip (31,000 samples at 16 kHz): 0.5 s lead-in silence,
+        // speech at 8,000..15,000, and 1.0 s trailing silence at 15,000..31,000.
+        // The backward 1 s scan checks only 15,000..31,000 (silent) and leaves
+        // the leading 15,000-sample partial window — which must be inspected so
+        // the spoken utterance is NOT truncated away to samples[..8_000].
+        let mut samples = vec![0.0_f32; 31_000];
+        samples[8_000..15_000].fill(0.5);
+
+        let trimmed = trim_trailing_silence(&samples, SILENCE_RMS);
+        assert!(
+            trimmed.len() >= 15_000,
+            "speech in leading partial window must survive trimming, got {} samples",
+            trimmed.len()
+        );
+        // Leading partial window ends at 15,000 + 8,000 tail pad = 23,000.
+        assert_eq!(trimmed.len(), 23_000);
+        assert!(
+            trimmed[8_000..15_000].iter().all(|&s| s == 0.5),
+            "speech samples must remain intact"
         );
     }
 }

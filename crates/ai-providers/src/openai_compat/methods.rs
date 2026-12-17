@@ -99,22 +99,19 @@ impl OpenAiCompatibleClient {
                 .map_err(|e| self.classify_send_error(e))?;
 
         let status = response.status();
-        // Read full body — used for both the error message (truncated) and
-        // JSON parsing on success. The shared read_error_body helper isn't
-        // appropriate here because it always truncates, which would corrupt
-        // a successful response body before serde sees it.
-        let raw_body = match response.text().await {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(error = %e, "failed to read response body");
-                String::new()
-            }
-        };
-
         if !status.is_success() {
-            let preview: String = raw_body.chars().take(200).collect();
-            return Err(AppError::ai_provider(format!("HTTP {status}: {preview}")));
+            let text = medical_core::http_error_body::read_error_body(response, 200).await;
+            return Err(AppError::ai_provider(format!("HTTP {status}: {text}")));
         }
+
+        // Read the full body on 2xx. Propagate body-read errors (e.g., total
+        // timeout expiring while a reasoning model streams a slow response, or
+        // a mid-body TCP reset) through `classify_send_error` instead of
+        // swallowing them into an empty string that surfaces as a JSON EOF error.
+        let raw_body = response.text().await.map_err(|e| {
+            warn!(error = %e, "failed to read response body");
+            self.classify_send_error(e)
+        })?;
 
         let resp: ChatResponse = serde_json::from_str(&raw_body).map_err(|e| {
             warn!(
@@ -658,5 +655,47 @@ mod tests {
                 "tiny",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn complete_propagates_body_read_timeout_instead_of_json_parse_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            // Send 200 headers promising a 100-byte body, then stall so the
+            // client's total timeout fires inside `response.text().await`.
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"id\":\"partial")
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(150))
+            .build()
+            .unwrap();
+        let client = OpenAiCompatibleClient::new(http, format!("http://{addr}/v1"), fast_policy(0));
+
+        let err = client
+            .complete(&make_retry_request())
+            .await
+            .expect_err("mid-body timeout must fail");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("timed out"),
+            "expected actionable timeout error, got: {msg}"
+        );
+        assert!(
+            !msg.contains("JSON parse error"),
+            "body-read timeout must not be masked as JSON parse error: {msg}"
+        );
+        server.abort();
     }
 }

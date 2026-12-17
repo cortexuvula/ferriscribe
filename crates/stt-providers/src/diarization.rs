@@ -289,6 +289,10 @@ impl SpeakerDiarizer {
             .filter(|seg| seg.end - seg.start >= MIN_TURN_S)
             .collect();
 
+        if segments.is_empty() {
+            return Ok(Vec::new());
+        }
+
         // Stage 2: Extract speaker embeddings for each segment
         let embeddings = self.extract_embeddings(&segments)?;
         info!(embeddings = embeddings.len(), "Embedding stage complete");
@@ -372,14 +376,6 @@ impl SpeakerDiarizer {
 
         // Raw turn candidates: (start_sample, end_sample_exclusive), in sample units.
         let mut raw_turns: Vec<(usize, usize)> = Vec::new();
-        // Open-turn state, all in sample units.
-        let mut cur_slot: Option<usize> = None;
-        let mut cur_start: usize = 0;
-        let mut cur_end: usize = 0;
-        // Pending handoff: dominant slot != current, awaiting SLOT_CHANGE_FRAMES
-        // consecutive frames to be confirmed.
-        let mut pending_slot: Option<usize> = None;
-        let mut pending_run: usize = 0;
 
         // Pad to align to full windows
         let mut padded = Vec::from(samples_i16);
@@ -392,9 +388,6 @@ impl SpeakerDiarizer {
         for chunk_start in (0..padded.len()).step_by(window_size) {
             let chunk_end = (chunk_start + window_size).min(padded.len());
             let window = &padded[chunk_start..chunk_end];
-
-            // Reset frame position to this window's starting sample.
-            let mut offset = chunk_start + FRAME_START;
 
             // Convert i16 window to f32 for the model
             let window_f32: Vec<f32> = window.iter().map(|&s| s as f32).collect();
@@ -428,7 +421,7 @@ impl SpeakerDiarizer {
                 frames.dim(),
                 IxDyn(&[SEGMENTATION_FRAMES, SEGMENTATION_CHANNELS])
             );
-            for frame in frames.axis_iter(ndarray::Axis(0)) {
+            let slots = frames.axis_iter(ndarray::Axis(0)).map(|frame| {
                 // Dominant channel = argmax over the 7 channels. Channel 0 is
                 // non-speech; 1..=6 are local speaker slots.
                 let max_index = frame
@@ -437,72 +430,15 @@ impl SpeakerDiarizer {
                     .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(Ordering::Equal))
                     .map(|(idx, _)| idx)
                     .unwrap_or(0);
-
-                let slot = if max_index == 0 {
-                    None
-                } else {
-                    Some(max_index)
-                };
-
-                match (cur_slot, slot) {
-                    (None, None) => {}
-                    (None, Some(s)) => {
-                        // Speech onset (or slot after non-speech dip)
-                        cur_slot = Some(s);
-                        cur_start = offset;
-                        cur_end = offset;
-                        pending_slot = None;
-                        pending_run = 0;
-                    }
-                    (Some(_), None) => {
-                        // Non-speech dip inside an open turn. Do NOT clear a
-                        // pending handoff: the frames around a speaker change
-                        // often flicker through non-speech (breath, plosive),
-                        // and clearing would swallow the handoff. The dip only
-                        // pauses cur_end; the turn is closed when a confirmed
-                        // new slot follows (see below) or at flush.
-                    }
-                    (Some(_), Some(s)) if Some(s) == cur_slot => {
-                        // Same slot: confirmed speech, clear any pending handoff.
-                        pending_slot = None;
-                        pending_run = 0;
-                        cur_end = offset;
-                    }
-                    (Some(_), Some(s)) => {
-                        // Different slot: candidate handoff. Non-speech frames
-                        // in between do not break the run (they neither confirm
-                        // nor refute the new speaker), matching the calibrated
-                        // prototype.
-                        if pending_slot == Some(s) {
-                            pending_run += 1;
-                        } else {
-                            pending_slot = Some(s);
-                            pending_run = 1;
-                        }
-                        if pending_run >= SLOT_CHANGE_FRAMES {
-                            // Confirmed speaker change with NO intervening silence.
-                            // Cut the turn at the first frame of the new slot.
-                            let boundary =
-                                offset.saturating_sub((SLOT_CHANGE_FRAMES - 1) * FRAME_SIZE);
-                            raw_turns.push((cur_start, boundary.max(cur_start)));
-                            cur_slot = Some(s);
-                            cur_start = boundary.max(cur_start);
-                            cur_end = offset;
-                            pending_slot = None;
-                            pending_run = 0;
-                        } else {
-                            cur_end = offset;
-                        }
-                    }
-                }
-
-                offset += FRAME_SIZE;
-            }
-        }
-
-        // Flush the open turn.
-        if cur_slot.is_some() {
-            raw_turns.push((cur_start, (cur_end + FRAME_SIZE).min(samples_i16.len())));
+                (max_index != 0).then_some(max_index)
+            });
+            decode_window_turns(
+                slots,
+                chunk_start,
+                chunk_end,
+                samples_i16.len(),
+                &mut raw_turns,
+            );
         }
 
         // Convert raw turn candidates into clamped SpeechSegments.
@@ -588,6 +524,93 @@ impl SpeakerDiarizer {
         }
 
         Ok(embeddings)
+    }
+}
+
+/// Decode dominant per-frame speaker slots for ONE 10 s pyannote window into
+/// raw turn candidates `(start_sample, end_sample_exclusive)`.
+///
+/// Pyannote `segmentation-3.0` permutes local speaker slots `1..=6`
+/// independently per window, so open-turn and pending-handoff state are
+/// strictly scoped to a single window and flushed at the window boundary.
+/// Same-speaker turns across windows are stitched by Stage 2/3 embeddings and
+/// clustering.
+fn decode_window_turns(
+    slots: impl IntoIterator<Item = Option<usize>>,
+    chunk_start: usize,
+    chunk_end: usize,
+    total_samples: usize,
+    raw_turns: &mut Vec<(usize, usize)>,
+) {
+    let mut offset = chunk_start + FRAME_START;
+    let mut cur_slot: Option<usize> = None;
+    let mut cur_start: usize = 0;
+    let mut cur_end: usize = 0;
+    let mut pending_slot: Option<usize> = None;
+    let mut pending_run: usize = 0;
+
+    for slot in slots {
+        match (cur_slot, slot) {
+            (None, None) => {}
+            (None, Some(s)) => {
+                // Speech onset (or slot after non-speech dip)
+                cur_slot = Some(s);
+                cur_start = offset;
+                cur_end = offset;
+                pending_slot = None;
+                pending_run = 0;
+            }
+            (Some(_), None) => {
+                // Non-speech dip inside an open turn. Do NOT clear a
+                // pending handoff: the frames around a speaker change
+                // often flicker through non-speech (breath, plosive),
+                // and clearing would swallow the handoff. The dip only
+                // pauses cur_end; the turn is closed when a confirmed
+                // new slot follows (see below) or at window flush.
+            }
+            (Some(_), Some(s)) if Some(s) == cur_slot => {
+                // Same slot: confirmed speech, clear any pending handoff.
+                pending_slot = None;
+                pending_run = 0;
+                cur_end = offset;
+            }
+            (Some(_), Some(s)) => {
+                // Different slot: candidate handoff. Non-speech frames
+                // in between do not break the run (they neither confirm
+                // nor refute the new speaker), matching the calibrated
+                // prototype.
+                if pending_slot == Some(s) {
+                    pending_run += 1;
+                } else {
+                    pending_slot = Some(s);
+                    pending_run = 1;
+                }
+                if pending_run >= SLOT_CHANGE_FRAMES {
+                    // Confirmed speaker change with NO intervening silence.
+                    // Cut the turn at the first frame of the new slot.
+                    let boundary = offset.saturating_sub((SLOT_CHANGE_FRAMES - 1) * FRAME_SIZE);
+                    raw_turns.push((cur_start, boundary.max(cur_start)));
+                    cur_slot = Some(s);
+                    cur_start = boundary.max(cur_start);
+                    cur_end = offset;
+                    pending_slot = None;
+                    pending_run = 0;
+                } else {
+                    cur_end = offset;
+                }
+            }
+        }
+
+        offset += FRAME_SIZE;
+    }
+
+    // Flush the open turn at this window's boundary so local slot IDs never
+    // carry over into the next 10 s chunk.
+    if cur_slot.is_some() {
+        raw_turns.push((
+            cur_start,
+            (cur_end + FRAME_SIZE).min(chunk_end).min(total_samples),
+        ));
     }
 }
 
@@ -725,6 +748,9 @@ fn cluster_speakers(
 
 /// Deterministic enumeration of cluster pairs, ordered (min_id, max_id).
 fn sorted_cluster_pairs(clusters: &HashMap<usize, (Array1<f32>, usize)>) -> Vec<(usize, usize)> {
+    if clusters.len() < 2 {
+        return Vec::new();
+    }
     let mut ids: Vec<usize> = clusters.keys().copied().collect();
     ids.sort_unstable();
     let mut pairs = Vec::with_capacity(ids.len() * (ids.len() - 1) / 2);
@@ -1698,6 +1724,88 @@ mod tests {
         assert_eq!(
             ids_one[0], ids_one[1],
             "max_speakers=1 should collapse to one speaker"
+        );
+    }
+
+    #[test]
+    fn sorted_cluster_pairs_and_cluster_speakers_handle_empty_and_singleton() {
+        let empty: HashMap<usize, (Array1<f32>, usize)> = HashMap::new();
+        assert!(sorted_cluster_pairs(&empty).is_empty());
+
+        let mut single = HashMap::new();
+        single.insert(0, (Array1::from_vec(vec![1.0, 0.0]), 1));
+        assert!(sorted_cluster_pairs(&single).is_empty());
+
+        // Empty embeddings (e.g. when every speech segment is shorter than
+        // MIN_TURN_S) must return empty assignments without underflow/panic.
+        assert!(cluster_speakers(&[], ASSIGN_THRESHOLD, None).is_empty());
+        assert!(cluster_speakers(&[], ASSIGN_THRESHOLD, Some(2)).is_empty());
+    }
+
+    #[test]
+    fn decode_window_turns_flushes_at_window_boundary_and_does_not_carry_local_slots() {
+        let window_size = 160_000usize; // 10 s at 16 kHz
+        let total_samples = 320_000usize; // 20 s
+        let mut raw_turns = Vec::new();
+
+        // Window 0: Speaker A speaks on local slot 1 for frames 0..50, then silence.
+        let mut win0 = vec![None; SEGMENTATION_FRAMES];
+        for slot in &mut win0[0..50] {
+            *slot = Some(1);
+        }
+        decode_window_turns(win0, 0, window_size, total_samples, &mut raw_turns);
+
+        // Window 1: Speaker B (different voice!) happens to land on local slot 1
+        // for frames 100..200. Previously, open-turn state persisted across windows
+        // and merged Speaker A + silence + Speaker B into one giant mixed segment.
+        let mut win1 = vec![None; SEGMENTATION_FRAMES];
+        for slot in &mut win1[100..200] {
+            *slot = Some(1);
+        }
+        decode_window_turns(
+            win1,
+            window_size,
+            window_size * 2,
+            total_samples,
+            &mut raw_turns,
+        );
+
+        assert_eq!(
+            raw_turns.len(),
+            2,
+            "each 10 s window must flush its own turn independently"
+        );
+        assert_eq!(raw_turns[0], (FRAME_START, FRAME_START + 50 * FRAME_SIZE));
+        assert_eq!(
+            raw_turns[1],
+            (
+                window_size + FRAME_START + 100 * FRAME_SIZE,
+                window_size + FRAME_START + 200 * FRAME_SIZE
+            )
+        );
+        assert!(
+            raw_turns[0].1 <= window_size && raw_turns[1].0 >= window_size,
+            "turns must never fuse across a 10 s pyannote window boundary"
+        );
+    }
+
+    #[test]
+    fn decode_window_turns_detects_in_window_slot_handoff() {
+        let window_size = 160_000usize;
+        let mut raw_turns = Vec::new();
+        let mut win = vec![None; 20];
+        for slot in &mut win[0..10] {
+            *slot = Some(1);
+        }
+        for slot in &mut win[10..20] {
+            *slot = Some(2);
+        }
+        decode_window_turns(win, 0, window_size, window_size, &mut raw_turns);
+        assert_eq!(raw_turns.len(), 2);
+        assert_eq!(raw_turns[0], (FRAME_START, FRAME_START + 10 * FRAME_SIZE));
+        assert_eq!(
+            raw_turns[1],
+            (FRAME_START + 10 * FRAME_SIZE, FRAME_START + 20 * FRAME_SIZE)
         );
     }
     // ════════════════════════════════════════════════════════════════════

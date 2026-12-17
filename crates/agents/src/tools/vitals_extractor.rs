@@ -17,26 +17,25 @@ use std::sync::LazyLock;
 
 /// Regex for labelled blood pressure: "BP 120/80", "blood pressure: 120/80 mmHg".
 static BP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:bp|blood\s*pressure)[:\s]*(\d{2,3})\s*/\s*(\d{2,3})\s*(?:mmhg)?").unwrap()
+    Regex::new(r"(?i)\b(?:bp|blood\s*pressure)[:\s]+(\d{2,3})\s*/\s*(\d{2,3})\s*(?:mmhg)?").unwrap()
 });
 /// Regex for plain "120/80" patterns that may be blood pressure (fallback).
 static BP_PLAIN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(\d{2,3})/(\d{2,3})\b").unwrap());
 /// Regex for heart rate: "HR 72 bpm", "heart rate: 72", "pulse 72".
-static HR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:hr|heart\s*rate|pulse)[:\s]*(\d{2,3})\s*(?:bpm)?").unwrap()
-});
+static HR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:hr|heart\s*rate|pulse)[:\s]+(\d+)\s*(?:bpm)?").unwrap());
 /// Regex for temperature: "Temp 98.6°F", "T 37.2C", "temperature: 98.6".
 static TEMP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:temp(?:erature)?|t)[:\s]*(\d{2,3}(?:\.\d)?)\s*(?:°?\s*([fcFC]))?").unwrap()
+    Regex::new(r"(?i)\b(?:temp(?:erature)?|t)[:\s]+(\d+(?:\.\d+)?)\s*(?:°?\s*([fcFC])\b)?").unwrap()
 });
 /// Regex for respiratory rate: "RR 16", "respiratory rate: 18 breaths/min".
 static RR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:rr|resp(?:iratory)?\s*rate?)[:\s]*(\d{1,2})\s*(?:breaths?/min)?").unwrap()
+    Regex::new(r"(?i)\b(?:rr|resp(?:iratory)?\s*rate?)[:\s]+(\d+)\s*(?:breaths?/min)?").unwrap()
 });
 /// Regex for SpO2 / oxygen saturation: "SpO2 98%", "O2 sat 97%", "sats 99".
 static SPO2_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:spo2|o2\s*sat(?:uration)?|sats?)[:\s]*(\d{2,3})\s*%?").unwrap()
+    Regex::new(r"(?i)\b(?:spo2|o2\s*sat(?:uration)?|sats?)[:\s]+(\d+)\s*%?").unwrap()
 });
 
 /// Tool for extracting vital signs from clinical text using regex patterns.
@@ -76,8 +75,8 @@ impl Tool for VitalsExtractorTool {
 
         // Blood pressure: e.g. "BP 120/80", "blood pressure: 120/80 mmHg", "120/80"
         // Also match plain "120/80" patterns that look like BP
-
-        if let Some(caps) = BP_RE.captures(text) {
+        let mut found_bp = false;
+        for caps in BP_RE.captures_iter(text) {
             let systolic: u32 = caps[1].parse().unwrap_or(0);
             let diastolic: u32 = caps[2].parse().unwrap_or(0);
             if (60..=250).contains(&systolic) && (30..=150).contains(&diastolic) {
@@ -89,24 +88,30 @@ impl Tool for VitalsExtractorTool {
                         "unit": "mmHg"
                     }),
                 );
+                found_bp = true;
+                break;
             }
-        } else if let Some(caps) = BP_PLAIN_RE.captures(text) {
-            let systolic: u32 = caps[1].parse().unwrap_or(0);
-            let diastolic: u32 = caps[2].parse().unwrap_or(0);
-            if (60..=250).contains(&systolic) && (30..=150).contains(&diastolic) {
-                vitals.insert(
-                    "blood_pressure".into(),
-                    json!({
-                        "systolic": systolic,
-                        "diastolic": diastolic,
-                        "unit": "mmHg"
-                    }),
-                );
+        }
+        if !found_bp {
+            for caps in BP_PLAIN_RE.captures_iter(text) {
+                let systolic: u32 = caps[1].parse().unwrap_or(0);
+                let diastolic: u32 = caps[2].parse().unwrap_or(0);
+                if (60..=250).contains(&systolic) && (30..=150).contains(&diastolic) {
+                    vitals.insert(
+                        "blood_pressure".into(),
+                        json!({
+                            "systolic": systolic,
+                            "diastolic": diastolic,
+                            "unit": "mmHg"
+                        }),
+                    );
+                    break;
+                }
             }
         }
 
         // Heart rate: e.g. "HR 72 bpm", "heart rate: 72", "pulse 72"
-        if let Some(caps) = HR_RE.captures(text) {
+        for caps in HR_RE.captures_iter(text) {
             let hr: u32 = caps[1].parse().unwrap_or(0);
             if (20..=300).contains(&hr) {
                 vitals.insert(
@@ -116,23 +121,26 @@ impl Tool for VitalsExtractorTool {
                         "unit": "bpm"
                     }),
                 );
+                break;
             }
         }
 
         // Temperature: e.g. "Temp 98.6°F", "T 37.2C", "temperature: 98.6"
-        if let Some(caps) = TEMP_RE.captures(text)
-            && let Ok(temp_val) = caps[1].parse::<f32>()
-        {
+        for caps in TEMP_RE.captures_iter(text) {
+            let Ok(temp_val) = caps[1].parse::<f32>() else {
+                continue;
+            };
             let unit = caps.get(2).map_or("", |m| m.as_str()).to_uppercase();
-            // Validate reasonable temperature range
-            let is_fahrenheit = unit == "F" || ((95.0..=107.0).contains(&temp_val) && unit != "C");
-            if is_fahrenheit || unit == "C" || (35.0..=42.0).contains(&temp_val) {
-                let unit_str = if unit == "C" || ((35.0..=42.0).contains(&temp_val) && unit != "F")
-                {
-                    "C"
-                } else {
-                    "F"
-                };
+            // Enforce physiological bounds even when F or C is explicit so
+            // non-temperature numbers (e.g. "72F" age/sex) are never extracted.
+            let validated_unit = match unit.as_str() {
+                "F" if (90.0..=110.0).contains(&temp_val) => Some("F"),
+                "C" if (32.0..=44.0).contains(&temp_val) => Some("C"),
+                "" if (35.0..=42.0).contains(&temp_val) => Some("C"),
+                "" if (95.0..=107.0).contains(&temp_val) => Some("F"),
+                _ => None,
+            };
+            if let Some(unit_str) = validated_unit {
                 vitals.insert(
                     "temperature".into(),
                     json!({
@@ -140,11 +148,12 @@ impl Tool for VitalsExtractorTool {
                         "unit": unit_str
                     }),
                 );
+                break;
             }
         }
 
         // Respiratory rate: e.g. "RR 16", "respiratory rate: 18 breaths/min"
-        if let Some(caps) = RR_RE.captures(text) {
+        for caps in RR_RE.captures_iter(text) {
             let rr: u32 = caps[1].parse().unwrap_or(0);
             if (4..=60).contains(&rr) {
                 vitals.insert(
@@ -154,11 +163,12 @@ impl Tool for VitalsExtractorTool {
                         "unit": "breaths/min"
                     }),
                 );
+                break;
             }
         }
 
         // SpO2 / Oxygen saturation: e.g. "SpO2 98%", "O2 sat 97%", "sats 99"
-        if let Some(caps) = SPO2_RE.captures(text) {
+        for caps in SPO2_RE.captures_iter(text) {
             let spo2: u32 = caps[1].parse().unwrap_or(0);
             if (50..=100).contains(&spo2) {
                 vitals.insert(
@@ -168,6 +178,7 @@ impl Tool for VitalsExtractorTool {
                         "unit": "%"
                     }),
                 );
+                break;
             }
         }
 
@@ -217,7 +228,44 @@ mod tests {
         let result = tool.execute(json!({"text": text})).await.unwrap();
         assert!(!result.is_error);
         let parsed: serde_json::Value = serde_json::from_str(&result.content).unwrap();
-        assert!(parsed["vitals"]["heart_rate"]["value"] == 72);
+        assert_eq!(parsed["vitals"]["heart_rate"]["value"], 72);
+        assert_eq!(parsed["vitals"]["temperature"]["unit"], "F");
+        let temp = parsed["vitals"]["temperature"]["value"].as_f64().unwrap();
+        assert!((temp - 98.6).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn does_not_fabricate_vitals_from_ordinary_clinical_prose() {
+        let tool = VitalsExtractorTool;
+        for text in [
+            "Patient 37 years old presents for routine follow-up.",
+            "Patient 72F with history of migraine.",
+            "Current weight 105 lbs, stable at 98% adherence.",
+            "T 72F is out of physiological range, as is T 300C or Temp 50F.",
+            "24hr 72 sample collection; err 16 noted; T100 lesion.",
+        ] {
+            let result = tool.execute(json!({"text": text})).await.unwrap();
+            assert!(!result.is_error);
+            let parsed: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+            assert_eq!(
+                parsed["vitals_extracted"].as_u64().unwrap(),
+                0,
+                "unexpected vitals extracted from {text:?}: {parsed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn extracts_explicit_celsius_and_skips_out_of_range_matches() {
+        let tool = VitalsExtractorTool;
+        let text = "T 10 mg daily. Vitals: T: 37.2°C, RR 18";
+        let result = tool.execute(json!({"text": text})).await.unwrap();
+        assert!(!result.is_error);
+        let parsed: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(parsed["vitals"]["temperature"]["unit"], "C");
+        let temp = parsed["vitals"]["temperature"]["value"].as_f64().unwrap();
+        assert!((temp - 37.2).abs() < 0.01);
+        assert_eq!(parsed["vitals"]["respiratory_rate"]["value"], 18);
     }
 
     #[test]

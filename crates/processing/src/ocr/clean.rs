@@ -19,50 +19,19 @@
 
 /// Clean a vision model's OCR output before it is used.
 ///
-/// When the output contains any fenced block, prefer the text OUTSIDE the
-/// fences (the plain extraction); when everything is fenced, take the inside
-/// of the first block. Fence-free output passes through to the echo stages.
-///
-/// Trade-off: a screenshot OF markdown source (where fences are content)
-/// loses its fenced sections. For a quick-capture tool, clean text is the
-/// better default.
+/// When the output contains fenced blocks, each block is tracked individually:
+/// empty fenced blocks (such as trailing bare-fence tails) and fenced blocks
+/// that echo the text outside the fences are dropped. Non-echo fenced blocks
+/// (e.g. a VLM preamble or heading above a fenced lab table, or multiple
+/// distinct fenced sections) have only their fence delimiter lines stripped so
+/// clinical content is never silently discarded, and the result then runs
+/// through the exact and word-stream echo-collapse stages.
 pub fn clean_ocr_text(raw: &str) -> String {
     let trimmed = raw.trim();
     let unfenced = if !trimmed.contains("```") {
         trimmed.to_string()
     } else {
-        let mut outside: Vec<&str> = Vec::new();
-        let mut inside_first: Option<Vec<&str>> = None;
-        let mut in_fence = false;
-        for line in trimmed.lines() {
-            if line.trim_start().starts_with("```") {
-                if !in_fence && inside_first.is_none() {
-                    inside_first = Some(Vec::new());
-                }
-                in_fence = !in_fence;
-                continue;
-            }
-            if in_fence {
-                if let Some(lines) = inside_first.as_mut() {
-                    lines.push(line);
-                }
-            } else {
-                outside.push(line);
-            }
-        }
-        let outside_text = outside.join("\n").trim().to_string();
-        if !outside_text.is_empty() {
-            outside_text
-        } else if let Some(lines) = inside_first {
-            let inside = lines.join("\n").trim().to_string();
-            if !inside.is_empty() {
-                inside
-            } else {
-                trimmed.to_string()
-            }
-        } else {
-            trimmed.to_string()
-        }
+        unwrap_fenced_segments(trimmed)
     };
     // The echo isn't always fenced — glm-ocr sometimes repeats the whole
     // selection as plain text (identical lines appended verbatim).
@@ -71,6 +40,147 @@ pub fn clean_ocr_text(raw: &str) -> String {
     // wrapping or a word of OCR noise (observed 2026-09-08): a
     // word-stream comparison tolerates both.
     collapse_word_normalized_repeat(&deduped)
+}
+
+enum FenceSegment<'a> {
+    Outside(Vec<&'a str>),
+    Fenced(Vec<&'a str>),
+}
+
+impl<'a> FenceSegment<'a> {
+    fn lines(&self) -> &[&'a str] {
+        match self {
+            Self::Outside(lines) | Self::Fenced(lines) => lines,
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        self.lines().iter().all(|l| l.trim().is_empty())
+    }
+}
+
+fn unwrap_fenced_segments(trimmed: &str) -> String {
+    let mut segments: Vec<FenceSegment<'_>> = Vec::new();
+    let mut in_fence = false;
+    for line in trimmed.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            if in_fence {
+                segments.push(FenceSegment::Fenced(Vec::new()));
+            }
+            continue;
+        }
+        if in_fence {
+            if let Some(FenceSegment::Fenced(lines)) = segments.last_mut() {
+                lines.push(line);
+            }
+        } else if let Some(FenceSegment::Outside(lines)) = segments.last_mut() {
+            lines.push(line);
+        } else {
+            segments.push(FenceSegment::Outside(vec![line]));
+        }
+    }
+
+    // Degenerate: fences everywhere, no substantive text anywhere.
+    if segments.iter().all(FenceSegment::is_blank) {
+        return trimmed.to_string();
+    }
+
+    let outside_text = segments
+        .iter()
+        .filter_map(|seg| match seg {
+            FenceSegment::Outside(lines) => Some(lines.join("\n")),
+            FenceSegment::Fenced(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+
+    let mut kept_lines: Vec<&str> = Vec::new();
+    for seg in &segments {
+        match seg {
+            FenceSegment::Outside(lines) => kept_lines.extend(lines.iter().copied()),
+            FenceSegment::Fenced(lines) => {
+                if seg.is_blank() {
+                    continue;
+                }
+                if !outside_text.is_empty() {
+                    let block_text = lines.join("\n");
+                    if is_fenced_echo_of(block_text.trim(), &outside_text) {
+                        continue;
+                    }
+                }
+                kept_lines.extend(lines.iter().copied());
+            }
+        }
+    }
+
+    let joined = kept_lines.join("\n").trim().to_string();
+    if joined.is_empty() {
+        trimmed.to_string()
+    } else {
+        joined
+    }
+}
+
+fn content_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !is_separator_line(l))
+        .collect()
+}
+
+/// Returns true when a fenced block's content duplicates or echoes `outside`.
+///
+/// Both sides are first normalized through the echo stages so a fenced single
+/// copy matches an already-doubled outside extraction (and vice versa). Short
+/// texts (<12 words) require an exact word-stream match; longer blocks allow
+/// the same ≤5% word-edit tolerance (and truncated tails ≥ half the outside
+/// length) used by [`collapse_word_normalized_repeat`].
+fn is_fenced_echo_of(block: &str, outside: &str) -> bool {
+    let outside_unit = collapse_word_normalized_repeat(&dedupe_exact_repeat(outside));
+    let block_unit = collapse_word_normalized_repeat(&dedupe_exact_repeat(block));
+
+    let outside_lines = content_lines(&outside_unit);
+    let block_lines = content_lines(&block_unit);
+    if outside_lines.is_empty() || block_lines.is_empty() {
+        return false;
+    }
+    if outside_lines == block_lines {
+        return true;
+    }
+
+    let outside_words: Vec<&str> = outside_lines
+        .iter()
+        .flat_map(|l| l.split_whitespace())
+        .collect();
+    let block_words: Vec<&str> = block_lines
+        .iter()
+        .flat_map(|l| l.split_whitespace())
+        .collect();
+    if outside_words == block_words {
+        return true;
+    }
+
+    const MIN_FUZZY_WORDS: usize = 12;
+    const MAX_FUZZY_WORDS: usize = 2000;
+    if outside_words.len() < MIN_FUZZY_WORDS
+        || outside_words.len() > MAX_FUZZY_WORDS
+        || block_words.len() > MAX_FUZZY_WORDS
+    {
+        return false;
+    }
+    let tol = (block_words.len() / 20).max(1);
+    if block_words.len() * 2 < outside_words.len() || block_words.len() > outside_words.len() + tol
+    {
+        return false;
+    }
+    let compare_len = block_words.len().min(outside_words.len());
+    let head = outside_words[..compare_len].join(" ");
+    let tail = block_words.join(" ");
+    let (dist, _) = crate::edit_distance::word_edit_distance(&head, &tail);
+    dist <= tol
 }
 
 fn is_separator_line(line: &str) -> bool {
@@ -645,5 +755,42 @@ mod tests {
             cleaned, copy1_text,
             "the large rewrapped echo must collapse to the first copy"
         );
+    }
+
+    #[test]
+    fn preserves_fenced_clinical_content_after_preamble_or_heading() {
+        // VLM preamble before a fenced lab report must NOT drop the report.
+        let with_preamble = "Here is the extracted text:\n```\nWBC 7.2\nHgb 13.4\n```";
+        assert_eq!(
+            clean_ocr_text(with_preamble),
+            "Here is the extracted text:\nWBC 7.2\nHgb 13.4"
+        );
+
+        // Heading above a fenced table + trailing bare fences.
+        let with_heading = "Lab Results\n```markdown\nWBC 7.2\nHgb 13.4\n```\n```\n```";
+        assert_eq!(
+            clean_ocr_text(with_heading),
+            "Lab Results\nWBC 7.2\nHgb 13.4"
+        );
+    }
+
+    #[test]
+    fn preserves_distinct_fenced_blocks_and_collapses_duplicate_fenced_blocks() {
+        // Two distinct fenced sections with no outside text must both survive.
+        let distinct = "```\nCBC\nWBC 7.2\n```\n```\nChemistry\nNa 140\n```";
+        assert_eq!(clean_ocr_text(distinct), "CBC\nWBC 7.2\nChemistry\nNa 140");
+
+        // Two identical fenced blocks must collapse to one copy.
+        let duplicated =
+            "```markdown\nHbA1c 7.2 %\nBP: 128/76\n```\n```markdown\nHbA1c 7.2 %\nBP: 128/76\n```";
+        assert_eq!(clean_ocr_text(duplicated), "HbA1c 7.2 %\nBP: 128/76");
+    }
+
+    #[test]
+    fn drops_rewrapped_fenced_echo_of_outside_text() {
+        let outside = "Phone Call Appointment Note: Victoria understands and accepts\nthe limitations and expectations of Virtual Care.";
+        let fenced_echo = "Phone Call Appointment Note: Victoria understands and accepts the\nlimitations and expectations of Virtual Care.";
+        let raw = format!("{outside}\n```markdown\n{fenced_echo}\n```\n```");
+        assert_eq!(clean_ocr_text(&raw), outside);
     }
 }

@@ -29,6 +29,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -129,34 +130,59 @@ impl Destination {
 /// is tagged with the destination it was resolved FOR: once a rewiring
 /// splits a provider from a view bound before it, neither may be handed the
 /// other's URL.
+///
+/// The mutex is never held across network probing — only for fast-path reads
+/// and post-probe writes — so `set_endpoint()` (`clear()`) and concurrent
+/// callers never block behind an unreachable-LAN TCP timeout, and an `epoch`
+/// counter prevents a slow pre-clear probe from overwriting a cleared slot.
 #[derive(Default)]
-struct UrlCache(Mutex<Option<(Destination, endpoint::ResolvedCache)>>);
+struct UrlCache {
+    slot: Mutex<Option<(Destination, endpoint::ResolvedCache)>>,
+    epoch: AtomicU64,
+}
 
 impl UrlCache {
-    /// [`endpoint::current_base_url`], with the entry kept per destination.
+    /// [`endpoint::current_base_url`], with the entry kept per destination
+    /// and no lock held across the network probe.
     async fn resolve(
         &self,
         endpoint: &Option<RemoteEndpoint>,
         fallback: &str,
     ) -> AppResult<String> {
-        let destination = endpoint.as_ref().map(Destination::of);
-        let mut slot = self.0.lock().await;
-        // Take the entry out: it is reused only if it is about THIS
-        // destination. The resolver keeps a fresh one and replaces an
-        // expired one.
-        let mut entry = match slot.take() {
-            Some((cached, entry)) => (destination.as_ref() == Some(&cached)).then_some(entry),
-            None => None,
+        let Some(ep) = endpoint.as_ref() else {
+            return Ok(fallback.to_string());
         };
+        let destination = Destination::of(ep);
+        let start_epoch = self.epoch.load(Ordering::Acquire);
+
+        // Fast path: cache hit under a short-lived lock, no network probe.
+        {
+            let guard = self.slot.lock().await;
+            if let Some((cached_dest, entry)) = guard.as_ref()
+                && *cached_dest == destination
+                && entry.is_fresh()
+            {
+                return Ok(entry.url.clone());
+            }
+        }
+
+        // Slow path: probe the network with no locks held.
+        let mut entry = None;
         let url = endpoint::current_base_url(endpoint, fallback, &mut entry).await?;
-        if let (Some(destination), Some(entry)) = (destination, entry) {
-            *slot = Some((destination, entry));
+
+        // Only populate the cache if no explicit `clear()` occurred while we
+        // were probing.
+        if let Some(entry) = entry
+            && self.epoch.load(Ordering::Acquire) == start_epoch
+        {
+            *self.slot.lock().await = Some((destination, entry));
         }
         Ok(url)
     }
 
     async fn clear(&self) {
-        *self.0.lock().await = None;
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        *self.slot.lock().await = None;
     }
 }
 
@@ -467,32 +493,65 @@ impl BoundRemote {
         config: SttConfig,
         cancel: CancellationToken,
     ) -> AppResult<Transcript> {
+        // Pre-check: bail immediately if the caller already cancelled before
+        // paying for endpoint probing or CPU-bound audio preprocessing.
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+
         let duration = audio.duration_seconds();
 
         // Resolve the server URL once for this transcription (cached 30s),
-        // and post to exactly that URL.
-        let resolved_server = self.current_base_url().await?;
+        // and post to exactly that URL. Select against cancellation so a
+        // mid-probe cancel aborts unreachable-LAN TCP probes immediately.
+        let resolved_server = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            res = self.current_base_url() => res?,
+        };
+
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
 
         // Stage 1: resample to 16 kHz mono f32, trim silence, convert to
         // i16, and encode the PCM WAV — on the blocking pool (these passes
         // are O(samples) CPU and previously ran inline on the async
         // runtime). The i16 samples come back for local diarization.
-        let (wav_bytes, samples_i16) = tokio::task::spawn_blocking(move || {
-            let mut audio_16k_raw = audio_prep::to_16k_mono_f32(&audio);
-            // Boost quiet input first: the silence gate below is absolute, so
-            // a low-level recording would otherwise be trimmed to a 0.5 s stub.
-            let gain = audio_prep::boost_quiet_audio(&mut audio_16k_raw);
-            if gain > 1.0 {
-                tracing::info!(gain, "boosted quiet recording before silence gate");
-            }
-            let audio_16k =
-                audio_prep::trim_trailing_silence(&audio_16k_raw, audio_prep::SILENCE_RMS);
-            let samples_i16 = audio_prep::f32_to_i16(&audio_16k);
-            let wav_bytes = audio_prep::write_pcm16_wav_bytes(&samples_i16, TARGET_SAMPLE_RATE);
-            (wav_bytes, samples_i16)
-        })
-        .await
-        .map_err(|e| AppError::stt_provider(format!("Audio preprocessing task panicked: {e}")))?;
+        let cancel_prep = cancel.clone();
+        let (wav_bytes, samples_i16) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            res = tokio::task::spawn_blocking(move || {
+                let mut audio_16k_raw = audio_prep::to_16k_mono_f32(&audio);
+                if cancel_prep.is_cancelled() {
+                    return None;
+                }
+                // Boost quiet input first: the silence gate below is absolute, so
+                // a low-level recording would otherwise be trimmed to a 0.5 s stub.
+                let gain = audio_prep::boost_quiet_audio(&mut audio_16k_raw);
+                if gain > 1.0 {
+                    tracing::info!(gain, "boosted quiet recording before silence gate");
+                }
+                let audio_16k =
+                    audio_prep::trim_trailing_silence(&audio_16k_raw, audio_prep::SILENCE_RMS);
+                if cancel_prep.is_cancelled() {
+                    return None;
+                }
+                let samples_i16 = audio_prep::f32_to_i16(&audio_16k);
+                let wav_bytes = audio_prep::write_pcm16_wav_bytes(&samples_i16, TARGET_SAMPLE_RATE);
+                Some((wav_bytes, samples_i16))
+            }) => match res.map_err(|e| AppError::stt_provider(format!("Audio preprocessing task panicked: {e}")))? {
+                Some(pair) => pair,
+                None => return Err(AppError::Cancelled),
+            },
+        };
+
+        // Post-preprocessing check: bail before uploading if cancelled while
+        // the blocking pool finished.
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
 
         // Stage 2: POST to the Whisper server (cancellable via tokio::select!).
         let parsed = self
@@ -1756,6 +1815,122 @@ mod offline_tests {
                 );
             }
             other => panic!("expected EndpointOffline, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn transcribe_pre_cancelled_bails_before_probing_or_uploading() {
+        // Closed port — if `transcribe_route` probed it, this would fail with
+        // EndpointOffline instead of Cancelled.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let ep = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: dead_port,
+            bearer: None,
+        };
+        let provider = RemoteSttProvider::new_with_endpoint(
+            "127.0.0.1",
+            dead_port,
+            "whisper-1",
+            false,
+            None,
+            PathBuf::from("/nonexistent-seg.onnx"),
+            PathBuf::from("/nonexistent-emb.onnx"),
+            Some(ep),
+        )
+        .expect("build provider");
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let audio = AudioData {
+            samples: vec![0.0_f32; 16_000],
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let err = provider
+            .transcribe(audio, SttConfig::default(), cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::Cancelled),
+            "pre-cancelled transcribe must return Cancelled immediately, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_endpoint_does_not_block_behind_inflight_url_probe_and_cancel_aborts_probe() {
+        // Non-routable RFC 1918 LAN IP: TCP connect hangs until timeout on
+        // standard networks, letting us verify both mid-probe cancellation and
+        // that UrlCache drops its mutex before probing (so set_endpoint does
+        // not stall behind it).
+        let hanging_ep = RemoteEndpoint {
+            lan: Some("10.255.255.1".into()),
+            tailscale: None,
+            port: 9999,
+            bearer: None,
+        };
+        let provider = Arc::new(
+            RemoteSttProvider::new_with_endpoint(
+                "127.0.0.1",
+                9,
+                "whisper-1",
+                false,
+                None,
+                PathBuf::from("/nonexistent-seg.onnx"),
+                PathBuf::from("/nonexistent-emb.onnx"),
+                Some(hanging_ep),
+            )
+            .expect("build provider"),
+        );
+
+        let cancel = CancellationToken::new();
+        let bound = provider.bound().await;
+        let audio = AudioData {
+            samples: vec![0.0_f32; 16_000],
+            sample_rate: 16_000,
+            channels: 1,
+        };
+
+        let cancel_bg = cancel.clone();
+        let probe_task = tokio::spawn(async move {
+            bound
+                .transcribe(audio, SttConfig::default(), cancel_bg)
+                .await
+        });
+
+        // Give the probe task a moment to enter `current_base_url()`.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // `set_endpoint` calls `url_cache.clear().await`, which previously
+        // deadlocked until the multi-second probe timed out.
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            provider.set_endpoint(None, None, false),
+        )
+        .await
+        .expect("set_endpoint must not block behind an in-flight URL probe")
+        .expect("set_endpoint");
+
+        // Cancel the in-flight probe and verify it exits promptly (without
+        // waiting out the full LAN TCP probe timeout).
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_millis(200), probe_task)
+            .await
+            .expect("mid-probe cancel must return promptly")
+            .expect("probe task join");
+
+        // On hosts with a default route, the probe was still hanging and
+        // cancellation wins; on isolated sandboxes where 10.255.255.1 returns
+        // ENETUNREACH immediately before sleep(25ms), EndpointOffline is valid.
+        match result {
+            Err(AppError::Cancelled) => {}
+            Err(AppError::EndpointOffline { .. }) => {}
+            other => panic!("expected Cancelled (or immediate EndpointOffline), got {other:?}"),
         }
     }
 }

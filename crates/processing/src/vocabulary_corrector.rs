@@ -35,6 +35,26 @@ type RegexCache = Mutex<HashMap<(String, bool), Option<Regex>>>;
 static REGEX_CACHE: LazyLock<RegexCache> = LazyLock::new(|| Mutex::new(HashMap::new()));
 const REGEX_CACHE_CAP: usize = 1024;
 
+/// Matches a single Unicode word character using the same `\w` definition as
+/// the compiled vocabulary regexes.
+static WORD_CHAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\w$").expect("valid word-char regex"));
+
+/// Choose the zero-width boundary anchor for an edge character of `find_text`:
+/// - `\b` when the edge char is a word character (`\w`), preventing matches
+///   adjacent to another word character.
+/// - `\B` when the edge char is a non-word character (`\W`, e.g. `.` in `Dr.`
+///   or `+` in `+ve`), which holds iff the outside neighbor is also non-word
+///   (whitespace, punctuation, or start/end of string) and never a word char.
+fn edge_boundary(ch: char) -> &'static str {
+    let mut buf = [0u8; 4];
+    if WORD_CHAR_RE.is_match(ch.encode_utf8(&mut buf)) {
+        r"\b"
+    } else {
+        r"\B"
+    }
+}
+
 /// Apply vocabulary corrections to raw STT text.
 ///
 /// Returns a [`CorrectionResult`] containing the corrected text, the list of
@@ -79,8 +99,12 @@ pub fn apply_corrections(text: &str, entries: &[VocabularyEntry]) -> CorrectionR
         for entry in &sorted {
             let key = (entry.find_text.clone(), entry.case_sensitive);
             let pattern = cache.entry(key).or_insert_with(|| {
+                let first = entry.find_text.chars().next()?;
+                let last = entry.find_text.chars().next_back()?;
                 let escaped = regex::escape(&entry.find_text);
-                let pat = format!(r"\b{escaped}\b");
+                let lead = edge_boundary(first);
+                let trail = edge_boundary(last);
+                let pat = format!("{lead}{escaped}{trail}");
                 let flags = if entry.case_sensitive { "" } else { "(?i)" };
                 Regex::new(&format!("{flags}{pat}")).ok()
             });
@@ -101,7 +125,7 @@ pub fn apply_corrections(text: &str, entries: &[VocabularyEntry]) -> CorrectionR
             let count = re.find_iter(&corrected).count();
             if count > 0 {
                 corrected = re
-                    .replace_all(&corrected, entry.replacement.as_str())
+                    .replace_all(&corrected, regex::NoExpand(entry.replacement.as_str()))
                     .into_owned();
                 total += count as u32;
                 applied.push(AppliedCorrection {
@@ -379,5 +403,54 @@ mod tests {
         let total = apply_to_transcript(&mut t, &entries);
         assert_eq!(total, 1);
         assert_eq!(t.text, "patient has hypertension");
+    }
+
+    #[test]
+    fn replacement_preserves_dollar_signs_literally() {
+        let entries = vec![
+            entry("copay", "$50"),
+            entry("refund", "$0 or $1 (${amount})"),
+        ];
+        let result = apply_corrections("patient owes copay, refund pending", &entries);
+        assert_eq!(
+            result.corrected_text,
+            "patient owes $50, $0 or $1 (${amount}) pending"
+        );
+        assert_eq!(result.total_replacements, 2);
+    }
+
+    #[test]
+    fn matches_terms_starting_or_ending_with_punctuation() {
+        let entries = vec![
+            entry("Dr.", "Doctor"),
+            entry("b.i.d.", "twice daily"),
+            entry("q.d.", "once daily"),
+            entry("+ve", "positive"),
+        ];
+        let result = apply_corrections(
+            "Dr. Smith prescribed amoxicillin b.i.d., aspirin q.d.; strep +ve.",
+            &entries,
+        );
+        assert_eq!(
+            result.corrected_text,
+            "Doctor Smith prescribed amoxicillin twice daily, aspirin once daily; strep positive."
+        );
+        assert_eq!(result.total_replacements, 4);
+    }
+
+    #[test]
+    fn punctuation_edged_terms_do_not_match_inside_words() {
+        let entries = vec![entry("Dr.", "Doctor"), entry("+ve", "positive")];
+        let result = apply_corrections("visit dr.com or note A+ve or +ve2", &entries);
+        assert_eq!(result.corrected_text, "visit dr.com or note A+ve or +ve2");
+        assert_eq!(result.total_replacements, 0);
+    }
+
+    #[test]
+    fn empty_find_text_is_ignored() {
+        let entries = vec![entry("", "should-not-insert")];
+        let result = apply_corrections("patient stable", &entries);
+        assert_eq!(result.corrected_text, "patient stable");
+        assert_eq!(result.total_replacements, 0);
     }
 }

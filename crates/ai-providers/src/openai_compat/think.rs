@@ -99,6 +99,13 @@ impl ThinkFilter {
             match self.state {
                 ThinkState::Undecided => {
                     let trimmed = self.buf.trim_start();
+                    if let Some(rest) = trimmed.strip_prefix(THINK_OPEN) {
+                        // Leading think block confirmed — everything held so
+                        // far is reasoning and is discarded, never emitted.
+                        self.buf = rest.to_string();
+                        self.state = ThinkState::Thinking;
+                        continue;
+                    }
                     if trimmed.is_empty() || THINK_OPEN.starts_with(trimmed) {
                         // Whitespace or a partial `<think>` prefix — could
                         // still become a think block, keep holding.
@@ -106,13 +113,6 @@ impl ThinkFilter {
                             text: String::new(),
                             reasoning_len,
                         };
-                    }
-                    if let Some(rest) = trimmed.strip_prefix(THINK_OPEN) {
-                        // Leading think block confirmed — everything held so
-                        // far is reasoning and is discarded, never emitted.
-                        self.buf = rest.to_string();
-                        self.state = ThinkState::Thinking;
-                        continue;
                     }
                     // Definitively not a think block — flush verbatim
                     // (leading whitespace included, like the strip helper).
@@ -458,5 +458,37 @@ mod tests {
             "unterminated think block must never emit Delta text"
         );
         assert!(matches!(out.last(), Some(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn bare_truncated_open_think_tag_is_dropped_not_flushed() {
+        use futures_util::StreamExt;
+
+        // Direct filter check: exact "<think>" (with or without leading whitespace)
+        // must enter Thinking immediately so `finish()` discards it, matching
+        // `strip_leading_think_block("<think>") == ""`.
+        assert_eq!(strip_leading_think_block("<think>"), "");
+        let mut f = ThinkFilter::new();
+        assert_eq!(f.push("<think>").text, "");
+        assert_eq!(f.finish(), "");
+
+        let mut f_split = ThinkFilter::new();
+        assert_eq!(f_split.push("  <th").text, "");
+        assert_eq!(f_split.push("ink>").text, "");
+        assert_eq!(f_split.finish(), "");
+
+        // Stream adapter check: bare "<think>" followed immediately by Done
+        // must never flush "<think>" as visible Delta text.
+        let chunks: Vec<AppResult<StreamChunk>> = vec![
+            Ok(StreamChunk::Delta {
+                text: "<think>".into(),
+            }),
+            Ok(StreamChunk::Done),
+        ];
+        let out: Vec<AppResult<StreamChunk>> = ThinkStripStream::new(tokio_stream::iter(chunks))
+            .collect()
+            .await;
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], Ok(StreamChunk::Done)));
     }
 }

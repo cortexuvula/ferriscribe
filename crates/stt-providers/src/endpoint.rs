@@ -18,6 +18,13 @@ pub struct ResolvedCache {
     pub resolved_at: Instant,
 }
 
+impl ResolvedCache {
+    /// Returns true while this cached resolution is still within `CACHE_TTL`.
+    pub fn is_fresh(&self) -> bool {
+        self.resolved_at.elapsed() < CACHE_TTL
+    }
+}
+
 /// Resolve the current base URL from a RemoteEndpoint or fall back to static base_url.
 ///
 /// If an endpoint is configured, probes LAN then Tailscale addresses with a 30-second

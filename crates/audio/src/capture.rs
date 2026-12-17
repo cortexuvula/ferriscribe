@@ -293,18 +293,107 @@ impl Drop for CaptureHandle {
 // Public API
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Negotiate a supported `StreamConfig` from the device.
+/// Sample formats we can build a `cpal` input stream for and convert to `f32`.
+fn is_supported_sample_format(fmt: cpal::SampleFormat) -> bool {
+    matches!(
+        fmt,
+        cpal::SampleFormat::F32
+            | cpal::SampleFormat::I16
+            | cpal::SampleFormat::U16
+            | cpal::SampleFormat::I32
+            | cpal::SampleFormat::U32
+            | cpal::SampleFormat::I8
+            | cpal::SampleFormat::U8
+            | cpal::SampleFormat::F64
+    )
+}
+
+/// Pure selection kernel for [`negotiate_stream_config`]: chooses the best
+/// `(StreamConfig, SampleFormat)` from a device's supported config ranges.
+///
+/// Format priority: `F32` (native, zero conversion), then `I16` (most common on
+/// Linux ALSA USB mics and Bluetooth HFP headsets), then `U16`, then any other
+/// supported format we can convert to `f32`. Within the chosen format pool,
+/// tries the requested sample rate first, then common rates, then the first
+/// range's max rate.
+fn select_stream_config(
+    all_supported: &[cpal::SupportedStreamConfigRange],
+    desired: &CaptureConfig,
+) -> Option<(cpal::StreamConfig, cpal::SampleFormat)> {
+    let pick_pool = |fmt: cpal::SampleFormat| -> Vec<&cpal::SupportedStreamConfigRange> {
+        all_supported
+            .iter()
+            .filter(|r| r.sample_format() == fmt)
+            .collect()
+    };
+
+    let pool: Vec<&cpal::SupportedStreamConfigRange> = {
+        let f32_pool = pick_pool(cpal::SampleFormat::F32);
+        if !f32_pool.is_empty() {
+            f32_pool
+        } else {
+            let i16_pool = pick_pool(cpal::SampleFormat::I16);
+            if !i16_pool.is_empty() {
+                i16_pool
+            } else {
+                let u16_pool = pick_pool(cpal::SampleFormat::U16);
+                if !u16_pool.is_empty() {
+                    u16_pool
+                } else {
+                    all_supported
+                        .iter()
+                        .filter(|r| is_supported_sample_format(r.sample_format()))
+                        .collect()
+                }
+            }
+        }
+    };
+
+    if pool.is_empty() {
+        return None;
+    }
+
+    // Rates to try, in priority order: requested rate first, then common rates.
+    let candidate_rates: &[u32] = &[desired.sample_rate, 48_000, 44_100, 16_000, 22_050, 96_000];
+
+    for &rate in candidate_rates {
+        for range in &pool {
+            if range.min_sample_rate().0 <= rate && rate <= range.max_sample_rate().0 {
+                return Some((
+                    cpal::StreamConfig {
+                        channels: range.channels(),
+                        sample_rate: cpal::SampleRate(rate),
+                        buffer_size: cpal::BufferSize::Default,
+                    },
+                    range.sample_format(),
+                ));
+            }
+        }
+    }
+
+    // If none of the candidate rates match, pick the max rate from the first range.
+    let first = pool[0];
+    Some((
+        cpal::StreamConfig {
+            channels: first.channels(),
+            sample_rate: first.max_sample_rate(),
+            buffer_size: cpal::BufferSize::Default,
+        },
+        first.sample_format(),
+    ))
+}
+
+/// Negotiate a supported `(StreamConfig, SampleFormat)` from the device.
 ///
 /// Tries the requested sample rate first, then falls back to common rates
 /// (48 kHz, 44.1 kHz, 16 kHz) and finally the device's default config.
 ///
 /// Two device-side constraints cpal is strict about (especially on Windows
-/// WASAPI, where this otherwise surfaces as the unhelpful "stream
-/// configuration is not supported by the device" error):
-/// - The capture callback consumes `&[f32]`, so we filter
-///   `supported_input_configs` to ranges advertising `SampleFormat::F32`
-///   when any are available; an I16-only device falls through to
-///   `default_input_config` as a last resort.
+/// WASAPI and Linux ALSA, where this otherwise surfaces as the unhelpful
+/// "stream configuration is not supported by the device" error):
+/// - The capture/probe stream MUST be built with the exact sample type matching
+///   the negotiated `SampleFormat`. We prefer `F32` when available and convert
+///   integer formats (`I16`, `U16`, etc.) to `f32` in the callback.
 /// - The channel count in the returned `StreamConfig` MUST equal the
 ///   matched range's `channels()`. Asking for mono on a stereo-only
 ///   device fails. Downstream `audio_prep::to_mono` mixes multi-channel
@@ -313,105 +402,50 @@ impl Drop for CaptureHandle {
 fn negotiate_stream_config(
     device: &cpal::Device,
     desired: &CaptureConfig,
-) -> AudioResult<cpal::StreamConfig> {
+) -> AudioResult<(cpal::StreamConfig, cpal::SampleFormat)> {
     let all_supported: Vec<cpal::SupportedStreamConfigRange> = device
         .supported_input_configs()
         .map_err(|e| AudioError::Capture(format!("Cannot query device configs: {e}")))?
         .collect();
 
-    // Prefer F32-capable ranges since the capture callback consumes &[f32].
-    let f32_pool: Vec<&cpal::SupportedStreamConfigRange> = all_supported
-        .iter()
-        .filter(|r| r.sample_format() == cpal::SampleFormat::F32)
-        .collect();
-
-    let pool: Vec<&cpal::SupportedStreamConfigRange> = if !f32_pool.is_empty() {
-        f32_pool
-    } else if !all_supported.is_empty() {
-        all_supported.iter().collect()
-    } else {
-        // Last resort: ask cpal for its own default.
-        return device
-            .default_input_config()
-            .map(|c| c.into())
-            .map_err(|e| AudioError::Capture(format!("No supported configs: {e}")));
-    };
-
-    // Rates to try, in priority order: requested rate first, then common rates.
-    let candidate_rates: &[u32] = &[desired.sample_rate, 48_000, 44_100, 16_000, 22_050, 96_000];
-
-    for &rate in candidate_rates {
-        for range in &pool {
-            if range.min_sample_rate().0 <= rate && rate <= range.max_sample_rate().0 {
-                return Ok(cpal::StreamConfig {
-                    channels: range.channels(),
-                    sample_rate: cpal::SampleRate(rate),
-                    buffer_size: cpal::BufferSize::Default,
-                });
-            }
-        }
+    if let Some(selected) = select_stream_config(&all_supported, desired) {
+        return Ok(selected);
     }
 
-    // If none of the candidate rates match, pick the max rate from the first range.
-    let first = pool[0];
-    Ok(cpal::StreamConfig {
-        channels: first.channels(),
-        sample_rate: first.max_sample_rate(),
-        buffer_size: cpal::BufferSize::Default,
-    })
+    // Last resort: ask cpal for its own default.
+    device
+        .default_input_config()
+        .map(|c| {
+            let fmt = c.sample_format();
+            (c.into(), fmt)
+        })
+        .map_err(|e| AudioError::Capture(format!("No supported configs: {e}")))
 }
 
-/// Start an audio capture session.
-///
-/// Returns a `(CaptureHandle, Receiver<Vec<f32>>)`.  The receiver delivers
-/// downsampled waveform snapshots (~128 points, every ~50 ms) so callers can
-/// draw a live VU meter without seeing every raw sample.
-///
-/// Samples are written to `output_path` as a 32-bit float WAV file.
-pub fn start_capture(
+/// Push converted samples of any `cpal::Sample` type into an `f32` ring-buffer
+/// producer without heap allocation on the real-time audio callback thread.
+fn push_converted_samples<T, P>(prod: &mut P, data: &[T])
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+    P: Producer<Item = f32>,
+{
+    prod.push_iter(data.iter().map(|&s| s.to_sample::<f32>()));
+}
+
+fn build_capture_stream_f32<P>(
     device: &cpal::Device,
-    config: CaptureConfig,
-    output_path: &Path,
-) -> AudioResult<(CaptureHandle, mpsc::Receiver<Vec<f32>>)> {
-    // ── Build cpal StreamConfig ───────────────────────────────────────────────
-    let stream_config = negotiate_stream_config(device, &config)?;
-
-    // Use the negotiated values (may differ from the requested config).
-    let actual_rate = stream_config.sample_rate.0;
-    let actual_channels = stream_config.channels;
-
-    tracing::info!(
-        "Audio capture: requested {}Hz {}ch, using {}Hz {}ch",
-        config.sample_rate,
-        config.channels,
-        actual_rate,
-        actual_channels
-    );
-
-    // ── Ring buffer (2 seconds of audio) ─────────────────────────────────────
-    let ring_capacity = (actual_rate as usize)
-        .saturating_mul(actual_channels as usize)
-        .saturating_mul(2)
-        .max(config.buffer_size.saturating_mul(4));
-    let rb = HeapRb::<f32>::new(ring_capacity);
-    let (mut prod, mut cons) = rb.split();
-
-    let is_paused = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::new(AtomicBool::new(false));
-
-    let is_paused_cb = Arc::clone(&is_paused);
-
-    let health = Arc::new(CaptureHealth::new(
-        actual_rate,
-        actual_channels,
-        Arc::clone(&is_paused),
-    ));
-    let health_error_cb = Arc::clone(&health);
-
-    // ── cpal input stream callback ────────────────────────────────────────────
-    let stream = device
+    stream_config: &cpal::StreamConfig,
+    mut prod: P,
+    is_paused_cb: Arc<AtomicBool>,
+    health_error_cb: Arc<CaptureHealth>,
+) -> AudioResult<cpal::Stream>
+where
+    P: Producer<Item = f32> + Send + 'static,
+{
+    device
         .build_input_stream(
-            &stream_config,
+            stream_config,
             move |data: &[f32], _info: &cpal::InputCallbackInfo| {
                 if is_paused_cb.load(Ordering::Relaxed) {
                     return;
@@ -429,7 +463,222 @@ pub fn start_capture(
             },
             None,
         )
-        .map_err(|e| AudioError::Capture(e.to_string()))?;
+        .map_err(|e| AudioError::Capture(e.to_string()))
+}
+
+fn build_capture_stream_converted<T, P>(
+    device: &cpal::Device,
+    stream_config: &cpal::StreamConfig,
+    mut prod: P,
+    is_paused_cb: Arc<AtomicBool>,
+    health_error_cb: Arc<CaptureHealth>,
+) -> AudioResult<cpal::Stream>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+    P: Producer<Item = f32> + Send + 'static,
+{
+    device
+        .build_input_stream(
+            stream_config,
+            move |data: &[T], _info: &cpal::InputCallbackInfo| {
+                if is_paused_cb.load(Ordering::Relaxed) {
+                    return;
+                }
+                push_converted_samples(&mut prod, data);
+            },
+            move |err| {
+                tracing::error!("cpal input stream error: {err}");
+                health_error_cb.note_stream_error(err.to_string());
+            },
+            None,
+        )
+        .map_err(|e| AudioError::Capture(e.to_string()))
+}
+
+fn build_capture_stream<P>(
+    device: &cpal::Device,
+    stream_config: &cpal::StreamConfig,
+    sample_format: cpal::SampleFormat,
+    prod: P,
+    is_paused_cb: Arc<AtomicBool>,
+    health_error_cb: Arc<CaptureHealth>,
+) -> AudioResult<cpal::Stream>
+where
+    P: Producer<Item = f32> + Send + 'static,
+{
+    match sample_format {
+        cpal::SampleFormat::F32 => {
+            build_capture_stream_f32(device, stream_config, prod, is_paused_cb, health_error_cb)
+        }
+        cpal::SampleFormat::I16 => build_capture_stream_converted::<i16, _>(
+            device,
+            stream_config,
+            prod,
+            is_paused_cb,
+            health_error_cb,
+        ),
+        cpal::SampleFormat::U16 => build_capture_stream_converted::<u16, _>(
+            device,
+            stream_config,
+            prod,
+            is_paused_cb,
+            health_error_cb,
+        ),
+        cpal::SampleFormat::I32 => build_capture_stream_converted::<i32, _>(
+            device,
+            stream_config,
+            prod,
+            is_paused_cb,
+            health_error_cb,
+        ),
+        cpal::SampleFormat::U32 => build_capture_stream_converted::<u32, _>(
+            device,
+            stream_config,
+            prod,
+            is_paused_cb,
+            health_error_cb,
+        ),
+        cpal::SampleFormat::I8 => build_capture_stream_converted::<i8, _>(
+            device,
+            stream_config,
+            prod,
+            is_paused_cb,
+            health_error_cb,
+        ),
+        cpal::SampleFormat::U8 => build_capture_stream_converted::<u8, _>(
+            device,
+            stream_config,
+            prod,
+            is_paused_cb,
+            health_error_cb,
+        ),
+        cpal::SampleFormat::F64 => build_capture_stream_converted::<f64, _>(
+            device,
+            stream_config,
+            prod,
+            is_paused_cb,
+            health_error_cb,
+        ),
+        other => Err(AudioError::Capture(format!(
+            "Unsupported input sample format: {other:?}"
+        ))),
+    }
+}
+
+fn build_probe_stream_converted<T>(
+    device: &cpal::Device,
+    stream_config: &cpal::StreamConfig,
+    tx: mpsc::Sender<Vec<f32>>,
+) -> AudioResult<cpal::Stream>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    device
+        .build_input_stream(
+            stream_config,
+            move |data: &[T], _info: &cpal::InputCallbackInfo| {
+                let converted: Vec<f32> = data.iter().map(|&s| s.to_sample::<f32>()).collect();
+                let _ = tx.send(converted);
+            },
+            |err| {
+                tracing::warn!("cpal probe stream error: {err}");
+            },
+            None,
+        )
+        .map_err(|e| AudioError::Capture(e.to_string()))
+}
+
+fn build_probe_stream(
+    device: &cpal::Device,
+    stream_config: &cpal::StreamConfig,
+    sample_format: cpal::SampleFormat,
+    tx: mpsc::Sender<Vec<f32>>,
+) -> AudioResult<cpal::Stream> {
+    match sample_format {
+        cpal::SampleFormat::F32 => device
+            .build_input_stream(
+                stream_config,
+                move |data: &[f32], _info: &cpal::InputCallbackInfo| {
+                    let _ = tx.send(data.to_vec());
+                },
+                |err| {
+                    tracing::warn!("cpal probe stream error: {err}");
+                },
+                None,
+            )
+            .map_err(|e| AudioError::Capture(e.to_string())),
+        cpal::SampleFormat::I16 => build_probe_stream_converted::<i16>(device, stream_config, tx),
+        cpal::SampleFormat::U16 => build_probe_stream_converted::<u16>(device, stream_config, tx),
+        cpal::SampleFormat::I32 => build_probe_stream_converted::<i32>(device, stream_config, tx),
+        cpal::SampleFormat::U32 => build_probe_stream_converted::<u32>(device, stream_config, tx),
+        cpal::SampleFormat::I8 => build_probe_stream_converted::<i8>(device, stream_config, tx),
+        cpal::SampleFormat::U8 => build_probe_stream_converted::<u8>(device, stream_config, tx),
+        cpal::SampleFormat::F64 => build_probe_stream_converted::<f64>(device, stream_config, tx),
+        other => Err(AudioError::Capture(format!(
+            "Unsupported input sample format: {other:?}"
+        ))),
+    }
+}
+
+/// Start an audio capture session.
+///
+/// Returns a `(CaptureHandle, Receiver<Vec<f32>>)`.  The receiver delivers
+/// downsampled waveform snapshots (~128 points, every ~50 ms) so callers can
+/// draw a live VU meter without seeing every raw sample.
+///
+/// Samples are written to `output_path` as a 32-bit float WAV file.
+pub fn start_capture(
+    device: &cpal::Device,
+    config: CaptureConfig,
+    output_path: &Path,
+) -> AudioResult<(CaptureHandle, mpsc::Receiver<Vec<f32>>)> {
+    // ── Build cpal StreamConfig ───────────────────────────────────────────────
+    let (stream_config, sample_format) = negotiate_stream_config(device, &config)?;
+
+    // Use the negotiated values (may differ from the requested config).
+    let actual_rate = stream_config.sample_rate.0;
+    let actual_channels = stream_config.channels;
+
+    tracing::info!(
+        "Audio capture: requested {}Hz {}ch, using {}Hz {}ch ({:?})",
+        config.sample_rate,
+        config.channels,
+        actual_rate,
+        actual_channels,
+        sample_format
+    );
+
+    // ── Ring buffer (2 seconds of audio) ─────────────────────────────────────
+    let ring_capacity = (actual_rate as usize)
+        .saturating_mul(actual_channels as usize)
+        .saturating_mul(2)
+        .max(config.buffer_size.saturating_mul(4));
+    let rb = HeapRb::<f32>::new(ring_capacity);
+    let (prod, mut cons) = rb.split();
+
+    let is_paused = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let is_paused_cb = Arc::clone(&is_paused);
+
+    let health = Arc::new(CaptureHealth::new(
+        actual_rate,
+        actual_channels,
+        Arc::clone(&is_paused),
+    ));
+    let health_error_cb = Arc::clone(&health);
+
+    // ── cpal input stream callback ────────────────────────────────────────────
+    let stream = build_capture_stream(
+        device,
+        &stream_config,
+        sample_format,
+        prod,
+        is_paused_cb,
+        health_error_cb,
+    )?;
 
     stream
         .play()
@@ -607,7 +856,7 @@ pub struct DeviceProbe {
 /// while a recording is in progress is the caller's call — most platforms
 /// allow a second stream on the same device.
 pub fn probe_device(device: &cpal::Device, duration: Duration) -> AudioResult<DeviceProbe> {
-    let stream_config = negotiate_stream_config(
+    let (stream_config, sample_format) = negotiate_stream_config(
         device,
         &CaptureConfig {
             sample_rate: 16_000,
@@ -618,18 +867,7 @@ pub fn probe_device(device: &cpal::Device, duration: Duration) -> AudioResult<De
     // Channel (not a shared buffer) keeps the audio callback lock-free;
     // allocation per callback is fine for a ~1 s probe.
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
-    let stream = device
-        .build_input_stream(
-            &stream_config,
-            move |data: &[f32], _info: &cpal::InputCallbackInfo| {
-                let _ = tx.send(data.to_vec());
-            },
-            |err| {
-                tracing::warn!("cpal probe stream error: {err}");
-            },
-            None,
-        )
-        .map_err(|e| AudioError::Capture(e.to_string()))?;
+    let stream = build_probe_stream(device, &stream_config, sample_format, tx)?;
 
     stream
         .play()
@@ -870,5 +1108,69 @@ mod tests {
             "second peak should be 0.4, got {}",
             result[1]
         );
+    }
+
+    fn range(
+        channels: u16,
+        min_hz: u32,
+        max_hz: u32,
+        fmt: cpal::SampleFormat,
+    ) -> cpal::SupportedStreamConfigRange {
+        cpal::SupportedStreamConfigRange::new(
+            channels,
+            cpal::SampleRate(min_hz),
+            cpal::SampleRate(max_hz),
+            cpal::SupportedBufferSize::Unknown,
+            fmt,
+        )
+    }
+
+    #[test]
+    fn select_stream_config_preserves_i16_and_u16_sample_formats_when_f32_absent() {
+        let desired = CaptureConfig::default();
+
+        // I16-only USB mic / Bluetooth HFP headset: must return SampleFormat::I16.
+        let i16_only = vec![range(1, 16_000, 48_000, cpal::SampleFormat::I16)];
+        let (cfg, fmt) = select_stream_config(&i16_only, &desired).expect("select i16");
+        assert_eq!(fmt, cpal::SampleFormat::I16);
+        assert_eq!(cfg.sample_rate.0, 16_000);
+        assert_eq!(cfg.channels, 1);
+
+        // U16-only device: must return SampleFormat::U16.
+        let u16_only = vec![range(2, 44_100, 48_000, cpal::SampleFormat::U16)];
+        let (cfg, fmt) = select_stream_config(&u16_only, &desired).expect("select u16");
+        assert_eq!(fmt, cpal::SampleFormat::U16);
+        assert_eq!(cfg.sample_rate.0, 48_000);
+        assert_eq!(cfg.channels, 2);
+
+        // When both F32 and I16 exist, prefer F32.
+        let mixed = vec![
+            range(1, 16_000, 48_000, cpal::SampleFormat::I16),
+            range(2, 48_000, 48_000, cpal::SampleFormat::F32),
+        ];
+        let (cfg, fmt) = select_stream_config(&mixed, &desired).expect("prefer f32");
+        assert_eq!(fmt, cpal::SampleFormat::F32);
+        assert_eq!(cfg.channels, 2);
+    }
+
+    #[test]
+    fn push_converted_samples_normalizes_i16_and_u16_to_f32() {
+        let rb = HeapRb::<f32>::new(16);
+        let (mut prod, mut cons) = rb.split();
+
+        push_converted_samples(&mut prod, &[0i16, i16::MAX, i16::MIN]);
+        let i16_out: Vec<f32> = cons.pop_iter().collect();
+        assert_eq!(i16_out.len(), 3);
+        assert!((i16_out[0] - 0.0).abs() < 1e-6);
+        assert!((i16_out[1] - 1.0).abs() < 1e-4);
+        assert!((i16_out[2] - (-1.0)).abs() < 1e-6);
+
+        // U16 midpoint (0x8000 = 32768) is 0.0, 0 is -1.0, u16::MAX is ~1.0.
+        push_converted_samples(&mut prod, &[0u16, 32_768u16, u16::MAX]);
+        let u16_out: Vec<f32> = cons.pop_iter().collect();
+        assert_eq!(u16_out.len(), 3);
+        assert!((u16_out[0] - (-1.0)).abs() < 1e-6);
+        assert!((u16_out[1] - 0.0).abs() < 1e-4);
+        assert!((u16_out[2] - 1.0).abs() < 1e-4);
     }
 }
