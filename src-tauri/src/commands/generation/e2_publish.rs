@@ -161,6 +161,38 @@ pub fn capture_start_snapshot(
     .map_err(AppError::from)
 }
 
+/// Async wrapper that offloads [`capture_start_snapshot`] onto Tokio's
+/// blocking pool so synchronous SQLite/SQLCipher I/O never stalls async
+/// runtime workers (P2-24).
+pub async fn capture_start_snapshot_async(
+    db: &Arc<medical_db::Database>,
+    recording_id: Uuid,
+    target_field: ContentField,
+    input_fields: &[ContentField],
+    provider_name: &str,
+    model_name: &str,
+    doc_type: &str,
+) -> AppResult<ProducerStartSnapshot> {
+    let db = Arc::clone(db);
+    let input_fields = input_fields.to_vec();
+    let provider_name = provider_name.to_string();
+    let model_name = model_name.to_string();
+    let doc_type = doc_type.to_string();
+    tokio::task::spawn_blocking(move || {
+        capture_start_snapshot(
+            &db,
+            &recording_id,
+            target_field,
+            &input_fields,
+            &provider_name,
+            &model_name,
+            &doc_type,
+        )
+    })
+    .await
+    .map_err(crate::commands::join_err)?
+}
+
 /// The coherent capture core, usable inside a caller-owned connection.
 fn coherent_capture(
     conn: &rusqlite::Connection,

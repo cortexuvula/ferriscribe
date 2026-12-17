@@ -221,22 +221,24 @@ fn write_pcm16_wav_export_checked(
             .into_samples::<f32>()
             .map(|s| {
                 s.map(|v| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-                    .unwrap_or(0)
+                    .map_err(|e| AppError::audio(format!("Failed to decode WAV sample: {e}")))
             })
-            .collect::<Vec<_>>(),
+            .collect::<AppResult<Vec<_>>>()?,
         hound::SampleFormat::Int => {
             let bits = spec.bits_per_sample;
-            if bits == 0 {
-                return Err(AppError::audio("WAV has bits_per_sample=0".to_string()));
+            if bits == 0 || bits > 32 {
+                return Err(AppError::audio(format!(
+                    "Unsupported WAV bits_per_sample={bits} (expected 1..=32)"
+                )));
             }
             let scale = 1i64 << (bits - 1);
             reader
                 .into_samples::<i32>()
                 .map(|s| {
                     s.map(|v| (v as i64 * i16::MAX as i64 / scale) as i16)
-                        .unwrap_or(0)
+                        .map_err(|e| AppError::audio(format!("Failed to decode WAV sample: {e}")))
                 })
-                .collect::<Vec<_>>()
+                .collect::<AppResult<Vec<_>>>()?
         }
     };
 
@@ -402,6 +404,61 @@ mod tests {
         assert!(
             load_recording_blocking(&db, &rec.id.to_string()).is_err(),
             "trashed recording must be rejected from document export"
+        );
+    }
+
+    /// P1-31 regression: `write_pcm16_wav_export` must reject `bits_per_sample > 32`
+    /// (preventing shift overflow/panic at `>= 64` and silent zeroing at `> 32`)
+    /// and return `Err(AppError::Audio)` on sample decode errors instead of
+    /// silently writing zeroes.
+    #[test]
+    fn write_pcm16_wav_export_rejects_oversized_bits_per_sample_and_decode_errors() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Craft a minimal 64-bit integer PCM WAV header (`bits_per_sample = 64`):
+        // hound parses the fmt chunk (byte_rate = sample_rate * block_align,
+        // block_align = channels * bits_per_sample / 8), then our guard must
+        // reject `bits > 32` cleanly before shifting.
+        let mut wav64 = sample_wav_bytes();
+        // Standard 44-byte PCM WAV header:
+        // - bytes 28..32: byte_rate (LE u32) = 16_000 * 16 = 256_000
+        // - bytes 32..34: block_align (LE u16) = 2 * 64 / 8 = 16
+        // - bytes 34..36: bits_per_sample (LE u16) = 64
+        wav64[28..32].copy_from_slice(&(16_000u32 * 16).to_le_bytes());
+        wav64[32..34].copy_from_slice(&16u16.to_le_bytes());
+        wav64[34..36].copy_from_slice(&64u16.to_le_bytes());
+        let src64 = tmp.path().join("pcm64.wav");
+        std::fs::write(&src64, &wav64).unwrap();
+        let out64 = tmp.path().join("out64.wav");
+        let rec64 = Recording::new("pcm64.wav".to_string(), src64);
+        let err64 = write_pcm16_wav_export(&rec64, &out64)
+            .expect_err("64-bit integer WAV must be rejected cleanly without panicking");
+        assert!(
+            matches!(err64, AppError::Audio { .. })
+                && err64.to_string().contains("bits_per_sample"),
+            "expected AppError::Audio mentioning bits_per_sample, got: {err64:?}"
+        );
+        assert!(!out64.exists(), "must not create output WAV on error");
+
+        // 2. Truncated mid-sample WAV (data chunk claims 10 bytes = 5 samples,
+        // but only 3 bytes of payload exist after salvage-aligned odd byte):
+        // build a valid 16-bit WAV and drop 1 byte from the final sample so
+        // hound yields an UnexpectedEof sample decode error.
+        let mut truncated = sample_wav_bytes();
+        truncated.pop(); // odd byte count in 16-bit PCM stream
+        let src_trunc = tmp.path().join("trunc.wav");
+        std::fs::write(&src_trunc, &truncated).unwrap();
+        let out_trunc = tmp.path().join("out_trunc.wav");
+        let rec_trunc = Recording::new("trunc.wav".to_string(), src_trunc);
+        let err_trunc = write_pcm16_wav_export(&rec_trunc, &out_trunc)
+            .expect_err("mid-sample decode error must fail instead of exporting silence");
+        assert!(
+            matches!(err_trunc, AppError::Audio { .. }),
+            "expected AppError::Audio on sample decode failure, got: {err_trunc:?}"
+        );
+        assert!(
+            !out_trunc.exists(),
+            "must not create output WAV on decode error"
         );
     }
 }

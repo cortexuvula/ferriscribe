@@ -283,7 +283,8 @@ fn audio_path_owned(conn: &Connection, path: &str) -> DbResult<bool> {
     };
     let mut stmt = conn.prepare(
         "SELECT DISTINCT audio_path FROM recordings
-          WHERE audio_path IS NOT NULL AND audio_path != ?1 AND audio_path LIKE '%/' || ?2",
+          WHERE audio_path IS NOT NULL AND audio_path != ?1
+            AND (audio_path LIKE '%/' || ?2 OR audio_path LIKE '%\\' || ?2)",
     )?;
     let candidates = stmt.query_map(rusqlite::params![path, base.to_string_lossy()], |row| {
         row.get::<_, String>(0)
@@ -2286,6 +2287,53 @@ mod stage10_tests {
         assert!(
             captured.contains("error_kind="),
             "PHI-safe error_kind discriminant must still be logged, got:\n{captured}"
+        );
+    }
+
+    /// P2-20 regression: `audio_path_owned`'s canonical-alias SQL query must
+    /// match both Unix `'/'` and Windows `'\\'` separators when selecting
+    /// same-basename candidate rows.
+    #[test]
+    fn audio_path_owned_query_matches_both_unix_and_windows_separators() {
+        let db = medical_db::Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+
+        let mut unix_rec = Recording::new(
+            "visit.wav",
+            std::path::PathBuf::from("/clinic/recordings/visit.wav"),
+        );
+        unix_rec.id = uuid::Uuid::new_v4();
+        medical_db::recordings::RecordingsRepo::insert(&conn, &unix_rec).unwrap();
+
+        let mut win_rec = Recording::new(
+            "visit.wav",
+            std::path::PathBuf::from(r"C:\Clinic\Recordings\visit.wav"),
+        );
+        win_rec.id = uuid::Uuid::new_v4();
+        medical_db::recordings::RecordingsRepo::insert(&conn, &win_rec).unwrap();
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT audio_path FROM recordings
+                  WHERE audio_path IS NOT NULL AND audio_path != ?1
+                    AND (audio_path LIKE '%/' || ?2 OR audio_path LIKE '%\\' || ?2)",
+            )
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .query_map(
+                rusqlite::params![r"\\?\C:\Clinic\Recordings\visit.wav", "visit.wav"],
+                |r| r.get(0),
+            )
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            rows.contains(&r"C:\Clinic\Recordings\visit.wav".to_string()),
+            "Windows backslash path must be returned as a canonical-alias candidate: {rows:?}"
+        );
+        assert!(
+            rows.contains(&"/clinic/recordings/visit.wav".to_string()),
+            "Unix slash path must still be returned as a candidate: {rows:?}"
         );
     }
 }

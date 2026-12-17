@@ -178,8 +178,11 @@ impl medical_security::keychain::SecretProvider for MockSecrets {
             ));
         }
         let mut secrets = self.0.secrets.lock().expect("mock secret lock");
-        secrets.insert(account.to_owned(), key);
-        self.0.persist_secrets(&secrets)
+        let mut staged = secrets.clone();
+        staged.insert(account.to_owned(), key);
+        self.0.persist_secrets(&staged)?;
+        *secrets = staged;
+        Ok(())
     }
     fn delete_secret(&self, account: &str) -> medical_security::keychain::KeychainResult<()> {
         self.0.deletes.fetch_add(1, Ordering::SeqCst);
@@ -190,8 +193,11 @@ impl medical_security::keychain::SecretProvider for MockSecrets {
             ));
         }
         let mut secrets = self.0.secrets.lock().expect("mock secret lock");
-        secrets.remove(account);
-        self.0.persist_secrets(&secrets)
+        let mut staged = secrets.clone();
+        staged.remove(account);
+        self.0.persist_secrets(&staged)?;
+        *secrets = staged;
+        Ok(())
     }
 }
 
@@ -617,6 +623,78 @@ mod tests {
                 std::ffi::OsString::from("/tmp/m.json"),
                 std::ffi::OsString::from("abcd"),
             ]
+        );
+    }
+
+    /// P2-26 regression: `MockSecrets::set_secret` and `delete_secret` must not
+    /// leave uncommitted mutations in memory when `persist_secrets` fails.
+    #[test]
+    fn mock_secrets_does_not_mutate_memory_when_persist_fails() {
+        use medical_security::keychain::SecretProvider;
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Point `owned_root` at a regular file so `replace_mock_values` fails
+        // to persist the mock secrets file inside it.
+        let blocking_file = tmp.path().join("not-a-directory");
+        std::fs::write(&blocking_file, b"x").unwrap();
+
+        let pin = super::super::Pin {
+            path: blocking_file.clone(),
+            sha256: "0".repeat(64),
+        };
+        let initial_key = [0xAA; 32];
+        let mut initial_map = std::collections::HashMap::new();
+        initial_map.insert("existing".to_string(), initial_key);
+
+        let runtime = Arc::new(Runtime {
+            admission: Admission {
+                schema_version: 1,
+                kind: "stage19-synthetic-native".into(),
+                run_id: uuid::Uuid::new_v4(),
+                identifier: super::super::IDENTIFIER.into(),
+                owned_root: blocking_file.clone(),
+                binary: pin.clone(),
+                config: pin.clone(),
+                policy: pin.clone(),
+                assets: vec![pin],
+            },
+            config: Config {
+                schema_version: 1,
+                run_id: uuid::Uuid::new_v4(),
+                case_id: "bootstrap_healthy".into(),
+                secret_mode: SecretMode::Healthy,
+                api_port: 0,
+                socket: tmp.path().join("sock"),
+                driver: tmp.path().join("driver"),
+            },
+            owner: AtomicBool::new(true),
+            gets: AtomicUsize::new(0),
+            sets: AtomicUsize::new(0),
+            deletes: AtomicUsize::new(0),
+            secrets: std::sync::Mutex::new(initial_map),
+            strings: std::sync::Mutex::new(std::collections::HashMap::new()),
+            delegations: super::super::ownership::Delegations::default(),
+        });
+
+        let mock = MockSecrets(Arc::clone(&runtime));
+        assert!(
+            mock.set_secret("new_account", [0xBB; 32]).is_err(),
+            "persist_secrets must fail when owned_root is not a directory"
+        );
+        assert_eq!(
+            mock.get_secret("new_account").unwrap(),
+            None,
+            "failed set_secret must not retain uncommitted key in memory"
+        );
+
+        assert!(
+            mock.delete_secret("existing").is_err(),
+            "persist_secrets must fail when owned_root is not a directory"
+        );
+        assert_eq!(
+            mock.get_secret("existing").unwrap(),
+            Some(initial_key),
+            "failed delete_secret must not remove key from memory"
         );
     }
 }

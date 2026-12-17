@@ -52,10 +52,15 @@ const CHUNK_OVERLAP: usize = 50;
 /// Excerpts cited per question, post-fusion.
 const TOP_K: usize = 12;
 
-/// A built conversation index. Cheap to query, expensive to build (one
-/// embedding HTTP call per chunk), so it is cached in AppState keyed by
-/// the document-set hash.
-pub(crate) struct ChatDocIndex {
+/// A built conversation index. Cheap to query and cheaply cloneable (`Arc`),
+/// expensive to build (one embedding HTTP call per chunk), so it is cached in
+/// AppState keyed by the document-set hash. Wrapping the inner state in `Arc`
+/// allows `chat_stream` to lock `state.chat_doc_index` ONLY for lookup/swap
+/// and release it during both embedding build and query retrieval (P2-25).
+#[derive(Clone)]
+pub(crate) struct ChatDocIndex(Arc<ChatDocIndexInner>);
+
+struct ChatDocIndexInner {
     key: u64,
     vector: VectorStore,
     bm25: Bm25Search,
@@ -153,29 +158,31 @@ impl ChatDocIndex {
             }
         }
 
-        Ok(Self {
+        Ok(Self(Arc::new(ChatDocIndexInner {
             key: doc_set_key(documents),
             vector,
             bm25,
             names,
             embeddings,
-        })
+        })))
     }
 
     /// Same document set as when built?
     pub(crate) fn matches(&self, documents: &[ChatDocumentInput]) -> bool {
-        self.key == doc_set_key(documents)
+        self.0.key == doc_set_key(documents)
     }
 
     /// Hybrid retrieval for one question → (document name, content)
     /// excerpts, fused and truncated to [`TOP_K`].
     pub(crate) async fn retrieve(&self, question: &str) -> AppResult<Vec<(String, String)>> {
-        let query_vec = self.embeddings.embed(question).await?;
+        let query_vec = self.0.embeddings.embed(question).await?;
         let vector_hits = self
+            .0
             .vector
             .search(&query_vec, TOP_K * 2, 0.3)
             .map_err(|e| AppError::Other(format!("chat doc vector search: {e}")))?;
         let bm25_hits = self
+            .0
             .bm25
             .search(question, TOP_K * 2)
             .map_err(|e| AppError::Other(format!("chat doc bm25 search: {e}")))?;
@@ -186,6 +193,7 @@ impl ChatDocIndex {
             .take(TOP_K)
             .map(|r| {
                 let name = self
+                    .0
                     .names
                     .get(&r.document_id)
                     .cloned()
@@ -194,6 +202,65 @@ impl ChatDocIndex {
             })
             .collect())
     }
+}
+
+/// Lock-free, cancel-aware chart-review retrieval (P2-25):
+/// - Locks `cache` ONLY to check/clone an existing matching index and to swap
+///   in a newly built index — NEVER across `ChatDocIndex::build` or
+///   `ChatDocIndex::retrieve`, so `chat_clear_documents` and superseding
+///   streams never block behind a multi-hundred-page embedding pass.
+/// - Races both `build` and `retrieve` against `cancel.cancelled()` so
+///   cancelling or superseding a turn immediately aborts in-flight embedding
+///   HTTP work and returns `Ok(None)` without installing a stale index.
+pub(crate) async fn retrieve_excerpts_cancellable<F>(
+    cache: &tokio::sync::Mutex<Option<ChatDocIndex>>,
+    documents: &[ChatDocumentInput],
+    query: &str,
+    make_embeddings: F,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> AppResult<Option<Vec<(String, String)>>>
+where
+    F: FnOnce() -> AppResult<EmbeddingGenerator>,
+{
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+
+    // 1. Short lock: check for a matching cached index and clone its Arc handle.
+    let cached = {
+        let slot = cache.lock().await;
+        slot.as_ref().filter(|i| i.matches(documents)).cloned()
+    };
+
+    // 2. On cache miss, build WITHOUT holding `cache`, racing cancellation.
+    let index = match cached {
+        Some(existing) => existing,
+        None => {
+            let embeddings = make_embeddings()?;
+            let built = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                res = ChatDocIndex::build(documents, embeddings) => res?,
+            };
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let mut slot = cache.lock().await;
+            *slot = Some(built.clone());
+            built
+        }
+    };
+
+    // 3. Retrieve WITHOUT holding `cache`, racing cancellation.
+    let excerpts = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(None),
+        res = index.retrieve(query) => res?,
+    };
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(excerpts))
 }
 
 /// Compose the retrieval query for chart-review mode.
@@ -457,6 +524,88 @@ mod tests {
                 .iter()
                 .any(|(name, content)| name == "labs.pdf" && content.contains("hba1c")),
             "excerpt must map to the right document: {excerpts:?}"
+        );
+    }
+
+    /// P2-25 regression: while `retrieve_excerpts_cancellable` is running an
+    /// embedding build, `chat_doc_index` MUST NOT be locked (so
+    /// `chat_clear_documents` / superseding streams never block), and
+    /// cancelling the token must abort the build immediately without waiting
+    /// for the slow embedding server.
+    #[tokio::test]
+    async fn retrieve_excerpts_releases_cache_lock_during_build_and_honors_cancel() {
+        use std::time::{Duration, Instant};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Delay embedding response for 20 seconds to simulate a large chart drop.
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(20))
+                    .set_body_json(serde_json::json!({
+                        "data": [{ "embedding": [1.0, 0.0] }]
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(None::<ChatDocIndex>));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let docs = vec![doc("huge.pdf", &"clinical note ".repeat(300))];
+
+        let cache_for_task = Arc::clone(&cache);
+        let cancel_for_task = cancel.clone();
+        let uri = server.uri();
+        let handle = tokio::spawn(async move {
+            retrieve_excerpts_cancellable(
+                &cache_for_task,
+                &docs,
+                "medications?",
+                move || EmbeddingGenerator::new_openai_compatible(Some(&uri), None),
+                &cancel_for_task,
+            )
+            .await
+        });
+
+        // Wait until the build task has actually issued its HTTP embedding call
+        // (up to 5s under heavy parallel test CPU contention).
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_deadline {
+            if server
+                .received_requests()
+                .await
+                .is_some_and(|r| !r.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Cache mutex must be free while build is in flight (chat_clear_documents unblocked).
+        assert!(
+            cache.try_lock().is_ok(),
+            "chat_doc_index mutex must NOT be held across ChatDocIndex::build"
+        );
+
+        // Cancel mid-build — must return Ok(None) promptly, well under the 20s delay.
+        let cancel_start = Instant::now();
+        cancel.cancel();
+        let res = handle
+            .await
+            .unwrap()
+            .expect("cancelled build returns Ok(None)");
+        assert!(res.is_none(), "cancelled retrieval must return Ok(None)");
+        assert!(
+            cancel_start.elapsed() < Duration::from_secs(2),
+            "cancellation must abort build immediately, took {:?}",
+            cancel_start.elapsed()
+        );
+        assert!(
+            cache.lock().await.is_none(),
+            "cancelled build must not install a partial/stale index"
         );
     }
 }

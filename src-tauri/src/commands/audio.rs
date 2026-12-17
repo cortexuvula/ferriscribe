@@ -357,6 +357,14 @@ async fn take_capture_handle_for_stop(state: &AppState) -> AppResult<Option<Send
         if wrapper.0.is_some() {
             return Ok(Some(wrapper));
         }
+        // A Translate-tab capture shares `recording_active` but stores its
+        // handle in `state.translation.capture`, not `state.capture_handle`.
+        // Return `Ok(None)` immediately without waiting out the startup
+        // window or clearing the shared flag while a translation capture is
+        // live (P2-19).
+        if state.translation.lock().await.capture.is_some() {
+            return Ok(None);
+        }
         // No handle: nothing running at all, or a start still in flight?
         if !*state.recording_active.lock().await {
             return Ok(None);
@@ -661,7 +669,11 @@ pub(crate) fn verify_and_finalize_local(
     let ciphertext = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) => {
-            tracing::error!(error = %e, path = %path.display(), "cannot read artifact for full AEAD verification");
+            tracing::error!(
+                recording_id = %rec_id,
+                io_kind = crate::phi_safe_log::io_error_kind(&e),
+                "cannot read artifact for full AEAD verification"
+            );
             return false;
         }
     };
@@ -1661,6 +1673,67 @@ mod tests {
         assert!(
             check_recording_audio_levels_inner(&db, tmp.path(), &rec.id).is_err(),
             "trashed recording must be rejected"
+        );
+    }
+
+    /// P2-19 regression: `take_capture_handle_for_stop` must return `Ok(None)`
+    /// immediately and leave `recording_active == true` when a Translate-tab
+    /// capture owns the shared capture slot.
+    #[tokio::test]
+    async fn take_capture_handle_for_stop_preserves_flag_during_translation_capture() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (state, _rec_id) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                medical_core::types::settings::AppConfig::default(),
+                "test",
+            )
+            .await;
+        *state.recording_active.lock().await = true;
+        state.translation.lock().await.capture = Some(crate::state::TranslationCapture {
+            handle: SendCaptureHandle(None, None),
+            wav_path: tmp.path().join("utterance.wav"),
+            speaker: medical_translation::session::Speaker::Patient,
+            started_at: Instant::now(),
+        });
+
+        let start = Instant::now();
+        let taken = take_capture_handle_for_stop(&state)
+            .await
+            .expect("must not time out or error");
+        assert!(
+            taken.is_none(),
+            "no medical capture handle should be returned while translation capture is live"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "must return immediately instead of waiting out the 15 s startup window"
+        );
+        assert!(
+            *state.recording_active.lock().await,
+            "shared recording_active flag must remain true while translation capture is live"
+        );
+    }
+
+    /// P0-4 regression: `verify_and_finalize_local` must log `recording_id` and
+    /// `io_error_kind`, never `%path.display()` (which can embed imported
+    /// filenames containing PHI).
+    #[test]
+    fn verify_and_finalize_local_does_not_log_file_path() {
+        let src = include_str!("audio.rs");
+        let fn_start = src
+            .find("pub(crate) fn verify_and_finalize_local(")
+            .expect("verify_and_finalize_local present");
+        let fn_end = src[fn_start..]
+            .find("pub(crate) fn encrypt_stopped_recording(")
+            .expect("next fn present");
+        let body = &src[fn_start..fn_start + fn_end];
+        assert!(
+            !body.contains("path.display()"),
+            "verify_and_finalize_local must not log path.display()"
+        );
+        assert!(
+            body.contains("io_error_kind"),
+            "verify_and_finalize_local must classify I/O error via phi_safe_log::io_error_kind"
         );
     }
 }

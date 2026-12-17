@@ -439,14 +439,17 @@ pub(crate) async fn apply_generated_draft_inner(
         });
     }
 
-    // Idempotent lost-ACK replay: the exact same operation id on an
+    // Idempotent lost-ACK replay: the exact same explicit operation id on an
     // already-applied draft returns the original result without a second
-    // mutation. Any other non-unapplied state refuses.
+    // mutation. Require `Some(a) == Some(b)` so two missing operation IDs
+    // `(None, None)` never falsely match as a replay (P1-29).
     match draft.lifecycle_state {
         medical_db::generated_drafts::DraftLifecycle::Applied => {
-            if draft.applied_operation_id == operation_id {
+            if let (Some(applied_op), Some(req_op)) = (draft.applied_operation_id, operation_id)
+                && applied_op == req_op
+            {
                 return Ok(ApplyDraftResult::Replayed {
-                    operation_id: operation_id.map(|id| id.to_string()).unwrap_or_default(),
+                    operation_id: req_op.to_string(),
                     result_generation: draft
                         .applied_result_generation
                         .map(|g| g.to_string())
@@ -573,19 +576,43 @@ pub(crate) async fn apply_generated_draft_inner(
             });
         }
 
-        // Re-verify draft is unapplied inside the transaction.
+        // Re-verify draft lifecycle inside the IMMEDIATE transaction,
+        // including concurrent idempotent replay with the same explicit
+        // `operation_id` (P1-29).
         let draft_in_tx = GeneratedDraftsRepo::find_by_draft_id(&tx, &draft_id)?
             .ok_or_else(|| AppError::Other(format!("Draft {draft_id} not found")))?;
 
-        if !matches!(
-            draft_in_tx.lifecycle_state,
-            medical_db::generated_drafts::DraftLifecycle::Unapplied
-        ) {
-            let _ = tx.rollback();
-            return Ok(ApplyDraftResult::Conflict {
-                message: format!("Draft is already {}", draft_in_tx.lifecycle_state.as_str()),
-                current_generation: expected_generation.to_string(),
-            });
+        match draft_in_tx.lifecycle_state {
+            medical_db::generated_drafts::DraftLifecycle::Unapplied => {}
+            medical_db::generated_drafts::DraftLifecycle::Applied => {
+                let _ = tx.rollback();
+                if let (Some(applied_op), Some(req_op)) =
+                    (draft_in_tx.applied_operation_id, operation_id)
+                    && applied_op == req_op
+                {
+                    return Ok(ApplyDraftResult::Replayed {
+                        operation_id: req_op.to_string(),
+                        result_generation: draft_in_tx
+                            .applied_result_generation
+                            .map(|g| g.to_string())
+                            .unwrap_or_default(),
+                    });
+                }
+                return Ok(ApplyDraftResult::Conflict {
+                    message: format!(
+                        "Draft is already applied under a different operation ({:?})",
+                        draft_in_tx.applied_operation_id
+                    ),
+                    current_generation: expected_generation.to_string(),
+                });
+            }
+            medical_db::generated_drafts::DraftLifecycle::Dismissed => {
+                let _ = tx.rollback();
+                return Ok(ApplyDraftResult::Conflict {
+                    message: "Draft was dismissed and can no longer be applied".into(),
+                    current_generation: expected_generation.to_string(),
+                });
+            }
         }
 
         // Re-verify identity inside the transaction (authoritative check).
@@ -727,4 +754,129 @@ pub async fn retry_preserve_generated_draft(
     .map_err(crate::commands::join_err)??;
 
     Ok(detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use medical_core::types::settings::AppConfig;
+    use medical_db::generated_drafts::{ConflictReason, NewGeneratedDraft};
+
+    async fn test_state_with_unapplied_draft() -> (Arc<AppState>, Uuid, Uuid, Uuid, i64) {
+        let (state, rec_id_str) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                AppConfig::default(),
+                "Patient reports headache.",
+            )
+            .await;
+        let rec_id = Uuid::parse_str(&rec_id_str).expect("valid uuid");
+        let (incarnation, soap_gen, draft_id) = {
+            let conn = state.db.conn().expect("conn");
+            let snap = ContentIdentityRepo::snapshot(&conn, &rec_id).expect("snapshot");
+            let soap_gen = snap
+                .fields
+                .iter()
+                .find(|f| f.field == ContentField::SoapNote)
+                .map(|f| f.generation)
+                .unwrap();
+            let tx = medical_db::unchecked_transaction_immediate(&conn).expect("tx");
+            let job_id = Uuid::new_v4();
+            let existing = GeneratedDraftsRepo::insert_in_tx(
+                &tx,
+                &NewGeneratedDraft {
+                    job_id,
+                    recording_id: rec_id,
+                    incarnation: snap.incarnation,
+                    field: ContentField::SoapNote,
+                    doc_type: "soap".into(),
+                    body: "S: headache\nA: migraine\nP: rest".into(),
+                    bound_metadata_json: "{}".into(),
+                    captured_target_generation: soap_gen,
+                    captured_inputs_json: "{}".into(),
+                    observed_target_generation: soap_gen,
+                    provider_name: "ollama".into(),
+                    model_name: "test".into(),
+                    conflict_reason: ConflictReason::TargetModifiedSinceStart,
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .expect("insert draft");
+            assert!(existing.is_none(), "brand-new job_id must insert freshly");
+            let draft = GeneratedDraftsRepo::find_by_job_id(&tx, &job_id)
+                .expect("find draft")
+                .expect("inserted draft must exist");
+            tx.commit().expect("commit draft");
+            (snap.incarnation, soap_gen, draft.draft_id)
+        };
+        (Arc::new(state), rec_id, incarnation, draft_id, soap_gen)
+    }
+
+    /// P1-29 regression: two concurrent `apply_generated_draft_inner` calls
+    /// carrying the SAME `operation_id` must produce one `Applied` and one
+    /// `Replayed` (never `Conflict`), even when both pass the pre-tx `Unapplied`
+    /// check before either acquires admission.
+    #[tokio::test]
+    async fn concurrent_idempotent_apply_returns_replayed_not_conflict() {
+        let (state, rec_id, incarnation, draft_id, soap_gen) =
+            test_state_with_unapplied_draft().await;
+        let op_id = Uuid::new_v4();
+
+        let make_req = || ApplyDraftRequest {
+            draft_id: draft_id.to_string(),
+            expected_recording_id: rec_id.to_string(),
+            expected_incarnation: incarnation.to_string(),
+            expected_field: "soap_note".into(),
+            expected_generation: soap_gen.to_string(),
+            operation_id: Some(op_id.to_string()),
+        };
+
+        // Hold admission so BOTH concurrent calls pass the pre-tx `Unapplied`
+        // check and queue behind `acquire_producer_admission`, guaranteeing
+        // the second call sees `Applied` only inside the IMMEDIATE transaction.
+        let gate = state
+            .edit_coordinator
+            .acquire_producer_admission(rec_id, incarnation, ContentField::SoapNote)
+            .await;
+
+        let s1 = Arc::clone(&state);
+        let req1 = make_req();
+        let h1 = tokio::spawn(async move { apply_generated_draft_inner(None, &s1, req1).await });
+
+        let s2 = Arc::clone(&state);
+        let req2 = make_req();
+        let h2 = tokio::spawn(async move { apply_generated_draft_inner(None, &s2, req2).await });
+
+        // Yield briefly so both tasks pass the pre-tx read and park on admission.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(gate);
+
+        let r1 = h1.await.unwrap().expect("call 1 ok");
+        let r2 = h2.await.unwrap().expect("call 2 ok");
+
+        let outcomes = [r1, r2];
+        let applied = outcomes
+            .iter()
+            .filter(|r| matches!(r, ApplyDraftResult::Applied { .. }))
+            .count();
+        let replayed = outcomes
+            .iter()
+            .filter(|r| matches!(r, ApplyDraftResult::Replayed { .. }))
+            .count();
+        assert_eq!(applied, 1, "expected exactly one Applied: {outcomes:?}");
+        assert_eq!(
+            replayed, 1,
+            "second concurrent call with same operation_id must return Replayed, not Conflict: {outcomes:?}"
+        );
+
+        // And a subsequent call with `operation_id: None` must NOT replay.
+        let mut none_req = make_req();
+        none_req.operation_id = None;
+        let r_none = apply_generated_draft_inner(None, &state, none_req)
+            .await
+            .expect("none op call ok");
+        assert!(
+            matches!(r_none, ApplyDraftResult::Conflict { .. }),
+            "missing operation_id must never match as an idempotent replay: {r_none:?}"
+        );
+    }
 }

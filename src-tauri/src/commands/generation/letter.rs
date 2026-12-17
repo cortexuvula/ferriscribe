@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::state::AppState;
 
 use super::super::specialty::resolve_specialty_prompt;
-use super::e2_publish::{ProducerPublishOutcome, capture_start_snapshot};
+use super::e2_publish::ProducerPublishOutcome;
 use super::helpers::{
     acquire_generation_lock, context_metadata_patch, ensure_prompt_within_cap,
     fold_structured_context, fresh_stats_patch, generate_from_soap, load_recording_and_settings,
@@ -98,15 +98,16 @@ async fn generate_letter_inner(
     let specialty_body = resolve_specialty_prompt(state, &config, PackDocType::Letter).await?;
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
-    let letter_start = capture_start_snapshot(
+    let letter_start = super::e2_publish::capture_start_snapshot_async(
         &state.db,
-        &recording.id,
+        recording.id,
         ContentField::Letter,
         &[ContentField::Transcript, ContentField::SoapNote],
         &settings.ai_provider,
         &settings.model,
         "letter",
-    )?;
+    )
+    .await?;
 
     // C1: prompts/stats read the COHERENT captured snapshot — never the
     // earlier load.

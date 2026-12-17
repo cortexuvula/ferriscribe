@@ -10,7 +10,7 @@ use tracing::{debug, info};
 use crate::state::AppState;
 
 use super::super::specialty::resolve_specialty_prompt;
-use super::e2_publish::{ProducerPublishOutcome, capture_start_snapshot};
+use super::e2_publish::ProducerPublishOutcome;
 use super::helpers::{
     acquire_generation_lock, build_completion_request, context_metadata_patch,
     ensure_nonempty_output, ensure_prompt_within_cap, fold_structured_context, fresh_stats_patch,
@@ -121,15 +121,16 @@ async fn generate_peer_discussion_inner(
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     let model_name = settings.model.clone();
-    let peer_start = capture_start_snapshot(
+    let peer_start = super::e2_publish::capture_start_snapshot_async(
         &state.db,
-        &recording.id,
+        recording.id,
         ContentField::PeerDiscussion,
         &[ContentField::Transcript],
         &settings.ai_provider,
         &model_name,
         "peer_discussion",
-    )?;
+    )
+    .await?;
 
     // C1: prompts/stats read the COHERENT captured snapshot — never the
     // earlier load.

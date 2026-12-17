@@ -300,6 +300,27 @@ pub async fn chat_send(
     chat_send_inner(&state, messages, model, system_prompt).await
 }
 
+/// Emit a terminal `chat-done` (`finish_reason: "cancelled"`) and clear the
+/// active-stream cancel slot if `stream_id` still owns it. Used when a stream
+/// is cancelled or superseded during preflight, document indexing, or stream
+/// startup before the background worker task is spawned (P2-25).
+async fn finish_cancelled_chat_stream(app: &tauri::AppHandle, state: &AppState, stream_id: &str) {
+    {
+        let mut slot = state.chat_stream_cancel.lock().await;
+        if slot.as_ref().is_some_and(|(id, _)| id == stream_id) {
+            *slot = None;
+        }
+    }
+    let _ = app.emit(
+        "chat-done",
+        DonePayload {
+            stream_id: stream_id.to_string(),
+            usage: None,
+            finish_reason: Some("cancelled".to_string()),
+        },
+    );
+}
+
 /// Streaming chat completion via Tauri events.
 ///
 /// Emits the following events on the given `AppHandle`, every payload
@@ -337,19 +358,40 @@ pub async fn chat_stream(
     };
 
     // Load full config for pre-flight (also provides model/temperature).
-    let cfg = crate::commands::load_app_config(&state.db, "chat").await?;
+    let cfg = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            finish_cancelled_chat_stream(&app, &state, &stream_id).await;
+            return Ok(());
+        }
+        res = crate::commands::load_app_config(&state.db, "chat") => res?,
+    };
     let settings_model = cfg.ai_model.clone();
     let settings_temp = cfg.temperature;
 
-    // Capture frozen dispatch FIRST and preflight that exact bound target.
-    let dispatch = crate::commands::providers::capture_active_ai_dispatch(&state).await?;
-    crate::commands::providers::preflight_ai_dispatch(
-        &state,
-        medical_core::preflight::CommandKind::Chat,
-        &cfg,
-        &dispatch,
-    )
-    .await?;
+    // Capture frozen dispatch FIRST and preflight that exact bound target,
+    // honoring cancellation/superseding during preflight (P2-25).
+    let dispatch = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            finish_cancelled_chat_stream(&app, &state, &stream_id).await;
+            return Ok(());
+        }
+        res = crate::commands::providers::capture_active_ai_dispatch(&state) => res?,
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            finish_cancelled_chat_stream(&app, &state, &stream_id).await;
+            return Ok(());
+        }
+        res = crate::commands::providers::preflight_ai_dispatch(
+            &state,
+            medical_core::preflight::CommandKind::Chat,
+            &cfg,
+            &dispatch,
+        ) => res?,
+    };
     let provider = dispatch.provider;
 
     // Retrieval query for chart-review mode — composed BEFORE `messages`
@@ -376,20 +418,30 @@ pub async fn chat_stream(
             )));
         }
         let base = resolve_system_prompt(system_prompt).expect("resolver always returns Some");
-        let mut slot = state.chat_doc_index.lock().await;
         let docs = documents.as_deref().expect("non-empty checked above");
-        if slot.as_ref().is_none_or(|i| !i.matches(docs)) {
-            let embeddings = chat_docs::embeddings_for_config(&cfg)?;
-            *slot = Some(chat_docs::ChatDocIndex::build(docs, embeddings).await?);
-        }
-        let index = slot.as_ref().expect("just built or reused");
-        let excerpts = index.retrieve(&retrieval_query).await?;
+        let Some(excerpts) = chat_docs::retrieve_excerpts_cancellable(
+            &state.chat_doc_index,
+            docs,
+            &retrieval_query,
+            || chat_docs::embeddings_for_config(&cfg),
+            &cancel,
+        )
+        .await?
+        else {
+            finish_cancelled_chat_stream(&app, &state, &stream_id).await;
+            return Ok(());
+        };
         let mut prompt = base;
         prompt.push_str(&chat_docs::build_excerpt_section(&excerpts));
         prompt
     } else {
         compose_system_prompt(system_prompt, documents.as_deref())?
     };
+
+    if cancel.is_cancelled() {
+        finish_cancelled_chat_stream(&app, &state, &stream_id).await;
+        return Ok(());
+    }
 
     let request = CompletionRequest {
         model: model.unwrap_or(settings_model),
@@ -402,10 +454,13 @@ pub async fn chat_stream(
 
     debug!("chat_stream: calling provider '{}'", provider.name());
 
-    let mut stream = provider
-        .complete_stream(request)
-        .await
-        .map_err(|e| match e {
+    let mut stream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            finish_cancelled_chat_stream(&app, &state, &stream_id).await;
+            return Ok(());
+        }
+        res = provider.complete_stream(request) => res.map_err(|e| match e {
             // Preserve EndpointOffline as-is so the frontend dialog can fire.
             AppError::EndpointOffline { .. } => e,
             // For other errors, keep the existing nicer wrapping.
@@ -413,7 +468,8 @@ pub async fn chat_stream(
                 "Failed to start streaming: {}",
                 super::unwrap_app_error_message(e)
             )),
-        })?;
+        })?,
+    };
 
     // Consume the stream in a background task so the command returns immediately.
     // The worker returns AppResult<()> so the supervisor below can emit a

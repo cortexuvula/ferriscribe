@@ -8,7 +8,7 @@ use tracing::debug;
 use crate::state::AppState;
 
 use super::super::specialty::resolve_specialty_prompt;
-use super::e2_publish::{ProducerPublishOutcome, capture_start_snapshot};
+use super::e2_publish::ProducerPublishOutcome;
 use super::helpers::{
     acquire_generation_lock, build_completion_request, ensure_nonempty_output,
     ensure_prompt_within_cap, fresh_stats_patch, load_recording_and_settings, require_soap_note,
@@ -77,15 +77,16 @@ pub(crate) async fn generate_synopsis_inner(
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     let model_name = settings.model.clone();
-    let synopsis_start = capture_start_snapshot(
+    let synopsis_start = super::e2_publish::capture_start_snapshot_async(
         &state.db,
-        &recording.id,
+        recording.id,
         ContentField::Synopsis,
         &[ContentField::SoapNote],
         &settings.ai_provider,
         &model_name,
         "synopsis",
-    )?;
+    )
+    .await?;
 
     // C1: prompts/stats read the COHERENT captured snapshot — never the
     // earlier load.

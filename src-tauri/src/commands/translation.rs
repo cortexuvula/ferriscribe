@@ -367,7 +367,11 @@ async fn translate_utterance(
 /// Typed-input fallback: translate text the user typed (or pasted) as the
 /// given speaker, bypassing audio capture entirely.
 #[tauri::command]
-#[instrument(skip(state), name = "translation::text_utterance", fields(speaker = ?speaker))]
+#[instrument(
+    skip(state, text),
+    name = "translation::text_utterance",
+    fields(speaker = ?speaker, text_len = text.len())
+)]
 pub async fn translation_text_utterance(
     state: tauri::State<'_, AppState>,
     speaker: Speaker,
@@ -841,7 +845,11 @@ fn pick_voice_for_language<'a>(
 /// so it runs on a spawned task (the provider serializes utterances on its
 /// engine thread; it cannot interrupt one mid-speech).
 #[tauri::command]
-#[instrument(skip(state), name = "translation::speak", fields(text_len = text.len()))]
+#[instrument(
+    skip(state, text),
+    name = "translation::speak",
+    fields(text_len = text.len())
+)]
 pub async fn translation_speak(
     state: tauri::State<'_, AppState>,
     text: String,
@@ -1601,5 +1609,26 @@ mod tests {
                 .all(|request| request.method == "GET"),
             "the server was asked its engine, and no audio was uploaded"
         );
+    }
+
+    /// P0-3 regression: `translation_text_utterance` and `translation_speak`
+    /// must skip `text` in their `#[instrument(...)]` attributes so clinical
+    /// utterances never enter tracing spans or `ferri-scribe.log`.
+    #[test]
+    fn instrument_attributes_skip_phi_text_parameter() {
+        let src = include_str!("translation.rs");
+        for fn_name in [
+            "pub async fn translation_text_utterance(",
+            "pub async fn translation_speak(",
+        ] {
+            let fn_pos = src
+                .find(fn_name)
+                .unwrap_or_else(|| panic!("expected {fn_name} in translation.rs"));
+            let attr_window = &src[fn_pos.saturating_sub(200)..fn_pos];
+            assert!(
+                attr_window.contains("skip(state, text)") || attr_window.contains("skip_all"),
+                "{fn_name} must skip `text` in #[instrument]; found:\n{attr_window}"
+            );
+        }
     }
 }

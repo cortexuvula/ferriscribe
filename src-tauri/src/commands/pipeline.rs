@@ -51,7 +51,10 @@ pub(crate) struct PipelineResult {
 /// Progress is reported via `pipeline-progress` events so the frontend can
 /// track multiple concurrent pipelines by recording ID.
 #[tauri::command]
-#[instrument(skip(app, state, context), fields(recording_id = %recording_id))]
+#[instrument(
+    skip(app, state, context, patient_context),
+    fields(recording_id = %recording_id)
+)]
 pub async fn process_recording(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -139,7 +142,11 @@ pub async fn process_recording(
     match transcript_result {
         Err(e) => {
             let msg = e.to_string();
-            error!(error = %msg, "Pipeline failed at transcription stage");
+            error!(
+                recording_id = %rid,
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                "Pipeline failed at transcription stage"
+            );
             emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
             // Return the original typed error so the frontend receives a
             // structured {kind, message} payload instead of a plain string.
@@ -267,7 +274,11 @@ pub async fn process_recording(
         }
         Err(e) => {
             let msg = e.to_string();
-            error!(error = %msg, "Pipeline failed at SOAP generation stage");
+            error!(
+                recording_id = %rid,
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                "Pipeline failed at SOAP generation stage"
+            );
             emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
             Err(e)
         }
@@ -391,6 +402,27 @@ mod tests {
         assert!(
             msg.to_lowercase().contains("too long") || msg.contains("500"),
             "expected too-long error, got: {msg}"
+        );
+    }
+
+    /// P0-3 & P0-4 regression: `process_recording` must skip `patient_context`
+    /// in `#[instrument]` and must not log raw dynamic error strings (`error = %msg`)
+    /// that could carry imported audio filenames.
+    #[test]
+    fn process_recording_skips_patient_context_and_avoids_raw_error_logging() {
+        let src = include_str!("pipeline.rs");
+        let fn_pos = src
+            .find("pub async fn process_recording(")
+            .expect("process_recording present");
+        let attr_window = &src[fn_pos.saturating_sub(200)..fn_pos];
+        assert!(
+            attr_window.contains("patient_context") || attr_window.contains("skip_all"),
+            "process_recording must skip patient_context in #[instrument]; found:\n{attr_window}"
+        );
+        let code_before_tests = &src[..src.find("#[cfg(test)]").expect("tests mod")];
+        assert!(
+            !code_before_tests.contains("error!(error = %msg"),
+            "pipeline.rs must not log raw error text via `error!(error = %msg`"
         );
     }
 }

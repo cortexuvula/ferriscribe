@@ -132,6 +132,23 @@ pub fn validate_user_path(path: &str) -> AppResult<PathBuf> {
         return Err(AppError::Other("Path must be absolute".into()));
     }
 
+    // Reject symlinks (including dangling symlinks, where `p.exists()` is
+    // false and falling back to parent canonicalization would permit writing
+    // through the dangling link into a blocked directory).
+    match std::fs::symlink_metadata(&p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AppError::Other(
+                    "Access denied: symlinks are not allowed".into(),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(AppError::Other(format!("Invalid path: {e}")));
+        }
+    }
+
     // Normalize the path (resolves .. and .).
     let canonical = if p.exists() {
         p.canonicalize()
@@ -472,5 +489,22 @@ mod tests {
         assert!(validate_user_path(&auth_keys.to_string_lossy()).is_err());
         let bashrc = dir.path().join(".bashrc");
         assert!(validate_user_path(&bashrc.to_string_lossy()).is_err());
+
+        // P1-20 regression: reject both live and dangling symlinks.
+        let target_file = dir.path().join("real.txt");
+        std::fs::write(&target_file, "ok").unwrap();
+        let live_link = dir.path().join("live_link.txt");
+        std::os::unix::fs::symlink(&target_file, &live_link).unwrap();
+        assert!(
+            validate_user_path(&live_link.to_string_lossy()).is_err(),
+            "live symlink must be rejected"
+        );
+
+        let dangling_link = dir.path().join("dangling_link.txt");
+        std::os::unix::fs::symlink("/etc/ferriscribe_nonexistent_target", &dangling_link).unwrap();
+        assert!(
+            validate_user_path(&dangling_link.to_string_lossy()).is_err(),
+            "dangling symlink pointing into a blocked directory must be rejected"
+        );
     }
 }

@@ -366,7 +366,7 @@ fn compute_report(
         Repo::get(conn, recording.id, "referral"),
         &referral_now,
         recording.referral.as_deref(),
-        s_digest.as_deref(),
+        Some(s_digest.as_deref()),
     );
 
     // ── Letter (SOAP-derived) ───────────────────────────────────────────
@@ -380,7 +380,7 @@ fn compute_report(
         Repo::get(conn, recording.id, "letter"),
         &letter_now,
         recording.letter.as_deref(),
-        s_digest.as_deref(),
+        Some(s_digest.as_deref()),
     );
 
     // ── Peer discussion (transcript-mirroring) ──────────────────────────
@@ -408,6 +408,13 @@ fn compute_report(
 }
 
 /// Verdict for a derived type: output binding + own-input + source checks.
+///
+/// `source_digest_now`:
+/// - `None` when the doc type has no SOAP source binding (`peer_discussion`).
+/// - `Some(Some(hash))` when SOAP-derived and a non-empty SOAP note exists.
+/// - `Some(None)` when SOAP-derived and the source SOAP note was cleared/emptied
+///   (so a provenance row with `source_digest = Some(old_hash)` flags
+///   `source_changed` / `Stale` instead of falsely reporting `Fresh`, P2-21).
 fn derived_verdict(
     provenance: Result<
         Option<medical_db::generation_provenance::GenerationProvenance>,
@@ -415,7 +422,7 @@ fn derived_verdict(
     >,
     input_digest_now: &str,
     stored_output: Option<&str>,
-    source_digest_now: Option<&str>,
+    source_digest_now: Option<Option<&str>>,
 ) -> FreshnessVerdict {
     let p = match provenance {
         Ok(None) | Err(_) => return unknown_read("missing_provenance"),
@@ -430,7 +437,9 @@ fn derived_verdict(
     if p.input_digest != input_digest_now {
         reasons.push("inputs_changed");
     }
-    if source_digest_now.is_some() && p.source_digest.as_deref() != source_digest_now {
+    if let Some(current_source) = source_digest_now
+        && p.source_digest.as_deref() != current_source
+    {
         reasons.push("source_changed");
     }
 
@@ -529,5 +538,96 @@ mod tests {
         let stale_11 = compute_report(&conn, &rec, &cfg, &inputs);
         assert_eq!(stale_11.soap.status, FreshnessStatus::Stale);
         assert!(stale_11.soap.reasons.contains(&"inputs_changed"));
+    }
+
+    /// P2-21 regression: clearing the source SOAP note must mark SOAP-derived
+    /// documents (referral, letter) as `Stale` (`source_changed`) while leaving
+    /// transcript-based `peer_discussion` `Fresh`.
+    #[test]
+    fn clearing_soap_note_marks_referral_and_letter_stale_not_peer_discussion() {
+        let db = medical_db::Database::open_in_memory().expect("in-memory db");
+        let conn = db.conn().expect("conn");
+
+        let mut rec = Recording::new("Visit", "/tmp/visit.wav".into());
+        rec.transcript = Some("Patient reports knee pain.".into());
+        rec.soap_note = Some("S: Knee pain\nA: OA\nP: Physio".into());
+        rec.referral = Some("Dear Orthopedics, please evaluate knee OA.".into());
+        rec.letter = Some("To whom it may concern: patient has knee OA.".into());
+        rec.peer_discussion = Some("Discussed conservative management with Dr. Patel.".into());
+        medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert recording");
+
+        let cfg = AppConfig::default();
+        let inputs = CurrentDocInputs::default();
+        let soap_digest = text_digest(rec.soap_note.as_deref()).unwrap();
+
+        let ref_in = referral_input_digest(None, None, None, &cfg);
+        GenerationProvenanceRepo::upsert(
+            &conn,
+            &ProvenanceInsert {
+                recording_id: rec.id,
+                doc_type: "referral",
+                ai_provider: "ollama".into(),
+                ai_model: "test-model".into(),
+                input_digest: ref_in,
+                output_digest: text_digest(rec.referral.as_deref()).unwrap(),
+                source_digest: Some(soap_digest.clone()),
+            },
+        )
+        .unwrap();
+
+        let let_in = letter_input_digest(None, None, None, &cfg);
+        GenerationProvenanceRepo::upsert(
+            &conn,
+            &ProvenanceInsert {
+                recording_id: rec.id,
+                doc_type: "letter",
+                ai_provider: "ollama".into(),
+                ai_model: "test-model".into(),
+                input_digest: let_in,
+                output_digest: text_digest(rec.letter.as_deref()).unwrap(),
+                source_digest: Some(soap_digest),
+            },
+        )
+        .unwrap();
+
+        let peer_in = peer_input_digest(&rec, None, "", "", "", &cfg);
+        GenerationProvenanceRepo::upsert(
+            &conn,
+            &ProvenanceInsert {
+                recording_id: rec.id,
+                doc_type: "peer_discussion",
+                ai_provider: "ollama".into(),
+                ai_model: "test-model".into(),
+                input_digest: peer_in,
+                output_digest: text_digest(rec.peer_discussion.as_deref()).unwrap(),
+                source_digest: None,
+            },
+        )
+        .unwrap();
+
+        // Baseline: all three are Fresh while SOAP note is intact.
+        let before = compute_report(&conn, &rec, &cfg, &inputs);
+        assert_eq!(before.referral.status, FreshnessStatus::Fresh);
+        assert_eq!(before.letter.status, FreshnessStatus::Fresh);
+        assert_eq!(before.peer_discussion.status, FreshnessStatus::Fresh);
+
+        // Clear the SOAP note -> referral & letter must become Stale (`source_changed`),
+        // while peer_discussion (transcript-bound) remains Fresh.
+        rec.soap_note = None;
+        let after_none = compute_report(&conn, &rec, &cfg, &inputs);
+        assert_eq!(after_none.referral.status, FreshnessStatus::Stale);
+        assert!(after_none.referral.reasons.contains(&"source_changed"));
+        assert_eq!(after_none.letter.status, FreshnessStatus::Stale);
+        assert!(after_none.letter.reasons.contains(&"source_changed"));
+        assert_eq!(after_none.peer_discussion.status, FreshnessStatus::Fresh);
+
+        // Whitespace-only SOAP note behaves identically.
+        rec.soap_note = Some("   \n ".into());
+        let after_blank = compute_report(&conn, &rec, &cfg, &inputs);
+        assert_eq!(after_blank.referral.status, FreshnessStatus::Stale);
+        assert!(after_blank.referral.reasons.contains(&"source_changed"));
+        assert_eq!(after_blank.letter.status, FreshnessStatus::Stale);
+        assert!(after_blank.letter.reasons.contains(&"source_changed"));
+        assert_eq!(after_blank.peer_discussion.status, FreshnessStatus::Fresh);
     }
 }

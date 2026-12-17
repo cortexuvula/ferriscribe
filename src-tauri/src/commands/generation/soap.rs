@@ -13,7 +13,7 @@ use crate::edit_coordinator::RetryReservation;
 use crate::state::AppState;
 
 use super::super::specialty::resolve_specialty_prompt;
-use super::e2_publish::{ProducerPublishOutcome, capture_start_snapshot};
+use super::e2_publish::ProducerPublishOutcome;
 use super::helpers::{
     GenerationSettings, acquire_generation_lock, build_completion_request, ensure_nonempty_output,
     ensure_prompt_within_cap, load_recording_and_settings, patient_context_is_empty,
@@ -187,15 +187,16 @@ async fn generate_soap_after_started(
     // so a clinician edit during the awaited preflight/provider work can
     // never feed stale text to inference while newer identities certify it.
     let model_name = settings.model.clone();
-    let soap_start = capture_start_snapshot(
+    let soap_start = super::e2_publish::capture_start_snapshot_async(
         &state.db,
-        &recording.id,
+        recording.id,
         ContentField::SoapNote,
         &[ContentField::Transcript],
         provider.name(),
         &model_name,
         "soap",
-    )?;
+    )
+    .await?;
     // C1: the transcript that feeds inference comes from the coherent
     // capture — never the earlier load.
     let transcript = require_transcript(&soap_start.recording_snapshot)?;
@@ -301,29 +302,9 @@ async fn generate_soap_after_started(
         "ICD codes extracted from SOAP note"
     );
 
-    // ── Training-corpus capture ─────────────────────────────────────────
-    // The two helpers below are the entire training-capture surface of the
-    // SOAP path: gated on AppConfig.capture_for_training (default false),
-    // best-effort by construction — failures log at warn and NEVER break
-    // the SOAP workflow.
-
     // Validated by load_recording_and_settings; .ok() is purely defensive —
     // a malformed ID yields None and training capture is skipped.
     let recording_uuid = Uuid::parse_str(recording_id).ok();
-
-    let capture_generation_id = capture_training_generation(
-        &state.db,
-        recording_uuid,
-        config.capture_for_training,
-        template,
-        transcript,
-        context,
-        patient_context,
-        provider.name(),
-        &model_name,
-        &soap_text,
-    )
-    .await;
 
     // Build the metadata PATCH (applied to the row's CURRENT metadata at
     // persist time — the snapshot may be minutes stale, and a wholesale
@@ -410,6 +391,26 @@ async fn generate_soap_after_started(
 
     match outcome {
         ProducerPublishOutcome::Applied { .. } => {
+            // ── Training-corpus capture ─────────────────────────────────
+            // Only record into `generations` AFTER the publish actually
+            // applied (P1-26): inserting before `run_producer_publish` left
+            // unapplied conflict drafts at max `regeneration_seq`, so the
+            // clinician's next edit of the PREVIOUS note attached its
+            // `final_text` to the unapplied draft. Best-effort by
+            // construction — failures log at warn and never break SOAP.
+            let capture_generation_id = capture_training_generation(
+                &state.db,
+                recording_uuid,
+                config.capture_for_training,
+                template,
+                transcript,
+                context,
+                patient_context,
+                provider.name(),
+                &model_name,
+                &soap_text,
+            )
+            .await;
             finalize_training_generation(
                 &state.db,
                 capture_generation_id,
@@ -1255,5 +1256,128 @@ mod specialty_flow_tests {
             assert_eq!(codes[0]["code"], expected_code);
             assert_eq!(codes[0]["kind"], expected_kind);
         }
+    }
+
+    /// P1-26 regression: when SOAP v2 hits a publish conflict (`draft_retained`),
+    /// no row may be inserted into `generations`, so a subsequent clinician edit
+    /// of SOAP v1 still attaches `final_text` to SOAP v1's generation row rather
+    /// than an unapplied SOAP v2 row.
+    #[tokio::test]
+    async fn unapplied_conflict_soap_draft_does_not_corrupt_training_corpus() {
+        let mut config = base_config();
+        config.capture_for_training = true;
+
+        let provider_v1 = Arc::new(MockCompletionProvider::new(
+            "ollama",
+            "Subjective:\n- v1 chest pain\n\nAssessment:\n- v1 note",
+            200,
+        ));
+        let (state, recording_id) = build_test_state_with_provider(
+            config,
+            "Patient presents with chest pain.",
+            provider_v1,
+        )
+        .await;
+        let uuid = Uuid::parse_str(&recording_id).expect("valid uuid");
+
+        // 1. Clean SOAP v1 apply — records generation #1.
+        let out_v1 = generate_soap_inner(&state, None, &recording_id, None, None, None)
+            .await
+            .expect("v1 succeeds");
+        assert!(out_v1.is_applied(), "v1 must apply cleanly");
+
+        let list_gens = |db: &Arc<medical_db::Database>| -> Vec<(String, String, Option<String>)> {
+            let conn = db.conn().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, draft_text, final_text FROM generations \
+                         WHERE recording_id = ?1 ORDER BY regeneration_seq ASC",
+                )
+                .unwrap();
+            stmt.query_map([uuid.to_string()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+
+        let rows_after_v1 = list_gens(&state.db);
+        assert_eq!(rows_after_v1.len(), 1, "v1 must insert 1 generation row");
+        let v1_gen_id = rows_after_v1[0].0.clone();
+        let v1_draft = rows_after_v1[0].1.clone();
+
+        // 2. Swap provider to return SOAP v2 AND pause publication long enough
+        //    for an intervening clinician edit to advance the SOAP identity
+        //    generation so `run_producer_publish` returns `draft_retained`.
+        let provider_v2 = Arc::new(MockCompletionProvider::new(
+            "ollama",
+            "Subjective:\n- v2 conflicting draft\n\nAssessment:\n- v2 unapplied",
+            200,
+        ));
+        {
+            let mut reg = state.ai_providers.lock().await;
+            reg.register(provider_v2 as Arc<dyn medical_core::traits::AiProvider>);
+            reg.set_active("ollama");
+        }
+        // Pause just before publish so we can land an intervening edit while
+        // SOAP v2 is in flight, forcing `DraftRetained`.
+        let (entered_rx, release_tx, _complete_rx) =
+            state.edit_coordinator.pause_next_publication();
+        let db_for_edit = Arc::clone(&state.db);
+        let soap_v2_fut = generate_soap_inner(&state, None, &recording_id, None, None, None);
+        let conflict_driver = async move {
+            entered_rx.await.expect("publication entered");
+            let conn = db_for_edit.conn().unwrap();
+            let tx = medical_db::unchecked_transaction_immediate(&conn).unwrap();
+            medical_db::content_identity::ContentIdentityRepo::advance_in_tx(
+                &tx,
+                &uuid,
+                ContentField::SoapNote,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            let _ = release_tx.send(());
+        };
+        let (out_v2, ()) = tokio::join!(soap_v2_fut, conflict_driver);
+        let out_v2 = out_v2.expect("v2 returns conflict outcome");
+        assert_eq!(
+            out_v2.outcome, "draft_retained",
+            "intervening SOAP identity advance must retain conflict draft instead of applying"
+        );
+
+        // Unapplied conflict draft must NOT insert a second training row.
+        let rows_after_v2 = list_gens(&state.db);
+        assert_eq!(
+            rows_after_v2.len(),
+            1,
+            "unapplied conflict draft must not insert a generations row"
+        );
+
+        // 3. Clinician saves an edit to SOAP v1 — `update_final_text` must
+        //    update v1's generation row (not a bogus v2 row).
+        let clinician_edit = "Subjective:\n- v1 chest pain edited by clinician";
+        {
+            let conn = state.db.conn().unwrap();
+            crate::commands::recordings_edit::save_recording_field_inner(
+                Arc::clone(&state.db),
+                &conn,
+                &recording_id,
+                "soap_note",
+                clinician_edit,
+                true,
+            )
+            .expect("clinician edit succeeds");
+        }
+
+        let rows_after_edit = list_gens(&state.db);
+        assert_eq!(rows_after_edit.len(), 1);
+        assert_eq!(rows_after_edit[0].0, v1_gen_id);
+        assert_eq!(rows_after_edit[0].1, v1_draft);
+        assert_eq!(
+            rows_after_edit[0].2.as_deref(),
+            Some(clinician_edit),
+            "clinician edit of v1 must attach to v1's generation row"
+        );
     }
 }

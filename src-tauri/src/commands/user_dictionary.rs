@@ -78,8 +78,11 @@ fn dict_sse_reconnect_decision(
 async fn paired_dict_target(
     db: &Arc<medical_db::Database>,
 ) -> Option<(crate::commands::sharing::PairedConnection, String)> {
-    // Gate 1: the user must opt in to dictionary sync.
-    let config = crate::commands::settings::load_config_sync(db).ok()?;
+    // Gate 1: the user must opt in to dictionary sync. Offload SQLite read
+    // onto spawn_blocking so async workers never stall (P2-24).
+    let config = crate::commands::load_app_config(db, "user_dictionary")
+        .await
+        .ok()?;
     // Gate 2: this client must be paired with a server that advertises the
     // vocab port (the dictionary API rides on the same port as the vocab API).
     match dict_sse_reconnect_decision(

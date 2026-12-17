@@ -124,6 +124,15 @@ pub async fn transcribe_recording_inner(
     let mut dispatch = capture_dispatch(&state).await;
     transcription_preflight(&state, &mut dispatch, &app_config, language.as_deref()).await?;
 
+    // C2 / P1-27: reserve a bounded retry-capacity slot BEFORE setting the
+    // recording to `Processing`. A full pool refuses the new transcription
+    // cleanly without ever stranding the DB row in `Processing`. Moved into
+    // the backend publish task below so caller cancellation cannot release it.
+    let retry_reservation = state
+        .edit_coordinator
+        .reserve_retry_capacity()
+        .map_err(AppError::Other)?;
+
     // Step 3: Load the recording and mark as Processing — on a blocking thread.
     // Pre-flight passed, so it is now safe to advance the recording's status.
     //
@@ -155,14 +164,22 @@ pub async fn transcribe_recording_inner(
         recording.audio_path.clone()
     } else {
         // The stored path may be stale (user changed storage_path setting or
-        // moved files). Try the current recordings directory by filename.
-        if let Ok(dir) = resolve_recordings_dir(&state.db, &state.data_dir) {
+        // moved files). Try the current recordings directory by filename
+        // (offloading the settings DB lookup onto `spawn_blocking`).
+        let dir_res = {
+            let db = Arc::clone(&state.db);
+            let data_dir = state.data_dir.clone();
+            tokio::task::spawn_blocking(move || resolve_recordings_dir(&db, &data_dir))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+        if let Some(dir) = dir_res {
             if let Some(filename) = recording.audio_path.file_name() {
                 let candidate = dir.join(filename);
                 if candidate.exists() {
                     tracing::info!(
-                        original = %recording.audio_path.display(),
-                        resolved = %candidate.display(),
+                        recording_id = %uuid,
                         "Resolved stale audio_path to current recordings directory"
                     );
                     // Persist the corrected path so future retries work
@@ -185,7 +202,7 @@ pub async fn transcribe_recording_inner(
                     let db = Arc::clone(&state.db);
                     let candidate_for_db = candidate.clone();
                     let size = std::fs::metadata(&candidate).ok().map(|m| m.len());
-                    tokio::task::spawn_blocking(move || -> AppResult<()> {
+                    let relocate_res = tokio::task::spawn_blocking(move || -> AppResult<()> {
                         let _guard = match try_acquire_artifact_guard(
                             &data_dir,
                             ArtifactAccess::Mutation,
@@ -197,7 +214,8 @@ pub async fn transcribe_recording_inner(
                                 // transcription still uses the
                                 // resolved path.
                                 tracing::info!(
-                                    error = %e,
+                                    error_kind = crate::phi_safe_log::artifact_guard_error_kind(&e),
+                                    io_kind = crate::phi_safe_log::artifact_guard_io_kind(&e),
                                     recording_id = %rec_id,
                                     "transcription: artifact guard busy; stale-path repair deferred"
                                 );
@@ -224,40 +242,74 @@ pub async fn transcribe_recording_inner(
                         );
                         Ok(())
                     })
-                    .await
-                    .map_err(crate::commands::join_err)??;
+                    .await;
+                    match relocate_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            let err_msg = unwrap_app_error_message(e);
+                            return Err(AppError::processing(
+                                mark_recording_failed(&app, &state.db, recording, err_msg).await,
+                            ));
+                        }
+                        Err(e) => {
+                            let err_msg = format!("Task join error: {e}");
+                            return Err(AppError::Other(
+                                mark_recording_failed(&app, &state.db, recording, err_msg).await,
+                            ));
+                        }
+                    }
                     candidate
                 } else {
-                    let err_msg = format!("WAV file not found: {}", recording.audio_path.display());
+                    let err_msg = "WAV file not found for recording".to_string();
                     return Err(AppError::processing(
                         mark_recording_failed(&app, &state.db, recording, err_msg).await,
                     ));
                 }
             } else {
-                let err_msg = format!("WAV file not found: {}", recording.audio_path.display());
+                let err_msg = "WAV file not found for recording".to_string();
                 return Err(AppError::processing(
                     mark_recording_failed(&app, &state.db, recording, err_msg).await,
                 ));
             }
         } else {
-            let err_msg = format!("WAV file not found: {}", recording.audio_path.display());
+            let err_msg = "WAV file not found for recording".to_string();
             return Err(AppError::processing(
                 mark_recording_failed(&app, &state.db, recording, err_msg).await,
             ));
         }
     };
 
-    // Query persisted audio artifact lifecycle/digest so FINALIZED recordings
-    // verify their ciphertext SHA-256 and refuse plaintext downgrade (#23 / R2-4).
+    // Query persisted audio artifact lifecycle/digest on a blocking worker so
+    // FINALIZED recordings verify their ciphertext SHA-256 and refuse
+    // plaintext downgrade (#23 / R2-4 / P2-24 / P1-27).
     let (require_encrypted, expected_ciphertext_sha256) = {
-        let conn = state.db.conn()?;
-        let artifact =
-            medical_db::audio_artifacts::AudioArtifactsRepo::state(&conn, &recording.id)?;
-        let is_finalized = artifact
-            .as_ref()
-            .is_some_and(|s| s.lifecycle == medical_db::audio_artifacts::AudioLifecycle::Finalized);
-        let sha = artifact.and_then(|s| s.ciphertext_sha256);
-        (is_finalized, sha)
+        let db = Arc::clone(&state.db);
+        let rec_id = recording.id;
+        match tokio::task::spawn_blocking(move || -> AppResult<(bool, Option<String>)> {
+            let conn = db.conn()?;
+            let artifact = medical_db::audio_artifacts::AudioArtifactsRepo::state(&conn, &rec_id)?;
+            let is_finalized = artifact.as_ref().is_some_and(|s| {
+                s.lifecycle == medical_db::audio_artifacts::AudioLifecycle::Finalized
+            });
+            let sha = artifact.and_then(|s| s.ciphertext_sha256);
+            Ok((is_finalized, sha))
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                let err_msg = unwrap_app_error_message(e);
+                return Err(AppError::processing(
+                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
+                ));
+            }
+            Err(e) => {
+                let err_msg = format!("Task join error: {e}");
+                return Err(AppError::Other(
+                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
+                ));
+            }
+        }
     };
 
     // Load and decode the WAV file on a blocking thread (CPU-intensive for large files).
@@ -322,8 +374,8 @@ pub async fn transcribe_recording_inner(
     }
 
     if audio.samples.is_empty() {
-        let err_msg = format!("WAV file contains no audio samples: {}", wav_path.display());
-        tracing::error!("{err_msg}");
+        let err_msg = "WAV file contains no audio samples".to_string();
+        tracing::error!(recording_id = %uuid, "WAV file contains no audio samples");
         return Err(AppError::processing(
             mark_recording_failed(&app, &state.db, recording.clone(), err_msg).await,
         ));
@@ -356,23 +408,17 @@ pub async fn transcribe_recording_inner(
         return Err(AppError::Cancelled);
     }
 
-    // C2: reserve a bounded retry-capacity slot BEFORE the STT call. A
-    // full pool refuses the new transcription start cleanly here — never
-    // an eviction of an unpersisted transcript later. Moved into the
-    // backend publish task below so caller cancellation cannot release it.
-    let retry_reservation = state
-        .edit_coordinator
-        .reserve_retry_capacity()
-        .map_err(AppError::Other)?;
-
     // ── Capture pre-STT identity snapshot for CAS publish ─────────────
     // Provider/model are placeholders; the snapshot is cloned with the
-    // actual provider info after STT, before the publish call.
+    // actual provider info after STT, before the publish call. Route errors
+    // (e.g. concurrent soft-delete / DB failure) through `mark_recording_failed`
+    // so the row is never stranded in `Processing` and the UI spinner clears
+    // (P1-27).
     let pre_stt_snapshot: ProducerStartSnapshot = {
         let db = Arc::clone(&state.db);
         let rid = uuid;
         let empty_inputs: Vec<ContentField> = vec![];
-        tokio::task::spawn_blocking(move || -> AppResult<ProducerStartSnapshot> {
+        match tokio::task::spawn_blocking(move || -> AppResult<ProducerStartSnapshot> {
             capture_start_snapshot(
                 &db,
                 &rid,
@@ -384,7 +430,21 @@ pub async fn transcribe_recording_inner(
             )
         })
         .await
-        .map_err(crate::commands::join_err)??
+        {
+            Ok(Ok(snap)) => snap,
+            Ok(Err(e)) => {
+                let err_msg = unwrap_app_error_message(e);
+                return Err(AppError::processing(
+                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
+                ));
+            }
+            Err(e) => {
+                let err_msg = format!("Task join error: {e}");
+                return Err(AppError::Other(
+                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
+                ));
+            }
+        }
     };
 
     // --- emit: transcribing ---
@@ -765,19 +825,18 @@ pub async fn transcribe_recording_inner(
             // The coordinator-owned task already stored the transcript in
             // bounded retry memory (persist_orphaned_transcript plaintext
             // fallback REMOVED — C2). A Branch-C transaction rolled back,
-            // so complete the owned Processing status via one narrow
-            // best-effort write (qualified to Processing rows only).
+            // so recover the owned `Processing` status via one narrow
+            // best-effort `Processing`-qualified write — skipping mutation
+            // on `zero_row_update` and transitioning to `Failed` when no
+            // transcript persisted on the row (P1-28).
             {
                 let db = Arc::clone(&state.db);
                 let rid = persist_id;
+                let reason = conflict_reason.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(conn) = db.conn() {
-                        let _ = RecordingsRepo::set_processing_status(
-                            &conn,
-                            &rid,
-                            &ProcessingStatus::Completed {
-                                completed_at: Utc::now(),
-                            },
+                        let _ = recover_processing_status_after_preservation_failure(
+                            &conn, &rid, &reason,
                         );
                     }
                 })
@@ -795,6 +854,86 @@ pub async fn transcribe_recording_inner(
             })
         }
     }
+}
+
+/// Narrow, `Processing`-qualified status recovery after a `PreservationFailed`
+/// transcription publish (P1-28):
+/// - On `"zero_row_update"`, another writer already transitioned the row out of
+///   `Processing` (or trashed it) — skip mutation so `e2_publish`'s ownership
+///   guard is never defeated.
+/// - Otherwise, only update a row that is STILL active and in `Processing`:
+///   - If a non-empty transcript already exists on the row (re-transcription),
+///     transition to `Completed`.
+///   - If no transcript persisted on the row, transition to `Failed` (never
+///     falsely marking an untranscribed recording `Completed`).
+/// - Stamps the `processing_status` LWW revision in the same `IMMEDIATE`
+///   transaction when a row is actually updated.
+fn recover_processing_status_after_preservation_failure(
+    conn: &rusqlite::Connection,
+    recording_id: &Uuid,
+    conflict_reason: &str,
+) -> medical_db::DbResult<bool> {
+    if conflict_reason == "zero_row_update" {
+        return Ok(false);
+    }
+
+    let id_str = recording_id.to_string();
+    let tx = medical_db::unchecked_transaction_immediate(conn)?;
+
+    let existing_transcript: Option<Option<String>> = match tx.query_row(
+        "SELECT transcript FROM recordings
+          WHERE id = ?1 AND deleted_at IS NULL
+            AND processing_status LIKE '%\"status\":\"processing\"%'",
+        [&id_str],
+        |r| r.get(0),
+    ) {
+        Ok(val) => Some(val),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(medical_db::DbError::Sqlite(e)),
+    };
+
+    let Some(transcript_opt) = existing_transcript else {
+        let _ = tx.rollback();
+        return Ok(false);
+    };
+
+    let has_persisted_transcript = transcript_opt
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+
+    let now = Utc::now();
+    let now_rfc3339 = now.to_rfc3339();
+    let next_status = if has_persisted_transcript {
+        ProcessingStatus::Completed { completed_at: now }
+    } else {
+        ProcessingStatus::Failed {
+            error: "Transcript could not be saved; retry from the editor banner.".to_string(),
+            retry_count: 0,
+        }
+    };
+    let status_json = serde_json::to_string(&next_status)
+        .map_err(|e| medical_db::DbError::Migration(e.to_string()))?;
+
+    let affected = tx.execute(
+        "UPDATE recordings SET processing_status = ?1, updated_at = ?2
+          WHERE id = ?3 AND deleted_at IS NULL
+            AND processing_status LIKE '%\"status\":\"processing\"%'",
+        rusqlite::params![status_json, now_rfc3339, id_str],
+    )?;
+    if affected != 1 {
+        let _ = tx.rollback();
+        return Ok(false);
+    }
+
+    medical_db::content_sync::ContentSyncRepo::upsert_revision(
+        &tx,
+        recording_id,
+        "processing_status",
+        &now_rfc3339,
+        None,
+    )?;
+    tx.commit()?;
+    Ok(true)
 }
 
 /// Actual STT post-inference publication core. Metadata assembly and the
@@ -3391,5 +3530,153 @@ mod cohere_persistence_tests {
         filter_cross_segment_repetitions(&mut transcript);
         assert_eq!(transcript.segments.len(), 3);
         assert!(transcript.segments.iter().all(|s| s.text == text));
+    }
+
+    /// P1-28 regression: `recover_processing_status_after_preservation_failure`
+    /// must:
+    /// 1. Skip mutation on `zero_row_update` (never clobbering another writer's
+    ///    non-`Processing` status).
+    /// 2. Refuse to overwrite any row no longer in `Processing` (even for other
+    ///    conflict reasons).
+    /// 3. Transition a brand-new `Processing` row with no persisted transcript
+    ///    to `Failed` (never `Completed`).
+    /// 4. Transition a `Processing` row that already has a persisted transcript
+    ///    (re-transcription) to `Completed`.
+    #[test]
+    fn preservation_failed_status_recovery_respects_processing_guard_and_transcript_presence() {
+        let db = medical_db::Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+
+        // Case 1: `zero_row_update` skips mutation even if row is Failed or Processing.
+        let mut rec_zero = medical_core::types::recording::Recording::new(
+            "zero.wav",
+            std::path::PathBuf::from("/tmp/zero.wav"),
+        );
+        rec_zero.status = ProcessingStatus::Failed {
+            error: "concurrent cancel".into(),
+            retry_count: 0,
+        };
+        RecordingsRepo::insert(&conn, &rec_zero).unwrap();
+        let updated = recover_processing_status_after_preservation_failure(
+            &conn,
+            &rec_zero.id,
+            "zero_row_update",
+        )
+        .unwrap();
+        assert!(!updated, "zero_row_update must skip status mutation");
+        let after_zero = RecordingsRepo::get_by_id(&conn, &rec_zero.id).unwrap();
+        assert!(
+            matches!(
+                after_zero.status,
+                ProcessingStatus::Failed { ref error, .. } if error == "concurrent cancel"
+            ),
+            "existing Failed status must stay untouched: {:?}",
+            after_zero.status
+        );
+
+        // Case 2: Non-Processing row is never clobbered even on other reasons.
+        let updated_non_proc =
+            recover_processing_status_after_preservation_failure(&conn, &rec_zero.id, "update")
+                .unwrap();
+        assert!(
+            !updated_non_proc,
+            "row not in Processing must not be overwritten"
+        );
+        let after_non_proc = RecordingsRepo::get_by_id(&conn, &rec_zero.id).unwrap();
+        assert!(matches!(
+            after_non_proc.status,
+            ProcessingStatus::Failed { ref error, .. } if error == "concurrent cancel"
+        ));
+
+        // Case 3: Processing row with NO persisted transcript transitions to Failed.
+        let mut rec_new = medical_core::types::recording::Recording::new(
+            "new.wav",
+            std::path::PathBuf::from("/tmp/new.wav"),
+        );
+        rec_new.status = ProcessingStatus::Processing {
+            started_at: Utc::now(),
+        };
+        RecordingsRepo::insert(&conn, &rec_new).unwrap();
+        let updated_new =
+            recover_processing_status_after_preservation_failure(&conn, &rec_new.id, "update")
+                .unwrap();
+        assert!(updated_new, "Processing row should be recovered");
+        let after_new = RecordingsRepo::get_by_id(&conn, &rec_new.id).unwrap();
+        assert!(
+            matches!(after_new.status, ProcessingStatus::Failed { .. }),
+            "recording with no persisted transcript must transition to Failed, not Completed: {:?}",
+            after_new.status
+        );
+
+        // Case 4: Processing row WITH an already-persisted transcript (re-transcription)
+        // transitions back to Completed.
+        let mut rec_retrans = medical_core::types::recording::Recording::new(
+            "retrans.wav",
+            std::path::PathBuf::from("/tmp/retrans.wav"),
+        );
+        rec_retrans.transcript = Some("Existing persisted transcript".into());
+        rec_retrans.status = ProcessingStatus::Processing {
+            started_at: Utc::now(),
+        };
+        RecordingsRepo::insert(&conn, &rec_retrans).unwrap();
+        let updated_retrans =
+            recover_processing_status_after_preservation_failure(&conn, &rec_retrans.id, "update")
+                .unwrap();
+        assert!(updated_retrans);
+        let after_retrans = RecordingsRepo::get_by_id(&conn, &rec_retrans.id).unwrap();
+        assert!(
+            matches!(after_retrans.status, ProcessingStatus::Completed { .. }),
+            "re-transcription with persisted transcript should recover to Completed: {:?}",
+            after_retrans.status
+        );
+    }
+
+    /// P0-4 & P1-27 regression: `transcribe_recording_inner` must never log
+    /// `%recording.audio_path.display()`, `%candidate.display()`, or
+    /// `wav_path.display()`, must reserve retry capacity before writing
+    /// `Processing`, and must offload `AudioArtifactsRepo::state` onto
+    /// `spawn_blocking` (P2-24).
+    #[test]
+    fn transcribe_recording_inner_phi_safe_and_pre_stt_guard_invariants() {
+        let src = include_str!("inner.rs");
+        let fn_start = src
+            .find("pub async fn transcribe_recording_inner(")
+            .expect("transcribe_recording_inner present");
+        let fn_end = src[fn_start..]
+            .find("fn recover_processing_status_after_preservation_failure(")
+            .expect("helper present");
+        let body = &src[fn_start..fn_start + fn_end];
+
+        // P0-4: no audio_path / candidate / wav_path display in logs or errors.
+        assert!(
+            !body.contains("audio_path.display()"),
+            "transcribe_recording_inner must not format audio_path.display()"
+        );
+        assert!(
+            !body.contains("candidate.display()"),
+            "transcribe_recording_inner must not format candidate.display()"
+        );
+        assert!(
+            !body.contains("wav_path.display()"),
+            "transcribe_recording_inner must not format wav_path.display()"
+        );
+
+        // P1-27: retry capacity must be reserved BEFORE setting Processing.
+        let reserve_pos = body
+            .find("reserve_retry_capacity()")
+            .expect("reserve_retry_capacity present");
+        let processing_pos = body
+            .find("ProcessingStatus::Processing")
+            .expect("Processing write present");
+        assert!(
+            reserve_pos < processing_pos,
+            "reserve_retry_capacity must run before setting ProcessingStatus::Processing"
+        );
+
+        // P2-24: AudioArtifactsRepo::state runs inside spawn_blocking (not raw state.db.conn()).
+        assert!(
+            !body.contains("state.db.conn()?"),
+            "transcribe_recording_inner must not call state.db.conn() directly on async worker"
+        );
     }
 }

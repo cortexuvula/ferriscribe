@@ -84,6 +84,15 @@ pub fn export_support_bundle_inner(log_dir: &Path) -> AppResult<String> {
     Ok(scrubbed)
 }
 
+/// Validate `file_path` via [`crate::commands::validate_user_path`], generate
+/// the redacted support bundle from `log_dir`, and write it to disk.
+fn export_support_bundle_to_path(log_dir: &Path, file_path: &str) -> AppResult<()> {
+    let validated_path = crate::commands::validate_user_path(file_path)?;
+    let bundle = export_support_bundle_inner(log_dir)?;
+    std::fs::write(&validated_path, &bundle)?;
+    Ok(())
+}
+
 /// Export all app logs as a PHI-redacted plain-text file.
 ///
 /// Reads every `.log` file from the log directory, concatenates them,
@@ -100,15 +109,11 @@ pub async fn export_support_bundle(file_path: String) -> AppResult<()> {
     // path refuses while it runs rather than truncate it.
     let _export = crate::commands::quit::track_file_export();
 
-    // Both the log reading AND the file write happen on spawn_blocking so
-    // neither blocks the Tauri IPC thread.
-    tokio::task::spawn_blocking(move || -> AppResult<()> {
-        let bundle = export_support_bundle_inner(&log_dir)?;
-        std::fs::write(&file_path, &bundle)?;
-        Ok(())
-    })
-    .await
-    .map_err(crate::commands::join_err)?
+    // Path validation, log reading, AND file write all run on spawn_blocking
+    // so none block the Tauri IPC thread (P1-20).
+    tokio::task::spawn_blocking(move || export_support_bundle_to_path(&log_dir, &file_path))
+        .await
+        .map_err(crate::commands::join_err)?
 }
 
 #[cfg(test)]
@@ -169,5 +174,48 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let result = export_support_bundle_inner(dir.path());
         assert!(result.is_err(), "empty directory should error");
+    }
+
+    /// P1-20 regression: support bundle export must enforce `validate_user_path`
+    /// on IPC-supplied output paths (rejecting relative, system, dotfile, and
+    /// dangling symlink targets while allowing normal user paths).
+    #[cfg(unix)]
+    #[test]
+    fn export_support_bundle_validates_destination_path() {
+        let log_dir = TempDir::new().unwrap();
+        fs::write(
+            log_dir.path().join("ferri-scribe.log.2026-06-27"),
+            "2026-06-27 INFO test\n",
+        )
+        .unwrap();
+
+        assert!(
+            export_support_bundle_to_path(log_dir.path(), "relative/bundle.txt").is_err(),
+            "relative path must be rejected"
+        );
+        assert!(
+            export_support_bundle_to_path(log_dir.path(), "/etc/ferriscribe-bundle.txt").is_err(),
+            "system path must be rejected"
+        );
+
+        let out_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let bashrc = out_dir.path().join(".bashrc");
+        assert!(
+            export_support_bundle_to_path(log_dir.path(), &bashrc.to_string_lossy()).is_err(),
+            "blocked dotfile must be rejected"
+        );
+
+        let dangling = out_dir.path().join("dangling.txt");
+        std::os::unix::fs::symlink("/etc/ferriscribe_dangling_bundle", &dangling).unwrap();
+        assert!(
+            export_support_bundle_to_path(log_dir.path(), &dangling.to_string_lossy()).is_err(),
+            "dangling symlink must be rejected"
+        );
+
+        let good = out_dir.path().join("support-bundle.txt");
+        export_support_bundle_to_path(log_dir.path(), &good.to_string_lossy())
+            .expect("valid user path should succeed");
+        let written = fs::read_to_string(&good).unwrap();
+        assert!(written.contains("FerriScribe Support Bundle"));
     }
 }
