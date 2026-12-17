@@ -174,6 +174,12 @@ vi.mock('../components/RecordingHeader.svelte', async () => ({
 vi.mock('../components/BackupSetupNudge.svelte', async () => ({
   default: (await import('../../test/EmptyPeripheral.svelte')).default,
 }));
+vi.mock('../components/OcrDropZone.svelte', async () => ({
+  default: (await import('../../test/EmptyPeripheral.svelte')).default,
+}));
+vi.mock('../components/ConditionChips.svelte', async () => ({
+  default: (await import('../../test/EmptyPeripheral.svelte')).default,
+}));
 
 import RecordTab from './RecordTab.svelte';
 
