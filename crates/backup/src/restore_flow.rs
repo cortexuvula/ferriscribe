@@ -2295,6 +2295,7 @@ mod tests {
 
     #[test]
     fn inspect_restore_source_and_lease_bound_admission_revalidate_dest_and_residual_key() {
+        let _guard = serial_test_lock();
         let src = tempfile::tempdir().expect("src");
         let out = tempfile::tempdir().expect("out");
         let store = tempfile::tempdir().expect("store");

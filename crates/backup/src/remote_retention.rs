@@ -1053,11 +1053,11 @@ pub(crate) fn arm_state_write_failures(canonical_root: &Path, n: usize) {
 }
 
 #[cfg(test)]
-pub(crate) fn disarm_state_write_failures() {
+pub(crate) fn disarm_state_write_failures(canonical_root: &Path) {
     let mut g = STATE_WRITE_FAIL_NEXT
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    g.clear();
+    g.retain(|(r, _)| r != canonical_root);
 }
 
 /// Durable state write: private same-directory temp (0600) + fsync,
@@ -3043,7 +3043,7 @@ mod tests {
         // failed before any durable bytes) — retry succeeds.
         assert!(!root2.join(REMOTE_MANAGED_MARKER).exists());
         assert!(!root2.join(REMOTE_STATE_FILE).exists());
-        disarm_state_write_failures();
+        disarm_state_write_failures(&root2.canonicalize().unwrap());
         let owner2b = acquire_lifetime_owner(root2).unwrap();
         assert!(RemoteEngine::new(cfg.clone(), owner2b, 100, None).is_ok());
         // And on the FIRST root the bytes are unchanged by the injected
