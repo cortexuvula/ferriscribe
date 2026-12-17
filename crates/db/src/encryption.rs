@@ -84,7 +84,7 @@ use std::path::{Path, PathBuf};
 use crate::family_transition::{
     self, FamilyTransition, KeyAccount, KeyCommitPolicy, MemberRole, Stage, TransitionSecretStore,
 };
-use crate::ownership::DataDirLease;
+use crate::ownership::{DataDirLease, DataDirOwnershipToken};
 
 /// Outcome of a successful [`migrate_plaintext_to_encrypted`] call.
 pub struct MigrationOutcome {
@@ -422,6 +422,207 @@ fn run_migration_stages(
     })?;
 
     // T7: reopen the ACTUALLY placed family with the intended key.
+    op.final_verify(&|dir| {
+        let placed = dir.join("medical.db");
+        let conn = Connection::open(&placed).map_err(|e| format!("final open: {e}"))?;
+        apply_pragma_key(&conn, candidate).map_err(|e| format!("final key: {e}"))?;
+        verify_key(&conn).map_err(|e| format!("final verify read: {e}"))?;
+        Ok(())
+    })
+    .map_err(transition_err)?;
+    Ok(())
+}
+
+/// Recover from a staged plaintext SQLite backup into an encrypted SQLCipher
+/// `medical.db` inside a SINGLE [`TransitionKind::NativeRecovery`]
+/// [`FamilyTransition`].
+///
+/// Unlike raw file swap + second migration, this NEVER writes an unencrypted
+/// database over `db_path`:
+/// 1. binds & preserves the existing live destination family (`medical.db`,
+///    `-wal`, `-shm`) under `original/`;
+/// 2. exports `plaintext_source` directly into `op.replacement_dir()/medical.db`
+///    under a fresh 32-byte key and verifies table-by-table row counts;
+/// 3. stores + reads back the candidate key under the operation's protected
+///    `:new` account BEFORE placement;
+/// 4. atomically parks the original family (including stale `-wal`/`-shm`) and
+///    places the encrypted replacement via `park_and_place()`;
+/// 5. commits the primary key (`InstallOverwrite`, preserving `admitted_primary`
+///    under `:old`) and runs `final_verify()`, marking the journal `committed`.
+///
+/// On pre-park failure, `db_path` is untouched and the journal is marked
+/// `rolled-back` via `abort_unplaced` so no stale nonterminal journal leaks.
+/// On post-park failure, conditional key-aware rollback runs automatically.
+pub fn recover_plaintext_backup_with_authority(
+    plaintext_source: &Path,
+    db_path: &Path,
+    proof: &DataDirLease,
+    secrets: &dyn TransitionSecretStore,
+    primary_account: &str,
+    admitted_primary: Option<[u8; 32]>,
+) -> DbResult<MigrationOutcome> {
+    let data_dir = db_path
+        .parent()
+        .ok_or_else(|| crate::DbError::Other("db path has no parent".into()))?;
+    let canonical_data = std::fs::canonicalize(data_dir)
+        .map_err(|e| crate::DbError::Other(format!("canonicalize data dir: {e}")))?;
+    if proof.canonical_dir() != canonical_data {
+        return Err(crate::DbError::Other(format!(
+            "ownership proof covers {} but the database lives in {} — refusing to \
+             recover under a mismatched proof",
+            proof.canonical_dir().display(),
+            canonical_data.display()
+        )));
+    }
+
+    let mut op =
+        FamilyTransition::begin(data_dir, family_transition::TransitionKind::NativeRecovery)
+            .map_err(transition_err)?;
+    op.bind_destination(&[
+        ("medical.db", MemberRole::Main),
+        ("medical.db-wal", MemberRole::Wal),
+        ("medical.db-shm", MemberRole::Shm),
+    ])
+    .map_err(transition_err)?;
+
+    let candidate = generate_candidate_key();
+    let result = run_native_recovery_stages(
+        plaintext_source,
+        &mut op,
+        &candidate,
+        secrets,
+        primary_account,
+        admitted_primary,
+    );
+    match result {
+        Ok(()) => {
+            let recovery = op
+                .original_dir()
+                .join("medical.db")
+                .is_file()
+                .then(|| op.original_dir().join("medical.db"));
+            Ok(MigrationOutcome {
+                encrypted_path: db_path.to_path_buf(),
+                backup_deleted: false,
+                plaintext_recovery_copy: recovery,
+                db_key: candidate,
+                operation_id: op.operation_id().to_string(),
+            })
+        }
+        Err(e) => {
+            let msg = format!("{e}");
+            if matches!(
+                op.stage(),
+                Stage::OriginalParked
+                    | Stage::ReplacementPlaced
+                    | Stage::KeyCommitted
+                    | Stage::NeedsReconciliation
+            ) && op.disposition() == "active"
+            {
+                return match op.rollback_with_secrets(Some(&msg), secrets, primary_account, None) {
+                    Ok(_) => Err(crate::DbError::Other(format!(
+                        "recovery failed ({msg}); the original family was restored — \
+                         retry once the fault is resolved"
+                    ))),
+                    Err(rb) => Err(crate::DbError::Other(format!(
+                        "recovery failed ({msg}) AND rollback refused ({rb}): both \
+                         families and the protected key references are retained under \
+                         operation {} for reconciliation",
+                        op.operation_id()
+                    ))),
+                };
+            }
+            if op.disposition() == "active" {
+                let _ = op.abort_unplaced(&msg);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn run_native_recovery_stages(
+    plaintext_source: &Path,
+    op: &mut FamilyTransition,
+    candidate: &[u8; 32],
+    secrets: &dyn TransitionSecretStore,
+    primary_account: &str,
+    admitted_primary: Option<[u8; 32]>,
+) -> DbResult<()> {
+    // T1: preserve the complete existing destination family BEFORE any mutation.
+    op.preserve_original().map_err(transition_err)?;
+
+    // T3: export the staged plaintext backup directly into the operation's
+    // encrypted replacement directory (never touching live medical.db with plaintext).
+    let staged = op.replacement_dir().join("medical.db");
+    std::fs::create_dir_all(op.replacement_dir()).map_err(crate::DbError::Io)?;
+    {
+        let enc = Connection::open(&staged)
+            .map_err(|e| crate::DbError::Other(format!("open staged encrypted DB: {e}")))?;
+        apply_pragma_key(&enc, candidate)
+            .map_err(|e| crate::DbError::Other(format!("pragma key on staged DB: {e}")))?;
+        let plaintext_str = plaintext_source.to_string_lossy().replace('\'', "''");
+        enc.execute_batch(&format!(
+            "ATTACH DATABASE '{plaintext_str}' AS plaintext KEY '';\n\
+             SELECT sqlcipher_export('main', 'plaintext');\n\
+             DETACH DATABASE plaintext;"
+        ))
+        .map_err(|e| crate::DbError::Other(format!("sqlcipher_export: {e}")))?;
+    }
+
+    // T4: staged validation — table-by-table row counts against the plaintext source.
+    verify_row_counts(plaintext_source, &staged, candidate)?;
+
+    op.record_replacement_member("medical.db", MemberRole::Main)
+        .map_err(transition_err)?;
+    op.mark_replacement_verified().map_err(transition_err)?;
+
+    // T6 precondition: preserve candidate key under protected :new account
+    // with readback BEFORE placement.
+    let new_account = family_transition::key_account_name(op.operation_id(), KeyAccount::New);
+    secrets
+        .secret_set(&new_account, *candidate)
+        .map_err(|e| crate::DbError::Other(format!("protected candidate key store: {e}")))?;
+    match secrets.secret_get(&new_account) {
+        Ok(Some(k)) if k == *candidate => {}
+        Ok(Some(_)) => {
+            return Err(crate::DbError::Other(
+                "protected candidate key readback mismatch: stored key differs from candidate"
+                    .into(),
+            ));
+        }
+        Ok(None) => {
+            return Err(crate::DbError::Other(
+                "protected candidate key readback mismatch: key absent after store".into(),
+            ));
+        }
+        Err(e) => {
+            return Err(crate::DbError::Other(format!(
+                "protected candidate key readback failed: {e}"
+            )));
+        }
+    }
+
+    // T5: park the original family (including stale -wal/-shm) and place the
+    // validated encrypted replacement.
+    op.park_and_place().map_err(transition_err)?;
+
+    // T6: explicit primary-key commit under recovery authority.
+    op.commit_keys(
+        secrets,
+        primary_account,
+        admitted_primary,
+        admitted_primary,
+        *candidate,
+        KeyCommitPolicy::InstallOverwrite,
+    )
+    .map_err(|e| {
+        crate::DbError::Other(format!(
+            "primary key commit failed; the encrypted family is placed and its key is \
+             retained under the protected operation account for reconciliation: {e}"
+        ))
+    })?;
+
+    // T7: reopen the ACTUALLY placed family with the intended key and commit.
     op.final_verify(&|dir| {
         let placed = dir.join("medical.db");
         let conn = Connection::open(&placed).map_err(|e| format!("final open: {e}"))?;
@@ -1322,6 +1523,17 @@ mod win_retire {
 ///   the retired count.
 /// - Retires sidecars (`medical.db-shm`, `medical.db-wal`) BEFORE `medical.db`.
 pub fn retire_plaintext_recovery_copies(data_dir: &Path, proof: &DataDirLease) -> DbResult<usize> {
+    retire_plaintext_recovery_copies_with_token(data_dir, &proof.ownership_token())
+}
+
+/// Same as [`retire_plaintext_recovery_copies`], accepting an owned
+/// [`DataDirOwnershipToken`] minted from a held [`DataDirLease`] so async
+/// commands can offload multi-pass shredding to a blocking thread pool while
+/// the caller retains the lease.
+pub fn retire_plaintext_recovery_copies_with_token(
+    data_dir: &Path,
+    proof: &DataDirOwnershipToken,
+) -> DbResult<usize> {
     let canonical = std::fs::canonicalize(data_dir)
         .map_err(|e| crate::DbError::Other(format!("canonicalize data dir: {e}")))?;
     if proof.canonical_dir() != canonical {

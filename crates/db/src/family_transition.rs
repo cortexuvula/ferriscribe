@@ -1026,7 +1026,7 @@ impl FamilyTransition {
         for (rel, role) in members {
             let rel_path = safe_member_relative(rel)?;
             let abs = self.data_dir.join(&rel_path);
-            if !abs.exists() {
+            if check_no_symlink_presence(&abs)?.is_none() {
                 // Absent member: recorded as a name-only placeholder; it can
                 // never authorize rollback and any LATER appearance is an
                 // unknown member at placement time.
@@ -1166,7 +1166,7 @@ impl FamilyTransition {
                 format!("rebind of unbound member {rel}"),
             ));
         }
-        if !abs.exists() {
+        if check_no_symlink_presence(&abs)?.is_none() {
             // Sanctioned normalization may also REMOVE a member (e.g. the
             // checkpoint removing sidecars): record it absent.
             if let Some(rec) = self
@@ -1267,11 +1267,10 @@ impl FamilyTransition {
             let rel = safe_member_relative(&member.relative_path)?;
             let src = self.data_dir.join(&rel);
             if member.sha256.is_empty() {
-                if src.exists() {
+                if let Some(meta) = check_no_symlink_presence(&src)? {
                     let disposable = matches!(member.role, MemberRole::Wal | MemberRole::Shm)
-                        && std::fs::metadata(&src)
-                            .map(|m| m.len() == 0)
-                            .unwrap_or(false);
+                        && meta.is_file()
+                        && meta.len() == 0;
                     if !disposable {
                         return Err(TransitionError::MemberChanged(src));
                     }
@@ -1299,7 +1298,7 @@ impl FamilyTransition {
                 // park already completed, some replacement members were
                 // renamed in before the interruption). Anything else is an
                 // intervening writer and refuses.
-                if src.exists() {
+                if check_no_symlink_presence(&src)?.is_some() {
                     let is_our_placed_replacement = self
                         .journal
                         .replacement_members
@@ -1364,7 +1363,7 @@ impl FamilyTransition {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| TransitionError::Io(parent.to_path_buf(), e))?;
             }
-            if dst.exists() {
+            if check_no_symlink_presence(&dst)?.is_some() {
                 // Resume mid-place-loop (fault/crash BETWEEN member
                 // renames): this member may already have been placed by an
                 // earlier attempt of THIS operation. Accept ONLY the exact
@@ -1574,6 +1573,54 @@ impl FamilyTransition {
         Ok(())
     }
 
+    /// Terminal commit for a [`TransitionKind::Wipe`] transition after the
+    /// live DB family and keychain entry have been removed.
+    ///
+    /// Requires `kind == "wipe"` and `stage >= OriginalPreserved` (the
+    /// original family must be preserved before wipe). Syncs `data_dir` and
+    /// marks the journal `stage = "final-verified"`, `disposition = "committed"`
+    /// so subsequent startup finds no nonterminal transitions and boots cleanly
+    /// as a fresh install while retaining the preserved original under `original/`.
+    pub fn commit_wipe(&mut self) -> Result<(), TransitionError> {
+        if self.journal.kind != TransitionKind::Wipe.as_str() {
+            return Err(TransitionError::NeedsReconciliation(format!(
+                "commit_wipe is only valid for wipe transitions (found kind={})",
+                self.journal.kind
+            )));
+        }
+        self.require_stage(Stage::OriginalPreserved)?;
+        fsync_dir(&self.data_dir)?;
+        self.set_stage(Stage::FinalVerified)?;
+        self.journal.disposition = "committed".to_string();
+        self.journal.generation += 1;
+        self.write_journal()?;
+        Ok(())
+    }
+
+    /// Terminal abort for a transition that failed BEFORE `park_and_place`
+    /// mutated the live destination (`stage < OriginalParked`).
+    ///
+    /// Leaves any preserved original under `original/` untouched, records the
+    /// failure reason in `note`, and marks `disposition = "rolled-back"` so
+    /// startup does not treat an untouched destination as an interrupted swap.
+    pub fn abort_unplaced(&mut self, reason: &str) -> Result<(), TransitionError> {
+        let stage = self.stage();
+        if !matches!(
+            stage,
+            Stage::Prepared | Stage::OriginalPreserved | Stage::ReplacementVerified
+        ) {
+            return Err(TransitionError::StageOrder {
+                current: stage.as_str(),
+                required: "before original-parked",
+            });
+        }
+        self.journal.disposition = "rolled-back".to_string();
+        self.journal.note = format!("aborted before placement: {reason}");
+        self.journal.generation += 1;
+        self.write_journal()?;
+        Ok(())
+    }
+
     /// D7: conditional rollback. ONLY on the exact operation-owned current
     /// destination: every placed replacement member's identity AND digest
     /// are re-verified; new work, an unknown member, or a same-bytes
@@ -1686,7 +1733,7 @@ impl FamilyTransition {
         for member in self.journal.replacement_members.clone() {
             let rel = safe_member_relative(&member.relative_path)?;
             let abs = self.data_dir.join(&rel);
-            if !abs.exists() {
+            if check_no_symlink_presence(&abs)?.is_none() {
                 continue; // never placed, already retained, or already restored
             }
             let sha = match sha256_file(&abs) {
@@ -1974,13 +2021,12 @@ impl FamilyTransition {
             if member.sha256.is_empty() {
                 // Absent at admission. A WAL/SHM that reappeared ZERO-length
                 // is an artifact of our own read-only verification opens;
-                // anything else is a new writer.
-                if abs.exists() {
+                // anything else (including any symlink, live or dangling) refuses.
+                if let Some(meta) = check_no_symlink_presence(&abs)? {
                     let benign_zero_sidecar =
                         matches!(member.role, MemberRole::Wal | MemberRole::Shm)
-                            && std::fs::metadata(&abs)
-                                .map(|m| m.len() == 0)
-                                .unwrap_or(false);
+                            && meta.is_file()
+                            && meta.len() == 0;
                     if !benign_zero_sidecar {
                         return Err(TransitionError::MemberChanged(abs));
                     }
@@ -1996,7 +2042,7 @@ impl FamilyTransition {
             // member. A member parked by anything other than this
             // operation cannot sit inside this operation's 0700 directory.
             let parked = self.op_dir.join("parked").join(&rel);
-            if !abs.exists() && parked.exists() {
+            if check_no_symlink_presence(&abs)?.is_none() && parked.exists() {
                 if sha256_file(&parked)? != member.sha256 {
                     return Err(TransitionError::MemberChanged(parked));
                 }
@@ -2180,6 +2226,21 @@ fn restrict_dir(path: &Path) -> Result<(), TransitionError> {
     {
         let _ = path;
         Ok(())
+    }
+}
+
+/// Check whether `path` exists WITHOUT following symlinks.
+///
+/// Unlike `Path::exists()`, a dangling symlink does NOT look absent — it is
+/// immediately rejected with [`TransitionError::SymlinkMember`].
+fn check_no_symlink_presence(path: &Path) -> Result<Option<std::fs::Metadata>, TransitionError> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(TransitionError::Io(path.to_path_buf(), e)),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(TransitionError::SymlinkMember(path.to_path_buf()))
+        }
+        Ok(meta) => Ok(Some(meta)),
     }
 }
 
@@ -3928,5 +3989,94 @@ mod tests {
                 "expected safe_member_relative to accept {good:?}"
             );
         }
+    }
+
+    #[test]
+    fn commit_wipe_marks_wipe_transition_terminal_and_clears_nonterminal_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("medical.db"), b"encrypted-db").unwrap();
+
+        let mut op = FamilyTransition::begin(&data, TransitionKind::Wipe).unwrap();
+        op.bind_destination(&[
+            ("medical.db", MemberRole::Main),
+            ("medical.db-wal", MemberRole::Wal),
+            ("medical.db-shm", MemberRole::Shm),
+        ])
+        .unwrap();
+        op.preserve_original().unwrap();
+        assert_eq!(find_nonterminal_transitions(&data).unwrap().len(), 1);
+
+        std::fs::remove_file(data.join("medical.db")).unwrap();
+        op.commit_wipe().expect("commit_wipe succeeds");
+        assert_eq!(op.stage(), Stage::FinalVerified);
+        assert_eq!(op.disposition(), "committed");
+        assert!(
+            find_nonterminal_transitions(&data).unwrap().is_empty(),
+            "committed wipe must leave zero nonterminal transitions"
+        );
+
+        // Non-wipe transition must reject commit_wipe.
+        let mut non_wipe = FamilyTransition::begin(&data, TransitionKind::Migration).unwrap();
+        non_wipe
+            .bind_destination(&[("medical.db", MemberRole::Main)])
+            .unwrap();
+        non_wipe.preserve_original().unwrap();
+        assert!(non_wipe.commit_wipe().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_is_rejected_by_bind_destination_and_park_and_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        // 1. Dangling symlink at medical.db-wal during bind_destination must
+        // fail with SymlinkMember rather than being treated as absent.
+        let dangling_target = dir.path().join("does-not-exist");
+        std::fs::write(data.join("medical.db"), b"real-main").unwrap();
+        std::os::unix::fs::symlink(&dangling_target, data.join("medical.db-wal")).unwrap();
+
+        let mut op1 = FamilyTransition::begin(&data, TransitionKind::Migration).unwrap();
+        let err = op1
+            .bind_destination(&[
+                ("medical.db", MemberRole::Main),
+                ("medical.db-wal", MemberRole::Wal),
+                ("medical.db-shm", MemberRole::Shm),
+            ])
+            .expect_err("dangling symlink must be rejected at bind_destination");
+        assert!(
+            matches!(err, TransitionError::SymlinkMember(_)),
+            "expected SymlinkMember, got: {err:?}"
+        );
+        std::fs::remove_file(data.join("medical.db-wal")).unwrap();
+
+        // 2. Dangling symlink appearing at absent-at-admission medical.db-wal
+        // before park_and_place must fail with SymlinkMember in
+        // verify_bound_destination_unchanged / park_and_place.
+        let mut op2 = FamilyTransition::begin(&data, TransitionKind::Migration).unwrap();
+        op2.bind_destination(&[
+            ("medical.db", MemberRole::Main),
+            ("medical.db-wal", MemberRole::Wal),
+            ("medical.db-shm", MemberRole::Shm),
+        ])
+        .unwrap();
+        op2.preserve_original().unwrap();
+        std::fs::create_dir_all(op2.replacement_dir()).unwrap();
+        std::fs::write(op2.replacement_dir().join("medical.db"), b"new-main").unwrap();
+        op2.record_replacement_member("medical.db", MemberRole::Main)
+            .unwrap();
+        op2.mark_replacement_verified().unwrap();
+
+        std::os::unix::fs::symlink(&dangling_target, data.join("medical.db-wal")).unwrap();
+        let err2 = op2
+            .park_and_place()
+            .expect_err("dangling symlink appearing before park_and_place must be rejected");
+        assert!(
+            matches!(err2, TransitionError::SymlinkMember(_)),
+            "expected SymlinkMember, got: {err2:?}"
+        );
     }
 }

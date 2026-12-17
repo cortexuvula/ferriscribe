@@ -16,10 +16,14 @@
 //! # Extensions
 //!
 //! Per-recording patterns (patient name, datetime) are passed as
-//! [`Extension`]s via [`PhiRedactor::redact_with`]. Extensions run
-//! *before* the static patterns so a patient name like "John Smith" is
-//! replaced with `[PT_NAME]` before the EMAIL regex could match an email
-//! containing "smith". Use [`names::build_patient_name_extension`] and
+//! [`Extension`]s via [`PhiRedactor::redact_with`]. Structured static patterns
+//! (`SSN`, `PHONE`, `EMAIL`, `DOB`, `MRN`, `ADDRESS`, `ZIP`, `POSTAL`) run
+//! first, followed by structured extensions (such as datetime), and finally
+//! free-text patient-name extensions (`[PT_NAME]`). Running structured patterns
+//! first ensures compound identifiers like `"john.smith@acme-clinic.org"` or
+//! `"DOB: April 15, 1985"` are redacted whole instead of being fragmented into
+//! partial placeholders that would defeat `EMAIL` or `DOB` matching. Use
+//! [`names::build_patient_name_extension`] and
 //! [`datetime::build_datetime_extension`] rather than hand-rolling the
 //! regex — they handle possessives, salutations, and date-format edge
 //! cases.
@@ -105,9 +109,10 @@ lazy_static! {
 ///
 /// Built per-export from the recording's patient name (via
 /// [`names::build_patient_name_extension`]) and the datetime pattern (via
-/// [`datetime::build_datetime_extension`]). Extensions run *before* the
-/// static patterns in [`PhiRedactor::redact_with`] so they can catch
-/// identifiers that would otherwise collide with a static regex.
+/// [`datetime::build_datetime_extension`]). In [`PhiRedactor::redact_with`],
+/// structured static patterns run first, followed by non-name extensions
+/// (such as datetime), and finally `[PT_NAME]` extensions so free-text name
+/// replacements cannot break structured `EMAIL`, `DOB`, or date tokens.
 ///
 /// `Extension` is `Clone` so a single datetime extension can be reused
 /// across every row of a bulk export.
@@ -171,23 +176,32 @@ impl PhiRedactor {
         PATTERNS.iter().any(|p| p.regex.is_match(text))
     }
 
-    /// Same as [`PhiRedactor::redact`], but applies the given `extensions`
-    /// **first**, then the static patterns.
+    /// Same as [`PhiRedactor::redact`], but also applies the given `extensions`.
     ///
-    /// Extensions run before the static patterns so a patient name like
-    /// "John Smith" gets replaced with `[PT_NAME]` before the EMAIL regex
-    /// could try to match an email containing "smith". This ordering is
-    /// deliberate and should be preserved when adding new entry points.
+    /// Ordering is security-critical:
+    /// 1. Structured static patterns (`SSN`, `PHONE`, `EMAIL`, `DOB`, `MRN`,
+    ///    `ADDRESS`, `ZIP`, `POSTAL`) run **first** so compound tokens such as
+    ///    `john.smith@acme-clinic.org` or `DOB: April 15, 1985` are redacted
+    ///    whole before a patient-name extension can rewrite a sub-token into
+    ///    `[PT_NAME]` and defeat `EMAIL`/`DOB` matching.
+    /// 2. Structured/non-name extensions (e.g. `[DATE]`) run next so month
+    ///    names that double as patient names (`April`, `May`, `June`) do not
+    ///    fragment long-form dates like `April 15, 2026`.
+    /// 3. Free-text `[PT_NAME]` extensions run last to catch remaining patient
+    ///    name mentions.
     pub fn redact_with(text: &str, extensions: &[Extension]) -> String {
         let mut result = text.to_string();
-        for ext in extensions {
-            result = ext.regex.replace_all(&result, ext.placeholder).into_owned();
-        }
         for pattern in PATTERNS.iter() {
             result = pattern
                 .regex
                 .replace_all(&result, pattern.placeholder)
                 .into_owned();
+        }
+        for ext in extensions.iter().filter(|e| e.placeholder != "[PT_NAME]") {
+            result = ext.regex.replace_all(&result, ext.placeholder).into_owned();
+        }
+        for ext in extensions.iter().filter(|e| e.placeholder == "[PT_NAME]") {
+            result = ext.regex.replace_all(&result, ext.placeholder).into_owned();
         }
         result
     }
@@ -756,5 +770,65 @@ mod names_tests {
             "Alice Brown Smith",
             &out_multi
         ));
+    }
+
+    #[test]
+    fn patient_name_extension_does_not_leak_email_domain_or_dob() {
+        // P0-5 regression (a): patient name matching email local-part must NOT
+        // fragment the email and leak the domain.
+        let pt_john = names::build_patient_name_extension("John Smith").unwrap();
+        let dt = datetime::build_datetime_extension();
+        let exts_john = [pt_john, dt.clone()];
+
+        let email_text =
+            "Patient John Smith can be reached at john.smith@acme-clinic.org or john@company.com.";
+        let redacted_email = PhiRedactor::redact_with(email_text, &exts_john);
+        assert!(
+            !redacted_email.contains("acme-clinic.org"),
+            "email domain leaked: {redacted_email}"
+        );
+        assert!(
+            !redacted_email.contains("company.com"),
+            "email domain leaked: {redacted_email}"
+        );
+        assert!(
+            !redacted_email.contains("John") && !redacted_email.contains("Smith"),
+            "patient name leaked: {redacted_email}"
+        );
+        assert_eq!(
+            redacted_email,
+            "Patient [PT_NAME] can be reached at [EMAIL] or [EMAIL]."
+        );
+        assert!(!PhiRedactor::contains_phi_with(&redacted_email, &exts_john));
+
+        // P0-5 regression (b): month-like patient names ("April", "May", "June")
+        // must NOT break DOB or long-form date redaction even when pt_name_ext
+        // is passed before datetime_ext (matching corpus_export::export).
+        for (name, month) in [
+            ("April Smith", "April"),
+            ("May Jones", "May"),
+            ("June Miller", "June"),
+        ] {
+            let pt = names::build_patient_name_extension(name).unwrap();
+            let exts = [pt, dt.clone()];
+            let text = format!(
+                "{name} (DOB: {month} 15, 1985) returns on {month} 20, 2026. {month} feels well."
+            );
+            let out = PhiRedactor::redact_with(&text, &exts);
+            assert!(
+                !out.contains("15, 1985"),
+                "DOB day/year leaked for {name}: {out}"
+            );
+            assert!(
+                !out.contains("20, 2026"),
+                "date day/year leaked for {name}: {out}"
+            );
+            assert!(!out.contains(month), "first name leaked for {name}: {out}");
+            assert_eq!(
+                out,
+                "[PT_NAME] ([DOB]) returns on [DATE]. [PT_NAME] feels well."
+            );
+            assert!(!PhiRedactor::contains_phi_with(&out, &exts));
+        }
     }
 }

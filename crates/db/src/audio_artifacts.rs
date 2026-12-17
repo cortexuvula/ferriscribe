@@ -67,9 +67,9 @@ impl AudioObligation {
             "REQUIRED" => Ok(AudioObligation::Required),
             "EXPLICIT_NONE" => Ok(AudioObligation::ExplicitNone),
             "UNKNOWN" => Ok(AudioObligation::Unknown),
-            other => Err(DbError::Migration(format!(
-                "audio_artifact_state.obligation has invalid value {other:?}"
-            ))),
+            _ => Err(DbError::Migration(
+                "audio_artifact_state.obligation has invalid value".into(),
+            )),
         }
     }
 }
@@ -98,9 +98,9 @@ impl AudioPlacement {
             "REQUIRED_HERE" => Ok(AudioPlacement::RequiredHere),
             "REMOTE_DEFERRED" => Ok(AudioPlacement::RemoteDeferred),
             "UNKNOWN" => Ok(AudioPlacement::Unknown),
-            other => Err(DbError::Migration(format!(
-                "audio_artifact_state.placement has invalid value {other:?}"
-            ))),
+            _ => Err(DbError::Migration(
+                "audio_artifact_state.placement has invalid value".into(),
+            )),
         }
     }
 }
@@ -129,9 +129,9 @@ impl AudioLifecycle {
             "PENDING" => Ok(AudioLifecycle::Pending),
             "FINALIZED" => Ok(AudioLifecycle::Finalized),
             "UNKNOWN" => Ok(AudioLifecycle::Unknown),
-            other => Err(DbError::Migration(format!(
-                "audio_artifact_state.lifecycle has invalid value {other:?}"
-            ))),
+            _ => Err(DbError::Migration(
+                "audio_artifact_state.lifecycle has invalid value".into(),
+            )),
         }
     }
 }
@@ -430,31 +430,48 @@ impl AudioArtifactsRepo {
              ORDER BY created_at, generation",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok(CaptureReservation {
-                generation: row.get(0)?,
-                recording_id: Uuid::parse_str(&row.get::<_, String>(1)?)
-                    .expect("stored recording ids are uuids"),
-                obligation: AudioObligation::from_sql(&row.get::<_, String>(2)?)
-                    .expect("stored obligation is valid"),
-                placement: AudioPlacement::from_sql(&row.get::<_, String>(3)?)
-                    .expect("stored placement is valid"),
-                evidence_category: match row.get::<_, String>(4)?.as_str() {
-                    "local_capture" => EvidenceCategory::LocalCapture,
-                    "import" => EvidenceCategory::Import,
-                    "mobile_receive" => EvidenceCategory::MobileReceive,
-                    "server_put" => EvidenceCategory::ServerPut,
-                    "download" => EvidenceCategory::Download,
-                    "remote_declaration" => EvidenceCategory::RemoteDeclaration,
-                    "relocation" => EvidenceCategory::Relocation,
-                    "legacy_validated" => EvidenceCategory::LegacyValidated,
-                    other => panic!("stored evidence category invalid: {other}"),
-                },
-                origin: row.get(5)?,
-            })
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let (generation, rid, obligation, placement, category, origin) = row?;
+            let recording_id = Uuid::parse_str(&rid).map_err(|_| {
+                DbError::Migration(
+                    "audio_capture_reservations.recording_id is not a valid UUID".into(),
+                )
+            })?;
+            let obligation = AudioObligation::from_sql(&obligation)?;
+            let placement = AudioPlacement::from_sql(&placement)?;
+            let evidence_category = match category.as_str() {
+                "local_capture" => EvidenceCategory::LocalCapture,
+                "import" => EvidenceCategory::Import,
+                "mobile_receive" => EvidenceCategory::MobileReceive,
+                "server_put" => EvidenceCategory::ServerPut,
+                "download" => EvidenceCategory::Download,
+                "remote_declaration" => EvidenceCategory::RemoteDeclaration,
+                "relocation" => EvidenceCategory::Relocation,
+                "legacy_validated" => EvidenceCategory::LegacyValidated,
+                _ => {
+                    return Err(DbError::Migration(
+                        "audio_capture_reservations.evidence_category has invalid value".into(),
+                    ));
+                }
+            };
+            out.push(CaptureReservation {
+                generation,
+                recording_id,
+                obligation,
+                placement,
+                evidence_category,
+                origin,
+            });
         }
         Ok(out)
     }
@@ -1329,6 +1346,57 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(s, 0, "legacy rows stay UNKNOWN — no backfill");
+        }
+    }
+
+    #[test]
+    fn pending_reservations_returns_err_without_panicking_or_echoing_raw_text() {
+        let cases: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "not-a-uuid-PHI_SECRET",
+                "REQUIRED",
+                "REQUIRED_HERE",
+                "local_capture",
+                "PHI_SECRET",
+            ),
+            (
+                "00000000-0000-0000-0000-000000000001",
+                "BOGUS_OBL_PHI_SECRET",
+                "REQUIRED_HERE",
+                "local_capture",
+                "PHI_SECRET",
+            ),
+            (
+                "00000000-0000-0000-0000-000000000001",
+                "REQUIRED",
+                "BOGUS_PLC_PHI_SECRET",
+                "local_capture",
+                "PHI_SECRET",
+            ),
+            (
+                "00000000-0000-0000-0000-000000000001",
+                "REQUIRED",
+                "REQUIRED_HERE",
+                "BOGUS_CAT_PHI_SECRET",
+                "PHI_SECRET",
+            ),
+        ];
+        for (idx, (rid, obl, plc, cat, secret)) in cases.iter().enumerate() {
+            let conn = migrated_conn();
+            conn.execute(
+                "INSERT INTO audio_capture_reservations
+                    (generation, recording_id, obligation, placement, lifecycle, evidence_category)
+                 VALUES (?1, ?2, ?3, ?4, 'PENDING', ?5)",
+                rusqlite::params![format!("gen-{idx}"), rid, obl, plc, cat],
+            )
+            .unwrap();
+            let err = AudioArtifactsRepo::pending_reservations(&conn)
+                .expect_err("corrupt reservation row must return Err instead of panicking");
+            assert!(matches!(err, DbError::Migration(_)), "got: {err:?}");
+            assert!(
+                !err.to_string().contains(secret),
+                "error must not echo untrusted raw DB text: {err}"
+            );
         }
     }
 }

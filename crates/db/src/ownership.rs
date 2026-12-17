@@ -105,6 +105,22 @@ pub struct DataDirLease {
     canonical_dir: PathBuf,
 }
 
+/// An owned `'static` proof witness minted exclusively from a held
+/// [`DataDirLease`]. Allows async callers (such as `spawn_blocking` workers
+/// while `AppState` holds the live lease) to pass verified canonical-directory
+/// ownership across threads without cloning or dropping the underlying OS lock.
+#[derive(Debug, Clone)]
+pub struct DataDirOwnershipToken {
+    canonical_dir: PathBuf,
+}
+
+impl DataDirOwnershipToken {
+    /// The canonical data directory covered by the originating lease.
+    pub fn canonical_dir(&self) -> &Path {
+        &self.canonical_dir
+    }
+}
+
 impl DataDirLease {
     /// The mode this lease was acquired under.
     pub fn mode(&self) -> LeaseMode {
@@ -114,6 +130,15 @@ impl DataDirLease {
     /// The canonical data directory this lease covers.
     pub fn canonical_dir(&self) -> &Path {
         &self.canonical_dir
+    }
+
+    /// Mint an owned `'static` ownership token proving this lease covers
+    /// `self.canonical_dir()`. The caller must keep `self` alive for the
+    /// duration of any blocking work using the returned token.
+    pub fn ownership_token(&self) -> DataDirOwnershipToken {
+        DataDirOwnershipToken {
+            canonical_dir: self.canonical_dir.clone(),
+        }
     }
 
     /// Duplicate the actual locked description for the native lifetime probe.

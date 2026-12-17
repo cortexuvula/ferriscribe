@@ -249,30 +249,37 @@ impl ConditionChipsRepo {
     pub fn add(conn: &Connection, text: &str, now_iso: &str) -> DbResult<Vec<ConditionChip>> {
         let tx = crate::unchecked_transaction_immediate(conn)?;
         let id = deterministic_id(text);
-        // Resurrection path: if a tombstone exists for this id, un-delete it
-        // and PRESERVE the accumulated use_count (the historical frequency
-        // is still valid clinical signal — resetting it to 0 lost the
-        // practice's usage history on every delete/re-add cycle). A fresh
-        // row keeps count 0.
-        let resurrected = tx
+        // Check whether a row already exists for this deterministic id:
+        // - Already active (`deleted_at IS NULL`): idempotent no-op so
+        //   re-adding an active chip never wipes its accumulated `use_count`
+        //   or `sort_order`.
+        // - Tombstoned (`deleted_at IS NOT NULL`): un-delete it while
+        //   PRESERVING the accumulated `use_count` (the historical frequency
+        //   is still valid clinical signal).
+        let existing: Option<Option<String>> = tx
             .query_row(
-                "SELECT use_count FROM condition_chips WHERE id = ?1 AND deleted_at IS NOT NULL",
+                "SELECT deleted_at FROM condition_chips WHERE id = ?1",
                 [&id],
-                |row| row.get::<_, i64>(0),
+                |row| row.get::<_, Option<String>>(0),
             )
             .optional()?;
-        // `use_count` is deliberately NOT touched in the UPDATE below —
-        // that's the fix (the prior count survives resurrection).
-        if resurrected.is_some() {
-            let changed = tx.execute(
-                "UPDATE condition_chips
-                 SET deleted_at = NULL, updated_at = ?1, text = ?2
-                 WHERE id = ?3",
-                params![now_iso, text.trim(), id],
-            )?;
-            debug_assert_eq!(changed, 1, "resurrection matched the row we just read");
-            tx.commit()?;
-            return Self::list_active(conn);
+        match existing {
+            Some(None) => {
+                drop(tx);
+                return Self::list_active(conn);
+            }
+            Some(Some(_)) => {
+                let changed = tx.execute(
+                    "UPDATE condition_chips
+                     SET deleted_at = NULL, updated_at = ?1, text = ?2
+                     WHERE id = ?3",
+                    params![now_iso, text.trim(), id],
+                )?;
+                debug_assert_eq!(changed, 1, "resurrection matched the row we just read");
+                tx.commit()?;
+                return Self::list_active(conn);
+            }
+            None => {}
         }
         let max_order: i32 = tx.query_row(
             "SELECT COALESCE(MAX(sort_order), -1) FROM condition_chips WHERE deleted_at IS NULL",
@@ -797,5 +804,32 @@ mod tests {
         let merged = ConditionChipsRepo::merge_incoming(&conn, &remote).unwrap();
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].use_count, 12);
+    }
+
+    #[test]
+    fn add_on_already_active_chip_preserves_use_count_and_sort_order() {
+        let conn = fresh();
+        ConditionChipsRepo::upsert(&conn, &chip_with_use("Hypertension", 100, 7)).unwrap();
+        ConditionChipsRepo::add(&conn, "Asthma", &now(110)).unwrap();
+
+        let before = ConditionChipsRepo::list_active(&conn).unwrap();
+        let htn_before = before
+            .iter()
+            .find(|c| c.text == "Hypertension")
+            .expect("existing active chip");
+        assert_eq!(htn_before.use_count, 7);
+
+        // Re-adding the same active chip (even with different casing/whitespace)
+        // must not wipe use_count to 0 or alter sort_order.
+        let after = ConditionChipsRepo::add(&conn, "  hypertension  ", &now(200)).unwrap();
+        let htn_after = after
+            .iter()
+            .find(|c| c.id == htn_before.id)
+            .expect("chip still active");
+        assert_eq!(htn_after.use_count, 7, "use_count must be preserved");
+        assert_eq!(
+            htn_after.sort_order, htn_before.sort_order,
+            "sort_order must be preserved"
+        );
     }
 }

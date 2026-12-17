@@ -121,10 +121,10 @@ impl UserDictionaryRepo {
         remote: &[UserDictEntry],
     ) -> DbResult<(Vec<String>, bool)> {
         // Load all local entries once and index by sync_id for O(1) lookup.
-        // The load runs INSIDE the transaction: two concurrent sync rounds
-        // reading the same snapshot outside it could apply the older entry
-        // on top of the newer one, and nothing re-delivers the loser.
-        let tx = conn.unchecked_transaction()?;
+        // IMMEDIATE: acquires the write lock BEFORE reading so concurrent WAL
+        // writers wait on busy_timeout instead of failing immediately with
+        // SQLITE_BUSY_SNAPSHOT when upgrading a DEFERRED read snapshot.
+        let tx = crate::unchecked_transaction_immediate(conn)?;
         let local_all = Self::list_all(&tx)?;
         // Maintain an owned mutable map updated on every accepted write so
         // duplicate IDs inside a single incoming batch compare against the
@@ -538,5 +538,41 @@ mod tests {
         ];
         let active = UserDictionaryRepo::merge_incoming(&conn, &batch).unwrap();
         assert_eq!(active, vec!["Lisinopril"]);
+    }
+
+    #[test]
+    fn merge_incoming_detailed_uses_immediate_tx_under_concurrent_wal_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("dict_wal.db");
+        let conn1 = Connection::open(&db_path).unwrap();
+        conn1
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
+            .unwrap();
+        MigrationEngine::migrate(&conn1).expect("migrate");
+
+        let conn2 = Connection::open(&db_path).unwrap();
+        conn2
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
+            .unwrap();
+
+        // Hold an active IMMEDIATE write transaction on conn1 while conn2 calls
+        // merge_incoming_detailed; with BEGIN IMMEDIATE, conn2 waits on
+        // busy_timeout and succeeds once conn1 commits instead of failing with
+        // SQLITE_BUSY_SNAPSHOT.
+        let tx1 = crate::unchecked_transaction_immediate(&conn1).unwrap();
+        UserDictionaryRepo::upsert(&tx1, &entry("Metoprolol", 100, false)).unwrap();
+
+        let worker = std::thread::spawn(move || {
+            UserDictionaryRepo::merge_incoming_detailed(&conn2, &[entry("Lisinopril", 200, false)])
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        tx1.commit().unwrap();
+
+        let (words, changed) = worker
+            .join()
+            .expect("worker thread")
+            .expect("IMMEDIATE tx must wait and succeed instead of SQLITE_BUSY_SNAPSHOT");
+        assert!(changed);
+        assert_eq!(words, vec!["Lisinopril", "Metoprolol"]);
     }
 }

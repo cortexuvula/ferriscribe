@@ -416,6 +416,8 @@ impl GeneratedDraftsRepo {
         if !metadata.is_object() {
             metadata = serde_json::json!({});
         }
+        let original_metadata = metadata.clone();
+        let mut metadata_mutated = false;
 
         // The STT provider for transcript drafts — written to the real
         // recordings column below, never a shadow metadata key.
@@ -431,15 +433,19 @@ impl GeneratedDraftsRepo {
             {
                 if let Some(segments) = bound.get("transcript_segments") {
                     obj.insert("transcript_segments".into(), segments.clone());
+                    metadata_mutated = true;
                 }
                 if let Some(outcome) = bound.get("diarization_outcome") {
                     obj.insert("diarization_outcome".into(), outcome.clone());
+                    metadata_mutated = true;
                 }
                 if let Some(reason) = bound.get("diarization_reason") {
                     obj.insert("diarization_reason".into(), reason.clone());
+                    metadata_mutated = true;
                 }
                 if let Some(version) = bound.get("transcript_format_version") {
                     transcript_format_version = Some(version.clone());
+                    metadata_mutated = true;
                 }
                 if let Some(provider) = bound.get("stt_provider").and_then(|v| v.as_str()) {
                     stt_provider_col = Some(provider.to_string());
@@ -464,6 +470,7 @@ impl GeneratedDraftsRepo {
                     Some(serde_json::Value::Object(patch)) => {
                         for (k, v) in patch {
                             Self::install_patch_entry(obj, k, v.clone());
+                            metadata_mutated = true;
                         }
                     }
                     Some(serde_json::Value::Array(pairs)) => {
@@ -473,6 +480,7 @@ impl GeneratedDraftsRepo {
                                 && let Some(k) = kv[0].as_str()
                             {
                                 Self::install_patch_entry(obj, k, kv[1].clone());
+                                metadata_mutated = true;
                             }
                         }
                     }
@@ -491,16 +499,21 @@ impl GeneratedDraftsRepo {
             && let Some(obj) = metadata.as_object_mut()
         {
             obj.insert("transcript_format_version".into(), version);
+            metadata_mutated = true;
         }
         if let Some(obj) = metadata.as_object_mut() {
             for k in &remove_keys {
                 obj.remove(k);
+                metadata_mutated = true;
             }
             // The provider lives in the column; a legacy shadow metadata
             // key from older rows is cleaned so the two can never disagree.
-            if stt_provider_col.is_some() {
-                obj.remove("stt_provider");
+            if stt_provider_col.is_some() && obj.remove("stt_provider").is_some() {
+                metadata_mutated = true;
             }
+        }
+        if metadata != original_metadata {
+            metadata_mutated = true;
         }
 
         let metadata_str = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_string());
@@ -567,13 +580,38 @@ impl GeneratedDraftsRepo {
         }
 
         // C5.5: mandatory LWW revision row in this same transaction.
-        crate::content_sync::ContentSyncRepo::upsert_revision(
-            conn,
-            &draft.recording_id,
-            draft.field.as_str(),
-            now_rfc3339,
-            None,
-        )?;
+        // Synopsis lives inside `recordings.metadata`, so its syncable field
+        // revision is `"metadata"` (never a non-syncable `"synopsis"` key).
+        // Physical-column drafts stamp their own column AND `"metadata"`
+        // whenever `recordings.metadata` was modified by the draft's bound
+        // payload (e.g. `icd_codes`, `generation_stats`, `transcript_segments`,
+        // `diarization_outcome`, or `metadata_remove`).
+        if draft.field == ContentField::Synopsis {
+            crate::content_sync::ContentSyncRepo::upsert_revision(
+                conn,
+                &draft.recording_id,
+                "metadata",
+                now_rfc3339,
+                None,
+            )?;
+        } else {
+            crate::content_sync::ContentSyncRepo::upsert_revision(
+                conn,
+                &draft.recording_id,
+                draft.field.as_str(),
+                now_rfc3339,
+                None,
+            )?;
+            if metadata_mutated {
+                crate::content_sync::ContentSyncRepo::upsert_revision(
+                    conn,
+                    &draft.recording_id,
+                    "metadata",
+                    now_rfc3339,
+                    None,
+                )?;
+            }
+        }
         if draft.field == ContentField::Transcript {
             // The status transition rides the same transaction; stamp the
             // processing_status revision like the repo's own status writer.
@@ -1523,5 +1561,108 @@ mod tests {
                 .expect("provenance row exists");
         assert_eq!(prov.input_digest, "in-digest");
         assert_eq!(prov.output_digest, "out-digest");
+    }
+
+    #[test]
+    fn regression_p1_1_apply_stamps_metadata_revision_for_synopsis_and_metadata_mutations() {
+        let conn = migrated();
+
+        // 1. Synopsis draft: must stamp "metadata" (NOT bogus "synopsis").
+        let syn_rec_id = insert_recording(&conn);
+        let snap_syn = ContentIdentityRepo::snapshot(&conn, &syn_rec_id).unwrap();
+        let syn_job = Uuid::new_v4();
+        GeneratedDraftsRepo::insert_in_tx(
+            &conn,
+            &NewGeneratedDraft {
+                job_id: syn_job,
+                recording_id: syn_rec_id,
+                incarnation: snap_syn.incarnation,
+                field: ContentField::Synopsis,
+                doc_type: "synopsis".into(),
+                body: "Updated clinical synopsis".into(),
+                bound_metadata_json: r#"{"metadata_patch":{}}"#.into(),
+                captured_target_generation: 0,
+                captured_inputs_json: "{}".into(),
+                observed_target_generation: 0,
+                provider_name: "prov".into(),
+                model_name: "model".into(),
+                conflict_reason: ConflictReason::TargetModifiedSinceStart,
+                created_at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+        let syn_draft = GeneratedDraftsRepo::find_by_job_id(&conn, &syn_job)
+            .unwrap()
+            .unwrap();
+        let t3 = "2026-11-12T12:00:00Z";
+        let tx = crate::unchecked_transaction_immediate(&conn).unwrap();
+        GeneratedDraftsRepo::apply_in_tx(&tx, &syn_draft.draft_id, Uuid::new_v4(), t3).unwrap();
+        tx.commit().unwrap();
+
+        let bogus_syn_rev: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM recording_field_revisions WHERE recording_id = ?1 AND field = 'synopsis'",
+                [syn_rec_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            bogus_syn_rev, 0,
+            "synopsis apply must never stamp non-syncable 'synopsis' field"
+        );
+        let syn_meta_ts: String = conn
+            .query_row(
+                "SELECT updated_at FROM recording_field_revisions WHERE recording_id = ?1 AND field = 'metadata'",
+                [syn_rec_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(syn_meta_ts, t3);
+
+        // 2. SOAP draft mutating metadata (`icd_codes` + `metadata_remove`):
+        // must stamp BOTH "soap_note" AND "metadata".
+        let soap_rec_id = insert_recording(&conn);
+        let snap_soap = ContentIdentityRepo::snapshot(&conn, &soap_rec_id).unwrap();
+        let soap_job = Uuid::new_v4();
+        GeneratedDraftsRepo::insert_in_tx(
+            &conn,
+            &NewGeneratedDraft {
+                job_id: soap_job,
+                recording_id: soap_rec_id,
+                incarnation: snap_soap.incarnation,
+                field: ContentField::SoapNote,
+                doc_type: "soap".into(),
+                body: "SOAP body".into(),
+                bound_metadata_json:
+                    r#"{"metadata_patch":{"icd_codes":[{"code":"401","description":"HTN"}]}}"#
+                        .into(),
+                captured_target_generation: 0,
+                captured_inputs_json: "{}".into(),
+                observed_target_generation: 0,
+                provider_name: "prov".into(),
+                model_name: "model".into(),
+                conflict_reason: ConflictReason::TargetModifiedSinceStart,
+                created_at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+        let soap_draft = GeneratedDraftsRepo::find_by_job_id(&conn, &soap_job)
+            .unwrap()
+            .unwrap();
+        let tx = crate::unchecked_transaction_immediate(&conn).unwrap();
+        GeneratedDraftsRepo::apply_in_tx(&tx, &soap_draft.draft_id, Uuid::new_v4(), t3).unwrap();
+        tx.commit().unwrap();
+
+        let soap_meta_ts: String = conn
+            .query_row(
+                "SELECT updated_at FROM recording_field_revisions WHERE recording_id = ?1 AND field = 'metadata'",
+                [soap_rec_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            soap_meta_ts, t3,
+            "SOAP apply with metadata_patch must stamp 'metadata' revision"
+        );
     }
 }

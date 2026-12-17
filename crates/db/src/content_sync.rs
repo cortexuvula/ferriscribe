@@ -1322,18 +1322,18 @@ impl ContentSyncRepo {
             }
         };
 
-        // Validate processing_status before writing — a malformed wire value
-        // would be stored verbatim and silently deserialized to Pending by
-        // row_to_recording, downgrading a Completed recording with no log.
-        if column == "processing_status"
-            && let Some(ref val_str) = text_value
-        {
-            let parse_result: Result<medical_core::types::recording::ProcessingStatus, _> =
-                serde_json::from_str(val_str);
-            if parse_result.is_err() {
+        // Validate processing_status before writing — a malformed or NULL wire
+        // value would either silently downgrade a Completed recording to Pending
+        // or trip SQLite's NOT NULL constraint and roll back the entire sync batch.
+        if column == "processing_status" {
+            let valid = text_value.as_deref().is_some_and(|val_str| {
+                serde_json::from_str::<medical_core::types::recording::ProcessingStatus>(val_str)
+                    .is_ok()
+            });
+            if !valid {
                 tracing::warn!(
                     field = column,
-                    "sync: apply_field received invalid processing_status value, skipping to avoid silent downgrade to Pending"
+                    "sync: apply_field received invalid or null processing_status value, skipping to avoid constraint failure or silent downgrade"
                 );
                 return Ok(false);
             }
@@ -3050,6 +3050,55 @@ mod sync_tombstone_tests {
                     .collect::<String>()
                     .as_str()
             )
+        );
+    }
+
+    #[test]
+    fn merge_incoming_skips_null_processing_status_without_rolling_back_batch() {
+        let db = Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+        let rec_id = uuid::Uuid::new_v4();
+        let mut rec = Recording::new("status_null.wav", std::path::PathBuf::from("/tmp/s.wav"));
+        rec.id = rec_id;
+        rec.status = medical_core::types::recording::ProcessingStatus::Completed {
+            completed_at: chrono::Utc::now(),
+        };
+        RecordingsRepo::insert(&conn, &rec).unwrap();
+
+        let mut remote = declared_rec(&rec_id.to_string(), None);
+        remote.updated_at = "2099-01-01T00:00:00Z".to_string();
+        remote.fields.insert(
+            "processing_status".to_string(),
+            SyncFieldValue {
+                value: serde_json::Value::Null,
+                updated_at: "2099-01-01T00:00:00Z".to_string(),
+                origin_device: Some("peer-a".to_string()),
+            },
+        );
+        remote.fields.insert(
+            "soap_note".to_string(),
+            SyncFieldValue {
+                value: serde_json::json!("Synced SOAP content"),
+                updated_at: "2099-01-01T00:00:00Z".to_string(),
+                origin_device: Some("peer-a".to_string()),
+            },
+        );
+
+        let result = ContentSyncRepo::merge_incoming(&conn, &[remote])
+            .expect("null processing_status must be skipped without rolling back the batch");
+        assert!(
+            result.changed_recording_ids.contains(&rec_id.to_string()),
+            "valid sibling field should apply and record changed_recording_ids"
+        );
+
+        let after = RecordingsRepo::get_by_id(&conn, &rec_id).unwrap();
+        assert_eq!(after.soap_note.as_deref(), Some("Synced SOAP content"));
+        assert!(
+            matches!(
+                after.status,
+                medical_core::types::recording::ProcessingStatus::Completed { .. }
+            ),
+            "existing Completed status must be preserved when wire value is null"
         );
     }
 }

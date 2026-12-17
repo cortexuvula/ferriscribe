@@ -1083,11 +1083,18 @@ impl RecordingsRepo {
         let mut next_idx = 1usize;
 
         if !update.metadata_patch.is_empty() || !update.metadata_remove.is_empty() {
-            let current: Option<String> = tx.query_row(
-                "SELECT metadata FROM recordings WHERE id = ?1 AND deleted_at IS NULL",
-                [&id.to_string()],
-                |row| row.get(0),
-            )?;
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT metadata FROM recordings WHERE id = ?1 AND deleted_at IS NULL",
+                    [&id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        DbError::NotFound(format!("recording {id}"))
+                    }
+                    other => DbError::Sqlite(other),
+                })?;
             let mut metadata: serde_json::Value = current
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or(serde_json::Value::Null);
@@ -1213,7 +1220,7 @@ impl RecordingsRepo {
         if update.processing_status.is_some() {
             revision_fields.push("processing_status");
         }
-        if !update.metadata_patch.is_empty() {
+        if !update.metadata_patch.is_empty() || !update.metadata_remove.is_empty() {
             revision_fields.push("metadata");
         }
         for field in revision_fields {
@@ -1694,15 +1701,23 @@ impl RecordingsRepo {
                 )?;
             }
         }
+        let now_rfc3339 = chrono::Utc::now().to_rfc3339();
         let rows = tx.execute(
             "UPDATE recordings SET deleted_at = NULL, local_deleted_at = NULL, updated_at = ?1, metadata = ?2 WHERE id = ?3 AND deleted_at IS NOT NULL",
-            rusqlite::params![chrono::Utc::now().to_rfc3339(), metadata_json, id.to_string()],
+            rusqlite::params![now_rfc3339, metadata_json, id.to_string()],
         )?;
         if rows == 0 {
             return Err(DbError::NotFound(format!(
                 "recording {id} (not deleted or not found)"
             )));
         }
+        crate::content_sync::ContentSyncRepo::upsert_revision(
+            tx,
+            id,
+            "metadata",
+            &now_rfc3339,
+            None,
+        )?;
         crate::audit::AuditRepo::append(
             tx,
             crate::audit::actions::RECORDING_RESTORE,
@@ -4837,5 +4852,90 @@ mod tests {
         assert!(outcome.purged.is_empty());
         assert!(outcome.protected.is_empty());
         assert!(outcome.changed.is_empty());
+    }
+
+    #[test]
+    fn restore_stamps_metadata_revision_to_protect_retention_exempt_from_older_sync() {
+        let conn = migrated_conn();
+        let mut rec = new_rec();
+        rec.metadata = serde_json::json!({"context": "initial"});
+        RecordingsRepo::insert(&conn, &rec).unwrap();
+
+        // Stamp an older metadata revision T1, then soft-delete and restore (T3).
+        let t1 = "2020-01-01T00:00:00Z";
+        crate::content_sync::ContentSyncRepo::upsert_revision(&conn, &rec.id, "metadata", t1, None)
+            .unwrap();
+        RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
+        RecordingsRepo::restore(&conn, &rec.id).unwrap();
+
+        let rev_ts: String = conn
+            .query_row(
+                "SELECT updated_at FROM recording_field_revisions WHERE recording_id = ?1 AND field = 'metadata'",
+                [rec.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            rev_ts.as_str() > t1,
+            "restore must advance metadata revision past prior T1 ({rev_ts} <= {t1})"
+        );
+        let restored = RecordingsRepo::get_by_id(&conn, &rec.id).unwrap();
+        assert_eq!(
+            restored
+                .metadata
+                .get("retention_exempt")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn persist_producer_update_removal_only_stamps_metadata_and_missing_returns_not_found() {
+        let conn = migrated_conn();
+        let mut rec = new_rec();
+        rec.metadata = serde_json::json!({"stale_key": "remove_me", "keep": 1});
+        RecordingsRepo::insert(&conn, &rec).unwrap();
+
+        // Removal-only write must stamp `metadata` in recording_field_revisions.
+        let remove_only = ProducerPersist {
+            metadata_remove: vec!["stale_key".to_string()],
+            ..Default::default()
+        };
+        RecordingsRepo::persist_producer_update(&conn, &rec.id, &remove_only).unwrap();
+
+        let rev_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM recording_field_revisions WHERE recording_id = ?1 AND field = 'metadata'",
+                [rec.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rev_count, 1,
+            "removal-only metadata update must stamp 'metadata' revision"
+        );
+        let updated = RecordingsRepo::get_by_id(&conn, &rec.id).unwrap();
+        assert!(updated.metadata.get("stale_key").is_none());
+
+        // Missing or soft-deleted recording with metadata patch/remove must return DbError::NotFound.
+        let missing_id = Uuid::new_v4();
+        let err = RecordingsRepo::persist_producer_update(&conn, &missing_id, &remove_only)
+            .expect_err("missing recording must fail");
+        assert!(
+            matches!(err, DbError::NotFound(_)),
+            "expected DbError::NotFound, got: {err:?}"
+        );
+
+        RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
+        let patch = ProducerPersist {
+            metadata_patch: vec![("k".to_string(), serde_json::json!("v"))],
+            ..Default::default()
+        };
+        let err_deleted = RecordingsRepo::persist_producer_update(&conn, &rec.id, &patch)
+            .expect_err("soft-deleted recording must fail");
+        assert!(
+            matches!(err_deleted, DbError::NotFound(_)),
+            "expected DbError::NotFound for trashed recording, got: {err_deleted:?}"
+        );
     }
 }

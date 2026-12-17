@@ -54,6 +54,8 @@ const RESTORE_SENTINEL_TTL_SECS: u64 = 120;
 const RESTORE_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
 /// Upper bound on `manifest.json.enc` fetched from a backup server during preview.
 const MAX_REMOTE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bound on recovery key escrow artifact files read from disk (64 KiB).
+const MAX_ESCROW_ARTIFACT_BYTES: u64 = 64 * 1024;
 /// Upper bound on server snapshots inspected during preview.
 const MAX_PREVIEW_SNAPSHOTS: usize = 50;
 
@@ -80,7 +82,7 @@ impl Drop for RecoveryInFlightGuard {
 /// live restore or drill operations even if they run >10 minutes.
 pub(crate) struct LockedStagingDir {
     dir: PathBuf,
-    _lock_file: std::fs::File,
+    _lock_file: Option<std::fs::File>,
 }
 
 impl LockedStagingDir {
@@ -108,7 +110,7 @@ impl LockedStagingDir {
             .map_err(|e| AppError::Other(format!("lock staging dir: {e}")))?;
         Ok(Self {
             dir,
-            _lock_file: lock_file,
+            _lock_file: Some(lock_file),
         })
     }
 
@@ -119,7 +121,12 @@ impl LockedStagingDir {
 
 impl Drop for LockedStagingDir {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self._lock_file);
+        // Unlock and close the lock file handle BEFORE removing the directory
+        // so Windows does not fail remove_dir_all with ERROR_DIR_NOT_EMPTY.
+        if let Some(lock_file) = self._lock_file.take() {
+            let _ = fs2::FileExt::unlock(&lock_file);
+            drop(lock_file);
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -658,32 +665,28 @@ fn recover_database_from_path_at(
         }
     }
 
-    // 3. Park the original family BEFORE any swap (D7: never destroy the
-    //    original before the replacement is safe; the coordinator retains an
-    //    immutable byte copy under .ferriscribe-transitions/<uuid>/original/).
-    let mut parked = FamilyTransition::begin(data_dir, TransitionKind::NativeRecovery)
-        .map_err(|e| AppError::Other(format!("begin recovery transition: {e}")))?;
-    let members: [(&str, MemberRole); 3] = [
-        ("medical.db", MemberRole::Main),
-        ("medical.db-wal", MemberRole::Wal),
-        ("medical.db-shm", MemberRole::Shm),
-    ];
-    parked
-        .bind_destination(&members)
-        .map_err(|e| AppError::Other(format!("bind destination: {e}")))?;
-    // Preserve whatever exists; absent members are recorded name-only.
-    parked
-        .preserve_original()
-        .map_err(|e| AppError::Other(format!("preserve originals: {e}")))?;
+    // 3. Copy plaintext backup through verified no-follow descriptors into an
+    //    exclusively created random 0600 sibling file (never inheriting source
+    //    permissions or following a predictable symlink, #5), fsync, and keep
+    //    it guarded by an RAII shredder so plaintext NEVER touches live
+    //    `medical.db` and is always shredded on both success and failure.
+    struct ShredFileGuard(PathBuf);
+    impl Drop for ShredFileGuard {
+        fn drop(&mut self) {
+            let _ = medical_security::file_crypto::shred_and_unlink(&self.0);
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = self.0.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let _ = medical_security::file_crypto::shred_and_unlink(Path::new(&sidecar));
+            }
+        }
+    }
 
-    // 4-5. Copy plaintext through verified no-follow descriptors into an
-    // exclusively created random 0600 sibling file (never inheriting source
-    // permissions or following a predictable symlink, #5), fsync, and validate
-    // before atomic rename. Any failure shreds and unlinks the staged copy.
     let tmp_path = data_dir.join(format!(
         ".recovery-staging-{}",
         uuid::Uuid::new_v4().simple()
     ));
+    let _shred_guard = ShredFileGuard(tmp_path.clone());
     let stage_res: std::io::Result<()> = (|| {
         let mut src = medical_security::secure_fs::open_readonly_nofollow(backup)?;
         let mut dst = {
@@ -714,46 +717,29 @@ fn recover_database_from_path_at(
         Ok(())
     })();
     if let Err(e) = stage_res {
-        let _ = medical_security::file_crypto::shred_and_unlink(&tmp_path);
         return Err(AppError::Other(format!("stage backup copy: {e}")));
     }
 
-    // 6. Swap the replacement in.
-    if let Err(e) = std::fs::rename(&tmp_path, &db_path) {
-        let _ = medical_security::file_crypto::shred_and_unlink(&tmp_path);
-        return Err(AppError::Other(format!("install backup: {e}")));
-    }
-
-    // 7. D4: stale sidecars from the previous DB must not survive next to
-    // the replaced file (SQLite would replay old frames against new pages),
-    // and removal failures are PROPAGATED — never warn-only success.
-    for sidecar in [
-        db_path.with_extension("db-shm"),
-        db_path.with_extension("db-wal"),
-    ] {
-        if let Err(e) = std::fs::remove_file(&sidecar)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(AppError::Other(format!(
-                "remove sidecar {}: {e}",
-                sidecar.display()
-            )));
-        }
-    }
-
-    // 8. Migrate the replacement to an encrypted DB under a fresh key
-    // through the D2 family-transition coordinator (held lease), under
-    // EXPLICIT RECOVERY AUTHORITY: the parked family's admitted key is
-    // preserved under the protected `old` account and the fresh candidate
-    // replaces the primary (generation recheck + readback still enforced).
-    let outcome = medical_db::encryption::migrate_plaintext_to_encrypted_with_authority(
+    // 4. Drive a single NativeRecovery FamilyTransition end-to-end: preserve
+    //    the existing live family, export the staged plaintext copy directly
+    //    into the encrypted replacement dir (verifying table row counts),
+    //    park the original family + stale sidecars and atomically place the
+    //    encrypted replacement, commit the fresh key under recovery authority,
+    //    and finalize via `final_verify()`. Live `medical.db` is NEVER
+    //    overwritten with plaintext, and the journal reaches `committed`.
+    let outcome = medical_db::encryption::recover_plaintext_backup_with_authority(
+        &tmp_path,
         &db_path,
         &maintenance,
         &secrets,
         PRIMARY_ACCOUNT,
-        medical_db::encryption::MigrationAuthority::Recovery { admitted_primary },
+        admitted_primary,
     )
     .map_err(|e| AppError::Other(format!("migration: {e}")))?;
+
+    // Explicitly shred the staged plaintext copy now that encrypted placement
+    // and verification succeeded.
+    drop(_shred_guard);
 
     // Record PHI-free recovery audit entry in the newly encrypted database (#9).
     if let Ok(db) = medical_db::Database::open(&db_path, Some(outcome.db_key))
@@ -768,26 +754,6 @@ fn recover_database_from_path_at(
         );
     }
 
-    // Finalize the recovery transition journal (replacement placed + key
-    // committed). Placement and key commitment above are durable and
-    // verified (byte copies + readback + generation recheck inside the
-    // migration), so a failure here can ONLY mean the journal could not
-    // record `final-verified/committed` — the recovery itself did not
-    // fail. Returning Err would report the RECOVERY as failed although the
-    // recovered database is live, inviting a destructive re-run; silently
-    // discarding (`let _ =`) would hide an unfinalized operation. Instead:
-    // SURFACE the condition loudly and leave the operation resumable —
-    // `FamilyTransition::resume()` re-verifies the actual on-disk members
-    // (not the stage label) and `final_verify` is idempotent past
-    // `replacement-placed`, so finalization completes on the next resume.
-    if let Err(e) = parked.final_verify(&|_| Ok(())) {
-        tracing::warn!(
-            error = %e,
-            operation_id = %parked.operation_id(),
-            "recovery completed but the transition journal could not be finalized; \
-             the operation stays resumable via FamilyTransition::resume"
-        );
-    }
     Ok(())
 }
 
@@ -869,6 +835,13 @@ fn recover_database_wipe_at(data_dir: &std::path::Path) -> AppResult<()> {
     // Clean the keychain entry (after parking).
     medical_security::keychain::wipe_db_key()
         .map_err(|e| AppError::Other(format!("wipe keychain: {e}")))?;
+
+    // Finalize the wipe transition so subsequent startup sees no nonterminal
+    // journal and boots cleanly as a fresh install while keeping the preserved
+    // original under `.ferriscribe-transitions/<op>/original/`.
+    transition
+        .commit_wipe()
+        .map_err(|e| AppError::Other(format!("finalize wipe transition: {e}")))?;
 
     Ok(())
 }
@@ -962,26 +935,33 @@ pub async fn retire_plaintext_recovery_copies(
         ));
     }
 
-    let retired = medical_db::encryption::retire_plaintext_recovery_copies(
-        &data_dir,
-        &state._data_dir_ownership,
-    )
-    .map_err(|e| {
-        AppError::Other(format!(
-            "plaintext retirement failed: {}",
-            e.phi_safe_category()
-        ))
-    })?;
+    let ownership_token = state._data_dir_ownership.ownership_token();
+    let db = Arc::clone(&state.db);
+    let retired = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let retired = medical_db::encryption::retire_plaintext_recovery_copies_with_token(
+            &data_dir,
+            &ownership_token,
+        )
+        .map_err(|e| {
+            AppError::Other(format!(
+                "plaintext retirement failed: {}",
+                e.phi_safe_category()
+            ))
+        })?;
 
-    if let Ok(conn) = state.db.conn() {
-        let _ = medical_db::audit::AuditRepo::append(
-            &conn,
-            medical_db::audit::actions::PLAINTEXT_RETIREMENT,
-            "user",
-            "database/plaintext_recovery",
-            Some(&format!("retired_count={retired}")),
-        );
-    }
+        if let Ok(conn) = db.conn() {
+            let _ = medical_db::audit::AuditRepo::append(
+                &conn,
+                medical_db::audit::actions::PLAINTEXT_RETIREMENT,
+                "user",
+                "database/plaintext_recovery",
+                Some(&format!("retired_count={retired}")),
+            );
+        }
+        Ok(retired)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("plaintext retirement task join: {e}")))??;
 
     Ok(serde_json::json!({
         "retired_count": retired,
@@ -1179,6 +1159,68 @@ fn live_state_to_dto(state: &LiveDestinationState) -> (&'static str, Option<u64>
     }
 }
 
+/// Expand a leading `~/` to the user's home directory.
+fn expand_tilde(input: &str) -> PathBuf {
+    if let Some(rest) = input.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(input)
+}
+
+/// Validate and bounded-read a user-supplied recovery key escrow file before
+/// parsing: expands `~/`, enforces `validate_user_path`, rejects symlinks and
+/// non-regular files (directories, FIFOs, devices), checks `<= 64 KiB` on both
+/// `symlink_metadata` and a bounded `.take()` read, then delegates to
+/// `escrow::read_key_from_artifact`.
+fn read_restore_key_file_validated(raw_path: &str) -> AppResult<Zeroizing<[u8; 32]>> {
+    use std::io::Read;
+
+    let expanded = expand_tilde(raw_path);
+    let validated = crate::commands::validate_user_path(&expanded.to_string_lossy())?;
+    let sym_meta = std::fs::symlink_metadata(&validated)
+        .map_err(|e| AppError::InvalidInput(format!("Could not inspect recovery key file: {e}")))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err(AppError::InvalidInput(
+            "Recovery key path must be a regular file.".into(),
+        ));
+    }
+    if sym_meta.len() > MAX_ESCROW_ARTIFACT_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "Recovery key file exceeds the {} KiB size limit.",
+            MAX_ESCROW_ARTIFACT_BYTES / 1024
+        )));
+    }
+    let file = medical_security::secure_fs::open_readonly_nofollow(&validated)
+        .map_err(|e| AppError::InvalidInput(format!("Could not open recovery key file: {e}")))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| AppError::InvalidInput(format!("Could not inspect recovery key file: {e}")))?;
+    if !fd_meta.is_file() {
+        return Err(AppError::InvalidInput(
+            "Recovery key path must be a regular file.".into(),
+        ));
+    }
+    // Bounded stream check: catches pseudo-files reporting len == 0 or files
+    // growing past the cap before escrow parsing runs.
+    let mut bounded = Zeroizing::new(Vec::new());
+    file.take(MAX_ESCROW_ARTIFACT_BYTES + 1)
+        .read_to_end(&mut bounded)
+        .map_err(|e| AppError::InvalidInput(format!("Could not read recovery key file: {e}")))?;
+    if bounded.len() as u64 > MAX_ESCROW_ARTIFACT_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "Recovery key file exceeds the {} KiB size limit.",
+            MAX_ESCROW_ARTIFACT_BYTES / 1024
+        )));
+    }
+    drop(bounded);
+
+    let key = escrow::read_key_from_artifact(&validated)
+        .map_err(|e| AppError::InvalidInput(format!("Could not read recovery key file: {e}")))?;
+    Ok(Zeroizing::new(key))
+}
+
 fn decode_restore_key(
     key_file_path: Option<String>,
     key_hex: Option<String>,
@@ -1190,10 +1232,7 @@ fn decode_restore_key(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let key = escrow::read_key_from_artifact(Path::new(file_path)).map_err(|e| {
-            AppError::InvalidInput(format!("Could not read recovery key file: {e}"))
-        })?;
-        return Ok(Zeroizing::new(key));
+        return read_restore_key_file_validated(file_path);
     }
     if let Some(hex) = key_hex
         .as_deref()
@@ -1361,16 +1400,30 @@ async fn inspect_server_inner(
     }
     let effective_ca =
         resolve_server_ca_pem(&url, qualification_json.as_deref(), ca_pem.as_deref())?;
-    let wrapping_key = decode_restore_key(key_file_path, key_hex, check_code)?;
-    let staging = LockedStagingDir::create_in(data_dir, ".restore-staging-")?;
-    let client = build_checked_restore_client(
-        &url,
-        token.as_str(),
-        effective_ca.as_deref(),
-        staging.path(),
-        #[cfg(test)]
-        loopback_test,
-    )?;
+    // Offload recovery-key file I/O, staging lock creation, and CA PEM staging
+    // onto the blocking pool so Tokio async workers are never stalled.
+    let data_dir_for_setup = data_dir.to_path_buf();
+    let url_for_setup = url.clone();
+    let token_for_setup = Zeroizing::new(token.as_str().to_string());
+    let ca_for_setup = effective_ca.clone();
+    let (wrapping_key, client) = tokio::task::spawn_blocking(move || {
+        let wrapping_key = decode_restore_key(key_file_path, key_hex, check_code)?;
+        let staging = LockedStagingDir::create_in(&data_dir_for_setup, ".restore-staging-")?;
+        let client = build_checked_restore_client(
+            &url_for_setup,
+            token_for_setup.as_str(),
+            ca_for_setup.as_deref(),
+            staging.path(),
+            #[cfg(test)]
+            loopback_test,
+        )?;
+        // `staging` drops here on the blocking thread after `build_checked_restore_client`
+        // has eagerly read `ca-trust-root.pem` into memory.
+        drop(staging);
+        Ok::<_, AppError>((wrapping_key, client))
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("server inspect setup task join: {e}")))??;
 
     let mut receipts = client
         .list_snapshots()
@@ -1384,8 +1437,8 @@ async fn inspect_server_inner(
         ));
     }
 
-    let mut snapshots = Vec::with_capacity(receipts.len());
-    for receipt in &receipts {
+    let mut fetched_manifests = Vec::with_capacity(receipts.len());
+    for receipt in receipts {
         let manifest_bytes = client
             .fetch_snapshot_file_bounded(
                 &receipt.snapshot_id,
@@ -1398,13 +1451,30 @@ async fn inspect_server_inner(
                     "Could not fetch snapshot metadata from server: {e}"
                 ))
             })?;
-        let summary =
-            restore_flow::summarize_snapshot_metadata(receipt, &manifest_bytes, &wrapping_key)
-                .map_err(|e| AppError::InvalidInput(format!("{e}")))?;
-        snapshots.push(summary);
+        fetched_manifests.push((receipt, manifest_bytes));
     }
 
-    let (live_data_state, existing_recording_count) = preview_live_data(data_dir);
+    // Offload manifest decryption + keychain/SQLCipher live-destination preview
+    // onto the blocking pool.
+    let data_dir_for_preview = data_dir.to_path_buf();
+    let key_for_preview = Zeroizing::new(*wrapping_key);
+    let (snapshots, (live_data_state, existing_recording_count)) =
+        tokio::task::spawn_blocking(move || -> AppResult<_> {
+            let mut snapshots = Vec::with_capacity(fetched_manifests.len());
+            for (receipt, manifest_bytes) in &fetched_manifests {
+                let summary = restore_flow::summarize_snapshot_metadata(
+                    receipt,
+                    manifest_bytes,
+                    &key_for_preview,
+                )
+                .map_err(|e| AppError::InvalidInput(format!("{e}")))?;
+                snapshots.push(summary);
+            }
+            let live = preview_live_data(&data_dir_for_preview);
+            Ok((snapshots, live))
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("server inspect preview task join: {e}")))??;
     let session_id = sessions.put(
         RestoreSessionSource::Server {
             url,
@@ -1544,7 +1614,12 @@ where
     let _in_flight = RecoveryInFlightGuard::try_acquire()?;
     let session = sessions.take(session_id)?;
 
-    let staging = LockedStagingDir::create_in(data_dir, ".restore-staging-")?;
+    let data_dir_for_staging = data_dir.to_path_buf();
+    let staging = tokio::task::spawn_blocking(move || {
+        LockedStagingDir::create_in(&data_dir_for_staging, ".restore-staging-")
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("restore staging task join: {e}")))??;
     emit_progress(
         "preparing",
         "Preparing encrypted backup for verification…".into(),
@@ -1587,14 +1662,24 @@ where
                 "preparing",
                 "Downloading and verifying encrypted backup from server…".into(),
             );
-            let client = build_checked_restore_client(
-                url,
-                token.as_str(),
-                ca_pem.as_deref(),
-                staging.path(),
-                #[cfg(test)]
-                *loopback_test,
-            )?;
+            let url_owned = url.clone();
+            let token_owned = Zeroizing::new(token.as_str().to_string());
+            let ca_owned = ca_pem.clone();
+            let staging_path = staging.path().to_path_buf();
+            #[cfg(test)]
+            let loopback_flag = *loopback_test;
+            let client = tokio::task::spawn_blocking(move || {
+                build_checked_restore_client(
+                    &url_owned,
+                    token_owned.as_str(),
+                    ca_owned.as_deref(),
+                    &staging_path,
+                    #[cfg(test)]
+                    loopback_flag,
+                )
+            })
+            .await
+            .map_err(|e| AppError::Other(format!("restore client task join: {e}")))??;
             client
                 .pull_snapshot(Some(snapshot_id), staging.path(), &session.wrapping_key)
                 .await
@@ -1607,6 +1692,7 @@ where
     let snapshot_dir = match snapshot_dir_res {
         Ok(dir) => dir,
         Err(e) => {
+            let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
             sessions.put_back_if_valid(session);
             return Err(e);
         }
@@ -1624,42 +1710,55 @@ where
     let dest_owned = data_dir.to_path_buf();
     let expected_live = data_dir.to_path_buf();
     let wrapping = Zeroizing::new(*session.wrapping_key);
-    let restore_res = restore_flow::restore_with_transition_with_admission(
-        &snapshot_dir,
-        &wrapping,
-        &dest_owned,
-        KeyInstall::IfAbsentOrEqual,
-        false,
-        &|candidate| canonical_live_dir_matches(candidate, &expected_live),
-        &RestoreFaultHooks::none(),
-        move |_dest, _existing_key, live_state| match live_state {
-            LiveDestinationState::Empty => Ok(RestoreAdmissionDecision {
-                replace_dest: false,
-                key_mode: KeyInstall::IfAbsentOrEqual,
-            }),
-            LiveDestinationState::FreshZeroNotes => Ok(RestoreAdmissionDecision {
-                replace_dest: true,
-                key_mode: KeyInstall::Overwrite,
-            }),
-            LiveDestinationState::EmptyWithResidualKey
-            | LiveDestinationState::HasExistingData { .. }
-            | LiveDestinationState::LockedOrUnreadable => {
-                if confirm_replace_existing {
-                    Ok(RestoreAdmissionDecision {
-                        replace_dest: true,
-                        key_mode: KeyInstall::Overwrite,
-                    })
-                } else {
-                    Err(medical_backup::BackupError::Setup(
-                        "CONFIRMATION_REQUIRED: this computer has existing data or a residual \
-                         encryption key — confirm replacement to continue"
-                            .into(),
-                    ))
+    // Offload synchronous multi-GB file/SQLCipher/keychain restore I/O (and
+    // staging cleanup on drop) onto a dedicated blocking thread so Tokio async
+    // workers stay responsive.
+    let restore_res = tokio::task::spawn_blocking(move || {
+        let _staging = staging;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| {
+                medical_backup::BackupError::Setup(format!("restore worker runtime: {e}"))
+            })?;
+        rt.block_on(restore_flow::restore_with_transition_with_admission(
+            &snapshot_dir,
+            &wrapping,
+            &dest_owned,
+            KeyInstall::IfAbsentOrEqual,
+            false,
+            &|candidate| canonical_live_dir_matches(candidate, &expected_live),
+            &RestoreFaultHooks::none(),
+            move |_dest, _existing_key, live_state| match live_state {
+                LiveDestinationState::Empty => Ok(RestoreAdmissionDecision {
+                    replace_dest: false,
+                    key_mode: KeyInstall::IfAbsentOrEqual,
+                }),
+                LiveDestinationState::FreshZeroNotes => Ok(RestoreAdmissionDecision {
+                    replace_dest: true,
+                    key_mode: KeyInstall::Overwrite,
+                }),
+                LiveDestinationState::EmptyWithResidualKey
+                | LiveDestinationState::HasExistingData { .. }
+                | LiveDestinationState::LockedOrUnreadable => {
+                    if confirm_replace_existing {
+                        Ok(RestoreAdmissionDecision {
+                            replace_dest: true,
+                            key_mode: KeyInstall::Overwrite,
+                        })
+                    } else {
+                        Err(medical_backup::BackupError::Setup(
+                            "CONFIRMATION_REQUIRED: this computer has existing data or a residual \
+                             encryption key — confirm replacement to continue"
+                                .into(),
+                        ))
+                    }
                 }
-            }
-        },
-    )
-    .await;
+            },
+        ))
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("restore task join: {e}")))?;
 
     match restore_res {
         Ok(summary) => {
@@ -2826,5 +2925,201 @@ mod tests {
 
         server_handle.abort();
         redirect_handle.abort();
+    }
+
+    // ── P0-6 regression: wipe finalizes transition and next boot succeeds ──
+    #[test]
+    fn wipe_commits_transition_so_next_boot_resolves_fresh_install_cleanly() {
+        let _serial = RECOVERY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _provider_serial = medical_security::keychain::serial_test_lock();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).expect("mkdir data");
+        std::fs::write(data.join("medical.db"), b"encrypted-db-bytes").expect("seed db");
+        std::fs::write(data.join("medical.db-wal"), b"wal-bytes").expect("seed wal");
+
+        with_test_provider(TestProvider::fixed_db_key([0x77u8; 32]), || {
+            recover_database_wipe_at(&data).expect("wipe succeeds");
+
+            assert!(!data.join("medical.db").exists(), "live db removed");
+            assert!(!data.join("medical.db-wal").exists(), "wal removed");
+            let nonterminal = medical_db::family_transition::find_nonterminal_transitions(&data)
+                .expect("scan transitions");
+            assert!(
+                nonterminal.is_empty(),
+                "wipe must commit its FamilyTransition so zero nonterminal journals remain: {nonterminal:?}"
+            );
+
+            // Simulate next boot: acquire AppOwner lease and call resolve_db_key
+            // with absent DB + absent key (just wiped). Must boot cleanly as a
+            // fresh install instead of bricking into DatabaseRecoveryNeeded.
+            let lease =
+                try_acquire_exclusive(&data, LeaseMode::AppOwner).expect("acquire boot lease");
+            let db_path = data.join("medical.db");
+            let key_lookup = medical_security::keychain::get_db_key();
+            assert!(
+                matches!(key_lookup, Ok(None)),
+                "wiped keychain must be empty on next boot"
+            );
+            let resolved = crate::state::resolve_db_key(&db_path, key_lookup, &lease)
+                .expect("next boot after wipe must succeed as fresh install");
+            assert!(
+                resolved.is_some(),
+                "fresh install boot must provision a new encryption key"
+            );
+        });
+    }
+
+    // ── P1-21 regression: native recovery finalizes cleanly & never leaves plaintext medical.db on error ──
+    #[test]
+    fn native_recovery_commits_single_transition_and_never_exposes_plaintext_on_error() {
+        let _serial = RECOVERY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0x66u8; 32]);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).expect("mkdir data");
+        let orig_bytes = b"original-encrypted-db-bytes".to_vec();
+        std::fs::write(data.join("medical.db"), &orig_bytes).expect("seed orig db");
+
+        // 1. Corrupt backup that has valid SQLite header magic (passes is_plaintext_db)
+        //    but fails SQLCipher export: must fail WITHOUT overwriting medical.db
+        //    with plaintext and leave zero nonterminal transitions or staging files.
+        let corrupt_backup = tmp.path().join("corrupt.db");
+        let mut corrupt_bytes = b"SQLite format 3\0".to_vec();
+        corrupt_bytes.extend_from_slice(&[0xffu8; 4096]);
+        std::fs::write(&corrupt_backup, &corrupt_bytes).expect("write corrupt backup");
+
+        let err = recover_database_from_path_at(&corrupt_backup, &data)
+            .expect_err("corrupt backup must fail export");
+        assert!(err.to_string().contains("migration"), "{err}");
+        assert_eq!(
+            std::fs::read(data.join("medical.db")).expect("orig still present"),
+            orig_bytes,
+            "failed recovery must leave live medical.db completely untouched (never plaintext)"
+        );
+        assert!(
+            medical_db::family_transition::find_nonterminal_transitions(&data)
+                .expect("scan")
+                .is_empty(),
+            "pre-park failed recovery must not leak a nonterminal transition"
+        );
+        for entry in std::fs::read_dir(&data).unwrap().flatten() {
+            assert!(
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".recovery-staging-"),
+                "staged plaintext must be shredded on error"
+            );
+        }
+
+        // 2. Valid backup succeeds through FamilyTransition::final_verify with
+        //    zero nonterminal transitions remaining and verified encrypted data.
+        let good_backup = plaintext_sqlite_file(tmp.path());
+        recover_database_from_path_at(&good_backup, &data).expect("good recovery succeeds");
+        assert!(
+            medical_db::family_transition::find_nonterminal_transitions(&data)
+                .expect("scan")
+                .is_empty(),
+            "successful native recovery must finalize its FamilyTransition as committed"
+        );
+        let key = medical_security::keychain::get_db_key()
+            .unwrap()
+            .expect("new key installed");
+        let conn = rusqlite::Connection::open(data.join("medical.db")).unwrap();
+        medical_db::encryption::apply_pragma_key(&conn, &key).unwrap();
+        let val: i64 = conn
+            .query_row("SELECT x FROM probe", [], |r| r.get(0))
+            .expect("restored table readable with committed key");
+        assert_eq!(val, 42);
+    }
+
+    // ── P1-24 regression: LockedStagingDir drops lock handle before remove_dir_all ──
+    #[test]
+    fn locked_staging_dir_releases_lock_file_and_cleans_up_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = LockedStagingDir::create_in(root.path(), ".restore-staging-").unwrap();
+        let dir_path = staging.path().to_path_buf();
+        assert!(staging._lock_file.is_some());
+        assert!(dir_path.join(".staging.lock").is_file());
+        drop(staging);
+        assert!(
+            !dir_path.exists(),
+            "staging directory must be cleanly removed after lock handle is released"
+        );
+    }
+
+    // ── P1-25 regression: decode_restore_key validates path, file type, and size cap ──
+    #[test]
+    fn decode_restore_key_validates_path_type_and_size_limit() {
+        #[cfg(unix)]
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let tmp = tempfile::tempdir().unwrap();
+        let key = [0xABu8; 32];
+
+        // 1. Valid USB escrow file succeeds.
+        let usb_path = tmp.path().join("valid.escrow");
+        escrow::write_usb_file(&usb_path, &key).unwrap();
+        let decoded = decode_restore_key(Some(usb_path.to_string_lossy().into_owned()), None, None)
+            .expect("valid USB escrow file must decode");
+        assert_eq!(*decoded, key);
+
+        // 2. Valid recovery sheet file succeeds.
+        let sheet_path = tmp.path().join("valid-sheet.txt");
+        escrow::write_recovery_sheet(&sheet_path, &key).unwrap();
+        let decoded_sheet =
+            decode_restore_key(Some(sheet_path.to_string_lossy().into_owned()), None, None)
+                .expect("valid recovery sheet must decode");
+        assert_eq!(*decoded_sheet, key);
+
+        // 3. Relative path is rejected.
+        assert!(
+            decode_restore_key(Some("relative/key.escrow".into()), None, None).is_err(),
+            "relative key path must be rejected"
+        );
+
+        // 4. Directory path is rejected.
+        assert!(
+            decode_restore_key(Some(tmp.path().to_string_lossy().into_owned()), None, None,)
+                .is_err(),
+            "directory path must be rejected"
+        );
+
+        // 5. Oversized file (> 64 KiB) is rejected before escrow parsing.
+        let huge = tmp.path().join("huge.txt");
+        std::fs::write(&huge, vec![b'A'; (MAX_ESCROW_ARTIFACT_BYTES + 1) as usize]).unwrap();
+        let err = decode_restore_key(Some(huge.to_string_lossy().into_owned()), None, None)
+            .expect_err("oversized file must be rejected");
+        assert!(
+            err.to_string().contains("size limit"),
+            "expected size limit error, got: {err}"
+        );
+
+        // 6. System/device path is rejected.
+        #[cfg(unix)]
+        {
+            assert!(
+                decode_restore_key(Some("/dev/zero".into()), None, None).is_err(),
+                "/dev/zero must be rejected"
+            );
+            assert!(
+                decode_restore_key(Some("/etc/passwd".into()), None, None).is_err(),
+                "/etc/passwd must be rejected"
+            );
+            let dangling = tmp.path().join("dangling.escrow");
+            std::os::unix::fs::symlink(tmp.path().join("missing"), &dangling).unwrap();
+            assert!(
+                decode_restore_key(Some(dangling.to_string_lossy().into_owned()), None, None,)
+                    .is_err(),
+                "dangling symlink must be rejected"
+            );
+        }
     }
 }

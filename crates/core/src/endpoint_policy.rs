@@ -43,6 +43,28 @@ pub enum EndpointPolicyError {
     },
 }
 
+/// Returns `true` if `lower` (already ASCII-lowercased with any trailing
+/// root-zone dot(s) stripped) is a syntactically valid bare DNS hostname.
+///
+/// Rejects empty strings, empty labels (e.g. `".local"` or `"a..local"`),
+/// overlong labels/names, leading/trailing hyphens on any label, and any
+/// URL/authority/control characters (`/`, `\`, `?`, `#`, `@`, `:`, `[`, `]`,
+/// `%`, whitespace, etc.).
+fn is_valid_hostname(lower: &str) -> bool {
+    if lower.is_empty() || lower.len() > 253 {
+        return false;
+    }
+    lower.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
 /// Classify a host string into an [`EndpointKind`] without performing any
 /// DNS lookups.
 ///
@@ -58,24 +80,34 @@ pub enum EndpointPolicyError {
 /// 4. `.local`, `.lan`, `.home.arpa`, `.internal` suffixes → [`Mdns`](EndpointKind::Mdns).
 /// 5. Everything else → [`Unknown`](EndpointKind::Unknown).
 pub fn classify_endpoint(host: &str) -> EndpointKind {
-    // Strip outer IPv6 brackets if present: "[fd00::1]" -> "fd00::1".
-    let trimmed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
+    // Bracketed IPv6 literal: "[fd00::1]" -> "fd00::1". Brackets are ONLY valid
+    // around IPv6 literals — never accept "[127.0.0.1]" or "[host.local]".
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return match inner.parse::<std::net::Ipv6Addr>() {
+            Ok(v6) => classify_ip(std::net::IpAddr::V6(v6)),
+            Err(_) => EndpointKind::Unknown,
+        };
+    }
 
     // First try as an IP literal.
-    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return classify_ip(ip);
     }
 
     // Otherwise it's a hostname. Case-insensitive checks.
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = host.to_ascii_lowercase();
     // Defensive: normalize away any trailing dot(s) so fully-qualified domain
     // names like "foo.ts.net." or "clinic.local." still match the suffix
     // checks below. Mirrors the `trim_end_matches('.')` idiom used by
     // `parse_self_dns_name` in `crates/sharing/src/tailscale.rs`.
     let lower = lower.trim_end_matches('.');
+    // Reject any host containing URL/authority characters ('/', '\\', '?', '#',
+    // '@', ':', '[', ']', '%', whitespace, control chars) or empty labels so
+    // strings like "api.openai.com/x.local" or "api.openai.com\\x.local" can
+    // never match a local suffix.
+    if !is_valid_hostname(lower) {
+        return EndpointKind::Unknown;
+    }
     if lower == "localhost" {
         return EndpointKind::Loopback;
     }
@@ -194,38 +226,91 @@ pub fn extract_host(input: &str) -> &str {
         .map(|idx| &input[idx + 3..])
         .unwrap_or(input);
 
-    // Stop at the first '/' or '?' (path/query separator).
-    let no_path = after_scheme
-        .find(['/', '?'])
+    // Stop at the first '/', '\\', '?', or '#' (path/query/fragment separator).
+    // Including '\\' and '#' prevents WHATWG URL parser confusion where
+    // `http://api.openai.com\x.local:80` or `http://api.openai.com#x.local`
+    // would otherwise include the suffix in the authority slice.
+    let authority = after_scheme
+        .find(['/', '\\', '?', '#'])
         .map(|idx| &after_scheme[..idx])
         .unwrap_or(after_scheme);
 
-    // IPv6 bracket form: [host]:port — bracket span up to `]`.
-    if let Some(rest) = no_path.strip_prefix('[')
+    // Strip any userinfo before the last '@' so `[127.0.0.1]@api.openai.com`
+    // yields `api.openai.com`, never the bracketed username.
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+
+    // IPv6 bracket form: [host] or [host]:port — only when ']' is at the end
+    // or immediately followed by ':'.
+    if let Some(rest) = hostport.strip_prefix('[')
         && let Some(end) = rest.find(']')
     {
-        return &rest[..end];
+        let after_bracket = &rest[end + 1..];
+        if after_bracket.is_empty() || after_bracket.starts_with(':') {
+            return &rest[..end];
+        }
     }
 
     // host or host:port — split on last colon, but only if the colon
     // is followed by digits (i.e., it's a port, not part of an IPv6 literal
     // already excluded above).
-    if let Some(idx) = no_path.rfind(':') {
-        let after = &no_path[idx + 1..];
+    if let Some(idx) = hostport.rfind(':') {
+        let after = &hostport[idx + 1..];
         if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
-            return &no_path[..idx];
+            return &hostport[..idx];
         }
     }
-    no_path
+    hostport
 }
 
-/// Validate a URL-or-host input by extracting the host with
-/// [`extract_host`] and delegating to [`validate_local_endpoint`].
+/// Parse a URL-or-host string using `reqwest::Url::parse` (the same WHATWG URL
+/// parser used by `reqwest` at request dispatch time), adding a dummy `http://`
+/// scheme when absent.
+fn parse_endpoint_url(input: &str) -> Option<reqwest::Url> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        reqwest::Url::parse(trimmed).ok()
+    } else {
+        let candidate = if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("http://[{trimmed}]")
+        } else {
+            format!("http://{trimmed}")
+        };
+        reqwest::Url::parse(&candidate).ok()
+    }
+}
+
+/// Validate a URL-or-host input by parsing it with `reqwest::Url::parse`,
+/// rejecting embedded userinfo (`user:pass@host`), and delegating the parsed
+/// host to [`validate_local_endpoint`].
 ///
-/// Convenience function for Tauri commands that receive full URLs
-/// (e.g. `"http://192.168.1.42:11434/v1"`) from the settings UI.
+/// Convenience function for Tauri commands and provider constructors that
+/// receive full URLs (e.g. `"http://192.168.1.42:11434/v1"`) from settings.
 pub fn validate_url(input: &str, allow_public: bool) -> Result<(), EndpointPolicyError> {
-    validate_local_endpoint(extract_host(input), allow_public)
+    let Some(parsed) = parse_endpoint_url(input) else {
+        return Err(EndpointPolicyError::Blocked {
+            host: input.to_string(),
+            kind: EndpointKind::Unknown,
+        });
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(EndpointPolicyError::Blocked {
+            host: input.to_string(),
+            kind: EndpointKind::Unknown,
+        });
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(EndpointPolicyError::Blocked {
+            host: input.to_string(),
+            kind: EndpointKind::Unknown,
+        });
+    };
+    validate_local_endpoint(host, allow_public)
 }
 
 #[cfg(test)]
@@ -553,5 +638,103 @@ mod tests {
         assert_eq!(classify_endpoint("api.openai.com"), EndpointKind::Unknown);
         assert!(validate_local_endpoint("api.openai.com", false).is_err());
         assert!(validate_local_endpoint("api.openai.com", true).is_ok());
+    }
+
+    // ── P0-1 regression: URL delimiter & bracketed-userinfo bypasses ──
+    #[test]
+    fn classify_endpoint_rejects_url_delimiters_and_malformed_hostnames() {
+        for bypass in [
+            "api.openai.com/x.local",
+            "api.openai.com\\x.local",
+            "api.openai.com?x.local",
+            "api.openai.com#x.local",
+            "api.openai.com@x.local",
+            "api.openai.com:443.local",
+            "api.openai.com/x.ts.net",
+            "api.openai.com\\x.ts.net",
+            "[127.0.0.1]@api.openai.com",
+            "[myhost.local]",
+            "[127.0.0.1]",
+            ".local",
+            ".ts.net",
+            "foo..local",
+            "bad host.local",
+            "foo%2fbar.local",
+            "-bad.local",
+            "bad-.local",
+            "",
+        ] {
+            assert_eq!(
+                classify_endpoint(bypass),
+                EndpointKind::Unknown,
+                "must reject malformed/smuggled host: {bypass}"
+            );
+            assert!(
+                validate_local_endpoint(bypass, false).is_err(),
+                "validate_local_endpoint must block: {bypass}"
+            );
+        }
+        // Valid bracketed IPv6 remains accepted.
+        assert_eq!(classify_endpoint("[fd00::1]"), EndpointKind::Ula);
+        assert_eq!(classify_endpoint("[::1]"), EndpointKind::Loopback);
+    }
+
+    #[test]
+    fn extract_host_and_validate_url_block_delimiter_and_userinfo_smuggling() {
+        assert_eq!(
+            extract_host("http://api.openai.com\\x.local:80"),
+            "api.openai.com"
+        );
+        assert_eq!(
+            extract_host("http://api.openai.com#x.local"),
+            "api.openai.com"
+        );
+        assert_eq!(
+            extract_host("http://[127.0.0.1]@api.openai.com:443"),
+            "api.openai.com"
+        );
+        assert_eq!(
+            extract_host("http://127.0.0.1@api.openai.com/v1"),
+            "api.openai.com"
+        );
+
+        for bypass_url in [
+            "http://api.openai.com\\x.local:80",
+            "http://api.openai.com/x.local",
+            "http://api.openai.com?x.local",
+            "http://api.openai.com#x.local",
+            "http://[127.0.0.1]@api.openai.com:443",
+            "http://127.0.0.1@api.openai.com:443",
+            "http://user:pass@localhost:11434",
+            "http://user@127.0.0.1:11434",
+            "api.openai.com\\x.local",
+            "api.openai.com#x.local",
+            "[127.0.0.1]@api.openai.com",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(
+                validate_url(bypass_url, false).is_err(),
+                "validate_url must block smuggled URL: {bypass_url}"
+            );
+        }
+
+        // Valid bare hosts, IPv6 literals, and local URLs remain accepted.
+        for ok_url in [
+            "http://localhost:11434",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://[fd00::1]:11434/v1",
+            "http://mac.tail161478.ts.net:11434",
+            "http://clinic.local:11434",
+            "192.168.1.42:11434",
+            "::1",
+            "[fd00::1]:11434",
+        ] {
+            assert!(
+                validate_url(ok_url, false).is_ok(),
+                "validate_url must accept valid local URL: {ok_url}"
+            );
+        }
     }
 }
