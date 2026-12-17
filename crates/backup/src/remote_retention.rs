@@ -2373,6 +2373,10 @@ impl RemoteEngine {
         if let Ok(rd) = std::fs::read_dir(root) {
             for entry in rd.flatten() {
                 let p = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || !crate::store::is_valid_snapshot_id(&name) {
+                    continue;
+                }
                 if p.is_dir()
                     && !crate::agent::is_blobs_dir_path(&p)
                     && !crate::agent::is_committed_marker_present(&p)
@@ -2487,6 +2491,7 @@ impl RemoteEngine {
         let total = legacy.len() + unqualified.len() + qualified.len();
         let budget = keep.max(protected.len());
         let mut pruned = Vec::new();
+        let mut remove_err: Option<RemoteError> = None;
         if total > budget {
             let mut victims = Vec::new();
             // Victim order: legacy (oldest created_at first), then
@@ -2512,9 +2517,10 @@ impl RemoteEngine {
                     pruned.push(id);
                     excess -= 1;
                 } else {
-                    return Err(RemoteError::Io(std::io::Error::other(format!(
+                    remove_err = Some(RemoteError::Io(std::io::Error::other(format!(
                         "failed to remove pruned snapshot {id}"
                     ))));
+                    break;
                 }
             }
         }
@@ -2567,6 +2573,9 @@ impl RemoteEngine {
         {
             state.validate().map_err(RemoteError::State)?;
             write_state_durably(root, &state, &self.cfg.state_key)?;
+        }
+        if let Some(err) = remove_err {
+            return Err(err);
         }
         if pruned.is_empty() {
             return Ok(Vec::new());
@@ -3402,6 +3411,190 @@ mod tests {
             engine.managed_gc_locked().unwrap(),
             0,
             "managed_gc_locked must skip BLOBS case-insensitively"
+        );
+    }
+
+    #[test]
+    fn p2_8_has_admitted_incoming_ignores_os_and_dot_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = cfg_fixture();
+        let owner = acquire_lifetime_owner(root).unwrap();
+        let engine = RemoteEngine::new(cfg, owner, 10, Some(1)).unwrap();
+
+        for non_snap in ["lost+found", ".fseventsd", ".Spotlight-V100"] {
+            std::fs::create_dir_all(root.join(non_snap)).unwrap();
+        }
+        assert!(
+            !engine.has_admitted_incoming(),
+            "OS and dot directories must not permanently defer GC"
+        );
+
+        std::fs::create_dir_all(root.join("snap-20260909T120000Z-real1")).unwrap();
+        assert!(
+            engine.has_admitted_incoming(),
+            "real uncommitted snapshot dir must still report admitted incoming"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p2_10_mid_prune_removal_error_still_persists_cleanup_for_deleted_snapshots() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = cfg_fixture();
+        let owner = acquire_lifetime_owner(root).unwrap();
+        let engine = RemoteEngine::new(cfg.clone(), owner, 10, Some(1)).unwrap();
+
+        let plant_committed = |id: &str, seq: u64, hash: &str| {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let receipt = crate::snapshot::SnapshotReceipt {
+                version: crate::snapshot::SNAPSHOT_VERSION,
+                snapshot_id: id.into(),
+                created_at: Utc::now(),
+                file_count: 1,
+                total_bytes: 16,
+                recording_count: 1,
+                hmac_tag: "a".repeat(64),
+                coverage_summary: Some(crate::coverage::CoverageSummary {
+                    scope: "DEVICE".into(),
+                    recording_count: 1,
+                    required: 1,
+                    captured: 1,
+                    excluded_remote: 0,
+                    pending: 0,
+                    missing_required: 0,
+                    unknown: 0,
+                    audio_free: 0,
+                    pending_reservations: 0,
+                }),
+            };
+            std::fs::write(
+                dir.join(crate::snapshot::RECEIPT_FILE),
+                serde_json::to_vec(&receipt).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(crate::agent::BLOBS_IDX_FILE),
+                serde_json::to_vec(&vec![hash]).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.join(crate::agent::COMMITTED_MARKER), b"1").unwrap();
+            CommittedEnvelopeRecord {
+                snapshot_id: id.into(),
+                envelope_sha256: format!("{:064x}", seq),
+                commit_sequence: seq,
+                scope: "DEVICE".into(),
+                qualified: true,
+                committed_at: Utc::now(),
+            }
+        };
+
+        let h1 = "1".repeat(64);
+        let h2 = "2".repeat(64);
+        let h3 = "3".repeat(64);
+        let e1 = plant_committed("snap-20260909T120001Z-v001", 1, &h1);
+        let e2 = plant_committed("snap-20260909T120002Z-v002", 2, &h2);
+        let e3 = plant_committed("snap-20260909T120003Z-anch", 3, &h3);
+
+        // Block unfreeze_and_remove on victim #2 via an unreadable nested dir.
+        let blocked = root.join("snap-20260909T120002Z-v002").join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let mut state = engine.read_state().unwrap();
+        let verified_at = Utc::now();
+        let cov = crate::coverage::CoverageSummary {
+            scope: "DEVICE".into(),
+            recording_count: 1,
+            required: 1,
+            captured: 1,
+            excluded_remote: 0,
+            pending: 0,
+            missing_required: 0,
+            unknown: 0,
+            audio_free: 0,
+            pending_reservations: 0,
+        };
+        state.next_commit_sequence = 4;
+        state.anchor_generation_device = 1;
+        state.committed_envelopes = vec![e1.clone(), e2.clone(), e3.clone()];
+        state.anchors = vec![RemoteAnchorRecord {
+            scope: "DEVICE".into(),
+            snapshot_id: e3.snapshot_id.clone(),
+            envelope_sha256: e3.envelope_sha256.clone(),
+            commit_sequence: e3.commit_sequence,
+            generation: 1,
+            verified_at,
+            evidence_sha256: "e".repeat(64),
+            coverage: cov.clone(),
+        }];
+        state.consumed_acks = vec![
+            ConsumedAckRecord {
+                challenge_id: uuid::Uuid::new_v4().to_string(),
+                scope: "DEVICE".into(),
+                snapshot_id: e1.snapshot_id.clone(),
+                envelope_sha256: e1.envelope_sha256.clone(),
+                commit_sequence: e1.commit_sequence,
+                generation: 1,
+                verified_at,
+                expected_anchor_generation: 0,
+                check_policy_version: 1,
+                evidence_sha256: "f".repeat(64),
+                coverage: cov.clone(),
+            },
+            ConsumedAckRecord {
+                challenge_id: uuid::Uuid::new_v4().to_string(),
+                scope: "DEVICE".into(),
+                snapshot_id: e3.snapshot_id.clone(),
+                envelope_sha256: e3.envelope_sha256.clone(),
+                commit_sequence: e3.commit_sequence,
+                generation: 1,
+                verified_at,
+                expected_anchor_generation: 0,
+                check_policy_version: 1,
+                evidence_sha256: "e".repeat(64),
+                coverage: cov,
+            },
+        ];
+        state.validate().unwrap();
+        write_state_durably(root, &state, &cfg.state_key).unwrap();
+
+        let err = engine
+            .managed_prune_locked(1)
+            .expect_err("blocked victim #2 must surface I/O error");
+        assert!(matches!(err, RemoteError::Io(_)), "got: {err:?}");
+
+        // Restore perms so TempDir cleans up cleanly.
+        let _ = std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700));
+
+        // Victim #1 was deleted on disk AND must be cleaned from durable state.
+        assert!(!root.join(&e1.snapshot_id).exists());
+        assert!(root.join(&e2.snapshot_id).exists());
+        let after = engine.read_state().unwrap();
+        assert!(
+            !after
+                .committed_envelopes
+                .iter()
+                .any(|e| e.snapshot_id == e1.snapshot_id),
+            "already-deleted victim #1 must not remain as a ghost envelope"
+        );
+        assert!(
+            !after
+                .consumed_acks
+                .iter()
+                .any(|a| a.snapshot_id == e1.snapshot_id),
+            "already-deleted victim #1 must not remain in consumed_acks"
+        );
+        assert!(
+            after
+                .committed_envelopes
+                .iter()
+                .any(|e| e.snapshot_id == e2.snapshot_id),
+            "unremoved victim #2 must remain in durable state"
         );
     }
 }

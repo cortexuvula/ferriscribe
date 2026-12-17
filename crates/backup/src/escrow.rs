@@ -189,10 +189,9 @@ pub fn parse_key_hex_flexible(
     Ok(*key)
 }
 
-/// Recover the wrapping key from a recovery sheet, verifying its canary.
-pub fn read_key_from_sheet(path: &Path) -> BackupResult<[u8; 32]> {
-    let text = Zeroizing::new(std::fs::read_to_string(path)?);
-    let key_hex = Zeroizing::new(extract_between_markers(&text, SHEET_BEGIN, SHEET_END)?);
+/// Recover the wrapping key from in-memory recovery sheet text, verifying its canary.
+pub fn parse_key_from_sheet_str(text: &str) -> BackupResult<[u8; 32]> {
+    let key_hex = Zeroizing::new(extract_between_markers(text, SHEET_BEGIN, SHEET_END)?);
     let key_bytes =
         Zeroizing::new(hex::decode(key_hex.as_str()).map_err(|e| bad(&format!("sheet key: {e}")))?);
     if key_bytes.len() != 32 {
@@ -203,7 +202,7 @@ pub fn read_key_from_sheet(path: &Path) -> BackupResult<[u8; 32]> {
 
     // Independently verifiable: the sheet's embedded check code must be
     // reproducible from the recovered key.
-    let canary_line = extract_after_prefix(&text, "Full check code:")
+    let canary_line = extract_after_prefix(text, "Full check code:")
         .ok_or_else(|| bad("sheet is missing the check code"))?;
     let expected = hex::encode(keys::escrow_canary_tag(&key));
     if !canary_line.eq_ignore_ascii_case(&expected) {
@@ -214,9 +213,14 @@ pub fn read_key_from_sheet(path: &Path) -> BackupResult<[u8; 32]> {
     Ok(*key)
 }
 
-/// Recover the wrapping key from a USB escrow file, verifying its canary.
-pub fn read_key_from_usb(path: &Path) -> BackupResult<[u8; 32]> {
-    let bytes = Zeroizing::new(std::fs::read(path)?);
+/// Recover the wrapping key from a recovery sheet, verifying its canary.
+pub fn read_key_from_sheet(path: &Path) -> BackupResult<[u8; 32]> {
+    let text = Zeroizing::new(std::fs::read_to_string(path)?);
+    parse_key_from_sheet_str(&text)
+}
+
+/// Recover the wrapping key from in-memory USB escrow bytes, verifying its canary.
+pub fn parse_key_from_usb_bytes(bytes: &[u8]) -> BackupResult<[u8; 32]> {
     if bytes.len() != USB_MAGIC.len() + 32 + 32 {
         return Err(bad("unexpected escrow file length"));
     }
@@ -235,6 +239,24 @@ pub fn read_key_from_usb(path: &Path) -> BackupResult<[u8; 32]> {
     Ok(*key)
 }
 
+/// Recover the wrapping key from a USB escrow file, verifying its canary.
+pub fn read_key_from_usb(path: &Path) -> BackupResult<[u8; 32]> {
+    let bytes = Zeroizing::new(std::fs::read(path)?);
+    parse_key_from_usb_bytes(&bytes)
+}
+
+/// Recover the wrapping key from bounded in-memory artifact bytes, dispatching
+/// on content (USB magic/length vs. sheet UTF-8 text).
+pub fn parse_key_from_artifact_bytes(bytes: &[u8]) -> BackupResult<[u8; 32]> {
+    if bytes.len() == USB_MAGIC.len() + 64 {
+        parse_key_from_usb_bytes(bytes)
+    } else {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| bad("recovery sheet is not valid UTF-8 text"))?;
+        parse_key_from_sheet_str(text)
+    }
+}
+
 /// Recover the wrapping key from either artifact form, dispatching on
 /// content (USB magic vs. sheet text).
 pub fn read_key_from_artifact(path: &Path) -> BackupResult<[u8; 32]> {
@@ -243,6 +265,26 @@ pub fn read_key_from_artifact(path: &Path) -> BackupResult<[u8; 32]> {
         read_key_from_usb(path)
     } else {
         read_key_from_sheet(path)
+    }
+}
+
+/// Verify bounded in-memory artifact bytes against the locally-stored wrapping
+/// key (if any). Returns a human-facing status line; never includes key material.
+pub fn verify_artifact_bytes(bytes: &[u8], expected: Option<&[u8; 32]>) -> BackupResult<String> {
+    let recovered = Zeroizing::new(parse_key_from_artifact_bytes(bytes)?);
+    match expected {
+        Some(expected) if expected != &*recovered => Err(bad(
+            "artifact is internally consistent but does NOT match this \
+             machine's backup key — was it generated elsewhere?",
+        )),
+        _ => {
+            let kind = if bytes.len() == USB_MAGIC.len() + 64 {
+                "USB"
+            } else {
+                "sheet"
+            };
+            Ok(format!("escrow artifact verified ({kind} form)"))
+        }
     }
 }
 

@@ -967,11 +967,14 @@ pub async fn backup_escrow_init(out_dir: String) -> AppResult<EscrowArtifacts> {
     .map_err(|e| AppError::Config(format!("escrow task: {e}")))?
 }
 
-/// Testable synchronous core of [`backup_escrow_verify`]. Validates the path
-/// (absolute, canonical, non-system, regular file within size cap) and
-/// propagates non-`MissingKey` keychain errors instead of silently skipping
-/// the local key match.
-pub(crate) fn verify_escrow_file_inner(file: &str) -> AppResult<String> {
+/// Validate an IPC-supplied escrow artifact path (`expand_tilde` ->
+/// `validate_user_path` -> regular file -> bounded read `<= MAX_ESCROW_ARTIFACT_BYTES`)
+/// so FIFOs, special devices, relative/system paths, and oversized files are
+/// rejected before unbounded memory allocation.
+pub(crate) fn read_validated_escrow_artifact_bytes(
+    file: &str,
+) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::Read;
     let trimmed = file.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput(
@@ -993,12 +996,42 @@ pub(crate) fn verify_escrow_file_inner(file: &str) -> AppResult<String> {
             MAX_ESCROW_ARTIFACT_BYTES / 1024
         )));
     }
+    let file_handle = std::fs::File::open(&path)
+        .map_err(|e| AppError::InvalidInput(format!("escrow file not readable: {e}")))?;
+    let open_meta = file_handle
+        .metadata()
+        .map_err(|e| AppError::InvalidInput(format!("escrow file not readable: {e}")))?;
+    if !open_meta.is_file() {
+        return Err(AppError::InvalidInput(
+            "escrow artifact path must be a regular file".into(),
+        ));
+    }
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    file_handle
+        .take(MAX_ESCROW_ARTIFACT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| AppError::InvalidInput(format!("escrow file not readable: {e}")))?;
+    if buf.len() as u64 > MAX_ESCROW_ARTIFACT_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "escrow artifact exceeds the {} KiB size limit",
+            MAX_ESCROW_ARTIFACT_BYTES / 1024
+        )));
+    }
+    Ok(buf)
+}
+
+/// Testable synchronous core of [`backup_escrow_verify`]. Validates the path
+/// (absolute, canonical, non-system, regular file within size cap) and
+/// propagates non-`MissingKey` keychain errors instead of silently skipping
+/// the local key match.
+pub(crate) fn verify_escrow_file_inner(file: &str) -> AppResult<String> {
+    let bytes = read_validated_escrow_artifact_bytes(file)?;
     let expected = match keys::load_wrapping_key() {
         Ok(key) => Some(key),
         Err(medical_backup::BackupError::MissingKey(_)) => None,
         Err(e) => return Err(backup_err(e)),
     };
-    escrow::verify_artifact(&path, expected.as_ref()).map_err(backup_err)
+    escrow::verify_artifact_bytes(&bytes, expected.as_ref()).map_err(backup_err)
 }
 
 /// Verify an escrow artifact (sheet or USB). Returns a status message.
@@ -1505,6 +1538,13 @@ where
     config.migrate();
     let destination = merge_destination(&mut config, url, token, validated_dest)?;
     let recordings_dir = recordings_dir_for(&config, data_dir);
+    if let EffectiveDestination::Folder { ref path } = destination {
+        reject_overlapping_backup_destination(
+            std::path::Path::new(path),
+            data_dir,
+            &recordings_dir,
+        )?;
+    }
 
     // Stage binary + install plist BEFORE committing DB so a failed install
     // never leaves SQLite pointing at an unscheduled/invalid destination.
@@ -1516,7 +1556,13 @@ where
         data_dir,
         recordings_dir,
     );
-    let (binary_path, plist_name) = install_fn(&placeholder_cfg)?;
+    let (binary_path, plist_name) = match install_fn(&placeholder_cfg) {
+        Ok(res) => res,
+        Err(e) => {
+            rollback_fn();
+            return Err(e);
+        }
+    };
 
     let commit_res: AppResult<()> = (|| {
         let tx = medical_db::unchecked_transaction_immediate(&conn)?;
@@ -1608,17 +1654,27 @@ pub async fn backup_install_schedule(
     ))
 }
 
+async fn uninstall_schedule_with<F>(uninstall_fn: F) -> AppResult<String>
+where
+    F: FnOnce() -> AppResult<()> + Send + 'static,
+{
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+    tokio::task::spawn_blocking(move || {
+        let _mutation = mutation;
+        uninstall_fn()
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("schedule task: {e}")))??;
+    Ok("Scheduled backup removed".into())
+}
+
 /// Remove the launchd agent. Idempotent.
 #[tauri::command]
 pub async fn backup_uninstall_schedule() -> AppResult<String> {
     if !cfg!(target_os = "macos") {
         return Err(AppError::Config("macOS-only".into()));
     }
-    tokio::task::spawn_blocking(schedule::uninstall)
-        .await
-        .map_err(|e| AppError::Config(format!("schedule task: {e}")))?
-        .map_err(backup_err)?;
-    Ok("Scheduled backup removed".into())
+    uninstall_schedule_with(|| schedule::uninstall().map_err(backup_err)).await
 }
 
 /// Run the full backup job NOW (same code path as the schedule) using the
@@ -1789,7 +1845,8 @@ fn verify_recovery_key_inner(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            escrow::read_key_from_artifact(std::path::Path::new(p)).map_err(|e| {
+            let bytes = read_validated_escrow_artifact_bytes(p)?;
+            escrow::parse_key_from_artifact_bytes(&bytes).map_err(|e| {
                 AppError::InvalidInput(format!("Could not verify recovery file: {e}"))
             })?
         } else if let Some(hex) = key_hex
@@ -2440,6 +2497,36 @@ fn estimate_backup_bytes(
     Some(total)
 }
 
+const OVERLAPPING_APP_DATA_MSG: &str = "This folder is inside FerriScribe's own data directory. Choose an external drive or a separate folder so backups don't copy themselves.";
+
+/// Returns `true` when `dest` overlaps `data_dir` or `recordings_dir` (either
+/// is a parent/child of, or equal to, the other). Allowing a folder destination
+/// inside `data_dir` (especially `data_dir/backups`) causes `StoreLayout::Folder`
+/// and `StoreLayout::Local` to collide on the same directory and anchor state.
+fn destination_overlaps_app_data(
+    dest: &std::path::Path,
+    data_dir: &std::path::Path,
+    recordings_dir: &std::path::Path,
+) -> bool {
+    let canon_dest = canonicalize_or_deepest_ancestor(dest).unwrap_or_else(|| dest.to_path_buf());
+    let overlaps_data = canonicalize_or_deepest_ancestor(data_dir)
+        .is_some_and(|d| canon_dest.starts_with(&d) || d.starts_with(&canon_dest));
+    let overlaps_rec = canonicalize_or_deepest_ancestor(recordings_dir)
+        .is_some_and(|r| canon_dest.starts_with(&r) || r.starts_with(&canon_dest));
+    overlaps_data || overlaps_rec
+}
+
+fn reject_overlapping_backup_destination(
+    dest: &std::path::Path,
+    data_dir: &std::path::Path,
+    recordings_dir: &std::path::Path,
+) -> AppResult<()> {
+    if destination_overlaps_app_data(dest, data_dir, recordings_dir) {
+        return Err(AppError::InvalidInput(OVERLAPPING_APP_DATA_MSG.into()));
+    }
+    Ok(())
+}
+
 pub(crate) fn probe_destination_inner(
     dest_path: &str,
     data_dir: &std::path::Path,
@@ -2459,21 +2546,14 @@ pub(crate) fn probe_destination_inner(
         });
     }
     let canon_dest = canonicalize_or_deepest_ancestor(&path).unwrap_or_else(|| path.clone());
-    let overlaps_data = canonicalize_or_deepest_ancestor(data_dir)
-        .is_some_and(|d| canon_dest.starts_with(&d) || d.starts_with(&canon_dest));
-    let overlaps_rec = canonicalize_or_deepest_ancestor(recordings_dir)
-        .is_some_and(|r| canon_dest.starts_with(&r) || r.starts_with(&canon_dest));
-    let is_inside_app_data = overlaps_data || overlaps_rec;
+    let is_inside_app_data = destination_overlaps_app_data(&canon_dest, data_dir, recordings_dir);
     let is_removable_volume = guess_removable_volume(&canon_dest);
     let free_bytes = fs2::available_space(&canon_dest).ok();
     if is_inside_app_data {
         return Ok(DestinationProbe {
             writable: false,
             free_bytes,
-            problem: Some(
-                "This folder is inside FerriScribe's own data directory. Choose an external drive or a separate folder so backups don't copy themselves."
-                    .into(),
-            ),
+            problem: Some(OVERLAPPING_APP_DATA_MSG.into()),
             is_inside_app_data: true,
             is_removable_volume,
             estimated_backup_bytes,
@@ -2612,9 +2692,9 @@ pub struct AgentProbe {
     pub qualified: Option<bool>,
 }
 
-#[tauri::command]
-pub async fn backup_test_agent(
-    state: tauri::State<'_, AppState>,
+async fn backup_test_agent_inner(
+    db: &std::sync::Arc<medical_db::Database>,
+    data_dir: &std::path::Path,
     url: String,
     token: String,
     qualification_json: Option<String>,
@@ -2625,6 +2705,15 @@ pub async fn backup_test_agent(
         return Ok(AgentProbe {
             ok: false,
             problem: Some("Enter the target URL.".into()),
+            qualified: None,
+        });
+    }
+    // Enforce bare HTTPS origin up front so the append bearer token is never
+    // transmitted over plaintext `http://`, even when `qualification_json` is omitted.
+    if let Err(e) = validate_https_origin(&url) {
+        return Ok(AgentProbe {
+            ok: false,
+            problem: Some(e.to_string()),
             qualified: None,
         });
     }
@@ -2660,7 +2749,15 @@ pub async fn backup_test_agent(
     let effective_token = if !token.is_empty() {
         token
     } else {
-        let config = load_config(&state).await?;
+        let db = std::sync::Arc::clone(db);
+        let config = tokio::task::spawn_blocking(move || -> AppResult<_> {
+            let conn = db.conn()?;
+            let mut config = SettingsRepo::load_config(&conn)?;
+            config.migrate();
+            Ok(config)
+        })
+        .await
+        .map_err(|e| AppError::Config(format!("config task: {e}")))??;
         let stored_url = config.backup_target_url.unwrap_or_default();
         let matches = expect
             .as_ref()
@@ -2693,7 +2790,7 @@ pub async fn backup_test_agent(
             }
         }
     };
-    let scratch = state.data_dir.clone().join("backups");
+    let scratch = data_dir.join("backups");
     tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2742,26 +2839,45 @@ pub async fn backup_test_agent(
                         },
                     }
                 }
-                None => match medical_backup::client::BackupClient::new(&url, &effective_token)
-                    .list_snapshots()
-                    .await
-                {
-                    Ok(_) => AgentProbe {
-                        ok: true,
-                        problem: None,
-                        qualified: None,
-                    },
-                    Err(e) => AgentProbe {
-                        ok: false,
-                        problem: Some(format!("Can't reach the backup server: {e}")),
-                        qualified: None,
-                    },
-                },
+                None => {
+                    match medical_backup::client::BackupClient::qualified_production(
+                        &url,
+                        &effective_token,
+                    ) {
+                        Ok(client) => match client.list_snapshots().await {
+                            Ok(_) => AgentProbe {
+                                ok: true,
+                                problem: None,
+                                qualified: None,
+                            },
+                            Err(e) => AgentProbe {
+                                ok: false,
+                                problem: Some(format!("Can't reach the backup server: {e}")),
+                                qualified: None,
+                            },
+                        },
+                        Err(e) => AgentProbe {
+                            ok: false,
+                            problem: Some(format!("Invalid backup target URL: {e}")),
+                            qualified: None,
+                        },
+                    }
+                }
             }
         }))
     })
     .await
     .map_err(|e| AppError::Config(format!("probe task: {e}")))?
+}
+
+#[tauri::command]
+pub async fn backup_test_agent(
+    state: tauri::State<'_, AppState>,
+    url: String,
+    token: String,
+    qualification_json: Option<String>,
+) -> AppResult<AgentProbe> {
+    backup_test_agent_inner(&state.db, &state.data_dir, url, token, qualification_json).await
 }
 
 /// Stage07 B2b2 result DTO — NONSECRET facts only; the token NEVER
@@ -2988,6 +3104,10 @@ pub(crate) async fn backup_configure_folder_with_plist(
             let conn = db.conn()?;
             let mut config = SettingsRepo::load_config(&conn)?;
             config.migrate();
+            if let Some(dir) = data_dir.as_deref() {
+                let recordings_dir = recordings_dir_for(&config, dir);
+                reject_overlapping_backup_destination(&canonical, dir, &recordings_dir)?;
+            }
             let merged = merge_destination(&mut config, None, None, Some(canonical_str))?;
             let EffectiveDestination::Folder { .. } = &merged else {
                 return Err(AppError::InvalidInput(
@@ -5378,6 +5498,9 @@ mod tests {
 
     #[test]
     fn verify_recovery_key_matches_and_rejects_wrong_key_for_file_and_typed_hex() {
+        #[cfg(unix)]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
         let dir = tempfile::TempDir::new().unwrap();
         let current = [0x44u8; 32];
         let other = [0x55u8; 32];
@@ -5568,5 +5691,243 @@ mod tests {
                 b"precious clinical note"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn p1_22_backup_test_agent_rejects_plaintext_http_without_sending_bearer_token() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_clone = Arc::clone(&hit);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                hit_clone.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let data = tempfile::tempdir().unwrap();
+        let probe = backup_test_agent_inner(
+            &db,
+            data.path(),
+            format!("http://{addr}"),
+            "secret-append-token".into(),
+            None,
+        )
+        .await
+        .expect("probe returns structured AgentProbe");
+        assert!(!probe.ok, "plaintext http:// must be rejected");
+        assert!(
+            probe
+                .problem
+                .as_deref()
+                .is_some_and(|p| p.contains("HTTPS")),
+            "expected HTTPS error, got: {:?}",
+            probe.problem
+        );
+        assert!(
+            !hit.load(Ordering::SeqCst),
+            "append bearer token must NEVER be sent over plaintext HTTP"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn p1_23_install_schedule_rolls_back_plist_when_installer_fails_midway() {
+        let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
+        #[cfg(unix)]
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        let folder = base.path().join("dest");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let plist_path = base.path().join("com.cortexuvula.ferriscribe.backup.plist");
+        let original_bytes = b"<plist>original-schedule</plist>".to_vec();
+        std::fs::write(&plist_path, &original_bytes).unwrap();
+        let prev_bytes = std::fs::read(&plist_path).ok();
+
+        let plist_for_install = plist_path.clone();
+        let plist_for_rollback = plist_path.clone();
+        let err = install_schedule_inner(
+            &db,
+            &data_dir,
+            3,
+            30,
+            None,
+            None,
+            Some(folder.to_string_lossy().into_owned()),
+            move |_cfg| {
+                // Simulate schedule::install overwriting the plist before launchctl load fails.
+                std::fs::write(&plist_for_install, b"<plist>uncommitted-broken</plist>").unwrap();
+                Err(AppError::Config("simulated launchctl load failure".into()))
+            },
+            move || restore_plist_at_path(&plist_for_rollback, prev_bytes, false),
+        )
+        .expect_err("mid-way schedule::install failure must return error");
+        assert!(err.to_string().contains("launchctl load"));
+        assert_eq!(
+            std::fs::read(&plist_path).unwrap(),
+            original_bytes,
+            "previous plist must be restored when schedule::install fails mid-way"
+        );
+    }
+
+    #[test]
+    fn p1_25_verify_recovery_key_enforces_path_type_and_size_validation() {
+        let current = [0x77u8; 32];
+        #[cfg(unix)]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Relative path is rejected.
+        assert!(
+            verify_recovery_key_inner(Some("relative/sheet.txt".into()), None, None, &current)
+                .is_err()
+        );
+
+        // 2. Directory (non-regular file) is rejected.
+        assert!(
+            verify_recovery_key_inner(
+                Some(dir.path().to_string_lossy().into_owned()),
+                None,
+                None,
+                &current,
+            )
+            .is_err()
+        );
+
+        // 3. Oversized file (> MAX_ESCROW_ARTIFACT_BYTES) is rejected before unbounded read.
+        let huge = dir.path().join("huge-recovery.txt");
+        let mut huge_bytes = Vec::new();
+        huge_bytes.resize((MAX_ESCROW_ARTIFACT_BYTES as usize) + 1024, b'X');
+        std::fs::write(&huge, &huge_bytes).unwrap();
+        let err = verify_recovery_key_inner(
+            Some(huge.to_string_lossy().into_owned()),
+            None,
+            None,
+            &current,
+        )
+        .expect_err("oversized recovery artifact must be rejected");
+        assert!(
+            err.to_string().contains("size limit"),
+            "expected size limit error, got: {err}"
+        );
+
+        // 4. Valid sheet still verifies cleanly.
+        let sheet = dir.path().join("valid-sheet.txt");
+        escrow::write_recovery_sheet(&sheet, &current).unwrap();
+        let ok = verify_recovery_key_inner(
+            Some(sheet.to_string_lossy().into_owned()),
+            None,
+            None,
+            &current,
+        )
+        .expect("valid recovery sheet must verify");
+        assert!(ok.matches);
+    }
+
+    #[tokio::test]
+    async fn p2_22_configure_folder_and_install_schedule_reject_app_data_overlap() {
+        let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
+        #[cfg(unix)]
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("app-data");
+        let backups_sub = data_dir.join("backups");
+        let custom_recordings = base.path().join("custom-recordings");
+        std::fs::create_dir_all(&backups_sub).unwrap();
+        std::fs::create_dir_all(&custom_recordings).unwrap();
+        {
+            let conn = db.conn().unwrap();
+            let mut cfg = AppConfig::default();
+            cfg.storage_path = Some(custom_recordings.to_string_lossy().into_owned());
+            SettingsRepo::save_config(&conn, &cfg).unwrap();
+        }
+
+        // Overlapping data_dir/backups rejected by backup_configure_folder_with_plist.
+        let err_data = backup_configure_folder_with_plist(
+            &db,
+            Some(&data_dir),
+            &backups_sub.to_string_lossy(),
+            None,
+            false,
+        )
+        .await
+        .expect_err("data_dir/backups overlap must be rejected");
+        assert!(err_data.to_string().contains("data directory"));
+
+        // Overlapping custom recordings_dir rejected by backup_configure_folder_with_plist.
+        let err_rec = backup_configure_folder_with_plist(
+            &db,
+            Some(&data_dir),
+            &custom_recordings.to_string_lossy(),
+            None,
+            false,
+        )
+        .await
+        .expect_err("recordings_dir overlap must be rejected");
+        assert!(err_rec.to_string().contains("data directory"));
+
+        // Both overlaps rejected by install_schedule_inner BEFORE installer runs.
+        for bad_dest in [&backups_sub, &custom_recordings] {
+            let mut installer_called = false;
+            let err = install_schedule_inner(
+                &db,
+                &data_dir,
+                2,
+                0,
+                None,
+                None,
+                Some(bad_dest.to_string_lossy().into_owned()),
+                |_cfg| {
+                    installer_called = true;
+                    Ok((PathBuf::from("/bin/true"), "p.plist".into()))
+                },
+                || {},
+            )
+            .expect_err("overlapping destination must be rejected by install_schedule_inner");
+            assert!(err.to_string().contains("data directory"));
+            assert!(!installer_called);
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_23_backup_uninstall_schedule_serializes_with_cohere_settings_lock() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran);
+
+        let guard = medical_stt_providers::models::cohere_settings_lock().await;
+        let handle = tokio::spawn(async move {
+            uninstall_schedule_with(move || {
+                ran_clone.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "uninstall must block until cohere_settings_lock is released"
+        );
+
+        drop(guard);
+        let msg = handle
+            .await
+            .unwrap()
+            .expect("uninstall succeeds after lock release");
+        assert!(ran.load(Ordering::SeqCst));
+        assert!(msg.contains("removed"));
     }
 }

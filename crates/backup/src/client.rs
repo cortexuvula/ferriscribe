@@ -587,17 +587,36 @@ impl BackupClient {
         // corrupted target must not be able to traverse out of the
         // destination or corrupt the request URL.
         validate_plain_name("snapshot id", &receipt.snapshot_id)?;
-        std::fs::create_dir_all(local_dir.join(PAYLOAD_DIR))?;
+        std::fs::create_dir_all(dest_dir)?;
+
+        // Stage into a unique sibling directory under `dest_dir` with an RAII
+        // cleanup guard so network drops, wrong keys, or tampering never leave
+        // partial/unverified files at `dest_dir/<snapshot_id>` that break retries.
+        struct PullStagingGuard(Option<PathBuf>);
+        impl Drop for PullStagingGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        let staging_dir = dest_dir.join(format!(
+            ".tmp-pull-{}-{}",
+            receipt.snapshot_id,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut guard = PullStagingGuard(Some(staging_dir.clone()));
+        std::fs::create_dir_all(staging_dir.join(PAYLOAD_DIR))?;
 
         // Receipt from the target.
         let receipt_bytes = self.get_file(&receipt.snapshot_id, RECEIPT_FILE).await?;
-        std::fs::write(local_dir.join(RECEIPT_FILE), &receipt_bytes)?;
+        std::fs::write(staging_dir.join(RECEIPT_FILE), &receipt_bytes)?;
 
         // Manifest + every payload blob. The manifest is encrypted on the
         // wire (it contains PHI-sensitive paths); decrypt locally with the
         // wrapping key to learn which blobs to fetch.
         let manifest_bytes = self.get_file(&receipt.snapshot_id, MANIFEST_FILE).await?;
-        std::fs::write(local_dir.join(MANIFEST_FILE), &manifest_bytes)?;
+        std::fs::write(staging_dir.join(MANIFEST_FILE), &manifest_bytes)?;
         let aes_key = crate::keys::snapshot_aes_key(wrapping_key);
         let manifest_plain =
             medical_security::file_crypto::decrypt_bytes_with_key(&aes_key, &manifest_bytes)
@@ -610,7 +629,7 @@ impl BackupClient {
         let mut fetched = std::collections::HashSet::new();
         for entry in &manifest.entries {
             validate_plain_name("entry opaque_name", &entry.opaque_name)?;
-            let dest = local_dir.join(PAYLOAD_DIR).join(&entry.opaque_name);
+            let dest = staging_dir.join(PAYLOAD_DIR).join(&entry.opaque_name);
             if receipt.version >= 3 {
                 // CAS: one shared blob on the target serves every entry
                 // referencing it (opaque_name == hash). Dedup by hash only
@@ -638,8 +657,10 @@ impl BackupClient {
             }
         }
 
-        // Fail closed: the pulled snapshot must verify before use.
-        snapshot::verify_snapshot(&local_dir, wrapping_key)?;
+        // Fail closed: the pulled snapshot must verify before atomic publish.
+        snapshot::verify_snapshot(&staging_dir, wrapping_key)?;
+        std::fs::rename(&staging_dir, &local_dir)?;
+        guard.0 = None;
         Ok(local_dir)
     }
 
@@ -1393,5 +1414,82 @@ mod tests {
         .expect("retention client builds");
         let ret_token_ref: &Zeroizing<String> = &retention.token;
         assert_eq!(ret_token_ref.as_str(), "retention-tok");
+    }
+
+    #[tokio::test]
+    async fn p1_8_pull_snapshot_stages_atomically_and_cleans_up_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::agent::router(crate::agent::AgentConfig {
+            root: root.path().to_path_buf(),
+            append_token: "append-tok".into(),
+            admin_token: "admin-tok".into(),
+            max_bytes: crate::agent::DEFAULT_MAX_BYTES,
+            max_snapshots: crate::agent::DEFAULT_MAX_SNAPSHOTS,
+            keep_n: None,
+            qualification: None,
+        })
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Build and push a valid snapshot to the agent.
+        let src = tempfile::tempdir().unwrap();
+        let db_key = [0x31u8; 32];
+        let wrapping = [0x42u8; 32];
+        let db_path = src.path().join("medical.db");
+        let recordings = src.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let _db = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+        drop(_db);
+        let built = tempfile::tempdir().unwrap();
+        let lease = medical_db::ownership::try_acquire_shared(src.path()).unwrap();
+        let receipt = snapshot::build_snapshot(
+            &snapshot::BuildOptions {
+                db_path,
+                recordings_dir: recordings,
+                keystore_path: None,
+                dest_dir: built.path().to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: snapshot::StagingMode::PrivateCopy,
+                scope: crate::coverage::BackupScope::DbOnly,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .unwrap();
+
+        let client = BackupClient::new(format!("http://{addr}"), "append-tok");
+        client
+            .push_snapshot(&built.path().join(&receipt.snapshot_id), None, &wrapping)
+            .await
+            .unwrap();
+
+        // Pull with WRONG wrapping key must fail AND leave dest_dir completely empty.
+        let dest = tempfile::tempdir().unwrap();
+        let wrong_key = [0x99u8; 32];
+        let err = client
+            .pull_snapshot(Some(&receipt.snapshot_id), dest.path(), &wrong_key)
+            .await;
+        assert!(err.is_err(), "pull with wrong key must fail");
+        assert!(
+            std::fs::read_dir(dest.path()).unwrap().next().is_none(),
+            "failed pull must leave no partial snapshot or .tmp-pull-* dir in dest_dir"
+        );
+
+        // Immediate retry into the same dest_dir with the right key must succeed cleanly.
+        let pulled = client
+            .pull_snapshot(Some(&receipt.snapshot_id), dest.path(), &wrapping)
+            .await
+            .expect("retry pull into clean dest_dir must succeed");
+        assert_eq!(pulled, dest.path().join(&receipt.snapshot_id));
+        assert!(pulled.is_dir());
+
+        server.abort();
     }
 }

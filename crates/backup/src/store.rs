@@ -479,11 +479,45 @@ fn gc_blobs(store_root: &Path) -> std::io::Result<usize> {
         {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(dir.join(BLOBS_IDX_FILE))
-            && let Ok(hashes) = serde_json::from_slice::<Vec<String>>(&bytes)
-        {
-            referenced.extend(hashes);
+        let receipt_path = dir.join(RECEIPT_FILE);
+        if receipt_path.exists() {
+            let receipt_bytes = std::fs::read(&receipt_path)?;
+            let receipt: SnapshotReceipt =
+                serde_json::from_slice(&receipt_bytes).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "committed snapshot has a corrupt receipt — aborting blob GC",
+                    )
+                })?;
+            if receipt.version < 3 {
+                continue;
+            }
         }
+        let idx_bytes = std::fs::read(dir.join(BLOBS_IDX_FILE)).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                "committed snapshot lacks a readable blobs.idx — aborting blob GC",
+            )
+        })?;
+        let hashes: Vec<String> = serde_json::from_slice(&idx_bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "committed snapshot has a malformed blobs.idx — aborting blob GC",
+            )
+        })?;
+        for h in &hashes {
+            if h.len() != 64
+                || !h
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "committed snapshot blobs.idx carries a malformed hash — aborting blob GC",
+                ));
+            }
+        }
+        referenced.extend(hashes);
     }
     let grace_cutoff = std::time::SystemTime::now()
         .checked_sub(crate::agent::BLOB_GC_GRACE)
@@ -896,5 +930,57 @@ mod tests {
             std::fs::read_dir(&out_sub).unwrap().next().is_none(),
             "failed assemble leaves out_dir completely clean"
         );
+    }
+
+    #[test]
+    fn p2_7_gc_blobs_aborts_on_corrupt_or_missing_blobs_idx_preserving_aged_blobs() {
+        let store = tempfile::tempdir().unwrap();
+        let hash = "a".repeat(64);
+        let blob = agent::blob_path(store.path(), &hash);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"precious-aged-blob").unwrap();
+        // Age the blob past the 24h grace window.
+        {
+            let f = std::fs::File::open(&blob).unwrap();
+            f.set_modified(
+                std::time::SystemTime::now()
+                    - crate::agent::BLOB_GC_GRACE
+                    - std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        }
+
+        // Committed v4 snapshot with corrupt blobs.idx.
+        let snap = store.path().join("snap-20260909T120000Z-corrupt");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join(COMMITTED_MARKER), b"1").unwrap();
+        let receipt = SnapshotReceipt {
+            version: snapshot::SNAPSHOT_VERSION,
+            snapshot_id: "snap-20260909T120000Z-corrupt".into(),
+            created_at: chrono::Utc::now(),
+            file_count: 1,
+            total_bytes: 18,
+            recording_count: 0,
+            hmac_tag: "0".repeat(64),
+            coverage_summary: None,
+        };
+        std::fs::write(
+            snap.join(RECEIPT_FILE),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(snap.join(BLOBS_IDX_FILE), b"not-valid-json").unwrap();
+
+        let err = gc_blobs(store.path()).expect_err("corrupt blobs.idx must abort GC");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(blob.is_file(), "aged blob must survive aborted GC");
+
+        // Missing blobs.idx must also abort GC.
+        std::fs::remove_file(snap.join(BLOBS_IDX_FILE)).unwrap();
+        assert!(
+            gc_blobs(store.path()).is_err(),
+            "missing blobs.idx on v4 snapshot must abort GC"
+        );
+        assert!(blob.is_file(), "aged blob must still survive");
     }
 }

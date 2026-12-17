@@ -364,6 +364,18 @@ fn type_name_of(v: &serde_json::Value) -> &'static str {
     }
 }
 
+/// Return the first 8 hex characters of a valid UUID string, or a fixed
+/// placeholder when untrusted text is not a valid UUID. Prevents both
+/// multi-byte UTF-8 slice panics and echoing unvalidated DB/manifest bytes
+/// into diagnostics.
+pub(crate) fn safe_recording_id_prefix(id: &str) -> &str {
+    if uuid::Uuid::parse_str(id).is_ok() {
+        &id[..8]
+    } else {
+        "<invalid-recording-id>"
+    }
+}
+
 /// Verify a restored tree: DB integrity, foreign keys, full payload reads
 /// of every recording row, and AEAD authentication of every captured audio
 /// file. Used by both [`restore_snapshot`] and the drill's [`run_drill`]
@@ -556,7 +568,7 @@ pub fn verify_restored_tree(
                                 bad += 1;
                                 failures.push(format!(
                                     "recording {} has a malformed incarnation (not a UUID)",
-                                    &recording_id[..8.min(recording_id.len())]
+                                    safe_recording_id_prefix(recording_id)
                                 ));
                             }
                         }
@@ -608,7 +620,7 @@ pub fn verify_restored_tree(
                                 failures.push(format!(
                                     "recording {} has an invalid identity mutation row \
                                      (field outside the closed vocabulary or negative generation)",
-                                    &recording_id[..8.min(recording_id.len())]
+                                    safe_recording_id_prefix(recording_id)
                                 ));
                             }
                         }
@@ -618,7 +630,39 @@ pub fn verify_restored_tree(
                                 "{short} recording(s) do not own exactly seven identity mutation rows"
                             ));
                         }
-                        if bad == 0 && short == 0 {
+                        let missing_mut_recordings = match conn.query_row(
+                            "SELECT count(*) FROM recordings r
+                             LEFT JOIN recording_field_mutations m ON m.recording_id = r.id
+                             WHERE m.recording_id IS NULL",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        ) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                failures.push(format!(
+                                    "content-identity mutation linkage query failed (category: {})",
+                                    BackupError::from(e).phi_safe_category()
+                                ));
+                                -1
+                            }
+                        };
+                        if missing_mut_recordings > 0 {
+                            failures.push(format!(
+                                "{missing_mut_recordings} recording(s) have zero identity mutation rows"
+                            ));
+                        }
+                        let covered_recordings = per_recording.len() as u64;
+                        if missing_mut_recordings == 0 && covered_recordings != rows_fully_read {
+                            failures.push(format!(
+                                "identity mutation coverage mismatch: {covered_recordings} recording(s) \
+                                 in recording_field_mutations vs {rows_fully_read} recording row(s)"
+                            ));
+                        }
+                        if bad == 0
+                            && short == 0
+                            && missing_mut_recordings == 0
+                            && covered_recordings == rows_fully_read
+                        {
                             checks.push(format!(
                                 "content identity: {} mutation row(s) fully read; closed vocabulary + \
                                  typed generations valid (7 per recording)",
@@ -634,33 +678,37 @@ pub fn verify_restored_tree(
                 }
                 // Linkage both directions (FK check above covers storage;
                 // this catches logical gaps a rebuilt index could hide).
-                let missing_identity: i64 = conn
-                    .query_row(
-                        "SELECT count(*) FROM recordings r
-                         LEFT JOIN recording_content_identity i ON i.recording_id = r.id
-                         WHERE i.recording_id IS NULL",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(-1);
-                let orphan_identity: i64 = conn
-                    .query_row(
-                        "SELECT count(*) FROM recording_content_identity i
-                         LEFT JOIN recordings r ON r.id = i.recording_id
-                         WHERE r.id IS NULL",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(-1);
-                if missing_identity > 0 {
-                    failures.push(format!(
+                match conn.query_row(
+                    "SELECT count(*) FROM recordings r
+                     LEFT JOIN recording_content_identity i ON i.recording_id = r.id
+                     WHERE i.recording_id IS NULL",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    Ok(0) => {}
+                    Ok(missing_identity) => failures.push(format!(
                         "{missing_identity} recording row(s) have no content identity"
-                    ));
+                    )),
+                    Err(e) => failures.push(format!(
+                        "content-identity linkage query failed (category: {})",
+                        BackupError::from(e).phi_safe_category()
+                    )),
                 }
-                if orphan_identity > 0 {
-                    failures.push(format!(
+                match conn.query_row(
+                    "SELECT count(*) FROM recording_content_identity i
+                     LEFT JOIN recordings r ON r.id = i.recording_id
+                     WHERE r.id IS NULL",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    Ok(0) => {}
+                    Ok(orphan_identity) => failures.push(format!(
                         "{orphan_identity} content-identity row(s) have no recording"
-                    ));
+                    )),
+                    Err(e) => failures.push(format!(
+                        "content-identity orphan query failed (category: {})",
+                        BackupError::from(e).phi_safe_category()
+                    )),
                 }
             }
         } else if identity_tables_present {
@@ -739,38 +787,54 @@ pub fn verify_restored_tree(
                 // recording's CURRENT identity incarnation — receipts
                 // from a purged earlier incarnation cannot survive the
                 // purge cascade in a consistent store.
-                let orphan_receipts: i64 = conn
-                    .query_row(
-                        "SELECT count(*) FROM recording_edit_receipts e
-                         LEFT JOIN recordings r ON r.id = e.recording_id
-                         WHERE r.id IS NULL",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(-1);
-                if orphan_receipts != 0 {
-                    failures.push(format!(
-                        "{orphan_receipts} edit-receipt row(s) reference a recording that \
-                         does not exist"
-                    ));
-                }
-                let stale_incarnations: i64 = conn
-                    .query_row(
-                        "SELECT count(*) FROM recording_edit_receipts e
-                         JOIN recording_content_identity i ON i.recording_id = e.recording_id
-                         WHERE i.incarnation != e.incarnation",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(-1);
-                if stale_incarnations > 0 {
-                    failures.push(format!(
-                        "{stale_incarnations} edit-receipt row(s) carry an incarnation other \
-                         than the recording's current identity incarnation — inconsistent \
-                         (purge cascade leak?)"
-                    ));
-                }
-                if orphan_receipts == 0 && stale_incarnations == 0 {
+                let orphan_receipts_ok = match conn.query_row(
+                    "SELECT count(*) FROM recording_edit_receipts e
+                     LEFT JOIN recordings r ON r.id = e.recording_id
+                     WHERE r.id IS NULL",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    Ok(0) => true,
+                    Ok(orphan_receipts) => {
+                        failures.push(format!(
+                            "{orphan_receipts} edit-receipt row(s) reference a recording that \
+                             does not exist"
+                        ));
+                        false
+                    }
+                    Err(e) => {
+                        failures.push(format!(
+                            "edit-receipt orphan query failed (category: {})",
+                            BackupError::from(e).phi_safe_category()
+                        ));
+                        false
+                    }
+                };
+                let stale_incarnations_ok = match conn.query_row(
+                    "SELECT count(*) FROM recording_edit_receipts e
+                     JOIN recording_content_identity i ON i.recording_id = e.recording_id
+                     WHERE i.incarnation != e.incarnation",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    Ok(0) => true,
+                    Ok(stale_incarnations) => {
+                        failures.push(format!(
+                            "{stale_incarnations} edit-receipt row(s) carry an incarnation other \
+                             than the recording's current identity incarnation — inconsistent \
+                             (purge cascade leak?)"
+                        ));
+                        false
+                    }
+                    Err(e) => {
+                        failures.push(format!(
+                            "edit-receipt incarnation linkage query failed (category: {})",
+                            BackupError::from(e).phi_safe_category()
+                        ));
+                        false
+                    }
+                };
+                if orphan_receipts_ok && stale_incarnations_ok {
                     checks.push(
                         "edit receipts: linkages valid (every receipt → live recording, \
                          incarnation matches current identity)"
@@ -1289,7 +1353,7 @@ pub fn verify_restored_tree(
             if !path.is_file() {
                 failures.push(format!(
                     "required restored audio missing for row {}",
-                    &entry.recording_uuid[..8.min(entry.recording_uuid.len())]
+                    safe_recording_id_prefix(&entry.recording_uuid)
                 ));
                 continue;
             }
@@ -1305,7 +1369,7 @@ pub fn verify_restored_tree(
                 }
                 Err(e) => failures.push(format!(
                     "restored audio for row {} failed AEAD authentication: {e}",
-                    &entry.recording_uuid[..8.min(entry.recording_uuid.len())]
+                    safe_recording_id_prefix(&entry.recording_uuid)
                 )),
             }
         }
@@ -1810,7 +1874,7 @@ fn copy_private_hashchecked(
         // No inode identity off-unix: length is the available check.
         Some((0, 0, meta.len()))
     }
-    let short_id = &recording_uuid[..8.min(recording_uuid.len())];
+    let short_id = safe_recording_id_prefix(recording_uuid);
     let before = std::fs::metadata(source)
         .ok()
         .and_then(|m| identity(&m))
@@ -2073,7 +2137,7 @@ fn build_snapshot_v4(
             let canonical_file = std::fs::canonicalize(&resolved).map_err(|e| {
                 BackupError::Setup(format!(
                     "cannot canonicalize audio binding for recording {}: {e}",
-                    &row.recording_uuid[..8.min(row.recording_uuid.len())]
+                    safe_recording_id_prefix(&row.recording_uuid)
                 ))
             })?;
             let inside = canonical_file.starts_with(&canonical_root);
@@ -2084,7 +2148,7 @@ fn build_snapshot_v4(
                     "recording {} has an audio binding outside the canonical recordings \
                      root; explicit safe mapping is required before this source can \
                      qualify — capture refused as INCOMPLETE",
-                    &row.recording_uuid[..8.min(row.recording_uuid.len())]
+                    safe_recording_id_prefix(&row.recording_uuid)
                 )));
             }
             // Private inode copy + identity validation + hash.
@@ -2554,7 +2618,7 @@ fn verify_v4_coverage(manifest: &SnapshotManifest, summary: &CoverageSummary) ->
                 .ok_or_else(|| {
                     BackupError::Verification(format!(
                         "captured row {} has no manifest payload entry",
-                        &entry.recording_uuid[..8.min(entry.recording_uuid.len())]
+                        safe_recording_id_prefix(&entry.recording_uuid)
                     ))
                 })?;
             // Length field: the manifest's total counts must reflect the
@@ -2944,7 +3008,9 @@ fn load_manifest_from_bytes(
         .map_err(|e| BackupError::Format(format!("manifest parse failed: {e}")))
 }
 
-/// Decrypt + parse the manifest (shared by verify/restore).
+/// Decrypt + parse the manifest (test helper; production paths reuse the
+/// manifest returned by [`verify_snapshot_authenticated`]).
+#[cfg(test)]
 pub(crate) fn load_manifest(dir: &Path, wrapping_key: &[u8; 32]) -> BackupResult<SnapshotManifest> {
     let blob = fs::read(dir.join(MANIFEST_FILE))?;
     load_manifest_from_bytes(&blob, wrapping_key)
@@ -6795,5 +6861,83 @@ mod stage03_tests {
         .expect("whitespace audio_path must classify MissingRequired instead of hitting EISDIR");
         let summary = receipt.coverage_summary.expect("v4 coverage summary");
         assert_eq!(summary.missing_required, 1);
+    }
+
+    #[test]
+    fn p1_7_verify_restored_tree_rejects_recording_with_zero_mutation_rows() {
+        let src = tempfile::tempdir().unwrap();
+        let db_key = [0x44u8; 32];
+        let wrapping = [0x55u8; 32];
+        let db_path = src.path().join("medical.db");
+        let recordings = src.path().join("recordings");
+        fs::create_dir_all(&recordings).unwrap();
+        let rec_id;
+        {
+            let db = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = db.conn().unwrap();
+            let rec = medical_core::types::recording::Recording::new(
+                "note.enc",
+                recordings.join("note.enc"),
+            );
+            rec_id = rec.id.to_string();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+            // Corrupt: delete all 7 recording_field_mutations rows for this recording.
+            conn.execute(
+                "DELETE FROM recording_field_mutations WHERE recording_id = ?1",
+                rusqlite::params![&rec_id],
+            )
+            .unwrap();
+        }
+        let dest = tempfile::tempdir().unwrap();
+        let lease = medical_db::ownership::try_acquire_shared(src.path()).unwrap();
+        let receipt = build_snapshot(
+            &BuildOptions {
+                db_path,
+                recordings_dir: recordings,
+                keystore_path: None,
+                dest_dir: dest.path().to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: StagingMode::PrivateCopy,
+                scope: crate::coverage::BackupScope::DbOnly,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .expect("build");
+
+        let snap_dir = dest.path().join(&receipt.snapshot_id);
+        let (summary, manifest) = verify_snapshot_authenticated(&snap_dir, &wrapping).unwrap();
+        let res = verify_restored_tree(src.path(), &wrapping, db_key, &manifest, &summary);
+        assert!(
+            !res.passed,
+            "recording with 0 mutation rows must fail verification"
+        );
+        assert!(
+            res.failures
+                .iter()
+                .any(|f| f.contains("zero identity mutation rows")),
+            "expected zero identity mutation rows failure, got: {:?}",
+            res.failures
+        );
+    }
+
+    #[test]
+    fn p2_6_safe_recording_id_prefix_handles_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 spanning byte index 8 (each char is 3 bytes: bytes 6..9).
+        let multibyte = "123456\u{2603}rest";
+        assert_eq!(
+            safe_recording_id_prefix(multibyte),
+            "<invalid-recording-id>"
+        );
+        assert_eq!(safe_recording_id_prefix("short"), "<invalid-recording-id>");
+        assert_eq!(
+            safe_recording_id_prefix("PatientNamePHI"),
+            "<invalid-recording-id>"
+        );
+        let valid = uuid::Uuid::new_v4().to_string();
+        assert_eq!(safe_recording_id_prefix(&valid), &valid[..8]);
     }
 }

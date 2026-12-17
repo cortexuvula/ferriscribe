@@ -663,12 +663,11 @@ fn journal_path(state_dir: &Path, cfg: &VerifierConfig, snapshot_id: &str) -> Pa
         .join(format!("{snapshot_id}.json"))
 }
 
-/// Read + authenticate a journal; corrupt/torn/future/identity-mismatch
-/// refuses PRESERVING the bytes (no repair-by-clearing).
-fn read_journal(
+/// Read + authenticate a journal without enforcing verifier identity/epoch.
+/// Corrupt/torn/future/HMAC-failed files refuse PRESERVING the bytes.
+fn read_authenticated_journal(
     path: &Path,
     wrapping_key: &[u8; 32],
-    expect: (&str, &str, u64, &str),
 ) -> Result<VerifierJournal, VerifierError> {
     let bytes = std::fs::read(path).map_err(VerifierError::Io)?;
     let file: JournalFile = serde_json::from_slice(&bytes).map_err(|_| {
@@ -694,6 +693,17 @@ fn read_journal(
             j.version
         )));
     }
+    Ok(j)
+}
+
+/// Read + authenticate a journal; corrupt/torn/future/identity-mismatch
+/// refuses PRESERVING the bytes (no repair-by-clearing).
+fn read_journal(
+    path: &Path,
+    wrapping_key: &[u8; 32],
+    expect: (&str, &str, u64, &str),
+) -> Result<VerifierJournal, VerifierError> {
+    let j = read_authenticated_journal(path, wrapping_key)?;
     let (target_id, verifier_id, verifier_epoch, snapshot_id) = expect;
     if j.target_id != target_id
         || j.verifier_id != verifier_id
@@ -1965,9 +1975,9 @@ async fn pull_target_copy_checked(
                 return Err("blobs.idx carries a duplicate reference".into());
             }
         }
-        if idx_hashes.len() as u64 != receipt.file_count {
+        if idx_hashes.is_empty() || (idx_hashes.len() as u64) > receipt.file_count {
             return Err(format!(
-                "blobs.idx count {} does not match the receipt's declared file_count {}",
+                "blobs.idx count {} is out of bounds for the receipt's declared file_count {}",
                 idx_hashes.len(),
                 receipt.file_count
             ));
@@ -1991,6 +2001,13 @@ async fn pull_target_copy_checked(
         serde_json::from_slice(&manifest_plain).map_err(|e| format!("manifest parse: {e}"))?;
     if manifest.snapshot_id != snapshot_id {
         return Err("manifest snapshot_id does not match the candidate".into());
+    }
+    if manifest.entries.len() as u64 != receipt.file_count {
+        return Err(format!(
+            "manifest entry count {} does not match the receipt's declared file_count {}",
+            manifest.entries.len(),
+            receipt.file_count
+        ));
     }
     let manifest_hashes: std::collections::HashSet<String> =
         manifest.entries.iter().map(|e| e.sha256.clone()).collect();
@@ -2226,25 +2243,41 @@ pub(crate) async fn run_verifier_hooked(
                     if items.iter().any(|c| c.snapshot_id == sid) {
                         continue;
                     }
-                    match read_journal(
-                        &entry.path(),
-                        &loaded.wrapping_key,
-                        (&cfg.target_id, &cfg.verifier_id, cfg.verifier_epoch, sid),
-                    ) {
-                        Ok(j)
-                            if matches!(
-                                j.progress,
-                                Progress::Submitted | Progress::AckObserved
-                            ) =>
-                        {
-                            items.push(CandidateItem {
-                                snapshot_id: j.snapshot_id.clone(),
-                                envelope_sha256: j.envelope_sha256.clone(),
-                                commit_sequence: j.commit_sequence,
-                                scope: j.scope.clone(),
-                            });
+                    match read_authenticated_journal(&entry.path(), &loaded.wrapping_key) {
+                        Ok(j) => {
+                            if j.target_id != cfg.target_id || j.snapshot_id != sid {
+                                return failed_run(
+                                    Stage::Journal,
+                                    "pinned journal unreadable — refusing (bytes preserved): \
+                                     verifier journal identity mismatch — refusing (bytes preserved)"
+                                        .into(),
+                                );
+                            }
+                            // Authenticated historical journal from an older
+                            // verifier epoch (before rotation): preserve bytes
+                            // on disk and skip during default lost-ACK rescue.
+                            if j.verifier_epoch < cfg.verifier_epoch {
+                                continue;
+                            }
+                            if j.verifier_epoch != cfg.verifier_epoch
+                                || j.verifier_id != cfg.verifier_id
+                            {
+                                return failed_run(
+                                    Stage::Journal,
+                                    "pinned journal unreadable — refusing (bytes preserved): \
+                                     verifier journal identity mismatch — refusing (bytes preserved)"
+                                        .into(),
+                                );
+                            }
+                            if matches!(j.progress, Progress::Submitted | Progress::AckObserved) {
+                                items.push(CandidateItem {
+                                    snapshot_id: j.snapshot_id.clone(),
+                                    envelope_sha256: j.envelope_sha256.clone(),
+                                    commit_sequence: j.commit_sequence,
+                                    scope: j.scope.clone(),
+                                });
+                            }
                         }
-                        Ok(_) => {}
                         Err(e) => {
                             return failed_run(
                                 Stage::Journal,
@@ -5639,5 +5672,181 @@ mod verifier_tests {
 
         proxy_task.abort();
         env.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p0_8_deduplicated_cas_blobs_verify_and_promote_anchor() {
+        // Two finalized recordings sharing identical encrypted blob bytes
+        // produce `manifest.entries.len() == receipt.file_count` while
+        // `blobs.idx` carries fewer unique hashes. Verification must succeed
+        // and promote the snapshot to the current anchor.
+        let data = tempfile::tempdir().expect("data");
+        let db_path = data.path().join("medical.db");
+        let recordings = data.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let wav_key = medical_security::file_crypto::derive_file_key(&DB_KEY);
+        let database = medical_db::Database::open(&db_path, Some(DB_KEY)).unwrap();
+        let shared_plain = b"RIFF deduplicated synthetic audio payload";
+        let shared_blob =
+            medical_security::file_crypto::encrypt_bytes_with_key(&wav_key, shared_plain).unwrap();
+        {
+            let conn = database.conn().unwrap();
+            for i in 0..2 {
+                let name = format!("dup_audio_{i}.enc");
+                std::fs::write(recordings.join(&name), &shared_blob).unwrap();
+                let rec = Recording::new("{}".to_string(), recordings.join(&name));
+                RecordingsRepo::insert(&conn, &rec).unwrap();
+                let res = AudioArtifactsRepo::reserve(
+                    &conn,
+                    &rec.id,
+                    Obl::Required,
+                    Pl::RequiredHere,
+                    Ev::LocalCapture,
+                    None,
+                )
+                .unwrap();
+                let binding_gen = AudioArtifactsRepo::publish_binding(
+                    &conn,
+                    &rec.id,
+                    &recordings.join(&name),
+                    Some(shared_blob.len() as u64),
+                    &res.generation,
+                    Ev::LocalCapture,
+                    None,
+                )
+                .unwrap();
+                AudioArtifactsRepo::finalize(
+                    &conn,
+                    &rec.id,
+                    &binding_gen,
+                    &VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&shared_blob),
+                    Ev::LocalCapture,
+                )
+                .unwrap();
+            }
+        }
+        drop(database);
+        let src = Source {
+            data,
+            db_path,
+            recordings,
+            plaintexts: Vec::new(),
+        };
+
+        let mut env =
+            spawn_qualified(None, agent_cfg_fixture(), tempfile::tempdir().unwrap()).await;
+        let base = scratch();
+        let setup = setup_verifier(&env.cfg, base.path(), None);
+        let loaded = load(&setup);
+
+        let built = scratch();
+        let receipt = build_v4(&src, built.path());
+        // Confirm deduplication actually happened in the built snapshot.
+        let unique_blob_files: usize = std::fs::read_dir(
+            built
+                .path()
+                .join(&receipt.snapshot_id)
+                .join(snapshot::PAYLOAD_DIR),
+        )
+        .unwrap()
+        .count();
+        assert!(
+            (unique_blob_files as u64) < receipt.file_count,
+            "expected deduplicated CAS blobs ({unique_blob_files} < {})",
+            receipt.file_count
+        );
+
+        push_qualified(&env, &receipt, built.path()).await;
+
+        let summary = run_verifier_once(&loaded, &transport(&env), None).await;
+        assert_eq!(summary.status, RunStatus::Completed, "{summary:?}");
+        assert_eq!(summary.results.len(), 1);
+        assert_eq!(summary.results[0].status, CandidateStatus::Current);
+        let anchors = retention_verifier(&env).anchors().await.unwrap();
+        assert_eq!(anchors.anchors.len(), 1);
+        assert_eq!(anchors.anchors[0].snapshot_id, receipt.snapshot_id);
+
+        env.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p0_9_verifier_rotation_skips_authenticated_older_epoch_journals() {
+        let agent_root = tempfile::tempdir().unwrap();
+        let root_path = agent_root.path().to_path_buf();
+        let cfg_v1 = agent_cfg_fixture();
+
+        // Phase 1: verify snapshot A under epoch 1, leaving an epoch-1 journal
+        // under `state_dir/journal/<target_id>/<snap_a>.json`.
+        let mut env1 = spawn_qualified(None, cfg_v1.clone(), agent_root).await;
+        let base = scratch();
+        let setup1 = setup_verifier(&env1.cfg, base.path(), None);
+        let state_dir = setup1.state_dir.clone();
+        let loaded1 = load(&setup1);
+
+        let src = qualified_source(2);
+        let built = scratch();
+        let a = build_v4(&src, built.path());
+        push_qualified(&env1, &a, built.path()).await;
+        let s1 = run_verifier_once(&loaded1, &transport(&env1), None).await;
+        assert_eq!(s1.status, RunStatus::Completed, "{s1:?}");
+        let old_jpath = state_dir
+            .join("journal")
+            .join(&env1.cfg.target_id)
+            .join(format!("{}.json", a.snapshot_id));
+        assert!(old_jpath.is_file(), "epoch-1 journal should exist");
+        let old_jbytes = std::fs::read(&old_jpath).unwrap();
+
+        // Shut down epoch-1 agent while keeping the root directory alive.
+        let keep_root = env1.root_keep.take().unwrap();
+        env1.shutdown().await;
+
+        // Phase 2: rotate verifier (epoch 2 + new verifier_id + new token)
+        // sharing the SAME `state_dir`.
+        let mut cfg_v2 = cfg_v1.clone();
+        cfg_v2.verifier_epoch = 2;
+        cfg_v2.verifier_id = "2f0e0d0c-0b0a-4901-8201-030405060710".to_string();
+        cfg_v2.verifier_token = format!("verifier-v2-{}", uuid::Uuid::new_v4());
+        let mut env2 = spawn_qualified(None, cfg_v2.clone(), keep_root).await;
+        assert_eq!(env2.root, root_path);
+
+        let cfg_path_v2 = state_dir.join("verifier-config-v2.json");
+        let key_path = state_dir.join("wrapping-key.hex");
+        let json_v2 = verifier_config_json(&env2.cfg, &key_path, &state_dir, None);
+        write_protected(&cfg_path_v2, json_v2.as_bytes());
+        let loaded2 = LoadedVerifier::load_checked(&cfg_path_v2).expect("load rotated config");
+
+        // Quiescent run after rotation must report CompletedNoWork (not brick
+        // on the epoch-1 journal) and must preserve the historical journal bytes.
+        let s_idle = run_verifier_once(&loaded2, &transport(&env2), None).await;
+        assert_eq!(s_idle.status, RunStatus::CompletedNoWork, "{s_idle:?}");
+        assert_eq!(
+            std::fs::read(&old_jpath).unwrap(),
+            old_jbytes,
+            "historical epoch-1 journal bytes must be preserved"
+        );
+
+        // New snapshot B pushed under epoch 2 must verify and promote cleanly.
+        let b = build_v4(&src, built.path());
+        push_qualified(&env2, &b, built.path()).await;
+        let s2 = run_verifier_once(&loaded2, &transport(&env2), None).await;
+        assert_eq!(s2.status, RunStatus::Completed, "{s2:?}");
+        assert_eq!(s2.results.len(), 1);
+        assert_eq!(s2.results[0].snapshot_id, b.snapshot_id);
+        assert_eq!(s2.results[0].status, CandidateStatus::Current);
+
+        // Negative pin: a FUTURE-epoch journal (epoch 3 > 2) must STILL fail closed!
+        let mut future_j = read_authenticated_journal(&old_jpath, &loaded2.wrapping_key).unwrap();
+        future_j.verifier_epoch = 3;
+        future_j.snapshot_id = "snap-20260909T123456Z-future".to_string();
+        let future_jpath = state_dir
+            .join("journal")
+            .join(&env2.cfg.target_id)
+            .join(format!("{}.json", future_j.snapshot_id));
+        write_journal_durably(&state_dir, &future_jpath, &future_j, &loaded2.wrapping_key).unwrap();
+        let s_future = run_verifier_once(&loaded2, &transport(&env2), None).await;
+        assert_eq!(s_future.status, RunStatus::Failed, "{s_future:?}");
+        assert_eq!(s_future.results[0].stage, Some(Stage::Journal));
+
+        env2.shutdown().await;
     }
 }

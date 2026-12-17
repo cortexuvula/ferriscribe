@@ -141,6 +141,7 @@ impl JobOutcome {
     /// [`Self::outcome`] for the four-valued consumer contract.
     pub fn success(&self) -> bool {
         !self.skipped
+            && self.outcome() == JobAttemptOutcome::Verified
             && self.status.failure.is_none()
             && self.status.drill_passed
             && self
@@ -292,11 +293,104 @@ pub fn run_backup_job(
     run_backup_job_with_progress(cfg, db_key, wrapping_key, source_proof, |_| {})
 }
 
+/// Recursively copy `src` into `dst` (regular files and directories only).
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&from, &to)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "staged snapshot contains a non-regular filesystem entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copy `local_dir` into a unique temp sibling under `out_dir` (guaranteed
+/// same filesystem as `out_dir/<snapshot_id>`) and atomically rename into
+/// `out_dir/<snapshot_id>`. Cleans up the temp dir on any error.
+fn copy_dir_to_temp_and_rename(
+    local_dir: &Path,
+    out_dir: &Path,
+    snapshot_id: &str,
+) -> std::io::Result<PathBuf> {
+    struct TempGuard(Option<PathBuf>);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+    }
+    let committed = out_dir.join(snapshot_id);
+    let tmp = out_dir.join(format!(
+        ".tmp-commit-{snapshot_id}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut guard = TempGuard(Some(tmp.clone()));
+    copy_dir_recursive(local_dir, &tmp)?;
+    std::fs::rename(&tmp, &committed)?;
+    guard.0 = None;
+    let _ = std::fs::remove_dir_all(local_dir);
+    Ok(committed)
+}
+
+/// Publish a privately staged snapshot directory into `out_dir/<snapshot_id>`.
+/// Uses fast same-filesystem `rename`, falling back to same-volume copy-to-temp
+/// + atomic rename when `--staging-dir` sits on a different filesystem (`EXDEV`).
+fn commit_staged_snapshot_dir(
+    local_dir: &Path,
+    out_dir: &Path,
+    snapshot_id: &str,
+) -> std::io::Result<PathBuf> {
+    let committed = out_dir.join(snapshot_id);
+    match std::fs::rename(local_dir, &committed) {
+        Ok(()) => Ok(committed),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_dir_to_temp_and_rename(local_dir, out_dir, snapshot_id)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Identical to [`run_backup_job`], honoring an explicit local snapshots
+/// output directory (`out_dir`) when supplied (e.g., CLI `--out` emitted by
+/// `schedule::schedule_args`); defaults to `cfg.data_dir/backups` when `None`.
+pub fn run_backup_job_with_out_dir(
+    cfg: &JobConfig,
+    out_dir: Option<&Path>,
+    db_key: [u8; 32],
+    wrapping_key: [u8; 32],
+    source_proof: &medical_db::ownership::DataDirLease,
+) -> JobOutcome {
+    run_backup_job_impl(cfg, out_dir, db_key, wrapping_key, source_proof, |_| {})
+}
+
 /// Identical to [`run_backup_job`], invoking `on_event` live as each progress
 /// event is recorded while preserving every `awaitingVerification`, `skipped`,
 /// and `status_write_failed` invariant.
 pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
     cfg: &JobConfig,
+    db_key: [u8; 32],
+    wrapping_key: [u8; 32],
+    source_proof: &medical_db::ownership::DataDirLease,
+    on_event: F,
+) -> JobOutcome {
+    run_backup_job_impl(cfg, None, db_key, wrapping_key, source_proof, on_event)
+}
+
+fn run_backup_job_impl<F: FnMut(&JobEvent)>(
+    cfg: &JobConfig,
+    explicit_out_dir: Option<&Path>,
     db_key: [u8; 32],
     wrapping_key: [u8; 32],
     source_proof: &medical_db::ownership::DataDirLease,
@@ -387,7 +481,9 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
     let mut run = |events: &mut EventSink<'_, F>,
                    staging: &Path|
      -> Result<BackupRunStatus, JobFail> {
-        let out_dir = cfg.data_dir.join("backups");
+        let out_dir = explicit_out_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cfg.data_dir.join("backups"));
         std::fs::create_dir_all(&out_dir)
             .map_err(|e| JobFail::early(format!("staging dir: {e}")))?;
 
@@ -494,6 +590,17 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
             .map_err(|e| JobFail::early(format!("private staging: {e}")))?;
         let build_dest = staging_area.path().to_path_buf();
 
+        let build_scope = match &agent_ctx {
+            Some((expect, _, _)) => crate::coverage::BackupScope::from_wire(&expect.scope)
+                .ok_or_else(|| {
+                    JobFail::early(format!(
+                        "source qualification specifies unsupported scope '{}'",
+                        expect.scope
+                    ))
+                })?,
+            None => crate::coverage::BackupScope::Device,
+        };
+
         events.push(step(
             "building v4 snapshot (private staged copies, DB-derived coverage)…",
         ));
@@ -506,7 +613,7 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
                 db_key,
                 wrapping_key,
                 staging: snapshot::StagingMode::PrivateCopy,
-                scope: crate::coverage::BackupScope::Device,
+                scope: build_scope,
                 staging_root: Some(build_dest.clone()),
                 capacity_probe: None,
                 capture_observer: None,
@@ -570,13 +677,19 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
             });
         }
         // Coverage qualification gate before commit.
-        if !summary.device_qualifies() {
+        if !summary.qualifies() {
             staging_area.cleanup();
             return Err(JobFail {
                 msg: format!(
-                    "coverage not qualified for commit: missing_required={}, unknown={} — \
-                     capture refused to certify an incomplete DEVICE snapshot",
-                    summary.missing_required, summary.unknown
+                    "coverage not qualified for commit: missing_required={}, unknown={}, \
+                     excluded_remote={}, pending={}, pending_reservations={} — \
+                     capture refused to certify an incomplete {} snapshot",
+                    summary.missing_required,
+                    summary.unknown,
+                    summary.excluded_remote,
+                    summary.pending,
+                    summary.pending_reservations,
+                    summary.scope
                 ),
                 snapshot_id: Some(receipt.snapshot_id),
                 pushed_to: None,
@@ -623,12 +736,13 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
                             destination_missing: false,
                         }
                     })?;
-                    let committed = out_dir.join(&built);
-                    std::fs::rename(&local_dir, &committed).map_err(|e| JobFail {
-                        msg: format!("local commit failed: {e}"),
-                        snapshot_id: Some(built.clone()),
-                        pushed_to: None,
-                        destination_missing: false,
+                    commit_staged_snapshot_dir(&local_dir, &out_dir, &built).map_err(|e| {
+                        JobFail {
+                            msg: format!("local commit failed: {e}"),
+                            snapshot_id: Some(built.clone()),
+                            pushed_to: None,
+                            destination_missing: false,
+                        }
                     })?;
                     Ok(())
                 })();
@@ -1056,13 +1170,13 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
                     // store guard is held across the rename.
                     events.set_phase(JobPhase::Copying);
                     events.push(step("committing encrypted snapshot to local backup store…"));
-                    let committed = out_dir.join(&built);
-                    std::fs::rename(&local_dir, &committed).map_err(|e| JobFail {
-                        msg: format!("local commit failed: {e}"),
-                        snapshot_id: Some(built.clone()),
-                        pushed_to: None,
-                        destination_missing: false,
-                    })?;
+                    let committed = commit_staged_snapshot_dir(&local_dir, &out_dir, &built)
+                        .map_err(|e| JobFail {
+                            msg: format!("local commit failed: {e}"),
+                            snapshot_id: Some(built.clone()),
+                            pushed_to: None,
+                            destination_missing: false,
+                        })?;
                     // Exhaustive drill on the STORED local point (not the
                     // staged copy) immediately before promotion.
                     events.set_phase(JobPhase::Verifying);
@@ -1141,8 +1255,8 @@ pub fn run_backup_job_with_progress<F: FnMut(&JobEvent)>(
         staging_area.cleanup();
         commit?;
 
-        let qualification = if summary.device_qualifies() {
-            crate::coverage::SCOPE_DEVICE.to_string()
+        let qualification = if summary.qualifies() {
+            summary.scope.clone()
         } else {
             format!("UNQUALIFIED({})", summary.scope)
         };
@@ -4911,5 +5025,150 @@ mod tests {
                 .all(|(p, _, _)| *p == JobPhase::Verifying),
             "all post-transfer drill checks and anchor events must stay in Verifying: {streamed:?}"
         );
+    }
+
+    #[test]
+    fn p1_4_library_scoped_remote_backup_builds_commits_and_promotes_library_anchor() {
+        let data = tempfile::tempdir().unwrap();
+        let db_key = [0xE1u8; 32];
+        let wrapping = [0xE2u8; 32];
+        let (db_path, recordings) = fixture_db(data.path(), db_key);
+        let env = spawn_k1_tls_agent(&wrapping);
+        let mut expect = k1_expectation(&env, &wrapping);
+        expect.scope = crate::coverage::SCOPE_LIBRARY.to_string();
+
+        let cfg = JobConfig {
+            data_dir: data.path().to_path_buf(),
+            db_path,
+            recordings_dir: recordings,
+            keystore_path: None,
+            target: Some(BackupTarget::Agent {
+                url: env.https_url.clone(),
+                token: env.append.clone(),
+            }),
+            keep_local: 2,
+            staging_root: None,
+            source_expectation: Some(expect),
+            transport_loopback_test: false,
+        };
+        let lease =
+            medical_db::ownership::try_acquire_shared(data.path()).expect("test source lease");
+
+        let out1 = run_backup_job(&cfg, db_key, wrapping, &lease);
+        assert_eq!(
+            out1.outcome(),
+            JobAttemptOutcome::AwaitingVerification,
+            "events: {:?}",
+            out1.events
+        );
+        assert_eq!(
+            out1.status.coverage.as_ref().map(|c| c.scope.as_str()),
+            Some(crate::coverage::SCOPE_LIBRARY)
+        );
+        assert_eq!(
+            out1.status.coverage_qualification.as_deref(),
+            Some(crate::coverage::SCOPE_LIBRARY)
+        );
+        let snap1 = out1.status.snapshot_id.clone().unwrap();
+
+        // Independent verifier promotes the LIBRARY anchor.
+        let v1 = k1_run_independent_verifier(&env, &wrapping);
+        assert_eq!(v1.status, crate::verifier::RunStatus::Completed, "{v1:?}");
+        assert_eq!(v1.results[0].scope, crate::coverage::SCOPE_LIBRARY);
+        assert_eq!(v1.results[0].snapshot_id, snap1);
+
+        // Run 2 (with older LIBRARY anchor already promoted) must observe the
+        // older LIBRARY anchor AND return success() == false (P1-5) while
+        // awaitingVerification!
+        let out2 = run_backup_job(&cfg, db_key, wrapping, &lease);
+        assert_eq!(out2.outcome(), JobAttemptOutcome::AwaitingVerification);
+        assert!(
+            out2.status
+                .verified_recovery_point
+                .as_ref()
+                .is_some_and(|vp| vp.snapshot_id == snap1
+                    && vp.scope == crate::coverage::SCOPE_LIBRARY
+                    && vp.retention_qualified),
+            "older verified LIBRARY anchor must be reported: {:?}",
+            out2.status.verified_recovery_point
+        );
+        assert!(
+            !out2.success(),
+            "P1-5: JobOutcome::success() must be false for AwaitingVerification even with an older anchor"
+        );
+
+        drop(lease);
+        drop(env);
+    }
+
+    #[test]
+    fn p2_9_explicit_out_dir_and_cross_volume_copy_fallback_work() {
+        let data = tempfile::tempdir().unwrap();
+        let custom_out = tempfile::tempdir().unwrap();
+        let db_key = [0xE3u8; 32];
+        let wrapping = [0xE4u8; 32];
+        let (db_path, recordings) = fixture_db(data.path(), db_key);
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            data.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .unwrap();
+
+        let cfg = JobConfig {
+            data_dir: data.path().to_path_buf(),
+            db_path,
+            recordings_dir: recordings,
+            keystore_path: None,
+            target: None,
+            keep_local: 2,
+            staging_root: None,
+            source_expectation: None,
+            transport_loopback_test: false,
+        };
+        let out =
+            run_backup_job_with_out_dir(&cfg, Some(custom_out.path()), db_key, wrapping, &lease);
+        assert!(out.success(), "events: {:?}", out.events);
+        let snap_id = out.status.snapshot_id.clone().unwrap();
+        assert!(
+            custom_out.path().join(&snap_id).is_dir(),
+            "snapshot must be committed to explicit --out dir"
+        );
+        assert!(
+            !data.path().join("backups").join(&snap_id).exists(),
+            "default data_dir/backups must not receive snapshot when explicit --out is passed"
+        );
+
+        // Exercise the cross-volume copy-to-temp + atomic rename fallback directly.
+        let src_stage = tempfile::tempdir().unwrap();
+        let staged_snap = src_stage.path().join("snap-20260909T120000Z-xdev");
+        std::fs::create_dir_all(staged_snap.join("payload")).unwrap();
+        std::fs::write(staged_snap.join("receipt.json"), b"{\"ok\":true}").unwrap();
+        std::fs::write(staged_snap.join("payload/blob1"), b"encrypted-bytes").unwrap();
+
+        let dest_root = tempfile::tempdir().unwrap();
+        let committed = copy_dir_to_temp_and_rename(
+            &staged_snap,
+            dest_root.path(),
+            "snap-20260909T120000Z-xdev",
+        )
+        .expect("cross-volume fallback must copy and atomically publish");
+        assert_eq!(
+            committed,
+            dest_root.path().join("snap-20260909T120000Z-xdev")
+        );
+        assert_eq!(
+            std::fs::read(committed.join("payload/blob1")).unwrap(),
+            b"encrypted-bytes"
+        );
+        assert!(
+            !staged_snap.exists(),
+            "source staged dir cleaned up after copy"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dest_root.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-commit-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no .tmp-commit-* leftovers");
     }
 }

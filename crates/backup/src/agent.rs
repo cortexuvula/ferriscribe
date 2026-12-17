@@ -186,9 +186,13 @@ pub fn sweep_stale_incoming(root: &Path, cutoff: std::time::SystemTime) -> Vec<S
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        // The blob store is NOT an in-flight snapshot dir — sweeping it
-        // here would delete deduplicated history wholesale.
-        if is_blobs_dir_path(&path) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Skip dotfiles, the shared blob store, and any non-snapshot OS
+        // directory (e.g. `lost+found`, `.fseventsd`, `.Spotlight-V100`).
+        if name.starts_with('.')
+            || is_blobs_dir_path(&path)
+            || !crate::store::is_valid_snapshot_id(&name)
+        {
             continue;
         }
         if !path.is_dir() || is_committed(&path) {
@@ -1384,11 +1388,45 @@ fn gc_blobs(root: &Path) -> std::io::Result<usize> {
         if is_blobs_dir_path(&dir) || !dir.is_dir() || !is_committed(&dir) {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(dir.join(BLOBS_IDX_FILE))
-            && let Ok(hashes) = serde_json::from_slice::<Vec<String>>(&bytes)
-        {
-            referenced.extend(hashes);
+        let receipt_path = dir.join(RECEIPT_FILE);
+        if receipt_path.exists() {
+            let receipt_bytes = std::fs::read(&receipt_path)?;
+            let receipt: SnapshotReceipt =
+                serde_json::from_slice(&receipt_bytes).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "committed snapshot has a corrupt receipt — aborting blob GC",
+                    )
+                })?;
+            if receipt.version < 3 {
+                continue;
+            }
         }
+        let idx_bytes = std::fs::read(dir.join(BLOBS_IDX_FILE)).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                "committed snapshot lacks a readable blobs.idx — aborting blob GC",
+            )
+        })?;
+        let hashes: Vec<String> = serde_json::from_slice(&idx_bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "committed snapshot has a malformed blobs.idx — aborting blob GC",
+            )
+        })?;
+        for h in &hashes {
+            if h.len() != 64
+                || !h
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "committed snapshot blobs.idx carries a malformed hash — aborting blob GC",
+                ));
+            }
+        }
+        referenced.extend(hashes);
     }
     let grace_cutoff = std::time::SystemTime::now()
         .checked_sub(BLOB_GC_GRACE)
@@ -2443,5 +2481,59 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[test]
+    fn p2_7_agent_gc_blobs_aborts_on_corrupt_or_missing_blobs_idx() {
+        let root = tempfile::TempDir::new().unwrap();
+        let hash = "d".repeat(64);
+        let blob = blob_path(root.path(), &hash);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"aged-blob-data").unwrap();
+        {
+            let f = std::fs::File::open(&blob).unwrap();
+            f.set_modified(
+                std::time::SystemTime::now() - BLOB_GC_GRACE - std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        }
+        let snap = root.path().join("snap-corrupt-idx");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join(COMMITTED_MARKER), b"1").unwrap();
+        std::fs::write(snap.join(BLOBS_IDX_FILE), b"{corrupt").unwrap();
+
+        assert!(
+            gc_blobs(root.path()).is_err(),
+            "corrupt blobs.idx must fail closed and abort agent blob GC"
+        );
+        assert!(blob.is_file(), "aged blob must survive aborted agent GC");
+    }
+
+    #[test]
+    fn p2_8_sweep_stale_incoming_ignores_os_and_dot_directories() {
+        let root = tempfile::TempDir::new().unwrap();
+        let old = std::time::SystemTime::now()
+            - STALE_INCOMING_AFTER
+            - std::time::Duration::from_secs(3600);
+        for non_snap in ["lost+found", ".fseventsd", ".Spotlight-V100"] {
+            let d = root.path().join(non_snap);
+            std::fs::create_dir_all(&d).unwrap();
+            set_mtime_old(&d, old);
+        }
+        let stale_snap = root.path().join("snap-20260909T120000Z-stale1");
+        std::fs::create_dir_all(&stale_snap).unwrap();
+        set_mtime_old(&stale_snap, old);
+
+        let swept = sweep_stale_incoming(
+            root.path(),
+            std::time::SystemTime::now() - STALE_INCOMING_AFTER,
+        );
+        assert_eq!(swept, vec!["snap-20260909T120000Z-stale1".to_string()]);
+        for non_snap in ["lost+found", ".fseventsd", ".Spotlight-V100"] {
+            assert!(
+                root.path().join(non_snap).is_dir(),
+                "OS/dot directory {non_snap} must not be swept"
+            );
+        }
     }
 }

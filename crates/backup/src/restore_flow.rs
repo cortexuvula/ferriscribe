@@ -260,8 +260,10 @@ pub fn summarize_snapshot_metadata(
         .count() as u64;
     let (recording_count, audio_free_count, qualification) = match &receipt.coverage_summary {
         Some(cov) => {
-            let qual = if cov.device_qualifies() {
-                cov.scope.to_string()
+            let qual = if cov.scope == crate::coverage::SCOPE_DB_ONLY {
+                "DB_ONLY_LIMITED".to_string()
+            } else if cov.qualifies() {
+                cov.scope.clone()
             } else {
                 format!("UNQUALIFIED({})", cov.scope)
             };
@@ -2442,5 +2444,59 @@ mod tests {
         })
         .expect_err("post-preview data without consent must fail");
         assert!(err2.to_string().contains("CONFIRMATION_REQUIRED"));
+    }
+
+    #[test]
+    fn p1_6_summarize_snapshot_metadata_labels_library_and_db_only_accurately() {
+        let wrapping = [0x61u8; 32];
+        let aes_key = crate::keys::snapshot_aes_key(&wrapping);
+        let make_inputs = |scope: &str, excluded_remote: u64| {
+            let snap_id = "snap-20260909T120000Z-lib001".to_string();
+            let manifest = snapshot::SnapshotManifest {
+                snapshot_id: snap_id.clone(),
+                created_at: chrono::Utc::now(),
+                entries: Vec::new(),
+                coverage: None,
+            };
+            let manifest_plain = serde_json::to_vec(&manifest).unwrap();
+            let manifest_enc =
+                medical_security::file_crypto::encrypt_bytes_with_key(&aes_key, &manifest_plain)
+                    .unwrap();
+            let receipt = snapshot::SnapshotReceipt {
+                version: snapshot::SNAPSHOT_VERSION,
+                snapshot_id: snap_id,
+                created_at: chrono::Utc::now(),
+                file_count: 1,
+                total_bytes: 100,
+                recording_count: 2,
+                hmac_tag: "11".repeat(32),
+                coverage_summary: Some(crate::coverage::CoverageSummary {
+                    scope: scope.to_string(),
+                    recording_count: 2,
+                    required: 2,
+                    captured: 2,
+                    excluded_remote,
+                    pending: 0,
+                    missing_required: 0,
+                    unknown: 0,
+                    audio_free: 0,
+                    pending_reservations: 0,
+                }),
+            };
+            (receipt, manifest_enc)
+        };
+
+        let (lib_r, lib_m) = make_inputs(crate::coverage::SCOPE_LIBRARY, 0);
+        let lib_sum = summarize_snapshot_metadata(&lib_r, &lib_m, &wrapping).unwrap();
+        assert_eq!(lib_sum.qualification, "LIBRARY");
+
+        let (unqual_lib_r, unqual_lib_m) = make_inputs(crate::coverage::SCOPE_LIBRARY, 1);
+        let unqual_lib_sum =
+            summarize_snapshot_metadata(&unqual_lib_r, &unqual_lib_m, &wrapping).unwrap();
+        assert_eq!(unqual_lib_sum.qualification, "UNQUALIFIED(LIBRARY)");
+
+        let (db_r, db_m) = make_inputs(crate::coverage::SCOPE_DB_ONLY, 0);
+        let db_sum = summarize_snapshot_metadata(&db_r, &db_m, &wrapping).unwrap();
+        assert_eq!(db_sum.qualification, "DB_ONLY_LIMITED");
     }
 }

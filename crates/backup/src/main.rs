@@ -803,10 +803,17 @@ async fn cmd_backup_and_push(flags: &Flags) -> CmdResult {
         })?;
     let wrapping = keys::load_or_create_wrapping_key()?;
 
+    let out_dir = flags.get("out").map(PathBuf::from);
     // The job is sync, so it must run on a blocking thread, not this
     // async one. The source-role lease moves in with it.
     let outcome = tokio::task::spawn_blocking(move || {
-        medical_backup::job::run_backup_job(&cfg, db_key, wrapping, &source_role)
+        medical_backup::job::run_backup_job_with_out_dir(
+            &cfg,
+            out_dir.as_deref(),
+            db_key,
+            wrapping,
+            &source_role,
+        )
     })
     .await
     .map_err(|e| medical_backup::BackupError::Setup(format!("job task: {e}")))?;

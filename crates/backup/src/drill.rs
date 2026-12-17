@@ -133,19 +133,20 @@ fn run_drill_with_scratch(
     let mut failures: Vec<String> = Vec::new();
 
     // 1. Integrity + authenticity (R5) + v4 coverage consistency.
-    let summary = match snapshot::verify_snapshot(snapshot_dir, wrapping_key) {
-        Ok(s) => {
-            checks.push(format!(
-                "integrity OK: {} payload files, {} bytes, tag verified",
-                s.files_checked, s.total_bytes
-            ));
-            s
-        }
-        Err(e) => {
-            failures.push(format!("verification failed: {e}"));
-            return failed(snapshot_dir, checks, failures);
-        }
-    };
+    let (summary, manifest) =
+        match snapshot::verify_snapshot_authenticated(snapshot_dir, wrapping_key) {
+            Ok((s, m)) => {
+                checks.push(format!(
+                    "integrity OK: {} payload files, {} bytes, tag verified",
+                    s.files_checked, s.total_bytes
+                ));
+                (s, m)
+            }
+            Err(e) => {
+                failures.push(format!("verification failed: {e}"));
+                return failed(snapshot_dir, checks, failures);
+            }
+        };
     let snapshot_id = summary.receipt.snapshot_id.clone();
     let is_v4 = summary.receipt.version == snapshot::SNAPSHOT_VERSION;
 
@@ -230,8 +231,6 @@ fn run_drill_with_scratch(
         }
         // Re-verify after the truncation so the synthetic corruption is
         // detected by the verifier.
-        let manifest = snapshot::load_manifest(snapshot_dir, wrapping_key)
-            .expect("verified above — manifest decrypts");
         verification =
             snapshot::verify_restored_tree(&scratch, wrapping_key, *_db_key, &manifest, &summary);
     }
@@ -242,8 +241,6 @@ fn run_drill_with_scratch(
     let verification: &RestoredTreeVerification = &verification;
     checks.extend_from_slice(&verification.checks);
     failures.extend_from_slice(&verification.failures);
-    let manifest = snapshot::load_manifest(snapshot_dir, wrapping_key)
-        .expect("verified above — manifest decrypts");
     let counts = DrillCounts {
         db_rows_fully_read: verification.rows_fully_read,
         db_payload_bytes_read: verification.payload_bytes_read,
@@ -388,7 +385,7 @@ fn drill_v4_exhaustive(
         if !path.is_file() {
             failures.push(format!(
                 "required restored audio missing for row {}",
-                &entry.recording_uuid[..8.min(entry.recording_uuid.len())]
+                snapshot::safe_recording_id_prefix(&entry.recording_uuid)
             ));
             continue;
         }
@@ -399,7 +396,7 @@ fn drill_v4_exhaustive(
             }
             Err(e) => failures.push(format!(
                 "restored audio for row {} failed AEAD authentication: {e}",
-                &entry.recording_uuid[..8.min(entry.recording_uuid.len())]
+                snapshot::safe_recording_id_prefix(&entry.recording_uuid)
             )),
         }
     }
@@ -625,6 +622,40 @@ mod tests {
         assert!(
             std::fs::read_dir(ro_root.path()).unwrap().next().is_none(),
             "failed drill must not leak scratch dirs"
+        );
+    }
+
+    #[test]
+    fn p2_11_drill_reuses_authenticated_manifest_with_truncation_hook() {
+        // Exercises both the truncation-hook path and the main post-restore
+        // summary path without any secondary load_manifest().expect() call.
+        let src = tempfile::tempdir().unwrap();
+        let db_key = [0x6Cu8; 32];
+        let wrapping = [0x7Bu8; 32];
+        let (db_path, recordings) = fixture(src.path(), db_key);
+        let dest = tempfile::tempdir().unwrap();
+        let lease =
+            medical_db::ownership::try_acquire_shared(src.path()).expect("fixture source lease");
+        let mut build_opts = opts(dest.path(), db_key, wrapping, recordings, db_path);
+        build_opts.staging = StagingMode::PrivateCopy;
+        build_opts.scope = crate::coverage::BackupScope::DbOnly;
+        let receipt = build_snapshot(&build_opts, &lease).expect("build");
+        let snap_dir = dest.path().join(&receipt.snapshot_id);
+        let outcome = run_drill_with_hooks(
+            &snap_dir,
+            &wrapping,
+            DrillHooks {
+                truncate_restored_db_tail: Some(512),
+            },
+        );
+        assert!(!outcome.passed, "truncated DB must fail drill cleanly");
+        assert!(
+            outcome
+                .failures
+                .iter()
+                .any(|f| f.contains("integrity_check") || f.contains("full payload read")),
+            "expected DB integrity/read failure after truncation, got: {:?}",
+            outcome.failures
         );
     }
 }
