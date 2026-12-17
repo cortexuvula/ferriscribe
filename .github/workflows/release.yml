@@ -40,31 +40,74 @@ jobs:
           # is immutable: reusing it would let a later build failure's
           # cleanup delete a live public release (U3). If a published
           # release for this tag exists, fail loudly instead.
-          EXISTING=$(gh api "repos/$GH_REPO/releases" --paginate \
-            --jq ".[] | select(.tag_name == \"$TAG\") | [.id, .draft] | @tsv" | head -1)
-          if [ -n "$EXISTING" ]; then
-            ID=$(echo "$EXISTING" | cut -f1)
-            IS_DRAFT=$(echo "$EXISTING" | cut -f2)
-            if [ "$IS_DRAFT" != "true" ]; then
-              echo "::error::A PUBLISHED release for $TAG already exists (id $ID). Published releases are immutable — delete it manually first if a rebuild is truly intended."
+          find_release() {
+            local attempt json found
+            for attempt in 1 2 3; do
+              if json=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate --slurp) &&
+                found=$(printf '%s' "$json" | jq -r --arg tag "$TAG" \
+                  '(add // []) | map(select(.tag_name == $tag)) | first // empty | [.id, .draft] | @tsv'); then
+                printf '%s' "$found"
+                return 0
+              fi
+              echo "::warning::GET releases failed (attempt $attempt/3); retrying..." >&2
+              sleep $((attempt * 2))
+            done
+            return 1
+          }
+
+          emit_existing_or_fail() {
+            local existing="$1"
+            local id is_draft
+            id=$(printf '%s' "$existing" | cut -f1)
+            is_draft=$(printf '%s' "$existing" | cut -f2)
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::A PUBLISHED release for $TAG already exists (id $id). Published releases are immutable — delete it manually first if a rebuild is truly intended."
               exit 1
             fi
-            echo "release_id=$ID" >> "$GITHUB_OUTPUT"
+            if ! [[ "$id" =~ ^[0-9]+$ ]]; then
+              echo "::error::Unexpected release id for $TAG: $id"
+              exit 1
+            fi
+            echo "release_id=$id" >> "$GITHUB_OUTPUT"
             echo "created=false" >> "$GITHUB_OUTPUT"
-            echo "Reusing existing DRAFT release for $TAG (id $ID)"
+            echo "Reusing existing DRAFT release for $TAG (id $id)"
             exit 0
+          }
+
+          EXISTING=$(find_release)
+          if [ -n "$EXISTING" ]; then
+            emit_existing_or_fail "$EXISTING"
           fi
+
           if [[ "$TAG" == *-* ]]; then PRERELEASE=true; else PRERELEASE=false; fi
-          RESPONSE=$(gh api "repos/$GH_REPO/releases" \
-            -f tag_name="$TAG" \
-            -f name="FerriScribe $TAG" \
-            -f body="See the assets below to download and install this version." \
-            -F draft=true \
-            -F prerelease=$PRERELEASE)
-          ID=$(echo "$RESPONSE" | jq '.id')
-          echo "release_id=$ID" >> "$GITHUB_OUTPUT"
-          echo "created=true" >> "$GITHUB_OUTPUT"
-          echo "Draft release created for $TAG (id $ID)"
+          # Retry transient GitHub API errors / truncated responses (e.g.
+          # "unexpected end of JSON input" seen on v0.93.2 where POST
+          # succeeded server-side before the response dropped). Re-query
+          # before retrying so we reuse the draft instead of creating a
+          # duplicate.
+          for attempt in 1 2 3; do
+            if RESPONSE=$(gh api "repos/$GH_REPO/releases" \
+              -f tag_name="$TAG" \
+              -f name="FerriScribe $TAG" \
+              -f body="See the assets below to download and install this version." \
+              -F draft=true \
+              -F prerelease=$PRERELEASE) &&
+              ID=$(printf '%s' "$RESPONSE" | jq -er '.id') &&
+              [[ "$ID" =~ ^[0-9]+$ ]]; then
+              echo "release_id=$ID" >> "$GITHUB_OUTPUT"
+              echo "created=true" >> "$GITHUB_OUTPUT"
+              echo "Draft release created for $TAG (id $ID)"
+              exit 0
+            fi
+            echo "::warning::POST releases failed or returned incomplete JSON (attempt $attempt/3); checking if draft was created..." >&2
+            sleep $((attempt * 2))
+            EXISTING=$(find_release)
+            if [ -n "$EXISTING" ]; then
+              emit_existing_or_fail "$EXISTING"
+            fi
+          done
+          echo "::error::Failed to create draft release for $TAG after 3 attempts"
+          exit 1
 
   # U6: the tag must match the version embedded in the three synced
   # version files — a mismatched tag makes the manifest advertise a
@@ -462,7 +505,7 @@ jobs:
   # re-verifying it is still a draft) — never by tag, which could match a
   # published release.
   cleanup:
-    needs: [release, publish]
+    needs: [prepare, version-gate, release, manifest, publish]
     if: failure()
     runs-on: ubuntu-24.04
     permissions:
