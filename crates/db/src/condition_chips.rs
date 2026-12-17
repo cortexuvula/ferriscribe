@@ -166,22 +166,29 @@ impl ConditionChipsRepo {
         // serialize cleanly in WAL mode without SQLITE_BUSY_SNAPSHOT failures.
         let tx = crate::unchecked_transaction_immediate(conn)?;
         let local_all = Self::list_all(&tx)?;
-        let local_map: std::collections::HashMap<&str, &ConditionChip> =
-            local_all.iter().map(|c| (c.id.as_str(), c)).collect();
+        // Own a mutable map updated after every accepted write so duplicate
+        // IDs inside one incoming batch always compare against the latest
+        // merged state (preventing older entries from resurrecting tombstones).
+        let mut local_map: std::collections::HashMap<String, ConditionChip> =
+            local_all.into_iter().map(|c| (c.id.clone(), c)).collect();
 
         for remote in remote_chips {
-            match local_map.get(remote.id.as_str()) {
+            match local_map.get(&remote.id).cloned() {
                 None => {
                     // New chip — insert as-is (addition or tombstone).
                     Self::upsert(&tx, remote)?;
+                    local_map.insert(remote.id.clone(), remote.clone());
                 }
-                Some(local) => match remote.updated_at.cmp(&local.updated_at) {
+                Some(mut local) => match remote.updated_at.cmp(&local.updated_at) {
                     std::cmp::Ordering::Greater => {
                         // Remote is newer — remote wins the LWW fields
                         // (text/order/deleted), but use_count takes the
                         // MAX of both sides so the counter stays monotonic
                         // instead of being clobbered by the winner.
                         Self::upsert_with_max_count(&tx, remote, local.use_count)?;
+                        let mut merged = remote.clone();
+                        merged.use_count = merged.use_count.max(local.use_count);
+                        local_map.insert(merged.id.clone(), merged);
                     }
                     std::cmp::Ordering::Less => {
                         // Local is newer — local wins LWW, so the row's
@@ -191,12 +198,23 @@ impl ConditionChipsRepo {
                         // touching the LWW fields or local updated_at.
                         if remote.use_count > local.use_count {
                             Self::adopt_use_count(&tx, &local.id, remote.use_count)?;
+                            local.use_count = remote.use_count;
+                            local_map.insert(local.id.clone(), local);
                         }
                     }
                     std::cmp::Ordering::Equal => {
-                        // Tie — tombstone wins to avoid ghost reappearance.
-                        if remote.deleted_at.is_some() {
+                        // Tie — tombstone wins to avoid ghost reappearance;
+                        // in ALL equal branches (active or tombstoned),
+                        // reconcile use_count to MAX(local, remote).
+                        if remote.deleted_at.is_some() && local.deleted_at.is_none() {
                             Self::upsert_with_max_count(&tx, remote, local.use_count)?;
+                            let mut merged = remote.clone();
+                            merged.use_count = merged.use_count.max(local.use_count);
+                            local_map.insert(merged.id.clone(), merged);
+                        } else if remote.use_count > local.use_count {
+                            Self::adopt_use_count(&tx, &local.id, remote.use_count)?;
+                            local.use_count = remote.use_count;
+                            local_map.insert(local.id.clone(), local);
                         }
                     }
                 },
@@ -766,5 +784,18 @@ mod tests {
         let after_gamma = ConditionChipsRepo::add(&conn, "Gamma", &now(0)).unwrap();
 
         assert_eq!(after_gamma.last().unwrap().text, "Gamma");
+    }
+
+    #[test]
+    fn merge_tie_active_reconciles_max_use_count_and_handles_batch_duplicates() {
+        let conn = fresh();
+        ConditionChipsRepo::upsert(&conn, &chip_with_use("Diabetes", 500, 3)).unwrap();
+        let remote = vec![
+            chip_with_use("Diabetes", 500, 12),
+            chip_with_use("Diabetes", 100, 1),
+        ];
+        let merged = ConditionChipsRepo::merge_incoming(&conn, &remote).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].use_count, 12);
     }
 }

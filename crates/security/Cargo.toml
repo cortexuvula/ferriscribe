@@ -9,7 +9,8 @@ synthetic-native = []
 
 [dependencies]
 medical-core = { path = "../core" }
-aes-gcm = "0.10"
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 pbkdf2 = { version = "0.12", features = ["simple"] }
 sha2 = { workspace = true }
 keyring = { workspace = true }
@@ -25,6 +26,12 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
+zeroize = { workspace = true }
+libc = { workspace = true }
+fs2 = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

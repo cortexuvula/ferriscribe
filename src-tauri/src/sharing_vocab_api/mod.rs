@@ -95,12 +95,10 @@ pub(super) struct ApiState<R: tauri::Runtime> {
     /// `spawn_blocking` merge call in the push handler. Wrapped in an `Arc`
     /// so the `Clone` derive can clone the same underlying lock.
     pub(super) merge_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Bounds failed-token attempts on this API (same RateLimiter the auth
-    /// proxy uses): unknown/missing bearer tokens consume from the bucket;
-    /// once drained, further guesses get 429 until it refills. Valid tokens
-    /// are never throttled. The transport itself stays plain HTTP (tracked
-    /// item) — this at least closes the unthrottled guessing surface.
-    pub(super) fail_limiter: Arc<std::sync::Mutex<medical_security::rate_limiter::RateLimiter>>,
+    /// Bounds failed-token attempts BEFORE uncached SQLite bearer validation
+    /// (#30): unknown/missing bearer tokens are admitted through a pre-validation
+    /// guard; active tokens bypass the guard via `TokenStore::has_active_token_hash`.
+    pub(super) fail_limiter: Arc<medical_security::rate_limiter::AuthAdmissionGuard>,
     /// In-memory processing-job registry for the mobile API's
     /// `/v1/jobs/*` routes. Fed by the pipeline/generation Tauri events
     /// (see `mobile::attach_event_forwarders`); snapshots are ephemeral.
@@ -176,16 +174,21 @@ pub async fn spawn(
         data_dir,
         app_handle: app_handle.clone(),
         merge_lock: Arc::new(tokio::sync::Mutex::new(())),
-        fail_limiter: Arc::new(std::sync::Mutex::new(
-            medical_security::rate_limiter::RateLimiter::new(5),
-        )),
+        fail_limiter: Arc::new(medical_security::rate_limiter::AuthAdmissionGuard::new(5)),
         jobs: Arc::clone(&jobs),
     };
     // The generate route dispatches into generation commands that are typed
     // AppHandle<Wry>; merge it on the concrete runtime. `spawn`'s own
     // `app_handle: AppHandle` IS AppHandle<Wry> (default-runtime alias), so
     // `state` is already the Wry flavor — clone for the sub-router.
-    let app = build_router(state.clone()).merge(mobile::generate_route(state));
+    let app = build_router(state.clone()).merge(
+        mobile::generate_route(state.clone())
+            .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES))
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                require_bearer_auth,
+            )),
+    );
 
     let addr: std::net::SocketAddr = format!("0.0.0.0:{port}")
         .parse()
@@ -244,9 +247,7 @@ pub(crate) fn stage19_router(app_handle: AppHandle) -> Result<(Router, String), 
         data_dir: app_state.data_dir.clone(),
         app_handle: app_handle.clone(),
         merge_lock: Arc::new(tokio::sync::Mutex::new(())),
-        fail_limiter: Arc::new(std::sync::Mutex::new(
-            medical_security::rate_limiter::RateLimiter::new(5),
-        )),
+        fail_limiter: Arc::new(medical_security::rate_limiter::AuthAdmissionGuard::new(5)),
         jobs: Arc::new(mobile::JobRegistry::new()),
     };
     // No fake routes/generation server: only the exact production router.
@@ -257,8 +258,24 @@ pub(crate) fn stage19_router(app_handle: AppHandle) -> Result<(Router, String), 
 /// Assemble the full vocab/templates/dictionary/chips/content router.
 /// Split from [`spawn`] so route-level tests can drive the router with an
 /// in-memory database and a mock app handle, without binding a port.
+/// Maximum JSON request body size for metadata/sync routes (16 MiB, #41).
+const JSON_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum binary audio upload size for recording transfer routes (1 GiB).
+const AUDIO_BODY_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Axum middleware that enforces bearer authentication + pre-validation
+/// admission control BEFORE request body extraction or JSON deserialization (#41).
+async fn require_bearer_auth<R: tauri::Runtime>(
+    axum::extract::State(state): axum::extract::State<ApiState<R>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    authorize(&state, req.headers())?;
+    Ok(next.run(req).await)
+}
+
 pub(super) fn build_router<R: tauri::Runtime>(state: ApiState<R>) -> Router {
-    Router::new()
+    let json_routes = Router::new()
         .route(
             "/v1/vocabulary",
             get(vocabulary::list_handler)
@@ -331,17 +348,6 @@ pub(super) fn build_router<R: tauri::Runtime>(state: ApiState<R>) -> Router {
             "/v1/content/events",
             get(content_sync::content_events_handler),
         )
-        .route(
-            "/v1/content/audio/{recording_id}",
-            get(audio::content_audio_get_handler).put(audio::content_audio_put_handler),
-        )
-        // Mobile-client surface (see mobile.rs). The generate route is
-        // merged separately on the concrete Wry runtime — the generation
-        // commands are AppHandle<Wry>-typed.
-        .route(
-            "/v1/recordings",
-            post(mobile::create_recording_handler).get(mobile::list_recordings_handler),
-        )
         .route("/v1/jobs/{recording_id}", get(mobile::job_status_handler))
         .route(
             "/v1/jobs/{recording_id}/events",
@@ -356,12 +362,27 @@ pub(super) fn build_router<R: tauri::Runtime>(state: ApiState<R>) -> Router {
             "/v1/devices/self",
             post(mobile::devices_self_revoke_handler),
         )
-        // Allow large bodies (up to 1 GiB) for audio upload/download. The
-        // previous 256 MiB cap rejected multi-hour recordings with
-        // 413 Payload Too Large — their metadata synced but the audio never
-        // arrived. The handler buffers the body in memory to encrypt it, so
-        // the server needs roughly 2x the largest recording in free RAM.
-        .layer(DefaultBodyLimit::max(1024 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES));
+
+    // Audio transfer routes retain the 1 GiB body limit for multi-hour recordings
+    // without enlarging JSON route limits (#41).
+    let audio_routes = Router::new()
+        .route(
+            "/v1/content/audio/{recording_id}",
+            get(audio::content_audio_get_handler).put(audio::content_audio_put_handler),
+        )
+        .route(
+            "/v1/recordings",
+            post(mobile::create_recording_handler).get(mobile::list_recordings_handler),
+        )
+        .layer(DefaultBodyLimit::max(AUDIO_BODY_LIMIT_BYTES));
+
+    json_routes
+        .merge(audio_routes)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ))
         .with_state(state)
 }
 
@@ -384,33 +405,50 @@ pub(super) fn authorize<R: tauri::Runtime>(
     let token = match extract_bearer(headers) {
         Some(t) => t,
         None => {
-            // Headerless hammering consumes the failure budget too (same
-            // discipline as the auth proxy).
-            consume_fail_budget(state)?;
+            // Headerless hammering consumes the pre-validation failure budget.
+            consume_fail_budget(state, None)?;
             return Err(StatusCode::UNAUTHORIZED);
         }
     };
+    // Admission control BEFORE uncached SQLite bearer validation (#30): active
+    // tokens in the in-memory hash set always proceed to full validation;
+    // unknown/revoked guesses are throttled before hitting SQLite.
+    if !state.tokens.has_active_token_hash(&token)
+        && !state.fail_limiter.admit_before_validate(&token)
+    {
+        if let Some(total) = state.fail_limiter.note_throttled() {
+            warn!(
+                throttled_total = total,
+                "vocab_api: 429 rate-limited before bearer validation"
+            );
+        }
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
     let row = match state.tokens.validate(&token) {
         Ok(Some(row)) => row,
         Ok(None) => {
-            consume_fail_budget(state)?;
+            consume_fail_budget(state, Some(&token))?;
             return Err(StatusCode::UNAUTHORIZED);
         }
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
+    state.fail_limiter.record_valid(&token);
     let _ = state.tokens.touch(row.id);
     Ok(row.id)
 }
 
 /// Consume one slot from the failed-auth budget; 429 when drained.
-fn consume_fail_budget<R: tauri::Runtime>(state: &ApiState<R>) -> Result<(), StatusCode> {
-    let throttled = state
-        .fail_limiter
-        .lock()
-        .map(|mut l| !l.try_acquire())
-        .unwrap_or(false);
-    if throttled {
-        warn!("vocab_api: 429 rate-limited (failed-auth budget exhausted)");
+fn consume_fail_budget<R: tauri::Runtime>(
+    state: &ApiState<R>,
+    token: Option<&str>,
+) -> Result<(), StatusCode> {
+    if state.fail_limiter.record_failure(token) {
+        if let Some(total) = state.fail_limiter.note_throttled() {
+            warn!(
+                throttled_total = total,
+                "vocab_api: 429 rate-limited (failed-auth budget exhausted)"
+            );
+        }
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     Ok(())

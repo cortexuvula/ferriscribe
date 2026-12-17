@@ -608,14 +608,14 @@ where
     //     `if-absent-or-equal` refuses without touching `dest`.
     let db_key = extraction.db_key;
     if key_mode != snapshot::KeyInstall::Skip {
-        let Some(recovered_key) = db_key else {
+        let Some(ref recovered_key) = db_key else {
             let msg = "key install requested but no DB key recovered from snapshot";
             transition.mark_needs_reconciliation(msg);
             return Err(crate::BackupError::Verification(msg.into()));
         };
         if key_mode == snapshot::KeyInstall::IfAbsentOrEqual
             && let Some(Some(existing_key)) = primary_at_admission
-            && existing_key != recovered_key
+            && existing_key != **recovered_key
         {
             let msg = "primary account holds a differing key; explicit overwrite not granted";
             transition.mark_needs_reconciliation(msg);
@@ -687,13 +687,13 @@ where
     //    BEFORE staged verification, `record_replacement_member`, and
     //    `park_and_place`. That way the placed DB is never mutated in place
     //    and `rollback()` digest checks stay valid.
-    let remapped = if let Some(key) = db_key {
-        snapshot::remap_audio_bindings_in_db(&staging, &canonical_dest, &key, &extraction.manifest)
+    let remapped = if let Some(ref key) = db_key {
+        snapshot::remap_audio_bindings_in_db(&staging, &canonical_dest, key, &extraction.manifest)
             .map_err(|e| {
-                let msg = format!("staged audio remap failed: {e}");
-                transition.mark_needs_reconciliation(&msg);
-                crate::BackupError::Verification(msg)
-            })?
+            let msg = format!("staged audio remap failed: {e}");
+            transition.mark_needs_reconciliation(&msg);
+            crate::BackupError::Verification(msg)
+        })?
     } else {
         0u64
     };
@@ -701,11 +701,14 @@ where
     // 7b. Verify the staged tree BEFORE marking verified (D3/D6/Q4):
     //     validate DB key, schema, integrity, FKs, payloads, audio on the
     //     exact remapped DB that will be placed.
-    let restored_key = db_key.unwrap_or([0u8; 32]);
+    let restored_key = db_key
+        .as_ref()
+        .map(|k| zeroize::Zeroizing::new(**k))
+        .unwrap_or_else(|| zeroize::Zeroizing::new([0u8; 32]));
     let staged_verification = snapshot::verify_restored_tree(
         &staging,
         wrapping_key,
-        restored_key,
+        *restored_key,
         &extraction.manifest,
         &extraction.summary,
     );
@@ -769,20 +772,21 @@ where
     //     was captured in step 3b so any concurrent keychain mutation between
     //     admission and commit is rejected and triggers rollback. Skip NEVER
     //     touches any account.
+    let store = KeychainTransitionStore;
     if key_mode != snapshot::KeyInstall::Skip {
-        let key = db_key.expect("checked before placement");
+        let key = db_key.as_ref().expect("checked before placement");
         let admitted = primary_at_admission.expect("captured at admission");
-        let store = KeychainTransitionStore;
         let policy = match key_mode {
             snapshot::KeyInstall::Skip => KeyCommitPolicy::InstallIfAbsentOrEqual,
             snapshot::KeyInstall::IfAbsentOrEqual => KeyCommitPolicy::InstallIfAbsentOrEqual,
             snapshot::KeyInstall::Overwrite => KeyCommitPolicy::InstallOverwrite,
         };
         if let Err(e) =
-            transition.commit_keys(&store, primary_account, admitted, admitted, key, policy)
+            transition.commit_keys(&store, primary_account, admitted, admitted, **key, policy)
         {
             let msg = format!("key commit failed: {e}");
-            return match transition.rollback(Some(&msg)) {
+            return match transition.rollback_with_secrets(Some(&msg), &store, primary_account, None)
+            {
                 Ok(_) => Err(crate::BackupError::Setup(format!(
                     "{e}; original destination restored via rollback"
                 ))),
@@ -793,23 +797,37 @@ where
         }
     }
 
-    // 11. Final verify on the placed family. Roll back on post-placement failure.
+    // 11. Final verify on the placed family. Roll back BOTH files and primary
+    //     key state (with readback verification) on post-placement failure (#15).
     let final_verification = snapshot::verify_restored_tree(
         dest,
         wrapping_key,
-        restored_key,
+        *restored_key,
         &extraction.manifest,
         &extraction.summary,
     );
     if !final_verification.passed {
         let failure_msg = final_verification.failures.join("; ");
         let _ = transition.final_verify(&|_| Err(failure_msg.clone()));
-        let _ = transition.rollback(Some(&failure_msg));
+        let rb_res = if key_mode != snapshot::KeyInstall::Skip {
+            transition.rollback_with_secrets(Some(&failure_msg), &store, primary_account, None)
+        } else {
+            transition.rollback(Some(&failure_msg))
+        };
+        if let Err(rb) = rb_res {
+            return Err(crate::BackupError::Verification(format!(
+                "{failure_msg}; rollback failed ({rb}) — retained for reconciliation"
+            )));
+        }
         return Err(crate::BackupError::Verification(failure_msg));
     }
     if let Err(e) = transition.final_verify(&|_| Ok(())) {
         let msg = format!("final verify journal: {e}");
-        let _ = transition.rollback(Some(&msg));
+        let _ = if key_mode != snapshot::KeyInstall::Skip {
+            transition.rollback_with_secrets(Some(&msg), &store, primary_account, None)
+        } else {
+            transition.rollback(Some(&msg))
+        };
         return Err(crate::BackupError::Setup(msg));
     }
 

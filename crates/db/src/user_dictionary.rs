@@ -126,30 +126,43 @@ impl UserDictionaryRepo {
         // on top of the newer one, and nothing re-delivers the loser.
         let tx = conn.unchecked_transaction()?;
         let local_all = Self::list_all(&tx)?;
-        let local_map: std::collections::HashMap<&str, &UserDictEntry> =
-            local_all.iter().map(|e| (e.id.as_str(), e)).collect();
+        // Maintain an owned mutable map updated on every accepted write so
+        // duplicate IDs inside a single incoming batch compare against the
+        // latest merged state (preventing an older active duplicate from
+        // resurrecting a newer tombstone in the same batch).
+        let mut local_map: std::collections::HashMap<String, UserDictEntry> =
+            local_all.into_iter().map(|e| (e.id.clone(), e)).collect();
 
         let mut changed = false;
         for remote_entry in remote {
-            match local_map.get(remote_entry.id.as_str()) {
+            match local_map.get(&remote_entry.id) {
                 None => {
                     // New entry — insert as-is (addition or tombstone).
                     Self::upsert(&tx, remote_entry)?;
+                    local_map.insert(remote_entry.id.clone(), remote_entry.clone());
                     changed = true;
                 }
                 Some(local) => match remote_entry.updated_at.cmp(&local.updated_at) {
                     std::cmp::Ordering::Greater => {
                         // Remote is newer — remote wins.
                         Self::upsert(&tx, remote_entry)?;
+                        local_map.insert(remote_entry.id.clone(), remote_entry.clone());
                         changed = true;
                     }
                     std::cmp::Ordering::Less => {
                         // Local is newer — local wins, do nothing.
                     }
                     std::cmp::Ordering::Equal => {
-                        // Tie — tombstone wins to avoid ghost reappearance.
-                        if remote_entry.deleted_at.is_some() {
+                        // Tie — tombstone wins to avoid ghost reappearance,
+                        // but replaying an IDENTICAL already-tombstoned entry
+                        // must be a no-op (`changed = false`) so sync-full
+                        // does not loop on SSE broadcasts.
+                        let tombstone_changes_state = remote_entry.deleted_at.is_some()
+                            && (local.deleted_at != remote_entry.deleted_at
+                                || local.word != remote_entry.word);
+                        if tombstone_changes_state {
                             Self::upsert(&tx, remote_entry)?;
+                            local_map.insert(remote_entry.id.clone(), remote_entry.clone());
                             changed = true;
                         }
                     }
@@ -502,5 +515,28 @@ mod tests {
         let active = UserDictionaryRepo::list_active(&conn).expect("list_active");
         assert_eq!(active.len(), 1, "active word should still be present");
         assert_eq!(active[0], "activeword");
+    }
+
+    #[test]
+    fn replaying_identical_tombstone_reports_unchanged_and_handles_batch_duplicates() {
+        let conn = fresh();
+        let tomb = entry("Atenolol", 300, true);
+        UserDictionaryRepo::upsert(&conn, &tomb).unwrap();
+
+        let (_, changed) =
+            UserDictionaryRepo::merge_incoming_detailed(&conn, std::slice::from_ref(&tomb))
+                .expect("replay identical tombstone");
+        assert!(
+            !changed,
+            "replaying an identical already-tombstoned entry must not report changed"
+        );
+
+        // Duplicate IDs within one batch: newer entry followed by older entry must keep newer.
+        let batch = vec![
+            entry("Lisinopril", 500, false),
+            entry("Lisinopril", 100, true),
+        ];
+        let active = UserDictionaryRepo::merge_incoming(&conn, &batch).unwrap();
+        assert_eq!(active, vec!["Lisinopril"]);
     }
 }

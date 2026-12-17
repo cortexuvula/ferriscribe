@@ -110,6 +110,7 @@ pub(crate) fn file_crypto_error_kind(err: &FileCryptoError) -> &'static str {
         FileCryptoError::Encrypt(_) => "encrypt",
         FileCryptoError::Decrypt(_) => "decrypt",
         FileCryptoError::NotEncrypted => "not_encrypted",
+        FileCryptoError::KeyMissing => "key_missing",
     }
 }
 

@@ -29,6 +29,7 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 bytemuck = { workspace = true }
 hex = { workspace = true }
+zeroize = { workspace = true }
 # Data-directory ownership leases (DB-07): process-death-released OS file
 # locks. Already a locked workspace dependency (0.4.3, used by src-tauri).
 fs2 = "0.4"

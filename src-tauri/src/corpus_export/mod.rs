@@ -11,7 +11,9 @@ pub mod readme;
 use medical_db::Connection;
 use medical_db::generations::{Generation, GenerationsRepo};
 use medical_security::phi_redactor::datetime::build_datetime_extension;
-use medical_security::phi_redactor::names::build_patient_name_extension;
+use medical_security::phi_redactor::names::{
+    build_patient_name_extension, contains_ambiguous_bare_surname,
+};
 use medical_security::phi_redactor::{Extension, PhiRedactor};
 use serde::Serialize;
 use std::io::Write as _;
@@ -61,8 +63,10 @@ pub fn export(conn: &Connection, opts: ExportOptions) -> Result<ExportResult, St
     let mut output_tokens_est: u64 = 0;
 
     for (idx, row) in promoted.iter().enumerate() {
-        let pt_name_ext = lookup_patient_name(conn, &row.recording_id)
-            .and_then(|n| build_patient_name_extension(&n));
+        let patient_name = lookup_patient_name(conn, &row.recording_id);
+        let pt_name_ext = patient_name
+            .as_deref()
+            .and_then(build_patient_name_extension);
         let mut extensions: Vec<Extension> = Vec::new();
         if let Some(e) = pt_name_ext {
             extensions.push(e);
@@ -70,9 +74,28 @@ pub fn export(conn: &Connection, opts: ExportOptions) -> Result<ExportResult, St
         extensions.push(datetime_ext.clone()); // Extension derives Clone
 
         let user_input = format_user_input(row);
+        let final_text_raw = row.final_text.as_deref().unwrap_or("");
         let redacted_user = PhiRedactor::redact_with(&user_input, &extensions);
-        let redacted_final =
-            PhiRedactor::redact_with(row.final_text.as_deref().unwrap_or(""), &extensions);
+        let redacted_final = PhiRedactor::redact_with(final_text_raw, &extensions);
+
+        // If the known patient has an ambiguous common-word surname (excluded
+        // from blind bare-surname regex to avoid corrupting clinical terms) and
+        // that surname token still appears in the redacted output, exclude the
+        // row for manual review rather than treating the same-pattern residual
+        // check as proof of de-identification (#29).
+        let ambiguous_surname_residual = patient_name.as_deref().is_some_and(|name| {
+            contains_ambiguous_bare_surname(name, &redacted_user)
+                || contains_ambiguous_bare_surname(name, &redacted_final)
+        });
+
+        if ambiguous_surname_residual {
+            warnings.push(manifest::Warning {
+                row_index: idx as u32,
+                reason: "ambiguous patient surname requires manual review; row excluded"
+                    .to_string(),
+            });
+            continue;
+        }
 
         if PhiRedactor::contains_phi_with(&redacted_user, &extensions)
             || PhiRedactor::contains_phi_with(&redacted_final, &extensions)

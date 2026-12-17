@@ -57,10 +57,12 @@ fn refuse_synthetic_os_access() {
     panic!("synthetic-native OS credential access refused before OS lookup");
 }
 
+use crate::secret::SecretKey;
 use keyring::Entry;
 use rand::RngCore;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Trait for secret storage backends. Production uses the OS keychain;
 /// tests inject a mock via `set_test_provider()`.
@@ -495,7 +497,8 @@ impl SecretProvider for OsKeychain {
         let entry = Entry::new(KEYCHAIN_SERVICE, account)
             .map_err(|e| KeychainError::Access(e.to_string()))?;
         match entry.get_secret() {
-            Ok(bytes) => {
+            Ok(raw_bytes) => {
+                let bytes = Zeroizing::new(raw_bytes);
                 if bytes.len() != 32 {
                     return Err(KeychainError::Malformed(format!(
                         "expected 32 bytes, got {}",
@@ -511,14 +514,16 @@ impl SecretProvider for OsKeychain {
         }
     }
 
-    fn set_secret(&self, account: &str, key: [u8; 32]) -> KeychainResult<()> {
+    fn set_secret(&self, account: &str, mut key: [u8; 32]) -> KeychainResult<()> {
         #[cfg(feature = "synthetic-native")]
         refuse_synthetic_os_access();
         let entry = Entry::new(KEYCHAIN_SERVICE, account)
             .map_err(|e| KeychainError::Access(e.to_string()))?;
-        entry
+        let res = entry
             .set_secret(&key)
-            .map_err(|e| KeychainError::Access(e.to_string()))
+            .map_err(|e| KeychainError::Access(e.to_string()));
+        key.zeroize();
+        res
     }
 
     fn delete_secret(&self, account: &str) -> KeychainResult<()> {
@@ -549,6 +554,14 @@ pub const KEYCHAIN_DB_KEY_ACCOUNT: &str = "db-key";
 /// `db-key` so a "wipe and start fresh" of the DB key never destroys the
 /// ability to restore old snapshots.
 pub const KEYCHAIN_BACKUP_KEY_ACCOUNT: &str = "backup-wrapping-key";
+/// Account name for the independent 32-byte root secret protecting
+/// `KeyStorage` (`config/keys.json`) instead of a readable machine ID.
+pub const KEYCHAIN_CREDENTIAL_KEY_ACCOUNT: &str = "credential-store-key";
+
+/// True when running inside a `cargo test` harness binary.
+pub(crate) fn is_test_harness_context() -> bool {
+    cfg!(test) || running_under_test_harness()
+}
 // ── String secrets (sharing-bearer) ─────────────────────────────────────
 //
 // The 32-byte SecretProvider trait covers the DB/backup keys. The sharing
@@ -848,17 +861,125 @@ pub fn get_or_create_db_key() -> KeychainResult<[u8; 32]> {
     get_or_create_secret(KEYCHAIN_DB_KEY_ACCOUNT)
 }
 
+/// Read the database key as a non-`Copy`, zeroizing [`SecretKey`].
+pub fn get_db_secret_key() -> KeychainResult<Option<SecretKey>> {
+    get_secret_key(KEYCHAIN_DB_KEY_ACCOUNT)
+}
+
+/// Read a 32-byte secret as a non-`Copy`, zeroizing [`SecretKey`].
+pub fn get_secret_key(account: &str) -> KeychainResult<Option<SecretKey>> {
+    match get_secret(account)? {
+        Some(mut bytes) => {
+            let key = SecretKey::from_bytes(bytes);
+            bytes.zeroize();
+            Ok(Some(key))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Get or create a 32-byte secret as a non-`Copy`, zeroizing [`SecretKey`].
+pub fn get_or_create_secret_key(account: &str) -> KeychainResult<SecretKey> {
+    let mut bytes = get_or_create_secret(account)?;
+    let key = SecretKey::from_bytes(bytes);
+    bytes.zeroize();
+    Ok(key)
+}
+
+/// Process-local mutex serializing first-time creation inside one process.
+static CREATE_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+/// Acquire a cross-process advisory lock for first-time secret creation under
+/// `account` so two concurrent processes (e.g. GUI + backup CLI) cannot race
+/// and overwrite each other's newly created root secret.
+///
+/// Fails closed in production (`Err(KeychainError::Access)`) if the lock
+/// directory/file cannot be created or locked (#25). Only test contexts bypass
+/// the filesystem lock (relying on `CREATE_LOCK`).
+fn acquire_create_file_lock(account: &str) -> KeychainResult<Option<std::fs::File>> {
+    // Explicit test-only lock bypass: avoid touching the host user's data dir
+    // when running under unit/integration test providers.
+    if is_test_provider_active() || cfg!(test) || running_under_test_harness() {
+        return Ok(None);
+    }
+    let data_dir = dirs::data_dir().ok_or_else(|| {
+        KeychainError::Access(
+            "cannot determine user data directory for cross-process keychain lock".into(),
+        )
+    })?;
+    let lock_dir = data_dir.join("ferriescribe").join(".keychain-locks");
+    crate::secure_fs::ensure_private_dir(&lock_dir).map_err(|e| {
+        KeychainError::Access(format!(
+            "cannot prepare private keychain lock directory: {e}"
+        ))
+    })?;
+    let sanitized: String = account
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let lock_path = lock_dir.join(format!("{sanitized}.lock"));
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+            .map_err(|e| KeychainError::Access(format!("cannot open keychain lock file: {e}")))?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&lock_path)
+        .map_err(|e| KeychainError::Access(format!("cannot open keychain lock file: {e}")))?;
+    fs2::FileExt::lock_exclusive(&file).map_err(|e| {
+        KeychainError::Access(format!("cannot acquire keychain creation lock: {e}"))
+    })?;
+    Ok(Some(file))
+}
+
 /// Get the existing 32-byte secret under `account`, or generate and store
 /// a new random key if none exists yet. Shared implementation behind
 /// [`get_or_create_db_key`] and the backup wrapping-key bootstrap.
+///
+/// Serializes first-time creation (in-process mutex + fail-closed cross-process
+/// advisory lock) and re-reads the keychain inside the lock before writing so
+/// two concurrent callers adopt the same winning secret.
 pub fn get_or_create_secret(account: &str) -> KeychainResult<[u8; 32]> {
     if let Some(key) = get_secret(account)? {
         return Ok(key);
     }
-    let mut key = [0u8; 32];
-    rand::rng().fill_bytes(&mut key);
-    set_secret(account, key)?;
-    Ok(key)
+    let _in_proc = CREATE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _cross_proc = acquire_create_file_lock(account)?;
+
+    // Re-check inside both locks: adopt any winner created while waiting.
+    if let Some(key) = get_secret(account)? {
+        return Ok(key);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(&mut *key);
+    set_secret(account, *key)?;
+    // Re-read after write to confirm durable persistence; refuse absent readback.
+    match get_secret(account)? {
+        Some(persisted) => Ok(persisted),
+        None => Err(KeychainError::Access(
+            "post-write keychain readback returned absent secret".into(),
+        )),
+    }
 }
 
 /// Remove the database key from the keychain.

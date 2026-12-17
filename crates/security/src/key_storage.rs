@@ -34,7 +34,7 @@
 use aes_gcm::aead::rand_core::RngCore as AeadRngCore;
 use aes_gcm::{
     Aes256Gcm, Key, Nonce,
-    aead::{Aead, KeyInit, OsRng},
+    aead::{Aead, KeyInit, OsRng, Payload},
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -46,8 +46,12 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
+use crate::keychain::{self, KEYCHAIN_CREDENTIAL_KEY_ACCOUNT};
 use crate::machine_id::get_machine_id;
+use crate::secret::SecretKey;
+use crate::secure_fs;
 use crate::{SecurityError, SecurityResult};
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -57,18 +61,29 @@ const NONCE_LENGTH: usize = 12;
 const PBKDF2_ITERATIONS: u32 = 600_000;
 const KEY_FILE_NAME: &str = "keys.json";
 const SALT_FILE_NAME: &str = "salt.bin";
+const ENTRY_VERSION_V2: u8 = 2;
 
 // ─── Data structures persisted to disk ────────────────────────────────────────
 
 /// One encrypted entry in the key file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredKey {
+    /// Format version (`0`/`1` = legacy unauthenticated-slot; `2` = provider-slot AAD bound).
+    #[serde(default)]
+    version: u8,
     /// Base64-encoded nonce (12 bytes) concatenated with ciphertext.
     encrypted: String,
     /// ISO 8601 timestamp of when this key was stored.
     stored_at: String,
     /// First 8 hex chars of SHA-256(plaintext) for quick integrity hints.
     key_hash: String,
+}
+
+fn entry_aad(provider: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(24 + provider.len());
+    aad.extend_from_slice(b"ferriscribe-keystore-v2:");
+    aad.extend_from_slice(provider.as_bytes());
+    aad
 }
 
 /// The on-disk JSON structure: a map of provider name -> StoredKey.
@@ -111,56 +126,83 @@ impl KeyStorage {
     ///   `MEDICAL_ASSISTANT_MASTER_KEY` env var nor the machine-id lookup
     ///   yields a non-empty password.
     pub fn open(config_dir: &Path) -> SecurityResult<Self> {
-        std::fs::create_dir_all(config_dir)?;
+        secure_fs::ensure_private_dir(config_dir)?;
 
         let salt = load_or_create_salt(config_dir)?;
         let master_key = derive_master_key(&salt)?;
-        let key = Key::<Aes256Gcm>::from_slice(&master_key);
-        let cipher = Aes256Gcm::new(key);
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(master_key.expose()));
 
-        Ok(Self {
+        let ks = Self {
             cipher,
             storage_path: config_dir.join(KEY_FILE_NAME),
             file_lock: std::sync::Mutex::new(()),
-        })
+        };
+        ks.migrate_legacy_entries_if_needed(&salt)?;
+        Ok(ks)
+    }
+
+    /// Re-encrypt any legacy v1 entries (whether encrypted under the current
+    /// key without AAD, or under the legacy machine-ID PBKDF2 key prior to
+    /// keychain-rooted storage) into v2 slot-bound entries.
+    fn migrate_legacy_entries_if_needed(&self, salt: &[u8]) -> SecurityResult<()> {
+        if !self.storage_path.exists() {
+            return Ok(());
+        }
+        let mut file = self.load_file()?;
+        let has_legacy = file.keys.values().any(|e| e.version < ENTRY_VERSION_V2);
+        if !has_legacy {
+            return Ok(());
+        }
+        // Lazily compute legacy machine-ID cipher only if an entry fails under
+        // the current cipher (avoiding unnecessary 600k PBKDF2 when already on
+        // the current key).
+        let mut legacy_cipher: Option<Option<Aes256Gcm>> = None;
+        let mut migrated = false;
+        let providers: Vec<String> = file.keys.keys().cloned().collect();
+        for provider in providers {
+            let Some(entry) = file.keys.get(&provider) else {
+                continue;
+            };
+            if entry.version >= ENTRY_VERSION_V2 {
+                continue;
+            }
+            let plaintext = match decrypt_stored_entry(&self.cipher, &provider, entry) {
+                Ok(pt) => pt,
+                Err(_) => {
+                    let lc = legacy_cipher.get_or_insert_with(|| {
+                        derive_legacy_machine_key(salt)
+                            .ok()
+                            .map(|k| Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(k.expose())))
+                    });
+                    let Some(lc_ref) = lc.as_ref() else {
+                        continue;
+                    };
+                    match decrypt_stored_entry(lc_ref, &provider, entry) {
+                        Ok(pt) => pt,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            let upgraded = encrypt_stored_entry_v2(&self.cipher, &provider, &plaintext)?;
+            file.keys.insert(provider, upgraded);
+            migrated = true;
+        }
+        if migrated {
+            self.save_file(&file)?;
+        }
+        Ok(())
     }
 
     /// Encrypt `api_key` and store it under `provider`.
     ///
-    /// Generates a fresh 12-byte nonce via `OsRng` so that storing the
-    /// same plaintext twice yields different ciphertexts. Overwrites any
-    /// existing entry for `provider` atomically (read-modify-write under
-    /// the file lock).
-    ///
-    /// # Errors
-    ///
-    /// - [`SecurityError::Encryption`] if AES-GCM rejects the input.
-    /// - [`SecurityError::Io`] on filesystem failure.
-    /// - [`SecurityError::Other`] if the internal mutex is poisoned.
+    /// Generates a fresh 12-byte nonce via `OsRng` and binds `provider` via
+    /// AES-256-GCM AAD so ciphertexts cannot be swapped across slots.
     pub fn store_key(&self, provider: &str, api_key: &str) -> SecurityResult<()> {
         let _lock = self
             .file_lock
             .lock()
             .map_err(|e| SecurityError::Other(format!("mutex poisoned in store_key: {e}")))?;
-        let mut nonce_bytes = [0u8; NONCE_LENGTH];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        let ciphertext = self
-            .cipher
-            .encrypt(nonce, api_key.as_bytes())
-            .map_err(|e| SecurityError::Encryption(e.to_string()))?;
-
-        // Store nonce || ciphertext as a single base64 blob.
-        let mut combined = Vec::with_capacity(NONCE_LENGTH + ciphertext.len());
-        combined.extend_from_slice(&nonce_bytes);
-        combined.extend_from_slice(&ciphertext);
-
-        let entry = StoredKey {
-            encrypted: STANDARD.encode(&combined),
-            stored_at: Utc::now().to_rfc3339(),
-            key_hash: key_hash_hex(api_key.as_bytes()),
-        };
+        let entry = encrypt_stored_entry_v2(&self.cipher, provider, api_key)?;
 
         let mut file = self.load_file()?;
         file.keys.insert(provider.to_string(), entry);
@@ -169,41 +211,13 @@ impl KeyStorage {
 
     /// Decrypt and return the key for `provider`, or `Ok(None)` if no
     /// entry exists under that name.
-    ///
-    /// # Errors
-    ///
-    /// - [`SecurityError::Decryption`] if the ciphertext cannot be
-    ///   base64-decoded, the nonce is present but AES-GCM's auth tag
-    ///   rejects (wrong master key, tampered blob, or stale `salt.bin`),
-    ///   or the plaintext is not valid UTF-8.
-    /// - [`SecurityError::InvalidFormat`] if the stored blob is shorter
-    ///   than the 12-byte nonce prefix.
-    /// - [`SecurityError::Io`] if `keys.json` cannot be read.
     pub fn get_key(&self, provider: &str) -> SecurityResult<Option<String>> {
         let file = self.load_file()?;
         let Some(entry) = file.keys.get(provider) else {
             return Ok(None);
         };
-
-        let combined = STANDARD
-            .decode(&entry.encrypted)
-            .map_err(|e| SecurityError::Decryption(e.to_string()))?;
-
-        if combined.len() < NONCE_LENGTH {
-            return Err(SecurityError::InvalidFormat);
-        }
-
-        let (nonce_bytes, ciphertext) = combined.split_at(NONCE_LENGTH);
-        let nonce = Nonce::from_slice(nonce_bytes);
-
-        let plaintext = self
-            .cipher
-            .decrypt(nonce, ciphertext)
-            .map_err(|e| SecurityError::Decryption(e.to_string()))?;
-
-        String::from_utf8(plaintext)
-            .map(Some)
-            .map_err(|e| SecurityError::Decryption(e.to_string()))
+        let plaintext = decrypt_stored_entry(&self.cipher, provider, entry)?;
+        Ok(Some((*plaintext).clone()))
     }
 
     /// Remove the key for `provider`. Returns `true` if an entry existed
@@ -239,10 +253,18 @@ impl KeyStorage {
     // ─── Internal helpers ─────────────────────────────────────────────────────
 
     fn load_file(&self) -> SecurityResult<KeyFile> {
-        if !self.storage_path.exists() {
-            return Ok(KeyFile::default());
+        match std::fs::symlink_metadata(&self.storage_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(KeyFile::default()),
+            Err(e) => return Err(SecurityError::Io(e)),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SecurityError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlinked keys.json",
+                )));
+            }
+            Ok(_) => {}
         }
-        let bytes = std::fs::read(&self.storage_path)?;
+        let bytes = secure_fs::read_file_nofollow(&self.storage_path)?;
         serde_json::from_slice(&bytes)
             .map_err(|e| SecurityError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
     }
@@ -255,84 +277,209 @@ impl KeyStorage {
     }
 }
 
+fn encrypt_stored_entry_v2(
+    cipher: &Aes256Gcm,
+    provider: &str,
+    api_key: &str,
+) -> SecurityResult<StoredKey> {
+    let mut nonce_bytes = [0u8; NONCE_LENGTH];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let aad = entry_aad(provider);
+
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: api_key.as_bytes(),
+                aad: &aad,
+            },
+        )
+        .map_err(|e| SecurityError::Encryption(e.to_string()))?;
+
+    let mut combined = Vec::with_capacity(NONCE_LENGTH + ciphertext.len());
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&ciphertext);
+
+    Ok(StoredKey {
+        version: ENTRY_VERSION_V2,
+        encrypted: STANDARD.encode(&combined),
+        stored_at: Utc::now().to_rfc3339(),
+        key_hash: key_hash_hex(api_key.as_bytes()),
+    })
+}
+
+fn decrypt_stored_entry(
+    cipher: &Aes256Gcm,
+    provider: &str,
+    entry: &StoredKey,
+) -> SecurityResult<Zeroizing<String>> {
+    let combined = STANDARD
+        .decode(&entry.encrypted)
+        .map_err(|e| SecurityError::Decryption(e.to_string()))?;
+
+    if combined.len() < NONCE_LENGTH {
+        return Err(SecurityError::InvalidFormat);
+    }
+
+    let (nonce_bytes, ciphertext) = combined.split_at(NONCE_LENGTH);
+    let nonce = Nonce::from_slice(nonce_bytes);
+
+    let plaintext = if entry.version >= ENTRY_VERSION_V2 {
+        let aad = entry_aad(provider);
+        Zeroizing::new(
+            cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|e| SecurityError::Decryption(e.to_string()))?,
+        )
+    } else {
+        Zeroizing::new(
+            cipher
+                .decrypt(nonce, ciphertext)
+                .map_err(|e| SecurityError::Decryption(e.to_string()))?,
+        )
+    };
+
+    String::from_utf8(plaintext.to_vec())
+        .map(Zeroizing::new)
+        .map_err(|e| SecurityError::Decryption(e.to_string()))
+}
+
 // ─── Key derivation ───────────────────────────────────────────────────────────
 
-/// Derives the 32-byte master key from the salt using PBKDF2-HMAC-SHA256.
-///
-/// The password is taken from the `MEDICAL_ASSISTANT_MASTER_KEY` env var when
-/// set, otherwise the machine ID is used.  Returns `Err(MasterKeyUnavailable)`
-/// when neither source yields a non-empty value — never falls back to a
-/// guessable constant.
-fn derive_master_key(salt: &[u8]) -> SecurityResult<[u8; 32]> {
+/// Derive the 32-byte master key from an independent OS-keychain root secret
+/// (or explicit `MEDICAL_ASSISTANT_MASTER_KEY` env override). Never derives
+/// production keys from a readable machine identifier.
+fn derive_master_key(salt: &[u8]) -> SecurityResult<SecretKey> {
     derive_master_key_from(
         salt,
         || std::env::var("MEDICAL_ASSISTANT_MASTER_KEY").ok(),
-        get_machine_id,
+        resolve_keychain_root_secret,
     )
 }
 
-/// Testable core of `derive_master_key`: accepts injectable env-var and
-/// machine-id resolvers so the two error paths can be exercised without
-/// touching process state or OS calls.
-fn derive_master_key_from<E, M>(salt: &[u8], env_var: E, machine_id: M) -> SecurityResult<[u8; 32]>
-where
-    E: FnOnce() -> Option<String>,
-    M: FnOnce() -> SecurityResult<String>,
-{
-    let password = match env_var() {
-        Some(v) if !v.is_empty() => v,
-        _ => machine_id().map_err(|e| SecurityError::MasterKeyUnavailable {
-            reason: format!(
-                "MEDICAL_ASSISTANT_MASTER_KEY not set and machine id lookup failed: {e}"
-            ),
-        })?,
-    };
-
-    let mut key = [0u8; 32];
-    pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, PBKDF2_ITERATIONS, &mut key);
-    Ok(key)
+fn resolve_keychain_root_secret() -> SecurityResult<SecretKey> {
+    // In production (or whenever a test keychain provider is installed),
+    // always source an independent 32-byte random root from the OS keychain
+    // and fail closed on keychain errors.
+    if keychain::is_test_provider_active() || !keychain::is_test_harness_context() {
+        return keychain::get_or_create_secret_key(KEYCHAIN_CREDENTIAL_KEY_ACCOUNT).map_err(|e| {
+            SecurityError::MasterKeyUnavailable {
+                reason: format!("OS keychain credential root unavailable: {e}"),
+            }
+        });
+    }
+    // Unmocked unit-test harness fallback (never compiled/reached in production):
+    // allows tests in downstream crates that open a temp KeyStorage without
+    // setting up a mock keychain to run deterministically.
+    Ok(SecretKey::from_bytes([0x5Au8; 32]))
 }
 
-/// Load an existing salt or create and persist a new random one.
-///
-/// Creation is exclusive (`create_new`): if two first-time opens race,
-/// exactly one wins and the loser must ADOPT the winner's salt. A
-/// last-writer-wins overwrite would leave the loser deriving keys from a
-/// salt that no longer matches the one on disk — permanently
-/// undecryptable data.
+/// Legacy v1 PBKDF2 key derived from machine ID — used ONLY for read-only
+/// migration of pre-existing v1 `keys.json` entries into keychain-rooted v2.
+fn derive_legacy_machine_key(salt: &[u8]) -> SecurityResult<SecretKey> {
+    let password = Zeroizing::new(get_machine_id()?);
+    let mut key = [0u8; 32];
+    pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, PBKDF2_ITERATIONS, &mut key);
+    Ok(SecretKey::from_bytes(key))
+}
+
+/// Testable core of `derive_master_key`: accepts injectable env-var and
+/// keychain-root resolvers so error and override paths can be exercised
+/// deterministically.
+fn derive_master_key_from<E, K>(
+    salt: &[u8],
+    env_var: E,
+    keychain_root: K,
+) -> SecurityResult<SecretKey>
+where
+    E: FnOnce() -> Option<String>,
+    K: FnOnce() -> SecurityResult<SecretKey>,
+{
+    if let Some(raw_pw) = env_var()
+        && !raw_pw.is_empty()
+    {
+        let password = Zeroizing::new(raw_pw);
+        let mut key = [0u8; 32];
+        pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, PBKDF2_ITERATIONS, &mut key);
+        return Ok(SecretKey::from_bytes(key));
+    }
+
+    let root = keychain_root().map_err(|e| match e {
+        SecurityError::MasterKeyUnavailable { .. } => e,
+        other => SecurityError::MasterKeyUnavailable {
+            reason: format!(
+                "MEDICAL_ASSISTANT_MASTER_KEY not set and keychain root lookup failed: {other}"
+            ),
+        },
+    })?;
+
+    // Domain-separated SHA-256 over the full-entropy 32-byte keychain root + salt.
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferriscribe-keystore-master-v2");
+    hasher.update(root.expose());
+    hasher.update(salt);
+    let mut digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest[..]);
+    zeroize::Zeroize::zeroize(&mut digest[..]);
+    Ok(SecretKey::from_bytes(key))
+}
+
+/// Load an existing salt or create and persist a new random one with owner-only
+/// (`0600`) permissions and no-follow handling.
 fn load_or_create_salt(config_dir: &Path) -> SecurityResult<Vec<u8>> {
     let path = config_dir.join(SALT_FILE_NAME);
-    // Fast path: the salt has existed since a previous run. The length
-    // check is load-bearing: a concurrent first-open racer may have
-    // CREATED the file but not yet written/synced its bytes — reading at
-    // that instant yields a short (often empty) salt, and adopting it
-    // silently derives keys nobody else can reproduce (the CI flake this
-    // fixes). Fall through to the waiting read instead.
-    if path.exists() {
-        if let Ok(bytes) = std::fs::read(&path)
-            && bytes.len() == SALT_LENGTH
-        {
-            return Ok(bytes);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(SecurityError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlinked salt.bin",
+            )));
         }
-        return read_complete_salt_or_wait(&path);
+        Ok(_) => {
+            if let Ok(bytes) = secure_fs::read_file_nofollow(&path)
+                && bytes.len() == SALT_LENGTH
+            {
+                return Ok(bytes);
+            }
+            return read_complete_salt_or_wait(&path);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(SecurityError::Io(e)),
     }
     let mut salt = vec![0u8; SALT_LENGTH];
     rand::rng().fill_bytes(&mut salt);
-    match std::fs::OpenOptions::new()
+    #[cfg(unix)]
+    let open_res = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+    };
+    #[cfg(not(unix))]
+    let open_res = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
-    {
+        .open(&path);
+
+    match open_res {
         Ok(mut file) => {
             std::io::Write::write_all(&mut file, &salt)?;
-            // Durable + visible before anyone can observe the file via
-            // the AlreadyExists branch below.
-            file.sync_all()?;
+            std::io::Write::flush(&mut file)?;
+            secure_fs::sync_file(&file)?;
             Ok(salt)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Lost a concurrent first-create (or the salt appeared since
-            // the exists() check): adopt the on-disk salt.
             read_complete_salt_or_wait(&path)
         }
         Err(e) => Err(SecurityError::Io(e)),
@@ -340,14 +487,12 @@ fn load_or_create_salt(config_dir: &Path) -> SecurityResult<Vec<u8>> {
 }
 
 /// Read the salt file, tolerating a concurrent winner that has created
-/// but not yet finished writing it. A file that stays incomplete is
-/// corruption — deriving keys from a wrong-length salt would silently
-/// break every existing key, so surface it as an error instead.
+/// but not yet finished writing it.
 fn read_complete_salt_or_wait(path: &Path) -> SecurityResult<Vec<u8>> {
     const RETRIES: u8 = 50;
     const SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
     for _ in 0..RETRIES {
-        let bytes = std::fs::read(path)?;
+        let bytes = secure_fs::read_file_nofollow(path)?;
         if bytes.len() == SALT_LENGTH {
             return Ok(bytes);
         }
@@ -358,29 +503,10 @@ fn read_complete_salt_or_wait(path: &Path) -> SecurityResult<Vec<u8>> {
     )))
 }
 
-/// Write `content` to `path` atomically by first writing a temp file in
-/// the same directory and then renaming it over the target.
-///
-/// Atomicity guarantees:
-/// - On POSIX, `rename(2)` is atomic: a crash mid-rename never leaves a
-///   partially-written target file. Readers either see the old file or the
-///   new file in its entirety.
-/// - On NTFS (same volume), `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`
-///   is likewise atomic.
-///
-/// The temp file lives next to the target (`.tmp` extension) so the
-/// rename is intra-directory and therefore same-volume — required for
-/// atomicity on both platforms. On any error after the temp file is
-/// created, we attempt to remove it so a crash-later retry doesn't pick
-/// up stale bytes.
+/// Write `content` to `path` atomically with owner-only (`0600`) permissions,
+/// no-follow directory pinning, file fsync, and parent-dir sync.
 fn atomic_write(path: &Path, content: &[u8]) -> SecurityResult<()> {
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, content)?;
-    if let Err(e) = std::fs::rename(&temp, path) {
-        // Cleanup the temp file on rename failure so it doesn't linger.
-        let _ = std::fs::remove_file(&temp);
-        return Err(SecurityError::Io(e));
-    }
+    secure_fs::atomic_write_private(path, content)?;
     Ok(())
 }
 
@@ -490,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn derive_master_key_from_errors_when_env_empty_and_machine_id_fails() {
+    fn derive_master_key_from_errors_when_env_empty_and_keychain_fails() {
         let result = derive_master_key_from(
             &[0u8; 16],
             || None,
@@ -507,9 +633,84 @@ mod tests {
         let result = derive_master_key_from(
             &[0u8; 16],
             || Some("explicit".to_string()),
-            || panic!("machine id should not be called"),
+            || panic!("keychain root should not be called"),
         );
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn v2_entries_reject_provider_slot_swap() {
+        let (_dir, ks) = open_temp_store();
+        ks.store_key("office_bearer", "tok-secret-1").unwrap();
+        let mut file = ks.load_file().unwrap();
+        let stolen = file.keys["office_bearer"].clone();
+        file.keys.insert("other_provider".into(), stolen);
+        ks.save_file(&file).unwrap();
+
+        // Decryption under the wrong provider slot must fail AEAD authentication.
+        assert!(matches!(
+            ks.get_key("other_provider"),
+            Err(SecurityError::Decryption(_))
+        ));
+        assert_eq!(
+            ks.get_key("office_bearer").unwrap(),
+            Some("tok-secret-1".to_string())
+        );
+    }
+
+    #[test]
+    fn legacy_machine_id_entries_migrate_to_keychain_v2() {
+        let _guard = keychain::serial_test_lock();
+        let dir = TempDir::new().unwrap();
+        let salt = load_or_create_salt(dir.path()).unwrap();
+
+        // Seed a legacy v1 keys.json encrypted with the machine-ID PBKDF2 key.
+        let legacy_key = derive_legacy_machine_key(&salt).unwrap();
+        let legacy_cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(legacy_key.expose()));
+        let mut nonce_bytes = [0u8; NONCE_LENGTH];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let ct = legacy_cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                b"legacy-bearer-token".as_ref(),
+            )
+            .unwrap();
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&nonce_bytes);
+        combined.extend_from_slice(&ct);
+        let mut kf = KeyFile::default();
+        kf.keys.insert(
+            "sharing_worker".into(),
+            StoredKey {
+                version: 0,
+                encrypted: STANDARD.encode(&combined),
+                stored_at: Utc::now().to_rfc3339(),
+                key_hash: key_hash_hex(b"legacy-bearer-token"),
+            },
+        );
+        atomic_write(
+            &dir.path().join(KEY_FILE_NAME),
+            &serde_json::to_vec_pretty(&kf).unwrap(),
+        )
+        .unwrap();
+
+        // Install a mock OS keychain: KeyStorage::open must migrate legacy entries
+        // to keychain-rooted v2 and bind the provider slot via AAD.
+        keychain::with_test_provider(keychain::TestProvider::empty(), || {
+            let ks = KeyStorage::open(dir.path()).unwrap();
+            assert_eq!(
+                ks.get_key("sharing_worker").unwrap(),
+                Some("legacy-bearer-token".to_string())
+            );
+            let upgraded = ks.load_file().unwrap();
+            assert_eq!(upgraded.keys["sharing_worker"].version, ENTRY_VERSION_V2);
+            // Independent random keychain root must now be persisted.
+            assert!(
+                keychain::get_secret(KEYCHAIN_CREDENTIAL_KEY_ACCOUNT)
+                    .unwrap()
+                    .is_some()
+            );
+        });
     }
 
     /// Poison the file_lock mutex so subsequent lock() calls return an error.

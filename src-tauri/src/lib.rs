@@ -329,12 +329,14 @@ pub fn run() {
                 recovery_state.set_with_kind(RecoveryKind::AlreadyHeld, reason);
             }
             Err(InitError::Other(e)) => {
-                // Fatal but not panic-worthy: surface a dialog so the user sees what
-                // went wrong and can quit / copy the error / report it. Previously
-                // this was `panic!`, which under `panic = "abort"` killed the
-                // process with no UI.
-                tracing::error!(error = %e, "Fatal application initialization error");
-                fatal_error_state.set(format!("{e}"));
+                // Fatal but not panic-worthy: surface a sanitized diagnostic
+                // dialog without echoing raw untrusted database strings (#46).
+                let (category, safe_msg) = sanitize_startup_error(e.as_ref());
+                tracing::error!(
+                    error_kind = category,
+                    "Fatal application initialization error"
+                );
+                fatal_error_state.set(safe_msg);
             }
         }
     }
@@ -893,6 +895,7 @@ pub fn run() {
             commands::recovery::recover_database_from_path,
             commands::recovery::recover_database_wipe,
             commands::recovery::database_encryption_status,
+            commands::recovery::retire_plaintext_recovery_copies,
             commands::support::export_support_bundle,
             commands::sharing::lifecycle::start_sharing,
             commands::sharing::lifecycle::stop_sharing,
@@ -1208,6 +1211,34 @@ pub fn delegate_capture_ocr() -> ! {
 }
 
 /// Remove log files older than `keep_days`.
+/// Map an arbitrary startup `InitError::Other` into a PHI-safe static category
+/// and bounded diagnostic message without echoing untrusted database strings.
+fn sanitize_startup_error(
+    err: &(dyn std::error::Error + Send + Sync + 'static),
+) -> (&'static str, String) {
+    if let Some(db_err) = err.downcast_ref::<medical_db::DbError>() {
+        let cat = db_err.phi_safe_category();
+        let msg = match db_err {
+            // Migration diagnostics are constructed with bounded numeric
+            // versions and trusted registry names only (#46).
+            medical_db::DbError::Migration(_) => db_err.to_string(),
+            _ => format!("Database initialization failed ({cat})."),
+        };
+        return (cat, msg);
+    }
+    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+        return (
+            "io_error",
+            format!("Startup I/O failure ({:?}).", io_err.kind()),
+        );
+    }
+    (
+        "startup_error",
+        "Application initialization failed; inspect local database health or restore from backup."
+            .to_string(),
+    )
+}
+
 fn cleanup_old_logs(dir: &std::path::Path, keep_days: u64) {
     let cutoff =
         std::time::SystemTime::now() - std::time::Duration::from_secs(keep_days * 24 * 3600);

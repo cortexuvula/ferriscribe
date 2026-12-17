@@ -233,7 +233,7 @@ fn run_drill_with_scratch(
         let manifest = snapshot::load_manifest(snapshot_dir, wrapping_key)
             .expect("verified above — manifest decrypts");
         verification =
-            snapshot::verify_restored_tree(&scratch, wrapping_key, _db_key, &manifest, &summary);
+            snapshot::verify_restored_tree(&scratch, wrapping_key, *_db_key, &manifest, &summary);
     }
 
     // 3. Use the restored-tree verification (from the report when no hooks

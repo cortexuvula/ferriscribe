@@ -995,8 +995,10 @@ pub fn qualify_cleanup_proofs(
         if path.is_empty() {
             continue;
         }
-        let has_finalized_evidence =
-            lifecycle.as_deref() == Some("finalized") && ct_sha.is_some() && ct_len.is_some();
+        let has_finalized_evidence = lifecycle.as_deref()
+            == Some(medical_db::audio_artifacts::AudioLifecycle::Finalized.as_str())
+            && ct_sha.is_some()
+            && ct_len.is_some();
 
         let mut outcome = QualifyOneOutcome::Unqualified;
         for _ in 0..3 {

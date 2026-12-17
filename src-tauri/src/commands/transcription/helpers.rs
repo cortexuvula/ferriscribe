@@ -297,14 +297,41 @@ fn compute_int_max_val(bits_per_sample: u16) -> AppResult<f32> {
 pub(crate) fn open_recording_wav(
     path: &std::path::Path,
 ) -> Result<hound::WavReader<std::io::Cursor<Vec<u8>>>, AppError> {
+    open_recording_wav_checked(path, false, None)
+}
+
+/// Open a recording WAV file with optional finalized-ciphertext verification
+/// (#23): when `require_encrypted` is true (artifact lifecycle is `FINALIZED`),
+/// plaintext fallback is refused and `expected_ciphertext_sha256` (if known)
+/// is checked before decryption.
+pub(crate) fn open_recording_wav_checked(
+    path: &std::path::Path,
+    require_encrypted: bool,
+    expected_ciphertext_sha256: Option<&str>,
+) -> Result<hound::WavReader<std::io::Cursor<Vec<u8>>>, AppError> {
     use medical_security::file_crypto::{FileCryptoError, decrypt_bytes};
 
-    let raw_bytes = std::fs::read(path)
+    let raw_bytes = medical_security::secure_fs::read_file_nofollow(path)
         .map_err(|e| AppError::processing(format!("Failed to read WAV file: {e}")))?;
+
+    if require_encrypted && let Some(expected_sha) = expected_ciphertext_sha256 {
+        use sha2::Digest;
+        let actual_sha = hex::encode(sha2::Sha256::digest(&raw_bytes));
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            return Err(AppError::processing(
+                "Finalized audio integrity verification failed: ciphertext digest mismatch",
+            ));
+        }
+    }
 
     let wav_bytes: Vec<u8> = match decrypt_bytes(&raw_bytes) {
         Ok(plaintext) => plaintext,
-        Err(FileCryptoError::NotEncrypted) => raw_bytes, // legacy plaintext — use the bytes we already read
+        Err(FileCryptoError::NotEncrypted) if !require_encrypted => raw_bytes,
+        Err(FileCryptoError::NotEncrypted) => {
+            return Err(AppError::processing(
+                "Refusing plaintext fallback for finalized encrypted audio artifact",
+            ));
+        }
         Err(e) => {
             return Err(AppError::processing(format!(
                 "Failed to decrypt recording: {e}"
@@ -524,7 +551,19 @@ fn patch_riff_lengths(out: &mut [u8], start: usize, clamped: usize) -> Option<()
 /// `pub(crate)` so the Translate tab's utterance capture
 /// (`commands::translation`) can reuse it for its temp WAVs.
 pub(crate) fn load_wav_to_audio_data(path: &std::path::Path) -> Result<AudioData, AppError> {
-    let reader = open_recording_wav(path)?;
+    load_wav_to_audio_data_checked(path, false, None)
+}
+
+/// Load a recording WAV file with optional finalized-ciphertext verification
+/// (#23 / R2-4): when `require_encrypted` is true (artifact lifecycle is
+/// `FINALIZED`), plaintext fallback is refused and `expected_ciphertext_sha256`
+/// is verified before decryption.
+pub(crate) fn load_wav_to_audio_data_checked(
+    path: &std::path::Path,
+    require_encrypted: bool,
+    expected_ciphertext_sha256: Option<&str>,
+) -> Result<AudioData, AppError> {
+    let reader = open_recording_wav_checked(path, require_encrypted, expected_ciphertext_sha256)?;
     let spec = reader.spec();
 
     let samples: Vec<f32> = match spec.sample_format {

@@ -72,10 +72,9 @@ impl VectorsRepo {
     // ------------------------------------------------------------------
 
     /// Insert (or replace) a document chunk with an optional embedding.
-    ///
-    /// The `Vec<f32>` embedding is serialised to a `BLOB` using `bytemuck`.
-    /// Uses `INSERT OR REPLACE` so re-inserting the same `id` overwrites
-    /// the previous row.
+    /// Insert or update a single document chunk (preserving its `rowid` on
+    /// conflict so the external-content `chunks_fts_update` trigger fires
+    /// cleanly instead of leaving stale FTS5 postings behind).
     pub fn insert_chunk(
         conn: &Connection,
         id: &str,
@@ -88,12 +87,44 @@ impl VectorsRepo {
         let blob: Option<Vec<u8>> = embedding.map(|e| bytemuck::cast_slice(e).to_vec());
 
         conn.execute(
-            "INSERT OR REPLACE INTO document_chunks
+            "INSERT INTO document_chunks
                 (id, document_id, content, embedding, chunk_index, metadata)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                document_id = excluded.document_id,
+                content = excluded.content,
+                embedding = excluded.embedding,
+                chunk_index = excluded.chunk_index,
+                metadata = excluded.metadata",
             params![id, document_id, content, blob, chunk_index, metadata],
         )?;
         Ok(())
+    }
+
+    /// Transactionally rebuild `chunks_fts` from authoritative `document_chunks`
+    /// rows to repair any historical FTS5 index drift.
+    pub fn rebuild_fts(conn: &Connection) -> DbResult<()> {
+        conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')", [])?;
+        Ok(())
+    }
+
+    /// One-time durable FTS5 repair for existing installations upgraded from
+    /// the historical `INSERT OR REPLACE` upsert path (#31 / R2-8). Runs
+    /// `chunks_fts` rebuild and persists the completion marker inside a single
+    /// `IMMEDIATE` transaction so existing orphan postings are repaired once.
+    pub fn ensure_fts_repaired_once(conn: &Connection) -> DbResult<bool> {
+        const MARKER_KEY: &str = "chunks_fts_repaired_v1";
+        if crate::settings::SettingsRepo::get(conn, MARKER_KEY)?.as_deref() == Some("1") {
+            return Ok(false);
+        }
+        let tx = crate::unchecked_transaction_immediate(conn)?;
+        if crate::settings::SettingsRepo::get(&tx, MARKER_KEY)?.as_deref() == Some("1") {
+            return Ok(false);
+        }
+        Self::rebuild_fts(&tx)?;
+        crate::settings::SettingsRepo::set(&tx, MARKER_KEY, "1")?;
+        tx.commit()?;
+        Ok(true)
     }
 
     // ------------------------------------------------------------------
@@ -293,9 +324,20 @@ impl VectorsRepo {
 
     /// Full-text search via the FTS5 index.
     ///
-    /// Returns up to `top_k` results ranked by BM25 relevance. The `rank`
-    /// field in [`FtsResult`] is negated so higher values = better matches.
+    /// Quotes natural-language terms as literal FTS5 phrases (matching
+    /// `SearchRepo::search`) and caps the query to a bounded term budget so
+    /// hyphenated clinical terms (`covid-19`), punctuation, or oversized input
+    /// never trigger FTS5 syntax errors or parser abuse.
     pub fn search_fts(conn: &Connection, query: &str, top_k: u32) -> DbResult<Vec<FtsResult>> {
+        const MAX_FTS_TERMS: usize = 64;
+        let bounded: String = query
+            .split_whitespace()
+            .take(MAX_FTS_TERMS)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let Some(fts_query) = crate::search::literal_phrase_match(&bounded) else {
+            return Ok(Vec::new());
+        };
         let mut stmt = conn.prepare(
             "SELECT dc.id, dc.document_id, dc.content, f.rank
              FROM chunks_fts f
@@ -308,7 +350,7 @@ impl VectorsRepo {
         )?;
 
         let rows = stmt
-            .query_map(params![query, top_k], |row| {
+            .query_map(params![fts_query, top_k], |row| {
                 Ok(FtsResult {
                     id: row.get(0)?,
                     document_id: row.get(1)?,
@@ -684,5 +726,122 @@ mod tests {
         RecordingsRepo::restore(&conn, &trashed_rec.id).unwrap();
         let fts_after = VectorsRepo::search_fts(&conn, "sharedclinicalterm", 10).unwrap();
         assert_eq!(fts_after.len(), 3);
+    }
+
+    #[test]
+    fn fts_search_quotes_hyphens_and_operators_safely() {
+        let conn = migrated_conn();
+        VectorsRepo::insert_chunk(
+            &conn,
+            "c-covid",
+            "doc-covid",
+            "Patient tested positive for COVID-19 and received follow-up.",
+            None,
+            0,
+            "{}",
+        )
+        .unwrap();
+
+        let hits = VectorsRepo::search_fts(&conn, "COVID-19", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "c-covid");
+
+        // FTS metacharacters / unbalanced quotes must never return a syntax error.
+        let hits_meta = VectorsRepo::search_fts(&conn, "foo:bar \"unclosed (OR)", 10).unwrap();
+        assert!(hits_meta.is_empty());
+    }
+
+    #[test]
+    fn upsert_updates_fts_without_leaving_stale_postings() {
+        let conn = migrated_conn();
+        VectorsRepo::insert_chunk(
+            &conn,
+            "c-upsert",
+            "doc-upsert",
+            "originaluniquephrase alpha",
+            None,
+            0,
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(
+            VectorsRepo::search_fts(&conn, "originaluniquephrase", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Overwriting the same chunk id must remove old FTS postings.
+        VectorsRepo::insert_chunk(
+            &conn,
+            "c-upsert",
+            "doc-upsert",
+            "replaceduniquephrase beta",
+            None,
+            0,
+            "{}",
+        )
+        .unwrap();
+        assert!(
+            VectorsRepo::search_fts(&conn, "originaluniquephrase", 10)
+                .unwrap()
+                .is_empty(),
+            "stale FTS postings must be removed on conflict update"
+        );
+        assert_eq!(
+            VectorsRepo::search_fts(&conn, "replaceduniquephrase", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn ensure_fts_repaired_once_eliminates_historical_replace_drift() {
+        let conn = migrated_conn();
+        // Simulate legacy INSERT OR REPLACE drift with recursive_triggers=0.
+        conn.execute("PRAGMA recursive_triggers = OFF", []).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO document_chunks (id, document_id, content, embedding, chunk_index, metadata)
+             VALUES ('c1', 'doc1', 'legacyorphanterm alpha', NULL, 0, '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO document_chunks (id, document_id, content, embedding, chunk_index, metadata)
+             VALUES ('c1', 'doc1', 'updatedterm beta', NULL, 0, '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM document_chunks WHERE id = 'c1'", [])
+            .unwrap();
+        // Reinsert a new unrelated chunk that reuses rowid 1.
+        VectorsRepo::insert_chunk(
+            &conn,
+            "c2",
+            "doc2",
+            "unrelatednewchunk gamma",
+            None,
+            0,
+            "{}",
+        )
+        .unwrap();
+
+        // Repair runs once, eliminates orphan postings, and marks durable completion.
+        assert!(VectorsRepo::ensure_fts_repaired_once(&conn).unwrap());
+        assert!(
+            VectorsRepo::search_fts(&conn, "legacyorphanterm", 10)
+                .unwrap()
+                .is_empty(),
+            "orphan FTS term must not match unrelated document after repair"
+        );
+        assert_eq!(
+            VectorsRepo::search_fts(&conn, "unrelatednewchunk", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        // Second call is a no-op because durable completion marker is set.
+        assert!(!VectorsRepo::ensure_fts_repaired_once(&conn).unwrap());
     }
 }

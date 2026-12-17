@@ -56,9 +56,9 @@ lazy_static! {
                 r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b",
                 "[EMAIL]",
             ),
-            // Date of birth with keyword prefix
+            // Date of birth with keyword prefix (US/slash, ISO YYYY-MM-DD, or named month)
             (
-                r"(?i)\b(?:DOB|Date\s+of\s+Birth|Born|D\.O\.B\.?)\s*:?\s*\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b",
+                r"(?i)\b(?:DOB|Date\s+of\s+Birth|Born|D\.O\.B\.?)\s*:?\s*(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4})\b",
                 "[DOB]",
             ),
             // Medical record number with keyword prefix
@@ -75,6 +75,12 @@ lazy_static! {
             // US state abbreviation (word-boundary anchored, case-sensitive match)
             // before the 5-digit code to avoid false positives on medical values.
             (r"(?:(?i)zip(?:\s+code)?|(?-i)\b[A-Z]{2}\b)\s+\d{5}(?:-\d{4})?", "[ZIP]"),
+            // Canadian postal codes: require postal keyword or Canadian province
+            // abbreviation before `A1A 1A1` / `A1A-1A1` / `A1A1A1`.
+            (
+                r"(?:(?i)postal(?:\s+code)?\s*:?|(?-i)\b(?:AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT)\b)\s+[ABCEGHJ-NPRSTVXYabceghj-nprstvxy]\d[ABCEGHJ-NPRSTV-Zabceghj-nprstv-z][-\s]?\d[ABCEGHJ-NPRSTV-Zabceghj-nprstv-z]\d\b",
+                "[POSTAL]",
+            ),
         ];
 
         // Skip patterns that fail to compile rather than panicking. A typo in
@@ -262,49 +268,225 @@ pub mod datetime {
 pub mod names {
     use super::{Extension, Regex};
 
-    /// Build a compiled [`Extension`] that replaces occurrences of
-    /// `patient_name` with `[PT_NAME]`.
-    ///
-    /// Returns `None` when `patient_name` is empty or whitespace-only —
-    /// callers should skip adding the extension in that case rather than
-    /// passing a dummy regex.
-    ///
-    /// The returned regex matches (case-insensitively):
-    /// 1. The full name, with optional possessive `'s`
-    /// 2. The first name alone (word-boundary anchored)
-    /// 3. Salutation + last name: `(Mr|Mrs|Ms|Miss|Dr) Last`
-    pub fn build_patient_name_extension(patient_name: &str) -> Option<Extension> {
+    /// Common English/clinical words that can appear as surnames; redacting
+    /// them bare without a title or first name would corrupt clinical text.
+    const AMBIGUOUS_COMMON_SURNAMES: &[&str] = &[
+        "april", "back", "best", "bill", "black", "blue", "brown", "care", "case", "cold", "cook",
+        "day", "dose", "east", "fall", "fine", "free", "good", "gray", "green", "grey", "hall",
+        "hand", "head", "heart", "high", "hill", "june", "lane", "long", "low", "march", "mark",
+        "may", "new", "north", "note", "old", "page", "pain", "park", "plan", "read", "red",
+        "rest", "short", "small", "south", "strong", "test", "ward", "well", "west", "white",
+        "young",
+    ];
+
+    struct NormalizedPatientName {
+        raw_parts: Vec<String>,
+        first: String,
+        surname: Option<String>,
+        /// All surname tokens (the full surname plus each hyphen-separated
+        /// sub-component, deduplicated).
+        surname_components: Vec<String>,
+    }
+
+    fn clean_name_token(raw: &str) -> String {
+        raw.trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'')
+            .to_string()
+    }
+
+    fn is_ambiguous_surname_token(tok: &str) -> bool {
+        let cleaned = tok.trim_matches(|c: char| !c.is_alphabetic());
+        let lower = cleaned.to_ascii_lowercase();
+        lower.len() < 2 || AMBIGUOUS_COMMON_SURNAMES.contains(&lower.as_str())
+    }
+
+    /// Normalize both `"First [Middle ...] Last"` and `"Last, First [Middle ...]"`
+    /// into shared first/surname/compound-component fields so redaction and
+    /// residual ambiguity detection always agree (#29).
+    fn normalize_patient_name(patient_name: &str) -> Option<NormalizedPatientName> {
         let trimmed = patient_name.trim();
         if trimmed.is_empty() {
             return None;
         }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.is_empty() {
-            return None;
+        let (first, surname, raw_parts) =
+            if let Some((before_comma, after_comma)) = trimmed.split_once(',') {
+                let surname_raw: Vec<String> = before_comma
+                    .split_whitespace()
+                    .map(clean_name_token)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let given_raw: Vec<String> = after_comma
+                    .split_whitespace()
+                    .map(clean_name_token)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if surname_raw.is_empty() && given_raw.is_empty() {
+                    return None;
+                }
+                let surname = if surname_raw.is_empty() {
+                    None
+                } else {
+                    Some(surname_raw.join(" "))
+                };
+                let first = given_raw
+                    .first()
+                    .cloned()
+                    .or_else(|| surname_raw.first().cloned())
+                    .unwrap_or_default();
+                let mut ordered = given_raw;
+                ordered.extend(surname_raw);
+                (first, surname, ordered)
+            } else {
+                let parts: Vec<String> = trimmed
+                    .split_whitespace()
+                    .map(clean_name_token)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.is_empty() {
+                    return None;
+                }
+                let first = parts[0].clone();
+                // Conservatively retain ALL trailing tokens (`parts[1..]`) as the
+                // potential multi-word surname phrase (e.g. "Alice Brown Smith" ->
+                // "Brown Smith", "Brown", "Smith") so earlier surname components
+                // are shared between redaction and ambiguous-residual exclusion (#R3-4).
+                let surname = if parts.len() >= 2 {
+                    Some(parts[1..].join(" "))
+                } else {
+                    None
+                };
+                (first, surname, parts)
+            };
+
+        let mut surname_components = Vec::new();
+        if let Some(ref last) = surname {
+            surname_components.push(last.clone());
+            // Split both hyphenated ("Smith-Brown") and multi-word ("De La Cruz")
+            // surnames into individual components.
+            for sub in last.split(|c: char| c == '-' || c.is_whitespace()) {
+                let c = sub.trim_matches(|ch: char| !ch.is_alphabetic() && ch != '\'');
+                if !c.is_empty()
+                    && !surname_components
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(c))
+                {
+                    surname_components.push(c.to_string());
+                }
+            }
         }
 
-        // Escape each token, then assemble three alternatives:
-        //   1) Full name (with possessive): "First Last('s)?"
-        //   2) First alone (word-boundary)
-        //   3) Salutation Last: "(Mr|Mrs|Ms|Dr|Miss) Last"
+        Some(NormalizedPatientName {
+            raw_parts,
+            first,
+            surname,
+            surname_components,
+        })
+    }
+
+    /// Returns true if any surname component (full surname or hyphenated/multi-word
+    /// component, across both `First Last` and `Last, First` forms) is an
+    /// ambiguous common word (or single character) that is intentionally left
+    /// unredacted bare to avoid corrupting clinical terms (#29).
+    pub fn has_ambiguous_bare_surname(patient_name: &str) -> bool {
+        let Some(norm) = normalize_patient_name(patient_name) else {
+            return false;
+        };
+        norm.surname_components
+            .iter()
+            .any(|tok| is_ambiguous_surname_token(tok))
+    }
+
+    /// Returns `true` when any intentionally-unredacted ambiguous surname
+    /// component of `patient_name` (including reversed `Last, First` and
+    /// compound hyphenated surnames such as `Alice Smith-Brown`) still appears
+    /// as a standalone word in `text` — indicating the row must be excluded for
+    /// manual review (#29).
+    pub fn contains_ambiguous_bare_surname(patient_name: &str, text: &str) -> bool {
+        let Some(norm) = normalize_patient_name(patient_name) else {
+            return false;
+        };
+        for tok in &norm.surname_components {
+            if !is_ambiguous_surname_token(tok) {
+                continue;
+            }
+            let clean = tok.trim_matches(|c: char| !c.is_alphabetic());
+            if clean.is_empty() {
+                continue;
+            }
+            if regex::RegexBuilder::new(&format!(r"\b{}(?:'s)?\b", regex::escape(clean)))
+                .case_insensitive(true)
+                .build()
+                .is_ok_and(|re| re.is_match(text))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Build a compiled [`Extension`] that replaces occurrences of
+    /// `patient_name` with `[PT_NAME]`.
+    pub fn build_patient_name_extension(patient_name: &str) -> Option<Extension> {
+        let norm = normalize_patient_name(patient_name)?;
+
         let escape = |s: &str| regex::escape(s);
         let mut alts: Vec<String> = Vec::new();
 
-        let full = parts
+        // 1) Full name in canonical "First ... Last" order
+        let full = norm
+            .raw_parts
             .iter()
             .map(|p| escape(p))
             .collect::<Vec<_>>()
             .join(r"\s+");
         alts.push(format!(r"\b{full}(?:'s)?\b"));
 
-        alts.push(format!(r"\b{}(?:'s)?\b", escape(parts[0])));
+        // 2) Reversed "Last, First" order for multi-part names
+        if let Some(ref last) = norm.surname {
+            let last_pat = last
+                .split_whitespace()
+                .map(&escape)
+                .collect::<Vec<_>>()
+                .join(r"\s+");
+            alts.push(format!(r"\b{last_pat},\s*{}(?:'s)?\b", escape(&norm.first)));
+        }
 
-        if parts.len() >= 2 {
-            let last = parts.last().unwrap();
-            alts.push(format!(
-                r"\b(?:Mr|Mrs|Ms|Miss|Dr)\.?\s+{}(?:'s)?\b",
-                escape(last)
-            ));
+        // 3) First name alone
+        if !norm.first.is_empty() {
+            alts.push(format!(r"\b{}(?:'s)?\b", escape(&norm.first)));
+        }
+
+        // 4) Salutation + surname (full trailing phrase and final token) AND
+        // every non-ambiguous surname component
+        if let Some(ref last) = norm.surname {
+            let last_pat = last
+                .split_whitespace()
+                .map(&escape)
+                .collect::<Vec<_>>()
+                .join(r"\s+");
+            alts.push(format!(r"\b(?:Mr|Mrs|Ms|Miss|Dr)\.?\s+{last_pat}(?:'s)?\b"));
+            if let Some(final_tok) = last.split_whitespace().last()
+                && final_tok != last.as_str()
+            {
+                alts.push(format!(
+                    r"\b(?:Mr|Mrs|Ms|Miss|Dr)\.?\s+{}(?:'s)?\b",
+                    escape(final_tok)
+                ));
+                alts.push(format!(
+                    r"\b{},\s*{}(?:'s)?\b",
+                    escape(final_tok),
+                    escape(&norm.first)
+                ));
+            }
+            for comp in &norm.surname_components {
+                if !is_ambiguous_surname_token(comp) {
+                    let comp_pat = comp
+                        .split_whitespace()
+                        .map(&escape)
+                        .collect::<Vec<_>>()
+                        .join(r"\s+");
+                    alts.push(format!(r"\b{comp_pat}(?:'s)?\b"));
+                }
+            }
         }
 
         let combined = format!(r"(?i)(?:{})", alts.join("|"));
@@ -532,5 +714,47 @@ mod names_tests {
         let ext = names::build_patient_name_extension("Jane Smith").unwrap();
         let out = PhiRedactor::redact_with("Patient denied chest pain.", &[ext]);
         assert_eq!(out, "Patient denied chest pain.");
+    }
+
+    #[test]
+    fn reversed_and_compound_surnames_redact_and_flag_ambiguous_components() {
+        // Reversed "Last, First" redacts bare non-ambiguous surname.
+        let ext_rev = names::build_patient_name_extension("Smith, Alice").unwrap();
+        let out_rev = PhiRedactor::redact_with("Smith reports fatigue.", &[ext_rev]);
+        assert_eq!(out_rev, "[PT_NAME] reports fatigue.");
+        assert!(!names::has_ambiguous_bare_surname("Smith, Alice"));
+
+        // Reversed "Last, First" with ambiguous surname flags residual.
+        let ext_rev_amb = names::build_patient_name_extension("Brown, Alice").unwrap();
+        let out_rev_amb = PhiRedactor::redact_with("Brown reports fatigue.", &[ext_rev_amb]);
+        assert!(names::has_ambiguous_bare_surname("Brown, Alice"));
+        assert!(names::contains_ambiguous_bare_surname(
+            "Brown, Alice",
+            &out_rev_amb
+        ));
+
+        // Compound hyphenated surname: non-ambiguous part redacted, ambiguous part flagged.
+        let ext_comp = names::build_patient_name_extension("Alice Smith-Brown").unwrap();
+        let out_comp =
+            PhiRedactor::redact_with("Smith and Brown both appeared in notes.", &[ext_comp]);
+        assert!(
+            out_comp.starts_with("[PT_NAME]"),
+            "non-ambiguous Smith should be redacted: {out_comp}"
+        );
+        assert!(names::has_ambiguous_bare_surname("Alice Smith-Brown"));
+        assert!(names::contains_ambiguous_bare_surname(
+            "Alice Smith-Brown",
+            &out_comp
+        ));
+
+        // Forward-order multi-word surname with an ambiguous earlier component (#R3-4):
+        // "Alice Brown Smith" must redact "Smith" and flag residual "Brown".
+        let ext_multi = names::build_patient_name_extension("Alice Brown Smith").unwrap();
+        let out_multi = PhiRedactor::redact_with("Brown reports fatigue.", &[ext_multi]);
+        assert!(names::has_ambiguous_bare_surname("Alice Brown Smith"));
+        assert!(names::contains_ambiguous_bare_surname(
+            "Alice Brown Smith",
+            &out_multi
+        ));
     }
 }

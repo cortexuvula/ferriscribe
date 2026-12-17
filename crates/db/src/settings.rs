@@ -88,7 +88,12 @@ impl SettingsRepo {
             Some(json) => match serde_json::from_str(&json) {
                 Ok(cfg) => Ok(LoadedConfig::Loaded(cfg)),
                 Err(e) => {
-                    tracing::warn!(error = %e, "Failed to parse app_config JSON; using defaults");
+                    tracing::warn!(
+                        category = ?e.classify(),
+                        line = e.line(),
+                        column = e.column(),
+                        "Failed to parse app_config JSON; using defaults"
+                    );
                     Ok(LoadedConfig::Corrupt(AppConfig::default()))
                 }
             },
@@ -153,7 +158,15 @@ impl SettingsRepo {
             }
         }
         let json = serde_json::to_string(config).map_err(|e| DbError::Migration(e.to_string()))?;
-        Self::set(conn, "app_config", &json)
+        Self::set(conn, "app_config", &json)?;
+        crate::audit::AuditRepo::append(
+            conn,
+            crate::audit::actions::SETTINGS_UPDATE,
+            "user",
+            "settings/app_config",
+            None,
+        )?;
+        Ok(())
     }
 }
 

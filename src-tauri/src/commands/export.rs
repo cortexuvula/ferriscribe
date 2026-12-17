@@ -25,6 +25,18 @@ fn load_recording_blocking(
     RecordingsRepo::get_by_id_active(&conn, &uuid).map_err(AppError::from)
 }
 
+fn record_export_audit(db: &Arc<medical_db::Database>, recording_id: &Uuid, format: &str) {
+    if let Ok(conn) = db.conn() {
+        let _ = medical_db::audit::AuditRepo::append(
+            &conn,
+            medical_db::audit::actions::EXPORT_RUN,
+            "user",
+            &format!("recording/{recording_id}"),
+            Some(&format!("format={format}")),
+        );
+    }
+}
+
 #[tauri::command]
 pub async fn export_pdf(
     state: tauri::State<'_, AppState>,
@@ -34,15 +46,17 @@ pub async fn export_pdf(
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
         let recording = load_recording_blocking(&db, &recording_id)?;
-        match export_type.as_str() {
+        let bytes = match export_type.as_str() {
             "soap" => PdfExporter::export_soap(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e)),
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
             "referral" => PdfExporter::export_referral(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e)),
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
             "letter" => PdfExporter::export_letter(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e)),
-            other => Err(AppError::export(format!("Unknown export type: {other}"))),
-        }
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
+            other => return Err(AppError::export(format!("Unknown export type: {other}"))),
+        };
+        record_export_audit(&db, &recording.id, &format!("pdf:{export_type}"));
+        Ok(bytes)
     })
     .await
     .map_err(|e| AppError::Other(format!("export task failed: {e}")))?
@@ -57,15 +71,17 @@ pub async fn export_docx(
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
         let recording = load_recording_blocking(&db, &recording_id)?;
-        match export_type.as_str() {
+        let bytes = match export_type.as_str() {
             "soap" => DocxExporter::export_soap(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e)),
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
             "referral" => DocxExporter::export_referral(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e)),
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
             "letter" => DocxExporter::export_letter(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e)),
-            other => Err(AppError::export(format!("Unknown export type: {other}"))),
-        }
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
+            other => return Err(AppError::export(format!("Unknown export type: {other}"))),
+        };
+        record_export_audit(&db, &recording.id, &format!("docx:{export_type}"));
+        Ok(bytes)
     })
     .await
     .map_err(|e| AppError::Other(format!("export task failed: {e}")))?
@@ -79,12 +95,14 @@ pub async fn export_fhir(
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
         let recording = load_recording_blocking(&db, &recording_id)?;
-        FhirExporter::export_bundle(
+        let bytes = FhirExporter::export_bundle(
             &recording,
             PatientInfo::default(),
             PractitionerInfo::default(),
         )
-        .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        .map_err(|e| AppError::export_with_source(e.to_string(), e))?;
+        record_export_audit(&db, &recording.id, "fhir");
+        Ok(bytes)
     })
     .await
     .map_err(|e| AppError::Other(format!("export task failed: {e}")))?
@@ -145,7 +163,23 @@ pub(crate) fn export_audio_guarded(
         other => AppError::audio(format!("Cannot guard audio export: {other}")),
     })?;
     let recording = load_recording_blocking(db, recording_id)?;
-    write_pcm16_wav_export(&recording, file_path)
+    let (require_encrypted, expected_sha) = {
+        let conn = db.conn()?;
+        let state = medical_db::audio_artifacts::AudioArtifactsRepo::state(&conn, &recording.id)?;
+        let finalized = state
+            .as_ref()
+            .is_some_and(|s| s.lifecycle == medical_db::audio_artifacts::AudioLifecycle::Finalized);
+        let sha = state.and_then(|s| s.ciphertext_sha256);
+        (finalized, sha)
+    };
+    write_pcm16_wav_export_checked(
+        &recording,
+        file_path,
+        require_encrypted,
+        expected_sha.as_deref(),
+    )?;
+    record_export_audit(db, &recording.id, "audio");
+    Ok(())
 }
 
 /// Decode a recording's at-rest audio and re-encode it as a standard
@@ -158,14 +192,27 @@ pub(crate) fn export_audio_guarded(
 /// pipeline sees are the samples exported — the raw reader saw a
 /// 0-sample "valid" parse and exported a silent file with success
 /// semantics.
+#[cfg(test)]
 pub(crate) fn write_pcm16_wav_export(
     recording: &medical_core::types::recording::Recording,
     file_path: &std::path::Path,
 ) -> AppResult<()> {
-    // Decrypt the recording (handles both encrypted FE1 and legacy
-    // plaintext) + salvage unfinalized/truncated headers.
-    let reader =
-        crate::commands::transcription::helpers::open_recording_wav(&recording.audio_path)?;
+    write_pcm16_wav_export_checked(recording, file_path, false, None)
+}
+
+fn write_pcm16_wav_export_checked(
+    recording: &medical_core::types::recording::Recording,
+    file_path: &std::path::Path,
+    require_encrypted: bool,
+    expected_ciphertext_sha256: Option<&str>,
+) -> AppResult<()> {
+    // Decrypt the recording (enforcing finalized-ciphertext integrity when
+    // FINALIZED, #23) + salvage unfinalized/truncated headers.
+    let reader = crate::commands::transcription::helpers::open_recording_wav_checked(
+        &recording.audio_path,
+        require_encrypted,
+        expected_ciphertext_sha256,
+    )?;
     let spec = reader.spec();
 
     // Convert samples to i16 regardless of source format.

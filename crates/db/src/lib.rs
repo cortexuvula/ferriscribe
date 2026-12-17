@@ -205,9 +205,9 @@ pub(crate) fn parse_db_timestamp(
         Ok(ndt) => Ok(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc)),
         Err(e) => {
             tracing::error!(
-                ts_str = %ts_str,
                 column = %column_label,
-                error = %e,
+                ts_len = ts_str.len(),
+                category = "invalid_db_timestamp",
                 "corrupt timestamp in DB"
             );
             Err(rusqlite::Error::FromSqlConversionFailure(
@@ -294,6 +294,7 @@ impl Database {
         {
             let conn = pool.get().map_err(DbError::Pool)?;
             migrations::MigrationEngine::migrate(&conn)?;
+            vectors::VectorsRepo::ensure_fts_repaired_once(&conn)?;
         }
         Ok(Self { pool })
     }
@@ -312,6 +313,7 @@ impl Database {
         {
             let conn = pool.get().map_err(DbError::Pool)?;
             migrations::MigrationEngine::migrate(&conn)?;
+            vectors::VectorsRepo::ensure_fts_repaired_once(&conn)?;
         }
         Ok(Self { pool })
     }
@@ -384,9 +386,9 @@ mod tests {
             AuditRepo::append(&conn, "insert", "system", "recording", None).expect("audit append");
         assert!(id > 0);
 
-        // Verify everything is queryable
+        // Verify everything is queryable (1 from RecordingsRepo::insert + 1 manual append)
         assert_eq!(RecordingsRepo::count(&conn).expect("count"), 1);
-        assert_eq!(AuditRepo::count(&conn).expect("count"), 1);
+        assert_eq!(AuditRepo::count(&conn).expect("count"), 2);
     }
 
     /// `snapshot_db_to` must produce a consistent copy that opens with the

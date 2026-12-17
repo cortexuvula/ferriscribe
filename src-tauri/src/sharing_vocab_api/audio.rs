@@ -137,12 +137,50 @@ pub(super) async fn content_audio_get_handler<R: tauri::Runtime>(
             );
             return Err(AudioGetError::PathNotAllowed);
         }
-        match file_crypto::decrypt_file(path) {
+        let raw_bytes = medical_security::secure_fs::read_file_nofollow(path)
+            .map_err(|e| AudioGetError::Internal(medical_core::error::AppError::Io(e)))?;
+        // Verify persisted ciphertext evidence when the artifact is FINALIZED
+        // and refuse silent plaintext downgrade (#23).
+        let artifact_state = medical_db::audio_artifacts::AudioArtifactsRepo::state(&conn, &uuid)
+            .map_err(|e| AudioGetError::Internal(e.into()))?;
+        let is_finalized = artifact_state
+            .as_ref()
+            .is_some_and(|s| s.lifecycle == medical_db::audio_artifacts::AudioLifecycle::Finalized);
+        if is_finalized
+            && let Some(expected_sha) = artifact_state
+                .as_ref()
+                .and_then(|s| s.ciphertext_sha256.as_deref())
+        {
+            use sha2::Digest;
+            let actual_sha = hex::encode(sha2::Sha256::digest(&raw_bytes));
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                tracing::warn!(
+                    id_len,
+                    "content_audio: finalized ciphertext digest mismatch — rejected"
+                );
+                return Err(AudioGetError::Internal(
+                    medical_core::error::AppError::security(
+                        "audio integrity check failed: finalized ciphertext digest mismatch",
+                    ),
+                ));
+            }
+        }
+        match file_crypto::decrypt_bytes(&raw_bytes) {
             Ok(plaintext) => Ok(plaintext),
+            Err(file_crypto::FileCryptoError::NotEncrypted) if !is_finalized => {
+                // Explicitly legacy or pending-encryption file — serve plaintext bytes.
+                Ok(raw_bytes)
+            }
             Err(file_crypto::FileCryptoError::NotEncrypted) => {
-                // Legacy plaintext file — read as-is.
-                std::fs::read(path)
-                    .map_err(|e| AudioGetError::Internal(medical_core::error::AppError::Io(e)))
+                tracing::warn!(
+                    id_len,
+                    "content_audio: refusing plaintext fallback for finalized artifact"
+                );
+                Err(AudioGetError::Internal(
+                    medical_core::error::AppError::security(
+                        "refusing plaintext fallback for finalized audio artifact",
+                    ),
+                ))
             }
             Err(e) => Err(AudioGetError::Internal(
                 medical_core::error::AppError::security(format!("audio decrypt failed: {e}")),

@@ -624,13 +624,19 @@ impl AudioArtifactsRepo {
     ) -> DbResult<AudioArtifactState> {
         let existing = Self::state(conn, recording_id)?;
         if let Some(existing) = &existing {
-            // Remote metadata preserves LOCAL finalized evidence — a
-            // binding whose ciphertext was fully verified here. An
-            // audio-free EXPLICIT_NONE declaration is producer intent,
-            // not local evidence, and a newer declaration may upgrade it.
-            if existing.lifecycle == AudioLifecycle::Finalized
-                && existing.ciphertext_sha256.is_some()
-            {
+            // Remote metadata preserves LOCAL publication authority throughout
+            // BOTH Pending and Finalized states for `RequiredHere` bindings
+            // (preventing sync echoes from replacing an active local recording's
+            // generation before async encryption finalizes), as well as any
+            // Finalized row with verified ciphertext evidence.
+            let is_local_required_here = existing.placement == AudioPlacement::RequiredHere
+                && matches!(
+                    existing.lifecycle,
+                    AudioLifecycle::Pending | AudioLifecycle::Finalized
+                );
+            let is_finalized_ciphertext = existing.lifecycle == AudioLifecycle::Finalized
+                && existing.ciphertext_sha256.is_some();
+            if is_local_required_here || is_finalized_ciphertext {
                 return Err(AudioArtifactError::CannotDowngradeFinalized(*recording_id).into());
             }
         }
@@ -641,7 +647,7 @@ impl AudioArtifactsRepo {
         };
         validate_combination(obligation, placement, lifecycle, false)?;
         let generation = mint_generation();
-        conn.execute(
+        let rows_affected = conn.execute(
             "INSERT INTO audio_artifact_state
                 (recording_id, obligation, placement, lifecycle, generation,
                  evidence_category, origin)
@@ -650,7 +656,13 @@ impl AudioArtifactsRepo {
                 obligation=excluded.obligation, placement=excluded.placement,
                 lifecycle=excluded.lifecycle, generation=excluded.generation,
                 evidence_category='remote_declaration', origin=excluded.origin,
-                ciphertext_sha256=NULL, ciphertext_len=NULL, updated_at=datetime('now')",
+                ciphertext_sha256=NULL, ciphertext_len=NULL, updated_at=datetime('now')
+             WHERE NOT (
+                (audio_artifact_state.placement = 'REQUIRED_HERE'
+                    AND audio_artifact_state.lifecycle IN ('PENDING', 'FINALIZED'))
+                OR (audio_artifact_state.lifecycle = 'FINALIZED'
+                    AND audio_artifact_state.ciphertext_sha256 IS NOT NULL)
+             )",
             rusqlite::params![
                 recording_id.to_string(),
                 obligation.as_str(),
@@ -660,6 +672,9 @@ impl AudioArtifactsRepo {
                 origin,
             ],
         )?;
+        if rows_affected == 0 {
+            return Err(AudioArtifactError::CannotDowngradeFinalized(*recording_id).into());
+        }
         Ok(AudioArtifactState {
             recording_id: *recording_id,
             obligation,

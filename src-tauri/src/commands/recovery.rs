@@ -647,7 +647,16 @@ fn recover_database_from_path_at(
     std::fs::create_dir_all(data_dir)
         .map_err(|e| AppError::Other(format!("create data dir: {e}")))?;
     let db_path = data_dir.join("medical.db");
-    let tmp_path = data_dir.join("medical.db.recovery-tmp");
+    // Clean up any abandoned plaintext staging files left by a prior crashed
+    // recovery attempt before creating a fresh private staging file (#5).
+    if let Ok(entries) = std::fs::read_dir(data_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".recovery-staging-") {
+                let _ = medical_security::file_crypto::shred_and_unlink(&entry.path());
+            }
+        }
+    }
 
     // 3. Park the original family BEFORE any swap (D7: never destroy the
     //    original before the replacement is safe; the coordinator retains an
@@ -667,20 +676,51 @@ fn recover_database_from_path_at(
         .preserve_original()
         .map_err(|e| AppError::Other(format!("preserve originals: {e}")))?;
 
-    // 4-5. Copy to a tmp sibling and fsync it. Any failure here cleans the
-    // tmp and leaves the existing DB (and keychain) untouched.
-    if let Err(e) = std::fs::copy(backup, &tmp_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AppError::Other(format!("copy backup: {e}")));
-    }
-    if let Err(e) = std::fs::File::open(&tmp_path).and_then(|f| f.sync_all()) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AppError::Other(format!("sync backup copy: {e}")));
+    // 4-5. Copy plaintext through verified no-follow descriptors into an
+    // exclusively created random 0600 sibling file (never inheriting source
+    // permissions or following a predictable symlink, #5), fsync, and validate
+    // before atomic rename. Any failure shreds and unlinks the staged copy.
+    let tmp_path = data_dir.join(format!(
+        ".recovery-staging-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let stage_res: std::io::Result<()> = (|| {
+        let mut src = medical_security::secure_fs::open_readonly_nofollow(backup)?;
+        let mut dst = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                use std::os::unix::io::AsRawFd;
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&tmp_path)?;
+                // SAFETY: `f` owns a valid open file descriptor.
+                let _ = unsafe { libc::fchmod(f.as_raw_fd(), 0o600) };
+                f
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?
+            }
+        };
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = stage_res {
+        let _ = medical_security::file_crypto::shred_and_unlink(&tmp_path);
+        return Err(AppError::Other(format!("stage backup copy: {e}")));
     }
 
     // 6. Swap the replacement in.
     if let Err(e) = std::fs::rename(&tmp_path, &db_path) {
-        let _ = std::fs::remove_file(&tmp_path);
+        let _ = medical_security::file_crypto::shred_and_unlink(&tmp_path);
         return Err(AppError::Other(format!("install backup: {e}")));
     }
 
@@ -706,7 +746,7 @@ fn recover_database_from_path_at(
     // EXPLICIT RECOVERY AUTHORITY: the parked family's admitted key is
     // preserved under the protected `old` account and the fresh candidate
     // replaces the primary (generation recheck + readback still enforced).
-    medical_db::encryption::migrate_plaintext_to_encrypted_with_authority(
+    let outcome = medical_db::encryption::migrate_plaintext_to_encrypted_with_authority(
         &db_path,
         &maintenance,
         &secrets,
@@ -714,6 +754,19 @@ fn recover_database_from_path_at(
         medical_db::encryption::MigrationAuthority::Recovery { admitted_primary },
     )
     .map_err(|e| AppError::Other(format!("migration: {e}")))?;
+
+    // Record PHI-free recovery audit entry in the newly encrypted database (#9).
+    if let Ok(db) = medical_db::Database::open(&db_path, Some(outcome.db_key))
+        && let Ok(conn) = db.conn()
+    {
+        let _ = medical_db::audit::AuditRepo::append(
+            &conn,
+            medical_db::audit::actions::RECOVERY_RUN,
+            "user",
+            "database/medical.db",
+            Some("source=plaintext_path"),
+        );
+    }
 
     // Finalize the recovery transition journal (replacement placed + key
     // committed). Placement and key commitment above are durable and
@@ -834,16 +887,19 @@ pub async fn database_encryption_status() -> AppResult<serde_json::Value> {
         return Ok(serde_json::json!({ "state": "no-database" }));
     }
 
-    // Header read + keychain round trip are blocking — off the async worker.
-    let (plaintext, key_present) = tokio::task::spawn_blocking({
+    // Header read + keychain round trip + retained plaintext scan are blocking.
+    let (plaintext, key_present, retained_plaintext_count) = tokio::task::spawn_blocking({
         let db_path = db_path.clone();
-        move || -> AppResult<(bool, bool)> {
+        let data_dir = data_dir.clone();
+        move || -> AppResult<(bool, bool, usize)> {
             let plaintext = medical_db::encryption::is_plaintext_db(&db_path)
                 .map_err(|e| AppError::Other(format!("inspect: {e}")))?;
             let key_present = medical_security::keychain::get_db_key()
                 .map(|opt| opt.is_some())
                 .unwrap_or(false);
-            Ok((plaintext, key_present))
+            let retained =
+                medical_db::encryption::find_retained_plaintext_recovery_copies(&data_dir);
+            Ok((plaintext, key_present, retained.len()))
         }
     })
     .await
@@ -852,6 +908,83 @@ pub async fn database_encryption_status() -> AppResult<serde_json::Value> {
     Ok(serde_json::json!({
         "state": if plaintext { "plaintext" } else { "encrypted" },
         "key_present": key_present,
+        "retained_plaintext_recovery_count": retained_plaintext_count,
+        "has_retained_plaintext_recovery": retained_plaintext_count > 0,
+    }))
+}
+
+/// Explicitly retire (shred + unlink) retained plaintext recovery families left
+/// under `.ferriscribe-transitions/` after a verified plaintext→encrypted
+/// migration (#10). Refuses unless the live encrypted database is verified
+/// readable with the durably persisted keychain key.
+#[tauri::command]
+pub async fn retire_plaintext_recovery_copies(
+    state: tauri::State<'_, AppState>,
+) -> AppResult<serde_json::Value> {
+    let data_dir = crate::state::canonical_data_dir();
+    let db_path = data_dir.join("medical.db");
+
+    // Verify durable keychain readback AND live encrypted DB readability first.
+    let key_opt = tokio::task::spawn_blocking(medical_security::keychain::get_db_key)
+        .await
+        .map_err(|e| AppError::Other(format!("keychain task join: {e}")))?
+        .map_err(|e| AppError::Other(format!("keychain readback failed: {e}")))?;
+    let Some(key) = key_opt else {
+        return Err(AppError::Other(
+            "refusing to retire plaintext recovery copies: database key not present in OS keychain"
+                .into(),
+        ));
+    };
+    let live_ok = tokio::task::spawn_blocking({
+        let db_path = db_path.clone();
+        move || -> bool {
+            if medical_db::encryption::is_plaintext_db(&db_path).unwrap_or(true) {
+                return false;
+            }
+            let Ok(conn) = rusqlite::Connection::open(&db_path) else {
+                return false;
+            };
+            if medical_db::encryption::apply_pragma_key(&conn, &key).is_err() {
+                return false;
+            }
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .is_ok()
+        }
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("verify live DB task join: {e}")))?;
+    if !live_ok {
+        return Err(AppError::Other(
+            "refusing to retire plaintext recovery copies: live encrypted database failed verification"
+                .into(),
+        ));
+    }
+
+    let retired = medical_db::encryption::retire_plaintext_recovery_copies(
+        &data_dir,
+        &state._data_dir_ownership,
+    )
+    .map_err(|e| {
+        AppError::Other(format!(
+            "plaintext retirement failed: {}",
+            e.phi_safe_category()
+        ))
+    })?;
+
+    if let Ok(conn) = state.db.conn() {
+        let _ = medical_db::audit::AuditRepo::append(
+            &conn,
+            medical_db::audit::actions::PLAINTEXT_RETIREMENT,
+            "user",
+            "database/plaintext_recovery",
+            Some(&format!("retired_count={retired}")),
+        );
+    }
+
+    Ok(serde_json::json!({
+        "retired_count": retired,
     }))
 }
 
@@ -1424,7 +1557,7 @@ where
                 let path = path.clone();
                 let snap_id = snapshot_id.to_string();
                 let out_dir = staging.path().to_path_buf();
-                let key = *session.wrapping_key;
+                let key = Zeroizing::new(*session.wrapping_key);
                 tokio::task::spawn_blocking(move || {
                     medical_backup::store::assemble_from_folder(
                         &path,
@@ -1432,7 +1565,12 @@ where
                         &out_dir,
                         &key,
                     )
-                    .map_err(|e| AppError::Other(format!("Could not prepare backup snapshot: {e}")))
+                    .map_err(|e| {
+                        AppError::Other(format!(
+                            "Could not prepare backup snapshot ({})",
+                            e.phi_safe_category()
+                        ))
+                    })
                 })
                 .await
                 .map_err(|e| AppError::Other(format!("assemble task: {e}")))?
@@ -1485,7 +1623,7 @@ where
 
     let dest_owned = data_dir.to_path_buf();
     let expected_live = data_dir.to_path_buf();
-    let wrapping = *session.wrapping_key;
+    let wrapping = Zeroizing::new(*session.wrapping_key);
     let restore_res = restore_flow::restore_with_transition_with_admission(
         &snapshot_dir,
         &wrapping,
@@ -1542,8 +1680,15 @@ where
                 return Err(AppError::InvalidInput(msg));
             }
             // Any other error: keep session within TTL for retry (user can cancel to zeroize).
+            // Sanitize database/IO details before crossing IPC to recovery UI (#42).
+            let safe_msg = match &e {
+                medical_backup::BackupError::Verification(v) => v.clone(),
+                medical_backup::BackupError::Setup(s) => s.clone(),
+                medical_backup::BackupError::Format(f) => f.clone(),
+                other => format!("Backup restore failed ({}).", other.phi_safe_category()),
+            };
             sessions.put_back_if_valid(session);
-            Err(AppError::Other(msg))
+            Err(AppError::Other(safe_msg))
         }
     }
 }

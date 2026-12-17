@@ -217,7 +217,12 @@ impl VocabularyRepo {
 
         Ok(VocabularyEntry {
             id: Uuid::parse_str(&id_str).map_err(|e| {
-                tracing::error!(id_str = %id_str, error = %e, "corrupt vocabulary id in DB");
+                tracing::error!(
+                    table = "vocabulary_entries",
+                    id_len = id_str.len(),
+                    category = "invalid_uuid",
+                    "corrupt vocabulary id in DB"
+                );
                 rusqlite::Error::FromSqlConversionFailure(
                     0,
                     rusqlite::types::Type::Text,

@@ -204,6 +204,17 @@ fn purge_row_under_predicate(
             rusqlite::params![id_str, purged_at],
         )?;
     }
+    crate::audit::AuditRepo::append(
+        tx,
+        crate::audit::actions::RECORDING_PURGE,
+        "system",
+        &format!("recording/{id_str}"),
+        Some(if write_ledger {
+            "ledger=true"
+        } else {
+            "ledger=false"
+        }),
+    )?;
     Ok(true)
 }
 
@@ -552,6 +563,13 @@ impl RecordingsRepo {
                 ],
             )?;
             ContentIdentityRepo::initialize_recording_in_tx(conn, &recording.id)?;
+            crate::audit::AuditRepo::append(
+                conn,
+                crate::audit::actions::RECORDING_CREATE,
+                "user",
+                &format!("recording/{}", recording.id),
+                None,
+            )?;
             Ok(())
         })();
         match outcome {
@@ -1314,6 +1332,13 @@ impl RecordingsRepo {
         crate::vectors::VectorsRepo::delete_by_document(&tx, &id_str)?;
         prune_graph_provenance_in_tx(&tx, &id_str)?;
         crate::audio_artifacts::AudioArtifactsRepo::purge_state(&tx, id)?;
+        crate::audit::AuditRepo::append(
+            &tx,
+            crate::audit::actions::RECORDING_PURGE,
+            "system",
+            &format!("recording/{id_str}"),
+            Some("mode=test_delete"),
+        )?;
         optimize_fts_after_purge(&tx)?;
         tx.commit()?;
         checkpoint_wal_truncate_best_effort(conn);
@@ -1360,6 +1385,13 @@ impl RecordingsRepo {
              SELECT 'delete', rowid, id, filename, transcript, soap_note, referral, letter, patient_name
              FROM recordings WHERE id = ?1",
             [id.to_string()],
+        )?;
+        crate::audit::AuditRepo::append(
+            &tx,
+            crate::audit::actions::RECORDING_SOFT_DELETE,
+            "user",
+            &format!("recording/{id}"),
+            None,
         )?;
         tx.commit()?;
         Ok(())
@@ -1413,6 +1445,15 @@ impl RecordingsRepo {
                 fts_delete.execute([&id_str])?;
                 trashed.push(id);
             }
+        }
+        if !trashed.is_empty() {
+            crate::audit::AuditRepo::append(
+                &tx,
+                crate::audit::actions::RECORDING_SOFT_DELETE_BULK,
+                "user",
+                "recordings/all",
+                Some(&format!("count={}", trashed.len())),
+            )?;
         }
         tx.commit()?;
         Ok(trashed)
@@ -1490,6 +1531,15 @@ impl RecordingsRepo {
                 fts_delete.execute([&id_str])?;
                 trashed.push(id);
             }
+        }
+        if !trashed.is_empty() {
+            crate::audit::AuditRepo::append(
+                &tx,
+                crate::audit::actions::RECORDING_SOFT_DELETE_BULK,
+                "user",
+                "recordings/date_range",
+                Some(&format!("count={}", trashed.len())),
+            )?;
         }
         tx.commit()?;
         Ok(trashed)
@@ -1653,6 +1703,13 @@ impl RecordingsRepo {
                 "recording {id} (not deleted or not found)"
             )));
         }
+        crate::audit::AuditRepo::append(
+            tx,
+            crate::audit::actions::RECORDING_RESTORE,
+            "user",
+            &format!("recording/{id}"),
+            None,
+        )?;
         Ok(())
     }
 
@@ -1861,6 +1918,62 @@ impl RecordingsRepo {
         Ok((rows, (total.max(0) as u32).saturating_sub(dropped)))
     }
 
+    /// Transactional retention soft-delete for a single candidate: rechecks
+    /// active state (`deleted_at IS NULL`), creation cutoff, and
+    /// `retention_exempt` inside the same `IMMEDIATE` transaction as the
+    /// tombstone UPDATE, FTS `'delete'`, and audit record so a concurrent
+    /// `restore()` or metadata exemption update cannot race with retention.
+    fn retention_soft_delete_one(conn: &Connection, id: &Uuid, cutoff: &str) -> DbResult<bool> {
+        use rusqlite::OptionalExtension;
+        let id_str = id.to_string();
+        let now = chrono::Utc::now().to_rfc3339();
+        let tx = crate::unchecked_transaction_immediate(conn)?;
+        let current_meta: Option<Option<String>> = tx
+            .query_row(
+                "SELECT metadata FROM recordings
+                  WHERE id = ?1
+                    AND deleted_at IS NULL
+                    AND datetime(created_at) < datetime(?2)",
+                rusqlite::params![&id_str, cutoff],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(metadata) = current_meta else {
+            return Ok(false);
+        };
+        let exempt = metadata
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|m| m.get("retention_exempt").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        if exempt {
+            return Ok(false);
+        }
+        let rows = tx.execute(
+            "UPDATE recordings SET deleted_at = ?1, updated_at = ?1
+              WHERE id = ?2 AND deleted_at IS NULL",
+            rusqlite::params![now, &id_str],
+        )?;
+        if rows == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO recordings_fts(recordings_fts, rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
+             SELECT 'delete', rowid, id, filename, transcript, soap_note, referral, letter, patient_name
+             FROM recordings WHERE id = ?1",
+            [&id_str],
+        )?;
+        crate::audit::AuditRepo::append(
+            &tx,
+            crate::audit::actions::RECORDING_RETENTION_SOFT_DELETE,
+            "system",
+            &format!("recording/{id_str}"),
+            None,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Retention sweep: soft-delete every visible recording older than the
     /// cutoff whose metadata does not carry `retention_exempt`. Returns the
     /// ids trashed (for count-only logging — never content). Idempotent:
@@ -1897,16 +2010,8 @@ impl RecordingsRepo {
             if exempt {
                 continue;
             }
-            // A candidate tombstoned between the listing above and this call
-            // (user delete, another sweep) surfaces as NotFound — skip it and
-            // keep sweeping the remaining candidates, mirroring
-            // `purge_tombstone_batch`'s skip-non-confirmed discipline. `?`
-            // here previously aborted the WHOLE sweep at the first race,
-            // leaving every later candidate untrashed until the next tick.
-            match Self::soft_delete(conn, &id) {
-                Ok(()) => trashed.push(id),
-                Err(DbError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+            if Self::retention_soft_delete_one(conn, &id, &cutoff)? {
+                trashed.push(id);
             }
         }
         Ok(trashed)

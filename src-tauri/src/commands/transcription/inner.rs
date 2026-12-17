@@ -29,7 +29,7 @@ use crate::state::AppState;
 
 use super::helpers::{
     filter_cross_segment_repetitions, filter_segment_repetitions, is_cohere_transcript,
-    is_repeated_phrase_hallucination, load_wav_to_audio_data, mark_recording_failed,
+    is_repeated_phrase_hallucination, load_wav_to_audio_data_checked, mark_recording_failed,
     mark_recording_failed_db_only,
 };
 
@@ -247,24 +247,44 @@ pub async fn transcribe_recording_inner(
         }
     };
 
+    // Query persisted audio artifact lifecycle/digest so FINALIZED recordings
+    // verify their ciphertext SHA-256 and refuse plaintext downgrade (#23 / R2-4).
+    let (require_encrypted, expected_ciphertext_sha256) = {
+        let conn = state.db.conn()?;
+        let artifact =
+            medical_db::audio_artifacts::AudioArtifactsRepo::state(&conn, &recording.id)?;
+        let is_finalized = artifact
+            .as_ref()
+            .is_some_and(|s| s.lifecycle == medical_db::audio_artifacts::AudioLifecycle::Finalized);
+        let sha = artifact.and_then(|s| s.ciphertext_sha256);
+        (is_finalized, sha)
+    };
+
     // Load and decode the WAV file on a blocking thread (CPU-intensive for large files).
     let wav_path_clone = wav_path.clone();
-    let audio =
-        match tokio::task::spawn_blocking(move || load_wav_to_audio_data(&wav_path_clone)).await {
-            Ok(Ok(audio)) => audio,
-            Ok(Err(e)) => {
-                let err_msg = unwrap_app_error_message(e);
-                return Err(AppError::processing(
-                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
-                ));
-            }
-            Err(e) => {
-                let err_msg = format!("Task join error: {e}");
-                return Err(AppError::Other(
-                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
-                ));
-            }
-        };
+    let audio = match tokio::task::spawn_blocking(move || {
+        load_wav_to_audio_data_checked(
+            &wav_path_clone,
+            require_encrypted,
+            expected_ciphertext_sha256.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(audio)) => audio,
+        Ok(Err(e)) => {
+            let err_msg = unwrap_app_error_message(e);
+            return Err(AppError::processing(
+                mark_recording_failed(&app, &state.db, recording, err_msg).await,
+            ));
+        }
+        Err(e) => {
+            let err_msg = format!("Task join error: {e}");
+            return Err(AppError::Other(
+                mark_recording_failed(&app, &state.db, recording, err_msg).await,
+            ));
+        }
+    };
 
     // Compute audio signal stats to detect silent/corrupt recordings.
     let (peak, rms) = if audio.samples.is_empty() {

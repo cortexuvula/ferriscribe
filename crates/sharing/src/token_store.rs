@@ -3,10 +3,12 @@
 //! Stored as a SQLCipher-encrypted SQLite file. Tokens are hashed before
 //! persistence; the raw token is returned exactly once at issue time.
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
+use medical_security::Zeroizing;
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -76,6 +78,11 @@ pub struct ClientRow {
 /// multi-threaded Axum state.
 pub struct TokenStore {
     conn: Mutex<Connection>,
+    /// In-memory mirror of active (non-revoked) SHA-256 token hashes, kept in
+    /// sync on `open`, `issue`, and `revoke`. Allows pre-validation admission
+    /// guards to reject brute-force floods with 429 before acquiring the
+    /// SQLite mutex while preserving instant access for valid tokens.
+    active_hashes: RwLock<HashSet<[u8; 32]>>,
 }
 
 impl std::fmt::Debug for TokenStore {
@@ -95,8 +102,10 @@ impl TokenStore {
     /// query will fail instead.
     pub fn open<P: AsRef<Path>>(path: P, key: &[u8; 32]) -> Result<Self> {
         let conn = Connection::open(path.as_ref())?;
-        let key_hex = hex::encode(key);
-        conn.pragma_update(None, "key", format!("x'{key_hex}'"))?;
+        let key_hex = Zeroizing::new(hex::encode(key));
+        let pragma_val = Zeroizing::new(format!("x'{}'", *key_hex));
+        conn.pragma_update(None, "key", pragma_val.as_str())?;
+        let _ = conn.execute_batch("PRAGMA cipher_memory_security = ON;");
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS clients (
@@ -110,9 +119,35 @@ impl TokenStore {
             CREATE UNIQUE INDEX IF NOT EXISTS idx_clients_token_hash ON clients(token_hash);
             "#,
         )?;
+        let mut active = HashSet::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT token_hash FROM clients WHERE revoked_at IS NULL")?;
+            let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+            for blob in rows.flatten() {
+                if blob.len() == 32 {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&blob);
+                    active.insert(h);
+                }
+            }
+        }
         Ok(Self {
             conn: Mutex::new(conn),
+            active_hashes: RwLock::new(active),
         })
+    }
+
+    /// Lock-free (RwLock read) check whether `token`'s SHA-256 hash is in the
+    /// active non-revoked set. Never touches the SQLite mutex.
+    pub fn has_active_token_hash(&self, token: &str) -> bool {
+        let digest = Sha256::digest(token.as_bytes());
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&digest[..]);
+        self.active_hashes
+            .read()
+            .map(|set| set.contains(&h))
+            .unwrap_or(false)
     }
 
     /// Issue a new bearer token for a client with the given label.
@@ -125,10 +160,13 @@ impl TokenStore {
     ///
     /// Returns [`TokenStoreError::Entropy`] if the system RNG fails.
     pub fn issue(&self, label: &str) -> Result<IssuedToken> {
-        let mut raw = [0u8; 32];
-        rand::rng().fill_bytes(&mut raw);
-        let token = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw);
-        let hash = Sha256::digest(token.as_bytes()).to_vec();
+        let mut raw = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(&mut *raw);
+        let token = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, *raw);
+        let digest = Sha256::digest(token.as_bytes());
+        let hash = digest.to_vec();
+        let mut hash_arr = [0u8; 32];
+        hash_arr.copy_from_slice(&digest[..]);
         let now = Utc::now().to_rfc3339();
         let conn = self
             .conn
@@ -139,6 +177,9 @@ impl TokenStore {
             params![label, hash, now],
         )?;
         let id = conn.last_insert_rowid();
+        if let Ok(mut set) = self.active_hashes.write() {
+            set.insert(hash_arr);
+        }
         Ok(IssuedToken { id, token })
     }
 
@@ -209,10 +250,26 @@ impl TokenStore {
             .conn
             .lock()
             .map_err(|_| TokenStoreError::LockPoisoned)?;
+        let old_hash: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT token_hash FROM clients WHERE id = ?",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
         conn.execute(
             "UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
             params![now, id],
         )?;
+        if let Some(blob) = old_hash
+            && blob.len() == 32
+        {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&blob);
+            if let Ok(mut set) = self.active_hashes.write() {
+                set.remove(&h);
+            }
+        }
         Ok(())
     }
 

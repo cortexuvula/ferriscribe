@@ -211,9 +211,18 @@ fn verify_and_ensure_evidence(conn: &medical_db::Connection, id: &Uuid, path: &P
 /// belong to an in-progress capture on a very fast app restart. They'll be
 /// picked up on the NEXT boot. PHI-safe: logs carry counts only.
 pub fn translation_wav_sweep(translation_dir: &Path) {
+    // Reject a symlinked translation directory before scanning (#4).
+    match std::fs::symlink_metadata(translation_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            tracing::warn!("translation wav sweep: refusing symlinked or non-directory root");
+            return;
+        }
+        Ok(_) => {}
+        Err(_) => return, // dir doesn't exist yet — nothing ever captured
+    }
     let dir = match std::fs::read_dir(translation_dir) {
         Ok(d) => d,
-        Err(_) => return, // dir doesn't exist yet — nothing ever captured
+        Err(_) => return,
     };
 
     let now = std::time::SystemTime::now();
@@ -232,7 +241,15 @@ pub fn translation_wav_sweep(translation_dir: &Path) {
         {
             continue;
         }
-        let mtime = entry.metadata().and_then(|m| m.modified()).ok();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            tracing::warn!("translation wav sweep: skipping symlink or non-regular entry");
+            continue;
+        }
+        let mtime = meta.modified().ok();
         if let Some(t) = mtime
             && now.duration_since(t).unwrap_or(Duration::ZERO) < Duration::from_secs(600)
         {

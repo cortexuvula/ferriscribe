@@ -1672,9 +1672,9 @@ mod tests {
         assert!(report.files_restored >= 3, "db + wrapped key + audio");
         // The recovered DB key opens the restored DB…
         let recovered = snapshot::recover_db_key(&backups.join(&snap_id), &wrapping).unwrap();
-        assert_eq!(recovered, db_key);
+        assert_eq!(*recovered, db_key);
         let restored_db = restore_root.path().join("medical.db");
-        let database = medical_db::Database::open(&restored_db, Some(recovered)).unwrap();
+        let database = medical_db::Database::open(&restored_db, Some(*recovered)).unwrap();
         // …every row's REMAPPED restored audio decrypts to the KNOWN
         // plaintext (captured bytes, fresh-tree paths).
         let mut expected: Vec<String> = ["one.enc", "two.enc"]
@@ -1822,7 +1822,7 @@ mod tests {
                 .expect("prior point assembles + verifies");
         let recovered = snapshot::recover_db_key(&assembled, &wrapping)
             .expect("prior point recovers the DB key");
-        assert_eq!(recovered, db_key);
+        assert_eq!(*recovered, db_key);
 
         // Retry with the right key succeeds (same process).
         let retry = run_backup_job(&cfg(wrapping), db_key, wrapping, &lease);
@@ -3250,7 +3250,7 @@ mod tests {
                 })
                 .expect("pull the authenticated current copy");
             let recovered = snapshot::recover_db_key(&pulled, &wrapping).unwrap();
-            assert_eq!(recovered, db_key, "known DB restored from the target");
+            assert_eq!(*recovered, db_key, "known DB restored from the target");
             let restore_root = tempfile::tempdir().unwrap();
             let _restore_lease = medical_db::ownership::try_acquire_exclusive(
                 restore_root.path(),
@@ -3270,7 +3270,7 @@ mod tests {
             // BOTH known plaintexts decrypt from the restored tree.
             let database = medical_db::Database::open(
                 &restore_root.path().join("medical.db"),
-                Some(recovered),
+                Some(*recovered),
             )
             .unwrap();
             let conn = database.conn().unwrap();

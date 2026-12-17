@@ -16,6 +16,20 @@ pub struct AuditEntry {
     pub details: Option<String>,
 }
 
+/// Stable PHI-free action categories for the append-only audit log.
+pub mod actions {
+    pub const RECORDING_CREATE: &str = "recording.create";
+    pub const RECORDING_SOFT_DELETE: &str = "recording.soft_delete";
+    pub const RECORDING_SOFT_DELETE_BULK: &str = "recording.soft_delete_bulk";
+    pub const RECORDING_RETENTION_SOFT_DELETE: &str = "recording.retention_soft_delete";
+    pub const RECORDING_RESTORE: &str = "recording.restore";
+    pub const RECORDING_PURGE: &str = "recording.purge";
+    pub const SETTINGS_UPDATE: &str = "settings.update";
+    pub const EXPORT_RUN: &str = "export.run";
+    pub const RECOVERY_RUN: &str = "recovery.run";
+    pub const PLAINTEXT_RETIREMENT: &str = "encryption.plaintext_retire";
+}
+
 /// Repository for the append-only `audit_log` table.
 ///
 /// The audit log records immutable entries for tracking data mutations.

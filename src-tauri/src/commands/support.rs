@@ -65,8 +65,23 @@ pub fn export_support_bundle_inner(log_dir: &Path) -> AppResult<String> {
         bundle.push('\n');
     }
 
-    // 3. PHI-redact the entire bundle.
-    Ok(AuditLogger::redact_for_log(&bundle))
+    // 3. Scrub historical log lines for sensitive key=value fields and local
+    //    home paths in addition to structured PHI regex redaction (#11).
+    let mut scrubbed = String::with_capacity(bundle.len());
+    for line in bundle.lines() {
+        let lower = line.to_ascii_lowercase();
+        let has_sensitive_kv = lower.contains("filename=")
+            || lower.contains("patient_name=")
+            || lower.contains("transcript=")
+            || lower.contains("soap_note=");
+        if has_sensitive_kv {
+            scrubbed.push_str("[REDACTED_SENSITIVE_LOG_LINE]\n");
+        } else {
+            scrubbed.push_str(&AuditLogger::redact_for_log(line));
+            scrubbed.push('\n');
+        }
+    }
+    Ok(scrubbed)
 }
 
 /// Export all app logs as a PHI-redacted plain-text file.

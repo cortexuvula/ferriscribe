@@ -217,8 +217,14 @@ pub struct Journal {
     pub generation: u64,
     pub created_at: String,
     pub updated_at: String,
-    /// Destination members bound at admission (identity authority).
+    /// Current owned destination-generation members (updated by sanctioned
+    /// `rebind_destination_member` calls such as WAL checkpointing).
     pub destination_members: Vec<MemberRecord>,
+    /// Immutable snapshot of the pre-sanctioned original family members copied
+    /// into `original/`. Never overwritten by `rebind_destination_member`;
+    /// resume and rollback validate/restore `original/` against this record.
+    #[serde(default)]
+    pub preserved_members: Vec<MemberRecord>,
     /// Replacement members staged under `replacement/`.
     pub replacement_members: Vec<MemberRecord>,
     /// PROTECTED ACCOUNT REFERENCES ONLY (never key bytes).
@@ -240,6 +246,15 @@ pub enum KeyCommitPolicy {
 /// (backup crate / app wrap `medical_security::keychain`; tests inject
 /// counting or fault providers). The coordinator never touches a disk/argv
 /// key store itself.
+/// Callback to verify a rolled-back database family before marking `rolled-back`.
+pub type RestoreVerifyFn<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
+
+type KeyRollbackContext<'a> = (
+    &'a dyn TransitionSecretStore,
+    &'a str,
+    Option<RestoreVerifyFn<'a>>,
+);
+
 pub trait TransitionSecretStore {
     fn secret_get(&self, account: &str) -> Result<Option<[u8; 32]>, String>;
     fn secret_set(&self, account: &str, key: [u8; 32]) -> Result<(), String>;
@@ -529,10 +544,42 @@ fn sha256_file(path: &Path) -> Result<String, TransitionError> {
 }
 
 /// Copy `src` → `dst` while hashing, in one streaming pass. `dst` must not
-/// exist (create-new semantics).
+/// exist (create-new semantics) and is created with owner-only (`0600`)
+/// permissions on Unix without following symlinks.
 fn copy_and_hash(src: &Path, dst: &Path) -> Result<(u64, String), TransitionError> {
+    #[cfg(unix)]
+    let mut in_f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(src)
+            .map_err(|e| TransitionError::Io(src.to_path_buf(), e))?
+    };
+    #[cfg(not(unix))]
     let mut in_f =
         std::fs::File::open(src).map_err(|e| TransitionError::Io(src.to_path_buf(), e))?;
+
+    #[cfg(unix)]
+    let mut out_f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dst)
+            .map_err(|e| TransitionError::Io(dst.to_path_buf(), e))?;
+        // Enforce 0600 on the descriptor regardless of process umask.
+        // SAFETY: `f` owns a valid open fd.
+        if unsafe { libc::fchmod(f.as_raw_fd(), 0o600) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(TransitionError::Io(dst.to_path_buf(), err));
+        }
+        f
+    };
+    #[cfg(not(unix))]
     let mut out_f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -559,6 +606,13 @@ fn copy_and_hash(src: &Path, dst: &Path) -> Result<(u64, String), TransitionErro
         .sync_all()
         .map_err(|e| TransitionError::Io(dst.to_path_buf(), e))?;
     Ok((len, hex::encode(hasher.finalize())))
+}
+
+/// Copy a preserved file back to `dst` with owner-only (`0600`) permissions on
+/// Unix (never broadening permissions via `std::fs::copy` + umask).
+fn copy_private_file(src: &Path, dst: &Path) -> Result<(), TransitionError> {
+    let (_len, _sha) = copy_and_hash(src, dst)?;
+    Ok(())
 }
 
 /// fsync a directory (Unix: `File::sync_all`; Windows: `FlushFileBuffers` on a
@@ -775,14 +829,58 @@ impl FamilyTransition {
             .map_err(|e| TransitionError::Io(data_dir.to_path_buf(), e))?;
         let op_id = Uuid::new_v4().simple().to_string();
         let root = canonical.join(TRANSITIONS_DIR_NAME);
+        // Reject pre-existing symlink at `.ferriscribe-transitions` so an
+        // attacker cannot redirect journals/preserved plaintext outside the
+        // leased canonical data directory.
+        match std::fs::symlink_metadata(&root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(TransitionError::SymlinkMember(root));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(TransitionError::Io(
+                    root,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "transitions root is not a directory",
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut b = std::fs::DirBuilder::new();
+                    b.recursive(false).mode(0o700);
+                    b.create(&root)
+                        .map_err(|e| TransitionError::Io(root.clone(), e))?;
+                }
+                #[cfg(not(unix))]
+                std::fs::create_dir(&root).map_err(|e| TransitionError::Io(root.clone(), e))?;
+                // Persist creation of `.ferriscribe-transitions` in the canonical data dir.
+                fsync_dir(&canonical)?;
+            }
+            Err(e) => return Err(TransitionError::Io(root, e)),
+        }
+        restrict_dir(&root)?;
+
         let op_dir = root.join(&op_id);
-        if op_dir.exists() {
+        if std::fs::symlink_metadata(&op_dir).is_ok() {
             return Err(TransitionError::OperationExists(op_dir));
         }
-        std::fs::create_dir_all(&root).map_err(|e| TransitionError::Io(root.clone(), e))?;
-        restrict_dir(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(false).mode(0o700);
+            b.create(&op_dir)
+                .map_err(|e| TransitionError::Io(op_dir.clone(), e))?;
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir(&op_dir).map_err(|e| TransitionError::Io(op_dir.clone(), e))?;
         restrict_dir(&op_dir)?;
+        // Persist the new UUID operation directory inside the transitions root.
+        fsync_dir(&root)?;
         let now = chrono::Utc::now().to_rfc3339();
         let journal = Journal {
             schema_version: 1,
@@ -794,6 +892,7 @@ impl FamilyTransition {
             created_at: now.clone(),
             updated_at: now,
             destination_members: Vec::new(),
+            preserved_members: Vec::new(),
             replacement_members: Vec::new(),
             key_accounts: Vec::new(),
             note: String::new(),
@@ -814,7 +913,18 @@ impl FamilyTransition {
     pub fn resume(data_dir: &Path, operation_id: &str) -> Result<Self, TransitionError> {
         let canonical = std::fs::canonicalize(data_dir)
             .map_err(|e| TransitionError::Io(data_dir.to_path_buf(), e))?;
-        let op_dir = canonical.join(TRANSITIONS_DIR_NAME).join(operation_id);
+        let root = canonical.join(TRANSITIONS_DIR_NAME);
+        if let Ok(meta) = std::fs::symlink_metadata(&root)
+            && meta.file_type().is_symlink()
+        {
+            return Err(TransitionError::SymlinkMember(root));
+        }
+        let op_dir = root.join(operation_id);
+        if let Ok(meta) = std::fs::symlink_metadata(&op_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(TransitionError::SymlinkMember(op_dir));
+        }
         let journal_path = op_dir.join(JOURNAL_FILE_NAME);
         let bytes = std::fs::read(&journal_path)
             .map_err(|e| TransitionError::Io(journal_path.clone(), e))?;
@@ -961,7 +1071,13 @@ impl FamilyTransition {
         let original_dir = self.original_dir();
         std::fs::create_dir_all(&original_dir)
             .map_err(|e| TransitionError::Io(original_dir.clone(), e))?;
-        for member in self.journal.destination_members.clone() {
+        restrict_dir(&original_dir)?;
+        // Snapshot the immutable pre-sanctioned original records BEFORE any
+        // sanctioned `rebind_destination_member` mutates `destination_members`.
+        if self.journal.preserved_members.is_empty() {
+            self.journal.preserved_members = self.journal.destination_members.clone();
+        }
+        for member in self.journal.preserved_members.clone() {
             if member.sha256.is_empty() {
                 continue; // absent at bind — nothing to preserve
             }
@@ -994,6 +1110,7 @@ impl FamilyTransition {
             }
         }
         fsync_dir(&original_dir)?;
+        fsync_dir(&self.op_dir)?;
         self.set_stage(Stage::OriginalPreserved)?;
         faults::trigger(FaultPoint::AfterPreserve, "after-preserve")?;
         Ok(())
@@ -1466,11 +1583,51 @@ impl FamilyTransition {
     /// the preserved original is copied back byte-verified, directories are
     /// synced, and the journal records `rolled-back` with the ORIGINAL cause
     /// retained.
+    /// Returns the immutable preserved-original records (`preserved_members`
+    /// when present, falling back to `destination_members` for pre-existing
+    /// journals written before the split).
+    fn preserved_records(&self) -> &[MemberRecord] {
+        if self.journal.preserved_members.is_empty() {
+            &self.journal.destination_members
+        } else {
+            &self.journal.preserved_members
+        }
+    }
+
+    /// Key-aware conditional rollback: restores BOTH the verified original
+    /// files AND the primary key state (restoring the preserved `:old` key,
+    /// or deleting `:new` if primary was verified absent before this transition),
+    /// then runs `verify_restored` if provided before marking `rolled-back`.
+    pub fn rollback_with_secrets(
+        &mut self,
+        original_cause: Option<&str>,
+        secrets: &dyn TransitionSecretStore,
+        primary_account: &str,
+        verify_restored: Option<RestoreVerifyFn<'_>>,
+    ) -> Result<RollbackOutcome, TransitionError> {
+        match self.rollback_inner(
+            original_cause,
+            Some((secrets, primary_account, verify_restored)),
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(rollback_error) => {
+                let note = match original_cause {
+                    Some(cause) => {
+                        format!("rollback failed after initial failure: {cause}: {rollback_error}")
+                    }
+                    None => format!("rollback failed: {rollback_error}"),
+                };
+                self.mark_needs_reconciliation(&note);
+                Err(rollback_error)
+            }
+        }
+    }
+
     pub fn rollback(
         &mut self,
         original_cause: Option<&str>,
     ) -> Result<RollbackOutcome, TransitionError> {
-        match self.rollback_inner(original_cause) {
+        match self.rollback_inner(original_cause, None) {
             Ok(outcome) => Ok(outcome),
             Err(rollback_error) => {
                 // D7/Q9: an initial failure must never mask a rollback
@@ -1492,6 +1649,7 @@ impl FamilyTransition {
     fn rollback_inner(
         &mut self,
         original_cause: Option<&str>,
+        key_rollback: Option<KeyRollbackContext<'_>>,
     ) -> Result<RollbackOutcome, TransitionError> {
         let stage = self.stage();
         if !matches!(
@@ -1506,7 +1664,21 @@ impl FamilyTransition {
                 required: "original-parked or later",
             });
         }
+        // If keys were committed (or key commit started and landed in
+        // NeedsReconciliation), file-only rollback would leave the primary key
+        // pointing at the replacement family while restoring the old DB files.
+        let key_commit_touched =
+            stage == Stage::KeyCommitted || !self.journal.key_accounts.is_empty();
+        if key_commit_touched && key_rollback.is_none() {
+            return Err(TransitionError::NeedsReconciliation(
+                "primary key was committed or mutated; rollback requires a TransitionSecretStore \
+                 to restore key state coherently with the files"
+                    .into(),
+            ));
+        }
         faults::trigger(FaultPoint::BeforeRollbackMove, "before-rollback-move")?;
+
+        let preserved_list = self.preserved_records().to_vec();
 
         // 1. The current destination must be EXACTLY our placed generation:
         //    identity AND digest (same bytes on a new inode — an intervening
@@ -1531,12 +1703,10 @@ impl FamilyTransition {
                 // Resume mid-restore: this operation may already have
                 // restored the ORIGINAL over this name (fault/crash between
                 // a restore copy and rollback completion). The restored
-                // original is identifiable — its bytes match the
-                // destination-member record exactly; a foreign writer's
+                // original is identifiable — its bytes match the immutable
+                // preserved-original record exactly; a foreign writer's
                 // bytes match NEITHER record and still refuse.
-                let restored_by_us = self
-                    .journal
-                    .destination_members
+                let restored_by_us = preserved_list
                     .iter()
                     .find(|d| d.relative_path == member.relative_path)
                     .map(|d| !d.sha256.is_empty() && sha == d.sha256)
@@ -1571,15 +1741,11 @@ impl FamilyTransition {
             return Err(e);
         }
 
-        // 2. Verify EVERY preserved original BEFORE any destructive move.
-        //    The prior order (retain the placed family, then verify the
-        //    preserved original) vacated the live destination before the
-        //    input was validated: on divergence the error path returned
-        //    with `medical.db` already renamed away. Q9: a rollback
-        //    refusal must leave the placed family untouched at the
-        //    destination — verify-then-move, never move-then-verify.
+        // 2. Verify EVERY preserved original BEFORE any destructive move,
+        //    using the immutable `preserved_members` record (never a digest
+        //    overwritten by `rebind_destination_member`).
         let original_dir = self.original_dir();
-        for member in self.journal.destination_members.clone() {
+        for member in &preserved_list {
             if member.sha256.is_empty() {
                 continue;
             }
@@ -1598,6 +1764,7 @@ impl FamilyTransition {
         let retained_dir = self.op_dir.join("rolled-back");
         std::fs::create_dir_all(&retained_dir)
             .map_err(|e| TransitionError::Io(retained_dir.clone(), e))?;
+        restrict_dir(&retained_dir)?;
         let mut retained = Vec::new();
         for (ordinal, member) in self
             .journal
@@ -1611,12 +1778,6 @@ impl FamilyTransition {
             if !src.exists() {
                 continue;
             }
-            // Mid-restore re-entry guard: a member this operation already
-            // restored to its ORIGINAL bytes must not be re-retained —
-            // retaining it would overwrite the retained placed copy and
-            // move the restored original away. (Any file that is neither
-            // our placed replacement nor our restored original was already
-            // refused by step 1.)
             let src_sha = sha256_file(&src)?;
             if src_sha != member.sha256 {
                 continue; // step 1 verified this is our restored original
@@ -1641,14 +1802,9 @@ impl FamilyTransition {
             retained.push(member.relative_path.clone());
         }
 
-        // 4. Restore the verified originals byte-for-byte.
-        for (ordinal, member) in self
-            .journal
-            .destination_members
-            .clone()
-            .into_iter()
-            .enumerate()
-        {
+        // 4. Restore the verified originals byte-for-byte with restrictive
+        //    owner-only permissions (0600 on Unix — never broadening via umask).
+        for (ordinal, member) in preserved_list.into_iter().enumerate() {
             if member.sha256.is_empty() {
                 continue;
             }
@@ -1680,7 +1836,7 @@ impl FamilyTransition {
                 FaultPoint::BeforeRollbackRestoreCopy(ordinal),
                 "rollback-restore-copy",
             )?;
-            std::fs::copy(&preserved, &dst).map_err(|e| TransitionError::Io(dst.clone(), e))?;
+            copy_private_file(&preserved, &dst)?;
             faults::trigger(
                 FaultPoint::AfterRollbackRestoreCopy(ordinal),
                 "rollback-restore-copy",
@@ -1715,6 +1871,70 @@ impl FamilyTransition {
             FaultPoint::AfterDirSyncRollbackRetained,
             "dirsync-rollback-retained",
         )?;
+
+        // 5. Coordinate primary-key rollback whenever key commit was touched.
+        if let Some((secrets, primary_account, verify_restored)) = key_rollback {
+            let _lock = KEY_COMMIT_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+            let old_acct = key_account_name(&self.journal.operation_id, KeyAccount::Old);
+            let new_acct = key_account_name(&self.journal.operation_id, KeyAccount::New);
+            let old_key = secrets
+                .secret_get(&old_acct)
+                .map_err(TransitionError::Secret)?;
+            let new_key = secrets
+                .secret_get(&new_acct)
+                .map_err(TransitionError::Secret)?;
+            let current_primary = secrets
+                .secret_get(primary_account)
+                .map_err(TransitionError::Secret)?;
+
+            match old_key {
+                Some(k_old) => {
+                    // Only overwrite primary if it is currently our replacement
+                    // key, already k_old, or absent — never clobber an unrelated key.
+                    let safe_to_restore = current_primary.is_none()
+                        || current_primary == Some(k_old)
+                        || (new_key.is_some() && current_primary == new_key);
+                    if !safe_to_restore {
+                        return Err(TransitionError::PrimaryGenerationChanged);
+                    }
+                    if current_primary != Some(k_old) {
+                        secrets
+                            .secret_set(primary_account, k_old)
+                            .map_err(TransitionError::Secret)?;
+                        let rb = secrets
+                            .secret_get(primary_account)
+                            .map_err(TransitionError::Secret)?;
+                        if rb != Some(k_old) {
+                            return Err(TransitionError::ReadbackMismatch(
+                                primary_account.to_string(),
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    // Primary was verified absent before this transition: only
+                    // delete primary if it currently holds our candidate `:new`.
+                    if let Some(k_new) = new_key
+                        && current_primary == Some(k_new)
+                    {
+                        secrets
+                            .secret_delete(primary_account)
+                            .map_err(TransitionError::Secret)?;
+                        let rb = secrets
+                            .secret_get(primary_account)
+                            .map_err(TransitionError::Secret)?;
+                        if rb.is_some() {
+                            return Err(TransitionError::ReadbackMismatch(
+                                primary_account.to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(verifier) = verify_restored {
+                verifier(&self.data_dir).map_err(TransitionError::NeedsReconciliation)?;
+            }
+        }
 
         self.journal.disposition = "rolled-back".to_string();
         self.journal.stage = Stage::NeedsReconciliation.as_str().to_string();
@@ -1842,8 +2062,8 @@ impl FamilyTransition {
     /// Verify recorded preserved/parked/staged members against the disk on
     /// resume (crash re-entry checks ACTUAL members, not the stage label).
     fn verify_recorded_members(&self) -> Result<(), TransitionError> {
-        // Preserved originals must still match their recorded digests.
-        for member in &self.journal.destination_members {
+        // Preserved originals must still match their immutable preserved digests.
+        for member in self.preserved_records() {
             if member.sha256.is_empty() {
                 continue;
             }
@@ -1920,18 +2140,40 @@ fn artifact_lock_name() -> &'static str {
     crate::ownership::ARTIFACT_LOCK_FILE_NAME
 }
 
-/// Restrict a directory to owner-only (0700 on Unix; a documented
-/// best-effort no-op where the platform has no chmod — the op dir still
-/// lives inside the operator's own data directory).
+/// Restrict a directory to owner-only (0700 on Unix via `fchmod` on a
+/// no-follow directory fd — never path-based `chmod` over a symlink).
 fn restrict_dir(path: &Path) -> Result<(), TransitionError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let md = std::fs::metadata(path).map_err(|e| TransitionError::Io(path.to_path_buf(), e))?;
-        let mut perms = md.permissions();
-        perms.set_mode(0o700);
-        std::fs::set_permissions(path, perms)
-            .map_err(|e| TransitionError::Io(path.to_path_buf(), e))?;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            TransitionError::Io(
+                path.to_path_buf(),
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL"),
+            )
+        })?;
+        // SAFETY: valid NUL-terminated path and standard open flags.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(TransitionError::SymlinkMember(path.to_path_buf()));
+            }
+            return Err(TransitionError::Io(path.to_path_buf(), err));
+        }
+        // SAFETY: `fd` is open.
+        let rc = unsafe { libc::fchmod(fd, 0o700) };
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        if rc != 0 {
+            return Err(TransitionError::Io(path.to_path_buf(), err));
+        }
         Ok(())
     }
     #[cfg(not(unix))]
@@ -1939,6 +2181,53 @@ fn restrict_dir(path: &Path) -> Result<(), TransitionError> {
         let _ = path;
         Ok(())
     }
+}
+
+/// List operation IDs under `<data_dir>/.ferriscribe-transitions/` that are in
+/// a nonterminal state (`active` or `needs-reconciliation`) or have unreadable
+/// journals. Used at startup before treating a missing `medical.db` as a fresh
+/// install so a crash between parking the old main and placing the replacement
+/// never silently creates an empty clinical database.
+pub fn find_nonterminal_transitions(data_dir: &Path) -> Result<Vec<String>, TransitionError> {
+    let canonical = match std::fs::canonicalize(data_dir) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(TransitionError::Io(data_dir.to_path_buf(), e)),
+    };
+    let root = canonical.join(TRANSITIONS_DIR_NAME);
+    match std::fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(TransitionError::Io(root, e)),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(TransitionError::SymlinkMember(root));
+        }
+        Ok(meta) if !meta.is_dir() => return Ok(Vec::new()),
+        Ok(_) => {}
+    }
+    let mut nonterminal = Vec::new();
+    let rd = std::fs::read_dir(&root).map_err(|e| TransitionError::Io(root.clone(), e))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| TransitionError::Io(root.clone(), e))?;
+        let op_dir = entry.path();
+        if std::fs::symlink_metadata(&op_dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let op_id = entry.file_name().to_string_lossy().to_string();
+        let journal_path = op_dir.join(JOURNAL_FILE_NAME);
+        let Ok(bytes) = std::fs::read(&journal_path) else {
+            nonterminal.push(op_id);
+            continue;
+        };
+        match serde_json::from_slice::<Journal>(&bytes) {
+            Ok(j) if j.disposition == "committed" || j.disposition == "rolled-back" => {}
+            _ => nonterminal.push(op_id),
+        }
+    }
+    nonterminal.sort();
+    Ok(nonterminal)
 }
 
 /// Refuse overlap between the canonical data directory and any other
@@ -3516,14 +3805,22 @@ mod tests {
             KeyCommitPolicy::InstallIfAbsentOrEqual,
         )
         .expect("commit after mid-member re-entries");
-        // The coherent state is rollback-authoritative end to end
-        // (rollback is legal at key-committed; after final verification
-        // the committed operation is closed by design).
+        // File-only rollback after KeyCommitted must refuse so primary key and
+        // restored files can never diverge; key-aware rollback restores both.
+        assert!(
+            op.rollback(Some("file-only attempt")).is_err(),
+            "file-only rollback must refuse after KeyCommitted"
+        );
         let outcome = op
-            .rollback(Some("post-commit change of plans"))
-            .expect("rollback");
+            .rollback_with_secrets(Some("post-commit change of plans"), &store, "db-key", None)
+            .expect("key-aware rollback");
         assert_eq!(outcome.replacement_retained.len(), 3);
         assert_rollback_coherence(&op, &data);
+        assert_eq!(
+            store.secret_get("db-key").unwrap(),
+            Some([0x01u8; 32]),
+            "primary key must be restored coherently with the original files"
+        );
     }
 
     // ── Q9: an initial failure cannot mask a rollback failure. The

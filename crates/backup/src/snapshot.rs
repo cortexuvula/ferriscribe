@@ -24,12 +24,14 @@
 //! (payload, manifest, or receipt) fails verification.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use medical_db::ownership::{ArtifactAccess, DataDirLease};
 use medical_security::file_crypto;
@@ -221,9 +223,9 @@ pub struct RestoreReport {
     pub recording_files: u64,
     pub db_key_recovered: bool,
     /// The recovered SQLCipher key — the secret that opens the restored
-    /// database. Never logged or printed: `Debug` redacts it (same
-    /// discipline as `RecordingSummary::patient_name`).
-    pub db_key: [u8; 32],
+    /// database. Never logged or printed: `Debug` redacts it and `Zeroizing`
+    /// wipes it on drop.
+    pub db_key: Zeroizing<[u8; 32]>,
     pub key_install: KeyInstallOutcome,
     /// v4: the public coverage summary of the restored snapshot
     /// (`None` on v2/v3).
@@ -565,7 +567,8 @@ pub fn verify_restored_tree(
                         }
                     }
                     Err(e) => failures.push(format!(
-                        "content-identity incarnation table unreadable: {e}"
+                        "content-identity incarnation table unreadable (category: {})",
+                        e.phi_safe_category()
                     )),
                 }
                 // Full read of every mutation row + closed-vocabulary and
@@ -625,7 +628,8 @@ pub fn verify_restored_tree(
                     }
                     Err(e) => failures.push(format!(
                         "content-identity mutation table unreadable (typed read failed — \
-                         type corruption?): {e}"
+                         type corruption?, category: {})",
+                        e.phi_safe_category()
                     )),
                 }
                 // Linkage both directions (FK check above covers storage;
@@ -726,7 +730,8 @@ pub fn verify_restored_tree(
                     }
                     Err(e) => failures.push(format!(
                         "edit-receipt table unreadable or a row is malformed \
-                         (typed read failed — type/UUID/token corruption?): {e}"
+                         (typed read failed — type/UUID/token corruption?, category: {})",
+                        e.phi_safe_category()
                     )),
                 }
                 // Linkage: every receipt must reference an existing
@@ -825,7 +830,8 @@ pub fn verify_restored_tree(
                         Err(e) => {
                             failures.push(format!(
                                 "recording_generated_drafts could not be prepared for \
-                             verification: {e} — refusing (no permissive skip)"
+                             verification (sqlite_category={}) — refusing (no permissive skip)",
+                                medical_db::sqlite_error_category(&e)
                             ));
                             break 'draft_block;
                         }
@@ -857,7 +863,8 @@ pub fn verify_restored_tree(
                         Ok(rows) => rows,
                         Err(e) => {
                             failures.push(format!(
-                                "generated-drafts row iteration could not start: {e}"
+                                "generated-drafts row iteration could not start (sqlite_category={})",
+                                medical_db::sqlite_error_category(&e)
                             ));
                             break 'draft_block;
                         }
@@ -869,7 +876,10 @@ pub fn verify_restored_tree(
                             Ok(r) => r,
                             Err(e) => {
                                 bad += 1;
-                                failures.push(format!("generated-drafts row decode error: {e}"));
+                                failures.push(format!(
+                                    "generated-drafts row decode error (sqlite_category={})",
+                                    medical_db::sqlite_error_category(&e)
+                                ));
                                 continue;
                             }
                         };
@@ -896,6 +906,14 @@ pub fn verify_restored_tree(
                         ) = result;
                         row_count += 1;
 
+                        // Trusted opaque label only: never echo an unvalidated
+                        // DB string into verifier diagnostics.
+                        let safe_draft_label = if is_canonical_uuid_v4(&draft_id) {
+                            &draft_id[..8]
+                        } else {
+                            "<invalid-draft-id>"
+                        };
+
                         // Canonical UUIDv4 on every identity column; a
                         // non-null applied_operation_id is held to the same
                         // canonical form.
@@ -908,7 +926,8 @@ pub fn verify_restored_tree(
                             if !is_canonical_uuid_v4(val) {
                                 bad += 1;
                                 failures.push(format!(
-                                    "draft {draft_id}: {label} is not a canonical UUIDv4: {val}"
+                                    "draft {safe_draft_label}: {label} is not a canonical UUIDv4 (len={})",
+                                    val.len()
                                 ));
                             }
                         }
@@ -917,8 +936,9 @@ pub fn verify_restored_tree(
                         {
                             bad += 1;
                             failures.push(format!(
-                                "draft {draft_id}: applied_operation_id is not a canonical \
-                             UUIDv4: {op}"
+                                "draft {safe_draft_label}: applied_operation_id is not a canonical \
+                             UUIDv4 (len={})",
+                                op.len()
                             ));
                         }
 
@@ -927,8 +947,10 @@ pub fn verify_restored_tree(
                             .is_none()
                         {
                             bad += 1;
-                            failures
-                                .push(format!("draft {draft_id}: unknown content field: {field}"));
+                            failures.push(format!(
+                                "draft {safe_draft_label}: unknown content field (len={})",
+                                field.len()
+                            ));
                         }
 
                         // C7 (R4): the selected runtime-required columns were
@@ -945,8 +967,10 @@ pub fn verify_restored_tree(
                                 | "synopsis"
                         ) {
                             bad += 1;
-                            failures
-                                .push(format!("draft {draft_id}: unknown doc_type {doc_type:?}"));
+                            failures.push(format!(
+                                "draft {safe_draft_label}: unknown doc_type (len={})",
+                                doc_type.len()
+                            ));
                         }
                         // C7 (R5): the real STT producer writes a non-empty
                         // provider ("whisper-local") but an EMPTY model_name
@@ -959,7 +983,7 @@ pub fn verify_restored_tree(
                         if provider_name.is_empty() {
                             bad += 1;
                             failures.push(format!(
-                                "draft {draft_id}: empty provider_name is not valid"
+                                "draft {safe_draft_label}: empty provider_name is not valid"
                             ));
                         }
 
@@ -973,7 +997,8 @@ pub fn verify_restored_tree(
                         if !valid_reason {
                             bad += 1;
                             failures.push(format!(
-                                "draft {draft_id}: invalid conflict_reason: {conflict_reason}"
+                                "draft {safe_draft_label}: invalid conflict_reason (len={})",
+                                conflict_reason.len()
                             ));
                         }
 
@@ -986,7 +1011,7 @@ pub fn verify_restored_tree(
                             Ok(v) => {
                                 bad += 1;
                                 failures.push(format!(
-                                    "draft {draft_id}: bound_metadata_json must be a JSON \
+                                    "draft {safe_draft_label}: bound_metadata_json must be a JSON \
                                  object, found {}",
                                     type_name_of(&v)
                                 ));
@@ -994,8 +1019,11 @@ pub fn verify_restored_tree(
                             Err(e) => {
                                 bad += 1;
                                 failures.push(format!(
-                                    "draft {draft_id}: bound_metadata_json is not valid \
-                                 JSON: {e}"
+                                    "draft {safe_draft_label}: bound_metadata_json is not valid \
+                                 JSON (category={:?}, line={}, col={})",
+                                    e.classify(),
+                                    e.line(),
+                                    e.column()
                                 ));
                             }
                         }
@@ -1015,8 +1043,9 @@ pub fn verify_restored_tree(
                                             if !val.is_string() {
                                                 bad += 1;
                                                 failures.push(format!(
-                                                    "draft {draft_id}: captured_inputs_json digest \
-                                                 member {k:?} must be a string"
+                                                    "draft {safe_draft_label}: captured_inputs_json digest \
+                                                 member {k} must be a string (found {})",
+                                                    type_name_of(val)
                                                 ));
                                             }
                                             continue;
@@ -1026,9 +1055,10 @@ pub fn verify_restored_tree(
                                         {
                                             bad += 1;
                                             failures.push(format!(
-                                                "draft {draft_id}: captured_inputs_json has unknown \
-                                             input field {k:?}; only the closed ContentField \
-                                             vocabulary (plus input_digest/source_digest) is allowed"
+                                                "draft {safe_draft_label}: captured_inputs_json has unknown \
+                                             input field (key_len={}); only the closed ContentField \
+                                             vocabulary (plus input_digest/source_digest) is allowed",
+                                                k.len()
                                             ));
                                             continue;
                                         }
@@ -1040,8 +1070,9 @@ pub fn verify_restored_tree(
                                         if !canonical {
                                             bad += 1;
                                             failures.push(format!(
-                                                "draft {draft_id}: captured_inputs_json[{k}] must be \
-                                             a canonical non-negative decimal string, found {val}"
+                                                "draft {safe_draft_label}: captured_inputs_json[{k}] must be \
+                                             a canonical non-negative decimal string (found {})",
+                                                type_name_of(val)
                                             ));
                                         }
                                     }
@@ -1050,7 +1081,7 @@ pub fn verify_restored_tree(
                             Ok(v) => {
                                 bad += 1;
                                 failures.push(format!(
-                                    "draft {draft_id}: captured_inputs_json must be a JSON \
+                                    "draft {safe_draft_label}: captured_inputs_json must be a JSON \
                                  object/map of typed input identities, found {}",
                                     type_name_of(&v)
                                 ));
@@ -1058,8 +1089,11 @@ pub fn verify_restored_tree(
                             Err(e) => {
                                 bad += 1;
                                 failures.push(format!(
-                                    "draft {draft_id}: captured_inputs_json is not valid \
-                                 JSON: {e}"
+                                    "draft {safe_draft_label}: captured_inputs_json is not valid \
+                                 JSON (category={:?}, line={}, col={})",
+                                    e.classify(),
+                                    e.line(),
+                                    e.column()
                                 ));
                             }
                         }
@@ -1068,7 +1102,7 @@ pub fn verify_restored_tree(
                         if cap_target_gen < 0 || obs_target_gen < 0 {
                             bad += 1;
                             failures.push(format!(
-                            "draft {draft_id}: negative generation (target={cap_target_gen}, observed={obs_target_gen})"
+                            "draft {safe_draft_label}: negative generation (target={cap_target_gen}, observed={obs_target_gen})"
                         ));
                         }
                         if let Some(ag) = applied_result_gen
@@ -1076,7 +1110,7 @@ pub fn verify_restored_tree(
                         {
                             bad += 1;
                             failures.push(format!(
-                                "draft {draft_id}: negative applied_result_generation: {ag}"
+                                "draft {safe_draft_label}: negative applied_result_generation: {ag}"
                             ));
                         }
 
@@ -1084,8 +1118,9 @@ pub fn verify_restored_tree(
                         if chrono::DateTime::parse_from_rfc3339(&created_at).is_err() {
                             bad += 1;
                             failures.push(format!(
-                                "draft {draft_id}: created_at is not a valid RFC3339 \
-                             timestamp: {created_at}"
+                                "draft {safe_draft_label}: created_at is not a valid RFC3339 \
+                             timestamp (len={})",
+                                created_at.len()
                             ));
                         }
                         if let Some(resolved) = resolved_at.as_deref()
@@ -1093,8 +1128,9 @@ pub fn verify_restored_tree(
                         {
                             bad += 1;
                             failures.push(format!(
-                                "draft {draft_id}: resolved_at is not a valid RFC3339 \
-                             timestamp: {resolved}"
+                                "draft {safe_draft_label}: resolved_at is not a valid RFC3339 \
+                             timestamp (len={})",
+                                resolved.len()
                             ));
                         }
 
@@ -1106,7 +1142,8 @@ pub fn verify_restored_tree(
                         if !is_unapplied && !is_applied && !is_dismissed {
                             bad += 1;
                             failures.push(format!(
-                                "draft {draft_id}: invalid lifecycle_state '{lifecycle_state}'"
+                                "draft {safe_draft_label}: invalid lifecycle_state (len={})",
+                                lifecycle_state.len()
                             ));
                         }
 
@@ -1115,7 +1152,7 @@ pub fn verify_restored_tree(
                         if is_applied && (applied_op_id.is_none() || applied_result_gen.is_none()) {
                             bad += 1;
                             failures.push(format!(
-                            "draft {draft_id}: is applied but missing applied_operation_id or applied_result_generation"
+                            "draft {safe_draft_label}: is applied but missing applied_operation_id or applied_result_generation"
                         ));
                         }
 
@@ -1124,7 +1161,7 @@ pub fn verify_restored_tree(
                         {
                             bad += 1;
                             failures.push(format!(
-                                "draft {draft_id}: is unapplied but has applied fields set"
+                                "draft {safe_draft_label}: is unapplied but has applied fields set"
                             ));
                         }
 
@@ -1135,7 +1172,7 @@ pub fn verify_restored_tree(
                         {
                             bad += 1;
                             failures.push(format!(
-                                "draft {draft_id}: is dismissed but has apply-only fields set"
+                                "draft {safe_draft_label}: is dismissed but has apply-only fields set"
                             ));
                         }
 
@@ -1143,14 +1180,15 @@ pub fn verify_restored_tree(
                         // for unapplied.
                         if (is_applied || is_dismissed) && resolved_at.is_none() {
                             bad += 1;
+                            let state_label = if is_applied { "applied" } else { "dismissed" };
                             failures.push(format!(
-                                "draft {draft_id}: is {lifecycle_state} but resolved_at is null"
+                                "draft {safe_draft_label}: is {state_label} but resolved_at is null"
                             ));
                         }
                         if is_unapplied && resolved_at.is_some() {
                             bad += 1;
                             failures.push(format!(
-                                "draft {draft_id}: is unapplied but resolved_at is set"
+                                "draft {safe_draft_label}: is unapplied but resolved_at is set"
                             ));
                         }
 
@@ -1180,7 +1218,8 @@ pub fn verify_restored_tree(
                         Ok(n) => n,
                         Err(e) => {
                             failures.push(format!(
-                                "generated-drafts orphan-FK count query failed: {e}"
+                                "generated-drafts orphan-FK count query failed (sqlite_category={})",
+                                medical_db::sqlite_error_category(&e)
                             ));
                             -1
                         }
@@ -1203,7 +1242,8 @@ pub fn verify_restored_tree(
                         Ok(n) => n,
                         Err(e) => {
                             failures.push(format!(
-                                "generated-drafts incarnation-match count query failed: {e}"
+                                "generated-drafts incarnation-match count query failed (sqlite_category={})",
+                                medical_db::sqlite_error_category(&e)
                             ));
                             -1
                         }
@@ -2230,18 +2270,16 @@ fn coverage_scope_label(receipt: &SnapshotReceipt) -> String {
         .unwrap_or_else(|| "none".into())
 }
 
-/// Verify a snapshot directory end-to-end: receipt parses, manifest
-/// decrypts, every payload file exists with the recorded SHA-256, no
-/// unlisted payload files, counts/bytes agree, and the HMAC tag
-/// reproduces. Fails closed on any mismatch (R5).
+/// Verify a snapshot directory end-to-end and return both its verified
+/// [`SnapshotSummary`] and the EXACT authenticated [`SnapshotManifest`] instance
+/// whose encrypted bytes were checked against the receipt's FBTAG2 / HMAC tag.
 ///
-/// v4 receipts additionally require the coverage block: FBTAG2 tag over
-/// the exact encrypted manifest bytes + canonical public summary, the
-/// summary's accounting identities, agreement between the summary and
-/// the recomputed per-entry aggregates, exact DB-copy identity, and
-/// exact payload membership for every captured row. v2/v3 verify with
-/// their original FBTAG1 recipe unchanged (LEGACY-UNQUALIFIED).
-pub fn verify_snapshot(dir: &Path, wrapping_key: &[u8; 32]) -> BackupResult<SnapshotSummary> {
+/// Reading and authenticating `manifest.json.enc` once prevents a TOCTOU swap
+/// between `verify_snapshot` and subsequent payload extraction / restore.
+pub(crate) fn verify_snapshot_authenticated(
+    dir: &Path,
+    wrapping_key: &[u8; 32],
+) -> BackupResult<(SnapshotSummary, SnapshotManifest)> {
     let receipt: SnapshotReceipt = read_json(&dir.join(RECEIPT_FILE))?;
     if receipt.version != SNAPSHOT_VERSION
         && receipt.version != LEGACY_V3_SNAPSHOT_VERSION
@@ -2252,7 +2290,8 @@ pub fn verify_snapshot(dir: &Path, wrapping_key: &[u8; 32]) -> BackupResult<Snap
             receipt.version
         )));
     }
-    let manifest = load_manifest(dir, wrapping_key)?;
+    let manifest_bytes = fs::read(dir.join(MANIFEST_FILE))?;
+    let manifest = load_manifest_from_bytes(&manifest_bytes, wrapping_key)?;
     if manifest.snapshot_id != receipt.snapshot_id {
         return Err(BackupError::Verification(
             "manifest snapshot id does not match receipt".into(),
@@ -2306,8 +2345,7 @@ pub fn verify_snapshot(dir: &Path, wrapping_key: &[u8; 32]) -> BackupResult<Snap
     match receipt.version {
         SNAPSHOT_VERSION => {
             // FBTAG2 over the receipt fields + canonical summary + the
-            // EXACT encrypted manifest bytes.
-            let manifest_bytes = fs::read(dir.join(MANIFEST_FILE))?;
+            // EXACT encrypted manifest bytes decoded above.
             let summary = receipt.coverage_summary.as_ref().ok_or_else(|| {
                 BackupError::Format("v4 receipt is missing its coverage summary".into())
             })?;
@@ -2347,11 +2385,96 @@ pub fn verify_snapshot(dir: &Path, wrapping_key: &[u8; 32]) -> BackupResult<Snap
         _ => unreachable!("version checked above"),
     }
 
-    Ok(SnapshotSummary {
+    let summary = SnapshotSummary {
         receipt,
         files_checked: manifest.entries.len() as u64,
         total_bytes,
-    })
+    };
+    Ok((summary, manifest))
+}
+
+/// Verify a snapshot directory end-to-end: receipt parses, manifest
+/// decrypts, every payload file exists with the recorded SHA-256, no
+/// unlisted payload files, counts/bytes agree, and the HMAC tag
+/// reproduces. Fails closed on any mismatch (R5).
+pub fn verify_snapshot(dir: &Path, wrapping_key: &[u8; 32]) -> BackupResult<SnapshotSummary> {
+    verify_snapshot_authenticated(dir, wrapping_key).map(|(summary, _)| summary)
+}
+
+/// Stream-copy a payload from `src` to `dest` while computing SHA-256 over the
+/// exact bytes written, rejecting any mismatch against `expected_sha256` from
+/// the authenticated manifest (eliminating source-directory TOCTOU).
+fn copy_and_verify_payload(src: &Path, dest: &Path, expected_sha256: &str) -> BackupResult<u64> {
+    let mut reader = medical_security::secure_fs::open_readonly_nofollow(src)?;
+    let mut writer = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(dest)?;
+            // Enforce 0600 on the descriptor regardless of umask.
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `f` owns a valid open fd.
+            let _ = unsafe { libc::fchmod(f.as_raw_fd(), 0o600) };
+            f
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dest)?
+        }
+    };
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    writer.flush()?;
+    writer.sync_all()?;
+    drop(writer);
+
+    let actual_sha = hex::encode(hasher.finalize());
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        let _ = fs::remove_file(dest);
+        return Err(BackupError::Verification(
+            "payload hash mismatch during extraction — source mutated or corrupted".into(),
+        ));
+    }
+    Ok(total)
+}
+
+/// Read, hash-verify against the authenticated manifest entry, and decrypt the
+/// wrapped SQLCipher DB key into a `Zeroizing<[u8; 32]>`.
+fn read_and_verify_wrapped_db_key(
+    payload_path: &Path,
+    expected_sha256: &str,
+    aes_key: &[u8; 32],
+) -> BackupResult<Zeroizing<[u8; 32]>> {
+    let blob = medical_security::secure_fs::read_file_nofollow(payload_path)?;
+    let actual_sha = sha256_hex(&blob);
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        return Err(BackupError::Verification(
+            "wrapped DB key hash mismatch during extraction — source mutated or corrupted".into(),
+        ));
+    }
+    let plain = Zeroizing::new(file_crypto::decrypt_bytes_with_key(aes_key, &blob)?);
+    parse_recovered_db_key(&plain)
 }
 
 /// v4 coverage consistency: the self-reported summary alone proves
@@ -2495,8 +2618,9 @@ pub fn restore_snapshot(
                 .into(),
         ));
     }
-    // Fail closed: never write anything from an unverified snapshot.
-    let summary = verify_snapshot(dir, wrapping_key)?;
+    // Fail closed: authenticate receipt + manifest ONCE and reuse that
+    // verified manifest instance for every payload copy below (no TOCTOU).
+    let (summary, manifest) = verify_snapshot_authenticated(dir, wrapping_key)?;
     if !force_non_empty_dest && dir_has_entries(dest_data_dir)? {
         return Err(BackupError::Format(
             "destination is not empty — restoring would mix old and new data \
@@ -2504,26 +2628,27 @@ pub fn restore_snapshot(
                 .into(),
         ));
     }
-    let manifest = load_manifest(dir, wrapping_key)?;
-    let aes_key = keys::snapshot_aes_key(wrapping_key);
+    let aes_key = Zeroizing::new(keys::snapshot_aes_key(wrapping_key));
     let payload_dir = dir.join(PAYLOAD_DIR);
 
     let mut files_restored: u64 = 0;
     let mut recording_files: u64 = 0;
-    let mut db_key: Option<[u8; 32]> = None;
+    let mut db_key: Option<Zeroizing<[u8; 32]>> = None;
 
     for entry in &manifest.entries {
         if entry.relative_path == DB_KEY_ENTRY_PATH {
-            let blob = fs::read(payload_dir.join(&entry.opaque_name))?;
-            let plain = file_crypto::decrypt_bytes_with_key(&aes_key, &blob)?;
-            db_key = Some(parse_recovered_db_key(&plain)?);
+            db_key = Some(read_and_verify_wrapped_db_key(
+                &payload_dir.join(&entry.opaque_name),
+                &entry.sha256,
+                &aes_key,
+            )?);
             continue;
         }
         let dest = safe_join(dest_data_dir, &entry.relative_path)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(payload_dir.join(&entry.opaque_name), &dest)?;
+        copy_and_verify_payload(&payload_dir.join(&entry.opaque_name), &dest, &entry.sha256)?;
         files_restored += 1;
         if entry.relative_path.starts_with("recordings/") {
             recording_files += 1;
@@ -2539,7 +2664,7 @@ pub fn restore_snapshot(
     let mut coverage_summary: Option<CoverageSummary> = None;
     if let Some(coverage) = manifest.coverage.as_ref() {
         coverage_summary = Some(coverage.summary.clone());
-        let Some(key) = db_key else {
+        let Some(ref key) = db_key else {
             return Err(BackupError::Verification(
                 "v4 restore: DB key not recovered before remapping".into(),
             ));
@@ -2548,7 +2673,7 @@ pub fn restore_snapshot(
             fs::canonicalize(dest_data_dir).unwrap_or_else(|_| dest_data_dir.to_path_buf());
         let restored_db = dest_data_dir.join("medical.db");
         let conn = rusqlite::Connection::open(&restored_db)?;
-        medical_db::encryption::apply_pragma_key(&conn, &key)?;
+        medical_db::encryption::apply_pragma_key(&conn, key)?;
         for entry in &coverage.entries {
             if entry.disposition != RowDisposition::Captured.as_wire() {
                 continue;
@@ -2577,11 +2702,14 @@ pub fn restore_snapshot(
     // step validates the recovered key, schema, integrity, foreign keys,
     // every authoritative payload column, and audio authentication on the
     // actual restored tree.
-    let restored_key = db_key.unwrap_or([0u8; 32]);
+    let restored_key = db_key
+        .as_ref()
+        .map(|k| Zeroizing::new(**k))
+        .unwrap_or_else(|| Zeroizing::new([0u8; 32]));
     let tree_verification = verify_restored_tree(
         dest_data_dir,
         wrapping_key,
-        restored_key,
+        *restored_key,
         &manifest,
         &summary,
     );
@@ -2603,22 +2731,22 @@ pub fn restore_snapshot(
     let key_install_outcome = if key_install == KeyInstall::Skip {
         KeyInstallOutcome::Skipped
     } else {
-        match db_key {
+        match db_key.as_ref() {
             None => KeyInstallOutcome::Skipped,
             Some(recovered) => {
                 let existing = medical_security::keychain::get_secret(
                     medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT,
                 )?;
-                match key_install_decision(existing, recovered, key_install) {
+                match key_install_decision(existing, **recovered, key_install) {
                     KeyInstallOutcome::Installed => {
                         medical_security::keychain::set_secret(
                             medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT,
-                            recovered,
+                            **recovered,
                         )?;
                         let readback = medical_security::keychain::get_secret(
                             medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT,
                         )?;
-                        if readback != Some(recovered) {
+                        if readback != Some(**recovered) {
                             return Err(BackupError::Verification(
                                 "key install readback mismatch: the recovered key was not                                  durably committed (lost-ACK)".into(),
                             ));
@@ -2659,7 +2787,7 @@ pub fn restore_snapshot(
 pub struct ExtractPayloadsResult {
     pub summary: SnapshotSummary,
     pub manifest: SnapshotManifest,
-    pub db_key: Option<[u8; 32]>,
+    pub db_key: Option<Zeroizing<[u8; 32]>>,
     pub files_restored: u64,
     pub recording_files: u64,
 }
@@ -2681,37 +2809,39 @@ impl std::fmt::Debug for ExtractPayloadsResult {
 /// snapshot) and the loaded manifest so the caller can perform staged
 /// verification BEFORE placement and key installation (D3/D6/Q4).
 ///
-/// This is the safe extraction half: copies payload files, extracts the
-/// wrapped DB key, but does NOT open or remap the database, does NOT
-/// touch the OS keychain. The caller (orchestrating through FamilyTransition)
-/// handles remap + key commit after placement.
+/// This is the safe extraction half: copies payload files while verifying
+/// every byte against the single authenticated manifest's hashes, extracts
+/// the wrapped DB key into a `Zeroizing` buffer, and does NOT open or remap
+/// the database or touch the OS keychain.
 pub fn extract_payloads(
     dir: &Path,
     wrapping_key: &[u8; 32],
     staging_dir: &Path,
 ) -> BackupResult<ExtractPayloadsResult> {
-    // Fail closed: never write anything from an unverified snapshot.
-    let summary = verify_snapshot(dir, wrapping_key)?;
-    let manifest = load_manifest(dir, wrapping_key)?;
-    let aes_key = keys::snapshot_aes_key(wrapping_key);
+    // Fail closed: authenticate receipt + manifest ONCE and verify every
+    // copied payload byte against that authenticated manifest.
+    let (summary, manifest) = verify_snapshot_authenticated(dir, wrapping_key)?;
+    let aes_key = Zeroizing::new(keys::snapshot_aes_key(wrapping_key));
     let payload_dir = dir.join(PAYLOAD_DIR);
 
     let mut files_restored: u64 = 0;
     let mut recording_files: u64 = 0;
-    let mut db_key: Option<[u8; 32]> = None;
+    let mut db_key: Option<Zeroizing<[u8; 32]>> = None;
 
     for entry in &manifest.entries {
         if entry.relative_path == DB_KEY_ENTRY_PATH {
-            let blob = fs::read(payload_dir.join(&entry.opaque_name))?;
-            let plain = file_crypto::decrypt_bytes_with_key(&aes_key, &blob)?;
-            db_key = Some(parse_recovered_db_key(&plain)?);
+            db_key = Some(read_and_verify_wrapped_db_key(
+                &payload_dir.join(&entry.opaque_name),
+                &entry.sha256,
+                &aes_key,
+            )?);
             continue;
         }
         let dest = safe_join(staging_dir, &entry.relative_path)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(payload_dir.join(&entry.opaque_name), &dest)?;
+        copy_and_verify_payload(&payload_dir.join(&entry.opaque_name), &dest, &entry.sha256)?;
         files_restored += 1;
         if entry.relative_path.starts_with("recordings/") {
             recording_files += 1;
@@ -2788,42 +2918,54 @@ pub(crate) fn remap_audio_bindings_in_db(
     Ok(remapped_bindings)
 }
 
-fn parse_recovered_db_key(plain: &[u8]) -> BackupResult<[u8; 32]> {
+fn parse_recovered_db_key(plain: &[u8]) -> BackupResult<Zeroizing<[u8; 32]>> {
     if plain.len() != 32 {
         return Err(BackupError::Format(format!(
             "wrapped DB key has invalid length ({} bytes, expected 32)",
             plain.len()
         )));
     }
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(plain);
     Ok(key)
+}
+
+/// Decrypt + parse a manifest from an already-read encrypted byte slice.
+fn load_manifest_from_bytes(
+    blob: &[u8],
+    wrapping_key: &[u8; 32],
+) -> BackupResult<SnapshotManifest> {
+    let aes_key = Zeroizing::new(keys::snapshot_aes_key(wrapping_key));
+    let plain = Zeroizing::new(
+        file_crypto::decrypt_bytes_with_key(&aes_key, blob)
+            .map_err(|e| BackupError::Verification(format!("manifest decrypt failed: {e}")))?,
+    );
+    serde_json::from_slice(&plain)
+        .map_err(|e| BackupError::Format(format!("manifest parse failed: {e}")))
 }
 
 /// Decrypt + parse the manifest (shared by verify/restore).
 pub(crate) fn load_manifest(dir: &Path, wrapping_key: &[u8; 32]) -> BackupResult<SnapshotManifest> {
     let blob = fs::read(dir.join(MANIFEST_FILE))?;
-    let aes_key = keys::snapshot_aes_key(wrapping_key);
-    let plain = file_crypto::decrypt_bytes_with_key(&aes_key, &blob)
-        .map_err(|e| BackupError::Verification(format!("manifest decrypt failed: {e}")))?;
-    serde_json::from_slice(&plain)
-        .map_err(|e| BackupError::Format(format!("manifest parse failed: {e}")))
+    load_manifest_from_bytes(&blob, wrapping_key)
 }
 
 /// Recover the wrapped DB key from a snapshot (used by the drill to open
-/// the restored database). Verifies the snapshot first.
-pub fn recover_db_key(dir: &Path, wrapping_key: &[u8; 32]) -> BackupResult<[u8; 32]> {
-    verify_snapshot(dir, wrapping_key)?;
-    let manifest = load_manifest(dir, wrapping_key)?;
+/// the restored database). Authenticates the snapshot once and verifies the
+/// wrapped key blob's SHA-256 against the authenticated manifest.
+pub fn recover_db_key(dir: &Path, wrapping_key: &[u8; 32]) -> BackupResult<Zeroizing<[u8; 32]>> {
+    let (_summary, manifest) = verify_snapshot_authenticated(dir, wrapping_key)?;
     let entry = manifest
         .entries
         .iter()
         .find(|e| e.relative_path == DB_KEY_ENTRY_PATH)
         .ok_or_else(|| BackupError::Format("snapshot has no wrapped DB key".into()))?;
-    let blob = fs::read(dir.join(PAYLOAD_DIR).join(&entry.opaque_name))?;
-    let aes_key = keys::snapshot_aes_key(wrapping_key);
-    let plain = file_crypto::decrypt_bytes_with_key(&aes_key, &blob)?;
-    parse_recovered_db_key(&plain)
+    let aes_key = Zeroizing::new(keys::snapshot_aes_key(wrapping_key));
+    read_and_verify_wrapped_db_key(
+        &dir.join(PAYLOAD_DIR).join(&entry.opaque_name),
+        &entry.sha256,
+        &aes_key,
+    )
 }
 
 /// HMAC (FBTAG1) over the legacy receipt's canonical fields plus every
@@ -3541,7 +3683,7 @@ pub(crate) mod tests {
         // the exact credential a clean-machine restore would install.
         let reopened = medical_db::Database::open(
             &restore_dest.path().join("medical.db"),
-            Some(report.db_key),
+            Some(*report.db_key),
         );
         assert!(reopened.is_ok(), "restored DB must open with recovered key");
     }
@@ -3683,7 +3825,7 @@ pub(crate) mod tests {
                 assert!(
                     medical_db::Database::open(
                         &restore_dest.path().join("medical.db"),
-                        Some(report.db_key)
+                        Some(*report.db_key)
                     )
                     .is_ok()
                 );
@@ -3726,7 +3868,7 @@ pub(crate) mod tests {
         /// in hex form (any prefix of it).
         fn debug_string_has_no_key(&self) -> bool {
             let dbg = format!("{self:?}");
-            let key_hex = hex::encode(self.db_key);
+            let key_hex = hex::encode(*self.db_key);
             let prefix = &key_hex[..16];
             !dbg.contains(prefix)
         }
@@ -5447,7 +5589,7 @@ mod stage03_tests {
         let extraction = extract_payloads(snap, wrapping, &staging).expect("extract payloads");
 
         // Verify staged tree BEFORE placement (D3/D6/Q4).
-        let restored_key = extraction.db_key.unwrap_or([0u8; 32]);
+        let restored_key = extraction.db_key.as_deref().copied().unwrap_or([0u8; 32]);
         let staged_verification = verify_restored_tree(
             &staging,
             wrapping,
@@ -5611,7 +5753,7 @@ mod stage03_tests {
         );
 
         // Verify with CORRECT key after failure — must still pass.
-        let correct_key = extraction.db_key.unwrap_or([0u8; 32]);
+        let correct_key = extraction.db_key.as_deref().copied().unwrap_or([0u8; 32]);
         let good_verification = verify_restored_tree(
             &staging,
             &wrapping,
@@ -5659,7 +5801,7 @@ mod stage03_tests {
         assert!(extraction.recording_files > 0, "recording files extracted");
 
         // Verify restored tree via verify_restored_tree (no keychain).
-        let restored_key = extraction.db_key.unwrap_or([0u8; 32]);
+        let restored_key = extraction.db_key.as_deref().copied().unwrap_or([0u8; 32]);
         let verification = verify_restored_tree(
             staging.path(),
             &wrapping,
@@ -5710,7 +5852,7 @@ mod stage03_tests {
         let extraction = extract_payloads(&snap, &wrapping, &staging).expect("extract payloads");
 
         // Verify the clean extraction passes first.
-        let restored_key = extraction.db_key.unwrap_or([0u8; 32]);
+        let restored_key = extraction.db_key.as_deref().copied().unwrap_or([0u8; 32]);
         let clean = verify_restored_tree(
             &staging,
             &wrapping,
@@ -5736,14 +5878,9 @@ mod stage03_tests {
             let s2 = t2.replacement_dir();
             let ex2 = extract_payloads(&snap, &wrapping, &s2).unwrap();
             // Apply the corruption.
-            setup(&s2, &ex2.db_key.unwrap_or([0u8; 32]));
-            let ver = verify_restored_tree(
-                &s2,
-                &wrapping,
-                ex2.db_key.unwrap_or([0u8; 32]),
-                &ex2.manifest,
-                &ex2.summary,
-            );
+            let ex2_key = ex2.db_key.as_deref().copied().unwrap_or([0u8; 32]);
+            setup(&s2, &ex2_key);
+            let ver = verify_restored_tree(&s2, &wrapping, ex2_key, &ex2.manifest, &ex2.summary);
             assert!(!ver.passed, "{label}: must fail verification");
             // Destination must NOT have been modified (no placement).
             assert!(
@@ -5877,7 +6014,7 @@ mod stage03_tests {
             t.preserve_original().unwrap();
             let stg = t.replacement_dir();
             let ex = extract_payloads(&snap, &wrapping, &stg).unwrap();
-            let key = ex.db_key.unwrap_or([0u8; 32]);
+            let key = ex.db_key.as_deref().copied().unwrap_or([0u8; 32]);
 
             // Apply mutation to the STAGING dir (before placement).
             mutation(&stg);
@@ -5910,7 +6047,7 @@ mod stage03_tests {
             tg.preserve_original().unwrap();
             let sg = tg.replacement_dir();
             let exg = extract_payloads(&snap, &wrapping, &sg).unwrap();
-            let kg = exg.db_key.unwrap_or([0u8; 32]);
+            let kg = exg.db_key.as_deref().copied().unwrap_or([0u8; 32]);
             let vg = verify_restored_tree(&sg, &wrapping, kg, &exg.manifest, &exg.summary);
             assert!(
                 vg.passed,
@@ -6144,7 +6281,7 @@ mod stage03_tests {
             t.preserve_original().unwrap();
             let stg = t.replacement_dir();
             let ex = extract_payloads(&snap, &wrapping, &stg).unwrap();
-            let key = ex.db_key.unwrap_or([0u8; 32]);
+            let key = ex.db_key.as_deref().copied().unwrap_or([0u8; 32]);
             mutation(&stg);
             let ver = verify_restored_tree(&stg, &wrapping, key, &ex.manifest, &ex.summary);
             if *expect_pass {
@@ -6406,7 +6543,7 @@ mod stage03_tests {
             t.preserve_original().unwrap();
             let stg = t.replacement_dir();
             let ex = extract_payloads(&snap, &wrapping, &stg).unwrap();
-            let key = ex.db_key.unwrap_or([0u8; 32]);
+            let key = ex.db_key.as_deref().copied().unwrap_or([0u8; 32]);
             mutation(&stg);
             let ver = verify_restored_tree(&stg, &wrapping, key, &ex.manifest, &ex.summary);
             if *expect_pass {
@@ -6553,7 +6690,7 @@ mod stage03_tests {
                 }],
                 coverage: None,
             },
-            db_key: Some([0xCDu8; 32]),
+            db_key: Some(Zeroizing::new([0xCDu8; 32])),
             files_restored: 1,
             recording_files: 0,
         };
@@ -6583,7 +6720,10 @@ mod stage03_tests {
             parse_recovered_db_key(&[0u8; 64]),
             Err(BackupError::Format(_))
         ));
-        assert_eq!(parse_recovered_db_key(&[0x5Au8; 32]).unwrap(), [0x5Au8; 32]);
+        assert_eq!(
+            *parse_recovered_db_key(&[0x5Au8; 32]).unwrap(),
+            [0x5Au8; 32]
+        );
 
         // Empty or whitespace audio_path on a recording must not hit EISDIR.
         let src = tempfile::tempdir().unwrap();

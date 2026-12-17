@@ -585,14 +585,18 @@ pub fn decode_queue(raw: Option<&str>) -> DbResult<Vec<CleanupIntent>> {
                     IntentDecodeError("queue intents is not an array").to_string(),
                 ));
             };
-            let intents: Vec<CleanupIntent> = serde_json::from_value(serde_json::Value::Array(
-                intents_json.clone(),
-            ))
-            .map_err(|e| {
-                // serde path/position is structural; custom messages from
-                // our validator are static categories — never payload.
-                DbError::Migration(format!("cleanup queue intent rejected: {e}"))
-            })?;
+            let mut intents: Vec<CleanupIntent> = Vec::with_capacity(intents_json.len());
+            for (idx, item) in intents_json.iter().enumerate() {
+                let intent: CleanupIntent = serde_json::from_value(item.clone()).map_err(|e| {
+                    // Never embed serde's Display text (which echoes string payloads).
+                    // Report only a fixed structural category and item index.
+                    DbError::Migration(format!(
+                        "cleanup queue intent[{idx}] rejected ({:?})",
+                        e.classify()
+                    ))
+                })?;
+                intents.push(intent);
+            }
             // Duplicate ids: byte-identical duplicates collapse (a
             // concurrent-writer artifact); CONFLICTING duplicates are a
             // bounded error — the stored bytes are preserved upstream.

@@ -56,6 +56,13 @@ pub mod phi_redactor;
 /// (`crates/sharing/src/auth_proxy.rs`). Only failed bearer validations
 /// consume tokens, so valid traffic is never throttled.
 pub mod rate_limiter;
+/// Non-`Copy`, zeroizing secret key wrapper.
+pub mod secret;
+/// Shared no-follow, owner-only atomic file write and secure shred primitives.
+pub mod secure_fs;
+
+pub use secret::SecretKey;
+pub use zeroize::{Zeroize, Zeroizing};
 
 use thiserror::Error;
 

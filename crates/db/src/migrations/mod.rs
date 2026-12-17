@@ -367,14 +367,15 @@ impl MigrationEngine {
                 crate::DbError::Migration(format!("cannot read schema_version history: {e}"))
             })?;
 
-        let max_known = all_migrations()
+        let registry = all_migrations();
+        let max_known = registry
             .last()
             .map(|m| m.version)
             .expect("registry is non-empty by construction");
 
         let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        for (version, name) in rows {
-            let version_u32 = u32::try_from(version).map_err(|_| {
+        for (idx, (version, name)) in rows.iter().enumerate() {
+            let version_u32 = u32::try_from(*version).map_err(|_| {
                 crate::DbError::Migration(format!(
                     "schema_version row has non-positive-integer version {version}"
                 ))
@@ -386,29 +387,33 @@ impl MigrationEngine {
             }
             if version_u32 > max_known {
                 return Err(crate::DbError::Migration(format!(
-                    "database schema version {version_u32} ('{name}') is newer than this binary supports ({max_known}); \
+                    "database schema version {version_u32} is newer than this binary supports ({max_known}); \
                      it was created by a newer FerriScribe. Upgrade FerriScribe (or restore a backup made by a \
                      matching version) instead of opening it with an older one."
                 )));
             }
-            let expected = all_migrations()
-                .iter()
-                .find(|m| m.version == version_u32)
-                .map(|m| m.name);
-            match expected {
-                None => {
-                    return Err(crate::DbError::Migration(format!(
-                        "schema_version records unknown version {version_u32} ('{name}'); \
-                         this binary does not know that migration"
-                    )));
-                }
-                Some(expected_name) if expected_name != name => {
-                    return Err(crate::DbError::Migration(format!(
-                        "schema_version records version {version_u32} as '{name}' but this binary's \
-                         registry names it '{expected_name}'; the schema history does not match this binary"
-                    )));
-                }
-                _ => {}
+            // Enforce contiguous prefix: row `idx` must match registry[idx]
+            // (every version 1..=max applied with no skipped gaps).
+            let Some(expected) = registry.get(idx) else {
+                return Err(crate::DbError::Migration(format!(
+                    "schema_version records unexpected version {version_u32}; \
+                     this binary does not know that migration"
+                )));
+            };
+            if expected.version != version_u32 {
+                return Err(crate::DbError::Migration(format!(
+                    "schema_version history has a gap or out-of-sequence version {version_u32} \
+                     (expected contiguous version {} '{}'); the schema history is inconsistent",
+                    expected.version, expected.name
+                )));
+            }
+            if expected.name != name {
+                // Never interpolate the untrusted stored `name` into errors/logs (AGENTS.md PHI rule).
+                return Err(crate::DbError::Migration(format!(
+                    "schema_version records version {version_u32} with a name that disagrees with \
+                     this binary's registry entry '{}'; the schema history does not match this binary",
+                    expected.name
+                )));
             }
         }
         Ok(())

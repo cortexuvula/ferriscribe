@@ -36,6 +36,7 @@ dependencies = [
  "cfg-if",
  "cipher 0.4.4",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -62,6 +63,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -3865,6 +3867,7 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -3936,13 +3939,16 @@ dependencies = [
 name = "medical-security"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
  "aes-gcm",
  "base64 0.23.1",
  "chrono",
  "dirs",
+ "fs2",
  "hex",
  "keyring",
  "lazy_static",
+ "libc",
  "medical-core",
  "pbkdf2 0.12.2",
  "rand 0.9.5",
@@ -3954,6 +3960,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

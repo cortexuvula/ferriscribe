@@ -92,6 +92,27 @@ pub enum BackupError {
     Busy(String),
 }
 
+impl BackupError {
+    /// Bounded static error category safe to emit into logs or verifier output
+    /// without formatting untrusted database or filesystem content.
+    pub fn phi_safe_category(&self) -> &'static str {
+        match self {
+            BackupError::Io(_) => "io_error",
+            BackupError::Keychain(_) => "keychain_error",
+            BackupError::Crypto(_) => "crypto_error",
+            BackupError::Db(d) => d.phi_safe_category(),
+            BackupError::Json(_) => "json_error",
+            BackupError::Transport(_) => "transport_error",
+            BackupError::Verification(_) => "verification_error",
+            BackupError::Setup(_) => "setup_error",
+            BackupError::Escrow(_) => "escrow_error",
+            BackupError::MissingKey(_) => "missing_key",
+            BackupError::Format(_) => "format_error",
+            BackupError::Busy(_) => "busy",
+        }
+    }
+}
+
 /// Result alias for the backup crate.
 pub type BackupResult<T> = Result<T, BackupError>;
 

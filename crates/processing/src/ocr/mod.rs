@@ -58,6 +58,45 @@ const TEXT_EXTENSIONS: &[&str] = &["txt", "md", "csv"];
 const PDF_EXTENSIONS: &[&str] = &["pdf"];
 const OFFICE_EXTENSIONS: &[&str] = &["docx", "xlsx"];
 
+/// Closed allowlist of safe file-type labels for OCR logs (#11 / R2-10).
+/// Arbitrary or patient-derived filename suffixes (e.g. `scan.Jane-Smith`)
+/// map to `"unsupported"` and never reach application logs.
+fn safe_ocr_file_type_label(path: &Path) -> &'static str {
+    let Some(raw) = path.extension().and_then(|e| e.to_str()) else {
+        return "none";
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "pdf" => "pdf",
+        "png" => "png",
+        "jpg" => "jpg",
+        "jpeg" => "jpeg",
+        "bmp" => "bmp",
+        "webp" => "webp",
+        "tif" => "tif",
+        "tiff" => "tiff",
+        "txt" => "txt",
+        "md" => "md",
+        "csv" => "csv",
+        "docx" => "docx",
+        "xlsx" => "xlsx",
+        _ => "unsupported",
+    }
+}
+
+/// Static error category for [`OcrError`] safe for tracing logs (#11 / R2-10).
+fn ocr_error_category(err: &OcrError) -> &'static str {
+    match err {
+        OcrError::FileNotFound(_) => "file_not_found",
+        OcrError::UnsupportedType(_) => "unsupported_type",
+        OcrError::ReadError(_) => "read_error",
+        OcrError::PdfExtraction(_) => "pdf_extraction",
+        OcrError::DocxExtraction(_) => "docx_extraction",
+        OcrError::XlsxExtraction(_) => "xlsx_extraction",
+        OcrError::ModelError(_) => "model_error",
+        OcrError::FileTooLarge(_, _) => "file_too_large",
+    }
+}
+
 /// Classify a file by its extension into an OCR strategy.
 fn classify(path: &Path) -> Result<OcrStrategy, OcrError> {
     let ext = path
@@ -724,24 +763,23 @@ async fn run_extractor_blocking(
                 }
             } else {
                 tracing::info!(
-                    filename,
+                    kind = labels.kind,
                     chars = text.len(),
-                    "OCR: {} text extracted",
-                    labels.kind
+                    "OCR: text extracted"
                 );
                 entry(text, 1)
             }
         }
         Ok(Ok(Err(e))) => {
-            tracing::warn!(filename, error = %e, "OCR: {} extraction failed", labels.kind);
+            tracing::warn!(
+                kind = labels.kind,
+                error_kind = ocr_error_category(&e),
+                "OCR: extraction failed"
+            );
             entry(format!("[Could not read {}: {e}]", labels.noun), 0)
         }
         Ok(Err(_)) => {
-            tracing::warn!(
-                filename,
-                "OCR: {} parser panicked (corrupt file)",
-                labels.kind
-            );
+            tracing::warn!(kind = labels.kind, "OCR: parser panicked (corrupt file)");
             entry(
                 format!(
                     "[{} appears to be corrupt or malformed.]",
@@ -751,7 +789,7 @@ async fn run_extractor_blocking(
             )
         }
         Err(e) => {
-            tracing::warn!(filename, error = %e, "OCR: {} task failed", labels.kind);
+            tracing::warn!(kind = labels.kind, error = %e, "OCR: task failed");
             entry(
                 format!(
                     "[{} processing failed unexpectedly: {e}]",
@@ -810,9 +848,12 @@ pub async fn extract_text(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "unknown".to_string());
+        // Never log patient-derived filenames or arbitrary suffixes — log only
+        // a closed allowlisted file-type category (#11 / R2-10).
+        let file_ext = safe_ocr_file_type_label(path);
 
         if !path.exists() {
-            tracing::warn!(filename = %filename, "OCR: file not found, skipping");
+            tracing::warn!(file_ext = %file_ext, "OCR: file not found, skipping");
             results.push(OcrPageResult {
                 filename,
                 text: "[File not found. It may have been moved or deleted.]".to_string(),
@@ -825,7 +866,7 @@ pub async fn extract_text(
         let file_size = match path.metadata() {
             Ok(m) => m.len(),
             Err(e) => {
-                tracing::warn!(filename = %filename, error = %e, "OCR: cannot read metadata, skipping");
+                tracing::warn!(file_ext = %file_ext, io_kind = ?e.kind(), "OCR: cannot read metadata, skipping");
                 results.push(OcrPageResult {
                     filename,
                     text: format!("[Cannot read file properties: {e}]"),
@@ -838,7 +879,7 @@ pub async fn extract_text(
             let limit_mb = MAX_OCR_FILE_BYTES / (1024 * 1024);
             let size_mb = file_size / (1024 * 1024);
             tracing::warn!(
-                filename = %filename,
+                file_ext = %file_ext,
                 size_bytes = file_size,
                 limit_bytes = MAX_OCR_FILE_BYTES,
                 "OCR: file exceeds size limit, returning error result"
@@ -879,7 +920,11 @@ pub async fn extract_text(
             Ok(s) => s,
             Err(e) => {
                 let ext_str = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                tracing::warn!(filename = %filename, error = %e, "OCR: unsupported file type");
+                tracing::warn!(
+                    file_ext = %file_ext,
+                    error_kind = ocr_error_category(&e),
+                    "OCR: unsupported file type"
+                );
                 results.push(OcrPageResult {
                     filename,
                     text: format!(
@@ -896,7 +941,7 @@ pub async fn extract_text(
         match strategy {
             OcrStrategy::TextFile => match read_text_file(path) {
                 Ok(text) => {
-                    tracing::info!(filename = %filename, chars = text.len(), "OCR: text file read");
+                    tracing::info!(file_ext = %file_ext, chars = text.len(), "OCR: text file read");
                     results.push(OcrPageResult {
                         filename,
                         text,
@@ -904,7 +949,11 @@ pub async fn extract_text(
                     });
                 }
                 Err(e) => {
-                    tracing::warn!(filename = %filename, error = %e, "OCR: text read failed");
+                    tracing::warn!(
+                        file_ext = %file_ext,
+                        error_kind = ocr_error_category(&e),
+                        "OCR: text read failed"
+                    );
                     results.push(OcrPageResult {
                         filename,
                         text: format!("[Could not read text file: {e}]"),
@@ -928,7 +977,7 @@ pub async fn extract_text(
                             // Scanned PDF (no text layer): render pages to PNG
                             // via the bundled pdfium and OCR each through the
                             // vision model.
-                            tracing::info!(filename = %filename, "OCR: PDF text empty — trying pdfium rasterization");
+                            tracing::info!(file_ext = %file_ext, "OCR: PDF text empty — trying pdfium rasterization");
                             let path_buf = path.to_path_buf();
                             let render_res =
                                 tokio::task::spawn_blocking(move || render_pdf_pages(&path_buf))
@@ -950,7 +999,12 @@ pub async fn extract_text(
                                             Ok(t) if !t.is_empty() => t,
                                             Ok(_) => "[No text detected on this page.]".to_string(),
                                             Err(e) => {
-                                                tracing::warn!(filename = %filename, page = page_num, error = %e, "OCR: page failed");
+                                                tracing::warn!(
+                                                    file_ext = %file_ext,
+                                                    page = page_num,
+                                                    error_kind = ocr_error_category(&e),
+                                                    "OCR: page failed"
+                                                );
                                                 format!("[Page OCR failed: {e}]")
                                             }
                                         };
@@ -968,7 +1022,7 @@ pub async fn extract_text(
                                         ));
                                     }
                                     let text = pages.join("\n\n");
-                                    tracing::info!(filename = %filename, pages = page_count, chars = text.len(), "OCR: scanned PDF OCR'd via pdfium");
+                                    tracing::info!(file_ext = %file_ext, pages = page_count, chars = text.len(), "OCR: scanned PDF OCR'd via pdfium");
                                     results.push(OcrPageResult {
                                         filename,
                                         text,
@@ -976,7 +1030,7 @@ pub async fn extract_text(
                                     });
                                 }
                                 Ok(Err(msg)) => {
-                                    tracing::warn!(filename = %filename, reason = %msg, "OCR: pdfium rasterization failed");
+                                    tracing::warn!(file_ext = %file_ext, reason = %msg, "OCR: pdfium rasterization failed");
                                     results.push(OcrPageResult {
                                         filename,
                                         text: msg,
@@ -984,7 +1038,7 @@ pub async fn extract_text(
                                     });
                                 }
                                 Err(e) => {
-                                    tracing::warn!(filename = %filename, error = %e, "OCR: pdfium render task failed");
+                                    tracing::warn!(file_ext = %file_ext, error = %e, "OCR: pdfium render task failed");
                                     results.push(OcrPageResult {
                                         filename,
                                         text: format!("[PDF rendering task failed: {e}]"),
@@ -993,7 +1047,7 @@ pub async fn extract_text(
                                 }
                             }
                         } else {
-                            tracing::info!(filename = %filename, chars = text.len(), "OCR: PDF text extracted");
+                            tracing::info!(file_ext = %file_ext, chars = text.len(), "OCR: PDF text extracted");
                             results.push(OcrPageResult {
                                 filename,
                                 text,
@@ -1011,7 +1065,7 @@ pub async fn extract_text(
                         } else {
                             format!("[PDF could not be parsed: {err_str}]")
                         };
-                        tracing::warn!(filename = %filename, error = %err_str, "OCR: PDF extraction failed");
+                        tracing::warn!(file_ext = %file_ext, error = %err_str, "OCR: PDF extraction failed");
                         results.push(OcrPageResult {
                             filename,
                             text: msg,
@@ -1020,7 +1074,7 @@ pub async fn extract_text(
                         continue;
                     }
                     Ok(Err(_)) => {
-                        tracing::warn!(filename = %filename, "OCR: PDF parser panicked (corrupt file)");
+                        tracing::warn!(file_ext = %file_ext, "OCR: PDF parser panicked (corrupt file)");
                         results.push(OcrPageResult {
                             filename,
                             text: "[PDF appears to be corrupt or malformed.]".to_string(),
@@ -1029,7 +1083,7 @@ pub async fn extract_text(
                         continue;
                     }
                     Err(e) => {
-                        tracing::warn!(filename = %filename, error = %e, "OCR: PDF task failed");
+                        tracing::warn!(file_ext = %file_ext, error = %e, "OCR: PDF task failed");
                         results.push(OcrPageResult {
                             filename,
                             text: format!("[PDF processing failed unexpectedly: {e}]"),
@@ -1106,7 +1160,11 @@ pub async fn extract_text(
                 {
                     Ok(Ok(data)) => data,
                     Ok(Err(e)) => {
-                        tracing::warn!(filename = %filename, error = %e, "OCR: image read/convert failed");
+                        tracing::warn!(
+                            file_ext = %file_ext,
+                            error_kind = ocr_error_category(&e),
+                            "OCR: image read/convert failed"
+                        );
                         results.push(OcrPageResult {
                             filename,
                             text: format!("[Could not read image file: {e}]"),
@@ -1115,7 +1173,7 @@ pub async fn extract_text(
                         continue;
                     }
                     Err(e) => {
-                        tracing::warn!(filename = %filename, error = %e, "OCR: image task failed");
+                        tracing::warn!(file_ext = %file_ext, error = %e, "OCR: image task failed");
                         results.push(OcrPageResult {
                             filename,
                             text: format!("[Image processing failed unexpectedly: {e}]"),
@@ -1125,11 +1183,11 @@ pub async fn extract_text(
                     }
                 };
 
-                tracing::info!(filename = %filename, bytes = image_data.len(), "OCR: sending image to vision model");
+                tracing::info!(file_ext = %file_ext, bytes = image_data.len(), "OCR: sending image to vision model");
                 match ocr_image_bytes(&image_data, ext_for_url, ocr_model, &provider).await {
                     Ok(text) => {
                         let text = if text.is_empty() {
-                            tracing::warn!(filename = %filename, "OCR: vision model returned empty text");
+                            tracing::warn!(file_ext = %file_ext, "OCR: vision model returned empty text");
                             "[No text detected in this image. The model may not have recognized any text, or the image quality may be too low.]".to_string()
                         } else {
                             text
@@ -1141,7 +1199,11 @@ pub async fn extract_text(
                         });
                     }
                     Err(e) => {
-                        tracing::warn!(filename = %filename, error = %e, "OCR: vision model error");
+                        tracing::warn!(
+                            file_ext = %file_ext,
+                            error_kind = ocr_error_category(&e),
+                            "OCR: vision model error"
+                        );
                         results.push(OcrPageResult {
                             filename,
                             text: format!(

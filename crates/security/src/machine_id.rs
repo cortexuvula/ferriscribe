@@ -25,7 +25,7 @@
 use sha2::{Digest, Sha256};
 use std::fmt::Write as FmtWrite;
 
-use crate::SecurityResult;
+use crate::{SecurityError, SecurityResult, secure_fs};
 
 /// Returns a stable 64-character lowercase hex SHA-256 string that
 /// uniquely identifies this machine.
@@ -76,7 +76,7 @@ fn raw_machine_id() -> SecurityResult<String> {
             }
         }
     }
-    Ok(fallback_id())
+    fallback_id_result()
 }
 
 #[cfg(target_os = "macos")]
@@ -103,7 +103,7 @@ fn raw_machine_id() -> SecurityResult<String> {
             }
         }
     }
-    Ok(fallback_id())
+    fallback_id_result()
 }
 
 #[cfg(target_os = "windows")]
@@ -131,49 +131,103 @@ fn raw_machine_id() -> SecurityResult<String> {
             }
         }
     }
-    Ok(fallback_id())
+    fallback_id_result()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn raw_machine_id() -> SecurityResult<String> {
-    Ok(fallback_id())
+    fallback_id_result()
+}
+
+fn read_validated_fallback_id(path: &std::path::Path) -> SecurityResult<String> {
+    const RETRIES: u8 = 50;
+    const SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
+    for _ in 0..RETRIES {
+        let bytes = secure_fs::read_file_nofollow(path)?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let trimmed = text.trim();
+            if uuid::Uuid::parse_str(trimmed).is_ok() {
+                return Ok(trimmed.to_string());
+            }
+            if !trimmed.is_empty() {
+                return Err(SecurityError::Other(
+                    "persisted fallback machine ID is malformed".into(),
+                ));
+            }
+        }
+        std::thread::sleep(SLEEP);
+    }
+    Err(SecurityError::Other(
+        "persisted fallback machine ID is incomplete or malformed".into(),
+    ))
+}
+
+/// Persist or load a stable fallback machine ID inside `parent_dir` using
+/// exclusive `0600` creation and winner adoption on concurrent first creation.
+/// Fails closed if the ID cannot be persisted or if the stored file is malformed.
+pub(crate) fn fallback_id_in(parent_dir: &std::path::Path) -> SecurityResult<String> {
+    secure_fs::ensure_private_dir(parent_dir)?;
+    let id_file = parent_dir.join(".machine-id");
+
+    match std::fs::symlink_metadata(&id_file) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(SecurityError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlinked fallback machine-id file",
+            )));
+        }
+        Ok(_) => return read_validated_fallback_id(&id_file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(SecurityError::Io(e)),
+    }
+
+    let random_id = uuid::Uuid::new_v4().to_string();
+    #[cfg(unix)]
+    let create_res = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&id_file)
+    };
+    #[cfg(not(unix))]
+    let create_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&id_file);
+
+    match create_res {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(random_id.as_bytes())?;
+            file.flush()?;
+            secure_fs::sync_file(&file)?;
+            Ok(random_id)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_validated_fallback_id(&id_file)
+        }
+        Err(e) => Err(SecurityError::Io(e)),
+    }
+}
+
+/// Fallible fallback machine ID lookup/creation. Refuses to return an ephemeral
+/// random ID when persistence fails so callers never silently derive
+/// irreproducible keys.
+pub fn fallback_id_result() -> SecurityResult<String> {
+    let data_dir = dirs::data_dir().ok_or_else(|| {
+        SecurityError::Other("data directory unavailable for fallback machine ID".into())
+    })?;
+    fallback_id_in(&data_dir.join("ferriescribe"))
 }
 
 /// Generate a fallback machine ID when hardware ID lookup fails.
 ///
-/// Uses a persistent random ID stored in the app data directory so it's
-/// stable across restarts but not guessable. If the persistent file can't
-/// be created, includes a process-random component as a last resort.
-///
-/// This is **public** so integration tests can verify that hashing the
-/// fallback still produces a valid 64-char hex machine ID. Production
-/// callers should always use [`get_machine_id`] instead.
-pub fn fallback_id() -> String {
-    // Try to read/create a persistent random ID file.
-    if let Some(data_dir) = dirs::data_dir() {
-        let id_file = data_dir.join("ferriescribe").join(".machine-id");
-        if let Ok(existing) = std::fs::read_to_string(&id_file) {
-            let trimmed = existing.trim().to_string();
-            if !trimmed.is_empty() {
-                return trimmed;
-            }
-        }
-        // Generate a new random ID and persist it. A path with no parent
-        // component can't be persisted to — return the in-memory ID rather
-        // than panicking.
-        let random_id = uuid::Uuid::new_v4().to_string();
-        if let Some(parent) = id_file.parent()
-            && std::fs::create_dir_all(parent).is_ok()
-        {
-            let _ = std::fs::write(&id_file, &random_id);
-        }
-        return random_id;
-    }
-
-    // Absolute last resort: random (not persisted, changes per restart)
-    // but at least not guessable.
-    tracing::warn!("Using non-persistent random machine ID fallback");
-    uuid::Uuid::new_v4().to_string()
+/// Retained for backward compatibility; prefer [`fallback_id_result`] in new code.
+pub fn fallback_id() -> SecurityResult<String> {
+    fallback_id_result()
 }
 
 #[cfg(test)]
@@ -199,18 +253,18 @@ mod tests {
     }
 
     #[test]
-    fn fallback_works() {
-        let id = fallback_id();
-        // New fallback is a UUID v4 string (persistent or random), so it
-        // must NOT be empty and must contain the UUID hyphen separators.
-        assert!(!id.is_empty(), "fallback_id must not be empty");
-        assert!(
-            id.contains('-'),
-            "fallback_id should be a UUID, got: {}",
-            id
-        );
-        // Hashing the fallback should also produce a 64-char hex
-        let hashed = sha256_hex(id.as_bytes());
+    fn fallback_works_and_rejects_malformed_or_unwritable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let id1 = fallback_id_in(dir.path()).expect("first create");
+        let id2 = fallback_id_in(dir.path()).expect("second read");
+        assert_eq!(id1, id2, "fallback ID must stay stable");
+        assert!(uuid::Uuid::parse_str(&id1).is_ok());
+        let hashed = sha256_hex(id1.as_bytes());
         assert_eq!(hashed.len(), 64);
+
+        // Malformed file must fail closed rather than returning a fresh random ID.
+        let bad_dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(bad_dir.path().join(".machine-id"), b"not-a-uuid").unwrap();
+        assert!(fallback_id_in(bad_dir.path()).is_err());
     }
 }

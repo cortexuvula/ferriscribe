@@ -472,7 +472,7 @@ fn resume_key_at(root: &Path) -> Result<(), String> {
     let check = crate::snapshot::verify_restored_tree(
         &dest,
         &wrapping,
-        key,
+        *key,
         &extracted.manifest,
         &extracted.summary,
     );
@@ -487,7 +487,7 @@ fn resume_key_at(root: &Path) -> Result<(), String> {
         account,
         before,
         before,
-        key,
+        *key,
         KeyCommitPolicy::InstallOverwrite,
     )
     .map_err(|_| refuse())?;
@@ -495,7 +495,7 @@ fn resume_key_at(root: &Path) -> Result<(), String> {
         let check = crate::snapshot::verify_restored_tree(
             path,
             &wrapping,
-            key,
+            *key,
             &extracted.manifest,
             &extracted.summary,
         );

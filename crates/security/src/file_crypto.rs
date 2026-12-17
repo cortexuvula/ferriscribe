@@ -22,19 +22,26 @@
 //! are the only on-disk artifacts. Decryption is in-memory and the plaintext
 //! is never logged.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use aes_gcm::aead::consts::U12;
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::keychain;
+use crate::secret::SecretKey;
+use crate::secure_fs;
 
 /// On-disk magic prefix identifying an encrypted file: "FE1" (FerriScribe
-/// Encrypted, version 1).
+/// Encrypted, version 1 — no AAD).
 pub const MAGIC: &[u8; 3] = b"FE1";
+/// On-disk magic prefix identifying an AAD-bound encrypted file: "FE2"
+/// (FerriScribe Encrypted, version 2 — AES-256-GCM with caller-supplied AAD
+/// binding format, purpose, and immutable artifact identity).
+pub const MAGIC_V2: &[u8; 3] = b"FE2";
 /// AES-256-GCM nonce length (12 bytes).
 const NONCE_LEN: usize = 12;
 
@@ -43,6 +50,10 @@ const NONCE_LEN: usize = 12;
 pub enum FileCryptoError {
     #[error("keychain error: {0}")]
     Keychain(#[from] keychain::KeychainError),
+    /// The OS keychain is accessible, but no database root key is present.
+    /// Artifact operations never silently mint a new root key.
+    #[error("database encryption key not found in keychain")]
+    KeyMissing,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("encryption failed: {0}")]
@@ -76,6 +87,18 @@ pub fn derive_file_key(db_key: &[u8; 32]) -> [u8; 32] {
     out
 }
 
+/// Zeroizing counterpart of [`derive_file_key`].
+pub fn derive_file_secret_key(db_key: &[u8; 32]) -> SecretKey {
+    let mut hasher = Sha256::new();
+    hasher.update(db_key);
+    hasher.update(b"ferriescribe-file-v1");
+    let mut digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest[..]);
+    zeroize::Zeroize::zeroize(&mut digest[..]);
+    SecretKey::from_bytes(out)
+}
+
 /// Encrypt `plaintext` under an explicit 32-byte key (FE1 format:
 /// magic + nonce + AES-256-GCM ciphertext). Keychain-free counterpart of
 /// [`encrypt_bytes_in_memory`], used by the backup tooling where the key
@@ -88,6 +111,17 @@ pub fn encrypt_bytes_with_key(
     encrypt_with_key(&cipher, plaintext)
 }
 
+/// Encrypt `plaintext` under an explicit 32-byte key in FE2 format, binding
+/// `aad` (format + purpose + immutable artifact identity) via AES-256-GCM AAD.
+pub fn encrypt_bytes_with_key_and_aad(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, FileCryptoError> {
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    encrypt_with_key_v2(&cipher, plaintext, aad)
+}
+
 /// Decrypt an FE1 blob under an explicit 32-byte key. Keychain-free
 /// counterpart of [`decrypt_bytes`].
 pub fn decrypt_bytes_with_key(key: &[u8; 32], bytes: &[u8]) -> Result<Vec<u8>, FileCryptoError> {
@@ -95,11 +129,56 @@ pub fn decrypt_bytes_with_key(key: &[u8; 32], bytes: &[u8]) -> Result<Vec<u8>, F
     decrypt_bytes_with(bytes, &cipher)
 }
 
-/// Obtain the AES-256-GCM cipher, deriving the key from the keychain DB key.
+/// Decrypt an FE2 blob (verifying `aad`) or legacy FE1 blob under an explicit
+/// 32-byte key. FE2 blobs fail authentication if `aad` does not match.
+pub fn decrypt_bytes_with_key_and_aad(
+    key: &[u8; 32],
+    bytes: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, FileCryptoError> {
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    decrypt_bytes_with_aad(bytes, &cipher, aad)
+}
+
+/// Obtain the AES-256-GCM cipher from the EXISTING keychain DB key.
+///
+/// Never creates a new root key: if the DB key is absent, returns
+/// [`FileCryptoError::KeyMissing`] so artifact reads/writes cannot silently
+/// mint an unrelated key behind an open database's back.
 fn cipher() -> Result<Aes256Gcm, FileCryptoError> {
-    let db_key = keychain::get_or_create_db_key()?;
-    let file_key = derive_file_key(&db_key);
-    Ok(Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&file_key)))
+    let db_key = keychain::get_db_secret_key()?.ok_or(FileCryptoError::KeyMissing)?;
+    let file_key = derive_file_secret_key(db_key.expose());
+    Ok(Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(
+        file_key.expose(),
+    )))
+}
+
+/// Encrypt `plaintext` in FE2 format with caller-supplied AAD.
+fn encrypt_with_key_v2(
+    cipher: &Aes256Gcm,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, FileCryptoError> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let mut full_aad = Vec::with_capacity(MAGIC_V2.len() + aad.len());
+    full_aad.extend_from_slice(MAGIC_V2);
+    full_aad.extend_from_slice(aad);
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: &full_aad,
+            },
+        )
+        .map_err(|e| FileCryptoError::Encrypt(e.to_string()))?;
+    let mut out = Vec::with_capacity(MAGIC_V2.len() + NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(MAGIC_V2);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
 }
 
 /// Encrypt `plaintext` with a given derived file key (internal — used by
@@ -135,56 +214,29 @@ pub fn encrypt_file(path: &Path, plaintext: &[u8]) -> Result<(), FileCryptoError
     encrypt_file_with(path, &cipher()?, plaintext)
 }
 
-/// Keychain-free core of [`encrypt_file`] — the cipher is supplied by the
-/// caller. Internal seam so tests can exercise the atomic-write mechanics
-/// with a fixed key instead of the OS keychain (see the test module docs).
+/// Keychain-free core of [`encrypt_file`] — writes atomically via
+/// [`secure_fs::atomic_write_private`] (pinned parent dir, exclusive `0600`
+/// unpredictable temp file, `O_NOFOLLOW`, `sync_all`, `renameat`, dir sync).
 fn encrypt_file_with(
     path: &Path,
     cipher: &Aes256Gcm,
     plaintext: &[u8],
 ) -> Result<(), FileCryptoError> {
     let out = encrypt_with_key(cipher, plaintext)?;
-    // Write to a temp sibling, fsync, then atomic rename. This avoids the
-    // truncate-then-write race that could destroy the original on crash.
-    // The temp name carries the pid + a per-process counter: deriving it
-    // from the extension alone made `x.wav` and a sibling literally named
-    // `x` collide on the same `x.enc.tmp`.
-    let tmp_path = tmp_sibling(path);
-    let write = (|| -> Result<(), FileCryptoError> {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        use std::io::Write;
-        file.write_all(&out)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
-    // Durability of the rename itself: without a parent-dir fsync a crash
-    // can lose the rename (the old plaintext file reappears) even though
-    // the data blocks hit disk. Best-effort — not all platforms/filesystems
-    // allow opening a directory.
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
+    secure_fs::atomic_write_private(path, &out)?;
     Ok(())
 }
 
-/// Unique temp sibling of `path` (see `encrypt_file_with`).
-fn tmp_sibling(path: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".{}.{}.enc.tmp", std::process::id(), n));
-    PathBuf::from(name)
+/// Encrypt `plaintext` in FE2 format binding `aad` and write atomically to
+/// `path` with owner-only permissions and no-follow guarantees.
+pub fn encrypt_file_with_aad(
+    path: &Path,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<(), FileCryptoError> {
+    let out = encrypt_with_key_v2(&cipher()?, plaintext, aad)?;
+    secure_fs::atomic_write_private(path, &out)?;
+    Ok(())
 }
 
 /// Read the plaintext file at `path`, encrypt it in place (atomic temp +
@@ -197,30 +249,40 @@ pub fn encrypt_file_in_place(path: &Path) -> Result<(), FileCryptoError> {
     encrypt_file_in_place_with(path, &cipher()?)
 }
 
-/// Keychain-free core of [`encrypt_file_in_place`].
+/// Keychain-free core of [`encrypt_file_in_place`]. Reads the source through a
+/// verified no-follow regular-file handle and zeroizes the plaintext buffer on
+/// drop.
 fn encrypt_file_in_place_with(path: &Path, cipher: &Aes256Gcm) -> Result<(), FileCryptoError> {
-    let plaintext = std::fs::read(path)?;
+    let plaintext = Zeroizing::new(secure_fs::read_file_nofollow(path)?);
     encrypt_file_with(path, cipher, &plaintext)
 }
 
-/// Read `path` and decrypt. Returns the plaintext bytes.
+/// Read `path` (without following symlinks) and decrypt. Returns the plaintext bytes.
 ///
-/// Returns `NotEncrypted` if the file lacks the magic prefix (legacy
-/// plaintext file) — callers decide whether to read it as-is or migrate.
+/// Returns `NotEncrypted` if the file lacks the encryption magic prefix
+/// (legacy plaintext file) — callers decide whether to read it as-is or migrate.
 pub fn decrypt_file(path: &Path) -> Result<Vec<u8>, FileCryptoError> {
-    let bytes = std::fs::read(path)?;
+    let bytes = secure_fs::read_file_nofollow(path)?;
     decrypt_bytes(&bytes)
+}
+
+/// Read `path` (without following symlinks) and decrypt an FE2 (verified with
+/// `aad`) or legacy FE1 file.
+pub fn decrypt_file_with_aad(path: &Path, aad: &[u8]) -> Result<Vec<u8>, FileCryptoError> {
+    let bytes = secure_fs::read_file_nofollow(path)?;
+    split_header_any(&bytes)?;
+    decrypt_bytes_with_aad(&bytes, &cipher()?, aad)
 }
 
 /// Keychain-free core of [`decrypt_file`] — the cipher is supplied by the
 /// caller. Internal seam for hermetic tests.
 #[cfg(test)]
 fn decrypt_file_with(path: &Path, cipher: &Aes256Gcm) -> Result<Vec<u8>, FileCryptoError> {
-    let bytes = std::fs::read(path)?;
+    let bytes = secure_fs::read_file_nofollow(path)?;
     decrypt_bytes_with(&bytes, cipher)
 }
 
-/// Decrypt an in-memory buffer (magic + nonce + ciphertext).
+/// Decrypt an in-memory buffer (FE1 magic + nonce + ciphertext).
 pub fn decrypt_bytes(bytes: &[u8]) -> Result<Vec<u8>, FileCryptoError> {
     // Validate the header before the keychain round-trip so malformed and
     // legacy-plaintext inputs are rejected even on machines with no
@@ -237,7 +299,33 @@ fn decrypt_bytes_with(bytes: &[u8], cipher: &Aes256Gcm) -> Result<Vec<u8>, FileC
         .map_err(|e| FileCryptoError::Decrypt(e.to_string()))
 }
 
-/// Validate the magic + nonce header and split it from the ciphertext.
+fn decrypt_bytes_with_aad(
+    bytes: &[u8],
+    cipher: &Aes256Gcm,
+    aad: &[u8],
+) -> Result<Vec<u8>, FileCryptoError> {
+    let (is_v2, nonce, ciphertext) = split_header_any(bytes)?;
+    if is_v2 {
+        let mut full_aad = Vec::with_capacity(MAGIC_V2.len() + aad.len());
+        full_aad.extend_from_slice(MAGIC_V2);
+        full_aad.extend_from_slice(aad);
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: &full_aad,
+                },
+            )
+            .map_err(|e| FileCryptoError::Decrypt(e.to_string()))
+    } else {
+        cipher
+            .decrypt(nonce, ciphertext)
+            .map_err(|e| FileCryptoError::Decrypt(e.to_string()))
+    }
+}
+
+/// Validate the FE1 magic + nonce header and split it from the ciphertext.
 fn split_header(bytes: &[u8]) -> Result<(&Nonce<U12>, &[u8]), FileCryptoError> {
     let header = MAGIC.len() + NONCE_LEN;
     if bytes.len() < header {
@@ -250,54 +338,39 @@ fn split_header(bytes: &[u8]) -> Result<(&Nonce<U12>, &[u8]), FileCryptoError> {
     Ok((nonce, &bytes[header..]))
 }
 
-/// Returns true if the file at `path` begins with the encryption magic.
-///
-/// Useful for deciding whether to decrypt a legacy file or read it as
-/// plaintext during a migration. Reads only the first 3 bytes (the magic
-/// prefix) rather than slurping the entire file — important for large
-/// audio recordings checked during the startup encryption sweep.
+fn split_header_any(bytes: &[u8]) -> Result<(bool, &Nonce<U12>, &[u8]), FileCryptoError> {
+    let header = MAGIC.len() + NONCE_LEN;
+    if bytes.len() < header {
+        return Err(FileCryptoError::Decrypt("file too short for header".into()));
+    }
+    let prefix = &bytes[..MAGIC.len()];
+    let is_v2 = if prefix == MAGIC_V2 {
+        true
+    } else if prefix == MAGIC {
+        false
+    } else {
+        return Err(FileCryptoError::NotEncrypted);
+    };
+    let nonce = Nonce::from_slice(&bytes[MAGIC.len()..header]);
+    Ok((is_v2, nonce, &bytes[header..]))
+}
+
+/// Returns true if the file at `path` begins with an encryption magic (`FE1` or `FE2`).
 pub fn is_encrypted(path: &Path) -> bool {
     use std::io::Read;
     let mut buf = [0u8; 3];
-    let ok = std::fs::File::open(path)
+    let ok = secure_fs::open_readonly_nofollow(path)
         .and_then(|mut f| f.read_exact(&mut buf))
         .is_ok();
-    ok && &buf == MAGIC
+    ok && (&buf == MAGIC || &buf == MAGIC_V2)
 }
 
-/// Best-effort shred of a PLAINTEXT PHI file: overwrite its bytes with
-/// zeros, fsync, then unlink. Used when discarding files that were never
-/// encrypted at rest (a cancelled recording's fresh WAV, a legacy plaintext
-/// WAV being purged) — encrypted files (FE1 magic) contain only ciphertext
-/// and a plain [`std::fs::remove_file`] suffices for them.
-///
-/// APFS may satisfy the overwrite via copy-on-write clones, so this is
-/// defense-in-depth, not a guarantee. The overwrite step is best-effort:
-/// on failure it is logged and the unlink still runs, mirroring the
-/// original screen-capture helper these semantics come from. Returns the
-/// unlink result — `Err` means the file is still on disk and the caller
-/// may want to retry (e.g. via a pending-removals queue).
+/// Best-effort shred of a PLAINTEXT PHI file: pins the parent directory,
+/// rejects symlinks, non-regular files, and multi-hardlink aliases, overwrites
+/// through the verified descriptor, fsyncs, verifies `(dev, ino)` still
+/// matches, and unlinks via `unlinkat`.
 pub fn shred_and_unlink(path: &Path) -> std::io::Result<()> {
-    use std::io::Write;
-    let overwrite = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|mut f| {
-            let len = f.metadata()?.len() as usize;
-            let zeros = vec![0u8; len.min(8 * 1024 * 1024)];
-            let mut written = 0;
-            while written < len {
-                let n = len - written;
-                let chunk = &zeros[..n.min(zeros.len())];
-                f.write_all(chunk)?;
-                written += chunk.len();
-            }
-            f.sync_all()
-        });
-    if let Err(e) = overwrite {
-        tracing::debug!(error = %e, "shred overwrite best-effort step failed");
-    }
-    std::fs::remove_file(path)
+    secure_fs::secure_shred_and_unlink(path)
 }
 
 #[cfg(test)]
@@ -490,14 +563,40 @@ mod tests {
         let no_ext = dir.path().join("rec");
         std::fs::write(&with_ext, b"RIFF one").unwrap();
         std::fs::write(&no_ext, b"RIFF two").unwrap();
-        assert_ne!(tmp_sibling(&with_ext), tmp_sibling(&no_ext));
-        assert_ne!(tmp_sibling(&with_ext), tmp_sibling(&with_ext));
 
         // Both encrypt in place without interfering.
         encrypt_file_in_place_with(&with_ext, &cipher).expect("encrypt with ext");
         encrypt_file_in_place_with(&no_ext, &cipher).expect("encrypt no ext");
         assert_eq!(decrypt_file_with(&with_ext, &cipher).unwrap(), b"RIFF one");
         assert_eq!(decrypt_file_with(&no_ext, &cipher).unwrap(), b"RIFF two");
+    }
+
+    #[test]
+    fn fe2_aad_binds_artifact_identity() {
+        let key = [0x33u8; 32];
+        let blob = encrypt_bytes_with_key_and_aad(&key, b"audio-data", b"rec-1").unwrap();
+        assert!(blob.starts_with(MAGIC_V2));
+        assert_eq!(
+            decrypt_bytes_with_key_and_aad(&key, &blob, b"rec-1").unwrap(),
+            b"audio-data"
+        );
+        // Wrong AAD (e.g. swapped recording slot) must fail authentication.
+        assert!(decrypt_bytes_with_key_and_aad(&key, &blob, b"rec-2").is_err());
+    }
+
+    #[test]
+    fn decrypt_does_not_mint_new_db_key_when_missing() {
+        let _guard = keychain::serial_test_lock();
+        keychain::set_test_provider(keychain::TestProvider::empty());
+        let blob = encrypt_bytes_with_key(&[0x11u8; 32], b"secret").unwrap();
+        let res = decrypt_bytes(&blob);
+        let key_after = keychain::get_db_key().unwrap();
+        keychain::clear_test_provider();
+        assert!(matches!(res, Err(FileCryptoError::KeyMissing)));
+        assert!(
+            key_after.is_none(),
+            "decryption must never create a new DB key when keychain is empty"
+        );
     }
 
     #[test]

@@ -22,45 +22,12 @@ const USB_MAGIC: &[u8; 4] = b"FBK1";
 const SHEET_BEGIN: &str = "-----BEGIN RECOVERY KEY-----";
 const SHEET_END: &str = "-----END RECOVERY KEY-----";
 
-/// Create (or truncate) `path` restricted to the owning user.
-///
-/// Called before any key material is written: both artifacts carry the
-/// full wrapping key, so the default umask's group/other read bits (0644)
-/// must never apply to them — especially since the suggested output
-/// folder is `~/Desktop`, which sync/backup services routinely scoop.
-///
-/// Unix hardening:
-/// - `O_NOFOLLOW`: a pre-planted symlink at the artifact path makes the
-///   open fail (ELOOP) instead of silently redirecting the key material
-///   (and the chmod) to an attacker-chosen file.
-/// - `mode(0o600)` applies atomically at creation, so there is no
-///   create-then-chmod window where the fresh file is world-readable.
-/// - The follow-up path chmod covers pre-existing files (mode() never
-///   touches those); a race there is benign — at worst it tightens a
-///   decoy file, while the key bytes go through the already-opened,
-///   never-a-symlink descriptor.
-fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::fs::PermissionsExt;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(file)
-    }
-    #[cfg(not(unix))]
-    {
-        // Windows: new files inherit the containing directory's ACL; the
-        // user-profile directories this tool writes into are already
-        // user-scoped.
-        std::fs::File::create(path)
-    }
+/// Atomically write an escrow artifact restricted to the owning user (`0600`)
+/// via an exclusively created unpredictable temporary file in the pinned parent
+/// directory, `fchmod(0600)` on the descriptor, `sync_file`, `renameat`
+/// (rejecting symlinks/non-regular targets), and parent directory sync.
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    medical_security::secure_fs::atomic_write_private(path, bytes)
 }
 
 /// Render the printable recovery sheet text for `wrapping`.
@@ -136,24 +103,18 @@ pub fn render_recovery_sheet(wrapping: &[u8; 32]) -> String {
 
 /// Render the printable recovery sheet and write it to `path`.
 pub fn write_recovery_sheet(path: &Path, wrapping: &[u8; 32]) -> std::io::Result<()> {
-    use std::io::Write;
     let text = Zeroizing::new(render_recovery_sheet(wrapping));
-    let mut f = create_private_file(path)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()
+    write_private_atomic(path, text.as_bytes())
 }
 
 /// Write the binary USB escrow artifact: `[FBK1][key 32][canary 32]`.
 pub fn write_usb_file(path: &Path, wrapping: &[u8; 32]) -> std::io::Result<()> {
-    use std::io::Write;
     let canary = keys::escrow_canary_tag(wrapping);
     let mut out = Zeroizing::new(Vec::with_capacity(USB_MAGIC.len() + 32 + 32));
     out.extend_from_slice(USB_MAGIC);
     out.extend_from_slice(wrapping);
     out.extend_from_slice(&canary);
-    let mut f = create_private_file(path)?;
-    f.write_all(&out)?;
-    f.sync_all()
+    write_private_atomic(path, &out)
 }
 
 /// Parse a user-typed or pasted wrapping key hex string, tolerating ASCII

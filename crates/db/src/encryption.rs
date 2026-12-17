@@ -5,10 +5,13 @@
 //! the very first statement on a fresh connection.
 
 use rusqlite::Connection;
+use zeroize::Zeroizing;
 
 use crate::DbResult;
 
-/// Apply `PRAGMA key="x'<hex>'"` so SQLCipher can decrypt the DB.
+/// Apply `PRAGMA key="x'<hex>'"` so SQLCipher can decrypt the DB, zeroizing
+/// temporary hex/SQL buffers immediately after application and enabling
+/// SQLCipher memory security (`PRAGMA cipher_memory_security = ON`).
 ///
 /// Must run before any other statement on the connection. The key is
 /// encoded as a hex blob literal (`x'...'`) so SQLCipher interprets it
@@ -16,12 +19,22 @@ use crate::DbResult;
 ///
 /// # Errors
 ///
-/// Returns a `rusqlite::Error` if the PRAGMA fails.
+/// Returns a `rusqlite::Error` if `PRAGMA key` fails.
 pub fn apply_pragma_key(conn: &Connection, key: &[u8; 32]) -> rusqlite::Result<()> {
-    let hex_key = hex::encode(key);
+    let hex_key = Zeroizing::new(hex::encode(key));
+    let pragma = Zeroizing::new(format!("PRAGMA key=\"x'{}'\";", *hex_key));
     // Use the x'...' blob literal form so the key is interpreted as 32 bytes
     // rather than as the ASCII string of hex digits.
-    conn.execute_batch(&format!("PRAGMA key=\"x'{hex_key}'\";"))
+    conn.execute_batch(&pragma)?;
+    // Enable SQLCipher heap sanitization/locking before clinical reads; log
+    // PHI-free debug diagnostic only if the build/config declines it.
+    if let Err(e) = conn.execute_batch("PRAGMA cipher_memory_security = ON;") {
+        tracing::debug!(
+            code = ?e.sqlite_error_code(),
+            "cipher_memory_security pragma unsupported on this connection"
+        );
+    }
+    Ok(())
 }
 
 /// Verify the encryption key by running a trivial read.
@@ -280,7 +293,7 @@ pub fn migrate_plaintext_to_encrypted_with_authority(
                     | Stage::NeedsReconciliation
             ) && op.disposition() == "active"
             {
-                return match op.rollback(Some(&msg)) {
+                return match op.rollback_with_secrets(Some(&msg), secrets, primary_account, None) {
                     Ok(_) => Err(crate::DbError::Other(format!(
                         "migration failed ({msg}); the original family was restored — \
                          retry once the fault is resolved"
@@ -462,12 +475,19 @@ pub fn reconcile_pending_migration(
         if apply_pragma_key(&conn, &candidate).is_err() || verify_key(&conn).is_err() {
             continue;
         }
-        // Install absent-or-equal and read back.
-        let existing = secrets.secret_get(primary_account).ok().flatten();
-        match existing {
-            Some(k) if k == candidate => return Some(candidate),
-            Some(_) => continue, // never overwrite in reconciliation
-            None => {
+        // Install absent-or-equal and read back. NEVER collapse a read error
+        // into `None` (refuse reconciliation without mutation on Err).
+        match secrets.secret_get(primary_account) {
+            Ok(Some(k)) if k == candidate => return Some(candidate),
+            Ok(Some(_)) => continue, // never overwrite differing primary in reconciliation
+            Err(_) => {
+                tracing::warn!(
+                    operation = %op_id,
+                    "refusing migration reconciliation: primary key lookup failed"
+                );
+                continue;
+            }
+            Ok(None) => {
                 if secrets.secret_set(primary_account, candidate).is_ok()
                     && secrets.secret_get(primary_account).ok() == Some(Some(candidate))
                 {
@@ -481,6 +501,1013 @@ pub fn reconcile_pending_migration(
         }
     }
     None
+}
+
+/// Scan `.ferriscribe-transitions/*/{original,parked}/medical.db` for retained
+/// plaintext SQLite recovery copies left after a legacy migration or plaintext
+/// recovery. Rejects symlinks so external files are never misreported.
+/// Check whether `path` begins with a plaintext SQLite WAL magic header
+/// (`0x377f0682` little-endian or `0x377f0683` big-endian) without following
+/// symlinks.
+fn is_plaintext_wal(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 4 {
+        return false;
+    }
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(path)
+        }
+    };
+    let Ok(mut f) = file else {
+        return false;
+    };
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    magic == [0x37, 0x7f, 0x06, 0x82] || magic == [0x37, 0x7f, 0x06, 0x83]
+}
+
+/// Inspect `op_dir/journal.json` (without following symlinks) to see whether
+/// this transition operation is a plaintext-to-encrypted `migration` (whose
+/// preserved originals are guaranteed plaintext provenance).
+///
+/// NOTE (#R4-2): `native-recovery` is deliberately NOT inferred as plaintext
+/// from journal kind alone because recovering a plaintext backup over an
+/// existing encrypted database preserves an *encrypted* original under
+/// `original/`. `native-recovery` families are classified per-family from
+/// verified plaintext headers or an explicit durable `retirement-pending.json`
+/// subdir list.
+fn is_plaintext_migration_op(op_dir: &Path) -> bool {
+    let journal_path = op_dir.join("journal.json");
+    let Ok(meta) = std::fs::symlink_metadata(&journal_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&journal_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    matches!(val.get("kind").and_then(|v| v.as_str()), Some("migration"))
+}
+
+/// Ordered plaintext DB family members: sidecars FIRST, main DB LAST so any
+/// interrupted retirement retains the `medical.db` marker until all sidecars
+/// are gone, AND discovery also recognizes orphaned/partially-zeroed members (#R2-9, #R3-2).
+const PLAINTEXT_RETIRE_ORDER: &[&str] = &["medical.db-shm", "medical.db-wal", "medical.db"];
+
+/// Durable marker file written inside a transition op directory BEFORE any
+/// destructive overwrite begins and removed ONLY after every eligible member
+/// in that op directory has been durably shredded and unlinked (#R3-2, #R4-1, #R4-2).
+const RETIREMENT_PENDING_MARKER: &str = "retirement-pending.json";
+
+/// Durable per-op retirement intent identifying the EXACT preserved family
+/// subdirectories (`"original"` and/or `"parked"`) admitted as plaintext before
+/// any overwrite starts so retries never broaden deletion to encrypted copies (#R4-2).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RetirementPendingMarker {
+    version: u32,
+    subdirs: Vec<String>,
+}
+
+/// Read and parse `op_dir/retirement-pending.json` without following symlinks.
+fn read_pending_retirement_marker(op_dir: &Path) -> Option<RetirementPendingMarker> {
+    let marker = op_dir.join(RETIREMENT_PENDING_MARKER);
+    let meta = std::fs::symlink_metadata(&marker).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let bytes = {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&marker)
+                .ok()?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).ok()?;
+            buf
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::read(&marker).ok()?
+        }
+    };
+    let parsed: RetirementPendingMarker = serde_json::from_slice(&bytes).ok()?;
+    if parsed.version != 1 {
+        return None;
+    }
+    let valid_subdirs: Vec<String> = parsed
+        .subdirs
+        .into_iter()
+        .filter(|s| s == "original" || s == "parked")
+        .collect();
+    if valid_subdirs.is_empty() {
+        return None;
+    }
+    Some(RetirementPendingMarker {
+        version: 1,
+        subdirs: valid_subdirs,
+    })
+}
+
+/// Sync an already-pinned Unix directory descriptor and propagate any failure (#R4-3).
+#[cfg(unix)]
+fn sync_dir_fd_unix(dir_fd: std::os::unix::io::RawFd) -> DbResult<()> {
+    // SAFETY: `dir_fd` is a verified open directory descriptor owned by the caller.
+    if unsafe { libc::fsync(dir_fd) } != 0 {
+        return Err(crate::DbError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Durably record pending plaintext retirement intent for the exact eligible
+/// `subdirs` inside the pinned `op_fd` BEFORE overwriting any member file.
+///
+/// Hardening (#R4-1, #R4-2, #R4-3):
+/// - Creates new markers exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`).
+/// - If a marker already exists, opens WITHOUT `O_TRUNC`, validates regular
+///   file, exact `(st_dev, st_ino)` identity, and `st_nlink == 1` BEFORE any
+///   truncation or write (refusing symlinks and hard links).
+/// - Merges any existing valid `subdirs` with the newly eligible `subdirs`.
+/// - Calls `sync_all()` on the marker AND `fsync(op_fd)` on the pinned
+///   operation directory, propagating any failure before destructive work.
+#[cfg(unix)]
+fn persist_retirement_marker_unix(
+    op_fd: std::os::unix::io::RawFd,
+    subdirs: &[&str],
+) -> DbResult<()> {
+    use std::ffi::CString;
+    use std::io::{Read, Seek, Write};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let c_name = CString::new(RETIREMENT_PENDING_MARKER).expect("static marker name");
+
+    // 1. Try exclusive creation first so an existing file is NEVER truncated
+    //    before file-type and link-count validation.
+    let excl_fd = unsafe {
+        libc::openat(
+            op_fd,
+            c_name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+
+    let (mut file, mut merged_subdirs): (std::fs::File, Vec<String>) = if excl_fd >= 0 {
+        // SAFETY: `excl_fd` is a newly created descriptor owned by `f`.
+        let f = unsafe { std::fs::File::from_raw_fd(excl_fd) };
+        let mut open_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut open_st) } != 0 {
+            return Err(crate::DbError::Io(std::io::Error::last_os_error()));
+        }
+        if (open_st.st_mode & libc::S_IFMT) != libc::S_IFREG || open_st.st_nlink != 1 {
+            return Err(crate::DbError::Other(
+                "refusing unsafe newly created retirement marker".into(),
+            ));
+        }
+        let _ = unsafe { libc::fchmod(f.as_raw_fd(), 0o600) };
+        (f, Vec::new())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(crate::DbError::Io(err));
+        }
+        // Marker already exists: validate type, identity, and nlink == 1 BEFORE
+        // opening/modifying so a hard-linked marker can never truncate a victim inode.
+        let mut pre_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                op_fd,
+                c_name.as_ptr(),
+                &mut pre_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(crate::DbError::Io(std::io::Error::last_os_error()));
+        }
+        if (pre_st.st_mode & libc::S_IFMT) != libc::S_IFREG || pre_st.st_nlink != 1 {
+            return Err(crate::DbError::Other(
+                "refusing symlinked, non-regular, or hard-linked retirement marker".into(),
+            ));
+        }
+        let open_fd = unsafe {
+            libc::openat(
+                op_fd,
+                c_name.as_ptr(),
+                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if open_fd < 0 {
+            return Err(crate::DbError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `open_fd` is a valid opened descriptor owned by `f`.
+        let mut f = unsafe { std::fs::File::from_raw_fd(open_fd) };
+        let mut open_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut open_st) } != 0 {
+            return Err(crate::DbError::Io(std::io::Error::last_os_error()));
+        }
+        if (open_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || open_st.st_dev != pre_st.st_dev
+            || open_st.st_ino != pre_st.st_ino
+            || open_st.st_nlink != 1
+        {
+            return Err(crate::DbError::Other(
+                "refusing retirement marker whose identity or link count failed validation".into(),
+            ));
+        }
+        let mut existing_bytes = Vec::new();
+        f.read_to_end(&mut existing_bytes)
+            .map_err(crate::DbError::Io)?;
+        let existing_subs = serde_json::from_slice::<RetirementPendingMarker>(&existing_bytes)
+            .ok()
+            .filter(|m| m.version == 1)
+            .map(|m| {
+                m.subdirs
+                    .into_iter()
+                    .filter(|s| s == "original" || s == "parked")
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        // Only now (after validating regular + single-link + identity) truncate and rewrite.
+        f.set_len(0).map_err(crate::DbError::Io)?;
+        f.seek(std::io::SeekFrom::Start(0))
+            .map_err(crate::DbError::Io)?;
+        let _ = unsafe { libc::fchmod(f.as_raw_fd(), 0o600) };
+        (f, existing_subs)
+    };
+
+    for &sub in subdirs {
+        if (sub == "original" || sub == "parked") && !merged_subdirs.iter().any(|s| s == sub) {
+            merged_subdirs.push(sub.to_string());
+        }
+    }
+    let marker = RetirementPendingMarker {
+        version: 1,
+        subdirs: merged_subdirs,
+    };
+    let payload = serde_json::to_string(&marker)
+        .map_err(|e| crate::DbError::Other(format!("serialize retirement marker: {e}")))?;
+    file.write_all(payload.as_bytes())
+        .map_err(crate::DbError::Io)?;
+    file.sync_all().map_err(crate::DbError::Io)?;
+    drop(file);
+
+    // Sync the already-pinned operation directory and propagate failures (#R4-3).
+    sync_dir_fd_unix(op_fd)
+}
+
+#[cfg(unix)]
+fn remove_retirement_marker_unix(op_fd: std::os::unix::io::RawFd) -> DbResult<()> {
+    use std::ffi::CString;
+    let c_name = CString::new(RETIREMENT_PENDING_MARKER).expect("static marker name");
+    // SAFETY: `op_fd` is a verified open directory fd and `c_name` is NUL-terminated.
+    let rc = unsafe { libc::unlinkat(op_fd, c_name.as_ptr(), 0) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(crate::DbError::Io(err));
+    }
+    sync_dir_fd_unix(op_fd)
+}
+
+/// Shared classification rule for whether `sub_dir` (`original` or `parked`)
+/// inside `op_dir` holds retained plaintext or interrupted-retirement files.
+///
+/// Eligibility rules (#R3-2, #R4-2):
+/// 1. At least one regular non-symlink member in `PLAINTEXT_RETIRE_ORDER` exists.
+/// 2. Durable `pending_marker` explicitly lists `sub_name` (resumes partially
+///    zeroed files whose SQLite header was destroyed mid-shred WITHOUT broadening
+///    to any other subdirectory).
+/// 3. OR `is_migration_op` (`kind == "migration"`, guaranteed plaintext provenance).
+/// 4. OR verified plaintext evidence on THIS exact `sub_dir` (`is_plaintext_db`
+///    on existing `medical.db`, or `is_plaintext_wal` when `medical.db` is absent).
+///    An encrypted `medical.db` preserved by `native-recovery` returns `false`.
+fn sub_dir_has_retained_plaintext(
+    sub_name: &str,
+    sub_dir: &Path,
+    is_migration_op: bool,
+    pending_marker: Option<&RetirementPendingMarker>,
+) -> bool {
+    let any_member_exists = PLAINTEXT_RETIRE_ORDER.iter().any(|member| {
+        std::fs::symlink_metadata(sub_dir.join(member))
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+    });
+    if !any_member_exists {
+        return false;
+    }
+    if pending_marker.is_some_and(|m| m.subdirs.iter().any(|s| s == sub_name)) {
+        return true;
+    }
+    if is_migration_op {
+        return true;
+    }
+    let main_path = sub_dir.join("medical.db");
+    let main_exists = std::fs::symlink_metadata(&main_path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false);
+    if main_exists {
+        is_plaintext_db(&main_path).unwrap_or(false)
+    } else {
+        is_plaintext_wal(&sub_dir.join("medical.db-wal"))
+    }
+}
+
+/// Scan `.ferriscribe-transitions/` under `data_dir` for retained plaintext
+/// recovery members (`original/` and `parked/`).
+///
+/// Rejects symlinks at every directory level (`root`, `<op_id>`, `original`/`parked`)
+/// and on each member file. Discovers intact plaintext families, orphaned
+/// plaintext sidecars, AND partially overwritten files from an interrupted
+/// retirement via the exact-subdir `retirement-pending.json` marker and
+/// migration provenance — while never misclassifying encrypted originals
+/// preserved by `native-recovery` (#R2-9, #R3-2, #R4-2).
+pub fn find_retained_plaintext_recovery_copies(data_dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let root = data_dir.join(family_transition::TRANSITIONS_DIR_NAME);
+    if std::fs::symlink_metadata(&root)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return found;
+    }
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let op_dir = entry.path();
+        if std::fs::symlink_metadata(&op_dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let is_migration_op = is_plaintext_migration_op(&op_dir);
+        let pending_marker = read_pending_retirement_marker(&op_dir);
+        for sub in ["original", "parked"] {
+            let sub_dir = op_dir.join(sub);
+            if std::fs::symlink_metadata(&sub_dir)
+                .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            if !sub_dir_has_retained_plaintext(
+                sub,
+                &sub_dir,
+                is_migration_op,
+                pending_marker.as_ref(),
+            ) {
+                continue;
+            }
+            for member in PLAINTEXT_RETIRE_ORDER {
+                let candidate = sub_dir.join(member);
+                let is_regular = std::fs::symlink_metadata(&candidate)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false);
+                if is_regular {
+                    found.push(candidate);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Retire one member inside a pinned non-symlink transition subdirectory using
+/// handle-verified no-follow opening, hard-link rejection (`nlink > 1`),
+/// error-propagating zero-overwrite + fsync, and identity-checked unlink
+/// (#R2-1, #R3-3).
+#[cfg(unix)]
+fn retire_pinned_member_unix(sub_fd: std::os::unix::io::RawFd, name: &str) -> DbResult<bool> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let c_name =
+        CString::new(name).map_err(|_| crate::DbError::Other("invalid member filename".into()))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `sub_fd` is a verified open directory fd and `c_name` is NUL-terminated.
+    let rc = unsafe { libc::fstatat(sub_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(crate::DbError::Io(err));
+    }
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(crate::DbError::Other(
+            "refusing to retire symlinked plaintext recovery member".into(),
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(crate::DbError::Other(
+            "refusing to retire non-regular plaintext recovery member".into(),
+        ));
+    }
+    if st.st_nlink > 1 {
+        return Err(crate::DbError::Other(
+            "refusing to shred hard-linked plaintext recovery copy (nlink > 1)".into(),
+        ));
+    }
+
+    // Open through the pinned directory fd without following symlinks.
+    // SAFETY: `sub_fd` is a valid directory descriptor; returned fd is wrapped immediately.
+    let fd = unsafe {
+        libc::openat(
+            sub_fd,
+            c_name.as_ptr(),
+            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(crate::DbError::Io(err));
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned by `file`.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+
+    let mut open_st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a live fd.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut open_st) } != 0 {
+        return Err(crate::DbError::Io(std::io::Error::last_os_error()));
+    }
+    if (open_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || open_st.st_dev != st.st_dev
+        || open_st.st_ino != st.st_ino
+    {
+        return Err(crate::DbError::Other(
+            "plaintext recovery member changed identity during open".into(),
+        ));
+    }
+    if open_st.st_nlink > 1 {
+        return Err(crate::DbError::Other(
+            "refusing to shred hard-linked plaintext recovery copy (nlink > 1)".into(),
+        ));
+    }
+
+    // Propagate overwrite AND flush failures BEFORE unlinking so partially
+    // overwritten plaintext remains visible and retryable under the durable
+    // pending-retirement marker (#R3-3).
+    let len = open_st.st_size.max(0) as usize;
+    if len > 0 {
+        let zeros = vec![0u8; len.min(4 * 1024 * 1024)];
+        let mut written = 0usize;
+        while written < len {
+            let n = (len - written).min(zeros.len());
+            file.write_all(&zeros[..n]).map_err(crate::DbError::Io)?;
+            written += n;
+        }
+        file.sync_all().map_err(crate::DbError::Io)?;
+    }
+    drop(file);
+
+    // Re-verify the directory entry still points to the exact shredded inode.
+    let mut post_st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `sub_fd` and `c_name` are valid.
+    if unsafe {
+        libc::fstatat(
+            sub_fd,
+            c_name.as_ptr(),
+            &mut post_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(crate::DbError::Io(std::io::Error::last_os_error()));
+    }
+    if post_st.st_dev != open_st.st_dev || post_st.st_ino != open_st.st_ino {
+        return Err(crate::DbError::Other(
+            "plaintext recovery member changed identity before unlink".into(),
+        ));
+    }
+    // SAFETY: `sub_fd` and `c_name` are valid.
+    if unsafe { libc::unlinkat(sub_fd, c_name.as_ptr(), 0) } != 0 {
+        return Err(crate::DbError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn open_dir_child_nofollow(
+    parent_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid directory name")
+    })?;
+    // SAFETY: `parent_fd` is a live directory fd and `c_name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened directory descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Windows pinned-directory retirement helpers (#R3-1 & #R3-3):
+///
+/// Opens every intermediate directory (`canonical` -> `.ferriscribe-transitions`
+/// -> `<op_id>` -> `original`/`parked`) with `FILE_FLAG_BACKUP_SEMANTICS |
+/// FILE_FLAG_OPEN_REPARSE_POINT` and WITHOUT `FILE_SHARE_DELETE`. On Windows,
+/// omitting `FILE_SHARE_DELETE` on an open directory handle prevents any other
+/// process from renaming, deleting, or replacing that directory with a junction
+/// for the entire lifetime of the handle.
+#[cfg(windows)]
+mod win_retire {
+    use std::io::{self, Seek, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, FileDispositionInfo,
+        GetFileInformationByHandle, SetFileInformationByHandle,
+    };
+
+    use super::{PLAINTEXT_RETIRE_ORDER, RETIREMENT_PENDING_MARKER};
+    use crate::{DbError, DbResult};
+
+    const DIR_LOCK_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE; // no FILE_SHARE_DELETE
+    const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    fn get_info(f: &std::fs::File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `f` owns a valid Windows handle and `info` is valid for writes.
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    fn same_object(a: &BY_HANDLE_FILE_INFORMATION, b: &BY_HANDLE_FILE_INFORMATION) -> bool {
+        a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+            && a.nFileIndexHigh == b.nFileIndexHigh
+            && a.nFileIndexLow == b.nFileIndexLow
+    }
+
+    /// Open a directory without following reparse points and lock it against
+    /// rename/delete/junction-swap by omitting `FILE_SHARE_DELETE`.
+    pub(super) fn pin_dir_locked(path: &Path) -> io::Result<std::fs::File> {
+        let f = std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(DIR_LOCK_SHARE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let info = get_info(&f)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing reparse-point transition directory",
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected directory, found non-directory",
+            ));
+        }
+        Ok(f)
+    }
+
+    /// Persist `retirement-pending.json` inside a locked, verified `op_dir`
+    /// without ever truncating a pre-existing file prior to regular-file +
+    /// single-link (`nNumberOfLinks == 1`) validation (#R4-1, #R4-2).
+    pub(super) fn persist_marker(op_dir: &Path, subdirs: &[&str]) -> DbResult<()> {
+        use std::io::Read;
+        let marker = op_dir.join(RETIREMENT_PENDING_MARKER);
+        let excl = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&marker);
+
+        let (mut f, mut merged_subdirs) = match excl {
+            Ok(f) => {
+                let info = get_info(&f).map_err(DbError::Io)?;
+                if (info.dwFileAttributes
+                    & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                    != 0
+                    || info.nNumberOfLinks != 1
+                {
+                    return Err(DbError::Other(
+                        "refusing unsafe newly created retirement marker".into(),
+                    ));
+                }
+                (f, Vec::new())
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Existing marker: open WITHOUT truncation, validate regular
+                // non-reparse file + nNumberOfLinks == 1 before modifying.
+                let mut f = std::fs::OpenOptions::new()
+                    .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES)
+                    .share_mode(FILE_SHARE_READ)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&marker)
+                    .map_err(DbError::Io)?;
+                let info = get_info(&f).map_err(DbError::Io)?;
+                if (info.dwFileAttributes
+                    & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                    != 0
+                    || info.nNumberOfLinks != 1
+                {
+                    return Err(DbError::Other(
+                        "refusing reparse-point, directory, or hard-linked retirement marker"
+                            .into(),
+                    ));
+                }
+                let mut existing_bytes = Vec::new();
+                f.read_to_end(&mut existing_bytes).map_err(DbError::Io)?;
+                let existing_subs =
+                    serde_json::from_slice::<super::RetirementPendingMarker>(&existing_bytes)
+                        .ok()
+                        .filter(|m| m.version == 1)
+                        .map(|m| {
+                            m.subdirs
+                                .into_iter()
+                                .filter(|s| s == "original" || s == "parked")
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                f.set_len(0).map_err(DbError::Io)?;
+                f.seek(io::SeekFrom::Start(0)).map_err(DbError::Io)?;
+                (f, existing_subs)
+            }
+            Err(e) => return Err(DbError::Io(e)),
+        };
+
+        for &sub in subdirs {
+            if (sub == "original" || sub == "parked") && !merged_subdirs.iter().any(|s| s == sub) {
+                merged_subdirs.push(sub.to_string());
+            }
+        }
+        let payload = serde_json::to_string(&super::RetirementPendingMarker {
+            version: 1,
+            subdirs: merged_subdirs,
+        })
+        .map_err(|e| DbError::Other(format!("serialize retirement marker: {e}")))?;
+        f.write_all(payload.as_bytes()).map_err(DbError::Io)?;
+        f.sync_all().map_err(DbError::Io)?;
+        Ok(())
+    }
+
+    pub(super) fn remove_marker(op_dir: &Path) -> DbResult<()> {
+        let marker = op_dir.join(RETIREMENT_PENDING_MARKER);
+        match std::fs::remove_file(&marker) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(DbError::Io(e)),
+        }
+    }
+
+    /// Retire one member inside a locked, non-reparse `sub_dir` (whose
+    /// ancestor chain is held open without `FILE_SHARE_DELETE` by the caller).
+    /// Rejects reparse points, directories, and hard links (`nlink > 1`),
+    /// propagates all overwrite/sync errors before unlinking, and deletes
+    /// through a handle-verified `FileDispositionInfo` call.
+    pub(super) fn retire_member_in_locked_dir(sub_dir: &Path, name: &str) -> DbResult<bool> {
+        let target = sub_dir.join(name);
+        let pin = match std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_DATA | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&target)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(DbError::Io(e)),
+        };
+        let pin_info = get_info(&pin).map_err(DbError::Io)?;
+        if (pin_info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+            != 0
+        {
+            return Err(DbError::Other(
+                "refusing to retire reparse point or non-regular plaintext recovery member".into(),
+            ));
+        }
+        if pin_info.nNumberOfLinks > 1 {
+            return Err(DbError::Other(
+                "refusing to shred hard-linked plaintext recovery copy (nlink > 1)".into(),
+            ));
+        }
+
+        let len = ((pin_info.nFileSizeHigh as u64) << 32) | (pin_info.nFileSizeLow as u64);
+        if len > 0 {
+            let mut w = std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_DATA | FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_ALL)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&target)
+                .map_err(DbError::Io)?;
+            let w_info = get_info(&w).map_err(DbError::Io)?;
+            if (w_info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                != 0
+                || !same_object(&pin_info, &w_info)
+            {
+                return Err(DbError::Other(
+                    "plaintext recovery member changed identity during writable reopen".into(),
+                ));
+            }
+            if w_info.nNumberOfLinks > 1 {
+                return Err(DbError::Other(
+                    "refusing to shred hard-linked plaintext recovery copy (nlink > 1)".into(),
+                ));
+            }
+            w.seek(io::SeekFrom::Start(0)).map_err(DbError::Io)?;
+            let zeros = vec![0u8; (len as usize).min(4 * 1024 * 1024)];
+            let mut written = 0u64;
+            while written < len {
+                let n = ((len - written) as usize).min(zeros.len());
+                w.write_all(&zeros[..n]).map_err(DbError::Io)?;
+                written += n as u64;
+            }
+            w.sync_all().map_err(DbError::Io)?;
+            drop(w);
+        }
+
+        let del = std::fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&target)
+            .map_err(DbError::Io)?;
+        let del_info = get_info(&del).map_err(DbError::Io)?;
+        if (del_info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+            != 0
+            || !same_object(&pin_info, &del_info)
+        {
+            return Err(DbError::Other(
+                "plaintext recovery member changed identity before delete".into(),
+            ));
+        }
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: `del` is a valid handle opened with DELETE access and `disp` is live.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                del.as_raw_handle() as HANDLE,
+                FileDispositionInfo,
+                (&disp as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(DbError::Io(io::Error::last_os_error()));
+        }
+        drop(del);
+        drop(pin);
+        Ok(true)
+    }
+}
+
+/// Explicitly retire retained plaintext recovery copies under
+/// `.ferriscribe-transitions/` after verifying the live `medical.db` is
+/// encrypted (non-plaintext) and the caller holds an exclusive lease covering
+/// `data_dir`.
+///
+/// Hardening (#R2-1, #R2-9, #R3-1, #R3-2, #R3-3):
+/// - Pins every intermediate directory (`canonical` -> `.ferriscribe-transitions`
+///   -> `<op_id>` -> `original`/`parked`) without following symlinks/junctions
+///   (on Windows, holds directory handles without `FILE_SHARE_DELETE` so the
+///   kernel prevents directory replacement throughout classification & delete).
+/// - Persists a durable `retirement-pending.json` marker BEFORE any destructive
+///   write and removes it ONLY after every member is durably shredded and
+///   unlinked — interrupted overwrites remain discoverable even if the SQLite
+///   header was already zeroed.
+/// - Refuses symlinks, non-regular files, and hard links (`nlink > 1`) before
+///   any destructive write.
+/// - Propagates overwrite and `sync_all` errors before unlinking or incrementing
+///   the retired count.
+/// - Retires sidecars (`medical.db-shm`, `medical.db-wal`) BEFORE `medical.db`.
+pub fn retire_plaintext_recovery_copies(data_dir: &Path, proof: &DataDirLease) -> DbResult<usize> {
+    let canonical = std::fs::canonicalize(data_dir)
+        .map_err(|e| crate::DbError::Other(format!("canonicalize data dir: {e}")))?;
+    if proof.canonical_dir() != canonical {
+        return Err(crate::DbError::Other(
+            "ownership proof does not cover this data directory".into(),
+        ));
+    }
+    let live_db = canonical.join("medical.db");
+    if !live_db.is_file() || is_plaintext_db(&live_db)? {
+        return Err(crate::DbError::Other(
+            "refusing to retire plaintext recovery copies while live medical.db is absent or unencrypted".into(),
+        ));
+    }
+
+    let root = canonical.join(family_transition::TRANSITIONS_DIR_NAME);
+    match std::fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(crate::DbError::Io(e)),
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(crate::DbError::Other(
+                "refusing symlinked transitions directory".into(),
+            ));
+        }
+        Ok(m) if !m.is_dir() => return Ok(0),
+        Ok(_) => {}
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let base_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&canonical)
+            .map_err(crate::DbError::Io)?;
+        let root_fd = open_dir_child_nofollow(
+            base_fd.as_raw_fd(),
+            std::ffi::OsStr::new(family_transition::TRANSITIONS_DIR_NAME),
+        )
+        .map_err(crate::DbError::Io)?;
+
+        let mut retired = 0usize;
+        let entries = std::fs::read_dir(&root).map_err(crate::DbError::Io)?;
+        for entry in entries {
+            let entry = entry.map_err(crate::DbError::Io)?;
+            let op_name = entry.file_name();
+            let op_dir = entry.path();
+            let op_meta = match std::fs::symlink_metadata(&op_dir) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if op_meta.file_type().is_symlink() || !op_meta.is_dir() {
+                continue;
+            }
+            let op_fd = match open_dir_child_nofollow(root_fd.as_raw_fd(), &op_name) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let is_migration_op = is_plaintext_migration_op(&op_dir);
+            let pending_marker = read_pending_retirement_marker(&op_dir);
+
+            let mut subs_to_retire = Vec::new();
+            for sub in ["original", "parked"] {
+                let sub_dir = op_dir.join(sub);
+                let sub_meta = match std::fs::symlink_metadata(&sub_dir) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(crate::DbError::Io(e)),
+                };
+                if sub_meta.file_type().is_symlink() {
+                    return Err(crate::DbError::Other(
+                        "refusing symlinked transition family directory".into(),
+                    ));
+                }
+                if !sub_meta.is_dir() {
+                    continue;
+                }
+                if sub_dir_has_retained_plaintext(
+                    sub,
+                    &sub_dir,
+                    is_migration_op,
+                    pending_marker.as_ref(),
+                ) {
+                    subs_to_retire.push(sub);
+                }
+            }
+            if subs_to_retire.is_empty() {
+                if pending_marker.is_some() {
+                    remove_retirement_marker_unix(op_fd.as_raw_fd())?;
+                }
+                continue;
+            }
+
+            // Persist durable retirement intent for the exact eligible subdirs
+            // BEFORE any destructive overwrite (#R3-2, #R4-1, #R4-2, #R4-3).
+            persist_retirement_marker_unix(op_fd.as_raw_fd(), &subs_to_retire)?;
+
+            for sub in subs_to_retire {
+                let sub_fd = open_dir_child_nofollow(op_fd.as_raw_fd(), std::ffi::OsStr::new(sub))
+                    .map_err(crate::DbError::Io)?;
+                for member in PLAINTEXT_RETIRE_ORDER {
+                    if retire_pinned_member_unix(sub_fd.as_raw_fd(), member)? {
+                        retired += 1;
+                    }
+                }
+                // Durably commit member unlinks inside `sub_fd` before clearing
+                // the op-level pending marker (#R4-3).
+                sync_dir_fd_unix(sub_fd.as_raw_fd())?;
+            }
+
+            // Only clear the durable marker once every member has been durably
+            // overwritten, synced, and unlinked.
+            remove_retirement_marker_unix(op_fd.as_raw_fd())?;
+        }
+        drop(root_fd);
+        drop(base_fd);
+        Ok(retired)
+    }
+
+    #[cfg(windows)]
+    {
+        // Pin canonical -> .ferriscribe-transitions without FILE_SHARE_DELETE
+        // so neither can be replaced by a junction while retirement runs (#R3-1).
+        let _base_lock = win_retire::pin_dir_locked(&canonical).map_err(crate::DbError::Io)?;
+        let _root_lock = win_retire::pin_dir_locked(&root).map_err(crate::DbError::Io)?;
+
+        let mut retired = 0usize;
+        let entries = std::fs::read_dir(&root).map_err(crate::DbError::Io)?;
+        for entry in entries {
+            let entry = entry.map_err(crate::DbError::Io)?;
+            let op_dir = entry.path();
+            let _op_lock = match win_retire::pin_dir_locked(&op_dir) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            let is_migration_op = is_plaintext_migration_op(&op_dir);
+            let pending_marker = read_pending_retirement_marker(&op_dir);
+
+            let mut pinned_subs = Vec::new();
+            let mut sub_names = Vec::new();
+            for sub in ["original", "parked"] {
+                let sub_dir = op_dir.join(sub);
+                let sub_lock = match win_retire::pin_dir_locked(&sub_dir) {
+                    Ok(h) => h,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(crate::DbError::Io(e)),
+                };
+                if sub_dir_has_retained_plaintext(
+                    sub,
+                    &sub_dir,
+                    is_migration_op,
+                    pending_marker.as_ref(),
+                ) {
+                    pinned_subs.push((sub_dir, sub_lock));
+                    sub_names.push(sub);
+                }
+            }
+            if pinned_subs.is_empty() {
+                if pending_marker.is_some() {
+                    win_retire::remove_marker(&op_dir)?;
+                }
+                continue;
+            }
+
+            win_retire::persist_marker(&op_dir, &sub_names)?;
+            for (sub_dir, _sub_lock) in pinned_subs {
+                for member in PLAINTEXT_RETIRE_ORDER {
+                    if win_retire::retire_member_in_locked_dir(&sub_dir, member)? {
+                        retired += 1;
+                    }
+                }
+            }
+            win_retire::remove_marker(&op_dir)?;
+        }
+        Ok(retired)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(crate::DbError::Other(
+            "plaintext retirement requires Unix or Windows pinned directory handle verification"
+                .into(),
+        ))
+    }
 }
 
 fn transition_err(e: family_transition::TransitionError) -> crate::DbError {
@@ -529,13 +1556,23 @@ fn checkpoint_status(conn: &Connection) -> DbResult<CheckpointStatus> {
 fn checkpoint_and_clear_wal(db_path: &Path) -> DbResult<()> {
     let conn = Connection::open(db_path)
         .map_err(|e| crate::DbError::Other(format!("wal checkpoint open: {e}")))?;
+    // Establish SQLite-level writer exclusion BEFORE checkpointing so a
+    // foreign writer cannot commit new frames between checkpoint and
+    // normalization. Never drop the connection and unlink sidecars unlocked.
+    conn.execute_batch("PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE;")
+        .map_err(|e| crate::DbError::Other(format!("wal exclusive lock setup: {e}")))?;
+    conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
+        .map_err(|e| {
+            crate::DbError::Other(format!(
+                "cannot establish exclusive SQLite writer lock before checkpoint: {e}"
+            ))
+        })?;
     let status = checkpoint_status(&conn)?;
     let CheckpointStatus {
         busy,
         log,
         checkpointed,
     } = status;
-    drop(conn);
     if status.diagnostic().is_some() && busy != 0 {
         return Err(crate::DbError::Other(format!(
             "wal checkpoint did not complete (busy={busy}): another connection still holds \
@@ -548,22 +1585,24 @@ fn checkpoint_and_clear_wal(db_path: &Path) -> DbResult<()> {
              refusing to drop sidecar files that may contain committed transactions"
         )));
     }
-    // D1/D4: propagate REAL sidecar removal failures; a successful
-    // checkpoint must not be reported as clean when a sidecar survives.
-    // An already-absent sidecar (ENOENT) is the desired end state, not a
-    // cleanup failure — a WAL-less plaintext DB legitimately has neither
-    // -wal nor -shm, and treating absence as fatal would block migration.
-    for sidecar in wal_sidecar_paths(db_path) {
-        match std::fs::remove_file(&sidecar) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(crate::DbError::Other(format!(
-                    "remove sidecar {}: {e}",
-                    sidecar.display()
-                )));
-            }
-        }
+    // Transition out of WAL mode while holding SQLite's exclusive lock so
+    // SQLite itself removes -wal and -shm atomically under writer exclusion.
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+        .map_err(|e| crate::DbError::Other(format!("leave WAL mode under exclusive lock: {e}")))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(crate::DbError::Other(format!(
+            "could not leave WAL mode under exclusive lock (journal_mode={mode}); \
+             refusing to continue"
+        )));
+    }
+    let _ = conn.execute_batch("PRAGMA locking_mode = NORMAL; SELECT count(*) FROM sqlite_master;");
+    drop(conn);
+    if wal_has_frames(db_path) {
+        return Err(crate::DbError::Other(
+            "WAL sidecar still contains frames after exclusive checkpoint — refusing migration"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -974,14 +2013,29 @@ mod tests {
     fn migration_folds_wal_frames_and_clears_sidecars() {
         let _g = MigGuard::acquire();
         let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
         let data = dir.path().join("data");
+        std::fs::create_dir_all(&src).unwrap();
         std::fs::create_dir_all(&data).unwrap();
+        let src_path = src.join("medical.db");
         let path = data.join("medical.db");
-        // A crashed plaintext session: committed frames live only in -wal.
-        let writer = Connection::open(&path).unwrap();
-        writer
-            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (42);")
+        // Simulate a crashed plaintext session: committed frames live only in
+        // -wal, and no live foreign writer holds SQLite locks anymore.
+        {
+            let writer = Connection::open(&src_path).unwrap();
+            writer
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; \
+                     CREATE TABLE t(x); INSERT INTO t VALUES (42);",
+                )
+                .unwrap();
+            std::fs::copy(&src_path, &path).unwrap();
+            std::fs::copy(
+                src_path.with_file_name("medical.db-wal"),
+                path.with_file_name("medical.db-wal"),
+            )
             .unwrap();
+        }
         assert!(path.with_file_name("medical.db-wal").exists());
         let lease = crate::ownership::try_acquire_exclusive(&data, LeaseMode::AppOwner).unwrap();
         let store = MemStore::default();
@@ -996,6 +2050,36 @@ mod tests {
             .query_row("SELECT x FROM t", [], |r| r.get(0))
             .unwrap();
         assert_eq!(x, 42, "the WAL-committed row made it into the encrypted DB");
+        // Finding #10: retained plaintext recovery copy is detectable and explicitly retirable.
+        assert!(
+            !find_retained_plaintext_recovery_copies(&data).is_empty(),
+            "retained plaintext recovery copy must be reported"
+        );
+        let retired = retire_plaintext_recovery_copies(&data, &lease).expect("retire plaintext");
+        assert!(retired >= 1);
+        assert!(find_retained_plaintext_recovery_copies(&data).is_empty());
+    }
+
+    #[test]
+    fn open_foreign_writer_blocks_wal_checkpoint_and_preserves_wal() {
+        let _g = MigGuard::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let path = data.join("medical.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (42);")
+            .unwrap();
+        let lease = crate::ownership::try_acquire_exclusive(&data, LeaseMode::AppOwner).unwrap();
+        let store = MemStore::default();
+        let err = migrate_plaintext_to_encrypted(&path, &lease, &store, PRIMARY).unwrap_err();
+        assert!(
+            err.to_string().contains("exclusive SQLite writer lock")
+                || err.to_string().contains("checkpoint"),
+            "unexpected error: {err}"
+        );
+        assert!(path.with_file_name("medical.db-wal").exists());
     }
 
     // ── D1 (DB-05) guards, retained under the coordinator path ─────────
@@ -1295,5 +2379,193 @@ mod tests {
             !msg.contains("171, 171"),
             "error must never format raw key bytes: {msg}"
         );
+    }
+
+    #[test]
+    fn retire_plaintext_rejects_hardlinks_and_resumes_orphan_wal_sidecars() {
+        let _g = MigGuard::acquire();
+        let fx = fixture("retire-hardening");
+        let store = MemStore::default();
+        let _outcome =
+            migrate_plaintext_to_encrypted(&fx.db, &fx._lease, &store, PRIMARY).expect("migrate");
+
+        // Discover retained plaintext copies immediately after migration.
+        let before = find_retained_plaintext_recovery_copies(&fx.data);
+        assert!(
+            !before.is_empty(),
+            "post-migration plaintext recovery copies must be discovered"
+        );
+
+        // Hard-link probe (R2-1): replacing an original/medical.db with a hard
+        // link to an unrelated victim file must refuse retirement WITHOUT
+        // zeroing the victim inode.
+        let victim = fx.data.join("unrelated-victim.dat");
+        std::fs::write(&victim, b"SQLite format 3\0victim-must-survive").unwrap();
+        let first_main = before
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("medical.db"))
+            .expect("retained medical.db")
+            .clone();
+        std::fs::remove_file(&first_main).unwrap();
+        std::fs::hard_link(&victim, &first_main).unwrap();
+
+        let err = retire_plaintext_recovery_copies(&fx.data, &fx._lease)
+            .expect_err("hard-linked retained copy must be refused");
+        assert!(
+            err.to_string().contains("hard-linked"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"SQLite format 3\0victim-must-survive",
+            "victim inode must remain completely untouched"
+        );
+
+        // Simulate an interrupted overwrite where the first 4 KiB of medical.db
+        // were already zeroed (destroying its SQLite header) while plaintext tail
+        // bytes remain (#R3-2). Both discovery and retirement MUST still find
+        // and finish retiring it via the migration journal / durable marker.
+        std::fs::remove_file(&first_main).unwrap();
+        let mut partial_zero = vec![0u8; 4096];
+        partial_zero.extend_from_slice(b"PLAINTEXT_TAIL_MUST_BE_DISCOVERED_AND_RETIRED");
+        std::fs::write(&first_main, &partial_zero).unwrap();
+
+        let orphan_wal = first_main.parent().unwrap().join("medical.db-wal");
+        let mut wal_bytes = vec![0x37, 0x7f, 0x06, 0x82];
+        wal_bytes.extend_from_slice(&[0x42u8; 64]);
+        std::fs::write(&orphan_wal, &wal_bytes).unwrap();
+
+        let with_partial = find_retained_plaintext_recovery_copies(&fx.data);
+        assert!(
+            with_partial.iter().any(|p| p == &first_main),
+            "partially zeroed medical.db (header destroyed) must remain discoverable"
+        );
+        assert!(
+            with_partial.iter().any(|p| p == &orphan_wal),
+            "orphan plaintext WAL must remain discoverable"
+        );
+
+        let retired = retire_plaintext_recovery_copies(&fx.data, &fx._lease)
+            .expect("clean retirement must succeed");
+        assert!(retired >= 2);
+        assert!(
+            !first_main.exists(),
+            "partially zeroed main must be retired"
+        );
+        assert!(!orphan_wal.exists(), "orphan WAL must be retired");
+        assert!(
+            find_retained_plaintext_recovery_copies(&fx.data).is_empty(),
+            "zero retained plaintext copies should remain after retirement"
+        );
+    }
+
+    #[test]
+    fn retire_plaintext_refuses_hardlinked_marker_without_truncating_victim() {
+        let _g = MigGuard::acquire();
+        let fx = fixture("marker-hardlink");
+        let store = MemStore::default();
+        let outcome =
+            migrate_plaintext_to_encrypted(&fx.db, &fx._lease, &store, PRIMARY).expect("migrate");
+
+        let op_dir = fx
+            .data
+            .join(family_transition::TRANSITIONS_DIR_NAME)
+            .join(&outcome.operation_id);
+        let victim = fx.data.join("marker-victim.bin");
+        let victim_bytes = b"CRITICAL_LIVE_DATA_MUST_NOT_BE_TRUNCATED";
+        std::fs::write(&victim, victim_bytes).unwrap();
+        std::fs::hard_link(&victim, op_dir.join(RETIREMENT_PENDING_MARKER)).unwrap();
+
+        let err = retire_plaintext_recovery_copies(&fx.data, &fx._lease)
+            .expect_err("hard-linked retirement marker must be refused");
+        assert!(
+            err.to_string().contains("hard-linked")
+                || err.to_string().contains("retirement marker"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            victim_bytes,
+            "hard-linked marker victim must never be truncated or overwritten"
+        );
+    }
+
+    #[test]
+    fn native_recovery_encrypted_original_is_never_classified_or_deleted_as_plaintext() {
+        let _g = MigGuard::acquire();
+        let fx = fixture("native-recovery-enc-orig");
+        let store = MemStore::default();
+        let outcome =
+            migrate_plaintext_to_encrypted(&fx.db, &fx._lease, &store, PRIMARY).expect("migrate");
+
+        // Retire the migration's plaintext copies first so data_dir starts clean.
+        let _ = retire_plaintext_recovery_copies(&fx.data, &fx._lease).unwrap();
+        assert!(find_retained_plaintext_recovery_copies(&fx.data).is_empty());
+
+        // Simulate a `native-recovery` transition that preserved an ENCRYPTED
+        // original medical.db under `original/` (non-SQLite-plaintext header),
+        // alongside a separate `parked/` plaintext recovery copy.
+        let op_dir = fx
+            .data
+            .join(family_transition::TRANSITIONS_DIR_NAME)
+            .join("native-rec-op-1");
+        let orig_dir = op_dir.join("original");
+        let parked_dir = op_dir.join("parked");
+        std::fs::create_dir_all(&orig_dir).unwrap();
+        std::fs::create_dir_all(&parked_dir).unwrap();
+        std::fs::write(
+            op_dir.join("journal.json"),
+            r#"{"kind":"native-recovery","stage":"committed"}"#,
+        )
+        .unwrap();
+
+        // Copy the real encrypted live medical.db into `original/medical.db`.
+        let enc_bytes = std::fs::read(&fx.db).unwrap();
+        assert!(!is_plaintext_db(&fx.db).unwrap());
+        let orig_enc = orig_dir.join("medical.db");
+        std::fs::write(&orig_enc, &enc_bytes).unwrap();
+
+        // Case A: ONLY encrypted original exists → discovery returns 0, retirement deletes 0.
+        assert!(
+            find_retained_plaintext_recovery_copies(&fx.data).is_empty(),
+            "encrypted original in native-recovery must not be classified as plaintext"
+        );
+        assert_eq!(
+            retire_plaintext_recovery_copies(&fx.data, &fx._lease).unwrap(),
+            0
+        );
+        assert_eq!(
+            std::fs::read(&orig_enc).unwrap(),
+            enc_bytes,
+            "encrypted original must survive untouched"
+        );
+
+        // Case B: Add a partially-zeroed file in `parked/` with an explicit
+        // durable marker listing ONLY `["parked"]` → retirement must retire
+        // `parked/` and STILL preserve encrypted `original/medical.db`!
+        let parked_main = parked_dir.join("medical.db");
+        std::fs::write(&parked_main, vec![0u8; 4096]).unwrap();
+        std::fs::write(
+            op_dir.join(RETIREMENT_PENDING_MARKER),
+            r#"{"version":1,"subdirs":["parked"]}"#,
+        )
+        .unwrap();
+
+        let found = find_retained_plaintext_recovery_copies(&fx.data);
+        assert_eq!(found, vec![parked_main.clone()]);
+
+        let retired = retire_plaintext_recovery_copies(&fx.data, &fx._lease).unwrap();
+        assert_eq!(retired, 1);
+        assert!(!parked_main.exists(), "marked parked copy must be retired");
+        assert!(
+            !op_dir.join(RETIREMENT_PENDING_MARKER).exists(),
+            "marker must be cleaned up after completion"
+        );
+        assert_eq!(
+            std::fs::read(&orig_enc).unwrap(),
+            enc_bytes,
+            "encrypted original must NEVER be deleted by exact-subdir retry"
+        );
+        let _ = outcome;
     }
 }

@@ -153,6 +153,45 @@ fn map_lock_err(lock_path: PathBuf, e: std::io::Error) -> OwnershipError {
 /// incompatible holder exists. This is the acquisition the app's `run()`
 /// must complete BEFORE keychain access, `AppState::initialize`,
 /// migrations or sweeps (DB-07).
+fn open_lock_file_nofollow(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(lock_path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock file entry is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(lock_path)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlinked or non-regular lock file",
+            ));
+        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+    }
+}
+
 pub fn try_acquire_exclusive(
     data_dir: &Path,
     mode: LeaseMode,
@@ -165,12 +204,7 @@ pub fn try_acquire_exclusive(
     // only for exclusive holders (the app first launch, maintenance).
     std::fs::create_dir_all(data_dir).map_err(|e| OwnershipError::Io(data_dir.to_path_buf(), e))?;
     let lock_path = lock_path_for(data_dir)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
+    let file = open_lock_file_nofollow(&lock_path)
         .map_err(|e| OwnershipError::Io(lock_path.clone(), e))?;
     file.try_lock_exclusive()
         .map_err(|e| map_lock_err(lock_path.clone(), e))?;
@@ -195,12 +229,7 @@ pub fn try_acquire_shared(data_dir: &Path) -> Result<DataDirLease, OwnershipErro
         OwnershipError::Canonicalize(p, _) => OwnershipError::DataDirMissing(p),
         other => other,
     })?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
+    let file = open_lock_file_nofollow(&lock_path)
         .map_err(|e| OwnershipError::Io(lock_path.clone(), e))?;
     file.try_lock_shared()
         .map_err(|e| map_lock_err(lock_path.clone(), e.into()))?;
@@ -343,12 +372,7 @@ pub fn try_acquire_artifact_guard(
     let canonical = std::fs::canonicalize(data_dir)
         .map_err(|e| ArtifactGuardError::UnsupportedFilesystem(data_dir.to_path_buf(), e))?;
     let lock_path = canonical.join(ARTIFACT_LOCK_FILE_NAME);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
+    let file = open_lock_file_nofollow(&lock_path)
         .map_err(|e| ArtifactGuardError::Io(lock_path.clone(), e))?;
     // Invoke fs2::FileExt EXPLICITLY for both modes (parent note
     // PARENT-STAGE02-LOCK-ERROR-DELTA-20261105): the inherent

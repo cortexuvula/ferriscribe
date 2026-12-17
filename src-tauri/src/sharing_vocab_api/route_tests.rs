@@ -69,9 +69,7 @@ async fn test_app_with_db(db: Arc<Database>) -> TestApp {
         data_dir: tmp.path().to_path_buf(),
         app_handle: app.handle().clone(),
         merge_lock: Arc::new(tokio::sync::Mutex::new(())),
-        fail_limiter: Arc::new(std::sync::Mutex::new(
-            medical_security::rate_limiter::RateLimiter::new(5),
-        )),
+        fail_limiter: Arc::new(medical_security::rate_limiter::AuthAdmissionGuard::new(5)),
         jobs,
     };
     TestApp {

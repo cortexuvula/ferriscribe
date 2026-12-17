@@ -93,6 +93,21 @@ fn parse_lww_timestamp(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 /// across the two stored formats (`' '` < `T`, `Z` vs `+00:00`), so both
 /// sides are parsed. Unparseable timestamps sort as the OLDEST value —
 /// legacy or corrupt data must not win delete/restore decisions.
+/// Validate that a wire timestamp string parses as RFC 3339 or SQLite UTC
+/// `YYYY-MM-DD HH:MM:SS` before persisting it. Never interpolates the rejected
+/// value into the error message (AGENTS.md PHI rule).
+fn validate_sync_timestamp(ts: &str, label: &'static str) -> DbResult<()> {
+    if chrono::DateTime::parse_from_rfc3339(ts).is_ok()
+        || chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S").is_ok()
+    {
+        Ok(())
+    } else {
+        Err(DbError::Constraint(format!(
+            "invalid sync timestamp format in {label}"
+        )))
+    }
+}
+
 pub fn cmp_lww_timestamps(a: &str, b: &str) -> std::cmp::Ordering {
     match (parse_lww_timestamp(a), parse_lww_timestamp(b)) {
         (Some(x), Some(y)) => x.cmp(&y),
@@ -858,6 +873,42 @@ impl ContentSyncRepo {
         let mut conflicts: Vec<MergeConflict> = Vec::new();
         let mut changed: Vec<String> = Vec::new();
 
+        // Bounded payload validation BEFORE opening any write transaction or
+        // cloning field maps (Finding #41 & #36): reject oversized batches,
+        // wide field maps, oversized field values, and malformed timestamps.
+        const MAX_SYNC_BATCH_RECORDINGS: usize = 500;
+        const MAX_SYNC_FIELDS_PER_RECORDING: usize = 32;
+        const MAX_SYNC_FIELD_VALUE_BYTES: usize = 4 * 1024 * 1024;
+        if remotes.len() > MAX_SYNC_BATCH_RECORDINGS {
+            return Err(DbError::Constraint(format!(
+                "sync batch exceeds maximum recording count ({MAX_SYNC_BATCH_RECORDINGS})"
+            )));
+        }
+        for remote in remotes {
+            if remote.fields.len() > MAX_SYNC_FIELDS_PER_RECORDING {
+                return Err(DbError::Constraint(format!(
+                    "sync recording exceeds maximum field count ({MAX_SYNC_FIELDS_PER_RECORDING})"
+                )));
+            }
+            validate_sync_timestamp(&remote.created_at, "created_at")?;
+            validate_sync_timestamp(&remote.updated_at, "updated_at")?;
+            if let Some(del) = remote.deleted_at.as_deref() {
+                validate_sync_timestamp(del, "deleted_at")?;
+            }
+            for fv in remote.fields.values() {
+                validate_sync_timestamp(&fv.updated_at, "field.updated_at")?;
+                let approx_bytes = match &fv.value {
+                    serde_json::Value::String(s) => s.len(),
+                    other => other.to_string().len(),
+                };
+                if approx_bytes > MAX_SYNC_FIELD_VALUE_BYTES {
+                    return Err(DbError::Constraint(format!(
+                        "sync field value exceeds maximum size ({MAX_SYNC_FIELD_VALUE_BYTES} bytes)"
+                    )));
+                }
+            }
+        }
+
         // Whole batch inside one IMMEDIATE transaction: acquires the WAL write
         // lock up front (avoiding `SQLITE_BUSY_SNAPSHOT` on read-then-write
         // upgrades) and rolls back all writes on any error.
@@ -870,7 +921,7 @@ impl ContentSyncRepo {
                 Err(e) => {
                     return Err(DbError::UuidParse(
                         e.to_string(),
-                        format!("SyncRecording.id = {id_str}"),
+                        "SyncRecording.id".to_string(),
                     ));
                 }
             };
@@ -973,14 +1024,15 @@ impl ContentSyncRepo {
                 }
                 Self::insert_remote_recording(conn, remote)?;
                 for (field, value) in &remote.fields {
-                    Self::apply_field(conn, id_str, field, &value.value)?;
-                    Self::upsert_revision(
-                        conn,
-                        &id,
-                        field,
-                        &value.updated_at,
-                        value.origin_device.as_deref(),
-                    )?;
+                    if Self::apply_field(conn, id_str, field, &value.value)? {
+                        Self::upsert_revision(
+                            conn,
+                            &id,
+                            field,
+                            &value.updated_at,
+                            value.origin_device.as_deref(),
+                        )?;
+                    }
                 }
                 // Stamp the synced_from marker AFTER the field merge loop,
                 // so it survives even if the sender's metadata field
@@ -1048,6 +1100,7 @@ impl ContentSyncRepo {
                 .collect();
 
             let mut row_changed = false;
+            let mut applied_max_ts: Option<&str> = None;
             for (field, remote_value) in &remote.fields {
                 // Stage14 E1a: for the metadata column, the logical synopsis
                 // target's delta must be observed BEFORE the winning write
@@ -1059,22 +1112,33 @@ impl ContentSyncRepo {
                 };
                 match local_map.get(field.as_str()) {
                     None => {
-                        // No local revision → remote wins by default.
-                        Self::apply_field(conn, id_str, field, &remote_value.value)?;
-                        Self::upsert_revision(
-                            conn,
-                            &id,
-                            field,
-                            &remote_value.updated_at,
-                            remote_value.origin_device.as_deref(),
-                        )?;
-                        Self::advance_identity_for_winning_field(
-                            conn,
-                            &id,
-                            field.as_str(),
-                            synopsis_before,
-                        )?;
-                        row_changed = true;
+                        // No local revision → remote wins by default, ONLY if
+                        // the field is recognized and accepted by `apply_field`.
+                        if Self::apply_field(conn, id_str, field, &remote_value.value)? {
+                            Self::upsert_revision(
+                                conn,
+                                &id,
+                                field,
+                                &remote_value.updated_at,
+                                remote_value.origin_device.as_deref(),
+                            )?;
+                            Self::advance_identity_for_winning_field(
+                                conn,
+                                &id,
+                                field.as_str(),
+                                synopsis_before,
+                            )?;
+                            row_changed = true;
+                            applied_max_ts = Some(match applied_max_ts {
+                                Some(cur)
+                                    if cmp_lww_timestamps(cur, &remote_value.updated_at)
+                                        == std::cmp::Ordering::Greater =>
+                                {
+                                    cur
+                                }
+                                _ => remote_value.updated_at.as_str(),
+                            });
+                        }
                     }
                     Some(local_rev) => {
                         // `cmp_lww_timestamps`, not raw `.cmp()`: stored
@@ -1083,22 +1147,34 @@ impl ContentSyncRepo {
                         // them wrongly (' ' < 'T') — a stale side could win.
                         match cmp_lww_timestamps(&remote_value.updated_at, &local_rev.updated_at) {
                             std::cmp::Ordering::Greater => {
-                                // Remote newer → remote wins.
-                                Self::apply_field(conn, id_str, field, &remote_value.value)?;
-                                Self::upsert_revision(
-                                    conn,
-                                    &id,
-                                    field,
-                                    &remote_value.updated_at,
-                                    remote_value.origin_device.as_deref(),
-                                )?;
-                                Self::advance_identity_for_winning_field(
-                                    conn,
-                                    &id,
-                                    field.as_str(),
-                                    synopsis_before,
-                                )?;
-                                row_changed = true;
+                                // Remote newer → remote wins ONLY if accepted.
+                                if Self::apply_field(conn, id_str, field, &remote_value.value)? {
+                                    Self::upsert_revision(
+                                        conn,
+                                        &id,
+                                        field,
+                                        &remote_value.updated_at,
+                                        remote_value.origin_device.as_deref(),
+                                    )?;
+                                    Self::advance_identity_for_winning_field(
+                                        conn,
+                                        &id,
+                                        field.as_str(),
+                                        synopsis_before,
+                                    )?;
+                                    row_changed = true;
+                                    applied_max_ts = Some(match applied_max_ts {
+                                        Some(cur)
+                                            if cmp_lww_timestamps(
+                                                cur,
+                                                &remote_value.updated_at,
+                                            ) == std::cmp::Ordering::Greater =>
+                                        {
+                                            cur
+                                        }
+                                        _ => remote_value.updated_at.as_str(),
+                                    });
+                                }
                             }
                             std::cmp::Ordering::Less => {
                                 // Local newer → local wins, report conflict.
@@ -1117,23 +1193,7 @@ impl ContentSyncRepo {
             }
             Self::apply_incoming_audio_declaration(conn, &id, remote)?;
             if row_changed {
-                // Bump the row's updated_at so the next delta pull sees it.
-                // `deleted_at IS NULL` keeps this an FTS-safe no-op on
-                // locally-trashed rows (a local tombstone wins over peer
-                // field edits — see `apply_field`).
-                //
-                // max_ts is chosen with the PARSED comparator (string
-                // `.max()` misorders the two stored timestamp formats — a
-                // T-format stamp can "win" over a chronologically-later
-                // space-format one), and the bump guard compares parsed
-                // values for the same reason: a raw `?1 > updated_at`
-                // string compare could move the stamp BACKWARD.
-                let max_ts = remote
-                    .fields
-                    .values()
-                    .map(|v| v.updated_at.as_str())
-                    .max_by(|a, b| cmp_lww_timestamps(a, b))
-                    .unwrap_or(remote.updated_at.as_str());
+                let max_ts = applied_max_ts.unwrap_or(remote.updated_at.as_str());
                 let current: Option<String> = conn
                     .query_row(
                         "SELECT updated_at FROM recordings WHERE id = ?1 AND deleted_at IS NULL",
@@ -1237,7 +1297,7 @@ impl ContentSyncRepo {
         recording_id: &str,
         field: &str,
         value: &serde_json::Value,
-    ) -> DbResult<()> {
+    ) -> DbResult<bool> {
         // For text columns the wire payload is a JSON string; extract it.
         // For JSON columns (tags, metadata, processing_status) store the
         // serialized JSON as-is.
@@ -1247,32 +1307,37 @@ impl ContentSyncRepo {
             other => Some(other.to_string()),
         };
 
+        // Validate against closed field allowlist first; NEVER log unknown
+        // peer-supplied field keys verbatim (AGENTS.md PHI rule).
+        let column = match field {
+            "transcript" | "soap_note" | "referral" | "letter" | "peer_discussion" | "chat"
+            | "patient_name" => field,
+            "tags" | "metadata" | "processing_status" => field,
+            _ => {
+                tracing::warn!(
+                    category = "unknown_sync_field",
+                    "sync: ignoring unknown field"
+                );
+                return Ok(false);
+            }
+        };
+
         // Validate processing_status before writing — a malformed wire value
         // would be stored verbatim and silently deserialized to Pending by
         // row_to_recording, downgrading a Completed recording with no log.
-        if field == "processing_status"
+        if column == "processing_status"
             && let Some(ref val_str) = text_value
         {
             let parse_result: Result<medical_core::types::recording::ProcessingStatus, _> =
                 serde_json::from_str(val_str);
             if parse_result.is_err() {
                 tracing::warn!(
-                    field = %field,
+                    field = column,
                     "sync: apply_field received invalid processing_status value, skipping to avoid silent downgrade to Pending"
                 );
-                return Ok(());
+                return Ok(false);
             }
         }
-
-        let column = match field {
-            "transcript" | "soap_note" | "referral" | "letter" | "peer_discussion" | "chat"
-            | "patient_name" => field,
-            "tags" | "metadata" | "processing_status" => field,
-            other => {
-                tracing::warn!(field = %other, "sync: ignoring unknown field");
-                return Ok(());
-            }
-        };
 
         let sql =
             format!("UPDATE recordings SET {column} = ?1 WHERE id = ?2 AND deleted_at IS NULL");
@@ -1280,11 +1345,12 @@ impl ContentSyncRepo {
         if changed == 0 {
             tracing::warn!(
                 recording_id = %recording_id,
-                field = %field,
+                field = column,
                 "sync: apply_field updated 0 rows (recording missing, or locally trashed — tombstone wins)"
             );
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Insert a brand-new recording row from a `SyncRecording`.
@@ -1401,6 +1467,7 @@ impl ContentSyncRepo {
     ///   error — keeping local evidence IS the correct merge outcome).
     /// - Any other evidence-write failure propagates so the merge
     ///   transaction rolls back (no half-merged state).
+    // Also validate the timestamp helper used before sync writes.
     fn apply_incoming_audio_declaration(
         conn: &Connection,
         id: &uuid::Uuid,

@@ -30,7 +30,7 @@
 //! there as a generic auth failure — correct, since it is not a token
 //! problem a client can retry its way out of.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::{
@@ -42,7 +42,7 @@ use axum::{
 };
 use futures_util::Stream;
 use medical_core::types::settings::LocalSttEngine;
-use medical_security::rate_limiter::RateLimiter;
+use medical_security::rate_limiter::AuthAdmissionGuard;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -249,14 +249,12 @@ struct AppState {
     config: ProxyConfig,
     client: Client,
     store: Arc<TokenStore>,
-    /// Token bucket over *failed* bearer validations. `RateLimiter` is `Send`
-    /// but not `Sync`; the `Mutex` is held only for the short `try_acquire`
-    /// critical section (never across an `.await`).
-    fail_limiter: Arc<Mutex<RateLimiter>>,
+    /// Pre-validation admission guard over failed bearer validations.
+    fail_limiter: Arc<AuthAdmissionGuard>,
 }
 
-fn new_fail_limiter() -> Arc<Mutex<RateLimiter>> {
-    Arc::new(Mutex::new(RateLimiter::new(FAILED_AUTH_PER_MINUTE)))
+fn new_fail_limiter() -> Arc<AuthAdmissionGuard> {
+    Arc::new(AuthAdmissionGuard::new(FAILED_AUTH_PER_MINUTE))
 }
 
 /// Bind the listener synchronously (so port conflicts surface immediately as
@@ -391,13 +389,13 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
             // Headerless hammering must consume the failure budget too —
             // otherwise it's an unthrottled bypass of the limiter that
             // bounds unknown-token guessing.
-            let throttled = state
-                .fail_limiter
-                .lock()
-                .map(|mut l| !l.try_acquire())
-                .unwrap_or(false);
-            if throttled {
-                warn!("proxy: 429 rate-limited (failed-auth budget exhausted)");
+            if state.fail_limiter.record_failure(None) {
+                if let Some(total) = state.fail_limiter.note_throttled() {
+                    warn!(
+                        throttled_total = total,
+                        "proxy: 429 rate-limited (failed-auth budget exhausted)"
+                    );
+                }
                 return Err(too_many_attempts());
             }
             warn!("proxy: 401 missing-bearer (no Authorization header)");
@@ -405,20 +403,35 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
         }
     };
 
+    // Pre-validation admission control: once the failure bucket is exhausted,
+    // reject unknown/revoked bearer attempts with 429 BEFORE touching
+    // TokenStore's SQLite mutex. Active issued tokens hit the in-memory hash
+    // mirror (no SQLite lock) and proceed to live TokenStore::validate.
+    if !state.store.has_active_token_hash(&token)
+        && !state.fail_limiter.admit_before_validate(&token)
+    {
+        if let Some(total) = state.fail_limiter.note_throttled() {
+            warn!(
+                throttled_total = total,
+                "proxy: 429 rate-limited before validation (failed-auth budget exhausted)"
+            );
+        }
+        return Err(too_many_attempts());
+    }
+
     let row = match state.store.validate(&token) {
-        Ok(Some(row)) => row,
+        Ok(Some(row)) => {
+            state.fail_limiter.record_valid(&token);
+            row
+        }
         Ok(None) => {
-            // Failed validation: consume from the failure bucket. While the
-            // bucket has tokens the client gets an honest 401; once drained,
-            // further guesses get 429 until tokens refill. Valid tokens never
-            // reach this branch and are never throttled.
-            let throttled = state
-                .fail_limiter
-                .lock()
-                .map(|mut l| !l.try_acquire())
-                .unwrap_or(false);
-            if throttled {
-                warn!("proxy: 429 rate-limited (failed-auth budget exhausted)");
+            if state.fail_limiter.record_failure(Some(&token)) {
+                if let Some(total) = state.fail_limiter.note_throttled() {
+                    warn!(
+                        throttled_total = total,
+                        "proxy: 429 rate-limited (failed-auth budget exhausted)"
+                    );
+                }
                 return Err(too_many_attempts());
             }
             warn!("proxy: 401 unknown-token (no matching non-revoked row)");

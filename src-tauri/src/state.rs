@@ -973,6 +973,56 @@ pub(crate) fn resolve_db_key(
     keychain_lookup: Result<Option<[u8; 32]>, medical_security::keychain::KeychainError>,
     ownership_proof: &medical_db::ownership::DataDirLease,
 ) -> Result<Option<[u8; 32]>, InitError> {
+    // Reconcile any nonterminal transition journals under the held exclusive
+    // lease BEFORE treating a missing `medical.db` as a fresh install (#8).
+    // A crash after `park_and_place` parked the live main leaves `medical.db`
+    // absent while the preserved original and journal remain under
+    // `.ferriscribe-transitions/`.
+    let mut keychain_lookup = keychain_lookup;
+    if !db_path.exists() {
+        let data_dir = ownership_proof.canonical_dir();
+        let nonterminal = medical_db::family_transition::find_nonterminal_transitions(data_dir)
+            .map_err(|e| InitError::EncryptionUnavailable {
+                reason: format!("could not inspect pending database transitions: {e}"),
+            })?;
+        if !nonterminal.is_empty() {
+            tracing::warn!(
+                pending_count = nonterminal.len(),
+                "Database file absent with nonterminal transition journal(s); attempting reconciliation before fresh-install decision"
+            );
+            if nonterminal.len() == 1 {
+                let op_id = &nonterminal[0];
+                let secrets = KeychainSecretStore;
+                if let Ok(mut op) =
+                    medical_db::family_transition::FamilyTransition::resume(data_dir, op_id)
+                {
+                    let rb = op.rollback_with_secrets(
+                        Some("startup reconciliation of interrupted transition with absent medical.db"),
+                        &secrets,
+                        PRIMARY_ACCOUNT,
+                        None,
+                    );
+                    if rb.is_ok() && db_path.exists() {
+                        tracing::info!(
+                            "Reconciled interrupted transition by restoring preserved original database family"
+                        );
+                        keychain_lookup = medical_security::keychain::get_db_key();
+                    }
+                }
+            }
+            if !db_path.exists() {
+                return Err(InitError::DatabaseRecoveryNeeded {
+                    reason: format!(
+                        "medical.db is absent while {} interrupted database transition(s) remain \
+                         unresolved. Refusing to treat this as a fresh install or create a new \
+                         encryption key — recover from backup or reconcile before continuing.",
+                        nonterminal.len()
+                    ),
+                });
+            }
+        }
+    }
+
     let plaintext_on_disk = medical_db::encryption::is_plaintext_db(db_path).unwrap_or(false);
 
     let db_key: Option<[u8; 32]> = match (plaintext_on_disk, &keychain_lookup, db_path.exists()) {

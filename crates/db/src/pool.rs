@@ -1,10 +1,12 @@
 //! SQLite connection pool with WAL mode and sensible defaults.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::Connection;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::durability::DurabilityPolicy;
 use crate::{DbError, DbResult};
@@ -67,14 +69,22 @@ pub fn create_pool_with_durability(
 }
 
 /// Run on every fresh connection: apply the encryption key first (if any),
-/// then the standard pragmas.
+/// then the standard pragmas. The key is held in a shared `Zeroizing` buffer
+/// rather than a `Copy` array so it is scrubbed when the pool drops.
 fn file_manager(
     db_path: &Path,
-    db_key: Option<[u8; 32]>,
+    mut db_key: Option<[u8; 32]>,
     policy: DurabilityPolicy,
 ) -> SqliteConnectionManager {
-    SqliteConnectionManager::file(db_path)
-        .with_init(move |conn| apply_init(conn, db_key.as_ref(), policy))
+    let shared_key: Option<Arc<Zeroizing<[u8; 32]>>> = db_key.take().map(|mut k| {
+        let wrapped = Arc::new(Zeroizing::new(k));
+        k.zeroize();
+        wrapped
+    });
+    SqliteConnectionManager::file(db_path).with_init(move |conn| {
+        let key_ref = shared_key.as_deref().map(|z| &**z);
+        apply_init(conn, key_ref, policy)
+    })
 }
 
 fn apply_init(
