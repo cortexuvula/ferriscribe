@@ -88,7 +88,7 @@
       console.error('Failed to list audio devices:', e);
       audioDevices = [];
       devicesError = `Failed to list audio devices: ${formatError(e)}`;
-      toasts.error(`Failed to list audio devices: ${e}`);
+      toasts.error(`Failed to list audio devices: ${formatError(e)}`);
     } finally {
       devicesLoading = false;
     }

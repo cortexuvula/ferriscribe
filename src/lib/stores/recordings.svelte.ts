@@ -6,6 +6,7 @@ import { editorFrontier } from './editorFrontier';
 import { editParticipant } from './editParticipant';
 import type { SyncSummary } from '../api/contentSync';
 import type { Recording, RecordingSummary, TrashedRecordingSummary } from '../types';
+import { formatError } from '../types/errors';
 import {
   queryRecordings,
   listRecordingCreationTimes,
@@ -1048,7 +1049,7 @@ class RecordingsStore {
       // lastSyncError so UI callers (Sync Now) can distinguish failure from
       // a queued sync — both return null.
       console.error('Content sync failed:', sanitizedErr(err));
-      this.lastSyncError = err instanceof Error ? err.message : String(err);
+      this.lastSyncError = formatError(err);
     } finally {
       this.syncing = false;
       // If another sync was requested while we were busy, run it now. Fire

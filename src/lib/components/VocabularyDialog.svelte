@@ -8,6 +8,7 @@
     type VocabularyEntry,
   } from '../api/vocabulary';
   import { toasts } from '../stores/toasts.svelte';
+  import { formatError } from '../types/errors';
   import { confirmDialog } from '../stores/confirm.svelte';
   import { pushOverlay, isTopmostOverlay } from '../stores/overlay';
   import { untrack } from 'svelte';
@@ -75,7 +76,7 @@
       entries = await listVocabularyEntries(cat);
     } catch (err) {
       console.error('Failed to load vocabulary entries:', err);
-      toasts.error(`Failed to load vocabulary entries: ${err}`);
+      toasts.error(`Failed to load vocabulary entries: ${formatError(err)}`);
     } finally {
       loading = false;
     }
@@ -104,7 +105,7 @@
       await loadEntries();
     } catch (err) {
       console.error('Failed to delete entry:', err);
-      toasts.error(`Failed to delete entry: ${err}`);
+      toasts.error(`Failed to delete entry: ${formatError(err)}`);
     }
   }
 
@@ -121,7 +122,7 @@
       await loadEntries();
     } catch (err) {
       console.error('Failed to delete all entries:', err);
-      toasts.error(`Failed to delete all entries: ${err}`);
+      toasts.error(`Failed to delete all entries: ${formatError(err)}`);
     }
   }
 
@@ -139,7 +140,7 @@
       await loadEntries();
     } catch (err) {
       console.error('Failed to toggle entry:', err);
-      toasts.error(`Failed to toggle entry: ${err}`);
+      toasts.error(`Failed to toggle entry: ${formatError(err)}`);
     }
   }
 

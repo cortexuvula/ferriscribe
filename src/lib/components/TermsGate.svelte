@@ -12,6 +12,7 @@
   import { exit } from '@tauri-apps/plugin-process';
   import { settings } from '../stores/settings.svelte';
   import { TERMS_OF_SERVICE_TEXT } from '../terms';
+  import { formatError } from '../types/errors';
 
   let accepting = $state(false);
   let quitting = $state(false);
@@ -26,7 +27,7 @@
       // No navigation needed: the committed store update flips the App.svelte
       // gate reactively and this component unmounts.
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e);
     } finally {
       accepting = false;
     }

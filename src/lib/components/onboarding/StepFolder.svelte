@@ -1,6 +1,7 @@
 <script lang="ts">
   import { open } from '@tauri-apps/plugin-dialog';
   import { settings } from '../../stores/settings.svelte';
+  import { formatError } from '../../types/errors';
 
   interface Props {
     isLastStep?: boolean;
@@ -36,7 +37,7 @@
         storagePath = selected;
       }
     } catch (e) {
-      localError = `Could not open folder picker: ${e instanceof Error ? e.message : String(e)}`;
+      localError = `Could not open folder picker: ${formatError(e)}`;
     }
   }
 
@@ -60,7 +61,7 @@
         onNext?.();
       }
     } catch (e) {
-      localError = e instanceof Error ? e.message : String(e);
+      localError = formatError(e);
     } finally {
       saving = false;
     }

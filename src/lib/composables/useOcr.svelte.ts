@@ -109,8 +109,10 @@ export function useOcr() {
         console.error('OCR failed:', e);
       }
     } finally {
-      // Only clear the loading flag if no other batch is in flight.
-      ocrLoading = ocrFiles.some((f) => f.status === 'loading');
+      // Only touch loading state if this batch was not invalidated by clearOcr().
+      if (myToken === ocrBatchToken) {
+        ocrLoading = ocrFiles.some((f) => f.status === 'loading');
+      }
     }
   }
 
@@ -120,6 +122,7 @@ export function useOcr() {
 
   function handleRemoveOcrFile(id: string) {
     ocrFiles = ocrFiles.filter((f) => f.id !== id);
+    ocrLoading = ocrFiles.some((f) => f.status === 'loading');
     ocrTextOverride = null; // rebuild from remaining chips
   }
 
@@ -130,6 +133,7 @@ export function useOcr() {
    */
   function clearOcr() {
     ocrFiles = [];
+    ocrLoading = false;
     ocrTextOverride = null;
     ocrBatchToken++; // Invalidate any in-flight OCR callbacks.
   }

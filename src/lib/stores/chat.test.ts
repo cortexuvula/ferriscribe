@@ -209,7 +209,7 @@ describe('ChatStore', () => {
     await new Promise((r) => setTimeout(r, 0));
 
     expect(chat.documents).toEqual([
-      { name: 'consult.pdf', content: 'Cardiology consult text' },
+      { id: expect.any(String), name: 'consult.pdf', content: 'Cardiology consult text' },
     ]);
     expect(chat.documentsTokenEstimate).toBeGreaterThan(0);
 
@@ -274,5 +274,121 @@ describe('ChatStore', () => {
     await chat.ocr.handleOcrFilesSelected(['/tmp/note.pdf']);
     await new Promise((r) => setTimeout(r, 0));
     expect(chat.chartReviewMode).toBe(false);
+  });
+
+  // ── P1-39: async cancellation / superseding stream races ───────────────
+
+  it('P1-39: cancelling during await listen() unregisters late handles and skips chatStream', async () => {
+    const { listen } = await import('@tauri-apps/api/event');
+    const { chatStream } = await import('../api/chat');
+    const lateUnlisten = vi.fn();
+    let resolveTokenListen!: (unlisten: () => void) => void;
+    vi.mocked(listen).mockImplementationOnce(
+      () =>
+        new Promise<() => void>((res) => {
+          resolveTokenListen = res;
+        }),
+    );
+
+    const pending = chat.sendMessage('first question');
+    // Cancel before the first `await listen(...)` resolves (e.g. tab unmount).
+    chat.cancel();
+    resolveTokenListen(lateUnlisten);
+    await pending;
+
+    expect(lateUnlisten).toHaveBeenCalledTimes(1);
+    expect(chatStream).not.toHaveBeenCalled();
+    expect(isStreaming.value).toBe(false);
+  });
+
+  it('P1-39: superseded stream OfflineCancelled rejection does not slice or kill newer active stream', async () => {
+    const { chatStream } = await import('../api/chat');
+    const { OfflineCancelled } = await import('../api/invokeWithOfflineHandling');
+    let rejectFirst!: (err: unknown) => void;
+    let resolveSecond!: () => void;
+    vi.mocked(chatStream)
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_res, rej) => {
+            rejectFirst = rej;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((res) => {
+            resolveSecond = res;
+          }),
+      );
+
+    const first = chat.sendMessage('question 1');
+    await vi.waitFor(() => expect(rejectFirst).toBeInstanceOf(Function));
+
+    // User switches away (cancel) and returns to send question 2 before #1 rejects.
+    chat.cancel();
+    const second = chat.sendMessage('question 2');
+    await vi.waitFor(() => expect(resolveSecond).toBeInstanceOf(Function));
+    const streamId2 = vi.mocked(chatStream).mock.calls[1]?.[1]?.streamId;
+    expect(streamId2).toBeTruthy();
+
+    // Now stream #1 rejects with OfflineCancelled.
+    rejectFirst(new OfflineCancelled('cancel'));
+    await first;
+
+    // Stream #2 must still be streaming with its assistant bubble intact.
+    expect(isStreaming.value).toBe(true);
+    expect(chat.messages[chat.messages.length - 1].role).toBe('assistant');
+
+    // Stream #2 still receives tokens and completes cleanly.
+    emit('chat-token', { stream_id: streamId2, content: 'Answer 2' });
+    emit('chat-done', { stream_id: streamId2 });
+    resolveSecond();
+    await second;
+
+    expect(chat.messages[chat.messages.length - 1].content).toBe('Answer 2');
+    expect(isStreaming.value).toBe(false);
+  });
+
+  it('P1-39: superseded stream error rejection does not corrupt or tear down newer active stream', async () => {
+    const { chatStream } = await import('../api/chat');
+    let rejectFirst!: (err: unknown) => void;
+    let resolveSecond!: () => void;
+    vi.mocked(chatStream)
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_res, rej) => {
+            rejectFirst = rej;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((res) => {
+            resolveSecond = res;
+          }),
+      );
+
+    const first = chat.sendMessage('question 1');
+    await vi.waitFor(() => expect(rejectFirst).toBeInstanceOf(Function));
+
+    const second = chat.sendMessage('question 2');
+    await vi.waitFor(() => expect(resolveSecond).toBeInstanceOf(Function));
+    const streamId2 = vi.mocked(chatStream).mock.calls[1]?.[1]?.streamId;
+
+    emit('chat-token', { stream_id: streamId2, content: 'Live reply ' });
+
+    // Stale stream #1 fails late.
+    rejectFirst(new Error('stale indexing error'));
+    await first;
+
+    // Stream #2's reply must NOT have stream #1's error appended, and listeners must survive.
+    expect(isStreaming.value).toBe(true);
+    expect(chat.messages[chat.messages.length - 1].content).toBe('Live reply ');
+
+    emit('chat-token', { stream_id: streamId2, content: 'continues.' });
+    emit('chat-done', { stream_id: streamId2 });
+    resolveSecond();
+    await second;
+
+    expect(chat.messages[chat.messages.length - 1].content).toBe('Live reply continues.');
+    expect(isStreaming.value).toBe(false);
   });
 });

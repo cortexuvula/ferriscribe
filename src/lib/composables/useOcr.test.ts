@@ -200,4 +200,36 @@ describe('useOcr', () => {
     expect(ocr.ocrText).toBe('');
     expect(ocr.ocrTextDisplay).toBe('');
   });
+
+  it('P2-27: clearOcr immediately resets ocrLoading while an invalidated batch is still in flight', async () => {
+    const d1 = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const d2 = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    mockOcrDocuments.mockReturnValueOnce(d1.promise).mockReturnValueOnce(d2.promise);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/tmp/slow-patient-a.pdf']);
+    expect(ocr.ocrLoading).toBe(true);
+
+    // Patient switch while patient A's OCR is still pending: ocrLoading MUST
+    // clear immediately so waitForOcrSettled() does not block patient B for 60s.
+    ocr.clearOcr();
+    expect(ocr.ocrLoading).toBe(false);
+    expect(ocr.ocrFiles).toHaveLength(0);
+
+    // Patient B starts a new batch; patient A's stale promise settling must not
+    // clear patient B's ocrLoading flag.
+    ocr.handleOcrFilesSelected(['/tmp/patient-b.pdf']);
+    expect(ocr.ocrLoading).toBe(true);
+
+    d1.resolve([result('slow-patient-a.pdf', 'PATIENT A PHI')]);
+    await flush();
+    expect(ocr.ocrLoading).toBe(true);
+    expect(ocr.ocrFiles).toHaveLength(1);
+    expect(ocr.ocrFiles[0].filename).toBe('patient-b.pdf');
+
+    d2.resolve([result('patient-b.pdf', 'PATIENT B TEXT')]);
+    await flush();
+    expect(ocr.ocrLoading).toBe(false);
+    expect(ocr.ocrText).toBe('--- patient-b.pdf ---\nPATIENT B TEXT');
+  });
 });

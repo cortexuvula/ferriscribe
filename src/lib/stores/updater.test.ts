@@ -35,36 +35,65 @@ describe('UpdaterStore — relaunch', () => {
     expect(vi.mocked(pluginRelaunch)).not.toHaveBeenCalled();
   });
 
-  it('relaunch() surfaces refusals via restartError and toast (not console-only)', async () => {
-    // U1/ui-consultant fix + U7: the old contract swallowed failures with a
-    // console.error, stranding the user on "restart required" with no
-    // feedback. Refusals (recording active / save failed) must now be
-    // caught, set restartError, fire a toast, and keep state 'installed'.
-    vi.mocked(invoke).mockRejectedValue(
-      new Error('RESTART_REFUSED_RECORDING_ACTIVE: stop the recording first'),
-    );
+  it('relaunch() surfaces refusals via clinician-friendly restartError and toast (not console-only or [object Object])', async () => {
+    // Structured Rust AppError object (the real shape Tauri rejects with)
+    // must be formatted cleanly and mapped to clinician guidance.
+    vi.mocked(invoke).mockRejectedValue({
+      kind: 'Other',
+      message: 'RESTART_REFUSED_RECORDING_ACTIVE: stop the recording first',
+    });
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     updater.state = 'installed';
     updater.pendingRestart = '99.0.0';
     await expect(updater.relaunch()).resolves.toBeUndefined();
     expect(updater.state).toBe('installed');
-    expect(updater.restartError).toContain('Could not restart automatically');
-    expect(updater.restartError).toContain('RESTART_REFUSED_RECORDING_ACTIVE');
+    expect(updater.restartError).toContain('stop the recording first');
+    expect(updater.restartError).not.toContain('[object Object]');
     // pendingRestart survives a refusal — the update is installed, only
     // the restart command failed.
     expect(updater.pendingRestart).toBe('99.0.0');
 
     const { toasts } = await import('./toasts.svelte');
-    expect(toasts.list.length).toBeGreaterThan(0);
-    expect(toasts.list[toasts.list.length - 1].type).toBe('error');
+    expect(toasts.list.length).toBe(1);
+    expect(toasts.list[0].type).toBe('error');
+    expect(toasts.list[0].message).toContain('stop the recording first');
 
     errorSpy.mockRestore();
     toasts.destroy();
   });
 
-  it('relaunch() surfaces non-refusal errors via restartError and toast', async () => {
-    vi.mocked(invoke).mockRejectedValue(new Error('failed to restart the app'));
+  it('relaunch() translates RESTART_REFUSED_SAVE_FAILED and RESTART_REFUSED_RETRY_DRAFTS_UNPERSISTED AppErrors', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { toasts } = await import('./toasts.svelte');
+    toasts.destroy();
+
+    vi.mocked(invoke).mockRejectedValueOnce({
+      kind: 'Other',
+      message: 'RESTART_REFUSED_SAVE_FAILED: flush timed out',
+    });
+    updater.state = 'installed';
+    await updater.relaunch();
+    expect(updater.restartError).toContain('pending edit could not be saved');
+    expect(updater.restartError).not.toContain('[object Object]');
+
+    vi.mocked(invoke).mockRejectedValueOnce({
+      kind: 'Other',
+      message: 'RESTART_REFUSED_RETRY_DRAFTS_UNPERSISTED: 1 draft held',
+    });
+    await updater.relaunch();
+    expect(updater.restartError).toContain('Retry Save Draft');
+    expect(updater.restartError).not.toContain('[object Object]');
+
+    errorSpy.mockRestore();
+    toasts.destroy();
+  });
+
+  it('relaunch() surfaces non-refusal AppError objects cleanly without [object Object]', async () => {
+    vi.mocked(invoke).mockRejectedValue({
+      kind: 'Io',
+      message: 'failed to restart the app',
+    });
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     updater.state = 'installed';
@@ -72,6 +101,7 @@ describe('UpdaterStore — relaunch', () => {
     expect(updater.state).toBe('installed');
     expect(updater.restartError).toContain('Could not restart automatically');
     expect(updater.restartError).toContain('failed to restart the app');
+    expect(updater.restartError).not.toContain('[object Object]');
 
     const { toasts } = await import('./toasts.svelte');
     expect(toasts.list.length).toBeGreaterThan(0);
@@ -177,13 +207,14 @@ describe('UpdaterStore — pendingRestart (restart obligation survives)', () => 
     // Refused restart: pendingRestart must NOT clear. The merged
     // contract catches the error (sets restartError + toast) rather
     // than throwing, so assert resolves + state preserved.
-    vi.mocked(invoke).mockRejectedValue(
-      new Error('RESTART_REFUSED_RECORDING_ACTIVE: stop the recording first'),
-    );
+    vi.mocked(invoke).mockRejectedValue({
+      kind: 'Other',
+      message: 'RESTART_REFUSED_RECORDING_ACTIVE: stop the recording first',
+    });
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     await expect(updater.relaunch()).resolves.toBeUndefined();
     expect(updater.pendingRestart).toBe('99.0.0');
-    expect(updater.restartError).toContain('RESTART_REFUSED_RECORDING_ACTIVE');
+    expect(updater.restartError).toContain('stop the recording first');
     errorSpy.mockRestore();
 
     // "Later" dismisses the banner…

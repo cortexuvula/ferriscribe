@@ -644,4 +644,39 @@ describe('EditorTab — saved transcript edit beats stale segments (contract lin
     expect(last.field).toBe('transcript');
     expect(last.value).toBe('Hand-corrected paragraph.');
   });
+
+  it('P1-33: editing a diarized transcript strips stale metadata.transcript_segments on Done', async () => {
+    mockSelectedRecording = makeRecording({
+      transcript: [
+        '00:00:01,000 --> 00:00:02,000 [Speaker 1]',
+        'Original diarized wording.',
+      ].join('\n'),
+      metadata: {
+        diarization_outcome: 'completed',
+        transcript_segments: [
+          { speaker: 'Speaker 1', text: 'Original diarized wording.', start: 1, end: 2 },
+        ],
+      },
+    });
+
+    const EditorTab = (await import('./pages/EditorTab.svelte')).default;
+    render(EditorTab, { tabId: 'transcript' as const });
+    expect(screen.getByText('Original diarized wording.')).toBeTruthy();
+
+    await fireEvent.click(screen.getByText('Edit'));
+    const textarea = document.querySelector('textarea') as HTMLTextAreaElement;
+    expect(textarea).toBeTruthy();
+    const edited = [
+      '00:00:01,000 --> 00:00:02,000 [Speaker 1]',
+      'Clinician corrected wording.',
+    ].join('\n');
+    await fireEvent.input(textarea, { target: { value: edited } });
+    await fireEvent.click(screen.getByText('Done'));
+
+    // Optimistic store update MUST strip transcript_segments (mirroring Rust
+    // recordings_edit.rs) while preserving diarization_outcome and other keys.
+    expect(mockSelectedRecording?.transcript).toBe(edited);
+    expect(mockSelectedRecording?.metadata?.transcript_segments).toBeUndefined();
+    expect(mockSelectedRecording?.metadata?.diarization_outcome).toBe('completed');
+  });
 });

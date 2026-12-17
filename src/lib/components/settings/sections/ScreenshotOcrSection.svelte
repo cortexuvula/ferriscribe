@@ -8,6 +8,7 @@
   import { settings } from '../../../stores/settings.svelte';
   import { remoteAi } from '../../../stores/remoteAi.svelte';
   import { toasts } from '../../../stores/toasts.svelte';
+  import { formatError } from '../../../types/errors';
   import {
     DEFAULT_OCR_HOTKEY,
     captureRegionOcr,
@@ -26,7 +27,7 @@
     try {
       await settings.updateField('screenshot_ocr_hotkey_enabled', checked);
     } catch (err) {
-      toasts.error(`Failed to save setting: ${err}`);
+      toasts.error(`Failed to save setting: ${formatError(err)}`);
     }
   }
 
@@ -39,7 +40,7 @@
       shortcutError = '';
       await settings.updateField('screenshot_ocr_hotkey', value === '' ? null : value);
     } catch (err) {
-      shortcutError = String(err);
+      shortcutError = formatError(err);
       // Revert the field to the persisted value.
       input.value = settings.state.screenshot_ocr_hotkey ?? '';
     }

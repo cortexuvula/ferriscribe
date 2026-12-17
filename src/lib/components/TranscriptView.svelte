@@ -100,14 +100,22 @@
   $effect(() => {
     // Track `value` so the effect re-runs when it changes.
     const current = value;
-    if (parseTimer !== null) clearTimeout(parseTimer);
+    if (parseTimer !== null) {
+      clearTimeout(parseTimer);
+      parseTimer = null;
+    }
+    if (current === parseCache) return;
     parseTimer = setTimeout(() => {
+      parseTimer = null;
       parseCache = current;
       parseVersion++; // bump triggers the $derived to re-parse
     }, DEBOUNCE_MS);
     // Cleanup on re-run or unmount: clear the pending timer.
     return () => {
-      if (parseTimer !== null) clearTimeout(parseTimer);
+      if (parseTimer !== null) {
+        clearTimeout(parseTimer);
+        parseTimer = null;
+      }
     };
   });
 
@@ -293,6 +301,14 @@
 
   function doneEdit() {
     if (readonly || onChange(editText) === false) return;
+    // Sync parse cache immediately on Done so exiting edit mode renders the
+    // edited text without a 400ms flash of pre-edit content.
+    if (parseTimer !== null) {
+      clearTimeout(parseTimer);
+      parseTimer = null;
+    }
+    parseCache = editText;
+    parseVersion++;
     editing = false;
   }
 

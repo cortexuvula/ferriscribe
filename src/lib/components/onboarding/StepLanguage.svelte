@@ -4,6 +4,7 @@
   import { cohereSupportsLanguage } from '../../types';
   import { TRANSCRIPTION_LANGUAGES, languageBaseCode } from '../../constants/languages';
   import { listSpecialtyPacks, type SpecialtyPackInfo } from '../../api/specialty';
+  import { formatError } from '../../types/errors';
 
   interface Props {
     onNext: () => void;
@@ -85,7 +86,7 @@
       await settings.save(nextConfig);
       onNext();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e);
     } finally {
       saving = false;
     }

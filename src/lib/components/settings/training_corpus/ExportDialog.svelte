@@ -26,7 +26,7 @@
       const selected = await openDialog({ directory: true, multiple: false });
       if (typeof selected === 'string') outputDir = selected;
     } catch (e) {
-      error = String(e);
+      error = formatError(e);
     }
   }
 

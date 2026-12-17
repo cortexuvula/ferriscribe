@@ -108,3 +108,25 @@ it('confirming the dialog wipes messages and documents', async () => {
   expect(chat.ocr.ocrFiles).toHaveLength(0);
   expect(chatClearDocuments).toHaveBeenCalled();
 });
+
+it('P1-38: renders duplicate filenames across drops without crashing with each_key_duplicate', async () => {
+  const { ocrDocuments } = await import('../api/ocr');
+  vi.mocked(ocrDocuments).mockResolvedValue([
+    { filename: 'labs.pdf', page_count: 1, text: 'CBC normal' },
+  ]);
+
+  // Same basename from two folders (or repeated drop across batches).
+  await chat.ocr.handleOcrFilesSelected(['/dirA/labs.pdf']);
+  await chat.ocr.handleOcrFilesSelected(['/dirB/labs.pdf']);
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(chat.documents).toHaveLength(2);
+  expect(chat.documents[0].id).not.toBe(chat.documents[1].id);
+
+  // Must mount and render both lines without Svelte 5 `each_key_duplicate`.
+  const { container } = render(ChatTab);
+  const lines = container.querySelectorAll('.doc-line');
+  expect(lines).toHaveLength(2);
+  expect(lines[0].textContent).toContain('labs.pdf');
+  expect(lines[1].textContent).toContain('labs.pdf');
+});

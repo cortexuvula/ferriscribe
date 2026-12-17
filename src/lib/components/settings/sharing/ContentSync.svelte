@@ -5,6 +5,7 @@
   import { recordings, startBackgroundSync, stopBackgroundSync } from '../../../stores/recordings.svelte';
   import { syncContentNow, subscribeContentSync } from '../../../api/contentSync';
   import { toasts } from '../../../stores/toasts.svelte';
+  import { formatError } from '../../../types/errors';
 
   type Props = {
     visible: boolean;
@@ -51,27 +52,48 @@
     const checked = target.checked;
     if (checked) {
       try {
-        await syncContentNow();
-        await subscribeContentSync();
-        // Persist the toggle only after setup completed; the $effect below
-        // will start background sync in response to the settings change.
-        settings.updateField('sync_content', true);
+        // Persist opt-in FIRST so backend `content_sync_target()` sees
+        // `config.sync_content === true` before initial sync and SSE subscribe.
+        await settings.updateField('sync_content', true);
+        if (!isServer) {
+          const summary = await syncContentNow();
+          if (summary.disabled) {
+            throw new Error(
+              'Content sync is unavailable — verify Tailscale pairing and token.',
+            );
+          }
+          await subscribeContentSync();
+        }
         startBackgroundSync();
       } catch (err) {
-        // Rollback: sync setup failed, don't persist the toggle.
+        // Rollback: sync setup failed, revert the persisted toggle.
         target.checked = false;
+        if (settings.state.sync_content) {
+          await settings.updateField('sync_content', false).catch(() => {});
+        }
+        await subscribeContentSync().catch(() => {});
+        stopBackgroundSync();
         console.error('Failed to enable content sync:', err);
         toasts.error('Could not enable content sync. Check your connection.');
       }
     } else {
-      settings.updateField('sync_content', false);
-      stopBackgroundSync();
+      try {
+        await settings.updateField('sync_content', false);
+        await subscribeContentSync().catch(() => {});
+        stopBackgroundSync();
+      } catch (err) {
+        target.checked = true;
+        console.error('Failed to disable content sync:', err);
+        toasts.error(`Could not disable content sync: ${formatError(err)}`);
+      }
     }
   }
 
-  // Start/stop background sync based on settings state.
+  // Start/stop background sync based on settings state (derived boolean so
+  // unrelated settings edits don't reset the 5-minute timer).
+  const syncEnabled = $derived(!!settings.state.sync_content);
   $effect(() => {
-    if (settings.state.sync_content) {
+    if (syncEnabled) {
       startBackgroundSync();
     } else {
       stopBackgroundSync();
@@ -104,7 +126,7 @@
         toasts.success('Content sync complete (no changes)');
       }
     } catch (err) {
-      toasts.error(`Sync failed: ${err}`);
+      toasts.error(`Sync failed: ${formatError(err)}`);
     }
   }
 

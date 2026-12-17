@@ -56,7 +56,7 @@
   // cross-patient PHI leakage (same guard as GenerateTab).
   let lastOcrRecordingId: string | null = null;
   $effect(() => {
-    const id = pipelineRecordingId;
+    const id = activePipelineRecordingId;
     if (id !== lastOcrRecordingId && lastOcrRecordingId !== null) {
       ocr.clearOcr();
     }
@@ -148,8 +148,15 @@
   let importing = $state(false);
   let importError = $state<string | null>(null);
 
-  // Track the recording ID the current pipeline status refers to
-  let pipelineRecordingId = $state<string | null>(null);
+  // Track the recording ID the current pipeline status refers to.
+  // Derive from the singleton `pipeline.state.current?.recordingId` so
+  // unmounting and remounting RecordTab across tab switches preserves
+  // PipelineStatus (active progress, Cancel, SOAP actions, Retry, and
+  // Retry Save Draft).
+  let localPipelineRecordingId = $state<string | null>(null);
+  const activePipelineRecordingId = $derived(
+    pipeline.state.current?.recordingId ?? localPipelineRecordingId,
+  );
 
   // SOAP note text for ICD code extraction — fetched when pipeline completes
   let soapNoteText = $state<string | null>(null);
@@ -166,16 +173,23 @@
   // Fetch SOAP note when pipeline completes
   $effect(() => {
     const current = pipeline.state.current;
-    if (current?.stage === 'completed' && pipelineRecordingId) {
-      getRecording(pipelineRecordingId).then((rec) => {
+    const rid = activePipelineRecordingId;
+    if (current?.stage === 'completed' && rid) {
+      let cancelled = false;
+      getRecording(rid).then((rec) => {
+        if (cancelled) return;
         soapNoteText = rec?.soap_note ?? null;
         pipelineMetadata = rec?.metadata ?? null;
         pipelineTokensPerSecond = rec ? latestTokensPerSecond(rec.metadata) : null;
       }).catch(() => {
+        if (cancelled) return;
         soapNoteText = null;
         pipelineMetadata = null;
         pipelineTokensPerSecond = null;
       });
+      return () => {
+        cancelled = true;
+      };
     } else {
       soapNoteText = null;
       pipelineMetadata = null;
@@ -231,10 +245,13 @@
   }
 
   function handleStartRecording() {
+    // Do not wipe patient context/OCR if an audio transition is already in flight.
+    if (audio.busy) return;
     clearAllContextFields();
     importedRecordingId = null;
     importedFilename = null;
     importError = null;
+    localPipelineRecordingId = null;
     pipeline.clearCurrent();
     audio.startRecording();
   }
@@ -244,6 +261,7 @@
     importedRecordingId = null;
     importedFilename = null;
     importError = null;
+    localPipelineRecordingId = null;
     pipeline.clearCurrent();
     audio.reset();
   }
@@ -345,7 +363,7 @@
     silenceDialogOpen = false;
     silenceDialogRecordingId = null;
     if (id) {
-      pipelineRecordingId = id;
+      localPipelineRecordingId = id;
       pipeline.launch(id, buildPipelineContext(), undefined, buildPatientContext(medicationsText, allergiesText, conditionsText));
     }
   }
@@ -362,7 +380,7 @@
       // the pipeline (it would target a nonexistent recording).
       if (!recordingId) return;
 
-      pipelineRecordingId = recordingId;
+      localPipelineRecordingId = recordingId;
 
       if (settings.state.auto_generate_soap) {
         maybeLaunchPipeline(recordingId);
@@ -386,7 +404,7 @@
     if (audio.busy) return;
     const recordingId = audio.state.lastRecordingId ?? importedRecordingId;
     if (!recordingId) return;
-    pipelineRecordingId = recordingId;
+    localPipelineRecordingId = recordingId;
     processLaunching = true;
     void maybeLaunchPipeline(recordingId).finally(() => {
       processLaunching = false;
@@ -394,8 +412,9 @@
   }
 
   function handleRetry() {
-    if (!pipelineRecordingId) return;
-    pipeline.retry(pipelineRecordingId, buildPipelineContext(), undefined, buildPatientContext(medicationsText, allergiesText, conditionsText));
+    const rid = activePipelineRecordingId;
+    if (!rid) return;
+    pipeline.retry(rid, buildPipelineContext(), undefined, buildPatientContext(medicationsText, allergiesText, conditionsText));
   }
 
   // W1 (R6): a preservation_failed "Retry Save Draft" persists the held
@@ -403,7 +422,7 @@
   // retry-preserve command the drafts banner uses, for the draft matching the
   // pipeline's recording.
   async function handleRetrySave() {
-    const rid = pipelineRecordingId;
+    const rid = activePipelineRecordingId;
     if (!rid) {
       toasts.error('No unsaved pipeline recording is available. Nothing was saved.');
       return;
@@ -417,7 +436,7 @@
   // initial pipeline run and fold it into a fresh note.
   let regenerating = $state(false);
   async function handleRegenerateSoap() {
-    const rid = pipelineRecordingId;
+    const rid = activePipelineRecordingId;
     if (!rid || regenerating || generation.state.generating) return;
     regenerating = true;
     generation.startGenerating('soap', rid);
@@ -460,8 +479,9 @@
   }
 
   function handleCancelPipeline() {
-    if (!pipelineRecordingId) return;
-    pipeline.cancel(pipelineRecordingId);
+    const rid = activePipelineRecordingId;
+    if (!rid) return;
+    pipeline.cancel(rid);
   }
 
   async function handleUploadAudio() {
@@ -489,7 +509,7 @@
       await recordings.load();
 
       // Always launch — upload doesn't respect settings.state.auto_generate_soap (live recording still does).
-      pipelineRecordingId = recordingId;
+      localPipelineRecordingId = recordingId;
       // Same re-entry guard as handleProcessRecording: the OCR-settle
       // preamble can park for up to 60 s while the visible Process button
       // stays clickable — without the flag, a click there fires a second
@@ -509,7 +529,7 @@
 
   async function handleCopySoap() {
     if (copyStatus !== 'idle') return;
-    const rid = pipelineRecordingId;
+    const rid = activePipelineRecordingId;
     if (!rid) return;
     await copyWithStatus({
       setStatus: (s) => (copyStatus = s),
@@ -522,7 +542,7 @@
   }
 
   async function handleSpeedRead() {
-    const rid = pipelineRecordingId;
+    const rid = activePipelineRecordingId;
     if (!rid) return;
     try {
       const rec = await getRecording(rid);
@@ -565,10 +585,10 @@
     }
 
     // Space — toggle record/stop.
-    // recording -> stop; idle/stopped/paused -> start a fresh recording.
+    // recording/paused -> stop; idle/stopped -> start a fresh recording.
     if (e.code === 'Space') {
       e.preventDefault();
-      if (audio.state.state === 'recording') {
+      if (audio.state.state === 'recording' || audio.state.state === 'paused') {
         handleStopRecording();
       } else {
         handleStartRecording();
@@ -598,7 +618,7 @@
 
   <div class="record-body">
     <div class="record-main">
-      {#if pipeline.state.current && pipelineRecordingId}
+      {#if pipeline.state.current && activePipelineRecordingId}
         <PipelineStatus
           bind:copyStatus
           soapNoteText={soapNoteText}

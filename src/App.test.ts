@@ -42,6 +42,7 @@ vi.mock('./lib/stores/updater.svelte', () => ({
 }));
 
 const mockStartBackgroundSync = vi.fn();
+const mockStopBackgroundSync = vi.fn();
 vi.mock('./lib/stores/recordings.svelte', () => ({
   recordings: {
     selectedRecording: null,
@@ -52,6 +53,7 @@ vi.mock('./lib/stores/recordings.svelte', () => ({
   },
   selectRecording: vi.fn(),
   startBackgroundSync: (...args: unknown[]) => mockStartBackgroundSync(...args),
+  stopBackgroundSync: (...args: unknown[]) => mockStopBackgroundSync(...args),
 }));
 
 const mockEditStart = vi.fn(async () => {});
@@ -366,5 +368,44 @@ describe('App.svelte first-boot gating & privacy timing', () => {
     expect(mockStartBackgroundSync).not.toHaveBeenCalled();
     expect(mockPipelineInit).not.toHaveBeenCalled();
     expect(mockSubscribeContentSync).not.toHaveBeenCalled();
+  });
+
+  it('P2-28: stops background sync on disable, appReady=false, and unmount without resetting on unrelated edits', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+      sync_content: true,
+      theme: 'system',
+    });
+
+    const { unmount } = render(App);
+    await screen.findByTestId('record-tab');
+    await waitFor(() => expect(mockStartBackgroundSync).toHaveBeenCalledTimes(1));
+    expect(mockStopBackgroundSync).not.toHaveBeenCalled();
+
+    // Unrelated setting edit (theme) must NOT restart or stop the 5-min timer.
+    await settings.updateField('theme', 'dark');
+    expect(mockStartBackgroundSync).toHaveBeenCalledTimes(1);
+    expect(mockStopBackgroundSync).not.toHaveBeenCalled();
+
+    // Disabling sync_content must stop background sync.
+    await settings.updateField('sync_content', false);
+    await waitFor(() => expect(mockStopBackgroundSync).toHaveBeenCalledTimes(1));
+
+    // Re-enabling starts it again.
+    await settings.updateField('sync_content', true);
+    await waitFor(() => expect(mockStartBackgroundSync).toHaveBeenCalledTimes(2));
+
+    // Reopening Setup Wizard (appReady -> false) must stop background sync.
+    await settings.updateField('onboarding_completed', false);
+    await waitFor(() => expect(mockStopBackgroundSync).toHaveBeenCalledTimes(2));
+
+    // Completing onboarding again restarts it, and unmounting App stops it.
+    await settings.updateField('onboarding_completed', true);
+    await waitFor(() => expect(mockStartBackgroundSync).toHaveBeenCalledTimes(3));
+
+    unmount();
+    expect(mockStopBackgroundSync).toHaveBeenCalledTimes(3);
   });
 });

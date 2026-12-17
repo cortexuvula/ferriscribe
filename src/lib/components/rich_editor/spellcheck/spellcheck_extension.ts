@@ -73,51 +73,79 @@ function checkWord(spell: ReturnType<typeof getSpellchecker>, word: string): boo
   return spell.check(word);
 }
 
+export interface WordSpan {
+  text: string;
+  from: number;
+  to: number;
+}
+
+/**
+ * Extract word tokens and their exact ProseMirror document positions from a
+ * textblock node. Adjacent text nodes (e.g. different marks inside one word)
+ * stay contiguous, while non-text inline leaf nodes (such as `<br>` /
+ * `hardBreak`, `nodeSize >= 1`) break word boundaries and advance the doc
+ * offset by `child.nodeSize`. Shared by `scanDecorations()` and `wordAtPos()`
+ * so highlight positions and replacement slices always agree.
+ */
+function extractTextblockWords(node: ProseMirrorNode, blockStart: number): WordSpan[] {
+  const runs: Array<{ text: string; positions: number[] }> = [];
+  let runText = '';
+  let runPositions: number[] = [];
+  let docPos = blockStart;
+
+  const flushRun = () => {
+    if (runText.length > 0) {
+      runs.push({ text: runText, positions: runPositions });
+      runText = '';
+      runPositions = [];
+    }
+  };
+
+  node.forEach((child) => {
+    if (child.isText && child.text) {
+      runText += child.text;
+      for (let i = 0; i < child.text.length; i++) {
+        runPositions.push(docPos);
+        docPos++;
+      }
+    } else {
+      flushRun();
+      docPos += child.nodeSize;
+    }
+  });
+  flushRun();
+
+  const words: WordSpan[] = [];
+  for (const run of runs) {
+    WORD_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = WORD_RE.exec(run.text)) !== null) {
+      const raw = match[0];
+      const word = cleanToken(raw);
+      if (!word) continue;
+      const leadingLen = raw.length - raw.replace(/^['-]+/, '').length;
+      const wordStartIdx = match.index + leadingLen;
+      const wordEndIdx = wordStartIdx + word.length;
+      if (wordStartIdx >= run.positions.length || wordEndIdx > run.positions.length) continue;
+      const from = run.positions[wordStartIdx];
+      const to = run.positions[wordEndIdx - 1] + 1;
+      words.push({ text: word, from, to });
+    }
+  }
+  return words;
+}
+
 function scanDecorations(doc: ProseMirrorNode): DecorationSet {
   const spell = getSpellchecker();
   if (!spell.ready) return DecorationSet.empty;
   const decos: Decoration[] = [];
   doc.descendants((node, pos) => {
     if (!node.isTextblock) return; // Only process textblock-level nodes
-    const text = node.textContent;
-    if (!text) return;
-    // Build a position map: for each character index in the concatenated
-    // text, what is the corresponding ProseMirror doc position?
-    // We walk the textblock's children to build this map.
-    const positions: number[] = [];
-    let docPos = pos + 1; // +1 to skip into the textblock content
-    let textIdx = 0;
-    node.forEach((child) => {
-      if (child.isText && child.text) {
-        for (let i = 0; i < child.text.length; i++) {
-          positions[textIdx] = docPos;
-          textIdx++;
-          docPos++;
-        }
-      } else {
-        docPos += child.nodeSize;
-      }
-    });
-    const actualLen = textIdx;
-
-    WORD_RE.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = WORD_RE.exec(text)) !== null) {
-      const raw = match[0];
-      const word = cleanToken(raw);
-      if (word.length < 2) continue;
-      const matchStart = match.index;
-      if (matchStart >= actualLen) break;
-      if (checkWord(spell, word)) continue;
-      // Calculate decoration positions using the position map.
-      const leadingLen = raw.length - raw.replace(/^['-]+/, '').length;
-      const wordStartIdx = matchStart + leadingLen;
-      const wordEndIdx = wordStartIdx + word.length;
-      if (wordStartIdx >= actualLen || wordEndIdx > actualLen + 1) continue;
-      const start = positions[wordStartIdx] ?? pos + 1 + wordStartIdx;
-      const end = (wordEndIdx <= actualLen ? positions[wordEndIdx - 1] : pos + 1 + actualLen) + 1;
+    for (const word of extractTextblockWords(node, pos + 1)) {
+      if (word.text.length < 2) continue;
+      if (checkWord(spell, word.text)) continue;
       decos.push(
-        Decoration.inline(start, end, { class: 'spellcheck-misspelled' }),
+        Decoration.inline(word.from, word.to, { class: 'spellcheck-misspelled' }),
       );
     }
   });
@@ -146,29 +174,17 @@ function DICT_JUST_LOADED(): boolean {
   return false;
 }
 
-function wordAtPos(
+export function wordAtPos(
   view: EditorView,
   pos: number,
-): { text: string; from: number; to: number } | null {
+): WordSpan | null {
   const $pos = view.state.doc.resolve(pos);
   const node = $pos.parent;
   if (!node.isTextblock) return null;
-  const text = node.textContent;
-  const offsetInBlock = pos - $pos.start();
-  WORD_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = WORD_RE.exec(text)) !== null) {
-    const raw = match[0];
-    const word = cleanToken(raw);
-    const leadingLen = raw.length - raw.replace(/^['-]+/, '').length;
-    const start = match.index + leadingLen;
-    const end = start + word.length;
-    if (offsetInBlock >= start && offsetInBlock <= end) {
-      return {
-        text: word,
-        from: $pos.start() + start,
-        to: $pos.start() + end,
-      };
+  const blockStart = $pos.start();
+  for (const word of extractTextblockWords(node, blockStart)) {
+    if (pos >= word.from && pos <= word.to) {
+      return word;
     }
   }
   return null;
@@ -266,9 +282,9 @@ export const Spellcheck = Extension.create<SpellcheckOptions>({
               });
               if (!pos) return false;
               const word = wordAtPos(view, pos.pos);
-              if (!word) return false;
+              if (!word || word.text.length < 2) return false;
               const spell = getSpellchecker();
-              if (spell.check(word.text)) return false; // spelled correctly — defer to OS menu
+              if (checkWord(spell, word.text)) return false; // spelled correctly — defer to OS menu
               opts.onContextMenu(
                 {
                   word: word.text,

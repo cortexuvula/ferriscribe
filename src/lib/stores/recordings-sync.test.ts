@@ -188,6 +188,21 @@ describe('RecordingsStore.syncNow', () => {
     resolveFirst!();
     await first;
   });
+
+  it('P1-40: formats structured Rust AppError on sync_content_now failure without [object Object]', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockInvoke.mockRejectedValueOnce({
+      kind: 'Io',
+      message: 'Tailscale peer unreachable',
+    });
+    const { recordings } = await freshStore();
+
+    const summary = await recordings.syncNow();
+    expect(summary).toBeNull();
+    expect(recordings.lastSyncError).toBe('Tailscale peer unreachable');
+    expect(recordings.lastSyncError).not.toContain('[object Object]');
+    errorSpy.mockRestore();
+  });
 });
 
 // ── handleRemoteUpdate ──────────────────────────────────────────────────────

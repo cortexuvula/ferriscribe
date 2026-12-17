@@ -36,7 +36,7 @@
   import EndpointOfflineDialog from './lib/components/EndpointOfflineDialog.svelte';
   import { settingsNav } from './lib/stores/settingsNav.svelte';
   import type { ServiceKind } from './lib/api/invokeWithOfflineHandling';
-  import { recordings, selectRecording, startBackgroundSync } from './lib/stores/recordings.svelte';
+  import { recordings, selectRecording, startBackgroundSync, stopBackgroundSync } from './lib/stores/recordings.svelte';
   import type { RecordingsRetentionUpdatedPayload } from './lib/api/recordings';
   import { pipeline } from './lib/stores/pipeline.svelte';
   import { audio } from './lib/stores/audio.svelte';
@@ -147,12 +147,16 @@
     await settings.load();
   }
 
-  // Content-sync background timer: start it at APP STARTUP only after
-  // ToS + onboarding are complete and content sync is enabled.
+  // Content-sync background timer: active strictly while ToS + onboarding
+  // are complete and content sync is enabled. Deriving the boolean avoids
+  // restarting the 5-minute interval on unrelated settings edits, and the
+  // effect cleanup stops the timer when sync disables, appReady becomes
+  // false (e.g. reopening Setup Wizard), or App unmounts.
+  const bgSyncEnabled = $derived(appReady && settings.state.sync_content);
   $effect(() => {
-    if (appReady && settings.state.sync_content) {
-      startBackgroundSync();
-    }
+    if (!bgSyncEnabled) return;
+    startBackgroundSync();
+    return () => stopBackgroundSync();
   });
 
   // Intercept settings tab — open modal instead of navigating

@@ -117,7 +117,7 @@
     />
     {#if chat.documents.length > 0}
       <div class="doc-summary" class:over-budget={chat.documentsOverBudget}>
-        {#each chat.documents as d (d.name)}
+        {#each chat.documents as d (d.id)}
           <span class="doc-line">• {d.name} (~{(
             d.content.length / 4
           ).toLocaleString()} tokens)</span>

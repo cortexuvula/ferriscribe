@@ -234,7 +234,16 @@
     if (editLedger.getLatest(t) !== value && !editorFrontier.admit(t, value)) return false;
     const rec = recordings.selectedRecording;
     if (!rec || rec.id !== t.recordingId || editorFrontier.identity(rec.id)?.incarnation !== t.incarnation) return false;
-    recordings.selectedRecording = { ...rec, [t.field]: value };
+    // Mirror backend recordings_edit.rs: editing the transcript invalidates
+    // stored diarization segments so TranscriptView renders the edited text
+    // immediately instead of reverting to stale `metadata.transcript_segments`.
+    let nextMetadata = rec.metadata;
+    if (t.field === 'transcript' && rec.metadata && rec.metadata.transcript_segments !== undefined) {
+      const rest = { ...rec.metadata };
+      delete rest.transcript_segments;
+      nextMetadata = rest;
+    }
+    recordings.selectedRecording = { ...rec, [t.field]: value, metadata: nextMetadata };
     editorFrontier.schedule(t, value);
     return true;
   }

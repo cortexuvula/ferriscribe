@@ -92,7 +92,7 @@
       }
       onNext();
     } catch (e) {
-      saveError = e instanceof Error ? e.message : String(e);
+      saveError = formatError(e);
     } finally {
       saving = false;
     }

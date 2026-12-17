@@ -2,6 +2,23 @@ import { check } from '@tauri-apps/plugin-updater';
 import { invoke } from '@tauri-apps/api/core';
 import { settings } from './settings.svelte';
 import { toasts } from './toasts.svelte';
+import { formatError } from '../types/errors';
+
+/** Map backend `restart_app` errors (structured Rust `AppError` or plain
+ *  `Error`/string) to clinician-actionable guidance. */
+export function formatRestartError(err: unknown): string {
+  const raw = formatError(err);
+  if (raw.includes('RESTART_REFUSED_RECORDING_ACTIVE')) {
+    return 'Restart paused — stop the recording first, then tap Restart now. Your recording is safe.';
+  }
+  if (raw.includes('RESTART_REFUSED_SAVE_FAILED')) {
+    return 'Restart paused — a pending edit could not be saved. Check the editor for a save error, then tap Restart now.';
+  }
+  if (raw.includes('RESTART_REFUSED_RETRY_DRAFTS_UNPERSISTED')) {
+    return 'Restart paused — generated drafts are still waiting to be saved. Use Retry Save Draft, then tap Restart now.';
+  }
+  return `Could not restart automatically: ${raw}. Please save your work and restart FerriScribe manually.`;
+}
 
 /// How often to auto-check for updates while the app is running.
 const CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -53,7 +70,7 @@ class UpdaterStore {
     } catch (e) {
       this.availableVersion = null;
       this.state = 'error';
-      const raw = e instanceof Error ? e.message : String(e);
+      const raw = formatError(e);
       // Common transient error: the release was published (latest.json
       // exists) but not all platform assets are uploaded yet. The user
       // checked for updates during the ~5-15 minute release build window.
@@ -103,7 +120,7 @@ class UpdaterStore {
       this.pendingRestart = this.availableVersion;
     } catch (e) {
       this.state = 'error';
-      const raw = e instanceof Error ? e.message : String(e);
+      const raw = formatError(e);
       if (raw.includes('fallback platforms') || raw.includes('were found in the response')) {
         this.errorMessage = `Update assets are still uploading. Please try again in a few minutes.`;
       } else {
@@ -121,13 +138,13 @@ class UpdaterStore {
   /// coordinated-shutdown checks first and sets the exit-guard flag so
   /// the process terminates via _exit instead.
   ///
-  /// A refused restart (recording active / pending save failed) THROWS
-  /// with a typed message so both update surfaces (UpdateBanner,
-  /// Settings → About) can show actionable guidance; the "installed"
-  /// state is preserved — the update stays applied and the restart can
-  /// be retried once the work is resolved. On any failure (refusal or
-  /// other error), `restartError` is set and a toast fires so the user
-  /// sees actionable feedback instead of a silent console error.
+  /// A refused restart (recording active / pending save failed / unpersisted
+  /// retry drafts) or other restart failure is caught here, translated into
+  /// actionable clinician guidance via `formatRestartError`, recorded on
+  /// `restartError`, and surfaced once via toast so both update surfaces
+  /// (UpdateBanner, Settings → About) show inline + toast guidance without
+  /// double-toasting. The `'installed'` state and `pendingRestart` are
+  /// preserved so the restart can be retried once the work is resolved.
   async relaunch(): Promise<void> {
     this.restartError = null;
     try {
@@ -135,8 +152,7 @@ class UpdaterStore {
       // Only a successful restart clears the pending-restart obligation.
       this.pendingRestart = null;
     } catch (e) {
-      const raw = e instanceof Error ? e.message : String(e);
-      this.restartError = `Could not restart automatically: ${raw}. Please save your work and restart FerriScribe manually.`;
+      this.restartError = formatRestartError(e);
       console.error('Failed to relaunch:', e);
       toasts.error(this.restartError);
     }

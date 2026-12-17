@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import { settings } from '../../stores/settings.svelte';
   import { updater } from '../../stores/updater.svelte';
+  import { formatError } from '../../types/errors';
 
   interface Props {
     onNext: () => void;
@@ -67,7 +68,7 @@
       }
       onNext();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e);
     } finally {
       saving = false;
     }
@@ -84,7 +85,7 @@
       updater.stopAutoCheck();
       onSkip();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e);
     } finally {
       saving = false;
     }

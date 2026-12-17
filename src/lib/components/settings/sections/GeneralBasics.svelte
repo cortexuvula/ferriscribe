@@ -4,6 +4,7 @@
   import { theme, type ThemePreference } from '../../../stores/theme.svelte';
   import { confirmDialog } from '../../../stores/confirm.svelte';
   import { playSoapCompleteChime } from '../../../utils/notificationSound';
+  import { formatError } from '../../../types/errors';
 
   const THEME_OPTIONS: ReadonlyArray<{
     value: ThemePreference;
@@ -96,7 +97,7 @@
     try {
       await settings.updateField('onboarding_completed', false);
     } catch (e) {
-      rerunSetupError = e instanceof Error ? e.message : String(e);
+      rerunSetupError = formatError(e);
     } finally {
       rerunningSetup = false;
     }

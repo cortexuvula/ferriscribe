@@ -8,8 +8,17 @@
   let { visible }: Props = $props();
 
   async function onChange(e: Event) {
-    const checked = (e.target as HTMLInputElement).checked;
-    settings.updateField('sync_condition_chips', checked);
+    const target = e.target as HTMLInputElement;
+    const checked = target.checked;
+    try {
+      // Await persistence so SQLite commits `sync_condition_chips` before the
+      // backend checks it inside `sync_condition_chips`.
+      await settings.updateField('sync_condition_chips', checked);
+    } catch (err) {
+      target.checked = !checked;
+      console.error('Failed to update condition chip sync setting:', err);
+      return;
+    }
     if (checked) {
       try {
         await syncConditionChips();

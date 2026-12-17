@@ -34,7 +34,8 @@ it('R6 real PipelineStatus -> RecordTab -> store saves an unselected pipeline re
  h.list.mockResolvedValue([{ recordingId: 'PIPELINE', jobId: 'HELD', draftId: '', lifecycleState: 'preservation_failed', source: 'retry_memory' }]);
  h.retry.mockResolvedValue({ draftId: 'SAVED', jobId: 'HELD', recordingId: 'PIPELINE' });
  render(RecordTab);
- await fireEvent.click(screen.getByRole('button', { name: 'Synthetic process existing recording' }));
+ // P1-34: PipelineStatus renders immediately on mount from pipeline.state.current.recordingId
+ // (including after switching tabs and remounting RecordTab).
  await fireEvent.click(screen.getByRole('button', { name: 'Retry Save Draft' }));
  await vi.waitFor(() => expect(h.retry).toHaveBeenCalledWith('HELD'));
  expect(h.list).toHaveBeenCalledWith('PIPELINE', false);
@@ -43,7 +44,6 @@ it('R6 real PipelineStatus -> RecordTab -> store saves an unselected pipeline re
 });
 it('R6 real retry route reports no retained job truthfully, never inference or success', async () => {
  h.list.mockResolvedValue([]); render(RecordTab);
- await fireEvent.click(screen.getByRole('button', { name: 'Synthetic process existing recording' }));
  await fireEvent.click(screen.getByRole('button', { name: 'Retry Save Draft' }));
  await vi.waitFor(() => expect(h.error).toHaveBeenCalledWith(expect.stringContaining('No unsaved')));
  expect(h.retry).not.toHaveBeenCalled(); expect(h.success).not.toHaveBeenCalled(); expect(h.inference).not.toHaveBeenCalled();

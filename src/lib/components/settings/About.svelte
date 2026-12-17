@@ -30,22 +30,11 @@
     await updater.checkForUpdate();
   }
 
-  // Mirrors UpdateBanner's handleRestart: typed refusals from the backend's
-  // coordinated shutdown become actionable toasts; "installed" state is
-  // preserved so the restart can be retried.
+  // `updater.relaunch()` translates typed backend restart refusals
+  // (`RESTART_REFUSED_*`), sets `updater.restartError`, and toasts once while
+  // preserving `state` and `pendingRestart` so the restart can be retried.
   async function handleRestart() {
-    try {
-      await updater.relaunch();
-    } catch (e) {
-      const raw = e instanceof Error ? e.message : String(e);
-      if (raw.includes('RESTART_REFUSED_RECORDING_ACTIVE')) {
-        toasts.error('Restart paused — stop the recording first, then tap Restart now. Your recording is safe.');
-      } else if (raw.includes('RESTART_REFUSED_SAVE_FAILED')) {
-        toasts.error('Restart paused — a pending edit could not be saved. Check the editor for a save error, then tap Restart now.');
-      } else {
-        toasts.error(`Restart failed — ${formatError(e)}`);
-      }
-    }
+    await updater.relaunch();
   }
 
   let preparingLogs = $state(false);

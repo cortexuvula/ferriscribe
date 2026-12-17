@@ -628,4 +628,33 @@ describe('TranscriptView issue #108 render contract', () => {
     expect(document.querySelector('[data-testid="diarization-skipped"]')).toBeNull();
     expect(document.querySelectorAll('[role="status"]').length).toBe(0);
   });
+
+  it('P1-33: doneEdit syncs parseCache immediately without a 400ms flash of pre-edit text', async () => {
+    vi.useFakeTimers();
+    try {
+      const initial = '00:00:01,000 --> 00:00:02,000 [Speaker 1]\nOriginal wording.';
+      const edited = '00:00:01,000 --> 00:00:02,000 [Speaker 1]\nUpdated wording immediately.';
+      const onChange = vi.fn(() => true);
+
+      const { rerender } = render(TranscriptView, {
+        value: initial,
+        diarizationOutcome: 'completed',
+        onChange,
+      });
+      expect(screen.getByText('Original wording.')).toBeTruthy();
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+      const textarea = document.querySelector('textarea') as HTMLTextAreaElement;
+      await fireEvent.input(textarea, { target: { value: edited } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+      await rerender({ value: edited, diarizationOutcome: 'completed', onChange });
+
+      // Immediately after Done (0ms elapsed — before the 400ms debounce), the
+      // updated wording must already be rendered and the old wording gone.
+      expect(screen.getByText('Updated wording immediately.')).toBeTruthy();
+      expect(screen.queryByText('Original wording.')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

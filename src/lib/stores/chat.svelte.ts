@@ -36,11 +36,11 @@ class ChatStore {
   // wipes them, nothing is persisted or synced.
   readonly ocr = useOcr();
 
-  /** Done-OCR files as chat documents. */
+  /** Done-OCR files as chat documents (preserve chip `id` for unique list keying). */
   documents = $derived(
     this.ocr.ocrFiles
       .filter((f) => f.status === 'done' && f.text)
-      .map((f) => ({ name: f.filename, content: f.text ?? '' }))
+      .map((f) => ({ id: f.id, name: f.filename, content: f.text ?? '' }))
   );
 
   documentsTokenEstimate = $derived(
@@ -163,13 +163,14 @@ class ChatStore {
     // in every payload, used to filter global events below.
     const streamId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
     this._activeStreamId = streamId;
+    const isStale = () => this._activeStreamId !== streamId;
     const isMine = (payload: { stream_id?: string } | null | undefined) =>
-      payload?.stream_id === streamId;
+      !isStale() && payload?.stream_id === streamId;
 
     let cleaned = false;
 
     const cleanup = () => {
-      if (cleaned) return;
+      if (cleaned || isStale()) return;
       cleaned = true;
       // cancel() FIRST — it fires the backend chat_cancel_stream using the
       // active stream id. The old order nulled the id before calling it, so
@@ -181,14 +182,14 @@ class ChatStore {
     // Safety timeout: if chat-done/chat-error never fire (backend crash,
     // stream silently ends), clean up after 5 minutes so chat isn't stuck.
     this._safetyTimeout = setTimeout(() => {
-      if (!cleaned) {
+      if (!cleaned && !isStale()) {
         this.appendOrOverwriteLast('\n\n(Stream timed out — no response received)');
         cleanup();
       }
     }, 5 * 60 * 1000);
 
     try {
-      this._tokenUnlisten = await listen<{ stream_id: string; content: string }>(
+      const tokenUnlisten = await listen<{ stream_id: string; content: string }>(
         'chat-token',
         (event) => {
           if (!isMine(event.payload)) return; // stale stream draining out
@@ -199,20 +200,33 @@ class ChatStore {
           // Reset safety timeout on each token — the stream is still alive.
           if (this._safetyTimeout) clearTimeout(this._safetyTimeout);
           this._safetyTimeout = setTimeout(() => {
-            if (!cleaned) {
+            if (!cleaned && !isStale()) {
               this.appendOrOverwriteLast('\n\n(Stream timed out)');
               cleanup();
             }
           }, 5 * 60 * 1000);
         }
       );
-      this._doneUnlisten = await listen<{ stream_id: string }>('chat-done', (event) => {
+      if (isStale()) {
+        tokenUnlisten();
+        return;
+      }
+      this._tokenUnlisten = tokenUnlisten;
+
+      const doneUnlisten = await listen<{ stream_id: string }>('chat-done', (event) => {
         if (!isMine(event.payload)) return;
         cleanup();
       });
-      this._errorUnlisten = await listen<{ stream_id: string; message: string } | string>(
+      if (isStale()) {
+        doneUnlisten();
+        return;
+      }
+      this._doneUnlisten = doneUnlisten;
+
+      const errorUnlisten = await listen<{ stream_id: string; message: string } | string>(
         'chat-error',
         (event) => {
+          if (isStale()) return;
           const payload = event.payload;
           if (typeof payload === 'object' && payload !== null) {
             if (!isMine(payload)) return;
@@ -221,6 +235,11 @@ class ChatStore {
           cleanup();
         }
       );
+      if (isStale()) {
+        errorUnlisten();
+        return;
+      }
+      this._errorUnlisten = errorUnlisten;
 
       // Build messages for the API — read current value directly.
       // Filter excludes the empty streaming message (assistant with '' content).
@@ -231,14 +250,23 @@ class ChatStore {
         )
         .map((m) => ({ role: m.role, content: m.content }));
 
+      // Strip local UI key (`id`) before building the IPC payload.
+      const payloadDocuments =
+        this.documents.length > 0
+          ? this.documents.map(({ name, content: docContent }) => ({ name, content: docContent }))
+          : undefined;
+
       // Attach documents when present (full-documents mode). The backend
       // enforces its own hard cap; the UI's budget gate normally prevents
       // an oversized send before it gets here.
       await chatApi.chatStream(apiMessages, {
-        documents: this.documents.length > 0 ? this.documents : undefined,
+        documents: payloadDocuments,
         streamId,
       });
     } catch (e) {
+      // A cancelled or superseded stream must never mutate a newer stream's
+      // messages or tear down the newer stream's listeners.
+      if (isStale()) return;
       if (e instanceof OfflineCancelled) {
         // Remove the empty streaming placeholder; the dialog already informed the user.
         this.messages = this.messages.slice(0, -1);

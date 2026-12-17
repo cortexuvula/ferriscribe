@@ -1,24 +1,10 @@
 <script lang="ts">
   import { updater } from '../stores/updater.svelte';
-  import { toasts } from '../stores/toasts.svelte';
 
-  // Typed restart refusals from the backend's coordinated shutdown
-  // (src-tauri/src/commands/restart.rs). The backend message starts with
-  // the machine prefix; map it to actionable guidance. The banner stays
-  // in "installed" — the update is applied and the restart can be retried.
+  // `updater.relaunch()` translates typed backend restart refusals
+  // (`RESTART_REFUSED_*`), populates `updater.restartError`, and toasts once.
   async function handleRestart() {
-    try {
-      await updater.relaunch();
-    } catch (e) {
-      const raw = e instanceof Error ? e.message : String(e);
-      if (raw.includes('RESTART_REFUSED_RECORDING_ACTIVE')) {
-        toasts.error('Restart paused — stop the recording first, then tap Restart now. Your recording is safe.');
-      } else if (raw.includes('RESTART_REFUSED_SAVE_FAILED')) {
-        toasts.error('Restart paused — a pending edit could not be saved. Check the editor for a save error, then tap Restart now.');
-      } else {
-        toasts.error(`Restart failed — ${raw}`);
-      }
-    }
+    await updater.relaunch();
   }
 </script>
 
