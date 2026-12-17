@@ -6,7 +6,7 @@
 //! the server stays the canonical source of truth.
 
 use medical_core::error::{AppError, AppResult};
-use medical_core::types::endpoint::http_url;
+use medical_core::types::RemoteEndpoint;
 use medical_core::types::vocabulary::VocabularyEntry;
 use serde::Serialize;
 use uuid::Uuid;
@@ -43,25 +43,27 @@ impl<'a> VocabRemote<'a> {
         })
     }
 
-    fn base_url(&self) -> Option<String> {
-        let port = self.conn.ports.vocab?;
-        // Prefer LAN; fall back to Tailscale. We don't probe reachability —
-        // the request itself does, and reqwest's connect timeout will surface
-        // a useful error.
-        let host = self
+    async fn base_url(&self) -> AppResult<String> {
+        let port = self
             .conn
-            .lan
-            .as_deref()
-            .or(self.conn.tailscale.as_deref())?;
-        Some(http_url(host, port))
+            .ports
+            .vocab
+            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let ep = RemoteEndpoint {
+            lan: self.conn.lan.clone(),
+            tailscale: self.conn.tailscale.clone(),
+            port,
+            bearer: None,
+        };
+        ep.resolve_base_url()
+            .await
+            .map_err(|e| AppError::Other(format!("paired server unreachable: {:?}", e.reason)))
     }
 
     /// List vocabulary entries from the office server, optionally filtered by
     /// category.
     pub async fn list(&self, category: Option<&str>) -> AppResult<Vec<VocabularyEntry>> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let base = self.base_url().await?;
         let mut url = format!("{base}/v1/vocabulary");
         if let Some(c) = category {
             url.push_str(&format!("?category={}", urlencoding::encode(c)));
@@ -82,9 +84,7 @@ impl<'a> VocabRemote<'a> {
 
     /// Get vocabulary counts as `(total, enabled)`.
     pub async fn count(&self) -> AppResult<(u32, u32)> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/vocabulary/count");
         let resp = self
             .client
@@ -102,9 +102,7 @@ impl<'a> VocabRemote<'a> {
 
     /// Insert a new vocabulary entry on the office server.
     pub async fn insert(&self, body: &UpsertBody) -> AppResult<VocabularyEntry> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/vocabulary");
         let resp = self
             .client
@@ -121,11 +119,72 @@ impl<'a> VocabRemote<'a> {
             .map_err(|e| AppError::Other(format!("vocab insert parse: {e}")))
     }
 
+    /// Insert or update a vocabulary entry by `find_text` on the office server.
+    ///
+    /// Uses `POST /v1/vocabulary/upsert` on current office servers. If an older
+    /// server returns `404 Not Found` (route absent), degrades gracefully to
+    /// `POST /v1/vocabulary` and, on `409 Conflict`, looks up the matching
+    /// existing entry and updates it via `PUT /v1/vocabulary/{id}` so paired
+    /// imports never abort mid-batch on duplicates.
+    pub async fn upsert(&self, body: &UpsertBody) -> AppResult<VocabularyEntry> {
+        let base = self.base_url().await?;
+        let url = format!("{base}/v1/vocabulary/upsert");
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(15))
+            .bearer_auth(&self.bearer)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| AppError::Other(format!("vocab upsert: {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return self.upsert_fallback_insert_or_update(&base, body).await;
+        }
+        check_status(&resp).await?;
+        resp.json::<VocabularyEntry>()
+            .await
+            .map_err(|e| AppError::Other(format!("vocab upsert parse: {e}")))
+    }
+
+    async fn upsert_fallback_insert_or_update(
+        &self,
+        base: &str,
+        body: &UpsertBody,
+    ) -> AppResult<VocabularyEntry> {
+        let url = format!("{base}/v1/vocabulary");
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(15))
+            .bearer_auth(&self.bearer)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| AppError::Other(format!("vocab insert: {e}")))?;
+        if resp.status() == reqwest::StatusCode::CONFLICT {
+            let existing = self
+                .list(None)
+                .await?
+                .into_iter()
+                .find(|e| e.find_text == body.find_text)
+                .ok_or_else(|| {
+                    AppError::Other(
+                        "A vocabulary entry with that find text already exists on the office server."
+                            .to_string(),
+                    )
+                })?;
+            return self.update(existing.id, body).await;
+        }
+        check_status(&resp).await?;
+        resp.json::<VocabularyEntry>()
+            .await
+            .map_err(|e| AppError::Other(format!("vocab insert parse: {e}")))
+    }
+
     /// Replace an existing vocabulary entry by UUID.
     pub async fn update(&self, id: Uuid, body: &UpsertBody) -> AppResult<VocabularyEntry> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/vocabulary/{id}");
         let resp = self
             .client
@@ -144,9 +203,7 @@ impl<'a> VocabRemote<'a> {
 
     /// Delete a single vocabulary entry by UUID.
     pub async fn delete(&self, id: Uuid) -> AppResult<()> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/vocabulary/{id}");
         let resp = self
             .client
@@ -162,9 +219,7 @@ impl<'a> VocabRemote<'a> {
 
     /// Delete all vocabulary entries on the office server.
     pub async fn delete_all(&self) -> AppResult<u32> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/vocabulary");
         let resp = self
             .client
@@ -221,4 +276,91 @@ async fn check_status(resp: &reqwest::Response) -> AppResult<()> {
         ));
     }
     Err(AppError::Other(format!("vocab API: HTTP {status}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use medical_core::types::vocabulary::VocabularyCategory;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn vocab_remote_falls_back_to_tailscale_when_lan_unreachable_and_upserts_duplicates() {
+        let server = MockServer::start().await;
+        let port = server.address().port();
+
+        let existing_id = Uuid::new_v4();
+        let now = Utc::now();
+        let updated_entry = VocabularyEntry {
+            id: existing_id,
+            find_text: "htn".into(),
+            replacement: "essential hypertension".into(),
+            category: VocabularyCategory::General,
+            case_sensitive: false,
+            priority: 1,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // Simulate an older server that returns 404 on /v1/vocabulary/upsert,
+        // 409 on POST /v1/vocabulary, lists existing entry, and accepts PUT.
+        Mock::given(method("POST"))
+            .and(path("/v1/vocabulary/upsert"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/vocabulary"))
+            .respond_with(ResponseTemplate::new(409))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/vocabulary"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![&updated_entry]))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/v1/vocabulary/{existing_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&updated_entry))
+            .mount(&server)
+            .await;
+
+        // Unreachable LAN host + reachable Tailscale (loopback mock) host.
+        let conn = PairedConnection {
+            lan: Some("240.0.0.1".into()),
+            tailscale: Some("127.0.0.1".into()),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 11435,
+                whisper: 8081,
+                pairing: 11436,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port),
+            },
+            label: "office".into(),
+        };
+        let remote = VocabRemote::from(
+            &conn,
+            Some("tok".into()),
+            std::sync::Arc::new(reqwest::Client::new()),
+        )
+        .expect("remote");
+        let body = UpsertBody {
+            find_text: "htn".into(),
+            replacement: "essential hypertension".into(),
+            category: Some("general".into()),
+            case_sensitive: Some(false),
+            priority: Some(1),
+            enabled: Some(true),
+        };
+        let result = remote
+            .upsert(&body)
+            .await
+            .expect("must fall back to tailscale and update duplicate on 409");
+        assert_eq!(result.id, existing_id);
+        assert_eq!(result.replacement, "essential hypertension");
+    }
 }

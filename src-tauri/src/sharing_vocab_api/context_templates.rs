@@ -134,14 +134,26 @@ pub(super) async fn templates_rename_handler<R: tauri::Runtime>(
     let _merge_guard = state.merge_lock.lock().await;
     let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     let db = Arc::clone(&state.db);
-    let entry = tokio::task::spawn_blocking(
-        move || -> Result<ContextTemplate, medical_core::error::AppError> {
+    enum TemplateMutationErr {
+        Conflict,
+        NotFound,
+        Internal(medical_core::error::AppError),
+    }
+
+    let entry =
+        tokio::task::spawn_blocking(move || -> Result<ContextTemplate, TemplateMutationErr> {
             let _mutation = mutation;
-            let conn = db.conn()?;
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?;
-            let mut cfg = SettingsRepo::load_config(&tx)?;
+            let conn = db.conn().map_err(|e| {
+                TemplateMutationErr::Internal(medical_core::error::AppError::from(e))
+            })?;
+            let tx = conn.unchecked_transaction().map_err(|e| {
+                TemplateMutationErr::Internal(medical_core::error::AppError::from(
+                    medical_db::DbError::from(e),
+                ))
+            })?;
+            let mut cfg = SettingsRepo::load_config(&tx).map_err(|e| {
+                TemplateMutationErr::Internal(medical_core::error::AppError::from(e))
+            })?;
             cfg.migrate();
             if old_name == new_name {
                 return cfg
@@ -149,42 +161,44 @@ pub(super) async fn templates_rename_handler<R: tauri::Runtime>(
                     .iter()
                     .find(|t| t.name == old_name)
                     .cloned()
-                    .ok_or(medical_core::error::AppError::Other(format!(
-                        "'{old_name}' not found"
-                    )));
+                    .ok_or(TemplateMutationErr::NotFound);
             }
             if cfg
                 .custom_context_templates
                 .iter()
                 .any(|t| t.name == new_name)
             {
-                return Err(medical_core::error::AppError::Other(format!(
-                    "'{new_name}' already exists"
-                )));
+                return Err(TemplateMutationErr::Conflict);
             }
             let idx = cfg
                 .custom_context_templates
                 .iter()
                 .position(|t| t.name == old_name)
-                .ok_or(medical_core::error::AppError::Other(format!(
-                    "'{old_name}' not found"
-                )))?;
+                .ok_or(TemplateMutationErr::NotFound)?;
             cfg.custom_context_templates[idx].name = new_name.clone();
             let renamed = cfg.custom_context_templates[idx].clone();
             cfg.custom_context_templates
                 .sort_by_key(|a| a.name.to_lowercase());
-            SettingsRepo::save_config(&tx, &cfg)?;
-            tx.commit()
-                .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?;
+            SettingsRepo::save_config(&tx, &cfg).map_err(|e| {
+                TemplateMutationErr::Internal(medical_core::error::AppError::from(e))
+            })?;
+            tx.commit().map_err(|e| {
+                TemplateMutationErr::Internal(medical_core::error::AppError::from(
+                    medical_db::DbError::from(e),
+                ))
+            })?;
             Ok(renamed)
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!("templates rename: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|e| match e {
+            TemplateMutationErr::Conflict => StatusCode::CONFLICT,
+            TemplateMutationErr::NotFound => StatusCode::NOT_FOUND,
+            TemplateMutationErr::Internal(err) => {
+                warn!("templates rename: {err}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
     Ok(Json(entry))
 }
 
@@ -198,32 +212,46 @@ pub(super) async fn templates_delete_handler<R: tauri::Runtime>(
     let _merge_guard = state.merge_lock.lock().await;
     let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     let db = Arc::clone(&state.db);
-    tokio::task::spawn_blocking(move || -> Result<(), medical_core::error::AppError> {
+    enum DeleteErr {
+        NotFound,
+        Internal(medical_core::error::AppError),
+    }
+    tokio::task::spawn_blocking(move || -> Result<(), DeleteErr> {
         let _mutation = mutation;
-        let conn = db.conn()?;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?;
-        let mut cfg = SettingsRepo::load_config(&tx)?;
+        let conn = db
+            .conn()
+            .map_err(|e| DeleteErr::Internal(medical_core::error::AppError::from(e)))?;
+        let tx = conn.unchecked_transaction().map_err(|e| {
+            DeleteErr::Internal(medical_core::error::AppError::from(
+                medical_db::DbError::from(e),
+            ))
+        })?;
+        let mut cfg = SettingsRepo::load_config(&tx)
+            .map_err(|e| DeleteErr::Internal(medical_core::error::AppError::from(e)))?;
         cfg.migrate();
         let idx = cfg
             .custom_context_templates
             .iter()
             .position(|t| t.name == name)
-            .ok_or(medical_core::error::AppError::Other(format!(
-                "'{name}' not found"
-            )))?;
+            .ok_or(DeleteErr::NotFound)?;
         cfg.custom_context_templates.remove(idx);
-        SettingsRepo::save_config(&tx, &cfg)?;
-        tx.commit()
-            .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?;
+        SettingsRepo::save_config(&tx, &cfg)
+            .map_err(|e| DeleteErr::Internal(medical_core::error::AppError::from(e)))?;
+        tx.commit().map_err(|e| {
+            DeleteErr::Internal(medical_core::error::AppError::from(
+                medical_db::DbError::from(e),
+            ))
+        })?;
         Ok(())
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!("templates delete: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
+    .map_err(|e| match e {
+        DeleteErr::NotFound => StatusCode::NOT_FOUND,
+        DeleteErr::Internal(err) => {
+            warn!("templates delete: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     })?;
     Ok(StatusCode::NO_CONTENT)
 }

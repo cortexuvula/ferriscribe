@@ -274,170 +274,214 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
     }
     let reservation_generation = reservation.expect("visible row implies a reservation");
 
-    let data_dir = state.data_dir.clone();
-    let target_path = {
-        // Resolve the recordings dir synchronously (cheap: reads settings).
-        let recordings_dir =
-            crate::commands::resolve_recordings_dir(&db, &data_dir).map_err(|e| {
-                warn!(id_len, error = %e, "content_audio: resolve dir failed");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-        recordings_dir.join(format!("{recording_id}.enc"))
-    };
-
-    // First-write-wins: claim the target with an EXCLUSIVE create before
-    // any heavy work. The bare exists()-check raced two concurrent PUTs
-    // into both passing and the second rename silently discarding the
-    // first audio; a create_new placeholder closes the window while
-    // keeping the atomic tmp+rename finalize. A zero-length target is a
-    // crashed predecessor's placeholder — reclaim it (the finalize below
-    // replaces it atomically).
-    if let Ok(meta) = std::fs::metadata(&target_path)
-        && meta.len() == 0
-    {
-        let _ = std::fs::remove_file(&target_path);
-    }
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&target_path)
-    {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            info!(id_len, "content_audio: put rejected, file exists (409)");
-            // Release our durable reservation: nothing was written.
-            let _ = cancel_reservation_quietly(&db, &reservation_generation).await;
-            return Err(StatusCode::CONFLICT);
-        }
-        Err(e) => {
-            warn!(id_len, error = %e, "content_audio: cannot claim target path");
-            let _ = cancel_reservation_quietly(&db, &reservation_generation).await;
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    }
-
     // Encrypt in memory first, then write ciphertext directly to a unique temp
     // file and atomically rename. This avoids ever writing plaintext PHI to
     // disk — critical for HIPAA at-rest guarantees (H9 fix).
+    //
+    // Directory resolution, 0-byte placeholder reclamation, exclusive
+    // `create_new` claim, atomic rename, DB binding publication, and AEAD
+    // finalization all execute inside `spawn_blocking` while holding the
+    // exclusive `ArtifactAccess::Mutation` guard. This closes the concurrent
+    // PUT race where a second PUT could unlink an in-flight 0-byte placeholder
+    // or delete a finalized `.enc` file, prevents unlinking after
+    // `publish_binding` committed (avoiding dangling DB bindings), and cancels
+    // `reservation_generation` on every pre-publish failure.
     let db2 = Arc::clone(&db);
-    let path_for_db = target_path.clone();
     let body_vec = body.to_vec();
     let guard_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), medical_core::error::AppError> {
-        let result = (|| -> Result<(), medical_core::error::AppError> {
-            // Stage02 B1a: the placeholder write + rename + binding
-            // publication are artifact mutations — hold the shared
-            // mutation lease for the whole sequence. Busy means another
-            // actor owns artifact mutation right now; fail (the outer
-            // cleanup removes the placeholder) so the client retries.
-            let _guard =
-                try_acquire_artifact_guard(&guard_dir, ArtifactAccess::Mutation).map_err(|e| {
-                    medical_core::error::AppError::Other(format!(
-                        "artifact mutation guard unavailable: {e}"
-                    ))
-                })?;
+    let rec_id_for_blocking = recording_id.clone();
+    let put_outcome = tokio::task::spawn_blocking(
+        move || -> Result<(), (StatusCode, Option<medical_core::error::AppError>)> {
+            let mut claimed_target: Option<std::path::PathBuf> = None;
+            let mut published = false;
+            let result = (|| -> Result<(), (StatusCode, Option<medical_core::error::AppError>)> {
+                let _guard = try_acquire_artifact_guard(&guard_dir, ArtifactAccess::Mutation)
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Some(medical_core::error::AppError::Other(format!(
+                                "artifact mutation guard unavailable: {e}"
+                            ))),
+                        )
+                    })?;
 
-            // Encrypt the plaintext bytes in memory (no disk I/O).
-            let ciphertext = file_crypto::encrypt_bytes_in_memory(&body_vec).map_err(|e| {
-                medical_core::error::AppError::security(format!("audio encrypt failed: {e}"))
-            })?;
+                let recordings_dir = crate::commands::resolve_recordings_dir(&db2, &guard_dir)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Some(e)))?;
+                let target_path = recordings_dir.join(format!("{rec_id_for_blocking}.enc"));
 
-            // Write ciphertext to a unique temp file, then atomic rename
-            // over the placeholder. A mid-write failure removes the tmp.
-            let tmp_path =
-                target_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-            if let Err(e) = std::fs::write(&tmp_path, &ciphertext) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(medical_core::error::AppError::Io(e));
-            }
-            if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(medical_core::error::AppError::Io(e));
-            }
-
-            // Stage02 B1a: bind location AND evidence atomically. The
-            // guarded publication replaces the bare
-            // `RecordingsRepo::update_audio_location` write: audio_path +
-            // file_size + pending evidence state land in ONE transaction
-            // (consuming our reservation), still without bumping
-            // `updated_at` — a whole-row update would inflate the
-            // per-field LWW wire stamps and silently overwrite concurrent
-            // field edits on other machines.
-            let conn = db2.conn()?;
-            let generation = match AudioArtifactsRepo::publish_binding(
-                &conn,
-                &uuid,
-                &path_for_db,
-                Some(body_vec.len() as u64),
-                &reservation_generation,
-                EvidenceCategory::ServerPut,
-                None,
-            ) {
-                Ok(g) => g,
-                Err(e) => {
-                    // Publication refused (row trashed mid-PUT / stale
-                    // generation): release only OUR reservation so a
-                    // retry stays possible.
-                    let _ = AudioArtifactsRepo::cancel_reservation(&conn, &reservation_generation);
-                    return Err(medical_core::error::AppError::from(e));
+                // First-write-wins: claim the target with an EXCLUSIVE create
+                // under the mutation guard before any heavy work. A zero-length
+                // target is a crashed predecessor's placeholder — reclaim it
+                // safely while holding the exclusive mutation guard.
+                if let Ok(meta) = std::fs::metadata(&target_path)
+                    && meta.len() == 0
+                {
+                    let _ = std::fs::remove_file(&target_path);
                 }
-            };
-            // Finalization requires FULL AEAD verification — decrypting
-            // the written ciphertext authenticates every byte (never an
-            // FE1 magic prefix). A failure leaves the binding honestly
-            // PENDING and surfaces the error.
-            let written = std::fs::read(&path_for_db).map_err(medical_core::error::AppError::Io)?;
-            match file_crypto::decrypt_bytes(&written) {
-                Ok(_) => {
-                    let evidence =
-                        VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&written);
-                    AudioArtifactsRepo::finalize(
-                        &conn,
-                        &uuid,
-                        &generation,
-                        &evidence,
-                        EvidenceCategory::ServerPut,
-                    )
-                    .map_err(medical_core::error::AppError::from)?;
-                    // Drain same-recording pending reservations: this
-                    // recording's local audio obligation is now FINALIZED
-                    // with verified evidence, so any pre-existing marker
-                    // (e.g. the mobile-create `mobile_receive`
-                    // reservation tracking "audio not yet uploaded") is
-                    // fulfilled. Only THIS recording's markers are
-                    // touched, and only after finalization succeeded.
-                    for pending in
-                        AudioArtifactsRepo::pending_reservations(&conn).unwrap_or_default()
-                    {
-                        if pending.recording_id == uuid {
-                            let _ =
-                                AudioArtifactsRepo::cancel_reservation(&conn, &pending.generation);
-                        }
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target_path)
+                {
+                    Ok(_) => {
+                        claimed_target = Some(target_path.clone());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err((StatusCode::CONFLICT, None));
+                    }
+                    Err(e) => {
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Some(medical_core::error::AppError::Io(e)),
+                        ));
                     }
                 }
-                Err(e) => {
-                    return Err(medical_core::error::AppError::security(format!(
-                        "uploaded audio failed full AEAD verification: {e}"
-                    )));
+
+                // Encrypt the plaintext bytes in memory (no disk I/O).
+                let ciphertext = file_crypto::encrypt_bytes_in_memory(&body_vec).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Some(medical_core::error::AppError::security(format!(
+                            "audio encrypt failed: {e}"
+                        ))),
+                    )
+                })?;
+
+                // Write ciphertext to a unique temp file, then atomic rename
+                // over the placeholder. A mid-write failure removes the tmp.
+                let tmp_path =
+                    target_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+                if let Err(e) = std::fs::write(&tmp_path, &ciphertext) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Some(medical_core::error::AppError::Io(e)),
+                    ));
+                }
+                if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Some(medical_core::error::AppError::Io(e)),
+                    ));
+                }
+
+                // Stage02 B1a: bind location AND evidence atomically. The
+                // guarded publication replaces the bare
+                // `RecordingsRepo::update_audio_location` write: audio_path +
+                // file_size + pending evidence state land in ONE transaction
+                // (consuming our reservation), still without bumping
+                // `updated_at` — a whole-row update would inflate the
+                // per-field LWW wire stamps and silently overwrite concurrent
+                // field edits on other machines.
+                let conn = db2.conn().map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Some(medical_core::error::AppError::from(e)),
+                    )
+                })?;
+                let generation = AudioArtifactsRepo::publish_binding(
+                    &conn,
+                    &uuid,
+                    &target_path,
+                    Some(body_vec.len() as u64),
+                    &reservation_generation,
+                    EvidenceCategory::ServerPut,
+                    None,
+                )
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Some(medical_core::error::AppError::from(e)),
+                    )
+                })?;
+                // Binding committed: from this point on `target_path` is
+                // DB-owned and must NEVER be unlinked on a post-publication
+                // verification/finalization failure (the binding stays honestly
+                // PENDING rather than dangling).
+                published = true;
+
+                // Finalization requires FULL AEAD verification — decrypting
+                // the written ciphertext authenticates every byte (never an
+                // FE1 magic prefix). A failure leaves the binding honestly
+                // PENDING and surfaces the error.
+                let written = std::fs::read(&target_path).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Some(medical_core::error::AppError::Io(e)),
+                    )
+                })?;
+                match file_crypto::decrypt_bytes(&written) {
+                    Ok(_) => {
+                        let evidence =
+                            VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&written);
+                        AudioArtifactsRepo::finalize(
+                            &conn,
+                            &uuid,
+                            &generation,
+                            &evidence,
+                            EvidenceCategory::ServerPut,
+                        )
+                        .map_err(|e| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Some(medical_core::error::AppError::from(e)),
+                            )
+                        })?;
+                        // Drain same-recording pending reservations: this
+                        // recording's local audio obligation is now FINALIZED
+                        // with verified evidence, so any pre-existing marker
+                        // (e.g. the mobile-create `mobile_receive`
+                        // reservation tracking "audio not yet uploaded") is
+                        // fulfilled. Only THIS recording's markers are
+                        // touched, and only after finalization succeeded.
+                        for pending in
+                            AudioArtifactsRepo::pending_reservations(&conn).unwrap_or_default()
+                        {
+                            if pending.recording_id == uuid {
+                                let _ = AudioArtifactsRepo::cancel_reservation(
+                                    &conn,
+                                    &pending.generation,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Some(medical_core::error::AppError::security(format!(
+                                "uploaded audio failed full AEAD verification: {e}"
+                            ))),
+                        ));
+                    }
+                }
+                Ok(())
+            })();
+
+            // Pre-publish failure cleanup: only unlink a target WE claimed and
+            // only cancel our reservation when `publish_binding` did NOT commit.
+            if result.is_err() && !published {
+                if let Some(path) = claimed_target {
+                    let _ = std::fs::remove_file(&path);
+                }
+                if let Ok(conn) = db2.conn() {
+                    let _ = AudioArtifactsRepo::cancel_reservation(&conn, &reservation_generation);
                 }
             }
-            Ok(())
-        })();
-
-        // On ANY failure after the placeholder claim, remove it so retries
-        // aren't permanently wedged on the 409 above and no orphaned
-        // ciphertext is left on disk.
-        if result.is_err() {
-            let _ = std::fs::remove_file(&target_path);
-        }
-        result
-    })
+            result
+        },
+    )
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!(id_len, error = %e, "content_audio: put failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if let Err((status, err)) = put_outcome {
+        if status == StatusCode::CONFLICT {
+            info!(id_len, "content_audio: put rejected, file exists (409)");
+        } else if let Some(e) = err {
+            warn!(id_len, error = %e, "content_audio: put failed");
+        }
+        return Err(status);
+    }
 
     // Notify other clients (SSE) and THIS server's own webview that the
     // recording's audio landed. Recordings sync in two phases (metadata,
@@ -452,24 +496,4 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
 
     info!(id_len, byte_count, "content_audio: put (201)");
     Ok(StatusCode::CREATED)
-}
-
-/// Release a server-put reservation on a pre-write failure path (409 claim
-/// loss, claim I/O error). Best-effort and quiet: the caller is already
-/// returning an HTTP error, and a stuck reservation is enumerable (and
-/// manually clearable) by the sidecar — it must never mask the real status.
-async fn cancel_reservation_quietly(
-    db: &Arc<medical_db::Database>,
-    generation: &str,
-) -> Result<(), ()> {
-    let db = Arc::clone(db);
-    let generation = generation.to_string();
-    tokio::task::spawn_blocking(move || -> Result<(), ()> {
-        let conn = db.conn().map_err(|_| ())?;
-        AudioArtifactsRepo::cancel_reservation(&conn, &generation)
-            .map(|_| ())
-            .map_err(|_| ())
-    })
-    .await
-    .map_err(|_| ())?
 }

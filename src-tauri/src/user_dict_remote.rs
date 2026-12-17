@@ -11,11 +11,12 @@
 //! tombstones, with a legacy fallback), and a `subscribe_events` (SSE)
 //! method that mirror `conditions_remote`.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use medical_core::error::{AppError, AppResult};
-use medical_core::types::endpoint::http_url;
+use medical_core::types::RemoteEndpoint;
 use medical_core::types::user_dict_entry::{UserDictEntry, deterministic_id};
 use serde::Serialize;
 
@@ -60,14 +61,21 @@ impl<'a> UserDictRemote<'a> {
         })
     }
 
-    fn base_url(&self) -> Option<String> {
-        let port = self.conn.ports.vocab?;
-        let host = self
+    async fn base_url(&self) -> AppResult<String> {
+        let port = self
             .conn
-            .lan
-            .as_deref()
-            .or(self.conn.tailscale.as_deref())?;
-        Some(http_url(host, port))
+            .ports
+            .vocab
+            .ok_or_else(|| AppError::Other("paired server has no dictionary address".into()))?;
+        let ep = RemoteEndpoint {
+            lan: self.conn.lan.clone(),
+            tailscale: self.conn.tailscale.clone(),
+            port,
+            bearer: None,
+        };
+        ep.resolve_base_url()
+            .await
+            .map_err(|e| AppError::Other(format!("paired server unreachable: {:?}", e.reason)))
     }
 
     /// List all words in the user dictionary.
@@ -77,9 +85,7 @@ impl<'a> UserDictRemote<'a> {
     /// Retained for callers that only want a read-only pull without pushing.)
     #[allow(dead_code)]
     pub async fn list(&self) -> AppResult<Vec<String>> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no dictionary address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/user-dictionary");
         let resp = self
             .client
@@ -101,9 +107,7 @@ impl<'a> UserDictRemote<'a> {
     /// [`Self::sync`]. Retained for direct server-side mutation.)
     #[allow(dead_code)]
     pub async fn add(&self, word: &str) -> AppResult<bool> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no dictionary address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/user-dictionary");
         let body = AddBody {
             word: word.to_string(),
@@ -129,9 +133,7 @@ impl<'a> UserDictRemote<'a> {
     /// via [`Self::sync`]. Retained for direct server-side mutation.)
     #[allow(dead_code)]
     pub async fn remove(&self, word: &str) -> AppResult<bool> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no dictionary address".into()))?;
+        let base = self.base_url().await?;
         let encoded = urlencoding::encode(word);
         let url = format!("{base}/v1/user-dictionary/{encoded}");
         let resp = self
@@ -154,9 +156,7 @@ impl<'a> UserDictRemote<'a> {
     /// The server applies per-item last-write-wins merge against its own rows
     /// and returns the full resulting active list (as `Vec<String>` of words).
     pub async fn sync(&self, local_entries: Vec<UserDictEntry>) -> AppResult<Vec<String>> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no dictionary address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/user-dictionary/sync");
         let resp = self
             .client
@@ -200,9 +200,7 @@ impl<'a> UserDictRemote<'a> {
         &self,
         local_entries: Vec<UserDictEntry>,
     ) -> AppResult<(Vec<UserDictEntry>, bool)> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no dictionary address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/user-dictionary/sync-full");
         let resp = self
             .client
@@ -267,11 +265,8 @@ impl<'a> UserDictRemote<'a> {
     /// The `data: connected` initial event is filtered out (only `changed`
     /// events surface to the caller).
     pub async fn subscribe_events(&self) -> AppResult<impl futures_util::Stream<Item = ()>> {
-        let url = format!(
-            "{}/v1/user-dictionary/events",
-            self.base_url()
-                .ok_or_else(|| { AppError::Other("no vocab base URL for dict remote".into()) })?
-        );
+        let base = self.base_url().await?;
+        let url = format!("{base}/v1/user-dictionary/events");
         let resp = sse_client()
             .get(&url)
             .bearer_auth(&self.bearer)
@@ -284,22 +279,48 @@ impl<'a> UserDictRemote<'a> {
                 resp.status()
             )));
         }
-        let stream = resp.bytes_stream().filter_map(|chunk| async move {
-            match chunk {
-                Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    for line in text.lines() {
-                        if line.starts_with("data: changed") {
-                            return Some(());
+        Ok(sse_changed_stream(Box::pin(resp.bytes_stream())))
+    }
+}
+
+/// Buffer raw SSE byte chunks, normalize `\r\n` to `\n`, and split on `\n\n`
+/// so TCP reads that bisect `data: changed` never drop notifications.
+fn sse_changed_stream<S, B, E>(bytes_stream: S) -> impl futures_util::Stream<Item = ()>
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    futures_util::stream::unfold(
+        (bytes_stream, String::new(), VecDeque::<()>::new()),
+        |(mut stream, mut buf, mut pending)| async move {
+            loop {
+                if let Some(()) = pending.pop_front() {
+                    return Some(((), (stream, buf, pending)));
+                }
+                match stream.next().await {
+                    Some(Ok(bytes)) => {
+                        buf.push_str(&String::from_utf8_lossy(bytes.as_ref()));
+                        if buf.contains("\r\n") {
+                            buf = buf.replace("\r\n", "\n");
+                        }
+                        while let Some(pos) = buf.find("\n\n") {
+                            let event: String = buf.drain(..pos + 2).collect();
+                            for line in event.lines() {
+                                if line.starts_with("data: changed") {
+                                    pending.push_back(());
+                                    break;
+                                }
+                            }
+                        }
+                        if buf.len() > 64 * 1024 {
+                            buf.clear();
                         }
                     }
-                    None
+                    Some(Err(_)) | None => return None,
                 }
-                Err(_) => None,
             }
-        });
-        Ok(stream)
-    }
+        },
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -390,5 +411,65 @@ mod tests {
                 "legacy words are active by construction"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sse_changed_stream_buffers_split_chunks_and_crlf() {
+        let chunks: Vec<Result<&[u8], ()>> = vec![
+            Ok(b"data: connected\r\n\r\n"),
+            Ok(b"dat"),
+            Ok(b"a: changed\r"),
+            Ok(b"\n\r\n"),
+            Ok(b"data: changed\n\ndata: changed\n\n"),
+        ];
+        let events: Vec<()> = sse_changed_stream(futures_util::stream::iter(chunks))
+            .collect()
+            .await;
+        assert_eq!(
+            events.len(),
+            3,
+            "split and coalesced changed events must all arrive"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_dict_remote_falls_back_to_tailscale_when_lan_unreachable() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        Mock::given(method("GET"))
+            .and(path("/v1/user-dictionary"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!(["metformin"])),
+            )
+            .mount(&server)
+            .await;
+
+        let conn = PairedConnection {
+            lan: Some("240.0.0.1".into()),
+            tailscale: Some("127.0.0.1".into()),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 11435,
+                whisper: 8081,
+                pairing: 11436,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port),
+            },
+            label: "office".into(),
+        };
+        let remote = UserDictRemote::from(
+            &conn,
+            Some("tok".into()),
+            std::sync::Arc::new(reqwest::Client::new()),
+        )
+        .expect("remote");
+        let list = remote
+            .list()
+            .await
+            .expect("must fall back to tailscale when LAN unreachable");
+        assert_eq!(list, vec!["metformin"]);
     }
 }

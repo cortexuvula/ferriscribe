@@ -287,9 +287,8 @@ async fn templates_upsert_rename_delete() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    // Deleting a missing template errors (500 today — 'not found' maps to
-    // the generic handler error), never silently 204s. Pin whichever it is
-    // so a change is noticed.
+    // Deleting a missing template returns 404 Not Found, never silently 204s
+    // or 500s.
     let (status, _) = req(
         &app,
         "POST",
@@ -298,7 +297,7 @@ async fn templates_upsert_rename_delete() {
         Some(json!({"name": "missing"})),
     )
     .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 // ── User dictionary ─────────────────────────────────────────────────────────
@@ -2325,6 +2324,214 @@ mod audio_roundtrip_tests {
             status,
             axum::http::StatusCode::NOT_FOUND,
             "trashed recording must return 404 on audio GET"
+        );
+    }
+
+    /// Regression test (P0-7): when another actor holds the artifact mutation
+    /// guard (or a 0-byte placeholder already exists while the guard is held),
+    /// `content_audio_put_handler` must NOT unlink the target file and MUST
+    /// cancel its own pending reservation on failure.
+    #[tokio::test]
+    async fn content_audio_put_under_busy_guard_preserves_target_and_cancels_reservation() {
+        let app = test_app().await;
+        let rec_id = Uuid::new_v4();
+        {
+            let conn = app.db.conn().expect("conn");
+            let mut rec = medical_core::types::recording::Recording::new(
+                "busy-put.wav",
+                std::path::PathBuf::new(),
+            );
+            rec.id = rec_id;
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert");
+        }
+
+        // Simulate an active in-flight writer holding the artifact mutation
+        // guard and owning a 0-byte placeholder at `{rec_id}.enc`.
+        let rec_dir = crate::commands::resolve_recordings_dir(&app.db, &app.state.data_dir)
+            .expect("resolve recordings dir");
+        std::fs::create_dir_all(&rec_dir).expect("mkdir");
+        let target = rec_dir.join(format!("{rec_id}.enc"));
+        std::fs::write(&target, b"").expect("seed 0-byte placeholder");
+
+        {
+            let _guard = medical_db::ownership::try_acquire_artifact_guard(
+                &app.state.data_dir,
+                medical_db::ownership::ArtifactAccess::Mutation,
+            )
+            .expect("acquire mutation guard");
+
+            let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xAAu8; 32]);
+            let (status, _) = req_raw(
+                &app,
+                "PUT",
+                &format!("/v1/content/audio/{rec_id}"),
+                &app.token,
+                b"RIFF....WAVEfmt concurrent".to_vec(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "busy artifact guard must fail the competing PUT"
+            );
+        }
+
+        // The competing PUT must NOT have unlinked the active writer's 0-byte
+        // placeholder AND must have cancelled its own pending reservation.
+        assert!(
+            target.exists(),
+            "competing PUT blocked by mutation guard must not unlink target placeholder"
+        );
+        let conn = app.db.conn().expect("conn");
+        assert!(
+            medical_db::audio_artifacts::AudioArtifactsRepo::pending_reservations(&conn)
+                .expect("pending reservations")
+                .is_empty(),
+            "failed pre-publish PUT must cancel its reservation"
+        );
+    }
+
+    /// Regression tests (P2-18b + P1-30):
+    /// - `PUT /v1/vocabulary/{id}` duplicate `find_text` returns 409 Conflict.
+    /// - `POST /v1/vocabulary/upsert` updates an existing `find_text` without 409.
+    /// - `POST /v1/context-templates/rename` returns 409 on target collision and
+    ///   404 when source is missing.
+    /// - `POST /v1/context-templates/delete` returns 404 when missing.
+    #[tokio::test]
+    async fn vocab_update_conflict_upsert_and_template_rename_delete_status_codes() {
+        let app = test_app().await;
+
+        // Seed two vocab entries.
+        let (st, first) = req(
+            &app,
+            "POST",
+            "/v1/vocabulary",
+            authed(&app),
+            Some(json!({ "find_text": "htn", "replacement": "hypertension" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, second) = req(
+            &app,
+            "POST",
+            "/v1/vocabulary",
+            authed(&app),
+            Some(json!({ "find_text": "dm2", "replacement": "type 2 diabetes" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let second_id = second["id"].as_str().expect("id");
+
+        // Updating entry 2 to collide with entry 1's `find_text` -> 409 Conflict (not 500).
+        let (st, _) = req(
+            &app,
+            "PUT",
+            &format!("/v1/vocabulary/{second_id}"),
+            authed(&app),
+            Some(json!({ "find_text": "htn", "replacement": "high blood pressure" })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "duplicate find_text on vocab update must return 409"
+        );
+
+        // Upsert route updates existing `htn` cleanly without 409.
+        let (st, upserted) = req(
+            &app,
+            "POST",
+            "/v1/vocabulary/upsert",
+            authed(&app),
+            Some(json!({ "find_text": "htn", "replacement": "essential hypertension" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(upserted["id"], first["id"]);
+        assert_eq!(upserted["replacement"], "essential hypertension");
+
+        // Seed two context templates.
+        let (st, _) = req(
+            &app,
+            "POST",
+            "/v1/context-templates/upsert",
+            authed(&app),
+            Some(json!({ "name": "Cardio", "body": "chest pain workup" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = req(
+            &app,
+            "POST",
+            "/v1/context-templates/upsert",
+            authed(&app),
+            Some(json!({ "name": "Neuro", "body": "headache workup" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Rename onto an existing name -> 409 Conflict.
+        let (st, _) = req(
+            &app,
+            "POST",
+            "/v1/context-templates/rename",
+            authed(&app),
+            Some(json!({ "old_name": "Cardio", "new_name": "Neuro" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // Rename missing template -> 404 Not Found.
+        let (st, _) = req(
+            &app,
+            "POST",
+            "/v1/context-templates/rename",
+            authed(&app),
+            Some(json!({ "old_name": "DoesNotExist", "new_name": "Other" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Delete missing template -> 404 Not Found.
+        let (st, _) = req(
+            &app,
+            "POST",
+            "/v1/context-templates/delete",
+            authed(&app),
+            Some(json!({ "name": "DoesNotExist" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    /// Regression test (P1-19 server leg): `GET /v1/content/sync` must preserve
+    /// legacy SQLite space-format `updated_at` verbatim so clients' composite
+    /// cursors match overflow rows on page 2+.
+    #[tokio::test]
+    async fn content_sync_pull_preserves_raw_legacy_space_format_updated_at() {
+        let app = test_app().await;
+        let rec_id = Uuid::new_v4();
+        let legacy_ts = "2026-09-03 10:00:00";
+        {
+            let conn = app.db.conn().expect("conn");
+            conn.execute(
+                "INSERT INTO recordings (id, filename, created_at, updated_at, processing_status)
+                 VALUES (?1, 'legacy-pull.wav', ?2, ?2, 'completed')",
+                rusqlite::params![rec_id.to_string(), legacy_ts],
+            )
+            .expect("insert legacy row");
+        }
+        let (st, body) = req(&app, "GET", "/v1/content/sync", authed(&app), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let recs = body["recordings"].as_array().expect("recordings");
+        let rec = recs
+            .iter()
+            .find(|r| r["id"].as_str() == Some(&rec_id.to_string()))
+            .expect("legacy recording present");
+        assert_eq!(
+            rec["updated_at"].as_str(),
+            Some(legacy_ts),
+            "pull response must preserve raw space-format updated_at"
         );
     }
 }

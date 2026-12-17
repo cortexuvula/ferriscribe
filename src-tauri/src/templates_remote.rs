@@ -7,7 +7,7 @@
 //! stays the canonical source of truth.
 
 use medical_core::error::{AppError, AppResult};
-use medical_core::types::endpoint::http_url;
+use medical_core::types::RemoteEndpoint;
 use medical_core::types::settings::ContextTemplate;
 use serde::Serialize;
 
@@ -46,21 +46,26 @@ impl<'a> TemplatesRemote<'a> {
         })
     }
 
-    fn base_url(&self) -> Option<String> {
-        let port = self.conn.ports.vocab?;
-        let host = self
+    async fn base_url(&self) -> AppResult<String> {
+        let port = self
             .conn
-            .lan
-            .as_deref()
-            .or(self.conn.tailscale.as_deref())?;
-        Some(http_url(host, port))
+            .ports
+            .vocab
+            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let ep = RemoteEndpoint {
+            lan: self.conn.lan.clone(),
+            tailscale: self.conn.tailscale.clone(),
+            port,
+            bearer: None,
+        };
+        ep.resolve_base_url()
+            .await
+            .map_err(|e| AppError::Other(format!("paired server unreachable: {:?}", e.reason)))
     }
 
     /// List all context templates from the office server, sorted by name.
     pub async fn list(&self) -> AppResult<Vec<ContextTemplate>> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/context-templates");
         let resp = self
             .client
@@ -83,9 +88,7 @@ impl<'a> TemplatesRemote<'a> {
             name: &'a str,
             body: &'a str,
         }
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/context-templates/upsert");
         let resp = self
             .client
@@ -109,9 +112,7 @@ impl<'a> TemplatesRemote<'a> {
             old_name: &'a str,
             new_name: &'a str,
         }
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/context-templates/rename");
         let resp = self
             .client
@@ -134,9 +135,7 @@ impl<'a> TemplatesRemote<'a> {
         struct B<'a> {
             name: &'a str,
         }
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
+        let base = self.base_url().await?;
         let url = format!("{base}/v1/context-templates/delete");
         let resp = self
             .client
@@ -175,4 +174,47 @@ async fn check_status(resp: &reqwest::Response) -> AppResult<()> {
         ));
     }
     Err(AppError::Other(format!("templates API: HTTP {status}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn templates_remote_falls_back_to_tailscale_when_lan_unreachable() {
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        Mock::given(method("GET"))
+            .and(path("/v1/context-templates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        let conn = PairedConnection {
+            lan: Some("240.0.0.1".into()),
+            tailscale: Some("127.0.0.1".into()),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 11435,
+                whisper: 8081,
+                pairing: 11436,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port),
+            },
+            label: "office".into(),
+        };
+        let remote = TemplatesRemote::from(
+            &conn,
+            Some("tok".into()),
+            std::sync::Arc::new(reqwest::Client::new()),
+        )
+        .expect("remote");
+        let list = remote
+            .list()
+            .await
+            .expect("must fall back to tailscale when LAN unreachable");
+        assert!(list.is_empty());
+    }
 }

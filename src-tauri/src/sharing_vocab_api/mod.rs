@@ -284,6 +284,10 @@ pub(super) fn build_router<R: tauri::Runtime>(state: ApiState<R>) -> Router {
         )
         .route("/v1/vocabulary/count", get(vocabulary::count_handler))
         .route(
+            "/v1/vocabulary/upsert",
+            axum::routing::post(vocabulary::upsert_handler),
+        )
+        .route(
             "/v1/vocabulary/{id}",
             put(vocabulary::update_handler).delete(vocabulary::delete_handler),
         )

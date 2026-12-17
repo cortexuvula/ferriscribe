@@ -209,11 +209,23 @@ pub(super) async fn pair_with_server_inner(
     // Serialize metadata/bearer changes, config writes and live publication
     // as one pairing operation, starting before either snapshot source changes.
     let mutation = std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
-    // Snapshot prior Phase 2 state so a failure in Phase 2b/3/4/6 can roll
-    // back `sharing-paired.json` and the keychain bearer without leaving
-    // orphaned pairing credentials active on next boot.
+    // Snapshot prior Phase 2/3/4/6 state so a failure in Phase 2b/3/4/6 can
+    // roll back `sharing-paired.json`, keychain slots, `stt_mode`, and live
+    // AI/STT providers without leaving orphaned pairing credentials or live
+    // endpoints pointing at the failed server.
     let prior_conn = crate::state::load_paired_connection_offload().await;
     let prior_bearer = crate::state::load_sharing_bearer_offload().await;
+    let prior_cfg = crate::commands::load_app_config(&state.db, "pairing")
+        .await
+        .ok()
+        .unwrap_or(initial_cfg);
+    let prior_service_keys: [(&'static str, Option<String>); 4] = [
+        "stt_remote_api_key",
+        "ollama_api_key",
+        "lmstudio_api_key",
+        "omlx_api_key",
+    ]
+    .map(|slot| (slot, state.keys.get_key(slot).ok().flatten()));
 
     state
         .stt_generation
@@ -238,14 +250,32 @@ pub(super) async fn pair_with_server_inner(
     let (pair_cfg, eps) = match wire_ai_provider_endpoints(state, &conn, &token).await {
         Ok(res) => res,
         Err(err) => {
-            rollback_phase2(prior_conn.as_ref(), prior_bearer.as_deref());
+            rollback_pair_mutation(
+                state,
+                &mutation,
+                prior_conn.as_ref(),
+                prior_bearer.as_deref(),
+                &prior_cfg,
+                &prior_service_keys,
+                false,
+            )
+            .await;
             return Err(err);
         }
     };
 
     // ── Phase 4: route STT through the office whisper proxy ──
     if let Err(err) = switch_stt_to_remote_locked(state, eps.whisper.clone(), &mutation).await {
-        rollback_phase2(prior_conn.as_ref(), prior_bearer.as_deref());
+        rollback_pair_mutation(
+            state,
+            &mutation,
+            prior_conn.as_ref(),
+            prior_bearer.as_deref(),
+            &prior_cfg,
+            &prior_service_keys,
+            true,
+        )
+        .await;
         return Err(err);
     }
 
@@ -285,10 +315,110 @@ pub(super) async fn pair_with_server_inner(
     )
     .await
     {
-        rollback_phase2(prior_conn.as_ref(), prior_bearer.as_deref());
+        rollback_pair_mutation(
+            state,
+            &mutation,
+            prior_conn.as_ref(),
+            prior_bearer.as_deref(),
+            &prior_cfg,
+            &prior_service_keys,
+            true,
+        )
+        .await;
         return Err(err);
     }
     Ok(())
+}
+
+/// Full rollback for Phase 3/4/6 failures: restores Phase 2 credentials,
+/// per-service keychain slots, `stt_mode`/`stt_remote_engine` in AppConfig
+/// (when Phase 4 ran), and re-initializes the live AI and STT providers so the
+/// running app never stays pointed at the failed server or token.
+async fn rollback_pair_mutation(
+    state: &AppState,
+    mutation: &std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>,
+    prior_conn: Option<&PairedConnection>,
+    prior_bearer: Option<&str>,
+    prior_cfg: &medical_core::types::settings::AppConfig,
+    prior_service_keys: &[(&'static str, Option<String>); 4],
+    revert_stt: bool,
+) {
+    rollback_phase2(prior_conn, prior_bearer);
+
+    for (slot, prev_val) in prior_service_keys {
+        match prev_val {
+            Some(v) => {
+                if let Err(e) = state.keys.store_key(slot, v) {
+                    tracing::warn!(slot, error = %e, "pair rollback: failed to restore prior service key");
+                }
+            }
+            None => {
+                let _ = state.keys.remove_key(slot);
+            }
+        }
+    }
+
+    let restored_cfg = if revert_stt {
+        let db = std::sync::Arc::clone(&state.db);
+        let prev_mode = prior_cfg.stt_mode;
+        let prev_engine = prior_cfg.stt_remote_engine;
+        let worker_mutation = std::sync::Arc::clone(mutation);
+        match tokio::task::spawn_blocking(
+            move || -> AppResult<medical_core::types::settings::AppConfig> {
+                let _mutation = worker_mutation;
+                let conn = db.conn().map_err(|e| AppError::Other(e.to_string()))?;
+                let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
+                    .map_err(|e| AppError::Other(e.to_string()))?;
+                cfg.migrate();
+                if cfg.stt_mode != prev_mode || cfg.stt_remote_engine != prev_engine {
+                    cfg.stt_mode = prev_mode;
+                    cfg.stt_remote_engine = prev_engine;
+                    medical_db::settings::SettingsRepo::save_config(&conn, &cfg)
+                        .map_err(|e| AppError::Other(e.to_string()))?;
+                }
+                Ok(cfg)
+            },
+        )
+        .await
+        {
+            Ok(Ok(cfg)) => cfg,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "pair rollback: failed to restore prior stt_mode");
+                prior_cfg.clone()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "pair rollback: stt_mode restore task failed");
+                prior_cfg.clone()
+            }
+        }
+    } else {
+        prior_cfg.clone()
+    };
+
+    let prior_eps =
+        prior_conn.map(|c| super::paired_endpoints(c, prior_bearer.map(str::to_string)));
+    let (ollama_ep, lmstudio_ep, omlx_ep, whisper_ep) = match prior_eps {
+        Some(eps) => (eps.ollama, eps.lmstudio, eps.omlx, eps.whisper),
+        None => (None, None, None, None),
+    };
+    let mut ai_handles = crate::state::init_ai_providers(
+        &restored_cfg,
+        Some(&state.keys),
+        ollama_ep,
+        lmstudio_ep,
+        omlx_ep,
+    );
+    ai_handles.registry.set_active(&restored_cfg.ai_provider);
+    crate::commands::providers::publish_ai_locked(state, ai_handles, mutation).await;
+
+    if revert_stt {
+        let stt_handles = crate::state::init_stt_providers_with_config(
+            &state.data_dir,
+            &restored_cfg,
+            whisper_ep,
+        );
+        crate::commands::providers::publish_stt_locked(state, stt_handles, mutation).await;
+    }
 }
 
 /// Restore Phase 2 (`sharing-paired.json` + keychain bearer) to its prior
@@ -1591,30 +1721,36 @@ async fn tailscale_address() -> Option<String> {
 /// block app startup or the downstream sync attempt. The manual re-pair
 /// path remains the fallback if the probe can't reach the server.
 pub async fn backfill_tailscale() -> AppResult<()> {
-    let Some(conn) = crate::state::load_paired_connection() else {
+    let Some(conn) = crate::state::load_paired_connection_offload().await else {
         return Ok(()); // Not paired — nothing to backfill.
     };
     // Already have a Tailscale address → no-op.
     if conn.tailscale.is_some() {
         return Ok(());
     }
-    // Need a LAN host to probe and a vocab port (new enough server).
+    // Need a LAN host to probe, a vocab port (new enough server), and a paired
+    // bearer token to authenticate the probe.
     let Some(lan) = &conn.lan else {
         return Ok(());
     };
     let Some(vocab_port) = conn.ports.vocab else {
         return Ok(());
     };
+    let Some(bearer) = crate::state::load_sharing_bearer_offload().await else {
+        tracing::warn!("backfill: missing sharing bearer token; skipping tailscale backfill");
+        return Ok(());
+    };
 
     tracing::info!(
         lan = %lan,
         vocab_port,
-        "backfill: probing server /info to fetch its Tailscale DNS name"
+        "backfill: probing authenticated server /v1/info to fetch its Tailscale DNS name"
     );
 
-    // Short-timeout probe matching the discovery pattern. The pairing port
-    // (11436) hosts the unauthenticated /info endpoint.
+    // Short-timeout probe with redirects disabled: a LAN attacker or DHCP
+    // reassignment must never redirect our bearer token or spoof the response.
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(3))
         .timeout(std::time::Duration::from_secs(5))
         .build()
@@ -1628,17 +1764,17 @@ pub async fn backfill_tailscale() -> AppResult<()> {
 
     let pairing_port = conn.ports.pairing; // 11436 (required field, not Option)
     let base = medical_core::types::endpoint::http_url(lan, pairing_port);
-    let url = format!("{base}/info");
+    let url = format!("{base}/v1/info");
 
-    let resp = match client.get(&url).send().await {
+    let resp = match client.get(&url).bearer_auth(&bearer).send().await {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(error = %e, "backfill: /info probe failed (non-fatal)");
+            tracing::warn!(error = %e, "backfill: /v1/info probe failed (non-fatal)");
             return Ok(());
         }
     };
     if !resp.status().is_success() {
-        tracing::warn!(status = %resp.status(), "backfill: /info returned non-200");
+        tracing::warn!(status = %resp.status(), "backfill: /v1/info returned non-200");
         return Ok(());
     }
 
@@ -1652,24 +1788,40 @@ pub async fn backfill_tailscale() -> AppResult<()> {
     let info: InfoTailscale = match resp.json().await {
         Ok(i) => i,
         Err(e) => {
-            tracing::warn!(error = %e, "backfill: failed to parse /info JSON");
+            tracing::warn!(error = %e, "backfill: failed to parse /v1/info JSON");
             return Ok(());
         }
     };
 
     let Some(ts_name) = info.tailscale else {
         tracing::info!(
-            "backfill: server /info did not report a Tailscale name (pre-0.30.5 server?)"
+            "backfill: server /v1/info did not report a Tailscale name (pre-0.30.5 server?)"
         );
         return Ok(());
     };
 
-    // Persist the updated connection.
+    // Security gate: only persist values that pass strict Tailscale
+    // classification (`*.ts.net` or `100.64.0.0/10`, no URL delimiters).
+    if !crate::content_remote::is_valid_tailscale_host(&ts_name) {
+        tracing::warn!("backfill: rejecting non-Tailscale host returned by /v1/info");
+        return Ok(());
+    }
+
+    // Serialize with pairing/unpair mutations, re-verify the paired connection
+    // was not unpaired or replaced during the network probe, and persist
+    // atomically with 0600 permissions via `persist_connection_metadata`.
+    let _mutation = medical_stt_providers::models::cohere_settings_lock().await;
+    let current = crate::state::load_paired_connection_offload().await;
+    if current.as_ref() != Some(&conn) {
+        tracing::info!(
+            "backfill: paired connection changed or unpaired during probe; skipping write"
+        );
+        return Ok(());
+    }
+
     let mut updated = conn.clone();
     updated.tailscale = Some(ts_name.clone());
-    let json = serde_json::to_string(&updated)?;
-    let path = paired_connection_path()?;
-    std::fs::write(&path, json)?;
+    persist_connection_metadata(&updated)?;
     tracing::info!(
         tailscale = %ts_name,
         "backfill: successfully saved Tailscale address to paired connection"
@@ -3997,6 +4149,222 @@ mod command_tests {
                 .as_deref(),
             Some("1"),
             "pairing while !onboarding_completed must stamp onboarding_started"
+        );
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Regression test (P0-2): `backfill_tailscale` must authenticate against
+    /// `/v1/info` with the paired bearer, refuse redirects, reject any
+    /// non-Tailscale host, accept valid Tailscale names, and refuse to
+    /// resurrect `sharing-paired.json` if unpaired during the probe.
+    #[tokio::test]
+    async fn backfill_tailscale_requires_auth_no_redirect_valid_tailscale_and_no_resurrect() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+
+        let make_conn = |port: u16| PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            ports: PairPorts {
+                ollama: 11435,
+                whisper: 8081,
+                pairing: port,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(11437),
+            },
+            label: "Office".into(),
+        };
+
+        // 1. Redirect response must NOT be followed.
+        let redirect_target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tailscale": "clinic.tail-abc.ts.net"
+            })))
+            .mount(&redirect_target)
+            .await;
+
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        Mock::given(method("GET"))
+            .and(path("/v1/info"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/v1/info", redirect_target.uri())),
+            )
+            .mount(&server)
+            .await;
+
+        store_sharing_bearer("valid-bearer").unwrap();
+        persist_connection_metadata(&make_conn(port)).unwrap();
+        backfill_tailscale().await.unwrap();
+        assert_eq!(
+            crate::state::load_paired_connection_offload()
+                .await
+                .and_then(|c| c.tailscale),
+            None,
+            "redirect response must not backfill tailscale"
+        );
+
+        // 2. Non-Tailscale (attacker public domain / LAN / delimiter spoof) must be rejected.
+        for bad_host in [
+            "attacker.example.com",
+            "192.168.1.99",
+            "attacker.example.com\\x.ts.net",
+        ] {
+            let bad_srv = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/info"))
+                .and(wiremock::matchers::header(
+                    "authorization",
+                    "Bearer valid-bearer",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "tailscale": bad_host
+                })))
+                .mount(&bad_srv)
+                .await;
+            persist_connection_metadata(&make_conn(bad_srv.address().port())).unwrap();
+            backfill_tailscale().await.unwrap();
+            assert_eq!(
+                crate::state::load_paired_connection_offload()
+                    .await
+                    .and_then(|c| c.tailscale),
+                None,
+                "non-Tailscale host {bad_host:?} must be rejected"
+            );
+        }
+
+        // 3. Valid Tailscale host on authenticated /v1/info persists atomically.
+        let good_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/info"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer valid-bearer",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tailscale": "clinic.tail-abc.ts.net"
+            })))
+            .mount(&good_srv)
+            .await;
+        persist_connection_metadata(&make_conn(good_srv.address().port())).unwrap();
+        backfill_tailscale().await.unwrap();
+        assert_eq!(
+            crate::state::load_paired_connection_offload()
+                .await
+                .and_then(|c| c.tailscale)
+                .as_deref(),
+            Some("clinic.tail-abc.ts.net"),
+            "valid Tailscale name from authenticated /v1/info must persist"
+        );
+
+        // 4. Unpair during in-flight probe must NOT resurrect sharing-paired.json.
+        let slow_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/info"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer valid-bearer",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(150))
+                    .set_body_json(serde_json::json!({
+                        "tailscale": "clinic.tail-abc.ts.net"
+                    })),
+            )
+            .mount(&slow_srv)
+            .await;
+        persist_connection_metadata(&make_conn(slow_srv.address().port())).unwrap();
+        let path_to_remove = paired_connection_path().unwrap();
+        let probe_task = tokio::spawn(backfill_tailscale());
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let _ = std::fs::remove_file(&path_to_remove);
+        probe_task.await.unwrap().unwrap();
+        assert!(
+            crate::state::load_paired_connection_offload()
+                .await
+                .is_none(),
+            "backfill must not resurrect sharing-paired.json removed by unpair"
+        );
+    }
+
+    /// Regression test (P2-18a): if Phase 6 fails after Phase 3 (live AI
+    /// endpoints) and Phase 4 (`stt_mode = Remote` + live remote STT),
+    /// `pair_with_server_inner` must roll back `stt_mode` and live AI/STT
+    /// providers so the running app does not stay pointed at the failed server.
+    #[tokio::test]
+    async fn pair_phase6_failure_rolls_back_live_providers_and_stt_mode() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+        let (_server, srv_port) = office_server(&["Qwen-4B"]).await;
+        let state = client_state(srv_port, "omlx", "Qwen-4B").await;
+        // Start in Local STT mode with no remote STT provider.
+        assert_eq!(
+            crate::commands::load_app_config(&state.db, "test")
+                .await
+                .unwrap()
+                .stt_mode,
+            medical_core::types::settings::SttMode::Local
+        );
+        assert!(state.remote_stt_provider.read().await.is_none());
+
+        // Let Phase 4 succeed (writes `stt_mode = "remote"` into the
+        // `app_config` JSON row), then fail Phase 6 when `apply_paired_settings`
+        // writes `"stt_remote_host":"127.0.0.1"`.
+        {
+            let conn = state.db.conn().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_phase6_only
+                 BEFORE UPDATE ON settings
+                 WHEN NEW.value LIKE '%\"stt_remote_host\":\"127.0.0.1\"%'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected phase 6 db failure');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let err = pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-Phase6-Fail".into(),
+        )
+        .await
+        .expect_err("Phase 6 failure must bubble up");
+        assert!(err.to_string().contains("injected phase 6 db failure"));
+
+        // `stt_mode` must be restored to Local, live remote STT must be cleared,
+        // and live AI providers must no longer carry the failed server's bearer.
+        let cfg = crate::commands::load_app_config(&state.db, "test")
+            .await
+            .unwrap();
+        assert_eq!(
+            cfg.stt_mode,
+            medical_core::types::settings::SttMode::Local,
+            "Phase 6 rollback must restore prior stt_mode"
+        );
+        assert!(
+            state.remote_stt_provider.read().await.is_none(),
+            "Phase 6 rollback must clear live remote STT provider"
+        );
+        assert!(
+            state.keys.get_key("ollama_api_key").unwrap().is_none(),
+            "Phase 6 rollback must revert mirrored per-service keys"
         );
         if let Ok(path) = paired_connection_path() {
             let _ = std::fs::remove_file(path);

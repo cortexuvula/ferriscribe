@@ -309,7 +309,7 @@ pub async fn import_vocabulary_json(
                 priority: Some(entry.priority),
                 enabled: Some(entry.enabled),
             };
-            remote.insert(&body).await?;
+            remote.upsert(&body).await?;
         }
         info!(count, path = %file_path.display(), "Imported vocabulary entries (remote)");
         return Ok(count);

@@ -131,6 +131,54 @@ pub(super) async fn insert_handler<R: tauri::Runtime>(
     Ok(Json(entry))
 }
 
+pub(super) async fn upsert_handler<R: tauri::Runtime>(
+    AxumState(state): AxumState<ApiState<R>>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertBody>,
+) -> Result<Json<VocabularyEntry>, StatusCode> {
+    let _ = authorize(&state, &headers)?;
+    let now = Utc::now();
+    let entry = VocabularyEntry {
+        id: Uuid::new_v4(),
+        find_text: body.find_text,
+        replacement: body.replacement,
+        category: VocabularyCategory::from_str(&body.category.unwrap_or_default()),
+        case_sensitive: body.case_sensitive.unwrap_or(false),
+        priority: body.priority.unwrap_or(0),
+        enabled: body.enabled.unwrap_or(true),
+        created_at: now,
+        updated_at: now,
+    };
+    let db = Arc::clone(&state.db);
+    let entry_clone = entry.clone();
+    let persisted =
+        tokio::task::spawn_blocking(move || -> Result<VocabularyEntry, medical_db::DbError> {
+            let conn = db.conn()?;
+            VocabularyRepo::upsert(&conn, &entry_clone)?;
+            // Return the persisted row (preserving the existing row's ID and
+            // created_at when ON CONFLICT updated an existing entry).
+            let all = VocabularyRepo::list_all(&conn)?;
+            Ok(all
+                .into_iter()
+                .find(|e| e.find_text == entry_clone.find_text)
+                .unwrap_or(entry_clone))
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let persisted = match persisted {
+        Ok(e) => e,
+        Err(e) => {
+            warn!("vocab_api upsert failed: {e}");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    info!(
+        find_len = persisted.find_text.len(),
+        "vocab_api: upserted entry"
+    );
+    Ok(Json(persisted))
+}
+
 pub(super) async fn update_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
     headers: HeaderMap,
@@ -172,13 +220,21 @@ pub(super) async fn update_handler<R: tauri::Runtime>(
         updated_at: Utc::now(),
     };
     let entry_clone = entry.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), medical_core::error::AppError> {
+    let update_result = tokio::task::spawn_blocking(move || -> Result<(), medical_db::DbError> {
         let conn = db2.conn()?;
-        VocabularyRepo::update(&conn, &entry_clone).map_err(medical_core::error::AppError::from)
+        VocabularyRepo::update(&conn, &entry_clone)
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match update_result {
+        Ok(()) => {}
+        Err(e) if e.is_unique_violation() => return Err(StatusCode::CONFLICT),
+        Err(medical_db::DbError::NotFound(_)) => return Err(StatusCode::NOT_FOUND),
+        Err(e) => {
+            warn!("vocab_api update failed: {e}");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
     Ok(Json(entry))
 }
 

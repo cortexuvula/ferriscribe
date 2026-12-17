@@ -252,9 +252,13 @@ pub fn browse(timeout: Duration) -> crate::Result<mpsc::Receiver<DiscoveredServe
     let (tx, rx) = mpsc::channel::<DiscoveredServer>(32);
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + timeout;
-        while tokio::time::Instant::now() < deadline {
-            match receiver.recv_async().await {
-                Ok(ServiceEvent::ServiceResolved(info)) => {
+        loop {
+            let next = tokio::select! {
+                _ = tx.closed() => break,
+                res = tokio::time::timeout_at(deadline, receiver.recv_async()) => res,
+            };
+            match next {
+                Ok(Ok(ServiceEvent::ServiceResolved(info))) => {
                     let props = info.get_properties();
                     let prop = |k: &str| props.get_property_val_str(k).map(|s| s.to_string());
                     let parse_port = |k: &str| prop(k).and_then(|s| s.parse::<u16>().ok());
@@ -278,12 +282,13 @@ pub fn browse(timeout: Duration) -> crate::Result<mpsc::Receiver<DiscoveredServe
                         },
                         version: prop("version").unwrap_or_default(),
                     };
-                    if tx.send(server).await.is_err() {
-                        break;
+                    match tokio::time::timeout_at(deadline, tx.send(server)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => break,
                     }
                 }
-                Ok(_) => {}
-                Err(_) => break,
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(_) => break,
             }
         }
         let _ = daemon.shutdown();
@@ -374,6 +379,19 @@ mod tests {
             d.ports.omlx,
             Some(8001),
             "omlx port must appear after update_ports"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browse_closes_channel_when_timeout_elapses_on_quiet_lan() {
+        let mut rx = browse(Duration::from_millis(120)).unwrap();
+        let finished = tokio::time::timeout(Duration::from_secs(2), async {
+            while rx.recv().await.is_some() {}
+        })
+        .await;
+        assert!(
+            finished.is_ok(),
+            "mdns::browse must close its channel once timeout elapses even on a quiet LAN"
         );
     }
 }

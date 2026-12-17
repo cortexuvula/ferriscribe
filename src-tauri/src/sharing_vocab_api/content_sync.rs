@@ -105,18 +105,24 @@ fn build_sparse_fields(
 /// `deleted_at` is read separately (it's not on the `Recording` struct).
 pub(super) fn recording_to_sync(
     rec: &Recording,
+    raw_updated_at: Option<String>,
     deleted_at: Option<String>,
     revisions: Option<&Vec<FieldRevision>>,
     audio: Option<medical_db::content_sync::AudioDeclarationV1>,
 ) -> SyncRecording {
+    // Preserve the raw DB `updated_at` string verbatim (including legacy
+    // space-format rows) so `changed_since`'s keyset tie-breaker
+    // (`updated_at = ?1 AND id > ?2`) matches overflow rows on page 2+.
+    let updated_at = raw_updated_at.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        rec.updated_at
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| rec.created_at.to_rfc3339())
+    });
     SyncRecording {
         id: rec.id.to_string(),
         filename: rec.filename.clone(),
         created_at: rec.created_at.to_rfc3339(),
-        updated_at: rec
-            .updated_at
-            .map(|dt| dt.to_rfc3339())
-            .unwrap_or_else(|| rec.created_at.to_rfc3339()),
+        updated_at,
         deleted_at,
         patient_name: rec.patient_name.clone(),
         duration_seconds: rec.duration_seconds,
@@ -157,11 +163,12 @@ pub(super) fn load_sync_recordings(
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?;
-    let rows: Vec<(Recording, Option<String>)> = stmt
+    let rows: Vec<(Recording, Option<String>, Option<String>)> = stmt
         .query_map(params.as_slice(), |row| {
             let rec = RecordingsRepo::row_to_recording(row)?;
+            let raw_updated_at: Option<String> = row.get(18)?;
             let deleted_at: Option<String> = row.get(19)?;
-            Ok((rec, deleted_at))
+            Ok((rec, raw_updated_at, deleted_at))
         })
         .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?
         .filter_map(|r| {
@@ -177,13 +184,13 @@ pub(super) fn load_sync_recordings(
         .collect();
 
     // Bulk-load revisions for the batch.
-    let rec_ids: Vec<Uuid> = rows.iter().map(|(r, _)| r.id).collect();
+    let rec_ids: Vec<Uuid> = rows.iter().map(|(r, _, _)| r.id).collect();
     let rev_map = ContentSyncRepo::revisions_for_batch(conn, &rec_ids)
         .map_err(medical_core::error::AppError::from)?;
 
     let out: Result<Vec<SyncRecording>, medical_core::error::AppError> = rows
         .into_iter()
-        .map(|(rec, deleted_at)| {
+        .map(|(rec, raw_updated_at, deleted_at)| {
             let id_str = rec.id.to_string();
             let revs = rev_map.get(&id_str);
             // Stage02 B1a: pull responses carry the typed audio
@@ -192,7 +199,13 @@ pub(super) fn load_sync_recordings(
             // fails the whole pull — an omission would let the client
             // misread a REQUIRED recording's audio as absent.
             let audio = crate::commands::content_sync::audio_declaration_from_state(conn, &rec.id)?;
-            Ok(recording_to_sync(&rec, deleted_at, revs, audio))
+            Ok(recording_to_sync(
+                &rec,
+                raw_updated_at,
+                deleted_at,
+                revs,
+                audio,
+            ))
         })
         .collect();
     out

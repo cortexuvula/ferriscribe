@@ -60,7 +60,7 @@ use medical_db::content_identity::{ContentField, ContentIdentityRepo, FieldMutat
 use medical_db::generated_drafts::{ConflictReason, GeneratedDraftsRepo, NewGeneratedDraft};
 #[cfg(test)]
 use tokio::sync::oneshot;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use uuid::Uuid;
 
 use crate::commands::recordings_edit::{
@@ -393,7 +393,7 @@ struct OpEntry {
     committed_in_epoch: bool,
     /// Completion signal for the current worker (owned by the registry,
     /// never aborted by caller cancellation).
-    completion: Option<Arc<Notify>>,
+    completion: Option<watch::Sender<bool>>,
     /// The backend-owned save worker's join handle, retained so flush
     /// (and diagnostics) can observe it. NEVER aborted — cancellation
     /// of an awaiting caller must not kill the durable worker.
@@ -945,7 +945,7 @@ impl EditCoordinator {
     ) -> Result<SaveOutcome, CoordinatorError> {
         // Snapshot what we need under the registry lock, start (or join)
         // the owned worker, then await OUTSIDE the lock.
-        let (notify, was_applied) = {
+        let (rx, was_applied) = {
             let mut registry = self.inner.registry.lock().await;
             let (session_id, app_epoch, action) = {
                 let entry = registry
@@ -991,10 +991,11 @@ impl EditCoordinator {
                 SettleAction::Return(outcome) => return Ok(outcome),
                 SettleAction::Join => {
                     let entry = registry.ops.get(operation_id).expect("just checked");
-                    match entry.completion.clone() {
-                        Some(notify) => {
+                    match entry.completion.as_ref() {
+                        Some(tx) => {
+                            let rx = tx.subscribe();
                             drop(registry);
-                            return self.await_completion(notify, *operation_id).await;
+                            return self.await_completion(rx, *operation_id).await;
                         }
                         // A worker settles by first taking `completion`:
                         // between our two reads the state moved. The
@@ -1003,11 +1004,11 @@ impl EditCoordinator {
                     }
                 }
                 SettleAction::Start { was_applied } => {
-                    let notify = Arc::new(Notify::new());
+                    let (tx, rx) = watch::channel(false);
                     let entry = registry.ops.get_mut(operation_id).expect("just checked");
-                    entry.completion = Some(notify.clone());
+                    entry.completion = Some(tx);
                     entry.state = OpState::InFlight;
-                    (notify, was_applied)
+                    (rx, was_applied)
                 }
             }
         };
@@ -1029,7 +1030,7 @@ impl EditCoordinator {
                 entry.worker_handle = Some(worker);
             }
         }
-        let outcome = self.await_completion(notify, *operation_id).await?;
+        let outcome = self.await_completion(rx, *operation_id).await?;
         // An entry that was ALREADY terminal-Applied re-drove the worker
         // purely to reconcile the durable receipt: a confirmed commit is
         // the exact-replay answer (contract §3), not a second apply. Any
@@ -1077,10 +1078,10 @@ impl EditCoordinator {
 
     async fn await_completion(
         &self,
-        notify: Arc<Notify>,
+        mut rx: watch::Receiver<bool>,
         operation_id: Uuid,
     ) -> Result<SaveOutcome, CoordinatorError> {
-        notify.notified().await;
+        let _ = rx.wait_for(|&done| done).await;
         let registry = self.inner.registry.lock().await;
         Self::outcome_of(&registry, operation_id)
     }
@@ -1511,7 +1512,7 @@ impl EditCoordinator {
     /// Record a terminal state and wake every waiter. The value and
     /// handles stay in the registry — nothing is evicted.
     async fn settle(&self, operation_id: Uuid, state: OpState, _keep: Option<()>) {
-        let notify = {
+        let completion = {
             let mut registry = self.inner.registry.lock().await;
             let Some(entry) = registry.ops.get_mut(&operation_id) else {
                 return;
@@ -1529,13 +1530,8 @@ impl EditCoordinator {
             }
             entry.completion.take()
         };
-        if let Some(notify) = notify {
-            notify.notify_waiters();
-            // notify_waiters only wakes registered waiters; a waiter
-            // that arrives later must see the terminal state, which it
-            // does (state is already set). Also permit a spurious-free
-            // single notify for any race:
-            notify.notify_one();
+        if let Some(tx) = completion {
+            let _ = tx.send(true);
         }
     }
 
@@ -2539,5 +2535,73 @@ mod tests {
             "matching purge must clear pending_edit"
         );
         assert!(slot.lock().await.is_none());
+    }
+
+    /// Regression test (P1-15): two or more waiters subscribed to an InFlight
+    /// operation before `settle()` fires must ALL wake up even when `settle()`
+    /// runs before either waiter starts polling `await_completion`.
+    #[tokio::test]
+    async fn await_completion_wakes_multiple_waiters_even_when_settled_before_poll() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(db);
+        let op_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let recording_id = Uuid::new_v4();
+        let (tx, rx1) = watch::channel(false);
+        let rx2 = tx.subscribe();
+        let rx3 = tx.subscribe();
+        {
+            let mut registry = co.inner.registry.lock().await;
+            registry.ops.insert(
+                op_id,
+                OpEntry {
+                    operation: EditOperation {
+                        operation_id: op_id,
+                        session_id,
+                        app_epoch: co.app_epoch(),
+                        recording_id,
+                        incarnation: Uuid::new_v4(),
+                        field: ContentField::SoapNote,
+                        sequence: 1,
+                        expected_generation: 0,
+                    },
+                    value: String::new(),
+                    state: OpState::InFlight,
+                    acknowledged: false,
+                    committed_in_epoch: false,
+                    completion: Some(tx),
+                    worker_handle: None,
+                },
+            );
+        }
+
+        // Settle BEFORE any waiter polls `await_completion`. With the old
+        // `Arc<Notify>` (notify_waiters + single notify_one permit), waiter 2
+        // and waiter 3 would block forever.
+        co.settle(
+            op_id,
+            OpState::Refused {
+                reason: "settled-before-poll".into(),
+            },
+            None,
+        )
+        .await;
+
+        let (r1, r2, r3) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                co.await_completion(rx1, op_id),
+                co.await_completion(rx2, op_id),
+                co.await_completion(rx3, op_id),
+            )
+        })
+        .await
+        .expect("all waiters must wake without lost-wakeup deadlock");
+
+        for outcome in [r1, r2, r3] {
+            assert!(
+                matches!(outcome, Ok(SaveOutcome::Refused(ref r)) if r == "settled-before-poll"),
+                "unexpected outcome: {outcome:?}"
+            );
+        }
     }
 }

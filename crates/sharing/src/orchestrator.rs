@@ -1564,7 +1564,7 @@ impl SharingService {
             UpstreamKind::Omlx,
         ] {
             let st = *r.get(&kind).unwrap_or(&ProbeState::default());
-            if !st.configured {
+            if !st.configured || !st.proxy_bound {
                 continue;
             }
             let base = match kind {
@@ -1704,12 +1704,15 @@ impl SharingService {
         let omlx = get(UpstreamKind::Omlx);
         SharingStatus {
             enabled: running,
-            ollama_ok: running && ollama.last_probe_ok,
-            whisper_ok: running && whisper.last_probe_ok,
+            ollama_ok: running && ollama.proxy_bound && ollama.last_probe_ok,
+            whisper_ok: running && whisper.proxy_bound && whisper.last_probe_ok,
             stt_engine: self.stt_engine().into(),
             stt_model: whisper_model_label(&self.config.whisper_model_path),
-            lmstudio_ok: running && lmstudio.configured && lmstudio.last_probe_ok,
-            omlx_ok: running && omlx.configured && omlx.last_probe_ok,
+            lmstudio_ok: running
+                && lmstudio.configured
+                && lmstudio.proxy_bound
+                && lmstudio.last_probe_ok,
+            omlx_ok: running && omlx.configured && omlx.proxy_bound && omlx.last_probe_ok,
             // Honest bits: an advertiser actually in the slot, a pairing
             // server whose serve loop is still running — not plain mirrors
             // of `running` that reported dead subsystems as healthy.
@@ -1801,6 +1804,24 @@ pub fn build_pairing_router_with_capabilities(
     defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
     ai_capabilities: Arc<AiCapabilitiesService>,
 ) -> axum::Router {
+    build_pairing_router_inner(
+        pairing,
+        store,
+        info,
+        defaults,
+        ai_capabilities,
+        Arc::new(tokio::sync::Semaphore::new(8)),
+    )
+}
+
+fn build_pairing_router_inner(
+    pairing: Arc<PairingState>,
+    store: Arc<TokenStore>,
+    info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
+    defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
+    ai_capabilities: Arc<AiCapabilitiesService>,
+    validators: Arc<tokio::sync::Semaphore>,
+) -> axum::Router {
     use axum::{
         Json, Router,
         extract::{ConnectInfo, State},
@@ -1818,7 +1839,7 @@ pub fn build_pairing_router_with_capabilities(
         info: Arc<tokio::sync::RwLock<InfoSnapshot>>,
         defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
         ai_capabilities: Arc<AiCapabilitiesService>,
-        failures: Arc<std::sync::Mutex<medical_security::rate_limiter::RateLimiter>>,
+        fail_limiter: Arc<medical_security::rate_limiter::AuthAdmissionGuard>,
         validators: Arc<tokio::sync::Semaphore>,
     }
 
@@ -1866,46 +1887,60 @@ pub fn build_pairing_router_with_capabilities(
         Some(token)
     }
 
-    fn consume_failure_budget(st: &St, fallback: PairingAuthError) -> PairingAuthError {
-        match st.failures.lock() {
-            Ok(mut limiter) => {
-                if limiter.try_acquire() {
-                    fallback
-                } else {
-                    PairingAuthError::RateLimited
-                }
+    fn consume_failure_budget(
+        st: &St,
+        token: Option<&str>,
+        fallback: PairingAuthError,
+    ) -> PairingAuthError {
+        if st.fail_limiter.record_failure(token) {
+            if let Some(total) = st.fail_limiter.note_throttled() {
+                tracing::warn!(
+                    status = 429,
+                    reason = "rate-limited",
+                    throttled_total = total,
+                    "pairing: failed-auth budget exhausted"
+                );
             }
-            Err(_) => PairingAuthError::Internal,
+            PairingAuthError::RateLimited
+        } else {
+            fallback
         }
     }
 
     /// Shared bearer gate for authenticated control-port endpoints
-    /// (`GET /ports`, `GET /v1/ai/capabilities`).
+    /// (`GET /ports`, `GET /v1/info`, `GET /v1/ai/capabilities`).
     async fn validate_pairing_bearer(
         st: &St,
         headers: &HeaderMap,
     ) -> Result<i64, PairingAuthError> {
         let Some(bearer) = extract_pairing_bearer(headers) else {
-            let err = consume_failure_budget(st, PairingAuthError::MissingBearer);
-            match err {
-                PairingAuthError::RateLimited => {
-                    tracing::warn!(
-                        status = 429,
-                        reason = "rate-limited",
-                        "pairing: failed-auth budget exhausted"
-                    );
-                }
-                PairingAuthError::MissingBearer => {
-                    tracing::warn!(
-                        status = 401,
-                        reason = "missing-bearer",
-                        "pairing: missing or malformed bearer"
-                    );
-                }
-                _ => {}
+            let err = consume_failure_budget(st, None, PairingAuthError::MissingBearer);
+            if matches!(err, PairingAuthError::MissingBearer) {
+                tracing::warn!(
+                    status = 401,
+                    reason = "missing-bearer",
+                    "pairing: missing or malformed bearer"
+                );
             }
             return Err(err);
         };
+
+        // Pre-validation admission control: once the failure bucket is exhausted,
+        // reject unknown/revoked bearer attempts with 429 BEFORE acquiring a
+        // validator permit or touching TokenStore's SQLite mutex. Active issued
+        // tokens hit the in-memory hash mirror and proceed to live validation.
+        if !st.store.has_active_token_hash(bearer) && !st.fail_limiter.admit_before_validate(bearer)
+        {
+            if let Some(total) = st.fail_limiter.note_throttled() {
+                tracing::warn!(
+                    status = 429,
+                    reason = "rate-limited",
+                    throttled_total = total,
+                    "pairing: failed-auth budget exhausted before validation"
+                );
+            }
+            return Err(PairingAuthError::RateLimited);
+        }
 
         let token = bearer.to_string();
         let permit = st
@@ -1931,27 +1966,18 @@ pub fn build_pairing_router_with_capabilities(
 
         match valid {
             Ok(Some(client_id)) => {
+                st.fail_limiter.record_valid(bearer);
                 tracing::debug!(client_id, "pairing: validated bearer");
                 Ok(client_id)
             }
             Ok(None) => {
-                let err = consume_failure_budget(st, PairingAuthError::UnknownToken);
-                match err {
-                    PairingAuthError::RateLimited => {
-                        tracing::warn!(
-                            status = 429,
-                            reason = "rate-limited",
-                            "pairing: failed-auth budget exhausted"
-                        );
-                    }
-                    PairingAuthError::UnknownToken => {
-                        tracing::warn!(
-                            status = 401,
-                            reason = "unknown-token",
-                            "pairing: unknown or revoked bearer"
-                        );
-                    }
-                    _ => {}
+                let err = consume_failure_budget(st, Some(bearer), PairingAuthError::UnknownToken);
+                if matches!(err, PairingAuthError::UnknownToken) {
+                    tracing::warn!(
+                        status = 401,
+                        reason = "unknown-token",
+                        "pairing: unknown or revoked bearer"
+                    );
                 }
                 Err(err)
             }
@@ -2047,6 +2073,14 @@ pub fn build_pairing_router_with_capabilities(
         Ok(Json(st.info.read().await.ports.clone()))
     }
 
+    async fn authenticated_info_handler(
+        State(st): State<St>,
+        headers: HeaderMap,
+    ) -> Result<Json<InfoSnapshot>, PairingAuthError> {
+        let _client_id = validate_pairing_bearer(&st, &headers).await?;
+        Ok(Json(st.info.read().await.clone()))
+    }
+
     async fn ai_capabilities_handler(
         State(st): State<St>,
         headers: HeaderMap,
@@ -2068,16 +2102,15 @@ pub fn build_pairing_router_with_capabilities(
         info,
         defaults,
         ai_capabilities,
-        failures: Arc::new(std::sync::Mutex::new(
-            medical_security::rate_limiter::RateLimiter::new(30),
-        )),
-        validators: Arc::new(tokio::sync::Semaphore::new(8)),
+        fail_limiter: Arc::new(medical_security::rate_limiter::AuthAdmissionGuard::new(30)),
+        validators,
     };
     Router::new()
         .route("/pair/enroll", post(enroll))
         .route("/pair/clients", get(list_clients))
         .route("/pair/revoke/{id}", post(revoke))
         .route("/info", get(info_handler))
+        .route("/v1/info", get(authenticated_info_handler))
         .route("/ports", get(ports_handler))
         .route("/v1/ai/capabilities", get(ai_capabilities_handler))
         .with_state(st)
@@ -2541,8 +2574,22 @@ mod pairing_router_tests {
                 app.clone().oneshot(valid()).await.unwrap().status(),
                 StatusCode::TOO_MANY_REQUESTS
             );
+            // A revoked token remains pre-rejected with 429 once the failure
+            // budget is exhausted (never hits SQLite), whereas an active token
+            // still reaches TokenStore::validate and returns 500 with an empty
+            // body on store failure (no DB error leakage).
+            let active = store.issue("synthetic-active").unwrap();
             store.break_validation_for_test();
-            let response = app.oneshot(valid()).await.unwrap();
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/ports")
+                        .header("authorization", format!("Bearer {}", active.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
             assert!(
                 axum::body::to_bytes(response.into_body(), 1024)
@@ -2865,6 +2912,110 @@ mod pairing_router_tests {
         assert_eq!(ok.status(), StatusCode::OK);
         assert!(store.list().unwrap()[0].last_seen_at.is_some());
     }
+
+    #[tokio::test]
+    async fn exhausted_failure_budget_rejects_unknown_token_before_validator_permit() {
+        let (_dir, store, pairing) = fresh_store_and_pairing();
+        let ai_capabilities = Arc::new(AiCapabilitiesService::new(
+            Arc::new(tokio::sync::RwLock::new(ReadinessState::new())),
+            sample_defaults(),
+            AiUpstreamEndpoints::default(),
+        ));
+        // Zero validator permits: any request that tries to acquire a validator
+        // permit before rate-limit admission control will hang forever.
+        let app = build_pairing_router_inner(
+            pairing,
+            store,
+            Arc::new(tokio::sync::RwLock::new(sample_info())),
+            sample_defaults(),
+            ai_capabilities,
+            Arc::new(tokio::sync::Semaphore::new(0)),
+        );
+
+        // Drain the 30/min failure budget via missing-bearer requests (no permit needed).
+        for _ in 0..30 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/ports")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Now an unknown bearer MUST be rejected with 429 before attempting to
+        // acquire a validator permit or hitting SQLite.
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app.oneshot(
+                Request::builder()
+                    .uri("/ports")
+                    .header("authorization", "Bearer attacker-guess")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("pre-validation 429 must not block on validator permits")
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get("x-auth-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("rate-limited")
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_v1_info_requires_bearer_and_returns_snapshot() {
+        let (_dir, store, pairing) = fresh_store_and_pairing();
+        let issued = store.issue("room-3").unwrap();
+        let mut info = sample_info();
+        info.tailscale = Some("clinic.tail-abc.ts.net".to_string());
+        let app = build_pairing_router(
+            pairing,
+            store,
+            Arc::new(tokio::sync::RwLock::new(info)),
+            sample_defaults(),
+        );
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/info")
+                    .header("authorization", format!("Bearer {}", issued.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(authed.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v.get("tailscale").and_then(|x| x.as_str()),
+            Some("clinic.tail-abc.ts.net")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3163,10 +3314,18 @@ mod lifecycle_tests {
         // needs real upstreams). Ollama ok, whisper ok, lmstudio not, omlx ok.
         {
             let mut r = svc.readiness.write().await;
-            r.get_mut(&UpstreamKind::Ollama).unwrap().last_probe_ok = true;
-            r.get_mut(&UpstreamKind::Whisper).unwrap().last_probe_ok = true;
-            r.get_mut(&UpstreamKind::LmStudio).unwrap().last_probe_ok = false;
-            r.get_mut(&UpstreamKind::Omlx).unwrap().last_probe_ok = true;
+            let ollama = r.get_mut(&UpstreamKind::Ollama).unwrap();
+            ollama.proxy_bound = true;
+            ollama.last_probe_ok = true;
+            let whisper = r.get_mut(&UpstreamKind::Whisper).unwrap();
+            whisper.proxy_bound = true;
+            whisper.last_probe_ok = true;
+            let lmstudio = r.get_mut(&UpstreamKind::LmStudio).unwrap();
+            lmstudio.proxy_bound = true;
+            lmstudio.last_probe_ok = false;
+            let omlx = r.get_mut(&UpstreamKind::Omlx).unwrap();
+            omlx.proxy_bound = true;
+            omlx.last_probe_ok = true;
             // Simulate start() having run: running=true.
             *svc.running.lock().await = true;
         }
@@ -3180,6 +3339,47 @@ mod lifecycle_tests {
             "lmstudio reflects probe cache (not running flag)"
         );
         assert!(s.omlx_ok, "omlx reflects probe cache");
+    }
+
+    #[tokio::test]
+    async fn status_and_bound_probe_targets_require_proxy_bound() {
+        let dir = tempdir().unwrap();
+        let mut c = cfg_with_tokens_at(dir.path().join("tokens.db"), [0u8; 32], "k");
+        c.lmstudio_internal_port = Some(1234);
+        c.lmstudio_proxy_port = Some(1235);
+        c.omlx_internal_port = Some(8000);
+        c.omlx_proxy_port = Some(8001);
+        let svc = SharingService::new(c).unwrap();
+
+        {
+            let mut r = svc.readiness.write().await;
+            // Upstreams answered probes, but NO proxy is bound (e.g. busy port).
+            for kind in [
+                UpstreamKind::Ollama,
+                UpstreamKind::Whisper,
+                UpstreamKind::LmStudio,
+                UpstreamKind::Omlx,
+            ] {
+                let st = r.get_mut(&kind).unwrap();
+                st.proxy_bound = false;
+                st.last_probe_ok = true;
+            }
+            *svc.running.lock().await = true;
+        }
+
+        let r = svc.readiness.read().await;
+        assert!(
+            svc.bound_probe_targets(&r).is_empty(),
+            "bound_probe_targets must skip upstreams whose proxy is not bound"
+        );
+        drop(r);
+
+        let s = svc.status().await;
+        assert!(s.enabled);
+        assert!(!s.ollama_ok, "unbound ollama proxy must not report ok");
+        assert!(!s.whisper_ok, "unbound whisper proxy must not report ok");
+        assert!(!s.lmstudio_ok, "unbound lmstudio proxy must not report ok");
+        assert!(!s.omlx_ok, "unbound omlx proxy must not report ok");
     }
 
     #[tokio::test]

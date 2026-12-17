@@ -80,10 +80,42 @@ pub struct PushResponse {
 /// [`ContentRemote::subscribe_events_async`] for the rationale.
 fn sse_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .tcp_keepalive(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Strict Tailscale-only host validator for PHI-bearing content sync.
+///
+/// Rejects empty strings, whitespace/control characters, URL delimiters
+/// (`/`, `\`, `?`, `#`, `@`), invalid IPv6 colons, and anything that
+/// `endpoint_policy::classify_endpoint` does not classify as
+/// `EndpointKind::Tailscale` (100.64.0.0/10 CGNAT or `*.ts.net` MagicDNS).
+pub(crate) fn is_valid_tailscale_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed != host
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@')
+        })
+    {
+        return false;
+    }
+    if trimmed.contains(':') {
+        let bare = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        if bare.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+    }
+    medical_core::endpoint_policy::classify_endpoint(trimmed)
+        == medical_core::endpoint_policy::EndpointKind::Tailscale
 }
 
 /// HTTP client for the office server's `/v1/content/*` API.
@@ -102,6 +134,8 @@ pub struct ContentRemote<'a> {
     pub conn: &'a PairedConnection,
     pub bearer: String,
     pub client: std::sync::Arc<reqwest::Client>,
+    #[cfg(test)]
+    allow_loopback_for_test: bool,
 }
 
 impl<'a> ContentRemote<'a> {
@@ -113,8 +147,9 @@ impl<'a> ContentRemote<'a> {
     /// 1. No bearer token (unpaired or keychain miss).
     /// 2. No vocab port (the office server predates the content-sync release
     ///    or did not advertise the port).
-    /// 3. **No Tailscale address** — the critical gate. Content sync must
-    ///    never traverse the LAN; PHI rides on these requests.
+    /// 3. **No valid Tailscale address** — the critical gate. Content sync
+    ///    must never traverse LAN or public hosts; PHI rides on these
+    ///    requests.
     pub fn from(
         conn: &'a PairedConnection,
         bearer: Option<String>,
@@ -124,23 +159,70 @@ impl<'a> ContentRemote<'a> {
         // Gate: the vocab port hosts the /v1/content/* routes.
         conn.ports.vocab?;
         // CRITICAL transport-security gate: route exclusively over Tailscale.
-        // No LAN fallback for content sync — PHI must not leave the tailnet.
-        conn.tailscale.as_ref()?;
+        // No LAN or public fallback for content sync — PHI must not leave the
+        // tailnet.
+        let ts = conn.tailscale.as_deref()?;
+        if !is_valid_tailscale_host(ts) {
+            tracing::warn!("content_remote: rejecting non-Tailscale host in paired connection");
+            return None;
+        }
         Some(Self {
             conn,
             bearer,
             client,
+            #[cfg(test)]
+            allow_loopback_for_test: false,
+        })
+    }
+
+    /// Test-only constructor allowing loopback wiremock fixtures while keeping
+    /// [`ContentRemote::from`] strictly Tailscale-only in both test and
+    /// production builds.
+    #[cfg(test)]
+    pub(crate) fn from_test_loopback(
+        conn: &'a PairedConnection,
+        bearer: Option<String>,
+        client: std::sync::Arc<reqwest::Client>,
+    ) -> Option<Self> {
+        let bearer = bearer?;
+        conn.ports.vocab?;
+        let host = conn.tailscale.as_deref()?;
+        let kind = medical_core::endpoint_policy::classify_endpoint(host);
+        if kind != medical_core::endpoint_policy::EndpointKind::Tailscale
+            && kind != medical_core::endpoint_policy::EndpointKind::Loopback
+        {
+            return None;
+        }
+        Some(Self {
+            conn,
+            bearer,
+            client,
+            allow_loopback_for_test: true,
         })
     }
 
     /// Build the base URL `http://{tailscale}:{vocab}`.
     ///
-    /// Returns `None` only if the Tailscale host or vocab port vanished
-    /// between construction and use (shouldn't happen for an immutable
-    /// `PairedConnection`, but checked defensively).
+    /// Returns `None` if the Tailscale host or vocab port is missing or fails
+    /// the Tailscale transport-security gate.
     fn base_url(&self) -> Option<String> {
         let port = self.conn.ports.vocab?;
         let host = self.conn.tailscale.as_deref()?;
+        let allowed = is_valid_tailscale_host(host) || {
+            #[cfg(test)]
+            {
+                self.allow_loopback_for_test
+                    && medical_core::endpoint_policy::classify_endpoint(host)
+                        == medical_core::endpoint_policy::EndpointKind::Loopback
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        if !allowed {
+            return None;
+        }
         Some(http_url(host, port))
     }
 
@@ -457,5 +539,51 @@ mod tests {
                 purged_at: "2026-08-16T00:00:00+00:00".to_string(),
             }]
         );
+    }
+
+    #[test]
+    fn content_remote_enforces_strict_tailscale_host_policy() {
+        let mk = |ts: Option<&str>| PairedConnection {
+            lan: Some("192.168.1.10".into()),
+            tailscale: ts.map(str::to_string),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 11435,
+                whisper: 8081,
+                pairing: 11436,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(11437),
+            },
+            label: "office".into(),
+        };
+        let client = std::sync::Arc::new(reqwest::Client::new());
+
+        for valid in ["clinic.tail-abc.ts.net", "100.64.0.1", "100.127.255.254"] {
+            let conn = mk(Some(valid));
+            let remote = ContentRemote::from(&conn, Some("tok".into()), client.clone());
+            assert!(remote.is_some(), "valid tailscale host {valid:?} must pass");
+        }
+
+        for invalid in [
+            "",
+            "attacker.example.com",
+            "192.168.1.10",
+            "127.0.0.1",
+            "localhost",
+            "attacker.example.com/x.ts.net",
+            "attacker.example.com\\x.ts.net",
+            "attacker.example.com?x.ts.net",
+            "attacker.example.com#x.ts.net",
+            "100.64.0.1@attacker.example.com",
+            "[100.64.0.1]@attacker.example.com",
+            "clinic.tail-abc.ts.net:8080",
+        ] {
+            let conn = mk(Some(invalid));
+            let remote = ContentRemote::from(&conn, Some("tok".into()), client.clone());
+            assert!(
+                remote.is_none(),
+                "non-Tailscale / spoofed host {invalid:?} must be rejected"
+            );
+        }
     }
 }

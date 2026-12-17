@@ -10,6 +10,32 @@ use std::{sync::Arc, time::Duration};
 use tauri::{Emitter, Manager};
 use uuid::Uuid;
 
+/// Machine-readable refusal prefix when a file export is in flight at exit.
+pub(crate) const EXPORT_IN_FLIGHT_REFUSAL: &str =
+    "EDIT_FRONTIER_REFUSED: file export still writing";
+
+/// Non-editor utility webview windows that never mount the clinical editor
+/// or register edit-coordinator sessions. Excluding them from the frontier
+/// webview check prevents screenshot OCR overlays/pills from blocking quit,
+/// close, or restart.
+const NON_EDITOR_UTILITY_WINDOWS: &[&str] = &["ocr-progress", "screen-region-overlay"];
+
+fn editor_webview_labels(app: &tauri::AppHandle) -> Vec<String> {
+    filter_editor_webview_labels(app.webview_windows().into_keys())
+}
+
+fn filter_editor_webview_labels<I, S>(labels: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    labels
+        .into_iter()
+        .map(Into::into)
+        .filter(|label| !NON_EDITOR_UTILITY_WINDOWS.contains(&label.as_str()))
+        .collect()
+}
+
 #[derive(Clone, serde::Serialize)]
 struct AttemptEvent {
     attempt: String,
@@ -110,12 +136,10 @@ pub(crate) async fn prepare_exit(
         ));
     }
     if super::quit::file_export_in_flight() > 0 {
-        return Err(AppError::InvalidInput(
-            "EDIT_FRONTIER_REFUSED: file export still writing".into(),
-        ));
+        return Err(AppError::InvalidInput(EXPORT_IN_FLIGHT_REFUSAL.into()));
     }
     let coordinator = Arc::clone(&state.edit_coordinator);
-    let labels: Vec<_> = app.webview_windows().into_keys().collect();
+    let labels = editor_webview_labels(app);
     coordinator
         .check_frontier_webviews(&labels)
         .await
@@ -183,7 +207,7 @@ pub(crate) async fn prepare_exit(
         // timeout. Actual editor migration removes this remaining caller.
         super::restart::ensure_safe_to_restart(state).await?;
         coordinator
-            .check_frontier_webviews(&app.webview_windows().into_keys().collect::<Vec<_>>())
+            .check_frontier_webviews(&editor_webview_labels(app))
             .await
             .map_err(AppError::from)?;
         coordinator
@@ -193,4 +217,20 @@ pub(crate) async fn prepare_exit(
     };
     tokio::time::timeout(Duration::from_secs(8), edit_settle).await.map_err(|_| AppError::InvalidInput("EDIT_FRONTIER_REFUSED: editor acknowledgment/durability timed out; work retained, retry after saving".into()))??;
     Ok(lease)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_editor_webview_labels_excludes_ocr_utility_windows() {
+        let filtered = filter_editor_webview_labels([
+            "main",
+            "ocr-progress",
+            "screen-region-overlay",
+            "secondary-editor",
+        ]);
+        assert_eq!(filtered, vec!["main", "secondary-editor"]);
+    }
 }

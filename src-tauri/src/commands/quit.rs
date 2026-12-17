@@ -652,12 +652,38 @@ async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGat
 /// pending edit, stop sharing (awaited). Factored out so the timeout
 /// wiring in [`quit_sequence`] is exercised by tests against the same
 /// function production runs.
+/// Map an error from `edit_barrier::prepare_exit` or
+/// `restart::ensure_safe_to_restart` to the specific `QuitRefusal` so
+/// unpersisted retry drafts, late recordings, and in-flight file exports
+/// surface their accurate refusal dialog instead of a generic `SaveFailed`.
+fn map_exit_refusal(err: &medical_core::error::AppError) -> QuitRefusal {
+    if let medical_core::error::AppError::InvalidInput(msg) = err {
+        if msg.starts_with(restart::refusal::RECORDING_ACTIVE) {
+            return QuitRefusal::RecordingActive;
+        }
+        if msg.starts_with(super::edit_barrier::EXPORT_IN_FLIGHT_REFUSAL) {
+            return QuitRefusal::ExportInFlight;
+        }
+        if let Some(rest) = msg.strip_prefix(restart::refusal::RETRY_DRAFTS_UNPERSISTED) {
+            let count = rest
+                .trim_start()
+                .strip_prefix('(')
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(1);
+            return QuitRefusal::RetryDraftsUnpersisted { count };
+        }
+    }
+    QuitRefusal::SaveFailed
+}
+
 #[cfg(test)]
 async fn settle_for_quit(state: &AppState) -> Result<(), QuitRefusal> {
     preflight_for_quit(state).await?;
     restart::ensure_safe_to_restart(state)
         .await
-        .map_err(|_| QuitRefusal::SaveFailed)?;
+        .map_err(|e| map_exit_refusal(&e))?;
     settle_recoverable(state).await
 }
 
@@ -668,7 +694,7 @@ async fn prepare_quit_frontier(
     preflight_for_quit(state).await?;
     super::edit_barrier::prepare_exit(app, state)
         .await
-        .map_err(|_| QuitRefusal::SaveFailed)
+        .map_err(|e| map_exit_refusal(&e))
 }
 
 pub(crate) async fn preflight_for_quit(state: &AppState) -> Result<(), QuitRefusal> {
@@ -1196,5 +1222,34 @@ mod tests {
                 .expect("restore must be refused once native exit owns gate");
             assert!(err.to_string().contains("already in progress"), "{err}");
         }
+    }
+
+    #[test]
+    fn map_exit_refusal_distinguishes_retry_drafts_recording_export_and_save_failed() {
+        use medical_core::error::AppError;
+
+        let retry_err = AppError::InvalidInput(format!(
+            "{} (3 retry draft(s) remain)",
+            restart::refusal::RETRY_DRAFTS_UNPERSISTED,
+        ));
+        assert_eq!(
+            map_exit_refusal(&retry_err),
+            QuitRefusal::RetryDraftsUnpersisted { count: 3 }
+        );
+
+        let recording_err = AppError::InvalidInput(restart::refusal::RECORDING_ACTIVE.into());
+        assert_eq!(
+            map_exit_refusal(&recording_err),
+            QuitRefusal::RecordingActive
+        );
+
+        let export_err =
+            AppError::InvalidInput(super::super::edit_barrier::EXPORT_IN_FLIGHT_REFUSAL.into());
+        assert_eq!(map_exit_refusal(&export_err), QuitRefusal::ExportInFlight);
+
+        let save_err = AppError::InvalidInput(
+            "EDIT_FRONTIER_REFUSED: edits retained; save/reconcile then retry".into(),
+        );
+        assert_eq!(map_exit_refusal(&save_err), QuitRefusal::SaveFailed);
     }
 }
