@@ -34,7 +34,7 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 tempfile = "3"
 # Synthetic PDF fixture builder only; pinned to the runtime parser's lopdf 0.47
 # (via the pdf-extract fork pin) so the tree carries one lopdf beside printpdf's.
-lopdf = "0.47"
+lopdf = "0.48"
 futures-core = { workspace = true }
 
 [lints]
