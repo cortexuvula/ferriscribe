@@ -333,7 +333,7 @@
       <input
         type="checkbox"
         checked={settings.state.diarize}
-        disabled={!diarizationSupported}
+        disabled={!diarizationSupported && !settings.state.diarize}
         onchange={(e: Event) => {
           const checked = (e.target as HTMLInputElement).checked;
           void handleDiarizeToggle(checked);
@@ -343,6 +343,8 @@
     </label>
     {#if diarizationSupported}
       <span class="form-hint">Off by default. Labels speakers as neutral &quot;Speaker 1 / Speaker 2&quot; — attribution is automatic and may be wrong; it never claims who is doctor or patient. Requires both diarization models above.</span>
+    {:else if settings.state.diarize}
+      <span class="form-hint">Speaker identification is enabled, but one or both diarization models above are missing. Uncheck to turn off speaker labels, or re-download both models above.</span>
     {:else}
       <span class="form-hint">Both diarization models above must be downloaded before speaker labels can be turned on.</span>
     {/if}

@@ -28,6 +28,14 @@ const h = vi.hoisted(() => ({
   pipelineLaunch: vi.fn(),
   pipelineClearCurrent: vi.fn(),
   clearOcr: vi.fn(),
+  ocrLoading: false,
+  ocrTextDisplay: '',
+  selectedRecording: null as null | {
+    id: string;
+    metadata?: Record<string, unknown> | null;
+  },
+  dialogOpen: vi.fn(async () => null as string | null),
+  importAudioFile: vi.fn(async () => 'rec-uploaded-99'),
   getRecording: vi.fn(async (_id: string) => ({
     id: 'rec-1',
     soap_note: 'Subjective: Follow-up visit.',
@@ -67,8 +75,10 @@ vi.mock('../stores/pipeline.svelte', () => ({
 
 vi.mock('../stores/recordings.svelte', () => ({
   recordings: {
-    selectedRecording: null,
-    load: vi.fn(),
+    get selectedRecording() {
+      return h.selectedRecording;
+    },
+    load: vi.fn(async () => {}),
   },
   selectRecording: vi.fn(),
 }));
@@ -80,7 +90,7 @@ vi.mock('../stores/generatedDrafts.svelte', () => ({
 }));
 
 vi.mock('../api/recordings', () => ({
-  importAudioFile: vi.fn(),
+  importAudioFile: (...args: unknown[]) => h.importAudioFile(...(args as [])),
   getRecording: (id: string) => h.getRecording(id),
 }));
 
@@ -145,8 +155,12 @@ vi.mock('../stores/toasts.svelte', () => ({
 vi.mock('../composables/useOcr.svelte', () => ({
   useOcr: () => ({
     ocrFiles: [],
-    ocrTextDisplay: '',
-    ocrLoading: false,
+    get ocrTextDisplay() {
+      return h.ocrTextDisplay;
+    },
+    get ocrLoading() {
+      return h.ocrLoading;
+    },
     handleOcrFilesSelected: vi.fn(),
     handleOcrTextChange: vi.fn(),
     handleRemoveOcrFile: vi.fn(),
@@ -160,7 +174,7 @@ vi.mock('../api/backup', () => ({
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => null) }));
-vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: (...args: unknown[]) => h.dialogOpen(...(args as [])) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/api/webview', () => ({
   getCurrentWebview: () => ({
@@ -188,6 +202,11 @@ beforeEach(() => {
   h.audioState = { state: 'idle', lastRecordingId: null, lastRecordingHealth: null };
   h.audioBusy = false;
   h.pipelineCurrent = null;
+  h.selectedRecording = null;
+  h.ocrLoading = false;
+  h.ocrTextDisplay = '';
+  h.dialogOpen.mockResolvedValue(null);
+  h.importAudioFile.mockResolvedValue('rec-uploaded-99');
 });
 
 afterEach(cleanup);
@@ -262,5 +281,75 @@ describe('RecordTab regressions (P1-34, P1-35)', () => {
     expect(h.startRecording).not.toHaveBeenCalled();
     expect(h.clearOcr).not.toHaveBeenCalled();
     expect(conditions.value).toBe('Penicillin anaphylaxis');
+  });
+
+  it('#12-1: uploading audio clears hydrated context from a previously-selected patient (no cross-patient PHI bleed)', async () => {
+    h.selectedRecording = {
+      id: 'rec-patient-A',
+      metadata: {
+        context: 'Patient A private note',
+        patient_context: {
+          medications: ['Metformin 500mg'],
+          allergies: ['Penicillin'],
+          conditions: ['Type 2 Diabetes'],
+        },
+      },
+    };
+    h.dialogOpen.mockResolvedValueOnce('/tmp/patient_b_visit.wav');
+    h.importAudioFile.mockResolvedValueOnce('rec-patient-B');
+
+    render(RecordTab);
+    // Sidebar hydrated with Patient A's context on mount.
+    expect((document.querySelector('#rt-conditions') as HTMLTextAreaElement).value).toBe('Type 2 Diabetes');
+
+    await fireEvent.click(screen.getByRole('button', { name: /Upload Audio File/i }));
+    await vi.waitFor(() => expect(h.pipelineLaunch).toHaveBeenCalledTimes(1));
+
+    // Patient B's uploaded encounter must NOT inherit Patient A's hydrated context.
+    expect(h.pipelineLaunch).toHaveBeenCalledWith('rec-patient-B', undefined, undefined, undefined);
+    expect((document.querySelector('#rt-conditions') as HTMLTextAreaElement).value).toBe('');
+  });
+
+  it('#12-1: uploading audio preserves context explicitly typed for a fresh encounter', async () => {
+    h.selectedRecording = null;
+    h.dialogOpen.mockResolvedValueOnce('/tmp/fresh_visit.wav');
+    h.importAudioFile.mockResolvedValueOnce('rec-fresh');
+
+    render(RecordTab);
+    const conditions = document.querySelector('#rt-conditions') as HTMLTextAreaElement;
+    await fireEvent.input(conditions, { target: { value: 'Acute migraine' } });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Upload Audio File/i }));
+    await vi.waitFor(() => expect(h.pipelineLaunch).toHaveBeenCalledTimes(1));
+
+    expect(h.pipelineLaunch).toHaveBeenCalledWith(
+      'rec-fresh',
+      undefined,
+      undefined,
+      expect.objectContaining({ conditions: ['Acute migraine'] }),
+    );
+  });
+
+  it('#12-1: unmounting while parked in waitForOcrSettled aborts stale pipeline launch', async () => {
+    h.ocrLoading = true;
+    h.audioState = { state: 'stopped', lastRecordingId: 'rec-ocr-wait', lastRecordingHealth: null };
+
+    const view = render(RecordTab);
+    await fireEvent.click(screen.getByRole('button', { name: /Process Recording/i }));
+    // Unmount before OCR finishes.
+    view.unmount();
+    h.ocrLoading = false;
+    await new Promise((r) => setTimeout(r, 250));
+
+    expect(h.pipelineLaunch).not.toHaveBeenCalled();
+  });
+
+  it('#12-8: Process Recording button is disabled while audio.busy is true', () => {
+    h.audioState = { state: 'stopped', lastRecordingId: 'rec-stopping', lastRecordingHealth: null };
+    h.audioBusy = true;
+
+    render(RecordTab);
+    const btn = screen.getByRole('button', { name: /Saving recording/i }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
   });
 });

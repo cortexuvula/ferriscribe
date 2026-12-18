@@ -2,7 +2,8 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import * as audioApi from '../api/audio';
 import type { AudioHealthEvent, StopRecordingResult } from '../api/audio';
 import { log } from '../api/logging';
-import { formatError } from '../types/errors';
+import { formatError, isTauriError } from '../types/errors';
+import { sanitizedErr } from '../utils/sanitizedErr';
 
 export type RecordingState = 'idle' | 'recording' | 'paused' | 'stopped';
 
@@ -46,7 +47,8 @@ class AudioStore {
   private timer: ReturnType<typeof setInterval> | null = null;
   private waveformUnlisten: UnlistenFn | null = null;
   private healthUnlisten: UnlistenFn | null = null;
-  private _busy = false;
+  private listenerEpoch = 0;
+  private _busy = $state(false);
 
   private clearTimer() {
     if (this.timer !== null) {
@@ -65,6 +67,7 @@ class AudioStore {
 
   /** Unsubscribe both capture-event listeners (waveform + health). */
   private teardownListeners() {
+    ++this.listenerEpoch;
     if (this.waveformUnlisten) {
       this.waveformUnlisten();
       this.waveformUnlisten = null;
@@ -77,18 +80,33 @@ class AudioStore {
 
   /** Subscribe to the backend capture events (waveform visualizer + the
    *  ~1 Hz audio-health watchdog). Must be called BEFORE startRecording so
-   *  no early frames are missed. Cleans up stale listeners first. */
-  private async subscribeCaptureEvents() {
+   *  no early frames are missed. Cleans up stale listeners first and fences
+   *  against teardown/destroy racing the async `listen()` calls. */
+  private async subscribeCaptureEvents(): Promise<boolean> {
     this.teardownListeners();
-    this.waveformUnlisten = await listen<number[]>('waveform-data', (event) => {
+    const epoch = this.listenerEpoch;
+    const waveformUnlisten = await listen<number[]>('waveform-data', (event) => {
       this.state = {
         ...this.state,
         waveformData: [...this.state.waveformData, ...event.payload].slice(-256),
       };
     });
-    this.healthUnlisten = await listen<AudioHealthEvent>('audio-health', (event) => {
+    if (epoch !== this.listenerEpoch) {
+      waveformUnlisten();
+      return false;
+    }
+    this.waveformUnlisten = waveformUnlisten;
+
+    const healthUnlisten = await listen<AudioHealthEvent>('audio-health', (event) => {
       this.state = { ...this.state, health: event.payload };
     });
+    if (epoch !== this.listenerEpoch) {
+      healthUnlisten();
+      this.teardownListeners();
+      return false;
+    }
+    this.healthUnlisten = healthUnlisten;
+    return true;
   }
 
   /**
@@ -114,7 +132,8 @@ class AudioStore {
     this._busy = true;
     try {
       // Subscribe to waveform + health events BEFORE starting recording.
-      await this.subscribeCaptureEvents();
+      const subscribed = await this.subscribeCaptureEvents();
+      if (!subscribed) return;
 
       const recordingId = await audioApi.startRecording();
       log.info('Recording started', { recordingId, device: device ?? 'default' });
@@ -134,7 +153,11 @@ class AudioStore {
       this.startTimer();
     } catch (e) {
       const message = formatError(e);
-      log.error('Failed to start recording', { error: message, device: device ?? 'default' });
+      log.error('Failed to start recording', {
+        error: sanitizedErr(e),
+        ...(isTauriError(e) ? { errorKind: e.kind } : {}),
+        device: device ?? 'default',
+      });
       this.teardownListeners();
       this.state = {
         ...this.state,
@@ -146,6 +169,7 @@ class AudioStore {
   }
 
   async pause() {
+    if (this._busy) return;
     try {
       await audioApi.pauseRecording();
       this.clearTimer();
@@ -159,6 +183,7 @@ class AudioStore {
   }
 
   async resume() {
+    if (this._busy) return;
     try {
       await audioApi.resumeRecording();
       this.state = { ...this.state, state: 'recording' };
@@ -211,17 +236,21 @@ class AudioStore {
       return result.recording_id;
     } catch (e) {
       const message = formatError(e);
-      log.error('Failed to stop recording', { error: message });
-      // The UI already shows 'stopped'. If the backend failed, surface the
-      // error but don't revert to 'recording' — the stream is likely torn
-      // down on the OS side even if the command errored.
+      log.error('Failed to stop recording', {
+        error: sanitizedErr(e),
+        ...(isTauriError(e) ? { errorKind: e.kind } : {}),
+      });
+      // Signal failure: the backend inserts the recording row at stop time, so
+      // a failed stop means no row exists. Clear lastRecordingId / verdict and
+      // return to 'idle' so RecordingStateCards never offers "Process Recording"
+      // against a nonexistent recording.
       this.state = {
         ...this.state,
+        state: 'idle',
+        lastRecordingId: null,
+        lastRecordingHealth: null,
         error: message || 'Failed to stop recording',
       };
-      // Signal failure: the old lastRecordingId may reference a row that
-      // was never inserted (the backend inserts at stop time), so the
-      // caller must not launch the pipeline against it.
       return null;
     } finally {
       this._busy = false;
@@ -243,6 +272,7 @@ class AudioStore {
   }
 
   reset() {
+    if (this._busy) return;
     this.clearTimer();
     this.teardownListeners();
     this.state = { ...initialState };
@@ -288,7 +318,8 @@ class AudioStore {
 
       // Re-subscribe to capture events (waveform + health) — the backend
       // emitter task keeps running across webview reloads.
-      await this.subscribeCaptureEvents();
+      const subscribed = await this.subscribeCaptureEvents();
+      if (!subscribed) return;
 
       const initialElapsed = Math.floor(snap.elapsed_secs ?? 0);
       this.state = {
@@ -309,7 +340,11 @@ class AudioStore {
         paused: snap.paused,
       });
     } catch (e) {
-      log.warn('Could not query recording state on startup', { error: formatError(e) });
+      this.teardownListeners();
+      log.warn('Could not query recording state on startup', {
+        error: sanitizedErr(e),
+        ...(isTauriError(e) ? { errorKind: e.kind } : {}),
+      });
     }
   }
 }

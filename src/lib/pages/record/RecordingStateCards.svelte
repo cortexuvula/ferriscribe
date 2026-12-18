@@ -29,8 +29,8 @@
 
     {#if !settings.state.auto_generate_soap}
       <div class="post-actions">
-        <button class="btn-primary" onclick={onProcessRecording}>
-          Process Recording
+        <button class="btn-primary" onclick={onProcessRecording} disabled={audio.busy}>
+          {audio.busy ? 'Saving recording…' : 'Process Recording'}
         </button>
       </div>
     {/if}
@@ -87,8 +87,8 @@
 
     {#if !settings.state.auto_generate_soap && audio.state.lastRecordingId}
       <div class="post-actions">
-        <button class="btn-primary" onclick={onProcessRecording}>
-          Process Recording
+        <button class="btn-primary" onclick={onProcessRecording} disabled={audio.busy}>
+          {audio.busy ? 'Saving recording…' : 'Process Recording'}
         </button>
       </div>
     {/if}

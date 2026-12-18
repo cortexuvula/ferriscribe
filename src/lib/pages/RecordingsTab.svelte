@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import { recordings, selectRecording } from '../stores/recordings.svelte';
   import { pipeline } from '../stores/pipeline.svelte';
+  import { getRecording } from '../api/recordings';
+  import type { PatientContext } from '../types';
   import { settings } from '../stores/settings.svelte';
   import { toasts } from '../stores/toasts.svelte';
   import SearchBar from '../components/SearchBar.svelte';
@@ -170,9 +172,55 @@
     }
   }
 
-  function retryTranscription(id: string) {
-    pipeline.retry(id);
-    toasts.success('Starting re-transcription…');
+  let pendingRetryLookups = $state<Set<string>>(new Set());
+
+  function isReprocessing(id: string): boolean {
+    const stage = pipeline.state?.active?.[id]?.stage;
+    return pendingRetryLookups.has(id) || stage === 'transcribing' || stage === 'generating_soap';
+  }
+
+  function persistedPatientContextFromMetadata(
+    meta: Record<string, unknown> | null | undefined,
+  ): PatientContext | undefined {
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined;
+    const raw = meta.patient_context as PatientContext | null | undefined;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const hasContent =
+      (Array.isArray(raw.medications) && raw.medications.length > 0) ||
+      (Array.isArray(raw.allergies) && raw.allergies.length > 0) ||
+      (Array.isArray(raw.conditions) && raw.conditions.length > 0) ||
+      (typeof raw.patient_name === 'string' && raw.patient_name.trim().length > 0) ||
+      (Array.isArray(raw.prior_soap_notes) && raw.prior_soap_notes.length > 0);
+    return hasContent ? raw : undefined;
+  }
+
+  async function retryTranscription(id: string) {
+    if (isReprocessing(id)) return;
+    pendingRetryLookups = new Set([...pendingRetryLookups, id]);
+    try {
+      const rec = await getRecording(id);
+      const meta =
+        rec?.metadata && typeof rec.metadata === 'object' && !Array.isArray(rec.metadata)
+          ? rec.metadata
+          : null;
+      const persistedContext =
+        typeof meta?.context === 'string' && meta.context.trim().length > 0
+          ? meta.context
+          : undefined;
+      const persistedPatientContext = persistedPatientContextFromMetadata(meta);
+      const launched = pipeline.retry(id, persistedContext, undefined, persistedPatientContext);
+      if (launched !== false) {
+        toasts.success('Starting re-processing (Transcribe + SOAP)…');
+      }
+    } catch (err) {
+      console.error('Failed to load recording context for re-processing:', sanitizedErr(err));
+      toasts.error(`Could not start re-processing: ${sanitizedErr(err)}`);
+    } finally {
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient local Set for immutable $state update
+      const next = new Set(pendingRetryLookups);
+      next.delete(id);
+      pendingRetryLookups = next;
+    }
   }
 
   function openMoveByDateDialog() {
@@ -358,9 +406,10 @@
               <RecordingCard
                 recording={rec}
                 selected={recordings.selectedRecording?.id === rec.id}
+                retrying={isReprocessing(rec.id)}
                 onClick={() => selectRecording(rec.id)}
                 onDelete={() => requestDelete(rec.id, rec.patient_name || rec.filename)}
-                onRetry={() => retryTranscription(rec.id)}
+                onRetry={() => void retryTranscription(rec.id)}
               />
             {/each}
           {/if}

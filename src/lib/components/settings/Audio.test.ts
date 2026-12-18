@@ -9,7 +9,7 @@ import { remoteStt } from '../../stores/remoteStt.svelte';
 const state = vi.hoisted(() => ({
   language: 'en-US', input_device: null, stt_mode: 'local', whisper_model: 'tiny',
   local_stt_engine: 'whisper', cohere_model: 'cohere-transcribe-2.0',
-  max_speakers: 3, sample_rate: 44100, auto_generate_soap: false,
+  max_speakers: 3, diarize: false, sample_rate: 44100, auto_generate_soap: false,
   stt_remote_host: 'localhost', stt_remote_port: 8080, stt_remote_model: 'whisper-1',
   stt_remote_engine: null as 'whisper' | 'cohere' | null,
 }));
@@ -511,5 +511,34 @@ describe('Remote Cohere language guard', () => {
     expect(remoteStt.effectiveEngine).toBe('');
     expect(languageOption('')?.disabled).toBe(false);
     expect(languageOption('hi-IN')?.disabled).toBe(false);
+  });
+});
+
+describe('Audio diarization toggle when models are missing (#12-7)', () => {
+  afterEach(() => {
+    cleanup();
+    state.diarize = false;
+  });
+
+  it('allows turning diarization OFF when diarize is true but pyannote models are missing', async () => {
+    state.diarize = true;
+    render(Audio);
+    await screen.findByText('Synthetic speaker model');
+    const toggle = screen.getByLabelText(/Identify speakers \(diarization\)/) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    expect(toggle.disabled).toBe(false);
+    expect(screen.getByText(/Uncheck to turn off speaker labels/)).toBeTruthy();
+
+    await fireEvent.click(toggle);
+    expect(updateField).toHaveBeenCalledWith('diarize', false);
+  });
+
+  it('keeps diarization toggle disabled when diarize is false and pyannote models are missing', async () => {
+    state.diarize = false;
+    render(Audio);
+    await screen.findByText('Synthetic speaker model');
+    const toggle = screen.getByLabelText(/Identify speakers \(diarization\)/) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(toggle.disabled).toBe(true);
   });
 });

@@ -5,7 +5,7 @@
   import { recordings } from '../stores/recordings.svelte';
   import { generatedDrafts } from '../stores/generatedDrafts.svelte';
   import { importAudioFile, getRecording } from '../api/recordings';
-  import type { Recording } from '../types';
+  import type { PatientContext, Recording } from '../types';
   import { checkRecordingAudioLevels } from '../api/audio';
   import { copyWithStatus } from '../utils/clipboard';
   import { formatMinsSecs } from '../utils/format';
@@ -24,7 +24,7 @@
   import { playSoapCompleteChime } from '../utils/notificationSound';
   import { rsvp } from '../stores/rsvp.svelte';
   import { buildPatientContext } from '../utils/patient_context';
-  import { contextFromMetadata } from '../utils/recordingContext';
+  import { contextFromMetadata, type ContextFields } from '../utils/recordingContext';
   import { generateSoap } from '../api/generation';
   import { generation } from '../stores/generation.svelte';
   import { latestTokensPerSecond } from '../utils/generationStats';
@@ -69,17 +69,35 @@
   // metadata), so switching patients left the previous patient's meds visible
   // and the upload-wipe bug had no self-healing path. The id-guard prevents
   // the store refresh that follows generation from clobbering user edits.
+  // Track which recording hydrated the current sidebar values so uploading a
+  // NEW audio file never silently attaches a previously-selected patient's
+  // clinical history to the new encounter.
   let lastContextRecordingId: string | null = null;
+  let hydratedFromRecordingId: string | null = null;
+  let hydratedSnapshot: ContextFields | null = null;
+  let encounterEpoch = 0;
+  let destroyed = false;
+
   $effect(() => {
     const rec = recordings.selectedRecording;
     const currentId = rec?.id ?? null;
     if (currentId === lastContextRecordingId) return;
+    if (lastContextRecordingId !== null) {
+      encounterEpoch += 1;
+    }
     lastContextRecordingId = currentId;
     const fields = contextFromMetadata(rec?.metadata);
     contextText = fields.contextText;
     medicationsText = fields.medicationsText;
     allergiesText = fields.allergiesText;
     conditionsText = fields.conditionsText;
+    const hasHydratedContent =
+      fields.contextText !== '' ||
+      fields.medicationsText !== '' ||
+      fields.allergiesText !== '' ||
+      fields.conditionsText !== '';
+    hydratedFromRecordingId = currentId && hasHydratedContent ? currentId : null;
+    hydratedSnapshot = hasHydratedContent ? { ...fields } : null;
   });
 
   // Sidebar UI state — synced with the persisted recordSidebar store.
@@ -138,6 +156,8 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
+    encounterEpoch += 1;
     window.removeEventListener('keydown', handleGlobalKeydown);
   });
 
@@ -201,6 +221,7 @@
   let silenceDialogOpen = $state(false);
   let silenceDialogRecordingId = $state<string | null>(null);
   let silenceDialogMessage = $state('');
+  let silenceDialogContext: { context?: string; patientContext?: PatientContext } | null = null;
 
   function clearAllContextFields() {
     // Both the freeform "Notes" box and the structured Patient Context
@@ -210,12 +231,28 @@
     medicationsText = '';
     allergiesText = '';
     conditionsText = '';
+    hydratedFromRecordingId = null;
+    hydratedSnapshot = null;
     ocr.clearOcr();
   }
 
+  /** Clear any sidebar fields still carrying clinical context hydrated from a
+   *  previously-selected recording, while preserving fields the clinician
+   *  explicitly typed for a new upload. Prevents cross-patient PHI bleed when
+   *  uploading audio after viewing another patient's chart. */
+  function clearHydratedContextFields() {
+    if (hydratedFromRecordingId === null || hydratedSnapshot === null) return;
+    if (contextText === hydratedSnapshot.contextText) contextText = '';
+    if (medicationsText === hydratedSnapshot.medicationsText) medicationsText = '';
+    if (allergiesText === hydratedSnapshot.allergiesText) allergiesText = '';
+    if (conditionsText === hydratedSnapshot.conditionsText) conditionsText = '';
+    hydratedFromRecordingId = null;
+    hydratedSnapshot = null;
+  }
+
   /** Combine notes + OCR text into the pipeline context string. */
-  function buildPipelineContext(): string | undefined {
-    const combined = [contextText.trim(), ocr.ocrTextDisplay.trim()]
+  function combinePipelineContext(notesText: string, ocrText: string): string | undefined {
+    const combined = [notesText.trim(), ocrText.trim()]
       .filter(Boolean)
       .join('\n\n') || undefined;
     if (combined && combined.length > MAX_CONTEXT_CHARS) {
@@ -227,11 +264,15 @@
     return combined;
   }
 
+  function buildPipelineContext(): string | undefined {
+    return combinePipelineContext(contextText, ocr.ocrTextDisplay);
+  }
+
   /** Wait for in-flight OCR to finish (up to 60s) so its text is included
    *  in the pipeline context. Prevents the race where recording stops while
    *  OCR chips are still in 'loading' status. Shows a toast so the user
    *  knows why the pipeline hasn't started yet. */
-  async function waitForOcrSettled(): Promise<void> {
+  async function waitForOcrSettled(epochAtStart: number): Promise<void> {
     if (!ocr.ocrLoading) return;
     toasts.add({
       message: 'Waiting for document OCR to complete before processing…',
@@ -239,7 +280,7 @@
       autoDismiss: true,
     });
     const deadline = Date.now() + 60_000;
-    while (ocr.ocrLoading && Date.now() < deadline) {
+    while (ocr.ocrLoading && Date.now() < deadline && !destroyed && epochAtStart === encounterEpoch) {
       await new Promise((r) => setTimeout(r, 200));
     }
   }
@@ -247,6 +288,7 @@
   function handleStartRecording() {
     // Do not wipe patient context/OCR if an audio transition is already in flight.
     if (audio.busy) return;
+    encounterEpoch += 1;
     clearAllContextFields();
     importedRecordingId = null;
     importedFilename = null;
@@ -257,6 +299,12 @@
   }
 
   function handleNewRecording() {
+    // Never reset audio store or wipe encounter state while a start/stop/cancel
+    // is still resolving on the backend — otherwise the in-flight stop can
+    // reconcile its recording ID onto the freshly-reset state and launch with
+    // wiped context.
+    if (audio.busy) return;
+    encounterEpoch += 1;
     clearAllContextFields();
     importedRecordingId = null;
     importedFilename = null;
@@ -341,44 +389,76 @@
   }
 
   async function maybeLaunchPipeline(recordingId: string) {
+    // Snapshot encounter context and epoch BEFORE awaiting OCR settle or
+    // silence checks so switching recordings, starting a new recording, or
+    // unmounting during the wait can never attach another patient's context
+    // or launch a stale encounter.
+    const epochAtStart = encounterEpoch;
+    const snapNotesText = contextText;
+    const snapPatientContext = buildPatientContext(medicationsText, allergiesText, conditionsText);
+
     // Wait for any in-flight OCR to finish so its text is included.
-    await waitForOcrSettled();
+    await waitForOcrSettled(epochAtStart);
+    if (destroyed || epochAtStart !== encounterEpoch) return;
+
     const info = await resolveSilenceInfo(recordingId);
+    if (destroyed || epochAtStart !== encounterEpoch) return;
+
+    const snapPipelineContext = combinePipelineContext(snapNotesText, ocr.ocrTextDisplay);
     if (info?.is_silent) {
+      silenceDialogContext = { context: snapPipelineContext, patientContext: snapPatientContext };
       openSilenceDialog(recordingId, info);
       return;
     }
-    pipeline.launch(recordingId, buildPipelineContext(), undefined, buildPatientContext(medicationsText, allergiesText, conditionsText));
+    pipeline.launch(recordingId, snapPipelineContext, undefined, snapPatientContext);
   }
 
   async function warnIfSilent(recordingId: string) {
+    const epochAtStart = encounterEpoch;
+    const snapNotesText = contextText;
+    const snapPatientContext = buildPatientContext(medicationsText, allergiesText, conditionsText);
     const info = await resolveSilenceInfo(recordingId);
+    if (destroyed || epochAtStart !== encounterEpoch) return;
     if (info?.is_silent) {
+      silenceDialogContext = {
+        context: combinePipelineContext(snapNotesText, ocr.ocrTextDisplay),
+        patientContext: snapPatientContext,
+      };
       openSilenceDialog(recordingId, info);
     }
   }
 
   function confirmSilentProcess() {
     const id = silenceDialogRecordingId;
+    const snap = silenceDialogContext;
     silenceDialogOpen = false;
     silenceDialogRecordingId = null;
+    silenceDialogContext = null;
     if (id) {
       localPipelineRecordingId = id;
-      pipeline.launch(id, buildPipelineContext(), undefined, buildPatientContext(medicationsText, allergiesText, conditionsText));
+      pipeline.launch(
+        id,
+        snap ? snap.context : buildPipelineContext(),
+        undefined,
+        snap ? snap.patientContext : buildPatientContext(medicationsText, allergiesText, conditionsText),
+      );
     }
   }
 
   function dismissSilenceDialog() {
     silenceDialogOpen = false;
     silenceDialogRecordingId = null;
+    silenceDialogContext = null;
   }
 
   function handleStopRecording() {
+    const stopEpoch = encounterEpoch;
     audio.stop().then((recordingId) => {
       // The backend inserts the recording row during stop — a failed stop
       // means no row exists, and the stale lastRecordingId must not drive
-      // the pipeline (it would target a nonexistent recording).
-      if (!recordingId) return;
+      // the pipeline (it would target a nonexistent recording). Also bail if
+      // the encounter was superseded or the tab unmounted mid-stop.
+      if (!recordingId || destroyed || stopEpoch !== encounterEpoch) return;
 
       localPipelineRecordingId = recordingId;
 
@@ -501,6 +581,12 @@
       });
       if (!selected) return;
 
+      // Clear any context hydrated from a previously-selected historical
+      // recording so Patient A's meds/allergies/conditions/notes are never
+      // silently attached to Patient B's uploaded encounter, while keeping
+      // fields the clinician explicitly typed for this upload.
+      clearHydratedContextFields();
+
       importing = true;
       const filePath = typeof selected === 'string' ? selected : selected;
       const recordingId = await importAudioFile(filePath);
@@ -509,6 +595,7 @@
       await recordings.load();
 
       // Always launch — upload doesn't respect settings.state.auto_generate_soap (live recording still does).
+      encounterEpoch += 1;
       localPipelineRecordingId = recordingId;
       // Same re-entry guard as handleProcessRecording: the OCR-settle
       // preamble can park for up to 60 s while the visible Process button
@@ -552,7 +639,7 @@
         toasts.error('No SOAP note to read yet.');
       }
     } catch (e) {
-      console.error('Failed to open speed reader:', e);
+      console.error('Failed to open speed reader:', sanitizedErr(e));
       toasts.error(`Failed to open speed reader: ${sanitizedErr(e)}`);
     }
   }

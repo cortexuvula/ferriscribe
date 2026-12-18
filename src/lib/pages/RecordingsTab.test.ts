@@ -27,7 +27,7 @@ import RecordingsTab from './RecordingsTab.svelte';
 import type { Recording, RecordingSummary } from '../types';
 import { fullLocalDateFromKey, parseLocalDateKey } from '../utils/recordingDates';
 
-const { store, settings, toasts } = vi.hoisted(() => ({
+const { store, settings, toasts, pipelineMock, getRecordingMock } = vi.hoisted(() => ({
   store: {
     list: [] as RecordingSummary[], loading: false, loadingMore: false, hasMore: false,
     listError: null as string | null, loadMoreError: null as string | null,
@@ -51,11 +51,17 @@ const { store, settings, toasts } = vi.hoisted(() => ({
   },
   settings: { trashRetentionDays: 30 },
   toasts: { add: vi.fn(), success: vi.fn(), error: vi.fn() },
+  pipelineMock: {
+    state: { current: null, active: {} as Record<string, { stage: string }> },
+    retry: vi.fn(() => true),
+  },
+  getRecordingMock: vi.fn(),
 }));
 vi.mock('../stores/recordings.svelte', () => ({ recordings: store, selectRecording: vi.fn() }));
 vi.mock('../stores/settings.svelte', () => ({ settings }));
 vi.mock('../stores/toasts.svelte', () => ({ toasts }));
-vi.mock('../stores/pipeline.svelte', () => ({ pipeline: { retry: vi.fn() } }));
+vi.mock('../stores/pipeline.svelte', () => ({ pipeline: pipelineMock }));
+vi.mock('../api/recordings', () => ({ getRecording: (...args: unknown[]) => getRecordingMock(...(args as [])) }));
 // The REAL RecordingDateCalendar and TrashPanel ride along unmocked — the
 // tab tests exercise the actual integration surfaces.
 
@@ -106,6 +112,11 @@ beforeEach(() => {
   store.restoring = false;
   store.purging = false;
   store.removeAll.mockResolvedValue({ count: 4, ids: ['synthetic-recording'] });
+  pipelineMock.state.active = {};
+  pipelineMock.retry.mockReset();
+  pipelineMock.retry.mockReturnValue(true);
+  getRecordingMock.mockReset();
+  getRecordingMock.mockResolvedValue({ id: 'synthetic-recording', metadata: null });
 });
 afterEach(() => {
   cleanup();
@@ -416,5 +427,49 @@ describe('RecordingsTab — Move by date range', () => {
     expect(toasts.error).toHaveBeenCalledWith(
       'No recordings could be restored — they are no longer in Trash.',
     );
+  });
+});
+
+describe('RecordingsTab — Re-process (Transcribe + SOAP) (#12-3, #12-5)', () => {
+  it('loads persisted metadata.context and patient_context and forwards them to pipeline.retry', async () => {
+    const savedPc = {
+      patient_name: null,
+      prior_soap_notes: [],
+      medications: ['Lisinopril 10mg'],
+      allergies: ['Sulfa'],
+      conditions: ['Hypertension'],
+    };
+    getRecordingMock.mockResolvedValueOnce({
+      id: 'synthetic-recording',
+      metadata: {
+        context: 'Follow-up BP check',
+        patient_context: savedPc,
+      },
+    });
+    render(RecordingsTab);
+
+    const retryBtn = screen.getByRole('button', {
+      name: 'Re-process (Transcribe + SOAP) synthetic-recording.wav',
+    });
+    await fireEvent.click(retryBtn);
+
+    await waitFor(() =>
+      expect(pipelineMock.retry).toHaveBeenCalledWith(
+        'synthetic-recording',
+        'Follow-up BP check',
+        undefined,
+        savedPc,
+      ),
+    );
+    expect(toasts.success).toHaveBeenCalledWith('Starting re-processing (Transcribe + SOAP)…');
+  });
+
+  it('disables the Re-process button while a pipeline is already in flight for that recording', () => {
+    pipelineMock.state.active = { 'synthetic-recording': { stage: 'transcribing' } };
+    render(RecordingsTab);
+    const retryBtn = screen.getByRole('button', {
+      name: 'Re-process (Transcribe + SOAP) synthetic-recording.wav',
+    }) as HTMLButtonElement;
+    expect(retryBtn.disabled).toBe(true);
   });
 });

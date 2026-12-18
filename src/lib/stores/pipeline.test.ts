@@ -1,27 +1,53 @@
-import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 
 let capturedHandler:
   | ((event: { payload: { recording_id: string; stage: string; error?: string } }) => void)
   | null = null;
+const {
+  unlistenSpies,
+  processRecordingMock,
+  logInfo,
+  logError,
+  selectRecordingMock,
+  recordingsLoadMock,
+  recordingsState,
+} = vi.hoisted(() => ({
+  unlistenSpies: [] as ReturnType<typeof vi.fn>[],
+  processRecordingMock: vi.fn(async () => ({})),
+  logInfo: vi.fn(),
+  logError: vi.fn(),
+  selectRecordingMock: vi.fn(async (_id: string) => {}),
+  recordingsLoadMock: vi.fn(async () => {}),
+  recordingsState: {
+    list: [],
+    loading: false,
+    searchQuery: '',
+    selectedRecording: null as { id: string } | null,
+    load: (...args: unknown[]) => recordingsLoadMock(...(args as [])),
+    search: vi.fn(),
+    remove: vi.fn(),
+    removeAll: vi.fn(),
+  },
+}));
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (eventName: string, handler: any) => {
     if (eventName === 'pipeline-progress') {
       capturedHandler = handler;
     }
-    const unlisten: UnlistenFn = () => {};
+    const unlistenSpy = vi.fn();
+    unlistenSpies.push(unlistenSpy);
+    const unlisten: UnlistenFn = unlistenSpy;
     return unlisten;
   }),
 }));
 
 vi.mock('../api/pipeline', () => ({
-  processRecording: vi.fn(async () => {}),
+  processRecording: (...args: unknown[]) => processRecordingMock(...(args as [])),
   cancelPipeline: vi.fn(async () => true),
 }));
 
-const logInfo = vi.fn();
-const logError = vi.fn();
 vi.mock('../api/logging', () => ({
   log: {
     info: (...args: unknown[]) => logInfo(...args),
@@ -31,22 +57,12 @@ vi.mock('../api/logging', () => ({
   },
 }));
 
-const selectRecordingMock = vi.fn(async (_id: string) => {});
-const recordingsLoadMock = vi.fn(async () => {});
 vi.mock('./recordings.svelte', () => ({
-  recordings: {
-    list: [],
-    loading: false,
-    searchQuery: '',
-    selectedRecording: null,
-    load: (...args: unknown[]) => recordingsLoadMock(...(args as [])),
-    search: vi.fn(),
-    remove: vi.fn(),
-    removeAll: vi.fn(),
-  },
+  recordings: recordingsState,
   selectRecording: (id: string) => selectRecordingMock(id),
 }));
 
+import { listen } from '@tauri-apps/api/event';
 import { pipeline } from './pipeline.svelte';
 
 describe('pipeline auto-select on completion', () => {
@@ -63,9 +79,16 @@ describe('pipeline auto-select on completion', () => {
     selectRecordingMock.mockResolvedValue(undefined);
     recordingsLoadMock.mockReset();
     recordingsLoadMock.mockResolvedValue(undefined);
+    processRecordingMock.mockReset();
+    processRecordingMock.mockResolvedValue({});
+    recordingsState.selectedRecording = null;
     logInfo.mockReset();
     logError.mockReset();
     pipeline.reset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('auto-selects the recording when the most-recently-launched pipeline completes', () => {
@@ -88,8 +111,23 @@ describe('pipeline auto-select on completion', () => {
     expect(selectRecordingMock).not.toHaveBeenCalled();
   });
 
-  it('logs and swallows selectRecording rejection', async () => {
-    selectRecordingMock.mockRejectedValueOnce(new Error('db down'));
+  it('does not auto-select when user switched to a different recording mid-pipeline (#12-2)', () => {
+    pipeline.launch('rec-1');
+    recordingsState.selectedRecording = { id: 'rec-other' };
+    handler({ payload: { recording_id: 'rec-1', stage: 'completed' } });
+    expect(selectRecordingMock).not.toHaveBeenCalled();
+  });
+
+  it('still refreshes selection when user is viewing the same recording (#12-2)', () => {
+    pipeline.launch('rec-1');
+    recordingsState.selectedRecording = { id: 'rec-1' };
+    handler({ payload: { recording_id: 'rec-1', stage: 'completed' } });
+    expect(selectRecordingMock).toHaveBeenCalledTimes(1);
+    expect(selectRecordingMock).toHaveBeenCalledWith('rec-1');
+  });
+
+  it('logs sanitized error and swallows selectRecording rejection (#12-4)', async () => {
+    selectRecordingMock.mockRejectedValueOnce(new Error('failed reading John_Doe_2026.wav'));
     pipeline.launch('rec-1');
     handler({ payload: { recording_id: 'rec-1', stage: 'completed' } });
     await vi.waitFor(() =>
@@ -97,10 +135,12 @@ describe('pipeline auto-select on completion', () => {
         'Auto-select after pipeline completion failed',
         expect.objectContaining({
           recording_id: 'rec-1',
-          error: expect.stringContaining('db down'),
+          error: 'unexpected error',
         }),
       ),
     );
+    const logged = JSON.stringify(logError.mock.calls);
+    expect(logged).not.toContain('John_Doe');
   });
 });
 
@@ -118,9 +158,16 @@ describe('pipeline Stage17 non-applied outcomes (W1)', () => {
     selectRecordingMock.mockResolvedValue(undefined);
     recordingsLoadMock.mockReset();
     recordingsLoadMock.mockResolvedValue(undefined);
+    processRecordingMock.mockReset();
+    processRecordingMock.mockResolvedValue({});
+    recordingsState.selectedRecording = null;
     logInfo.mockReset();
     logError.mockReset();
     pipeline.reset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('draft_retained is terminal, never auto-selects, and never claims completion', () => {
@@ -159,5 +206,131 @@ describe('pipeline Stage17 non-applied outcomes (W1)', () => {
     pipeline.launch('rec-1');
     handler({ payload: { recording_id: 'rec-1', stage: 'completed' } });
     expect(selectRecordingMock).toHaveBeenCalledWith('rec-1');
+  });
+});
+
+describe('pipeline duplicate-launch guard, PHI logging, cleanup & listener lifecycle', () => {
+  beforeEach(async () => {
+    selectRecordingMock.mockReset();
+    selectRecordingMock.mockResolvedValue(undefined);
+    recordingsLoadMock.mockReset();
+    recordingsLoadMock.mockResolvedValue(undefined);
+    processRecordingMock.mockReset();
+    processRecordingMock.mockResolvedValue({});
+    recordingsState.selectedRecording = null;
+    logInfo.mockReset();
+    logError.mockReset();
+    pipeline.reset();
+    await pipeline.init();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('ignores duplicate launch for an already in-flight recording without clobbering active state (#12-3)', () => {
+    expect(pipeline.launch('rec-1')).toBe(true);
+    expect(processRecordingMock).toHaveBeenCalledTimes(1);
+    const firstEntry = pipeline.state.active['rec-1'];
+
+    // Second launch while transcribing must be a no-op so Cancel stays intact.
+    expect(pipeline.launch('rec-1')).toBe(false);
+    expect(processRecordingMock).toHaveBeenCalledTimes(1);
+    expect(pipeline.state.active['rec-1']).toBe(firstEntry);
+    expect(pipeline.state.current?.stage).toBe('transcribing');
+  });
+
+  it('monotonic runId fences stale rejection even when retry happens in the same millisecond (#12-3)', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    try {
+      let rejectRun1!: (e: Error) => void;
+      processRecordingMock.mockImplementationOnce(
+        () => new Promise((_res, rej) => { rejectRun1 = rej; }),
+      );
+      expect(pipeline.launch('rec-1')).toBe(true);
+      // Backend marks Run 1 failed via event; user immediately clicks Retry in the same ms.
+      capturedHandler!({ payload: { recording_id: 'rec-1', stage: 'failed', error: 'err1' } });
+      expect(pipeline.retry('rec-1')).toBe(true);
+      expect(pipeline.state.active['rec-1'].stage).toBe('transcribing');
+
+      // Stale Run 1 promise now rejects; Run 2 must stay transcribing.
+      rejectRun1(new Error('stale run 1 error'));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(pipeline.state.active['rec-1'].stage).toBe('transcribing');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('schedules 30s cleanup and sanitizes PHI in logs when processRecording rejects (#12-3, #12-4)', async () => {
+    vi.useFakeTimers();
+    processRecordingMock.mockRejectedValueOnce({
+      kind: 'Processing',
+      message: 'Failed to open Jane_Smith_consult.wav',
+    });
+    pipeline.launch('rec-1');
+    await vi.waitFor(() => expect(pipeline.state.active['rec-1']?.stage).toBe('failed'));
+
+    // Raw patient filename must never reach log.error.
+    const logged = JSON.stringify(logError.mock.calls);
+    expect(logged).not.toContain('Jane_Smith');
+    expect(logError).toHaveBeenCalledWith(
+      'Pipeline command failed',
+      expect.objectContaining({
+        recordingId: 'rec-1',
+        error: 'unexpected error',
+        errorKind: 'Processing',
+      }),
+    );
+
+    // 30s cleanup removes the failed entry from active map.
+    vi.advanceTimersByTime(30_000);
+    expect(pipeline.state.active['rec-1']).toBeUndefined();
+  });
+
+  it('sanitizes raw dynamic error strings on pipeline-progress failed events (#12-4)', () => {
+    pipeline.launch('rec-1');
+    capturedHandler!({
+      payload: {
+        recording_id: 'rec-1',
+        stage: 'failed',
+        error: 'Could not read Patient_Secret_Name.wav',
+      },
+    });
+    const logged = JSON.stringify(logError.mock.calls);
+    expect(logged).not.toContain('Patient_Secret_Name');
+    expect(logError).toHaveBeenCalledWith('Pipeline failed', {
+      recording_id: 'rec-1',
+      error: 'unexpected error',
+    });
+  });
+
+  it('tears down prior listeners on re-init and unregisters late listeners if destroy races init (#12-15)', async () => {
+    unlistenSpies.length = 0;
+    await pipeline.init();
+    const firstBatch = [...unlistenSpies];
+    expect(firstBatch.length).toBe(3);
+
+    // Second init must tear down the first batch.
+    await pipeline.init();
+    for (const spy of firstBatch) {
+      expect(spy).toHaveBeenCalledTimes(1);
+    }
+
+    // Racing destroy() mid-init must immediately unlisten late resolutions.
+    let resolveFirst!: (u: UnlistenFn) => void;
+    const lateUnlisten = vi.fn();
+    vi.mocked(listen).mockImplementationOnce(
+      () => new Promise<UnlistenFn>((resolve) => { resolveFirst = resolve; }),
+    );
+    const pendingInit = pipeline.init();
+    pipeline.destroy();
+    resolveFirst(lateUnlisten);
+    await pendingInit;
+    expect(lateUnlisten).toHaveBeenCalledTimes(1);
+
+    // Restore listeners for any subsequent tests.
+    await pipeline.init();
   });
 });

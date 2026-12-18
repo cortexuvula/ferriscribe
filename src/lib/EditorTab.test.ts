@@ -679,4 +679,79 @@ describe('EditorTab — saved transcript edit beats stale segments (contract lin
     expect(mockSelectedRecording?.metadata?.transcript_segments).toBeUndefined();
     expect(mockSelectedRecording?.metadata?.diarization_outcome).toBe('completed');
   });
+
+  it('#12-6: typing in TranscriptView shows neutral "Unsaved changes" (never red "Save failed") and suppresses stale segments on remount', async () => {
+    mockSelectedRecording = makeRecording({
+      transcript: '00:00:01,000 --> 00:00:02,000 [Speaker 1]\nOriginal pre-edit text.',
+      metadata: {
+        diarization_outcome: 'completed',
+        transcript_segments: [
+          { speaker: 'Speaker 1', text: 'Original pre-edit text.', start: 1, end: 2 },
+        ],
+      },
+    });
+
+    const EditorTab = (await import('./pages/EditorTab.svelte')).default;
+    const view = render(EditorTab, { tabId: 'transcript' as const });
+
+    await fireEvent.click(screen.getByText('Edit'));
+    const textarea = document.querySelector('textarea') as HTMLTextAreaElement;
+    const draft = '00:00:01,000 --> 00:00:02,000 [Speaker 1]\nUnsaved clinician draft.';
+    await fireEvent.input(textarea, { target: { value: draft } });
+
+    // Keystroke 1 must NOT flash red "Save failed" or "Unsaved edits retained".
+    expect(screen.getByText('Unsaved changes')).toBeTruthy();
+    expect(screen.queryByText('Save failed')).toBeNull();
+    expect(screen.queryByText(/Unsaved edits retained/)).toBeNull();
+
+    // Switching away and returning before Done must render the unsaved draft in
+    // view mode (not the stale pre-edit metadata.transcript_segments).
+    view.unmount();
+    render(EditorTab, { tabId: 'transcript' as const });
+    expect(screen.getByText('Unsaved clinician draft.')).toBeTruthy();
+    expect(screen.queryByText('Original pre-edit text.')).toBeNull();
+  });
+
+  it('#12-12: clicking Edit then Done with zero changes does not strip transcript_segments or write to DB', async () => {
+    mockSelectedRecording = makeRecording({
+      transcript: '00:00:01,000 --> 00:00:02,000 [Speaker 1]\nUnchanged diarized wording.',
+      metadata: {
+        diarization_outcome: 'completed',
+        transcript_segments: [
+          { speaker: 'Speaker 1', text: 'Unchanged diarized wording.', start: 1, end: 2 },
+        ],
+      },
+    });
+
+    const EditorTab = (await import('./pages/EditorTab.svelte')).default;
+    render(EditorTab, { tabId: 'transcript' as const });
+
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockClear();
+    await fireEvent.click(screen.getByText('Edit'));
+    await fireEvent.click(screen.getByText('Done'));
+
+    // Segments remain intact and no register_edit_operation is scheduled.
+    expect(mockSelectedRecording?.metadata?.transcript_segments).toBeDefined();
+    await new Promise((r) => setTimeout(r, 1100));
+    expect(invokeMock.mock.calls.some((c) => c[0] === 'register_edit_operation')).toBe(false);
+  });
+
+  it('#12-14: transports persisted diarization_reason "word_alignment_incomplete" to TranscriptView', async () => {
+    mockSelectedRecording = makeRecording({
+      transcript: 'Transcript whose word timestamps did not align.',
+      metadata: {
+        diarization_outcome: 'failed',
+        diarization_reason: 'word_alignment_incomplete',
+      },
+    });
+
+    const EditorTab = (await import('./pages/EditorTab.svelte')).default;
+    render(EditorTab, { tabId: 'transcript' as const });
+
+    expect(screen.getByText('Speaker labelling failed')).toBeTruthy();
+    expect(
+      screen.getByText('Word timestamps could not be aligned reliably, so speaker labels were omitted'),
+    ).toBeTruthy();
+  });
 });

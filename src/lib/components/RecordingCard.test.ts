@@ -49,3 +49,18 @@ describe('RecordingCard — tokens per second', () => {
     expect(label).toContain('41.5 tok/s');
   });
 });
+
+describe('RecordingCard — re-process button (#12-3, #12-5)', () => {
+  it('labels the retry button as Re-process (Transcribe + SOAP) and disables it while retrying', () => {
+    render(RecordingCard, {
+      recording: makeSummary({ patient_name: 'Synthetic Patient' }),
+      retrying: true,
+      onRetry: () => {},
+    });
+    const btn = screen.getByRole('button', {
+      name: 'Re-process (Transcribe + SOAP) Synthetic Patient',
+    }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    expect(btn.title).toContain('Re-processing');
+  });
+});

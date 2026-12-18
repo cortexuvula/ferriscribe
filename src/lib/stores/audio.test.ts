@@ -30,11 +30,14 @@ vi.mock('../api/logging', () => ({
 }));
 vi.mock('../types/errors', () => ({
   formatError: vi.fn((e: unknown) => String(e)),
+  isTauriError: vi.fn((e: unknown) => !!e && typeof e === 'object' && typeof (e as { kind?: unknown }).kind === 'string' && typeof (e as { message?: unknown }).message === 'string'),
 }));
 
 const { audio } = await import('./audio.svelte');
 
-import { getRecordingState } from '../api/audio';
+import { listen } from '@tauri-apps/api/event';
+import { getRecordingState, stopRecording, pauseRecording, resumeRecording } from '../api/audio';
+import { log } from '../api/logging';
 
 describe('AudioStore', () => {
   beforeEach(() => {
@@ -166,5 +169,79 @@ describe('AudioStore', () => {
     await new Promise((resolve) => setTimeout(resolve, 1100));
     expect(audio.state.elapsed).toBe(65);
     audio.destroy();
+  });
+
+  it('failed stop clears lastRecordingId/lastRecordingHealth, returns to idle, and sanitizes log (#12-4, #12-8)', async () => {
+    vi.mocked(log.error).mockClear();
+    await audio.startRecording();
+    expect(audio.state.lastRecordingId).toBe('rec-123');
+
+    vi.mocked(stopRecording).mockRejectedValueOnce({
+      kind: 'Audio',
+      message: 'Failed to finalize John_Doe_visit.wav',
+    });
+    const res = await audio.stop();
+    expect(res).toBeNull();
+    expect(audio.state.state).toBe('idle');
+    expect(audio.state.lastRecordingId).toBeNull();
+    expect(audio.state.lastRecordingHealth).toBeNull();
+    expect(audio.state.error).toBeTruthy();
+
+    const logged = JSON.stringify(vi.mocked(log.error).mock.calls);
+    expect(logged).not.toContain('John_Doe');
+    expect(log.error).toHaveBeenCalledWith(
+      'Failed to stop recording',
+      expect.objectContaining({ error: 'unexpected error', errorKind: 'Audio' }),
+    );
+  });
+
+  it('busy blocks reset, pause, and resume while stop is resolving (#12-8)', async () => {
+    vi.mocked(pauseRecording).mockClear();
+    vi.mocked(resumeRecording).mockClear();
+    await audio.startRecording();
+
+    let resolveStop!: (v: Awaited<ReturnType<typeof stopRecording>>) => void;
+    vi.mocked(stopRecording).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveStop = resolve; }),
+    );
+
+    const stopPromise = audio.stop();
+    expect(audio.busy).toBe(true);
+
+    // reset(), pause(), and resume() must all be no-ops while busy.
+    audio.reset();
+    await audio.pause();
+    await audio.resume();
+    expect(pauseRecording).not.toHaveBeenCalled();
+    expect(resumeRecording).not.toHaveBeenCalled();
+    expect(audio.state.state).toBe('stopped');
+
+    resolveStop({
+      recording_id: 'rec-123',
+      peak: 0.4,
+      rms: 0.04,
+      duration_secs: 5,
+      signal_secs: 4,
+      is_silent: false,
+      stream_error: null,
+      write_error: null,
+    });
+    const id = await stopPromise;
+    expect(id).toBe('rec-123');
+    expect(audio.busy).toBe(false);
+  });
+
+  it('unregisters late capture listeners if destroy races subscribeCaptureEvents (#12-15)', async () => {
+    let resolveWaveform!: (u: () => void) => void;
+    const lateUnlisten = vi.fn();
+    vi.mocked(listen).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveWaveform = resolve; }),
+    );
+    const pending = audio.startRecording();
+    audio.destroy();
+    resolveWaveform(lateUnlisten);
+    await pending;
+    expect(lateUnlisten).toHaveBeenCalledTimes(1);
+    expect(audio.state.state).toBe('idle');
   });
 });

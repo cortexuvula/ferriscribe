@@ -657,4 +657,56 @@ describe('TranscriptView issue #108 render contract', () => {
       vi.useRealTimers();
     }
   });
+
+  it('#12-12: Edit -> Done without typing skips onChange', async () => {
+    const onChange = vi.fn(() => true);
+    render(TranscriptView, {
+      value: '00:00:01,000 --> 00:00:02,000 [Speaker 1]\nUntouched wording.',
+      diarizationOutcome: 'completed',
+      onChange,
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('#12-13: CRLF paragraph breaks split speakers cleanly and merge consecutive identical speaker blocks', () => {
+    const crlf = [
+      '00:00:01,000 --> 00:00:02,000 [Speaker 1]',
+      'First clause.',
+      '',
+      '00:00:02,500 --> 00:00:04,000 [Speaker 1]',
+      'Second clause same speaker.',
+      '',
+      '00:00:04,500 --> 00:00:06,000 [Speaker unassigned]',
+      'Unattributed one.',
+      '',
+      '00:00:06,200 --> 00:00:07,000 [Speaker unassigned]',
+      'Unattributed two.',
+      '',
+      '00:00:07,500 --> 00:00:09,000 [Speaker 2]',
+      'Reply from speaker two.',
+    ].join('\r\n');
+
+    render(TranscriptView, { value: crlf, diarizationOutcome: 'completed-with-unassigned' });
+    // Consecutive Speaker 1 blocks merge into 1 badge; consecutive unassigned merge into 1 heading; Speaker 2 is separate.
+    expect(screen.getAllByText('Speaker 1').length).toBe(1);
+    expect(screen.getAllByText('Speaker unassigned').length).toBe(1);
+    expect(screen.getAllByText('Speaker 2').length).toBe(1);
+    expect(screen.getByText('First clause. Second clause same speaker.')).toBeTruthy();
+    expect(screen.getByText('Unattributed one. Unattributed two.')).toBeTruthy();
+    expect(screen.getByText('Reply from speaker two.')).toBeTruthy();
+  });
+
+  it('#12-14: renders dedicated wording for failReason="word_alignment_incomplete"', () => {
+    render(TranscriptView, {
+      value: 'Unaligned transcript body.',
+      diarizationOutcome: 'failed',
+      failReason: 'word_alignment_incomplete',
+    });
+    expect(screen.getByText('Speaker labelling failed')).toBeTruthy();
+    expect(
+      screen.getByText('Word timestamps could not be aligned reliably, so speaker labels were omitted'),
+    ).toBeTruthy();
+  });
 });

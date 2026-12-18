@@ -50,12 +50,16 @@
      *  current settings or installed models. */
     skipReason?: 'models_unavailable';
     /** Persisted bounded reason code for the 'failed' outcome, transported
-     *  verbatim from recording metadata (EditorTab validates it). Only
-     *  'provider_error' (REASON_PROVIDER_ERROR in
-     *  src-tauri/src/commands/transcription/inner.rs) currently carries
-     *  confirming wording. Missing/unrecognised → generic wording; the view
-     *  must never invent a cause or surface raw provider error text. */
-    failReason?: 'provider_error';
+     *  verbatim from recording metadata (EditorTab validates it).
+     *  'provider_error' (REASON_PROVIDER_ERROR) and 'word_alignment_incomplete'
+     *  in src-tauri/src/commands/transcription/inner.rs carry confirming wording.
+     *  Missing/unrecognised → generic wording; the view must never invent a
+     *  cause or surface raw provider error text. */
+    failReason?: 'provider_error' | 'word_alignment_incomplete';
+    /** True when the parent already holds an unsaved/unacknowledged draft for
+     *  this transcript (so Done must still commit even if the user didn't type
+     *  again during this edit session). Defaults to false. */
+    hasDraft?: boolean;
     /** Affordance for the 'skipped' outcome: opens Audio settings. The parent
      *  wires this to the shared settings navigation. Deliberately NOT an
      *  automatic retry — the user decides whether to re-transcribe. */
@@ -70,9 +74,10 @@
     onDraftChange?: (v: string) => boolean | void;
   }
 
-  const { value = '', segments, diarizationOutcome = 'unknown', skipReason, failReason, onOpenAudioSettings, placeholder = '', readonly = false, onChange = () => {}, onDraftChange = () => {} }: Props = $props();
+  const { value = '', segments, diarizationOutcome = 'unknown', skipReason, failReason, hasDraft = false, onOpenAudioSettings, placeholder = '', readonly = false, onChange = () => {}, onDraftChange = () => {} }: Props = $props();
 
   let editing = $state(false);
+  let hasTypedInSession = false;
   // svelte-ignore state_referenced_locally
   // editText is initialized from the prop and re-synced in startEdit()
   // before the editor is shown, so it always reflects the latest external
@@ -174,9 +179,13 @@
   // an invented cause.
   const showFailedStatus = $derived(diarizationOutcome === 'failed');
   const PROVIDER_ERROR_REASON = 'provider_error';
+  const WORD_ALIGNMENT_INCOMPLETE_REASON = 'word_alignment_incomplete';
   const failedReasonLine = $derived.by(() => {
     if (failReason === PROVIDER_ERROR_REASON) {
       return 'Speaker labelling errored during this transcription';
+    }
+    if (failReason === WORD_ALIGNMENT_INCOMPLETE_REASON) {
+      return 'Word timestamps could not be aligned reliably, so speaker labels were omitted';
     }
     return 'Speaker labelling failed for this recording';
   });
@@ -217,11 +226,24 @@
 
   function parseTextSections(text: string): SpeakerSection[] {
     if (!text) return [];
-    // Split on double-newline (paragraph breaks from format_transcript_with_speakers).
-    const paragraphs = text.split(/\n\n+/);
+    // Normalize CRLF/CR line endings before splitting on blank-line paragraph
+    // breaks (from format_transcript_with_speakers or pasted Windows text).
+    const paragraphs = text.replace(/\r\n?/g, '\n').split(/\n\s*\n+/);
     const result: SpeakerSection[] = [];
 
-    for (const para of paragraphs) {
+    function appendSection(speaker: string | null, rawBody: string) {
+      const body = rawBody.trim();
+      if (!body) return;
+      const prev = result[result.length - 1];
+      if (prev && prev.speaker === speaker) {
+        prev.text = prev.text + ' ' + body;
+      } else {
+        result.push({ speaker, text: body });
+      }
+    }
+
+    for (const rawPara of paragraphs) {
+      const para = rawPara.trimStart();
       // B3: stored/copied text is `HH:MM:SS,mmm --> HH:MM:SS,mmm [Speaker N]\ntext`
       // (format_transcript_with_speakers, 1-based labels). The optional
       // timestamp prefix is skipped so the badge shows just "Speaker N".
@@ -245,15 +267,15 @@
       // badges from every stored colon-formatted transcript).
       const colon = para.match(/^(Speaker \d+):\s*([\s\S]*)$/);
       if (match) {
-        result.push({ speaker: match[1], text: match[2] });
+        appendSection(match[1], match[2]);
       } else if (unassigned) {
-        result.push({ speaker: null, text: unassigned[1] });
+        appendSection(null, unassigned[1]);
       } else if (colon) {
-        result.push({ speaker: colon[1], text: colon[2] });
+        appendSection(colon[1], colon[2]);
       } else if (para.trim()) {
         // No speaker label — could be unlabeled text before first speaker
         // or text that was edited to remove labels.
-        result.push({ speaker: null, text: para.trim() });
+        appendSection(null, para);
       }
     }
     return result;
@@ -296,11 +318,20 @@
   function startEdit() {
     if (readonly) return;
     editText = value;
+    hasTypedInSession = false;
     editing = true;
   }
 
   function doneEdit() {
-    if (readonly || onChange(editText) === false) return;
+    if (readonly) return;
+    // If the user opened Edit and clicked Done without typing anything (and
+    // no prior unsaved draft exists), exit edit mode cleanly without calling
+    // onChange — avoiding a no-op DB write that would strip transcript_segments.
+    if (!hasTypedInSession && !hasDraft && editText === value) {
+      editing = false;
+      return;
+    }
+    if (onChange(editText) === false) return;
     // Sync parse cache immediately on Done so exiting edit mode renders the
     // edited text without a 400ms flash of pre-edit content.
     if (parseTimer !== null) {
@@ -309,6 +340,7 @@
     }
     parseCache = editText;
     parseVersion++;
+    hasTypedInSession = false;
     editing = false;
   }
 
@@ -325,6 +357,7 @@
       input.value = editText;
       return;
     }
+    hasTypedInSession = true;
     editText = next;
   }
 </script>

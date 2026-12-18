@@ -5,12 +5,13 @@
   interface Props {
     recording: RecordingSummary;
     selected?: boolean;
+    retrying?: boolean;
     onClick?: () => void;
     onDelete?: (() => void) | null;
     onRetry?: (() => void) | null;
   }
 
-  const { recording, selected = false, onClick = () => {}, onDelete = null, onRetry = null }: Props = $props();
+  const { recording, selected = false, retrying = false, onClick = () => {}, onDelete = null, onRetry = null }: Props = $props();
 
   function statusIcon(status: RecordingSummary['status']): string {
     switch (status.status) {
@@ -111,8 +112,9 @@
     <button
       class="btn-retry"
       type="button"
-      aria-label="Re-transcribe {displayName}"
-      title="Re-transcribe"
+      disabled={retrying}
+      aria-label="Re-process (Transcribe + SOAP) {displayName}"
+      title={retrying ? 'Re-processing in progress…' : 'Re-process (Transcribe + SOAP)'}
       onclick={(e: MouseEvent) => { e.stopPropagation(); onRetry(); }}
     >
       ↻
@@ -273,8 +275,13 @@
     display: inline-flex;
   }
 
-  .btn-retry:hover {
+  .btn-retry:hover:not(:disabled) {
     color: var(--accent);
     background-color: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+
+  .btn-retry:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
   }
 </style>

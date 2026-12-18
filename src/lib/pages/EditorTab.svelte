@@ -108,6 +108,10 @@
     );
   }
   const transcriptSegments = $derived.by(() => {
+    // Suppress stale pre-edit segments whenever an unsaved draft or newer
+    // ledger value supersedes durableContent, so view mode always matches
+    // the text that Copy exports and Edit displays.
+    if (draftValue !== null || content !== durableContent) return undefined;
     const raw = recordings.selectedRecording?.metadata?.transcript_segments;
     return isTranscriptSegments(raw) ? raw : undefined;
   });
@@ -160,11 +164,11 @@
   });
 
   // Persisted reason code for the FAILED outcome, transported verbatim —
-  // same discipline as diarizationSkipReason. The backend writes the
-  // bounded REASON_PROVIDER_ERROR = 'provider_error' (transcription
+  // same discipline as diarizationSkipReason. The backend writes bounded
+  // codes ('provider_error' and 'word_alignment_incomplete' in transcription
   // inner.rs); anything else yields undefined so TranscriptView shows
   // generic wording and never invents a cause.
-  const DIARIZATION_FAIL_REASONS = ['provider_error'] as const;
+  const DIARIZATION_FAIL_REASONS = ['provider_error', 'word_alignment_incomplete'] as const;
 
   function isKnownFailReason(value: unknown): value is (typeof DIARIZATION_FAIL_REASONS)[number] {
     return typeof value === 'string' && (DIARIZATION_FAIL_REASONS as readonly string[]).includes(value);
@@ -198,9 +202,28 @@
     if ($editLedger.isSaved(target) && content === $editLedger.getLatest(target) && receipt && generation && BigInt(generation) <= BigInt(receipt.resultGeneration)) return 'saved';
     const states = $editLedger.opStates(target);
     if (states.some((s) => s === 'registering' || s === 'registered' || s === 'saving')) return 'saving';
-    if ($editLedger.needsAttention(target)) return 'error';
+    if ($editLedger.needsAttention(target)) {
+      const currentOpId = $editLedger.currentOperationId(target);
+      const currentOpState = currentOpId ? $editLedger.opState(target, currentOpId) : null;
+      const hasFailedOp =
+        $editLedger.conflictCurrentGeneration(target) !== null ||
+        currentOpState === 'failed' ||
+        currentOpState === 'conflict' ||
+        currentOpState === 'refused' ||
+        currentOpState === 'registration-failed' ||
+        currentOpState === 'applied' ||
+        saveError !== null;
+      return hasFailedOp ? 'error' : 'unsaved';
+    }
     return 'idle';
   });
+  const hasTranscriptDraft = $derived(
+    target !== null &&
+      $editLedger.getLatest(target) !== null &&
+      (!$editLedger.isSaved(target) ||
+        content !== durableContent ||
+        $editLedger.getLatest(target) !== content),
+  );
   $effect(() => {
     const id = recordings.selectedRecording?.id;
     const ready = $editParticipant.ready;
@@ -305,7 +328,7 @@
         copyStatus = 'copied';
         copyBadgeTimer = setTimeout(() => { copyBadgeTimer = null; copyStatus = 'idle'; }, 2000);
       } catch (e) {
-        console.error('Failed to copy:', e);
+        console.error('Failed to copy:', sanitizedErr(e));
         copyStatus = 'idle';
       }
       return;
@@ -319,7 +342,7 @@
       copyStatus = 'copied';
       copyBadgeTimer = setTimeout(() => { copyBadgeTimer = null; copyStatus = 'idle'; }, 2000);
     } catch (e) {
-      console.error('Failed to copy:', e);
+      console.error('Failed to copy:', sanitizedErr(e));
       copyStatus = 'idle';
     }
   }
@@ -398,6 +421,9 @@
         <span class="save-status saving">Saving…</span>
       {:else if saveStatus === 'saved'}
         <span class="save-status saved">Saved</span>
+      {:else if saveStatus === 'unsaved'}
+        <span class="save-status unsaved">Unsaved changes</span>
+        <button class="btn-copy" disabled={readonly} onclick={() => void retrySave()}>Retry save</button>
       {:else if saveStatus === 'error'}
         <span class="save-status error" title={saveError ?? undefined}>Save failed</span>
         <button class="btn-copy" disabled={readonly} onclick={() => void retrySave()}>Retry save</button>
@@ -492,7 +518,7 @@
   {:else}
     {#key `${recordings.selectedRecording?.id}|${target?.incarnation ?? 'identity-pending'}|${config.field}`}
     {#if tabId === 'transcript'}
-      <TranscriptView {readonly} value={content} segments={transcriptSegments} diarizationOutcome={diarizationOutcome} skipReason={diarizationSkipReason} failReason={diarizationFailReason} onOpenAudioSettings={openAudioSettings} placeholder="No content…" onChange={onEditorChange} onDraftChange={onDraftChange} />
+      <TranscriptView {readonly} value={content} segments={transcriptSegments} diarizationOutcome={diarizationOutcome} skipReason={diarizationSkipReason} failReason={diarizationFailReason} hasDraft={hasTranscriptDraft} onOpenAudioSettings={openAudioSettings} placeholder="No content…" onChange={onEditorChange} onDraftChange={onDraftChange} />
     {:else}
       <RichEditor {readonly} value={content} placeholder="No content…" onChange={onEditorChange} />
     {/if}
@@ -566,6 +592,10 @@
   }
 
   .save-status.saving {
+    color: var(--text-secondary);
+  }
+
+  .save-status.unsaved {
     color: var(--text-secondary);
   }
 

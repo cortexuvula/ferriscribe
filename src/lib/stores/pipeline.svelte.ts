@@ -5,7 +5,8 @@ import { generatedDrafts } from './generatedDrafts.svelte';
 import { settings } from './settings.svelte';
 import { playSoapCompleteChime } from '../utils/notificationSound';
 import { log } from '../api/logging';
-import { formatError } from '../types/errors';
+import { formatError, isTauriError } from '../types/errors';
+import { sanitizedErr } from '../utils/sanitizedErr';
 import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
 import type { PatientContext } from '../types';
 
@@ -18,6 +19,10 @@ export type PipelineStage =
   /** Stage17 E2 (W1): truthful non-applied terminals — never a success. */
   | 'draft_retained'
   | 'preservation_failed';
+
+export function isPipelineInFlight(stage: PipelineStage | undefined): boolean {
+  return stage === 'transcribing' || stage === 'generating_soap';
+}
 
 export interface PipelineEntry {
   recordingId: string;
@@ -47,12 +52,33 @@ class PipelineStore {
   private progressUnlisten: UnlistenFn | null = null;
   private diarizationWarningUnlisten: UnlistenFn | null = null;
   private diarizationFailedUnlisten: UnlistenFn | null = null;
+  private initEpoch = 0;
+
+  // Monotonic per-launch run IDs keyed by recording ID so rapid retries or
+  // duplicate launches within the same millisecond can never collide on
+  // Date.now() fencing.
+  private nextRunId = 0;
+  private activeRunIds = new Map<string, number>();
 
   // Track pending 30s cleanup timers per recording-id so we can cancel them
   // if the pipeline is re-launched or removed before the timer fires. Without
   // this, a stale timer from a prior run could clobber a freshly launched
   // entry for the same recording id.
   private pendingCleanups = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private teardownListeners() {
+    this.progressUnlisten?.();
+    this.progressUnlisten = null;
+    this.diarizationWarningUnlisten?.();
+    this.diarizationWarningUnlisten = null;
+    this.diarizationFailedUnlisten?.();
+    this.diarizationFailedUnlisten = null;
+  }
+
+  /** True when a pipeline for `recordingId` is currently transcribing or generating SOAP. */
+  isActive(recordingId: string): boolean {
+    return isPipelineInFlight(this.state.active[recordingId]?.stage);
+  }
 
   private scheduleCleanup(recordingId: string, delayMs: number) {
     // Cancel any existing cleanup for this recording before scheduling a new one.
@@ -85,7 +111,10 @@ class PipelineStore {
 
   /** Start listening for backend pipeline events. Call once on app mount. */
   async init() {
-    this.progressUnlisten = await listen<{ recording_id: string; stage: string; error?: string }>(
+    this.teardownListeners();
+    const epoch = ++this.initEpoch;
+
+    const progressUnlisten = await listen<{ recording_id: string; stage: string; error?: string }>(
       'pipeline-progress',
       (event) => {
         const { recording_id, stage, error } = event.payload;
@@ -126,7 +155,7 @@ class PipelineStore {
         // terminal stage, never a success toast or the completion chime.
         if (isTerminal) {
           if (stage === 'failed') {
-            log.error('Pipeline failed', { recording_id, error: error ?? 'unknown' });
+            log.error('Pipeline failed', { recording_id, error: sanitizedErr(error ?? '') });
           } else if (stage === 'completed') {
             log.info('Pipeline completed', { recording_id });
             // The pipeline's final stage is SOAP generation — this is the
@@ -148,19 +177,29 @@ class PipelineStore {
           if (stage === 'draft_retained' || stage === 'preservation_failed') {
             generatedDrafts
               .load()
-              .catch((err) => log.error('Draft-store refresh failed', { recording_id, error: formatError(err) }));
+              .catch((err) =>
+                log.error('Draft-store refresh failed', {
+                  recording_id,
+                  error: sanitizedErr(err),
+                  ...(isTauriError(err) ? { errorKind: err.kind } : {}),
+                }),
+              );
           }
           // When the most-recently launched pipeline APPLIES cleanly, switch
-          // the UI to that recording so the Generate / Editor tabs reflect
-          // the freshly-completed result without an extra click. Only fires
-          // for the current pipeline — a background pipeline finishing must
-          // not hijack the view from a recording the user is actively
-          // reading, and a non-applied outcome never auto-selects.
-          if (stage === 'completed' && isCurrent) {
+          // the UI to that recording ONLY if the user has not switched to a
+          // different recording while it was in flight — never hijack an active
+          // patient chart the clinician is reading or editing.
+          const selectedId = recordings.selectedRecording?.id ?? null;
+          if (
+            stage === 'completed' &&
+            isCurrent &&
+            (selectedId === null || selectedId === recording_id)
+          ) {
             selectRecording(recording_id).catch((err) =>
               log.error('Auto-select after pipeline completion failed', {
                 recording_id,
-                error: formatError(err),
+                error: sanitizedErr(err),
+                ...(isTauriError(err) ? { errorKind: err.kind } : {}),
               }),
             );
           }
@@ -168,12 +207,17 @@ class PipelineStore {
         }
       },
     );
+    if (epoch !== this.initEpoch) {
+      progressUnlisten();
+      return;
+    }
+    this.progressUnlisten = progressUnlisten;
 
     // Listen for diarization-skipped warnings from the backend. When
     // diarization was requested but models are missing or inference failed,
     // the STT layer emits this event so the UI can inform the user that
     // speaker labels are absent from the transcript.
-    this.diarizationWarningUnlisten = await listen<string>(
+    const diarizationWarningUnlisten = await listen<string>(
       'diarization-warning',
       (event) => {
         const recordingId = event.payload;
@@ -191,13 +235,19 @@ class PipelineStore {
         };
       },
     );
+    if (epoch !== this.initEpoch) {
+      diarizationWarningUnlisten();
+      this.teardownListeners();
+      return;
+    }
+    this.diarizationWarningUnlisten = diarizationWarningUnlisten;
 
     // B1: diarization was requested AND attempted but errored/panicked
     // mid-run. Distinct from the skipped warning above — the models were
     // present and the run started; the backend logs the failure reason and
     // the transcript degrades to unlabeled text. Surface it as an error,
     // not a "download models" nudge.
-    this.diarizationFailedUnlisten = await listen<string>(
+    const diarizationFailedUnlisten = await listen<string>(
       'diarization-failed',
       (event) => {
         const recordingId = event.payload;
@@ -206,7 +256,7 @@ class PipelineStore {
         const failed: PipelineEntry = {
           ...prior,
           warning:
-            'Speaker identification failed during transcription — the transcript was saved without speaker labels. Check the app logs for the reason.',
+            'Speaker identification failed during transcription — continuing without speaker labels. Check the app logs for the reason.',
         };
         const isCurrent = this.state.current?.recordingId === recordingId;
         this.state = {
@@ -216,10 +266,23 @@ class PipelineStore {
         };
       },
     );
+    if (epoch !== this.initEpoch) {
+      diarizationFailedUnlisten();
+      this.teardownListeners();
+      return;
+    }
+    this.diarizationFailedUnlisten = diarizationFailedUnlisten;
   }
 
-  /** Launch the pipeline for a recording. Non-blocking — returns immediately. */
-  launch(recordingId: string, context?: string, template?: string, patientContext?: PatientContext) {
+  /** Launch the pipeline for a recording. Non-blocking — returns immediately.
+   *  Returns `false` if a pipeline is already in flight for `recordingId`
+   *  so duplicate clicks cannot clobber the active UI state or hide Cancel. */
+  launch(recordingId: string, context?: string, template?: string, patientContext?: PatientContext): boolean {
+    if (this.isActive(recordingId)) {
+      log.info('Pipeline launch skipped: already in flight', { recordingId });
+      return false;
+    }
+
     // If a prior pipeline for this recording id still has a pending cleanup
     // timer, cancel it — otherwise the stale timer could delete this fresh
     // entry once it fires.
@@ -228,6 +291,9 @@ class PipelineStore {
       clearTimeout(pending);
       this.pendingCleanups.delete(recordingId);
     }
+
+    const runId = ++this.nextRunId;
+    this.activeRunIds.set(recordingId, runId);
 
     const startedAt = Date.now();
     const entry: PipelineEntry = {
@@ -253,16 +319,17 @@ class PipelineStore {
 
     // Fire and forget — progress comes via events
     processRecording(recordingId, context, template, patientContext).catch((err) => {
-      // Run-fencing: if a NEWER launch for this recording replaced the
-      // active entry (rapid retry), this stale rejection belongs to the
+      // Monotonic run-fencing: if a NEWER launch for this recording replaced
+      // the active entry (rapid retry), this stale rejection belongs to the
       // old run and must not clobber or delete the fresh run's entry.
+      if (this.activeRunIds.get(recordingId) !== runId) return;
       const prior = this.state.active[recordingId];
-      if (prior && prior.startedAt !== startedAt) return;
 
       if (err instanceof OfflineCancelled) {
         // User dismissed the offline dialog (cancelled or opened Settings).
         // The dialog has already informed the user; remove the in-flight
         // pipeline entry so the UI returns to its idle state.
+        this.activeRunIds.delete(recordingId);
         this.state = {
           ...this.state,
           current: this.state.current?.recordingId === recordingId ? null : this.state.current,
@@ -273,7 +340,11 @@ class PipelineStore {
         return;
       }
       const message = formatError(err);
-      log.error('Pipeline command failed', { recordingId, error: message });
+      log.error('Pipeline command failed', {
+        recordingId,
+        error: sanitizedErr(err),
+        ...(isTauriError(err) ? { errorKind: err.kind } : {}),
+      });
       const errorEntry: PipelineEntry = {
         recordingId,
         stage: 'failed',
@@ -289,7 +360,10 @@ class PipelineStore {
         current: this.state.current?.recordingId === recordingId ? errorEntry : this.state.current,
         active: { ...this.state.active, [recordingId]: errorEntry },
       };
+      this.scheduleCleanup(recordingId, 30000);
     });
+
+    return true;
   }
 
   /** Clear the current pipeline display (e.g., when starting a new recording). */
@@ -304,12 +378,13 @@ class PipelineStore {
       clearTimeout(handle);
     }
     this.pendingCleanups.clear();
+    this.activeRunIds.clear();
     this.state = { current: null, active: {} };
   }
 
   /** Retry a failed pipeline. */
-  retry(recordingId: string, context?: string, template?: string, patientContext?: PatientContext) {
-    this.launch(recordingId, context, template, patientContext);
+  retry(recordingId: string, context?: string, template?: string, patientContext?: PatientContext): boolean {
+    return this.launch(recordingId, context, template, patientContext);
   }
 
   /** Signal a running pipeline to cancel at its next stage boundary. */
@@ -318,20 +393,24 @@ class PipelineStore {
       const ok = await cancelPipeline(recordingId);
       log.info('Pipeline cancel requested', { recordingId, found: ok });
     } catch (err) {
-      log.error('Pipeline cancel failed', { recordingId, error: formatError(err) });
+      log.error('Pipeline cancel failed', {
+        recordingId,
+        error: sanitizedErr(err),
+        ...(isTauriError(err) ? { errorKind: err.kind } : {}),
+      });
     }
   }
 
   destroy() {
-    this.progressUnlisten?.();
-    this.diarizationWarningUnlisten?.();
-    this.diarizationFailedUnlisten?.();
+    ++this.initEpoch;
+    this.teardownListeners();
     // Cancel any outstanding cleanup timers so they don't fire against a
     // torn-down store.
     for (const handle of this.pendingCleanups.values()) {
       clearTimeout(handle);
     }
     this.pendingCleanups.clear();
+    this.activeRunIds.clear();
   }
 }
 
