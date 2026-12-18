@@ -2,35 +2,39 @@
 //!
 //! Implements the pyannote pipeline directly in Rust (no Python dependency):
 //!
-//! 1. **Speech activity + speaker-slot segmentation** — pyannote `segmentation-3.0`
-//!    ONNX model processes 10-second windows of 16 kHz i16 audio. Its output
-//!    contract (decoded empirically, see [`SpeakerDiarizer::detect_speech_segments`]):
-//!    a `(1, 589, 7)` log-softmax tensor per 10 s window, where each of the 589
-//!    frames covers 270 samples starting at sample 721, channel 0 is non-speech,
-//!    and channels 1..=6 are *local speaker slots for that window*. Slots are
-//!    permuted per window (pyannote trains with random speaker permutation per
-//!    chunk), so slot indices must NOT be treated as global speaker identities.
-//!    A speaker change with no intervening silence appears as a change in the
-//!    dominant non-zero slot (see the eval test `diar_eval_two_speaker_no_silence`),
-//!    so turn boundaries are detected by tracking dominant-slot switches rather
-//!    than speech/non-speech alone.
+//! 1. **Powerset speech activity + speaker segmentation** — pyannote
+//!    `segmentation-3.0` ONNX model processes overlapping 10-second sliding
+//!    windows (`HOP_FRAMES = 296` ≈ 4.995 s hop, exact multiple of `FRAME_SIZE`
+//!    so adjacent windows align sample-for-sample) of 16 kHz i16 audio. Its
+//!    output is a `(1, 589, 7)` log-softmax tensor per 10 s window, where each
+//!    of the 589 frames covers 270 samples starting at sample 721 and the 7
+//!    channels are pyannote's 3-speaker powerset classes:
+//!    `0 = {}`, `1 = {S0}`, `2 = {S1}`, `3 = {S2}`, `4 = {S0,S1}`,
+//!    `5 = {S0,S2}`, `6 = {S1,S2}`.
+//!    Slots are permuted per window, so adjacent overlapping windows are aligned
+//!    via optimal 3×3 bijection over their 293-frame shared overlap, keeping
+//!    turns continuous across seams without gaps or boundary sliver drops.
+//!    Overlap frames (classes 4–6) remain active on both speakers' tracks for
+//!    turn emission, but are excluded from embedding extraction so dual-voice
+//!    audio never contaminates centroids.
 //!
-//! 2. **Speaker embedding extraction** — WeSpeaker `CAM++` ONNX model converts each
-//!    speech segment's fbank features (80-dim Mel filterbank via knf-rs) into a
-//!    fixed-size speaker embedding vector. Embeddings are L2-normalized.
+//! 2. **Speaker embedding extraction** — WeSpeaker `CAM++` ONNX model converts
+//!    each turn's clean (non-overlap) fbank features (80-dim Mel filterbank via
+//!    knf-rs) into a fixed-size speaker embedding vector. Embeddings are
+//!    validated for finiteness/uniform dimension and L2-normalized.
 //!
-//! 3. **Cosine-similarity speaker clustering** — greedy clustering: each embedding
-//!    is compared against known speaker centroids. If the best cosine similarity
-//!    exceeds 0.5, the segment is assigned to that speaker; otherwise a new
-//!    speaker cluster is created. Cluster merges combine centroids by member
-//!    weight (a merge is a weighted mean of the two centroids, never a
-//!    delete-and-forget), and pair enumeration is deterministic (sorted IDs,
-//!    lexicographic tie-break on equal similarity).
+//! 3. **Cosine-similarity speaker clustering** — greedy clustering: each
+//!    L2-normalized embedding is compared against known speaker centroids
+//!    (`ASSIGN_THRESHOLD = 0.7`). Similar centroids (`> CENTROID_MERGE_THRESHOLD`)
+//!    are merged by member weight, and when `max_speakers` is set, the `target`
+//!    dominant clusters (ranked by total speech duration) are protected while
+//!    every remaining cluster is absorbed into its **most-similar** protected
+//!    cluster. All tie-breaks and enumerations are deterministic.
 //!
-//! All inference runs on CPU via the `ort` crate (ONNX Runtime bindings). The diarization
-//! pipeline runs inside `spawn_blocking` to avoid blocking the async runtime.
+//! All inference runs on CPU via the `ort` crate (ONNX Runtime bindings) with
+//! telemetry disabled. The diarization pipeline runs inside `spawn_blocking` to
+//! avoid blocking the async runtime.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -54,6 +58,7 @@ fn ort_environment() -> AppResult<&'static ort::environment::Environment> {
     match ENV.get_or_init(|| {
         ort::init()
             .with_name("ferriscribe")
+            .with_telemetry(false)
             .build()
             .map_err(|e| e.to_string())
     }) {
@@ -122,9 +127,17 @@ impl Drop for ExitRearmOnDrop {
     }
 }
 
-/// Number of output channels of pyannote segmentation-3.0: channel 0 is
-/// non-speech, channels 1..=NUM_SPEAKER_SLOTS are local speaker slots.
+/// Required input sample rate for both pyannote segmentation-3.0 and knf-rs fbank.
+const EXPECTED_SAMPLE_RATE: u32 = 16_000;
+
+/// Number of output channels of pyannote segmentation-3.0: 7 powerset classes
+/// for up to 3 local speakers (max 2 simultaneous):
+/// `0 = {}`, `1 = {S0}`, `2 = {S1}`, `3 = {S2}`,
+/// `4 = {S0,S1}`, `5 = {S0,S2}`, `6 = {S1,S2}`.
 const SEGMENTATION_CHANNELS: usize = 7;
+
+/// Number of local speaker tracks decoded from the 7 powerset classes.
+const NUM_LOCAL_SPEAKERS: usize = 3;
 
 /// Frames in the segmentation output for one 10 s window at 16 kHz.
 /// (589 = (160000 - receptive_field) / 270 + 1; matches pyannote's pyannote.audio
@@ -137,13 +150,46 @@ const FRAME_START: usize = 721;
 /// Samples covered by each output frame.
 const FRAME_SIZE: usize = 270;
 
-/// Consecutive frames of a different dominant slot required to declare a
-/// speaker change. Guards against single-frame slot flicker at low-energy
-/// frames; 3 frames ≈ 51 ms.
+/// Sliding-window hop in frames (~4.995 s). Chosen as an exact multiple of
+/// [`FRAME_SIZE`] so consecutive 10 s windows align sample-for-sample across
+/// their 293-frame (~4.94 s) shared overlap — eliminating the deterministic
+/// 60.6 ms inter-window gap and boundary sliver drops.
+const HOP_FRAMES: usize = 296;
+
+/// Sliding-window hop in samples (`HOP_FRAMES * FRAME_SIZE = 79_920`).
+const HOP_SAMPLES: usize = HOP_FRAMES * FRAME_SIZE;
+
+/// Frames shared between consecutive overlapping 10 s windows (`589 - 296 = 293`).
+const OVERLAP_FRAMES: usize = SEGMENTATION_FRAMES - HOP_FRAMES;
+
+/// Midpoint frame inside the next window's overlap region where ownership
+/// transitions from window `w` to window `w + 1` (`293 / 2 = 146`).
+const SEAM_IN_NEXT: usize = OVERLAP_FRAMES / 2;
+
+/// Corresponding frame inside the previous window where ownership ends
+/// (`296 + 146 = 442`). Guarantees exact sample-for-sample continuity:
+/// `w * HOP_FRAMES + SEAM_IN_PREV == (w + 1) * HOP_FRAMES + SEAM_IN_NEXT`.
+const SEAM_IN_PREV: usize = HOP_FRAMES + SEAM_IN_NEXT;
+
+/// Consecutive active frames required to confirm a turn onset on a speaker
+/// track. Guards against 1–2 frame flicker; 3 frames ≈ 51 ms.
 const SLOT_CHANGE_FRAMES: usize = 3;
+
+/// Consecutive inactive frames on a track that close an open turn.
+/// 24 frames ≈ 405 ms: bridges brief breaths/plosives without stretching a
+/// turn across multi-second pauses.
+const SILENCE_CLOSE_FRAMES: usize = 24;
+
+/// Minimum shared active frames in the overlap band required to link a local
+/// speaker track across a sliding-window seam (3 frames ≈ 51 ms).
+const MIN_SEAM_OVERLAP_FRAMES: usize = 3;
 
 /// Turns shorter than this are dropped (VAD flicker, not a real turn).
 const MIN_TURN_S: f64 = 0.5;
+
+/// Minimum clean (non-overlap) speech required inside a turn to run WeSpeaker
+/// CAM++ embedding extraction (0.25 s = 4,000 samples ≫ 1 fbank frame).
+const MIN_CLEAN_EMBED_S: f64 = 0.25;
 
 /// Post-clustering merge threshold for centroid cosine similarity.
 const CENTROID_MERGE_THRESHOLD: f32 = 0.75;
@@ -173,11 +219,37 @@ pub struct SpeakerTurn {
     pub end: f64,
 }
 
-/// A raw speech segment (one speaker-homogeneous turn candidate) with its audio samples.
+/// A raw speech segment (one speaker-homogeneous turn candidate) referencing
+/// clean (single-speaker, non-overlap) sample index ranges in the caller's
+/// buffer so no full-audio copy is retained.
+#[derive(Debug, Clone)]
 struct SpeechSegment {
     start: f64,
     end: f64,
-    samples: Vec<i16>,
+    /// Non-overlapping sample index ranges `(start_idx, end_idx)` into
+    /// `samples_i16` containing only single-speaker (clean) frames.
+    clean_ranges: Vec<(usize, usize)>,
+    /// Stitched local-track identity within a connected window chain, allowing
+    /// heavily overlapped turns to inherit the clean cluster ID of the same
+    /// local speaker without feeding dual-voice audio into CAM++.
+    local_group_id: usize,
+}
+
+impl SpeechSegment {
+    fn duration_s(&self) -> f64 {
+        (self.end - self.start).max(0.0)
+    }
+
+    fn clean_sample_count(&self) -> usize {
+        self.clean_ranges
+            .iter()
+            .map(|&(s, e)| e.saturating_sub(s))
+            .sum()
+    }
+
+    fn clean_duration_s(&self, sample_rate: f64) -> f64 {
+        self.clean_sample_count() as f64 / sample_rate
+    }
 }
 
 /// Safe: push a speech segment if it spans a non-empty range of real audio.
@@ -187,6 +259,7 @@ struct SpeechSegment {
 /// past the real audio (e.g., in zero-padded regions), and drops segments
 /// whose clamped range is empty — the downstream fbank extractor panics or
 /// produces NaN on zero-length input.
+#[cfg(test)]
 fn push_segment_if_valid(
     segments: &mut Vec<SpeechSegment>,
     start_offset: f64,
@@ -194,6 +267,13 @@ fn push_segment_if_valid(
     samples_i16: &[i16],
     sample_rate: f64,
 ) {
+    if !start_offset.is_finite()
+        || start_offset < 0.0
+        || !sample_rate.is_finite()
+        || sample_rate <= 0.0
+    {
+        return;
+    }
     let start_idx = start_offset as usize;
     let end_idx = end_samples.min(samples_i16.len());
 
@@ -204,8 +284,127 @@ fn push_segment_if_valid(
     segments.push(SpeechSegment {
         start: start_offset / sample_rate,
         end: end_idx as f64 / sample_rate,
-        samples: samples_i16[start_idx..end_idx].to_vec(),
+        clean_ranges: vec![(start_idx, end_idx)],
+        local_group_id: 0,
     });
+}
+
+/// Decode a pyannote `segmentation-3.0` powerset class index (`0..=6`) into a
+/// 3-speaker activity mask `[s0, s1, s2]`.
+///
+/// Powerset mapping:
+/// - `0`: `{}` (non-speech)
+/// - `1`: `{S0}`
+/// - `2`: `{S1}`
+/// - `3`: `{S2}`
+/// - `4`: `{S0, S1}` (overlap)
+/// - `5`: `{S0, S2}` (overlap)
+/// - `6`: `{S1, S2}` (overlap)
+fn decode_powerset_class(class_idx: usize) -> [bool; NUM_LOCAL_SPEAKERS] {
+    match class_idx {
+        1 => [true, false, false],
+        2 => [false, true, false],
+        3 => [false, false, true],
+        4 => [true, true, false],
+        5 => [true, false, true],
+        6 => [false, true, true],
+        _ => [false, false, false],
+    }
+}
+
+/// Append a sample range `[start, end)` to a coalesced list of clean ranges.
+fn push_clean_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = ranges.last_mut()
+        && last.1 == start
+    {
+        last.1 = end;
+    } else {
+        ranges.push((start, end));
+    }
+}
+
+/// L2-normalize an embedding vector in place, validating that it is non-empty
+/// and contains only finite values. A zero-norm vector stays zero rather than
+/// producing `NaN`.
+fn l2_normalize(emb: &[f32]) -> AppResult<Vec<f32>> {
+    if emb.is_empty() {
+        return Err(AppError::stt_provider(
+            "Embedding model returned an empty vector".to_string(),
+        ));
+    }
+    if emb.iter().any(|v| !v.is_finite()) {
+        return Err(AppError::stt_provider(
+            "Embedding model returned non-finite values".to_string(),
+        ));
+    }
+    let norm = emb.iter().map(|&v| v * v).sum::<f32>().sqrt();
+    if !norm.is_finite() {
+        return Err(AppError::stt_provider(
+            "Embedding norm overflowed to non-finite".to_string(),
+        ));
+    }
+    if norm == 0.0 {
+        return Ok(vec![0.0; emb.len()]);
+    }
+    Ok(emb.iter().map(|&v| v / norm).collect())
+}
+
+/// Assemble final sorted [`SpeakerTurn`]s from clustered embeddable segments
+/// plus any heavily/purely overlapped segments whose local-track group has a
+/// clean anchor. Pure-overlap turns with no clean anchor in their local group
+/// are dropped so dual-voice audio never enters CAM++ or spawns phantom IDs.
+fn assemble_turns(
+    embeddable: &[SpeechSegment],
+    speaker_ids: &[usize],
+    overlap_only: &[SpeechSegment],
+    sample_rate: f64,
+) -> Vec<SpeakerTurn> {
+    let mut group_speaker_dur: HashMap<usize, HashMap<usize, f64>> = HashMap::new();
+    for (seg, &speaker_id) in embeddable.iter().zip(speaker_ids.iter()) {
+        *group_speaker_dur
+            .entry(seg.local_group_id)
+            .or_default()
+            .entry(speaker_id)
+            .or_insert(0.0) += seg.clean_duration_s(sample_rate);
+    }
+    let group_to_speaker: HashMap<usize, usize> = group_speaker_dur
+        .into_iter()
+        .filter_map(|(group_id, per_speaker)| {
+            per_speaker
+                .into_iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(spk, _)| (group_id, spk))
+        })
+        .collect();
+
+    let mut turns: Vec<SpeakerTurn> = embeddable
+        .iter()
+        .zip(speaker_ids.iter())
+        .map(|(seg, &speaker_id)| SpeakerTurn {
+            speaker_id,
+            start: seg.start,
+            end: seg.end,
+        })
+        .collect();
+    for seg in overlap_only {
+        if let Some(&speaker_id) = group_to_speaker.get(&seg.local_group_id) {
+            turns.push(SpeakerTurn {
+                speaker_id,
+                start: seg.start,
+                end: seg.end,
+            });
+        }
+    }
+    turns.sort_by(|a, b| {
+        a.start
+            .total_cmp(&b.start)
+            .then_with(|| a.end.total_cmp(&b.end))
+            .then_with(|| a.speaker_id.cmp(&b.speaker_id))
+    });
+    turns
 }
 
 /// Speaker diarization using pyannote ONNX models.
@@ -261,7 +460,13 @@ impl SpeakerDiarizer {
             sample_rate, "Starting speaker diarization"
         );
 
-        // Stage 1: segmentation — speech regions AND speaker-homogeneous turn candidates
+        if sample_rate != EXPECTED_SAMPLE_RATE {
+            return Err(AppError::stt_provider(format!(
+                "Speaker diarization requires {EXPECTED_SAMPLE_RATE} Hz audio, got {sample_rate} Hz"
+            )));
+        }
+
+        // Stage 1: segmentation — powerset 3-track decoding across overlapping 10 s windows
         let segments = self.detect_speech_segments(samples_i16, sample_rate)?;
         info!(segments = segments.len(), "Segmentation stage complete");
         for (i, seg) in segments.iter().enumerate() {
@@ -269,8 +474,8 @@ impl SpeakerDiarizer {
                 segment = i,
                 start = format!("{:.2}", seg.start),
                 end = format!("{:.2}", seg.end),
-                duration = format!("{:.2}", seg.end - seg.start),
-                samples = seg.samples.len(),
+                duration = format!("{:.2}", seg.duration_s()),
+                clean_samples = seg.clean_sample_count(),
                 "Speech segment"
             );
         }
@@ -280,36 +485,57 @@ impl SpeakerDiarizer {
         }
 
         // Drop sub-MIN_TURN_S slivers BEFORE embedding/clustering: a ~0.2 s
-        // handoff sliver straddles two voices, and its (mixed-speaker)
-        // embedding pollutes centroid estimates — it can snap a real
-        // speaker's next turn onto the wrong cluster or spawn a phantom
-        // one. Filtering here also skips the wasted fbank+ONNX compute.
-        let segments: Vec<SpeechSegment> = segments
+        // sliver rarely carries reliable speaker identity and wastes compute.
+        let mut segments: Vec<SpeechSegment> = segments
             .into_iter()
-            .filter(|seg| seg.end - seg.start >= MIN_TURN_S)
+            .filter(|seg| seg.duration_s() >= MIN_TURN_S)
             .collect();
 
         if segments.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Stage 2: Extract speaker embeddings for each segment
-        let embeddings = self.extract_embeddings(&segments)?;
+        // Chronological order keeps Cluster 0 = first-speaking voice and gives
+        // deterministic greedy clustering input when overlapping turns close
+        // out of start order.
+        segments.sort_by(|a, b| {
+            a.start
+                .total_cmp(&b.start)
+                .then_with(|| a.end.total_cmp(&b.end))
+                .then_with(|| a.local_group_id.cmp(&b.local_group_id))
+        });
+
+        let sr_f64 = sample_rate as f64;
+        // Partition into turns with enough clean (single-speaker) speech for
+        // CAM++ vs heavily/purely overlapped turns (never fed into CAM++).
+        let mut embeddable: Vec<SpeechSegment> = Vec::with_capacity(segments.len());
+        let mut overlap_only: Vec<SpeechSegment> = Vec::new();
+        for seg in segments {
+            if seg.clean_duration_s(sr_f64) >= MIN_CLEAN_EMBED_S {
+                embeddable.push(seg);
+            } else {
+                overlap_only.push(seg);
+            }
+        }
+
+        if embeddable.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Stage 2: Extract L2-normalized speaker embeddings from clean frames only
+        let embeddings = self.extract_embeddings(samples_i16, &embeddable)?;
         info!(embeddings = embeddings.len(), "Embedding stage complete");
 
-        // Stage 3: Cluster embeddings into speakers
-        let speaker_ids = cluster_speakers(&embeddings, ASSIGN_THRESHOLD, max_speakers);
+        // Stage 3: Cluster embeddings into speakers (protected clusters ranked by duration)
+        let durations_s: Vec<f64> = embeddable.iter().map(SpeechSegment::duration_s).collect();
+        let speaker_ids = cluster_speakers_with_durations(
+            &embeddings,
+            &durations_s,
+            ASSIGN_THRESHOLD,
+            max_speakers,
+        );
 
-        // Build speaker turns
-        let turns: Vec<SpeakerTurn> = segments
-            .iter()
-            .zip(speaker_ids.iter())
-            .map(|(seg, &speaker_id)| SpeakerTurn {
-                speaker_id,
-                start: seg.start,
-                end: seg.end,
-            })
-            .collect();
+        let turns = assemble_turns(&embeddable, &speaker_ids, &overlap_only, sr_f64);
 
         let num_speakers = turns
             .iter()
@@ -317,7 +543,8 @@ impl SpeakerDiarizer {
             .max()
             .map_or(0, |m| m + 1);
         info!(
-            segments = segments.len(),
+            segments = embeddable.len(),
+            overlap_resolved = turns.len().saturating_sub(embeddable.len()),
             embeddings = embeddings.len(),
             turns = turns.len(),
             speakers = num_speakers,
@@ -327,27 +554,17 @@ impl SpeakerDiarizer {
         Ok(turns)
     }
 
-    /// Stage 1: Run pyannote segmentation model to detect speech segments.
+    /// Stage 1: Run pyannote segmentation model across overlapping 10 s windows
+    /// (`HOP_FRAMES = 296` ≈ 4.995 s) and decode the 7-class powerset output
+    /// into 3 per-speaker activity tracks stitched across window seams.
     ///
-    /// Output contract (decoded empirically on the real model, and verified by
-    /// the eval test `diar_eval_two_speaker_no_silence`):
-    ///
-    /// - Input `(B, 1, 160000)` f32; output `(B, 589, 7)` f32 log-softmax.
+    /// Output contract:
+    /// - Input `(1, 1, 160000)` f32; output `(1, 589, 7)` f32 log-softmax.
     /// - Dim 1 is time: 589 frames, frame `i` covering samples
     ///   `[721 + 270*i, 721 + 270*i + 270)` of the window.
-    /// - Softmax is over dim 2 (7 channels): channel 0 = non-speech,
-    ///   channels 1..=6 = local speaker slots.
-    /// - Slot indices are per-window: the model is trained with a random
-    ///   speaker→slot permutation per chunk, so slot 2 in window 1 and slot 2
-    ///   in window 2 are unrelated. Global speaker identity comes only from
-    ///   the embedding+clustering stages.
-    ///
-    /// Because a single `SpeechSegment` must be speaker-homogeneous to yield a
-    /// meaningful embedding, segmentation tracks the *dominant* non-zero slot
-    /// per frame and cuts a new segment when the dominant slot changes for
-    /// [`SLOT_CHANGE_FRAMES`] consecutive frames. A speaker handoff with no
-    /// silence still produces a slot switch, keeping handoffs inside one
-    /// segment (the D1 defect) impossible.
+    /// - Dim 2 is the 7-class powerset over 3 local speakers:
+    ///   `0 = {}`, `1 = {S0}`, `2 = {S1}`, `3 = {S2}`, `4 = {S0,S1}`,
+    ///   `5 = {S0,S2}`, `6 = {S1,S2}`.
     fn detect_speech_segments(
         &self,
         samples_i16: &[i16],
@@ -355,6 +572,11 @@ impl SpeakerDiarizer {
     ) -> AppResult<Vec<SpeechSegment>> {
         if samples_i16.is_empty() {
             return Ok(Vec::new());
+        }
+        if sample_rate != EXPECTED_SAMPLE_RATE {
+            return Err(AppError::stt_provider(format!(
+                "Speaker diarization requires {EXPECTED_SAMPLE_RATE} Hz audio, got {sample_rate} Hz"
+            )));
         }
 
         let mut session = Session::builder(ort_environment()?)
@@ -370,27 +592,32 @@ impl SpeakerDiarizer {
                 AppError::stt_provider(format!("Failed to load segmentation model: {e}"))
             })?;
 
-        let window_size = (sample_rate * 10) as usize; // 10-second windows
-
+        let window_size = (sample_rate as usize) * 10; // 160,000 samples (10 s)
         let sr_f64 = sample_rate as f64;
 
-        // Raw turn candidates: (start_sample, end_sample_exclusive), in sample units.
-        let mut raw_turns: Vec<(usize, usize)> = Vec::new();
-
-        // Pad to align to full windows
-        let mut padded = Vec::from(samples_i16);
-        let remainder = padded.len() % window_size;
-        if remainder != 0 {
-            let pad_len = window_size - remainder;
-            padded.resize(padded.len() + pad_len, 0i16);
+        // Build overlapping sliding-window start offsets (step = HOP_SAMPLES).
+        let mut chunk_starts = vec![0usize];
+        let mut next_start = 0usize;
+        while next_start + window_size < samples_i16.len() {
+            next_start += HOP_SAMPLES;
+            chunk_starts.push(next_start);
         }
 
-        for chunk_start in (0..padded.len()).step_by(window_size) {
-            let chunk_end = (chunk_start + window_size).min(padded.len());
-            let window = &padded[chunk_start..chunk_end];
+        // Single reusable 10 s f32 scratch buffer — avoids copying the entire
+        // recording into a padded Vec (saves >115 MB on a 60-min encounter).
+        let mut window_f32 = vec![0.0_f32; window_size];
+        let mut decoder = SlidingWindowDecoder::new(samples_i16.len(), sr_f64);
 
-            // Convert i16 window to f32 for the model
-            let window_f32: Vec<f32> = window.iter().map(|&s| s as f32).collect();
+        for (win_idx, &chunk_start) in chunk_starts.iter().enumerate() {
+            let chunk_end = (chunk_start + window_size).min(samples_i16.len());
+            let actual_len = chunk_end.saturating_sub(chunk_start);
+            for (dst, &src) in window_f32[..actual_len]
+                .iter_mut()
+                .zip(&samples_i16[chunk_start..chunk_end])
+            {
+                *dst = src as f32;
+            }
+            window_f32[actual_len..].fill(0.0);
 
             // Shape: [1, 1, window_size]
             let input = TensorRef::from_array_view(([1_usize, 1, window_f32.len()], &*window_f32))
@@ -402,59 +629,55 @@ impl SpeakerDiarizer {
                 AppError::stt_provider(format!("Segmentation inference failed: {e}"))
             })?;
 
-            let output = &outputs[0];
+            let (_, output) = outputs.iter().next().ok_or_else(|| {
+                AppError::stt_provider("Segmentation model returned no outputs".to_string())
+            })?;
             let (shape, data) = output.try_extract_tensor::<f32>().map_err(|e| {
                 AppError::stt_provider(format!("Failed to extract segmentation output: {e}"))
             })?;
 
-            let shape_slice: Vec<usize> = (0..shape.len()).map(|i| shape[i] as usize).collect();
+            if shape.len() != 3 || shape.iter().any(|&d| d < 0) {
+                return Err(AppError::stt_provider(format!(
+                    "Unexpected segmentation output rank/shape: {shape:?}"
+                )));
+            }
+            let shape_slice: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+            if shape_slice[0] == 0
+                || shape_slice[1] != SEGMENTATION_FRAMES
+                || shape_slice[2] != SEGMENTATION_CHANNELS
+            {
+                return Err(AppError::stt_provider(format!(
+                    "Unexpected segmentation output shape: {:?} (expected [>=1, {}, {}])",
+                    shape_slice, SEGMENTATION_FRAMES, SEGMENTATION_CHANNELS
+                )));
+            }
+
             let view = ArrayViewD::<f32>::from_shape(IxDyn(&shape_slice), data)
                 .map_err(|e| AppError::stt_provider(format!("Failed to reshape output: {e}")))?;
 
-            // Decode (589, 7) per-window output. `view` is (1, 589, 7); iterate
-            // frames along axis 1, channels along the last axis.
-            let frames = view
-                .outer_iter()
-                .next()
-                .expect("segmentation output has batch dim");
-            debug_assert_eq!(
-                frames.dim(),
-                IxDyn(&[SEGMENTATION_FRAMES, SEGMENTATION_CHANNELS])
-            );
-            let slots = frames.axis_iter(ndarray::Axis(0)).map(|frame| {
-                // Dominant channel = argmax over the 7 channels. Channel 0 is
-                // non-speech; 1..=6 are local speaker slots.
+            let frames = view.outer_iter().next().ok_or_else(|| {
+                AppError::stt_provider("Segmentation output missing batch dimension".to_string())
+            })?;
+
+            let mut masks = Vec::with_capacity(SEGMENTATION_FRAMES);
+            for frame in frames.axis_iter(ndarray::Axis(0)) {
                 let max_index = frame
                     .iter()
                     .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(Ordering::Equal))
+                    .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
                     .map(|(idx, _)| idx)
                     .unwrap_or(0);
-                (max_index != 0).then_some(max_index)
-            });
-            decode_window_turns(
-                slots,
-                chunk_start,
-                chunk_end,
-                samples_i16.len(),
-                &mut raw_turns,
-            );
+                masks.push(decode_powerset_class(max_index));
+            }
+
+            let is_last = win_idx + 1 == chunk_starts.len();
+            decoder.push_window(masks, is_last);
         }
 
-        // Convert raw turn candidates into clamped SpeechSegments.
-        let mut segments: Vec<SpeechSegment> = Vec::new();
-        for &(start, end) in &raw_turns {
-            push_segment_if_valid(&mut segments, start as f64, end, samples_i16, sr_f64);
-        }
-
-        // NOTE: no audio-contiguity gap-merging pass. The decode loop keeps a
-        // turn open across short non-speech dips (a dip neither confirms nor
-        // refutes a handoff), so segments are already speaker-homogeneous; a
-        // contiguity merge would re-fuse slot-cut turns at handoffs (their
-        // boundary gap is exactly 0) and reintroduce the D1 collapse.
+        let segments = decoder.finish();
 
         debug!(
-            raw_turns = raw_turns.len(),
+            windows = chunk_starts.len(),
             segments = segments.len(),
             "Segmentation turn candidates"
         );
@@ -462,8 +685,13 @@ impl SpeakerDiarizer {
         Ok(segments)
     }
 
-    /// Stage 2: Extract speaker embedding for each speech segment using the wespeaker model.
-    fn extract_embeddings(&self, segments: &[SpeechSegment]) -> AppResult<Vec<Vec<f32>>> {
+    /// Stage 2: Extract L2-normalized speaker embeddings for each speech segment
+    /// using ONLY its clean (non-overlap) audio frames via WeSpeaker CAM++.
+    fn extract_embeddings(
+        &self,
+        samples_i16: &[i16],
+        segments: &[SpeechSegment],
+    ) -> AppResult<Vec<Vec<f32>>> {
         let mut session = Session::builder(ort_environment()?)
             .map_err(|e| {
                 AppError::stt_provider(format!("Failed to create embedding session builder: {e}"))
@@ -486,17 +714,42 @@ impl SpeakerDiarizer {
             .map_err(|e| AppError::stt_provider(format!("Failed to load embedding model: {e}")))?;
 
         let mut embeddings = Vec::with_capacity(segments.len());
+        let mut samples_f32: Vec<f32> = Vec::new();
+        let mut expected_dim: Option<usize> = None;
 
         for seg in segments {
-            // Convert i16 → f32 for knf-rs fbank computation
-            let mut samples_f32 = vec![0.0f32; seg.samples.len()];
-            knf_rs::convert_integer_to_float_audio(&seg.samples, &mut samples_f32);
+            let clean_len = seg.clean_sample_count();
+            if clean_len == 0 {
+                return Err(AppError::stt_provider(
+                    "Segment passed to embedding extraction has no clean audio".to_string(),
+                ));
+            }
+            samples_f32.resize(clean_len, 0.0);
+            let mut cursor = 0usize;
+            for &(s, e) in &seg.clean_ranges {
+                let s = s.min(samples_i16.len());
+                let e = e.min(samples_i16.len());
+                if s < e {
+                    let len = e - s;
+                    knf_rs::convert_integer_to_float_audio(
+                        &samples_i16[s..e],
+                        &mut samples_f32[cursor..cursor + len],
+                    );
+                    cursor += len;
+                }
+            }
+            samples_f32.truncate(cursor);
 
             // Compute fbank features (80-dim Mel filterbank)
             // knf-rs returns ndarray 0.16 types; extract raw data to bridge to ort's ndarray 0.17
             let features = knf_rs::compute_fbank(&samples_f32)
                 .map_err(|e| AppError::stt_provider(format!("fbank computation failed: {e}")))?;
             let feat_shape = features.shape().to_vec(); // [frames, 80]
+            if feat_shape.len() != 2 || feat_shape[0] == 0 || feat_shape[1] == 0 {
+                return Err(AppError::stt_provider(format!(
+                    "Unexpected fbank feature shape: {feat_shape:?}"
+                )));
+            }
             let feat_data = features.into_raw_vec_and_offset().0;
 
             // Reshape to [1, frames, 80] for batch dimension
@@ -520,127 +773,315 @@ impl SpeakerDiarizer {
                 .try_extract_tensor::<f32>()
                 .map_err(|e| AppError::stt_provider(format!("Failed to extract embedding: {e}")))?;
 
-            embeddings.push(data.to_vec());
+            let normalized = l2_normalize(data)?;
+            match expected_dim {
+                None => expected_dim = Some(normalized.len()),
+                Some(dim) if dim != normalized.len() => {
+                    return Err(AppError::stt_provider(format!(
+                        "Inconsistent embedding dimension: expected {dim}, got {}",
+                        normalized.len()
+                    )));
+                }
+                _ => {}
+            }
+            embeddings.push(normalized);
         }
 
         Ok(embeddings)
     }
 }
 
-/// Decode dominant per-frame speaker slots for ONE 10 s pyannote window into
-/// raw turn candidates `(start_sample, end_sample_exclusive)`.
-///
-/// Pyannote `segmentation-3.0` permutes local speaker slots `1..=6`
-/// independently per window, so open-turn and pending-handoff state are
-/// strictly scoped to a single window and flushed at the window boundary.
-/// Same-speaker turns across windows are stitched by Stage 2/3 embeddings and
-/// clustering.
-fn decode_window_turns(
-    slots: impl IntoIterator<Item = Option<usize>>,
-    chunk_start: usize,
-    chunk_end: usize,
-    total_samples: usize,
-    raw_turns: &mut Vec<(usize, usize)>,
-) {
-    let mut offset = chunk_start + FRAME_START;
-    let mut cur_slot: Option<usize> = None;
-    let mut cur_start: usize = 0;
-    let mut cur_end: usize = 0;
-    let mut pending_slot: Option<usize> = None;
-    let mut pending_run: usize = 0;
+/// Per-track turn accumulator inside [`SlidingWindowDecoder`].
+#[derive(Default)]
+struct TrackState {
+    open: bool,
+    start_sample: usize,
+    end_sample: usize,
+    silence_run: usize,
+    clean_ranges: Vec<(usize, usize)>,
+    pending_run: usize,
+    pending_start: usize,
+    pending_clean: Vec<(usize, usize)>,
+    group_id: usize,
+}
 
-    for slot in slots {
-        match (cur_slot, slot) {
-            (None, None) => {}
-            (None, Some(s)) => {
-                // Speech onset (or slot after non-speech dip)
-                cur_slot = Some(s);
-                cur_start = offset;
-                cur_end = offset;
-                pending_slot = None;
-                pending_run = 0;
-            }
-            (Some(_), None) => {
-                // Non-speech dip inside an open turn. Do NOT clear a
-                // pending handoff: the frames around a speaker change
-                // often flicker through non-speech (breath, plosive),
-                // and clearing would swallow the handoff. The dip only
-                // pauses cur_end; the turn is closed when a confirmed
-                // new slot follows (see below) or at window flush.
-            }
-            (Some(_), Some(s)) if Some(s) == cur_slot => {
-                // Same slot: confirmed speech, clear any pending handoff.
-                pending_slot = None;
-                pending_run = 0;
-                cur_end = offset;
-            }
-            (Some(_), Some(s)) => {
-                // Different slot: candidate handoff. Non-speech frames
-                // in between do not break the run (they neither confirm
-                // nor refute the new speaker), matching the calibrated
-                // prototype.
-                if pending_slot == Some(s) {
-                    pending_run += 1;
-                } else {
-                    pending_slot = Some(s);
-                    pending_run = 1;
-                }
-                if pending_run >= SLOT_CHANGE_FRAMES {
-                    // Confirmed speaker change with NO intervening silence.
-                    // Cut the turn at the first frame of the new slot.
-                    let boundary = offset.saturating_sub((SLOT_CHANGE_FRAMES - 1) * FRAME_SIZE);
-                    raw_turns.push((cur_start, boundary.max(cur_start)));
-                    cur_slot = Some(s);
-                    cur_start = boundary.max(cur_start);
-                    cur_end = offset;
-                    pending_slot = None;
-                    pending_run = 0;
-                } else {
-                    cur_end = offset;
-                }
-            }
+impl TrackState {
+    fn new(group_id: usize) -> Self {
+        Self {
+            group_id,
+            ..Self::default()
         }
-
-        offset += FRAME_SIZE;
     }
 
-    // Flush the open turn at this window's boundary so local slot IDs never
-    // carry over into the next 10 s chunk.
-    if cur_slot.is_some() {
-        raw_turns.push((
-            cur_start,
-            (cur_end + FRAME_SIZE).min(chunk_end).min(total_samples),
-        ));
+    fn flush(&mut self, total_samples: usize, sample_rate: f64, out: &mut Vec<SpeechSegment>) {
+        if self.open {
+            let start_idx = self.start_sample.min(total_samples);
+            let end_idx = self.end_sample.min(total_samples);
+            if start_idx < end_idx {
+                let mut clean_ranges = Vec::with_capacity(self.clean_ranges.len());
+                for &(cs, ce) in &self.clean_ranges {
+                    let cs = cs.min(end_idx);
+                    let ce = ce.min(end_idx);
+                    if cs < ce {
+                        push_clean_range(&mut clean_ranges, cs, ce);
+                    }
+                }
+                out.push(SpeechSegment {
+                    start: start_idx as f64 / sample_rate,
+                    end: end_idx as f64 / sample_rate,
+                    clean_ranges,
+                    local_group_id: self.group_id,
+                });
+            }
+        }
+        self.open = false;
+        self.start_sample = 0;
+        self.end_sample = 0;
+        self.silence_run = 0;
+        self.clean_ranges.clear();
+        self.pending_run = 0;
+        self.pending_start = 0;
+        self.pending_clean.clear();
     }
 }
 
-/// Stage 3: Cluster speaker embeddings using cosine similarity.
+/// Find the optimal 1-to-1 bijection mapping previous window's 3 local speakers
+/// to the next window's 3 local speakers over their 293-frame shared overlap.
+/// Returns `(perm, scores)` where `perm[prev] = next` and `scores[prev]` is the
+/// number of shared active frames for that matched pair.
+fn match_overlap_tracks(
+    prev_overlap: &[[bool; NUM_LOCAL_SPEAKERS]],
+    next_overlap: &[[bool; NUM_LOCAL_SPEAKERS]],
+) -> ([usize; NUM_LOCAL_SPEAKERS], [usize; NUM_LOCAL_SPEAKERS]) {
+    let mut matrix = [[0usize; NUM_LOCAL_SPEAKERS]; NUM_LOCAL_SPEAKERS];
+    let len = prev_overlap.len().min(next_overlap.len());
+    for i in 0..len {
+        let p_mask = prev_overlap[i];
+        let n_mask = next_overlap[i];
+        for p in 0..NUM_LOCAL_SPEAKERS {
+            if !p_mask[p] {
+                continue;
+            }
+            for n in 0..NUM_LOCAL_SPEAKERS {
+                if n_mask[n] {
+                    matrix[p][n] += 1;
+                }
+            }
+        }
+    }
+
+    // All 3! = 6 permutations in lexicographic order (deterministic tie-break).
+    const PERMS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    let mut best_perm = PERMS[0];
+    let mut best_total = 0usize;
+    for perm in PERMS {
+        let total = matrix[0][perm[0]] + matrix[1][perm[1]] + matrix[2][perm[2]];
+        if total > best_total {
+            best_total = total;
+            best_perm = perm;
+        }
+    }
+
+    let scores = [
+        matrix[0][best_perm[0]],
+        matrix[1][best_perm[1]],
+        matrix[2][best_perm[2]],
+    ];
+    (best_perm, scores)
+}
+
+/// Streaming decoder over overlapping 10 s pyannote windows (`HOP_FRAMES = 296`).
 ///
-/// Greedy clustering with centroid updates: each embedding is compared against
-/// known speaker centroids (running mean of all assigned segments). If the best
-/// match exceeds `threshold`, the segment is assigned and the centroid is
-/// updated; otherwise a new speaker is created.
+/// Each window owns a strictly contiguous slice of global frames:
+/// - Window 0: `0..SEAM_IN_PREV` (or `0..SEGMENTATION_FRAMES` if single window)
+/// - Middle windows: `SEAM_IN_NEXT..SEAM_IN_PREV`
+/// - Final window (when >1 windows): `SEAM_IN_NEXT..SEGMENTATION_FRAMES`
+///
+/// At every seam (`w -> w + 1`), local speaker tracks are matched across the
+/// 293-frame shared overlap via [`match_overlap_tracks`]: tracks with at least
+/// [`MIN_SEAM_OVERLAP_FRAMES`] shared activity continue seamlessly across the
+/// seam (zero boundary gap, zero `<0.5 s` sliver drop); unlinked tracks flush
+/// cleanly so unrelated speakers in different windows never fuse.
+struct SlidingWindowDecoder {
+    total_samples: usize,
+    sample_rate: f64,
+    window_count: usize,
+    prev_frames: Option<Vec<[bool; NUM_LOCAL_SPEAKERS]>>,
+    tracks: [TrackState; NUM_LOCAL_SPEAKERS],
+    next_group_id: usize,
+    segments: Vec<SpeechSegment>,
+}
+
+impl SlidingWindowDecoder {
+    fn new(total_samples: usize, sample_rate: f64) -> Self {
+        Self {
+            total_samples,
+            sample_rate,
+            window_count: 0,
+            prev_frames: None,
+            tracks: [TrackState::new(0), TrackState::new(1), TrackState::new(2)],
+            next_group_id: NUM_LOCAL_SPEAKERS,
+            segments: Vec::new(),
+        }
+    }
+
+    fn push_window(&mut self, frames: Vec<[bool; NUM_LOCAL_SPEAKERS]>, is_last: bool) {
+        let win_idx = self.window_count;
+        self.window_count += 1;
+
+        let local_start = if win_idx == 0 {
+            0
+        } else {
+            // Align prev_frames[HOP_FRAMES..] with frames[..OVERLAP_FRAMES]
+            // and remap/flush tracks across the seam before consuming frames
+            // starting at SEAM_IN_NEXT.
+            if let Some(prev) = self.prev_frames.as_ref() {
+                let prev_overlap = &prev[HOP_FRAMES.min(prev.len())..];
+                let next_overlap = &frames[..OVERLAP_FRAMES.min(frames.len())];
+                let (perm, scores) = match_overlap_tracks(prev_overlap, next_overlap);
+
+                let mut new_tracks = [
+                    TrackState::new(self.next_group_id),
+                    TrackState::new(self.next_group_id + 1),
+                    TrackState::new(self.next_group_id + 2),
+                ];
+                self.next_group_id += NUM_LOCAL_SPEAKERS;
+
+                for p in 0..NUM_LOCAL_SPEAKERS {
+                    let n = perm[p];
+                    if scores[p] >= MIN_SEAM_OVERLAP_FRAMES {
+                        // Same local speaker continues across the seam.
+                        let carried = std::mem::take(&mut self.tracks[p]);
+                        new_tracks[n] = carried;
+                    } else {
+                        // No overlap match: flush any open turn so local slots
+                        // never leak across unrelated windows.
+                        self.tracks[p].flush(
+                            self.total_samples,
+                            self.sample_rate,
+                            &mut self.segments,
+                        );
+                    }
+                }
+                self.tracks = new_tracks;
+            }
+            SEAM_IN_NEXT
+        };
+
+        let local_end = if is_last {
+            frames.len()
+        } else {
+            SEAM_IN_PREV.min(frames.len())
+        };
+
+        let base_global_frame = win_idx * HOP_FRAMES;
+        for (local_i, &mask) in frames.iter().enumerate().take(local_end).skip(local_start) {
+            let global_frame = base_global_frame + local_i;
+            let f_start = FRAME_START + global_frame * FRAME_SIZE;
+            let f_end = f_start + FRAME_SIZE;
+            self.step_frame(mask, f_start, f_end);
+        }
+
+        self.prev_frames = Some(frames);
+    }
+
+    fn step_frame(&mut self, mask: [bool; NUM_LOCAL_SPEAKERS], f_start: usize, f_end: usize) {
+        let active_count = mask.iter().filter(|&&a| a).count();
+        for (k, &active) in mask.iter().enumerate() {
+            let is_clean = active && active_count == 1;
+            let track = &mut self.tracks[k];
+            if active {
+                if track.open {
+                    track.silence_run = 0;
+                    track.end_sample = f_end;
+                    if is_clean {
+                        push_clean_range(&mut track.clean_ranges, f_start, f_end);
+                    }
+                } else {
+                    if track.pending_run == 0 {
+                        track.pending_start = f_start;
+                        track.pending_clean.clear();
+                    }
+                    track.pending_run += 1;
+                    if is_clean {
+                        push_clean_range(&mut track.pending_clean, f_start, f_end);
+                    }
+                    if track.pending_run >= SLOT_CHANGE_FRAMES {
+                        track.open = true;
+                        track.start_sample = track.pending_start;
+                        track.end_sample = f_end;
+                        track.silence_run = 0;
+                        track.clean_ranges = std::mem::take(&mut track.pending_clean);
+                        track.pending_run = 0;
+                    }
+                }
+            } else {
+                // Any inactive frame resets pending onset so isolated 1–2 frame
+                // flickers separated by silence never accumulate into a fake turn.
+                track.pending_run = 0;
+                track.pending_clean.clear();
+                if track.open {
+                    track.silence_run += 1;
+                    if track.silence_run >= SILENCE_CLOSE_FRAMES {
+                        track.flush(self.total_samples, self.sample_rate, &mut self.segments);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<SpeechSegment> {
+        for track in &mut self.tracks {
+            track.flush(self.total_samples, self.sample_rate, &mut self.segments);
+        }
+        self.segments
+    }
+}
+
+/// Speaker cluster state tracked during Stage 3 clustering.
+#[derive(Debug, Clone)]
+struct Cluster {
+    centroid: Array1<f32>,
+    weight: usize,
+    duration_s: f64,
+}
+
+/// Stage 3: Cluster speaker embeddings using cosine similarity (with per-segment
+/// speech durations used to rank dominant speakers under `max_speakers`).
+///
+/// Greedy clustering with centroid updates: each L2-normalized embedding is
+/// compared against known speaker centroids (running mean of all assigned
+/// segments). If the best match exceeds `threshold`, the segment is assigned
+/// and the centroid is updated; otherwise a new speaker is created.
 ///
 /// After greedy clustering, similar centroids (cosine similarity >
-/// [`CENTROID_MERGE_THRESHOLD`]) are merged, then — if `max_speakers` is set —
-/// the most-similar centroids are iteratively merged until the count is at or
-/// below the limit. Merges combine centroids by member weight:
-/// `merged = (a * weight_a + b * weight_b) / (weight_a + weight_b)`, so the
-/// surviving centroid reflects all its members, and the merged cluster's
-/// weight is carried forward for subsequent merges (fixes the D3
-/// weighted-centroid defect).
-fn cluster_speakers(
+/// [`CENTROID_MERGE_THRESHOLD`]) are merged by member weight, then — if
+/// `max_speakers` is set — the `target` dominant clusters (ranked by total
+/// speech duration) are protected while every remaining cluster is absorbed
+/// into its **most-similar** protected cluster.
+fn cluster_speakers_with_durations(
     embeddings: &[Vec<f32>],
+    durations_s: &[f64],
     threshold: f32,
     max_speakers: Option<u32>,
 ) -> Vec<usize> {
-    let mut clusters: HashMap<usize, (Array1<f32>, usize)> = HashMap::new(); // id -> (centroid, weight)
+    let mut clusters: HashMap<usize, Cluster> = HashMap::new();
     let mut next_id: usize = 0;
     let mut assignments = Vec::with_capacity(embeddings.len());
 
     // Greedy clustering with centroid updates
     for (idx, emb) in embeddings.iter().enumerate() {
-        let emb_arr = Array1::from_vec(emb.clone());
+        let seg_dur = durations_s.get(idx).copied().unwrap_or(1.0).max(0.0);
+        let norm_emb = l2_normalize(emb).unwrap_or_else(|_| vec![0.0; emb.len()]);
+        let emb_arr = Array1::from_vec(norm_emb);
 
         let mut best_id = None;
         let mut best_sim = threshold;
@@ -652,8 +1093,7 @@ fn cluster_speakers(
         let mut candidate_ids: Vec<usize> = clusters.keys().copied().collect();
         candidate_ids.sort_unstable();
         for id in candidate_ids {
-            let (centroid, _) = &clusters[&id];
-            let sim = cosine_similarity(&emb_arr, centroid);
+            let sim = cosine_similarity(&emb_arr, &clusters[&id].centroid);
             debug!(
                 segment = idx,
                 speaker = id,
@@ -670,13 +1110,13 @@ fn cluster_speakers(
         let assigned = match best_id {
             Some(id) => {
                 // Update centroid: running mean of all assigned embeddings
-                let (centroid, count) = clusters.get_mut(&id).unwrap();
-                // new_centroid = (old_centroid * count + new_emb) / (count + 1)
-                let n = *count as f32;
-                for (c, &e) in centroid.iter_mut().zip(emb_arr.iter()) {
+                let cluster = clusters.get_mut(&id).unwrap();
+                let n = cluster.weight as f32;
+                for (c, &e) in cluster.centroid.iter_mut().zip(emb_arr.iter()) {
                     *c = (*c * n + e) / (n + 1.0);
                 }
-                *count += 1;
+                cluster.weight += 1;
+                cluster.duration_s += seg_dur;
                 debug!(
                     segment = idx,
                     speaker = id,
@@ -687,7 +1127,14 @@ fn cluster_speakers(
             }
             None => {
                 let id = next_id;
-                clusters.insert(id, (emb_arr, 1));
+                clusters.insert(
+                    id,
+                    Cluster {
+                        centroid: emb_arr,
+                        weight: 1,
+                        duration_s: seg_dur,
+                    },
+                );
                 next_id += 1;
                 debug!(segment = idx, speaker = id, "Created new speaker");
                 id
@@ -706,8 +1153,9 @@ fn cluster_speakers(
     // Post-clustering merge: merge centroids with cosine similarity above threshold
     merge_similar_centroids(&mut clusters, &mut assignments, CENTROID_MERGE_THRESHOLD);
 
-    // If max_speakers is set, merge clusters (least-similar first, heavy
-    // clusters protected) until we're at or below the limit.
+    // If max_speakers is set, protect the `max` dominant clusters (by total
+    // speech duration) and absorb every other cluster into its most-similar
+    // protected cluster.
     // Guard: a zero cap would collapse everything into one cluster — treat 0 as
     // no-limit (the save-time validator rejects it, but this is defense-in-depth
     // for configs arriving via sync or migration).
@@ -746,8 +1194,18 @@ fn cluster_speakers(
     assignments
 }
 
+#[cfg(test)]
+fn cluster_speakers(
+    embeddings: &[Vec<f32>],
+    threshold: f32,
+    max_speakers: Option<u32>,
+) -> Vec<usize> {
+    let durations = vec![1.0; embeddings.len()];
+    cluster_speakers_with_durations(embeddings, &durations, threshold, max_speakers)
+}
+
 /// Deterministic enumeration of cluster pairs, ordered (min_id, max_id).
-fn sorted_cluster_pairs(clusters: &HashMap<usize, (Array1<f32>, usize)>) -> Vec<(usize, usize)> {
+fn sorted_cluster_pairs(clusters: &HashMap<usize, Cluster>) -> Vec<(usize, usize)> {
     if clusters.len() < 2 {
         return Vec::new();
     }
@@ -765,24 +1223,29 @@ fn sorted_cluster_pairs(clusters: &HashMap<usize, (Array1<f32>, usize)>) -> Vec<
 /// Merge cluster `from` into cluster `to`, combining centroids by member weight.
 ///
 /// The merged centroid is `(to.centroid * to.weight + from.centroid * from.weight)
-/// / (to.weight + from.weight)` and the merged weight is `to.weight + from.weight`,
-/// so subsequent merges see the true combined centroid (fixes the D3 defect
-/// where the absorbed cluster was deleted without updating the survivor).
+/// / (to.weight + from.weight)`, the merged weight is `to.weight + from.weight`,
+/// and the merged duration is `to.duration_s + from.duration_s`.
 fn merge_weighted(
-    clusters: &mut HashMap<usize, (Array1<f32>, usize)>,
+    clusters: &mut HashMap<usize, Cluster>,
     assignments: &mut [usize],
     to: usize,
     from: usize,
 ) {
     let from_cluster = clusters.remove(&from).expect("absorbed cluster exists");
-    let (to_centroid, to_weight) = clusters.get_mut(&to).expect("surviving cluster exists");
-    let (from_centroid, from_weight) = from_cluster;
+    let to_cluster = clusters.get_mut(&to).expect("surviving cluster exists");
 
-    let total = (*to_weight + from_weight) as f32;
-    for (c, &f) in to_centroid.iter_mut().zip(from_centroid.iter()) {
-        *c = (*c * *to_weight as f32 + f * from_weight as f32) / total;
+    let total = (to_cluster.weight + from_cluster.weight) as f32;
+    let to_w = to_cluster.weight as f32;
+    let from_w = from_cluster.weight as f32;
+    for (c, &f) in to_cluster
+        .centroid
+        .iter_mut()
+        .zip(from_cluster.centroid.iter())
+    {
+        *c = (*c * to_w + f * from_w) / total;
     }
-    *to_weight += from_weight;
+    to_cluster.weight += from_cluster.weight;
+    to_cluster.duration_s += from_cluster.duration_s;
 
     for a in assignments.iter_mut() {
         if *a == from {
@@ -793,7 +1256,7 @@ fn merge_weighted(
     debug!(
         surviving = to,
         absorbed = from,
-        weight = *to_weight,
+        weight = to_cluster.weight,
         "Weighted cluster merge"
     );
 }
@@ -801,7 +1264,7 @@ fn merge_weighted(
 /// Merge centroids with cosine similarity above `merge_threshold`.
 /// Reassigns affected segments to the surviving centroid.
 fn merge_similar_centroids(
-    clusters: &mut HashMap<usize, (Array1<f32>, usize)>,
+    clusters: &mut HashMap<usize, Cluster>,
     assignments: &mut [usize],
     merge_threshold: f32,
 ) {
@@ -809,7 +1272,7 @@ fn merge_similar_centroids(
         let mut best_merge: Option<(usize, usize, f32)> = None; // (id_to, id_from, similarity)
 
         for (id_a, id_b) in sorted_cluster_pairs(clusters) {
-            let sim = cosine_similarity(&clusters[&id_a].0, &clusters[&id_b].0);
+            let sim = cosine_similarity(&clusters[&id_a].centroid, &clusters[&id_b].centroid);
             if sim > merge_threshold {
                 // Deterministic tie-break: pairs are enumerated in sorted
                 // (min_id, max_id) order and only strictly greater similarity
@@ -835,74 +1298,102 @@ fn merge_similar_centroids(
     }
 }
 
-/// Iteratively merge centroid pairs until count <= target.
+/// Cap cluster count to at most `target` by protecting the `target` dominant
+/// clusters (ranked by total speech duration descending, then member count
+/// descending, then cluster ID ascending) and absorbing every remaining
+/// unprotected cluster into its **most-similar** protected cluster.
 ///
-/// Merge order: least-similar pair first, with the `target` heaviest
-/// clusters (by member count, tie-break lowest id) protected from merging
-/// each other. Rationale (real-audio probe, 2026-09-12): the previous
-/// most-similar-first rule chain-merges — the growing conglomerate's
-/// centroid stays closest to each remaining junk singleton, so it absorbs
-/// dozens of weight-1 clusters in a row and finally glues the two dominant
-/// greedy clusters together, collapsing a two-speaker consult to a
-/// 99.6%/0.4% split. Least-similar-first cannot chain (a merged pair is
-/// more similar to everything than either half was), and protecting the
-/// heaviest clusters keeps the two dominant voices — which the greedy pass
-/// found reliably — on opposite sides of the final split.
+/// Protected clusters are never merged into each other (preventing the
+/// conglomerate chain-collapse), and absorbing unprotected clusters into their
+/// *most-similar* protected cluster (in descending order of best match
+/// confidence) ensures outlier turns of Speaker A fold into Speaker A rather
+/// than Speaker B.
 fn merge_to_limit(
-    clusters: &mut HashMap<usize, (Array1<f32>, usize)>,
+    clusters: &mut HashMap<usize, Cluster>,
     assignments: &mut [usize],
     target: usize,
 ) {
-    while clusters.len() > target {
-        // Heaviest `target` clusters by (member count desc, id asc) —
-        // deterministic under HashMap iteration order.
-        let mut by_weight: Vec<(usize, usize)> =
-            clusters.iter().map(|(&id, &(_, w))| (w, id)).collect();
-        by_weight.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
-        let protected: Vec<usize> = by_weight.iter().take(target).map(|&(_, id)| id).collect();
+    if target == 0 || clusters.len() <= target {
+        return;
+    }
 
-        let mut worst_merge: Option<(usize, usize, f32)> = None;
-        for (id_a, id_b) in sorted_cluster_pairs(clusters) {
-            if protected.contains(&id_a) && protected.contains(&id_b) {
-                continue; // never fold the dominant voices into each other
-            }
-            let sim = cosine_similarity(&clusters[&id_a].0, &clusters[&id_b].0);
-            if worst_merge.is_none() || sim < worst_merge.unwrap().2 {
-                worst_merge = Some((id_a, id_b, sim));
+    // Rank clusters deterministically: total speech duration desc, weight desc, id asc.
+    let mut ranked: Vec<(usize, f64, usize)> = clusters
+        .iter()
+        .map(|(&id, c)| (id, c.duration_s, c.weight))
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    // Protected dominant voices (sorted ascending so similarity ties pick lowest ID).
+    let mut protected: Vec<usize> = ranked.iter().take(target).map(|&(id, _, _)| id).collect();
+    protected.sort_unstable();
+
+    // Unprotected clusters sorted by highest initial match to any protected cluster
+    // (tie-break lowest ID) so high-confidence fragments reinforce centroids first.
+    let mut unprotected: Vec<(usize, f32)> = ranked
+        .iter()
+        .skip(target)
+        .map(|&(u_id, _, _)| {
+            let best_sim = protected
+                .iter()
+                .map(|&p_id| {
+                    cosine_similarity(&clusters[&u_id].centroid, &clusters[&p_id].centroid)
+                })
+                .fold(f32::NEG_INFINITY, f32::max);
+            (u_id, best_sim)
+        })
+        .collect();
+    unprotected.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (u_id, _) in unprotected {
+        let mut best_target: Option<(usize, f32)> = None;
+        for &p_id in &protected {
+            let sim = cosine_similarity(&clusters[&u_id].centroid, &clusters[&p_id].centroid);
+            if best_target.is_none_or(|(_, best_sim)| sim > best_sim) {
+                best_target = Some((p_id, sim));
             }
         }
-
-        match worst_merge {
-            Some((id_to, id_from, sim)) => {
-                debug!(
-                    surviving = id_to,
-                    absorbed = id_from,
-                    similarity = format!("{:.4}", sim),
-                    clusters = clusters.len(),
-                    "Capping speaker count (least-similar-first merge)"
-                );
-                merge_weighted(clusters, assignments, id_to, id_from);
-            }
-            None => break, // only protected clusters remain — at most `target`
+        if let Some((p_id, sim)) = best_target {
+            debug!(
+                surviving = p_id,
+                absorbed = u_id,
+                similarity = format!("{:.4}", sim),
+                clusters = clusters.len(),
+                "Capping speaker count (most-similar protected absorption)"
+            );
+            merge_weighted(clusters, assignments, p_id, u_id);
         }
     }
 }
 
 fn cosine_similarity(a: &Array1<f32>, b: &Array1<f32>) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
     let dot = a.dot(b);
     let norm_a = a.dot(a).sqrt();
     let norm_b = b.dot(b).sqrt();
-    if norm_a == 0.0 || norm_b == 0.0 {
+    if !dot.is_finite()
+        || !norm_a.is_finite()
+        || !norm_b.is_finite()
+        || norm_a == 0.0
+        || norm_b == 0.0
+    {
         return 0.0;
     }
-    dot / (norm_a * norm_b)
+    (dot / (norm_a * norm_b)).clamp(-1.0, 1.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cmp::Ordering;
     use std::path::PathBuf;
-    // Aliased: the module already uses std::cmp::Ordering via `super::*`.
+    // Aliased to avoid colliding with `std::cmp::Ordering`.
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     /// The re-arm hook round-trips: set → fired on demand, unset → no-op.
@@ -1510,26 +2001,38 @@ mod tests {
         assert_ne!(ids[0], ids[2], "Dissimilar embedding should be separate");
     }
 
+    fn make_cluster(v: Vec<f32>, weight: usize, duration_s: f64) -> Cluster {
+        Cluster {
+            centroid: Array1::from_vec(v),
+            weight,
+            duration_s,
+        }
+    }
+
     /// D3 regression: `merge_weighted` must combine centroids by member weight,
     /// not delete the absorbed cluster without updating the survivor.
     #[test]
     fn merge_weighted_combines_centroids_by_weight() {
-        let mut clusters: HashMap<usize, (Array1<f32>, usize)> = HashMap::new();
-        clusters.insert(0, (Array1::from_vec(vec![0.9, 0.3]), 2)); // 2 members
-        clusters.insert(1, (Array1::from_vec(vec![0.0, 1.0]), 1)); // 1 member
+        let mut clusters: HashMap<usize, Cluster> = HashMap::new();
+        clusters.insert(0, make_cluster(vec![0.9, 0.3], 2, 10.0)); // 2 members
+        clusters.insert(1, make_cluster(vec![0.0, 1.0], 1, 5.0)); // 1 member
         let mut assignments = vec![0, 0, 1];
 
         merge_weighted(&mut clusters, &mut assignments, 0, 1);
 
         assert_eq!(clusters.len(), 1, "absorbed cluster must be removed");
-        let (centroid, weight) = &clusters[&0];
-        assert_eq!(*weight, 3, "weights must carry through the merge");
-        // Weighted mean: (2*[0.9,0.3] + 1*[0,1]) / 3 = [0.6, 0.5333]
-        assert!((centroid[0] - 0.6).abs() < 1e-6, "got {}", centroid[0]);
+        let c = &clusters[&0];
+        assert_eq!(c.weight, 3, "weights must carry through the merge");
         assert!(
-            (centroid[1] - 0.5333334).abs() < 1e-5,
+            (c.duration_s - 15.0).abs() < 1e-9,
+            "durations must carry through the merge"
+        );
+        // Weighted mean: (2*[0.9,0.3] + 1*[0,1]) / 3 = [0.6, 0.5333]
+        assert!((c.centroid[0] - 0.6).abs() < 1e-6, "got {}", c.centroid[0]);
+        assert!(
+            (c.centroid[1] - 0.5333334).abs() < 1e-5,
             "got {}",
-            centroid[1]
+            c.centroid[1]
         );
         assert!(
             assignments.iter().all(|&a| a == 0),
@@ -1537,61 +2040,63 @@ mod tests {
         );
     }
 
-    /// D3 regression: chained merges must use the weighted centroid from the
-    /// previous merge, and pair selection must be deterministic under the
-    /// least-similar-first + heavy-protection rule.
+    /// D3 + #8-1 regression: chained merges must use weighted centroids and
+    /// absorb each unprotected cluster into its MOST-similar protected cluster
+    /// (never the least-similar / opposite speaker).
     #[test]
     fn merge_to_limit_uses_weighted_centroids_in_chain() {
-        let mut clusters: HashMap<usize, (Array1<f32>, usize)> = HashMap::new();
-        clusters.insert(0, (Array1::from_vec(vec![1.0, 0.0]), 1));
-        clusters.insert(1, (Array1::from_vec(vec![0.98, 0.05]), 1));
-        clusters.insert(2, (Array1::from_vec(vec![0.0, 1.0]), 1));
-        clusters.insert(3, (Array1::from_vec(vec![0.05, 0.98]), 1));
-        let mut assignments = vec![0, 1, 2, 3];
+        let mut clusters: HashMap<usize, Cluster> = HashMap::new();
+        // Protected dominant voices (ranked by duration): 0 (Doctor) and 1 (Patient).
+        clusters.insert(0, make_cluster(vec![1.0, 0.0], 2, 20.0));
+        clusters.insert(1, make_cluster(vec![0.0, 1.0], 2, 18.0));
+        // Unprotected outlier turns: 2 matches Doctor, 3 matches Patient.
+        clusters.insert(2, make_cluster(vec![0.98, 0.05], 1, 2.0));
+        clusters.insert(3, make_cluster(vec![0.05, 0.98], 1, 2.0));
+        let mut assignments = vec![0, 0, 1, 1, 2, 3];
 
         merge_to_limit(&mut clusters, &mut assignments, 2);
 
         assert_eq!(clusters.len(), 2);
-        // All weights are 1, so the protected pair is the two lowest ids,
-        // (0,1) — it must NOT merge even though its similarity (~0.9987) is
-        // the highest. Least-similar allowed pair first: (0,2) sim 0.0,
-        // then (1,3) sim ~0.1017. Weighted centroids:
-        let (c0, w0) = &clusters[&0];
-        assert_eq!(*w0, 2, "cluster 0 absorbs 2");
+        let c0 = &clusters[&0];
+        assert_eq!(c0.weight, 3, "Doctor (0) absorbs Doctor-like cluster 2");
         assert!(
-            (c0[0] - 0.5).abs() < 1e-6 && (c0[1] - 0.5).abs() < 1e-6,
-            "weighted mean of [1,0] and [0,1], got {:?}",
-            c0
+            (c0.duration_s - 22.0).abs() < 1e-9,
+            "duration carried through"
         );
-        let (c1, w1) = &clusters[&1];
-        assert_eq!(*w1, 2, "cluster 1 absorbs 3");
-        assert!(
-            (c1[0] - 0.515).abs() < 1e-6 && (c1[1] - 0.515).abs() < 1e-6,
-            "weighted mean of [0.98,0.05] and [0.05,0.98], got {:?}",
-            c1
+        // Weighted mean: (2*[1.0, 0.0] + 1*[0.98, 0.05]) / 3
+        assert!((c0.centroid[0] - 2.98 / 3.0).abs() < 1e-6);
+        assert!((c0.centroid[1] - 0.05 / 3.0).abs() < 1e-6);
+
+        let c1 = &clusters[&1];
+        assert_eq!(c1.weight, 3, "Patient (1) absorbs Patient-like cluster 3");
+        assert!((c1.centroid[0] - 0.05 / 3.0).abs() < 1e-6);
+        assert!((c1.centroid[1] - 2.98 / 3.0).abs() < 1e-6);
+
+        assert_eq!(
+            assignments,
+            vec![0, 0, 1, 1, 0, 1],
+            "each outlier must merge into its most-similar protected voice"
         );
-        assert_eq!(assignments, vec![0, 1, 0, 1], "assignments remapped");
     }
 
-    /// Real-audio collapse regression (2026-09-12): when greedy clustering
-    /// over-fragments, the two heaviest clusters are the real voices and
-    /// must survive on opposite sides of the cap — the old most-similar-
-    /// first rule chain-merged everything into one conglomerate, producing
-    /// a 99.6%/0.4% speaker split.
+    /// Real-audio collapse + #8-1 regression: dominant voices must survive on
+    /// opposite sides of the cap AND every outlier turn must fold into the
+    /// matching voice (Doctor-quiet `[0.9, 0.1]` → Doctor `[1, 0]`,
+    /// Patient-quiet `[0.1, 0.9]` → Patient `[0, 1]`), never the opposite voice.
     #[test]
     fn merge_to_limit_keeps_heaviest_clusters_apart() {
-        // Two heavy "voice" clusters (orthogonal) + junk singletons whose
-        // centroids sit between them — the chain-merge trap.
-        let mut clusters: HashMap<usize, (Array1<f32>, usize)> = HashMap::new();
-        clusters.insert(0, (Array1::from_vec(vec![1.0, 0.0]), 10));
-        clusters.insert(1, (Array1::from_vec(vec![0.0, 1.0]), 9));
-        clusters.insert(2, (Array1::from_vec(vec![0.8, 0.6]), 1));
-        clusters.insert(3, (Array1::from_vec(vec![0.9, 0.1]), 1));
-        clusters.insert(4, (Array1::from_vec(vec![0.1, 0.9]), 1));
+        let mut clusters: HashMap<usize, Cluster> = HashMap::new();
+        clusters.insert(0, make_cluster(vec![1.0, 0.0], 10, 40.0)); // Doctor
+        clusters.insert(1, make_cluster(vec![0.0, 1.0], 9, 36.0)); // Patient
+        clusters.insert(2, make_cluster(vec![0.8, 0.6], 1, 2.0)); // Closer to Doctor (0.8 > 0.6)
+        clusters.insert(3, make_cluster(vec![0.9, 0.1], 1, 2.0)); // Doctor quiet turn
+        clusters.insert(4, make_cluster(vec![0.1, 0.9], 1, 2.0)); // Patient quiet turn
         let mut assignments = vec![
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 10 members of heavy cluster 0
-            1, 1, 1, 1, 1, 1, 1, 1, 1, // 9 members of heavy cluster 1
-            2, 3, 4,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0..10: Doctor
+            1, 1, 1, 1, 1, 1, 1, 1, 1, // 10..19: Patient
+            2, // 19: mixed-closer-to-Doctor
+            3, // 20: Doctor quiet turn
+            4, // 21: Patient quiet turn
         ];
 
         merge_to_limit(&mut clusters, &mut assignments, 2);
@@ -1599,15 +2104,54 @@ mod tests {
         assert_eq!(clusters.len(), 2, "cap enforced");
         assert!(
             clusters.contains_key(&0) && clusters.contains_key(&1),
-            "both heavy (voice) clusters must survive, got {:?}",
+            "both dominant voice clusters must survive, got {:?}",
             clusters.keys().collect::<Vec<_>>()
         );
-        // Members of the two heavy clusters must end up on DIFFERENT
-        // speakers — that is the anti-collapse property.
+        // Anti-collapse: the two dominant voices stay separated.
         assert_ne!(assignments[0], assignments[10], "voices must not merge");
-        // Junk members fold into the survivors, never form their own speaker.
+        // Correct attribution (previously inverted by least-similar-first!).
+        assert_eq!(
+            assignments[20], assignments[0],
+            "Doctor-quiet [0.9, 0.1] must merge into Doctor [1, 0], NOT Patient"
+        );
+        assert_eq!(
+            assignments[21], assignments[10],
+            "Patient-quiet [0.1, 0.9] must merge into Patient [0, 1], NOT Doctor"
+        );
+        assert_eq!(
+            assignments[19], assignments[0],
+            "[0.8, 0.6] is more similar to Doctor [1, 0] than Patient [0, 1]"
+        );
         let unique: std::collections::HashSet<usize> = assignments.iter().copied().collect();
         assert_eq!(unique.len(), 2);
+    }
+
+    /// #8-1 regression: protected clusters are ranked by total speech duration
+    /// rather than raw segment count so a speaker giving 2 long monologues
+    /// isn't displaced by 4 short 0.5 s noise/backchannel slivers.
+    #[test]
+    fn merge_to_limit_ranks_protected_clusters_by_duration_not_segment_count() {
+        let mut clusters: HashMap<usize, Cluster> = HashMap::new();
+        // Patient: 2 long monologues = 20 s
+        clusters.insert(0, make_cluster(vec![1.0, 0.0], 2, 20.0));
+        // Doctor: 3 turns = 12 s
+        clusters.insert(1, make_cluster(vec![0.0, 1.0], 3, 12.0));
+        // Short noise/backchannel cluster: 4 tiny turns = 2 s total (higher count, tiny duration)
+        clusters.insert(2, make_cluster(vec![0.85, 0.52], 4, 2.0));
+        let mut assignments = vec![0, 0, 1, 1, 1, 2, 2, 2, 2];
+
+        merge_to_limit(&mut clusters, &mut assignments, 2);
+
+        assert_eq!(clusters.len(), 2);
+        assert!(
+            clusters.contains_key(&0) && clusters.contains_key(&1),
+            "Patient (20s) and Doctor (12s) must survive over 4-turn 2s cluster"
+        );
+        assert_ne!(assignments[0], assignments[2]);
+        assert_eq!(
+            assignments[5], assignments[0],
+            "short cluster [0.85, 0.52] absorbs into its closest dominant voice (0)"
+        );
     }
 
     /// D3 regression: deterministic output — same embeddings, same assignments.
@@ -1641,6 +2185,55 @@ mod tests {
     }
 
     #[test]
+    fn diarize_rejects_zero_and_non_16khz_sample_rate_without_panic() {
+        let diarizer = SpeakerDiarizer::new(
+            PathBuf::from("/nonexistent/seg.onnx"),
+            PathBuf::from("/nonexistent/emb.onnx"),
+        );
+        for bad_rate in [0u32, 8000, 44_100, 48_000] {
+            let err = diarizer
+                .diarize(&[0i16; 16000], bad_rate, None)
+                .expect_err("non-16kHz sample rate must return Err");
+            assert!(
+                err.to_string().contains("16000"),
+                "expected 16000 Hz validation error, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn ort_environment_disables_telemetry() {
+        let src = include_str!("diarization.rs");
+        let body = src
+            .split("fn ort_environment()")
+            .nth(1)
+            .and_then(|rest| rest.split("static EXIT_REARM_HOOK").next())
+            .expect("ort_environment body must exist");
+        assert!(
+            body.contains(".with_telemetry(false)"),
+            "ort_environment() must disable ONNX Runtime telemetry"
+        );
+    }
+
+    #[test]
+    fn l2_normalize_and_cosine_similarity_guard_edge_cases() {
+        let norm = l2_normalize(&[3.0, 4.0]).unwrap();
+        assert!((norm[0] - 0.6).abs() < 1e-6);
+        assert!((norm[1] - 0.8).abs() < 1e-6);
+        assert_eq!(l2_normalize(&[0.0, 0.0]).unwrap(), vec![0.0, 0.0]);
+        assert!(l2_normalize(&[]).is_err());
+        assert!(l2_normalize(&[1.0, f32::NAN]).is_err());
+        assert!(l2_normalize(&[f32::INFINITY, 0.0]).is_err());
+
+        // Mismatched dimensions and NaN vectors return 0.0 without panicking.
+        let a = Array1::from_vec(vec![1.0, 0.0]);
+        let b = Array1::from_vec(vec![1.0, 0.0, 0.0]);
+        assert_eq!(cosine_similarity(&a, &b), 0.0);
+        let nan_vec = Array1::from_vec(vec![f32::NAN, 1.0]);
+        assert_eq!(cosine_similarity(&a, &nan_vec), 0.0);
+    }
+
+    #[test]
     fn push_segment_if_valid_normal_case() {
         let mut segments = Vec::new();
         let samples = vec![0i16; 16000];
@@ -1648,7 +2241,7 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].start, 0.0);
         assert_eq!(segments[0].end, 0.5);
-        assert_eq!(segments[0].samples.len(), 8000);
+        assert_eq!(segments[0].clean_sample_count(), 8000);
     }
 
     #[test]
@@ -1673,7 +2266,7 @@ mod tests {
         let samples = vec![0i16; 16000];
         push_segment_if_valid(&mut segments, 8000.0, 20000, &samples, 16000.0);
         assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].samples.len(), 8000);
+        assert_eq!(segments[0].clean_sample_count(), 8000);
     }
 
     #[test]
@@ -1729,11 +2322,11 @@ mod tests {
 
     #[test]
     fn sorted_cluster_pairs_and_cluster_speakers_handle_empty_and_singleton() {
-        let empty: HashMap<usize, (Array1<f32>, usize)> = HashMap::new();
+        let empty: HashMap<usize, Cluster> = HashMap::new();
         assert!(sorted_cluster_pairs(&empty).is_empty());
 
         let mut single = HashMap::new();
-        single.insert(0, (Array1::from_vec(vec![1.0, 0.0]), 1));
+        single.insert(0, make_cluster(vec![1.0, 0.0], 1, 1.0));
         assert!(sorted_cluster_pairs(&single).is_empty());
 
         // Empty embeddings (e.g. when every speech segment is shorter than
@@ -1743,70 +2336,302 @@ mod tests {
     }
 
     #[test]
-    fn decode_window_turns_flushes_at_window_boundary_and_does_not_carry_local_slots() {
-        let window_size = 160_000usize; // 10 s at 16 kHz
-        let total_samples = 320_000usize; // 20 s
-        let mut raw_turns = Vec::new();
+    fn decode_powerset_class_maps_all_seven_classes() {
+        assert_eq!(decode_powerset_class(0), [false, false, false]);
+        assert_eq!(decode_powerset_class(1), [true, false, false]);
+        assert_eq!(decode_powerset_class(2), [false, true, false]);
+        assert_eq!(decode_powerset_class(3), [false, false, true]);
+        assert_eq!(decode_powerset_class(4), [true, true, false]);
+        assert_eq!(decode_powerset_class(5), [true, false, true]);
+        assert_eq!(decode_powerset_class(6), [false, true, true]);
+        assert_eq!(decode_powerset_class(99), [false, false, false]);
+    }
 
-        // Window 0: Speaker A speaks on local slot 1 for frames 0..50, then silence.
-        let mut win0 = vec![None; SEGMENTATION_FRAMES];
-        for slot in &mut win0[0..50] {
-            *slot = Some(1);
+    /// #8-2 regression: overlapping speech (powerset class 4 = S0 + S1) keeps
+    /// both speakers' turns active across the overlap while strictly excluding
+    /// overlap frames from `clean_ranges` so dual-voice audio never enters CAM++.
+    #[test]
+    fn sliding_window_excludes_overlap_frames_from_clean_embedding_ranges() {
+        let total_samples = 160_000usize;
+        let mut classes = vec![0usize; SEGMENTATION_FRAMES];
+        // Frames 0..100: S0 solo (class 1)
+        for c in &mut classes[0..100] {
+            *c = 1;
         }
-        decode_window_turns(win0, 0, window_size, total_samples, &mut raw_turns);
+        // Frames 100..160 (~1.0 s): S0 + S1 overlap (class 4)
+        for c in &mut classes[100..160] {
+            *c = 4;
+        }
+        // Frames 160..300: S1 solo (class 2)
+        for c in &mut classes[160..300] {
+            *c = 2;
+        }
 
-        // Window 1: Speaker B (different voice!) happens to land on local slot 1
-        // for frames 100..200. Previously, open-turn state persisted across windows
-        // and merged Speaker A + silence + Speaker B into one giant mixed segment.
-        let mut win1 = vec![None; SEGMENTATION_FRAMES];
-        for slot in &mut win1[100..200] {
-            *slot = Some(1);
-        }
-        decode_window_turns(
-            win1,
-            window_size,
-            window_size * 2,
-            total_samples,
-            &mut raw_turns,
+        let mut decoder = SlidingWindowDecoder::new(total_samples, 16_000.0);
+        let masks: Vec<_> = classes.into_iter().map(decode_powerset_class).collect();
+        decoder.push_window(masks, true);
+        let mut segs = decoder.finish();
+        segs.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+        assert_eq!(segs.len(), 2, "must emit one turn per active speaker");
+        // S0 turn spans 0..160, but clean_ranges is strictly 0..100 (overlap excluded!).
+        let s0_start = FRAME_START as f64 / 16_000.0;
+        let s0_end = (FRAME_START + 160 * FRAME_SIZE) as f64 / 16_000.0;
+        assert!((segs[0].start - s0_start).abs() < 1e-9);
+        assert!((segs[0].end - s0_end).abs() < 1e-9);
+        assert_eq!(
+            segs[0].clean_ranges,
+            vec![(FRAME_START, FRAME_START + 100 * FRAME_SIZE)],
+            "S0 clean ranges must exclude overlap frames 100..160"
         );
 
+        // S1 turn spans 100..300, but clean_ranges is strictly 160..300 (overlap excluded!).
+        let s1_start = (FRAME_START + 100 * FRAME_SIZE) as f64 / 16_000.0;
+        let s1_end = (FRAME_START + 300 * FRAME_SIZE) as f64 / 16_000.0;
+        assert!((segs[1].start - s1_start).abs() < 1e-9);
+        assert!((segs[1].end - s1_end).abs() < 1e-9);
         assert_eq!(
-            raw_turns.len(),
+            segs[1].clean_ranges,
+            vec![(
+                FRAME_START + 160 * FRAME_SIZE,
+                FRAME_START + 300 * FRAME_SIZE
+            )],
+            "S1 clean ranges must exclude overlap frames 100..160"
+        );
+    }
+
+    /// #8-3 regression: sustained silence closes the open turn at its last
+    /// active frame (never stretching across a 6 s pause), and isolated 1-frame
+    /// flickers separated by silence reset instead of accumulating into a turn.
+    #[test]
+    fn sliding_window_closes_turn_on_silence_and_does_not_accumulate_flickers() {
+        let total_samples = 160_000usize;
+        let mut classes = vec![0usize; SEGMENTATION_FRAMES];
+        // Speaker 0 speaks frames 0..50 (~0.84 s)
+        for c in &mut classes[0..50] {
+            *c = 1;
+        }
+        // 3 isolated 1-frame flickers of Speaker 1 separated by silence — must NOT trigger a turn.
+        classes[100] = 2;
+        classes[200] = 2;
+        classes[300] = 2;
+        // Speaker 1 speaks genuinely at frames 400..500 (~1.69 s)
+        for c in &mut classes[400..500] {
+            *c = 2;
+        }
+
+        let mut decoder = SlidingWindowDecoder::new(total_samples, 16_000.0);
+        let masks: Vec<_> = classes.into_iter().map(decode_powerset_class).collect();
+        decoder.push_window(masks, true);
+        let mut segs = decoder.finish();
+        segs.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+        assert_eq!(
+            segs.len(),
             2,
-            "each 10 s window must flush its own turn independently"
+            "isolated flickers must not spawn turns; got {segs:?}"
         );
-        assert_eq!(raw_turns[0], (FRAME_START, FRAME_START + 50 * FRAME_SIZE));
+        // Speaker 0 closes at frame 50 (NOT frame 400!), with zero silence swallowed.
+        let expected_s0_end = (FRAME_START + 50 * FRAME_SIZE) as f64 / 16_000.0;
+        assert!((segs[0].start - FRAME_START as f64 / 16_000.0).abs() < 1e-9);
+        assert!(
+            (segs[0].end - expected_s0_end).abs() < 1e-9,
+            "Speaker 0 must close at frame 50 ({expected_s0_end:.3}s), got {:.3}s",
+            segs[0].end
+        );
         assert_eq!(
-            raw_turns[1],
-            (
-                window_size + FRAME_START + 100 * FRAME_SIZE,
-                window_size + FRAME_START + 200 * FRAME_SIZE
-            )
+            segs[0].clean_ranges,
+            vec![(FRAME_START, FRAME_START + 50 * FRAME_SIZE)]
+        );
+        // Speaker 1 starts at frame 400.
+        let expected_s1_start = (FRAME_START + 400 * FRAME_SIZE) as f64 / 16_000.0;
+        let expected_s1_end = (FRAME_START + 500 * FRAME_SIZE) as f64 / 16_000.0;
+        assert!((segs[1].start - expected_s1_start).abs() < 1e-9);
+        assert!((segs[1].end - expected_s1_end).abs() < 1e-9);
+    }
+
+    /// #8-5 regression: continuous speech crossing t = 10.0 s (e.g., 9.6–14.0 s)
+    /// — even when pyannote permutes local speaker slots between overlapping
+    /// windows — must remain ONE unbroken turn with zero 60.6 ms gap and zero
+    /// `<0.5 s` boundary sliver drop.
+    #[test]
+    fn sliding_window_continuous_speech_across_10s_boundary_has_no_gap_or_sliver_drop() {
+        // 20 s audio at 16 kHz = 320,000 samples -> 3 overlapping windows:
+        //   win 0: chunk_start = 0        (global frames 0..589)
+        //   win 1: chunk_start = 79_920   (global frames 296..885)
+        //   win 2: chunk_start = 159_840  (global frames 592..1181)
+        let total_samples = 320_000usize;
+        let turn_start_s = 9.6_f64;
+        let turn_end_s = 14.0_f64;
+        // Global frame indices corresponding to [9.6 s, 14.0 s].
+        let g_start = ((turn_start_s * 16_000.0) as usize - FRAME_START) / FRAME_SIZE;
+        let g_end = ((turn_end_s * 16_000.0) as usize - FRAME_START) / FRAME_SIZE;
+
+        // Simulate pyannote permuting the same speaker across windows:
+        // win 0 -> local slot 0 (class 1), win 1 -> local slot 2 (class 3), win 2 -> local slot 1 (class 2).
+        let slot_per_window = [1usize, 3usize, 2usize];
+        let mut decoder = SlidingWindowDecoder::new(total_samples, 16_000.0);
+        for (w, &class_id) in slot_per_window.iter().enumerate() {
+            let base = w * HOP_FRAMES;
+            let mut masks = vec![[false; NUM_LOCAL_SPEAKERS]; SEGMENTATION_FRAMES];
+            for (local_i, slot) in masks.iter_mut().enumerate() {
+                let g = base + local_i;
+                if g >= g_start && g < g_end {
+                    *slot = decode_powerset_class(class_id);
+                }
+            }
+            decoder.push_window(masks, w + 1 == slot_per_window.len());
+        }
+        let segs = decoder.finish();
+
+        assert_eq!(
+            segs.len(),
+            1,
+            "continuous speech 9.6–14.0s across t=10.0s must produce ONE unbroken turn, got {segs:?}"
+        );
+        let expected_start = (FRAME_START + g_start * FRAME_SIZE) as f64 / 16_000.0;
+        let expected_end = (FRAME_START + g_end * FRAME_SIZE) as f64 / 16_000.0;
+        assert!(
+            (segs[0].start - expected_start).abs() < 1e-6,
+            "start mismatch: expected {expected_start:.4}s, got {:.4}s (sliver dropped!)",
+            segs[0].start
         );
         assert!(
-            raw_turns[0].1 <= window_size && raw_turns[1].0 >= window_size,
-            "turns must never fuse across a 10 s pyannote window boundary"
+            (segs[0].end - expected_end).abs() < 1e-6,
+            "end mismatch: expected {expected_end:.4}s, got {:.4}s",
+            segs[0].end
+        );
+        // Clean ranges must be a single contiguous range with ZERO gap across t=10.0s!
+        assert_eq!(
+            segs[0].clean_ranges.len(),
+            1,
+            "must have zero inter-window gap inside continuous turn: {:?}",
+            segs[0].clean_ranges
         );
     }
 
     #[test]
-    fn decode_window_turns_detects_in_window_slot_handoff() {
-        let window_size = 160_000usize;
-        let mut raw_turns = Vec::new();
-        let mut win = vec![None; 20];
-        for slot in &mut win[0..10] {
-            *slot = Some(1);
+    fn sliding_window_does_not_fuse_unrelated_speakers_across_silent_seam() {
+        let total_samples = 320_000usize;
+        // Window 0: Speaker A speaks on slot 0 for global frames 0..50, then silence.
+        let mut win0 = vec![[false; NUM_LOCAL_SPEAKERS]; SEGMENTATION_FRAMES];
+        for m in &mut win0[0..50] {
+            *m = decode_powerset_class(1);
         }
-        for slot in &mut win[10..20] {
-            *slot = Some(2);
+        // Window 1 (base=296): silence throughout overlap; Speaker B happens to land
+        // on slot 0 at local frames 200..300 (global frames 496..596).
+        let mut win1 = vec![[false; NUM_LOCAL_SPEAKERS]; SEGMENTATION_FRAMES];
+        for m in &mut win1[200..300] {
+            *m = decode_powerset_class(1);
         }
-        decode_window_turns(win, 0, window_size, window_size, &mut raw_turns);
-        assert_eq!(raw_turns.len(), 2);
-        assert_eq!(raw_turns[0], (FRAME_START, FRAME_START + 10 * FRAME_SIZE));
+
+        let mut decoder = SlidingWindowDecoder::new(total_samples, 16_000.0);
+        decoder.push_window(win0, false);
+        decoder.push_window(win1, true);
+        let mut segs = decoder.finish();
+        segs.sort_by(|a, b| a.start.total_cmp(&b.start));
+
         assert_eq!(
-            raw_turns[1],
-            (FRAME_START + 10 * FRAME_SIZE, FRAME_START + 20 * FRAME_SIZE)
+            segs.len(),
+            2,
+            "unrelated turns across a silent seam must stay separate"
         );
+        assert_ne!(
+            segs[0].local_group_id, segs[1].local_group_id,
+            "unlinked local slots across windows must get distinct group IDs"
+        );
+    }
+
+    #[test]
+    fn sliding_window_detects_in_window_slot_handoff() {
+        let total_samples = 160_000usize;
+        let mut masks = vec![[false; NUM_LOCAL_SPEAKERS]; 20];
+        for m in &mut masks[0..10] {
+            *m = decode_powerset_class(1);
+        }
+        for m in &mut masks[10..20] {
+            *m = decode_powerset_class(2);
+        }
+        let mut decoder = SlidingWindowDecoder::new(total_samples, 16_000.0);
+        decoder.push_window(masks, true);
+        let mut segs = decoder.finish();
+        segs.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+        assert_eq!(segs.len(), 2);
+        assert_eq!(
+            segs[0].clean_ranges,
+            vec![(FRAME_START, FRAME_START + 10 * FRAME_SIZE)]
+        );
+        assert_eq!(
+            segs[1].clean_ranges,
+            vec![(FRAME_START + 10 * FRAME_SIZE, FRAME_START + 20 * FRAME_SIZE)]
+        );
+    }
+
+    /// Brief non-speech dip (< SILENCE_CLOSE_FRAMES) keeps the turn open while
+    /// excluding silent frames from `clean_ranges`.
+    #[test]
+    fn sliding_window_bridges_brief_dip_without_polluting_clean_ranges() {
+        let total_samples = 160_000usize;
+        let mut classes = vec![0usize; SEGMENTATION_FRAMES];
+        for c in &mut classes[0..40] {
+            *c = 1;
+        }
+        // 6-frame (~101 ms) breath pause (< SILENCE_CLOSE_FRAMES = 24)
+        for c in &mut classes[46..90] {
+            *c = 1;
+        }
+        let mut decoder = SlidingWindowDecoder::new(total_samples, 16_000.0);
+        let masks: Vec<_> = classes.into_iter().map(decode_powerset_class).collect();
+        decoder.push_window(masks, true);
+        let segs = decoder.finish();
+
+        assert_eq!(segs.len(), 1, "brief dip must keep turn continuous");
+        assert_eq!(
+            segs[0].clean_ranges,
+            vec![
+                (FRAME_START, FRAME_START + 40 * FRAME_SIZE),
+                (FRAME_START + 46 * FRAME_SIZE, FRAME_START + 90 * FRAME_SIZE),
+            ],
+            "silent dip frames must be excluded from clean CAM++ ranges"
+        );
+    }
+
+    /// #8-2 regression: pure-overlap turns inherit their local track's clean
+    /// speaker ID when a clean anchor exists, and are dropped when none exists.
+    #[test]
+    fn assemble_turns_resolves_anchored_overlap_and_drops_unanchored_overlap() {
+        let embeddable = vec![SpeechSegment {
+            start: 0.0,
+            end: 3.0,
+            clean_ranges: vec![(0, 48_000)],
+            local_group_id: 1,
+        }];
+        let speaker_ids = vec![0];
+        let overlap_only = vec![
+            // Same local group 1 (has clean anchor): should inherit speaker 0.
+            SpeechSegment {
+                start: 4.0,
+                end: 5.0,
+                clean_ranges: vec![],
+                local_group_id: 1,
+            },
+            // Different local group 2 (never spoke solo): must be dropped.
+            SpeechSegment {
+                start: 4.0,
+                end: 5.0,
+                clean_ranges: vec![],
+                local_group_id: 2,
+            },
+        ];
+
+        let turns = assemble_turns(&embeddable, &speaker_ids, &overlap_only, 16_000.0);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].speaker_id, 0);
+        assert_eq!(turns[0].start, 0.0);
+        assert_eq!(turns[1].speaker_id, 0);
+        assert_eq!(turns[1].start, 4.0);
+        assert_eq!(turns[1].end, 5.0);
     }
     // ════════════════════════════════════════════════════════════════════
     // REAL-AUDIO SWEEP PROBE (merge_to_limit fix validation): content-free

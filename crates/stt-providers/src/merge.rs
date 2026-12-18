@@ -64,18 +64,43 @@ pub fn merge_segments_with_speakers(
 /// Aggregate overlap per speaker and return the dominant speaker if one exists.
 ///
 /// Returns `None` if:
-/// - No speaker overlaps by at least `MIN_OVERLAP_S`
+/// - The query range is non-finite or inverted (`end < start`)
+/// - No speaker overlaps sufficiently (`>= MIN_OVERLAP_S` for normal segments,
+///   `>= range_len * 0.5` for short words `<= MIN_OVERLAP_S`, or containing the
+///   timestamp for zero-duration tokens)
 /// - Multiple speakers overlap and none dominates (≥`DOMINANCE_THRESHOLD`)
 fn speaker_for_range(start: f64, end: f64, turns: &[SpeakerTurn]) -> Option<String> {
+    if !start.is_finite() || !end.is_finite() || end < start || turns.is_empty() {
+        return None;
+    }
+
+    let range_len = end - start;
     let mut overlap_per_speaker: HashMap<usize, f64> = HashMap::new();
 
-    for turn in turns {
-        let overlap_start = start.max(turn.start);
-        let overlap_end = end.min(turn.end);
-        let overlap = (overlap_end - overlap_start).max(0.0);
+    if range_len == 0.0 {
+        // Zero-duration forced-aligned token: attribute via point containment.
+        // A point on the exact boundary of two different speakers matches both
+        // equally (50/50 < DOMINANCE_THRESHOLD) and stays ambiguous (`None`).
+        for turn in turns {
+            if !turn.start.is_finite() || !turn.end.is_finite() || turn.end < turn.start {
+                continue;
+            }
+            if turn.start <= start && start <= turn.end {
+                *overlap_per_speaker.entry(turn.speaker_id).or_insert(0.0) += 1.0;
+            }
+        }
+    } else {
+        for turn in turns {
+            if !turn.start.is_finite() || !turn.end.is_finite() || turn.end < turn.start {
+                continue;
+            }
+            let overlap_start = start.max(turn.start);
+            let overlap_end = end.min(turn.end);
+            let overlap = (overlap_end - overlap_start).max(0.0);
 
-        if overlap > MIN_OVERLAP_S {
-            *overlap_per_speaker.entry(turn.speaker_id).or_insert(0.0) += overlap;
+            if overlap > 0.0 {
+                *overlap_per_speaker.entry(turn.speaker_id).or_insert(0.0) += overlap;
+            }
         }
     }
 
@@ -84,16 +109,25 @@ fn speaker_for_range(start: f64, end: f64, turns: &[SpeakerTurn]) -> Option<Stri
     }
 
     let total_overlap: f64 = overlap_per_speaker.values().sum();
-    if total_overlap < MIN_OVERLAP_S {
-        return None;
+    if range_len > 0.0 {
+        // For normal segments (> 10ms), require at least MIN_OVERLAP_S total
+        // overlap. For very short words (<= 10ms), require covering at least
+        // half the word so enclosed short words aren't dropped to `None`.
+        let min_required = if range_len <= MIN_OVERLAP_S {
+            range_len * 0.5
+        } else {
+            MIN_OVERLAP_S
+        };
+        if total_overlap < min_required {
+            return None;
+        }
     }
 
-    // Find the speaker with the most overlap
+    // Find the speaker with the most overlap (deterministic tie-break: lowest ID)
     let (best_id, best_overlap) = overlap_per_speaker
         .iter()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-        .map(|(&id, &overlap)| (id, overlap))
-        .unwrap();
+        .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(&id, &overlap)| (id, overlap))?;
 
     // Check dominance: does the best speaker cover ≥70% of total overlap?
     let dominance = best_overlap / total_overlap;
@@ -107,6 +141,10 @@ fn speaker_for_range(start: f64, end: f64, turns: &[SpeakerTurn]) -> Option<Stri
 
 /// Locate timed words in the original text. Untimed punctuation/symbols and
 /// whitespace remain in the source spans; missing spoken words fail alignment.
+///
+/// Tolerates leading/trailing whitespace on timed word tokens (common in
+/// `whisper.cpp` / OpenAI-compatible `verbose_json` responses) while retaining
+/// every byte of original spacing in the returned ranges.
 pub(crate) fn word_spans(
     text: &str,
     words: &[WhisperSegment],
@@ -117,15 +155,16 @@ pub(crate) fn word_spans(
     let mut cursor = 0;
     let mut starts = Vec::with_capacity(words.len());
     for word in words {
-        if word.text.is_empty() {
+        let needle = word.text.trim();
+        if needle.is_empty() {
             return None;
         }
-        let start = cursor + text[cursor..].find(&word.text)?;
+        let start = cursor + text[cursor..].find(needle)?;
         if text[cursor..start].chars().any(char::is_alphanumeric) {
             return None;
         }
         starts.push(start);
-        cursor = start + word.text.len();
+        cursor = start + needle.len();
     }
     if text[cursor..].chars().any(char::is_alphanumeric) {
         return None;
@@ -154,7 +193,7 @@ pub fn merge_words_with_speakers(
         let speaker = speaker_for_range(word.start, word.end, turns);
         if let Some(previous) = result.last_mut().filter(|s| s.speaker == speaker) {
             previous.text.push_str(&text[span]);
-            previous.end = word.end;
+            previous.end = previous.end.max(word.end);
         } else {
             result.push(TranscriptSegment {
                 text: text[span].to_owned(),
@@ -254,6 +293,110 @@ mod word_tests {
         assert!(
             merge_words_with_speakers("你好，世界。", &words(&["你好", "世间"]), &[]).is_none()
         );
+    }
+
+    #[test]
+    fn leading_and_trailing_whitespace_in_word_tokens_is_lossless() {
+        let text = "Hello world, how are you?";
+        let padded_words = vec![
+            WhisperSegment {
+                text: " Hello".into(),
+                start: 0.0,
+                end: 0.8,
+            },
+            WhisperSegment {
+                text: " world, ".into(),
+                start: 0.8,
+                end: 1.9,
+            },
+            WhisperSegment {
+                text: " how ".into(),
+                start: 2.1,
+                end: 2.6,
+            },
+            WhisperSegment {
+                text: " are".into(),
+                start: 2.6,
+                end: 3.0,
+            },
+            WhisperSegment {
+                text: " you? ".into(),
+                start: 3.0,
+                end: 3.5,
+            },
+        ];
+        let result = merge_words_with_speakers(text, &padded_words, &turns()).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].text, "Hello world, ");
+        assert_eq!(result[0].speaker.as_deref(), Some("Speaker 1"));
+        assert_eq!(result[1].text, "how are you?");
+        assert_eq!(result[1].speaker.as_deref(), Some("Speaker 2"));
+        assert_eq!(
+            result.iter().map(|s| s.text.as_str()).collect::<String>(),
+            text
+        );
+        // Whitespace-only token still fails closed.
+        assert!(
+            merge_words_with_speakers("Hello world", &words(&["Hello", "   ", "world"]), &turns())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn short_and_zero_duration_words_enclosed_in_turn_keep_speaker() {
+        let text = "I a yes no";
+        let short_words = vec![
+            WhisperSegment {
+                text: "I".into(),
+                start: 0.200,
+                end: 0.205, // 5ms (<= MIN_OVERLAP_S)
+            },
+            WhisperSegment {
+                text: "a".into(),
+                start: 0.500,
+                end: 0.510, // exact 10ms (== MIN_OVERLAP_S)
+            },
+            WhisperSegment {
+                text: "yes".into(),
+                start: 1.000,
+                end: 1.000, // zero-duration forced-aligned token inside turn 0
+            },
+            WhisperSegment {
+                text: "no".into(),
+                start: 1.200,
+                end: 1.500,
+            },
+        ];
+        let result = merge_words_with_speakers(text, &short_words, &turns()).unwrap();
+        // All four words are inside Speaker 1's turn [0.0, 2.0] and must NOT fracture.
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].text, text);
+        assert_eq!(result[0].speaker.as_deref(), Some("Speaker 1"));
+    }
+
+    #[test]
+    fn zero_duration_word_on_speaker_boundary_is_ambiguous() {
+        let boundary_words = vec![WhisperSegment {
+            text: "hmm".into(),
+            start: 2.0,
+            end: 2.0, // exact boundary between Speaker 1 [0,2] and Speaker 2 [2,10]
+        }];
+        let result = merge_words_with_speakers("hmm", &boundary_words, &turns()).unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(result[0].speaker.is_none());
+    }
+
+    #[test]
+    fn non_finite_or_inverted_timestamps_return_none_without_panic() {
+        let turns = turns();
+        for (start, end) in [
+            (f64::NAN, 1.0),
+            (0.0, f64::NAN),
+            (f64::INFINITY, f64::INFINITY),
+            (2.0, 1.0),
+        ] {
+            assert!(speaker_for_range(start, end, &turns).is_none());
+        }
     }
 }
 
