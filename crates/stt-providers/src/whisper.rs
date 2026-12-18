@@ -141,6 +141,32 @@ impl<C> WhisperContextCache<C> {
     }
 }
 
+/// Normalize a caller-supplied language hint for Whisper (local whisper-rs and
+/// remote OpenAI-compatible whisper.cpp servers).
+///
+/// - Trims surrounding whitespace; empty strings and `"auto"` map to `None`
+///   (Whisper auto-detect).
+/// - Splits BCP-47 / POSIX tags on `'-'` or `'_'` and keeps the primary
+///   language subtag, lowercased (e.g. `"EN-US"` → `"en"`, `"fr_CA"` → `"fr"`).
+/// - Preserves 3-letter ISO-639-2/3 codes supported by Whisper such as `"yue"`
+///   (Cantonese) and `"haw"` (Hawaiian) instead of truncating to 2 chars.
+pub(crate) fn normalize_whisper_language(language: Option<&str>) -> Option<String> {
+    let trimmed = language?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let primary = trimmed
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if primary.is_empty() || primary == "auto" {
+        return None;
+    }
+    Some(primary)
+}
+
 /// Resolve the sampling strategy for a decode attempt.
 ///
 /// The default (and `Some(1)`, which is greedy's own floor) is
@@ -226,7 +252,7 @@ impl WhisperTranscriber {
         // retry's alternate decode shape for audio greedy couldn't decode.
         let mut params = FullParams::new(sampling_strategy(best_of));
 
-        let lang_code: Option<String> = language.map(|l| l.chars().take(2).collect());
+        let lang_code = normalize_whisper_language(language);
         params.set_language(lang_code.as_deref());
         params.set_print_special(false);
         params.set_print_progress(false);
@@ -532,6 +558,41 @@ mod tests {
         assert!(
             Arc::ptr_eq(&first, &second),
             "same path must return the cached context"
+        );
+    }
+
+    #[test]
+    fn normalize_whisper_language_handles_bcp47_auto_empty_and_three_letter_codes() {
+        assert_eq!(normalize_whisper_language(None), None);
+        assert_eq!(normalize_whisper_language(Some("")), None);
+        assert_eq!(normalize_whisper_language(Some("   ")), None);
+        assert_eq!(normalize_whisper_language(Some("auto")), None);
+        assert_eq!(normalize_whisper_language(Some("AUTO")), None);
+        assert_eq!(normalize_whisper_language(Some(" auto ")), None);
+        assert_eq!(normalize_whisper_language(Some("-US")), None);
+        assert_eq!(
+            normalize_whisper_language(Some("en")).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            normalize_whisper_language(Some("EN-US")).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            normalize_whisper_language(Some(" fr_CA ")).as_deref(),
+            Some("fr")
+        );
+        assert_eq!(
+            normalize_whisper_language(Some("yue")).as_deref(),
+            Some("yue")
+        );
+        assert_eq!(
+            normalize_whisper_language(Some("yue-HK")).as_deref(),
+            Some("yue")
+        );
+        assert_eq!(
+            normalize_whisper_language(Some("haw")).as_deref(),
+            Some("haw")
         );
     }
 }

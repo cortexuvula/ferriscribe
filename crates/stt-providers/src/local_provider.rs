@@ -97,7 +97,8 @@ impl SttProvider for LocalSttProvider {
     }
 
     fn supports_diarization(&self) -> bool {
-        self.segmentation_model_path.exists() && self.embedding_model_path.exists()
+        crate::models::is_downloaded_file(&self.segmentation_model_path)
+            && crate::models::is_downloaded_file(&self.embedding_model_path)
     }
 
     async fn transcribe(
@@ -165,8 +166,9 @@ impl SttProvider for LocalSttProvider {
         // Stage 3: Speaker diarization (optional)
         // Track whether diarization was actually attempted (models present and
         // diarize requested) vs. skipped. An empty speaker_turns after a
-        // successful run just means a single speaker was detected — that's not
-        // a failure and must not trigger a "models missing" warning.
+        // successful run means no speech turns were detected (single-speaker
+        // speech emits `"Speaker 1"` turns) — that's not a failure and must not
+        // trigger a "models missing" warning.
         let (speaker_turns, diarization_attempted, diarization_failed) = if config.diarize
             && self.supports_diarization()
         {
@@ -200,6 +202,10 @@ impl SttProvider for LocalSttProvider {
             }
             (Vec::new(), false, None)
         };
+
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
 
         // Stage 4: Merge whisper segments with speaker turns
         let segments: Vec<TranscriptSegment> =
@@ -237,7 +243,8 @@ impl SttProvider for LocalSttProvider {
                 // the failure is swallowed (labels dropped, transcription
                 // still succeeds) but must remain observable so callers can
                 // surface it; distinguishable from a successful run that
-                // collapsed to a single speaker (no labels, no failure).
+                // detected no speech turns (no labels, no failure; single-
+                // speaker recordings emit `"Speaker 1"`).
                 "diarization_failed": diarization_failed,
             }),
         })
@@ -371,5 +378,44 @@ mod tests {
         }
         // `Noop` does not override prewarm — this exercises the default.
         assert!(Noop.prewarm().await.is_ok());
+    }
+
+    #[test]
+    fn supports_diarization_rejects_zero_byte_files_directories_and_truncated_catalog_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir.path().join("segmentation-3.0.onnx");
+        let emb = dir.path().join("wespeaker_en_voxceleb_CAM++.onnx");
+
+        // Missing files -> false
+        let provider = LocalSttProvider::new(dir.path().join("w.bin"), seg.clone(), emb.clone());
+        assert!(!provider.supports_diarization());
+
+        // Directories at model paths -> false (raw `.exists()` would return true!)
+        std::fs::create_dir(&seg).unwrap();
+        std::fs::create_dir(&emb).unwrap();
+        assert!(!provider.supports_diarization());
+        std::fs::remove_dir(&seg).unwrap();
+        std::fs::remove_dir(&emb).unwrap();
+
+        // Zero-byte files -> false
+        std::fs::write(&seg, b"").unwrap();
+        std::fs::write(&emb, b"").unwrap();
+        assert!(!provider.supports_diarization());
+
+        // Truncated catalog files -> false
+        std::fs::write(&seg, b"truncated").unwrap();
+        std::fs::write(&emb, b"truncated").unwrap();
+        assert!(!provider.supports_diarization());
+
+        // Exact catalog sizes -> true
+        std::fs::File::create(&seg)
+            .unwrap()
+            .set_len(5_983_836)
+            .unwrap();
+        std::fs::File::create(&emb)
+            .unwrap()
+            .set_len(29_292_684)
+            .unwrap();
+        assert!(provider.supports_diarization());
     }
 }

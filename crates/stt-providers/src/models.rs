@@ -110,11 +110,111 @@ pub fn whisper_model_filename(model_id: &str) -> Option<&'static str> {
 // Available models
 // ---------------------------------------------------------------------------
 
-/// True iff `path` exists as a regular file with at least one byte.
-/// Prevents zero-byte / truncated placeholder files from reporting as
-/// downloaded.
+/// Catalog entry tuple: `(id, filename, size_bytes, download_url, description)`.
+type CatalogEntry = (&'static str, &'static str, u64, &'static str, &'static str);
+
+const WHISPER_CATALOG: &[CatalogEntry] = &[
+    (
+        "base",
+        "ggml-base.bin",
+        147_951_465,
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+        "Whisper Base (~148 MB) — fast, lower accuracy",
+    ),
+    (
+        "base-q5_1",
+        "ggml-base-q5_1.bin",
+        59_707_625,
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
+        "Whisper Base Q5_1 (~60 MB) — fastest, quantized",
+    ),
+    (
+        "small",
+        "ggml-small.bin",
+        487_601_905,
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+        "Whisper Small (~488 MB) — balanced speed and accuracy",
+    ),
+    (
+        "small-q5_1",
+        "ggml-small-q5_1.bin",
+        190_085_487,
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+        "Whisper Small Q5_1 (~190 MB) — balanced, quantized",
+    ),
+    (
+        "medium",
+        "ggml-medium.bin",
+        1_533_774_081,
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
+        "Whisper Medium (~1.5 GB) — high accuracy",
+    ),
+    (
+        "large-v3-turbo",
+        "ggml-large-v3-turbo.bin",
+        1_622_081_537,
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
+        "Whisper Large-v3-Turbo (~1.6 GB) — best accuracy",
+    ),
+    (
+        "large-v3-turbo-q5_0",
+        "ggml-large-v3-turbo-q5_0.bin",
+        574_041_195,
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+        "Whisper Large-v3-Turbo Q5_0 (~574 MB) — best accuracy, quantized",
+    ),
+];
+
+const PYANNOTE_CATALOG: &[CatalogEntry] = &[
+    (
+        "pyannote-segmentation",
+        "segmentation-3.0.onnx",
+        5_983_836,
+        "https://github.com/thewh1teagle/pyannote-rs/releases/download/v0.1.0/segmentation-3.0.onnx",
+        "Pyannote segmentation 3.0 (~6 MB) — voice activity detection",
+    ),
+    (
+        "pyannote-embedding",
+        "wespeaker_en_voxceleb_CAM++.onnx",
+        29_292_684,
+        "https://github.com/thewh1teagle/pyannote-rs/releases/download/v0.1.0/wespeaker_en_voxceleb_CAM++.onnx",
+        "WeSpeaker CAM++ (~28 MB) — speaker embedding extraction",
+    ),
+];
+
+fn expected_catalog_size_for_filename(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    WHISPER_CATALOG
+        .iter()
+        .chain(PYANNOTE_CATALOG.iter())
+        .find(|(_, filename, _, _, _)| *filename == name)
+        .map(|(_, _, size, _, _)| *size)
+}
+
+fn expected_catalog_size_for_url(url: &str) -> Option<u64> {
+    WHISPER_CATALOG
+        .iter()
+        .chain(PYANNOTE_CATALOG.iter())
+        .find(|(_, _, _, catalog_url, _)| *catalog_url == url)
+        .map(|(_, _, size, _, _)| *size)
+}
+
+/// True iff `path` exists as a regular file with non-zero length matching
+/// `expected_size` (when `expected_size > 0`).
+pub fn is_downloaded_file_with_size(path: &Path, expected_size: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| {
+        m.is_file() && m.len() > 0 && (expected_size == 0 || m.len() == expected_size)
+    })
+}
+
+/// True iff `path` exists as a regular file with non-zero length — and, when
+/// `path`'s filename matches a known Whisper or pyannote catalog asset, matches
+/// its exact catalog `size_bytes`. Prevents zero-byte, directory, or truncated
+/// placeholder files from reporting as downloaded or passing diarization
+/// readiness checks.
 pub fn is_downloaded_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+    let expected = expected_catalog_size_for_filename(path).unwrap_or(0);
+    is_downloaded_file_with_size(path, expected)
 }
 
 /// Remove any orphaned `.tmp`, `.tmp.<uuid>`, or `.part` model download files
@@ -187,61 +287,9 @@ impl Drop for ModelTmpCleanupGuard {
 /// List all available Whisper models with their download status.
 ///
 /// Checks each model's expected path under `app_data_dir` and sets `downloaded: true`
-/// if the file exists and has non-zero size.
+/// only if the file exists as a regular file matching its exact catalog `size_bytes`.
 pub fn available_whisper_models(app_data_dir: &Path) -> Vec<ModelInfo> {
-    let models_raw = [
-        (
-            "base",
-            "ggml-base.bin",
-            147_951_465u64,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-            "Whisper Base (~148 MB) — fast, lower accuracy",
-        ),
-        (
-            "base-q5_1",
-            "ggml-base-q5_1.bin",
-            59_707_625u64,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
-            "Whisper Base Q5_1 (~60 MB) — fastest, quantized",
-        ),
-        (
-            "small",
-            "ggml-small.bin",
-            487_601_905u64,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
-            "Whisper Small (~488 MB) — balanced speed and accuracy",
-        ),
-        (
-            "small-q5_1",
-            "ggml-small-q5_1.bin",
-            190_085_487u64,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
-            "Whisper Small Q5_1 (~190 MB) — balanced, quantized",
-        ),
-        (
-            "medium",
-            "ggml-medium.bin",
-            1_533_774_081u64,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
-            "Whisper Medium (~1.5 GB) — high accuracy",
-        ),
-        (
-            "large-v3-turbo",
-            "ggml-large-v3-turbo.bin",
-            1_622_081_537u64,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
-            "Whisper Large-v3-Turbo (~1.6 GB) — best accuracy",
-        ),
-        (
-            "large-v3-turbo-q5_0",
-            "ggml-large-v3-turbo-q5_0.bin",
-            574_041_195u64,
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-            "Whisper Large-v3-Turbo Q5_0 (~574 MB) — best accuracy, quantized",
-        ),
-    ];
-
-    models_raw
+    WHISPER_CATALOG
         .iter()
         .map(|(id, filename, size_bytes, url, description)| {
             let path = whisper_model_path(app_data_dir, filename);
@@ -251,7 +299,7 @@ pub fn available_whisper_models(app_data_dir: &Path) -> Vec<ModelInfo> {
                 size_bytes: *size_bytes,
                 download_url: url.to_string(),
                 description: description.to_string(),
-                downloaded: is_downloaded_file(&path),
+                downloaded: is_downloaded_file_with_size(&path, *size_bytes),
             }
         })
         .collect()
@@ -259,24 +307,7 @@ pub fn available_whisper_models(app_data_dir: &Path) -> Vec<ModelInfo> {
 
 /// List all available pyannote models (segmentation + embedding) with download status.
 pub fn available_pyannote_models(app_data_dir: &Path) -> Vec<ModelInfo> {
-    let models_raw = [
-        (
-            "pyannote-segmentation",
-            "segmentation-3.0.onnx",
-            5_983_836u64,
-            "https://github.com/thewh1teagle/pyannote-rs/releases/download/v0.1.0/segmentation-3.0.onnx",
-            "Pyannote segmentation 3.0 (~6 MB) — voice activity detection",
-        ),
-        (
-            "pyannote-embedding",
-            "wespeaker_en_voxceleb_CAM++.onnx",
-            29_292_684u64,
-            "https://github.com/thewh1teagle/pyannote-rs/releases/download/v0.1.0/wespeaker_en_voxceleb_CAM++.onnx",
-            "WeSpeaker CAM++ (~28 MB) — speaker embedding extraction",
-        ),
-    ];
-
-    models_raw
+    PYANNOTE_CATALOG
         .iter()
         .map(|(id, filename, size_bytes, url, description)| {
             let path = pyannote_model_path(app_data_dir, filename);
@@ -286,7 +317,7 @@ pub fn available_pyannote_models(app_data_dir: &Path) -> Vec<ModelInfo> {
                 size_bytes: *size_bytes,
                 download_url: url.to_string(),
                 description: description.to_string(),
-                downloaded: is_downloaded_file(&path),
+                downloaded: is_downloaded_file_with_size(&path, *size_bytes),
             }
         })
         .collect()
@@ -314,12 +345,35 @@ where
     download_model_cancellable(url, dest_path, None, on_progress).await
 }
 
+/// True when the leading bytes of a downloaded binary model look like an HTML
+/// or XML error/captive-portal page rather than binary weights.
+fn looks_like_html_or_xml_prefix(prefix: &[u8]) -> bool {
+    let trimmed = prefix.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(prefix);
+    let trimmed = trimmed
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &trimmed[i..])
+        .unwrap_or(&[]);
+    let head: Vec<u8> = trimmed
+        .iter()
+        .take(16)
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    head.starts_with(b"<!doctype")
+        || head.starts_with(b"<html")
+        || head.starts_with(b"<head")
+        || head.starts_with(b"<body")
+        || head.starts_with(b"<?xml")
+}
+
 /// Cancellable variant of [`download_model`].
 ///
 /// Streams into a unique staging file (`<filename>.tmp.<uuid>`) guarded by an
 /// RAII cleanup guard so concurrent or aborted attempts never collide or leak
-/// partial files on disk. Atomically renames into `dest_path` only after the
-/// full transfer succeeds.
+/// partial files on disk. Enforces exact catalog `size_bytes` when `url`
+/// matches a catalog model, rejects HTML/XML error responses (e.g. captive
+/// portals), and atomically renames into `dest_path` only after validation
+/// succeeds.
 pub async fn download_model_cancellable<F>(
     url: &str,
     dest_path: &Path,
@@ -329,6 +383,23 @@ pub async fn download_model_cancellable<F>(
 where
     F: Fn(u64, u64) + Send + 'static,
 {
+    let expected_size = expected_catalog_size_for_url(url);
+    download_model_cancellable_with_size(url, dest_path, expected_size, cancel, on_progress).await
+}
+
+/// Cancellable binary model download with an explicit expected byte size.
+pub async fn download_model_cancellable_with_size<F>(
+    url: &str,
+    dest_path: &Path,
+    expected_size: Option<u64>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    on_progress: F,
+) -> Result<(), SttError>
+where
+    F: Fn(u64, u64) + Send + 'static,
+{
+    use tokio::io::AsyncReadExt;
+
     // Ensure parent directory exists
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
@@ -354,7 +425,7 @@ where
         return Err(SttError::Cancelled);
     }
 
-    // Refuse to publish a zero-byte model file.
+    // Refuse to publish a zero-byte or size-mismatched model file.
     let meta = tokio::fs::metadata(&tmp_path).await.map_err(|e| {
         SttError::ModelDownload(format!(
             "Failed to inspect downloaded file {}: {e}",
@@ -364,6 +435,37 @@ where
     if meta.len() == 0 {
         return Err(SttError::ModelDownload(
             "Downloaded model file was empty (0 bytes)".into(),
+        ));
+    }
+    if let Some(expected) = expected_size
+        && expected > 0
+        && meta.len() != expected
+    {
+        return Err(SttError::ModelDownload(format!(
+            "Downloaded model file size mismatch: expected {expected} bytes, got {} bytes",
+            meta.len()
+        )));
+    }
+
+    // Reject HTML/XML captive-portal or CDN error bodies returned with HTTP 200.
+    let mut prefix_file = tokio::fs::File::open(&tmp_path).await.map_err(|e| {
+        SttError::ModelDownload(format!(
+            "Failed to read downloaded file header {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    let mut header_buf = [0u8; 64];
+    let n = prefix_file.read(&mut header_buf).await.map_err(|e| {
+        SttError::ModelDownload(format!(
+            "Failed to read downloaded file header {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    drop(prefix_file);
+    if looks_like_html_or_xml_prefix(&header_buf[..n]) {
+        return Err(SttError::ModelDownload(
+            "Downloaded model file appears to be an HTML/XML error page rather than a binary model"
+                .into(),
         ));
     }
 
@@ -402,8 +504,10 @@ pub async fn delete_model(path: &Path) -> Result<(), SttError> {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Serializes runtime/model mutations with Cohere inference (no deleting live files).
-pub(crate) static COHERE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Serializes runtime/model mutations (exclusive write) against Cohere
+/// inference (shared read, allowing concurrent transcriptions while preventing
+/// deletion or publication of live files mid-run).
+pub(crate) static COHERE_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 // Settings writes do not wait for inference. Deletion takes the inference
 // lock first, then this boundary, and re-reads active settings under both.
 static COHERE_SETTINGS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1273,16 +1377,46 @@ async fn install_runtime_archive(
     install_runtime_archive_guarded(root, archive, asset, program, timeout, None).await
 }
 
+async fn acquire_cohere_read(
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<tokio::sync::RwLockReadGuard<'static, ()>, SttError> {
+    match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(SttError::Cancelled),
+            guard = COHERE_LOCK.read() => Ok(guard),
+        },
+        None => Ok(COHERE_LOCK.read().await),
+    }
+}
+
+async fn acquire_cohere_write(
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<tokio::sync::RwLockWriteGuard<'static, ()>, SttError> {
+    match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(SttError::Cancelled),
+            guard = COHERE_LOCK.write() => Ok(guard),
+        },
+        None => Ok(COHERE_LOCK.write().await),
+    }
+}
+
 async fn install_runtime_archive_guarded(
     root: &Path,
     archive: &Path,
     asset: &str,
     program: &Path,
     timeout: std::time::Duration,
-    mutation: Option<std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<(), SttError> {
     let staging = private_staging(root)?;
     extract_runtime(archive, &staging.0, program, timeout).await?;
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(SttError::Cancelled);
+    }
+    let mutation = acquire_cohere_write(cancel).await?;
     let root = root.to_owned();
     let asset = asset.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1450,28 +1584,24 @@ where
     if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Err(SttError::Cancelled);
     }
-    let lock_guard = match &cancel {
-        Some(token) => tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(SttError::Cancelled),
-            guard = COHERE_LOCK.lock() => guard,
-        },
-        None => COHERE_LOCK.lock().await,
-    };
-    let _guard = std::sync::Arc::new(lock_guard);
     if id == COHERE_RUNTIME_ID {
         let (asset, hash) = cohere_runtime_asset()?;
         let info = cohere_runtime_info(data_dir)?;
-        let verify_dir = data_dir.to_owned();
-        let verify_guard = _guard.clone();
-        if tokio::task::spawn_blocking(move || {
-            let _guard = verify_guard;
-            reverify_runtime(&verify_dir)
-        })
-        .await
-        .map_err(|_| SttError::ModelDownload("Cohere runtime verification failed".into()))??
+        // Briefly acquire write lock only to check/cache existing runtime;
+        // release it BEFORE any network I/O so active inference is never
+        // blocked behind a multi-minute download.
         {
-            return Ok(());
+            let verify_guard = acquire_cohere_write(cancel.as_ref()).await?;
+            let verify_dir = data_dir.to_owned();
+            let already_valid = tokio::task::spawn_blocking(move || {
+                let _guard = verify_guard;
+                reverify_runtime(&verify_dir)
+            })
+            .await
+            .map_err(|_| SttError::ModelDownload("Cohere runtime verification failed".into()))??;
+            if already_valid {
+                return Ok(());
+            }
         }
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(SttError::Cancelled);
@@ -1482,6 +1612,7 @@ where
             .map_err(|e| SttError::ModelDownload(e.to_string()))?;
         let archive = root.join(format!("runtime.zip.tmp.{}", uuid::Uuid::new_v4()));
         let _archive_cleanup = RemoveOnDrop(archive.clone());
+        // Stream HTTP download OUTSIDE COHERE_LOCK.
         medical_core::net::download_file_cancellable(
             &info.download_url,
             &archive,
@@ -1497,13 +1628,14 @@ where
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(SttError::Cancelled);
         }
+        // Extracts outside COHERE_LOCK, then acquires write lock only for atomic publish.
         install_runtime_archive_guarded(
             &root,
             &archive,
             asset,
             Path::new("unzip"),
             std::time::Duration::from_secs(120),
-            Some(_guard.clone()),
+            cancel.as_ref(),
         )
         .await?;
     } else {
@@ -1512,30 +1644,40 @@ where
         tokio::fs::create_dir_all(&path)
             .await
             .map_err(|e| SttError::ModelDownload(e.to_string()))?;
-        // An interrupted or failed revalidation must never leave a ready receipt.
-        let _ = tokio::fs::remove_file(path.join("verified-bundle.json")).await;
+
+        // Check which bundle files are already valid under a brief shared read
+        // lock, then release the lock before streaming up to 4.3 GB over HTTP.
+        let already_valid = {
+            let read_guard = acquire_cohere_read(cancel.as_ref()).await?;
+            let path_for_check = path.clone();
+            let files = bundle.files;
+            tokio::task::spawn_blocking(move || {
+                let _guard = read_guard;
+                let mut valid = [false; 4];
+                for (slot, file) in valid.iter_mut().zip(files) {
+                    *slot = verify_file_receipt(&path_for_check.join(file.name), file).is_some();
+                }
+                valid
+            })
+            .await
+            .map_err(|e| SttError::ModelDownload(e.to_string()))?
+        };
+
+        // Stream missing/corrupt files into unique `.tmp.<uuid>` staging paths
+        // completely OUTSIDE COHERE_LOCK so concurrent inference on any Cohere
+        // model proceeds unimpeded.
         let progress = std::sync::Arc::new(on_progress);
-        let mut receipts = Vec::new();
-        for file in bundle.files {
+        let mut staged: Vec<(CohereFile, PathBuf, ModelTmpCleanupGuard)> = Vec::new();
+        for (file, is_valid) in bundle.files.into_iter().zip(already_valid) {
             if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 return Err(SttError::Cancelled);
             }
-            let destination = path.join(file.name);
-            let verify_path = destination.clone();
-            let valid =
-                tokio::task::spawn_blocking(move || verify_file_receipt(&verify_path, file))
-                    .await
-                    .map_err(|e| SttError::ModelDownload(e.to_string()))?;
-            if let Some(receipt) = valid {
-                receipts.push(receipt);
+            if is_valid {
                 continue;
-            }
-            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                return Err(SttError::Cancelled);
             }
             let progress = progress.clone();
             let staging = path.join(format!("{}.tmp.{}", file.name, uuid::Uuid::new_v4()));
-            let mut staging_guard = ModelTmpCleanupGuard::new(staging.clone());
+            let staging_guard = ModelTmpCleanupGuard::new(staging.clone());
             medical_core::net::download_file_cancellable(
                 &format!(
                     "https://huggingface.co/CohereLabs/{id}/resolve/{}/{}",
@@ -1564,16 +1706,30 @@ where
                     "Cohere model file size mismatch".into(),
                 ));
             }
+            staged.push((file, staging, staging_guard));
+        }
+
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(SttError::Cancelled);
+        }
+
+        // Acquire exclusive write lock ONLY for the fast local rename + receipt
+        // publication step.
+        let _write_guard = acquire_cohere_write(cancel.as_ref()).await?;
+        let _ = tokio::fs::remove_file(path.join("verified-bundle.json")).await;
+        for (file, staging, mut staging_guard) in staged {
+            let destination = path.join(file.name);
             tokio::fs::rename(&staging, &destination)
                 .await
                 .map_err(|e| SttError::ModelDownload(e.to_string()))?;
             staging_guard.defuse();
+        }
+        let mut receipts = Vec::with_capacity(bundle.files.len());
+        for file in bundle.files {
+            let destination = path.join(file.name);
             receipts.push(file_receipt(&destination, file).ok_or_else(|| {
                 SttError::ModelDownload("Cohere model metadata changed after verification".into())
             })?);
-        }
-        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            return Err(SttError::Cancelled);
         }
         write_receipt(
             &path.join("verified-bundle.json"),
@@ -1595,7 +1751,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(), SttError>>,
 {
-    let _guard = COHERE_LOCK.lock().await;
+    let _guard = COHERE_LOCK.write().await;
     let _settings = cohere_settings_lock().await;
     check_active().await?;
     let path = if id == COHERE_RUNTIME_ID {
@@ -1624,7 +1780,7 @@ mod cohere_model_tests {
         let id = "cohere-transcribe-2.0";
         let path = cohere_model_path(root.path(), id).unwrap();
         std::fs::create_dir_all(&path).unwrap();
-        let inference = COHERE_LOCK.lock().await;
+        let inference = COHERE_LOCK.read().await;
         let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let check = active.clone();
         let data_dir = root.path().to_owned();
@@ -2348,8 +2504,35 @@ mod tests {
             "zero-byte pyannote file must not report downloaded"
         );
 
+        // Truncated catalog files must ALSO report not downloaded.
         std::fs::write(&whisper_file, b"weights").unwrap();
         std::fs::write(&pyannote_file, b"onnx").unwrap();
+        assert!(
+            !available_whisper_models(dir.path())
+                .iter()
+                .find(|m| m.id == "base")
+                .unwrap()
+                .downloaded,
+            "truncated whisper catalog file must not report downloaded"
+        );
+        assert!(
+            !available_pyannote_models(dir.path())
+                .iter()
+                .find(|m| m.id == "pyannote-segmentation")
+                .unwrap()
+                .downloaded,
+            "truncated pyannote catalog file must not report downloaded"
+        );
+
+        // Exact catalog sizes (sparse files) report downloaded = true.
+        std::fs::File::create(&whisper_file)
+            .unwrap()
+            .set_len(147_951_465)
+            .unwrap();
+        std::fs::File::create(&pyannote_file)
+            .unwrap()
+            .set_len(5_983_836)
+            .unwrap();
         assert!(
             available_whisper_models(dir.path())
                 .iter()
@@ -2482,7 +2665,7 @@ mod tests {
         }
 
         // 2. Cancelling while waiting on COHERE_LOCK aborts cleanly instead of hanging.
-        let lock_holder = COHERE_LOCK.lock().await;
+        let lock_holder = COHERE_LOCK.write().await;
         let wait_token = tokio_util::sync::CancellationToken::new();
         let cancel_trigger = wait_token.clone();
         let data_dir = dir.path().to_path_buf();
@@ -2521,5 +2704,106 @@ mod tests {
         assert!(!runtime_part.exists());
         assert!(!model_tmp.exists());
         assert!(model_real.exists());
+    }
+
+    #[tokio::test]
+    async fn download_model_rejects_size_mismatch_and_html_payloads_and_cleans_staging() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/short.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![1u8; 32]))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/html.bin"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_body_bytes(b"  <!DOCTYPE html><html><body>Login</body></html>".to_vec()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/exact.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0xAB; 64]))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Wrong size rejected and staging file cleaned up.
+        let short_dest = dir.path().join("models/whisper/short.bin");
+        let err = download_model_cancellable_with_size(
+            &format!("{}/short.bin", server.uri()),
+            &short_dest,
+            Some(64),
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("size mismatch must be rejected");
+        assert!(
+            err.to_string().contains("size mismatch"),
+            "unexpected error: {err}"
+        );
+        assert!(!short_dest.exists());
+        assert!(
+            std::fs::read_dir(short_dest.parent().unwrap())
+                .unwrap()
+                .next()
+                .is_none(),
+            "temp file must be cleaned up on size mismatch"
+        );
+
+        // HTML payload masquerading as octet-stream rejected and cleaned up.
+        let html_dest = dir.path().join("models/whisper/html.bin");
+        let err = download_model_cancellable_with_size(
+            &format!("{}/html.bin", server.uri()),
+            &html_dest,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("HTML payload must be rejected");
+        assert!(
+            err.to_string().contains("HTML/XML"),
+            "unexpected error: {err}"
+        );
+        assert!(!html_dest.exists());
+
+        // Exact size binary succeeds.
+        let exact_dest = dir.path().join("models/whisper/exact.bin");
+        download_model_cancellable_with_size(
+            &format!("{}/exact.bin", server.uri()),
+            &exact_dest,
+            Some(64),
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("exact-size binary download should succeed");
+        assert_eq!(std::fs::read(&exact_dest).unwrap(), vec![0xAB; 64]);
+    }
+
+    #[tokio::test]
+    async fn cohere_lock_allows_concurrent_readers_and_serializes_writers() {
+        let r1 = COHERE_LOCK.read().await;
+        let r2 = tokio::time::timeout(std::time::Duration::from_millis(200), COHERE_LOCK.read())
+            .await
+            .expect("second concurrent reader must not block behind first reader");
+        assert!(
+            COHERE_LOCK.try_write().is_err(),
+            "writer must wait while readers are active"
+        );
+        drop(r1);
+        drop(r2);
+        assert!(
+            COHERE_LOCK.try_write().is_ok(),
+            "writer proceeds once readers drop"
+        );
     }
 }

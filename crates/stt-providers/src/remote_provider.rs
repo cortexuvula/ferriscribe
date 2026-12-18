@@ -184,6 +184,58 @@ impl UrlCache {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         *self.slot.lock().await = None;
     }
+
+    /// Evict the cached URL if it still matches `failed_url` (e.g. after an
+    /// `EndpointOffline` transport error when roaming off clinic LAN), so the
+    /// next retry re-probes LAN → Tailscale immediately instead of hitting the
+    /// dead address for the rest of the 30 s TTL.
+    async fn invalidate_url(&self, failed_url: &str) {
+        let mut guard = self.slot.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|(_, entry)| entry.url == failed_url)
+        {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+            *guard = None;
+        }
+    }
+}
+
+fn build_http_client() -> AppResult<Client> {
+    Client::builder()
+        .pool_max_idle_per_host(4)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(TRANSCRIBE_TIMEOUT)
+        // Never follow HTTP redirects automatically: a misconfigured or hostile
+        // local proxy returning 3xx to a public host must not bypass the
+        // local-only endpoint policy or leak requests externally.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| AppError::stt_provider(format!("Failed to build HTTP client: {e}")))
+}
+
+fn validate_remote_host(host: &str, allow_public: bool) -> AppResult<()> {
+    medical_core::endpoint_policy::validate_local_endpoint(host, allow_public)
+        .map_err(|e| AppError::invalid_endpoint_for(e, "stt_remote_host"))?;
+    medical_core::types::endpoint::validate_host_syntax(host).map_err(AppError::InvalidInput)?;
+    Ok(())
+}
+
+fn validate_remote_endpoint(ep: &RemoteEndpoint, allow_public: bool) -> AppResult<()> {
+    medical_core::endpoint_policy::validate_endpoint_pair(
+        ep.lan.as_deref(),
+        ep.tailscale.as_deref(),
+        allow_public,
+    )
+    .map_err(|err| AppError::invalid_endpoint_for(err, "stt_remote_host"))?;
+    for host in [ep.lan.as_deref(), ep.tailscale.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        medical_core::types::endpoint::validate_host_syntax(host)
+            .map_err(AppError::InvalidInput)?;
+    }
+    Ok(())
 }
 
 /// Remote STT provider that sends audio to an OpenAI-compatible Whisper server.
@@ -203,6 +255,10 @@ pub struct RemoteSttProvider {
     test_diarizer: Option<TestDiarizer>,
     /// Fallback static base URL used when no `endpoint` is configured.
     base_url: String,
+    /// Fallback static API key for `base_url` when `endpoint` is cleared back
+    /// to `None` via [`set_endpoint`](Self::set_endpoint). Never sent to a
+    /// `RemoteEndpoint` whose own `bearer` is `None`.
+    static_api_key: Option<String>,
     model: String,
     segmentation_model_path: PathBuf,
     embedding_model_path: PathBuf,
@@ -218,9 +274,9 @@ impl RemoteSttProvider {
     /// Create a new remote STT provider targeting `host:port`.
     ///
     /// Validates that `host` is a LAN/private address unless `allow_public` is true
-    /// (see [`medical_core::endpoint_policy::validate_local_endpoint`]). The HTTP
-    /// client is configured with a 10-second connect timeout and 600-second request
-    /// timeout to accommodate long audio files.
+    /// (see [`medical_core::endpoint_policy::validate_local_endpoint`]), and always
+    /// validates bare host syntax. The HTTP client is configured with a 10-second
+    /// connect timeout, 600-second request timeout, and redirects disabled.
     pub fn new(
         host: &str,
         port: u16,
@@ -231,24 +287,18 @@ impl RemoteSttProvider {
         embedding_model_path: PathBuf,
     ) -> AppResult<Self> {
         if !host.is_empty() {
-            medical_core::endpoint_policy::validate_local_endpoint(host, allow_public)
-                .map_err(|e| AppError::invalid_endpoint_for(e, "stt_remote_host"))?;
+            validate_remote_host(host, allow_public)?;
         }
         let host = if host.is_empty() { "localhost" } else { host };
         let base_url = http_url(host, port);
-
-        let client = Client::builder()
-            .pool_max_idle_per_host(4)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(TRANSCRIBE_TIMEOUT)
-            .build()
-            .map_err(|e| AppError::stt_provider(format!("Failed to build HTTP client: {e}")))?;
+        let client = build_http_client()?;
 
         Ok(Self {
             client,
             #[cfg(test)]
             test_diarizer: None,
             base_url,
+            static_api_key: api_key.clone(),
             model: model.to_string(),
             segmentation_model_path,
             embedding_model_path,
@@ -276,40 +326,37 @@ impl RemoteSttProvider {
         ep: Option<RemoteEndpoint>,
     ) -> AppResult<Self> {
         if !host.is_empty() {
-            medical_core::endpoint_policy::validate_local_endpoint(host, allow_public)
-                .map_err(|e| AppError::invalid_endpoint_for(e, "stt_remote_host"))?;
+            validate_remote_host(host, allow_public)?;
         }
         // Same policy set_endpoint enforces: an endpoint supplied at
-        // construction must not smuggle a public host past validation
-        // (its bearer would then be sent to an unvalidated host).
+        // construction must not smuggle a public or malformed host past
+        // validation (its bearer would then be sent to an unvalidated host).
         if let Some(ref e) = ep {
-            medical_core::endpoint_policy::validate_endpoint_pair(
-                e.lan.as_deref(),
-                e.tailscale.as_deref(),
-                allow_public,
-            )
-            .map_err(|err| AppError::invalid_endpoint_for(err, "stt_remote_host"))?;
+            validate_remote_endpoint(e, allow_public)?;
         }
         let host = if host.is_empty() { "localhost" } else { host };
         let base_url = http_url(host, port);
-        let client = Client::builder()
-            .pool_max_idle_per_host(4)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(TRANSCRIBE_TIMEOUT)
-            .build()
-            .map_err(|e| AppError::stt_provider(format!("Failed to build HTTP client: {e}")))?;
+        let client = build_http_client()?;
+        // Prefer the endpoint's own bearer if present, falling back to the
+        // caller-supplied `api_key`. Keep `static_api_key` so clearing the
+        // endpoint via `set_endpoint(None, ...)` restores static-server auth.
+        let effective_api_key = ep
+            .as_ref()
+            .and_then(|e| e.bearer.clone())
+            .or_else(|| api_key.clone());
         Ok(Self {
             client,
             #[cfg(test)]
             test_diarizer: None,
             base_url,
+            static_api_key: api_key,
             model: model.to_string(),
             segmentation_model_path,
             embedding_model_path,
             url_cache: Arc::new(UrlCache::default()),
             route: RwLock::new(Route {
                 endpoint: ep,
-                api_key,
+                api_key: effective_api_key,
                 engine: None,
             }),
         })
@@ -363,14 +410,16 @@ impl RemoteSttProvider {
         allow_public: bool,
     ) -> AppResult<()> {
         if let Some(ref e) = ep {
-            medical_core::endpoint_policy::validate_endpoint_pair(
-                e.lan.as_deref(),
-                e.tailscale.as_deref(),
-                allow_public,
-            )
-            .map_err(|err| AppError::invalid_endpoint_for(err, "stt_remote_host"))?;
+            validate_remote_endpoint(e, allow_public)?;
         }
-        let api_key = ep.as_ref().and_then(|e| e.bearer.clone());
+        // When routing to a RemoteEndpoint, use its bearer exclusively (never
+        // leak a custom server's static API key to an unrelated paired/local
+        // endpoint). When clearing back to None (static `base_url`), restore
+        // the static API key captured at construction.
+        let api_key = match ep.as_ref() {
+            Some(e) => e.bearer.clone(),
+            None => self.static_api_key.clone(),
+        };
         self.url_cache.clear().await;
         *self.route.write().await = Route {
             endpoint: ep,
@@ -381,7 +430,8 @@ impl RemoteSttProvider {
     }
 
     fn diarization_available(&self) -> bool {
-        self.segmentation_model_path.exists() && self.embedding_model_path.exists()
+        crate::models::is_downloaded_file(&self.segmentation_model_path)
+            && crate::models::is_downloaded_file(&self.embedding_model_path)
     }
 
     /// What the next request from this provider will target — the identity
@@ -464,7 +514,8 @@ impl BoundRemote {
     }
 
     fn diarization_available(&self) -> bool {
-        self.segmentation_model_path.exists() && self.embedding_model_path.exists()
+        crate::models::is_downloaded_file(&self.segmentation_model_path)
+            && crate::models::is_downloaded_file(&self.embedding_model_path)
     }
 
     async fn post_audio(
@@ -514,11 +565,12 @@ impl BoundRemote {
             return Err(AppError::Cancelled);
         }
 
-        // Stage 1: resample to 16 kHz mono f32, trim silence, convert to
-        // i16, and encode the PCM WAV — on the blocking pool (these passes
-        // are O(samples) CPU and previously ran inline on the async
-        // runtime). The i16 samples come back for local diarization.
+        // Stage 1: resample to 16 kHz mono f32, boost quiet input, trim
+        // trailing silence (skipped when explicitly targeting Cohere to match
+        // `CohereLocalSttProvider`), convert to i16, and encode the PCM WAV —
+        // on the blocking pool. The i16 samples come back for local diarization.
         let cancel_prep = cancel.clone();
+        let skip_silence_trim = self.route.engine == Some(LocalSttEngine::Cohere);
         let (wav_bytes, samples_i16) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(AppError::Cancelled),
@@ -527,14 +579,17 @@ impl BoundRemote {
                 if cancel_prep.is_cancelled() {
                     return None;
                 }
-                // Boost quiet input first: the silence gate below is absolute, so
-                // a low-level recording would otherwise be trimmed to a 0.5 s stub.
+                // Boost quiet input first so low-level loopback recordings
+                // clear the silence gate and preserve i16 dynamic range.
                 let gain = audio_prep::boost_quiet_audio(&mut audio_16k_raw);
                 if gain > 1.0 {
                     tracing::info!(gain, "boosted quiet recording before silence gate");
                 }
-                let audio_16k =
-                    audio_prep::trim_trailing_silence(&audio_16k_raw, audio_prep::SILENCE_RMS);
+                let audio_16k = if skip_silence_trim {
+                    audio_16k_raw
+                } else {
+                    audio_prep::trim_trailing_silence(&audio_16k_raw, audio_prep::SILENCE_RMS)
+                };
                 if cancel_prep.is_cancelled() {
                     return None;
                 }
@@ -553,15 +608,25 @@ impl BoundRemote {
             return Err(AppError::Cancelled);
         }
 
-        // Stage 2: POST to the Whisper server (cancellable via tokio::select!).
-        let parsed = self
+        // Stage 2: POST to the remote STT server (cancellable via tokio::select!).
+        // On EndpointOffline, evict the cached URL so a retry after roaming off
+        // clinic LAN immediately re-probes LAN → Tailscale.
+        let parsed = match self
             .post_audio(
                 &resolved_server,
                 wav_bytes,
                 config.language.as_deref(),
                 &cancel,
             )
-            .await?;
+            .await
+        {
+            Ok(parsed) => parsed,
+            Err(e @ AppError::EndpointOffline { .. }) => {
+                self.url_cache.invalidate_url(&resolved_server).await;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
 
         // Capture the server's full-text field (if any) before consuming `parsed.segments`.
         let remote_engine = parsed.engine.clone();
@@ -583,28 +648,40 @@ impl BoundRemote {
         let server_text = parsed.text.clone();
         let server_language = parsed.language.clone();
 
-        // Convert the server's segments into `WhisperSegment`s so they can be
-        // handed to the existing `merge_segments_with_speakers` helper, which
-        // outputs `TranscriptSegment`s with a `speaker` field filled in when
-        // diarization turns are available.
-        let whisper_segments: Vec<WhisperSegment> = parsed
-            .segments
-            .into_iter()
-            .filter_map(|s| {
-                let text = s.text?;
-                if text.trim().is_empty() {
-                    return None;
-                }
-                Some(WhisperSegment {
-                    start: s.start as f64,
-                    end: s.end as f64,
-                    text,
-                })
-            })
-            .collect();
+        // Validate and trim the server's segments into `WhisperSegment`s so
+        // invalid/inverted timestamps never silently break speaker overlap.
+        let mut whisper_segments: Vec<WhisperSegment> = Vec::with_capacity(parsed.segments.len());
+        for s in parsed.segments {
+            let start = s.start as f64;
+            let end = s.end as f64;
+            if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start {
+                return Err(AppError::stt_provider("Invalid remote segment timestamps"));
+            }
+            let Some(text) = s.text else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            whisper_segments.push(WhisperSegment {
+                start,
+                end,
+                text: trimmed.to_owned(),
+            });
+        }
+
+        let is_cohere = remote_engine.as_deref() == Some("cohere");
+        // Use the word-span attribution path ONLY for Cohere or when the server
+        // returned no segments at all. OpenAI-compatible Whisper servers that
+        // return both `segments` and `words` must not lose clause timestamps or
+        // fail diarization when word tokens don't byte-align with `text`.
+        let use_word_spans = !words.is_empty() && (is_cohere || whisper_segments.is_empty());
 
         let full_text = server_text.unwrap_or_else(|| {
-            let source = if words.is_empty() {
+            let source = if use_word_spans {
+                &words
+            } else if !whisper_segments.is_empty() {
                 &whisper_segments
             } else {
                 &words
@@ -621,12 +698,32 @@ impl BoundRemote {
         // Stage 3: local diarization if requested and models present.
         // Track whether diarization was actually attempted (models present and
         // diarize requested) vs. skipped. An empty speaker_turns after a
-        // successful run just means a single speaker was detected — that's not
-        // a failure and must not trigger a "models missing" warning.
-        let (speaker_turns, diarization_attempted, diarization_failed) = if config.diarize
-            && self.diarization_available()
-            && (words.is_empty() || word_alignment_complete)
-        {
+        // successful run means no speech turns were detected (single-speaker
+        // recordings emit `"Speaker 1"` turns) — that's not a failure and must
+        // not trigger a "models missing" warning.
+        //
+        // Check `models_available` FIRST so missing pyannote models always
+        // surface as Skipped (`models_unavailable`) rather than
+        // `word_alignment_incomplete`.
+        let models_available = self.diarization_available();
+        let alignment_blocks_diarization = (use_word_spans && !word_alignment_complete)
+            || (is_cohere
+                && words.is_empty()
+                && whisper_segments.is_empty()
+                && !full_text.is_empty());
+
+        let (speaker_turns, diarization_attempted, diarization_failed) = if !config.diarize {
+            (Vec::new(), false, None)
+        } else if !models_available {
+            warn!("Diarization requested but pyannote models not found — skipping");
+            (Vec::new(), false, None)
+        } else if alignment_blocks_diarization {
+            (
+                Vec::new(),
+                false,
+                Some("word_alignment_incomplete".to_string()),
+            )
+        } else {
             let seg_path = self.segmentation_model_path.clone();
             let emb_path = self.embedding_model_path.clone();
             let audio_for_diarize = samples_i16;
@@ -654,31 +751,36 @@ impl BoundRemote {
                 }
             };
             (turns, true, failure)
-        } else {
-            if config.diarize && !self.diarization_available() {
-                warn!("Diarization requested but pyannote models not found — skipping");
-            }
-            (
-                Vec::new(),
-                false,
-                if config.diarize && !words.is_empty() && !word_alignment_complete {
-                    Some("word_alignment_incomplete".to_string())
-                } else {
-                    None
-                },
-            )
         };
 
         // Word spans preserve the server's verbatim text, including untimed punctuation.
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        let merged: Vec<TranscriptSegment> = if words.is_empty() {
-            merge::merge_segments_with_speakers(&whisper_segments, &speaker_turns)
+        let mut merged: Vec<TranscriptSegment> = if use_word_spans {
+            if word_alignment_complete {
+                merge::merge_words_with_speakers(&full_text, &words, &speaker_turns)
+                    .unwrap_or_default()
+            } else if !whisper_segments.is_empty() && !is_cohere {
+                merge::merge_segments_with_speakers(&whisper_segments, &speaker_turns)
+            } else {
+                Vec::new()
+            }
         } else {
-            // Incomplete alignment must never publish a partial transcript as labeled speech.
-            merge::merge_words_with_speakers(&full_text, &words, &speaker_turns).unwrap_or_default()
+            merge::merge_segments_with_speakers(&whisper_segments, &speaker_turns)
         };
+        // Match `CohereLocalSttProvider`: when falling back with empty segments
+        // and non-empty text (e.g. incomplete word alignment or text-only
+        // server response), emit one unlabeled `[0.0..duration]` segment.
+        if merged.is_empty() && !full_text.is_empty() {
+            merged.push(TranscriptSegment {
+                text: full_text.clone(),
+                start: 0.0,
+                end: duration,
+                speaker: None,
+                confidence: None,
+            });
+        }
 
         info!(
             segments = merged.len(),
@@ -708,7 +810,8 @@ impl BoundRemote {
                 // the failure is swallowed (labels dropped, transcription
                 // still succeeds) but must remain observable so callers can
                 // surface it; distinguishable from a successful run that
-                // collapsed to a single speaker (no labels, no failure).
+                // detected no speech turns (no labels, no failure; single-
+                // speaker recordings emit `"Speaker 1"`).
                 "diarization_failed": diarization_failed,
             }),
         })
@@ -817,7 +920,7 @@ mod tests {
         assert!(err.is_err(), "public ep.lan must be rejected");
     }
 
-    fn dummy_audio() -> AudioData {
+    pub(super) fn dummy_audio() -> AudioData {
         // 1 second of silent 16 kHz mono f32.
         AudioData {
             samples: vec![0.0_f32; 16_000],
@@ -826,7 +929,7 @@ mod tests {
         }
     }
 
-    fn verbose_body() -> serde_json::Value {
+    pub(super) fn verbose_body() -> serde_json::Value {
         serde_json::json!({
             "text": "Hello patient.",
             "segments": [
@@ -837,7 +940,7 @@ mod tests {
         })
     }
 
-    fn provider_at(base: &str, api_key: Option<String>) -> RemoteSttProvider {
+    pub(super) fn provider_at(base: &str, api_key: Option<String>) -> RemoteSttProvider {
         // Strip the http:// prefix to feed RemoteSttProvider::new which re-adds it.
         let stripped = base.trim_start_matches("http://");
         let (host, port) = stripped
@@ -1029,7 +1132,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(transcript.text, "Keep all these words.");
-        assert!(transcript.segments.is_empty());
+        assert_eq!(transcript.segments.len(), 1);
+        assert_eq!(transcript.segments[0].text, "Keep all these words.");
+        assert!(transcript.segments[0].speaker.is_none());
+        assert_eq!(transcript.segments[0].start, 0.0);
+        assert_eq!(transcript.segments[0].end, 1.0);
         assert_eq!(transcript.metadata["word_alignment_complete"], false);
     }
 
@@ -1138,7 +1245,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(partial.text, text);
-            assert!(partial.segments.is_empty());
+            assert_eq!(partial.segments.len(), 1);
+            assert_eq!(partial.segments[0].text, text);
+            assert!(partial.segments[0].speaker.is_none());
             assert_eq!(partial.metadata["diarization_attempted"], false);
             assert_eq!(
                 partial.metadata["diarization_failed"],
@@ -1758,8 +1867,11 @@ mod tests {
 
 #[cfg(test)]
 mod offline_tests {
+    use super::tests::{dummy_audio, provider_at, verbose_body};
     use super::*;
     use medical_core::error::{AppError, OfflineReason, ServiceKind};
+    use wiremock::matchers::{header, header_exists, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn transcribe_returns_endpoint_offline_when_remote_unreachable() {
@@ -1932,5 +2044,397 @@ mod offline_tests {
             Err(AppError::EndpointOffline { .. }) => {}
             other => panic!("expected Cancelled (or immediate EndpointOffline), got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn whisper_server_with_both_segments_and_words_preserves_segments_and_diarizes() {
+        use crate::diarization::SpeakerTurn;
+        let server = MockServer::start().await;
+        // Whisper server returns both `segments` (with leading spaces!) and
+        // `words` whose token doesn't align cleanly with `text` ("$5" vs "5").
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "text": "Cost is $5. Thank you.",
+                "segments": [
+                    { "start": 0.0, "end": 1.0, "text": " Cost is $5." },
+                    { "start": 1.0, "end": 2.0, "text": " Thank you." }
+                ],
+                "words": [
+                    { "start": 0.0, "end": 0.3, "word": "Cost" },
+                    { "start": 0.3, "end": 0.6, "word": "is" },
+                    { "start": 0.6, "end": 1.0, "word": "five" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = provider_at(&server.uri(), None);
+        provider.segmentation_model_path = dir.path().join("seg");
+        provider.embedding_model_path = dir.path().join("emb");
+        std::fs::write(&provider.segmentation_model_path, b"synthetic").unwrap();
+        std::fs::write(&provider.embedding_model_path, b"synthetic").unwrap();
+        provider.test_diarizer = Some(Arc::new(|| {
+            vec![
+                SpeakerTurn {
+                    start: 0.0,
+                    end: 1.0,
+                    speaker_id: 0,
+                },
+                SpeakerTurn {
+                    start: 1.0,
+                    end: 2.0,
+                    speaker_id: 1,
+                },
+            ]
+        }));
+
+        // With diarize = true: must NOT fail with word_alignment_incomplete;
+        // must preserve trimmed segments and attribute speakers.
+        let diarized = provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig {
+                    diarize: true,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("whisper segments + misaligned words must succeed");
+        assert_eq!(diarized.segments.len(), 2);
+        assert_eq!(diarized.segments[0].text, "Cost is $5.");
+        assert_eq!(diarized.segments[0].speaker.as_deref(), Some("Speaker 1"));
+        assert_eq!(diarized.segments[1].text, "Thank you.");
+        assert_eq!(diarized.segments[1].speaker.as_deref(), Some("Speaker 2"));
+        assert_eq!(diarized.metadata["diarization_attempted"], true);
+        assert!(diarized.metadata["diarization_failed"].is_null());
+
+        // With diarize = false: must preserve both segments instead of collapsing.
+        let plain = provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig {
+                    diarize: false,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("diarize=false must preserve segments");
+        assert_eq!(plain.segments.len(), 2);
+        assert_eq!(plain.segments[0].text, "Cost is $5.");
+        assert_eq!(plain.segments[1].text, "Thank you.");
+    }
+
+    #[tokio::test]
+    async fn missing_diarization_models_reports_skipped_even_when_word_alignment_incomplete() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-ferriscribe-stt-engine", "cohere")
+                    .set_body_json(serde_json::json!({
+                        "text": "Keep all these words.",
+                        "words": [{"start": 0.0, "end": 0.2, "word": "Keep"}]
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        // Provider has no pyannote models installed.
+        let provider = provider_at(&server.uri(), None);
+        let transcript = provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig {
+                    diarize: true,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(transcript.metadata["diarization_attempted"], false);
+        assert!(
+            transcript.metadata["diarization_failed"].is_null(),
+            "missing models must surface as Skipped (null failure), not word_alignment_incomplete"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_remote_segment_timestamps_are_rejected() {
+        for bad_seg in [
+            serde_json::json!({"start": -0.5, "end": 1.0, "text": "Neg"}),
+            serde_json::json!({"start": 2.0, "end": 1.0, "text": "Inverted"}),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "text": "Sample",
+                    "segments": [bad_seg]
+                })))
+                .mount(&server)
+                .await;
+            let err = provider_at(&server.uri(), None)
+                .transcribe(
+                    dummy_audio(),
+                    SttConfig::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("invalid segment timestamp must fail");
+            assert!(
+                err.to_string()
+                    .contains("Invalid remote segment timestamps"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_provider_rejects_http_redirects_without_following() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(0)
+            .mount(&target)
+            .await;
+
+        let proxy = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "Location",
+                format!("{}/v1/audio/transcriptions", target.uri()),
+            ))
+            .mount(&proxy)
+            .await;
+
+        let err = provider_at(&proxy.uri(), None)
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("redirect must be rejected");
+        assert!(
+            err.to_string().contains("redirect"),
+            "expected redirect error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn allow_public_still_rejects_malformed_host_syntax() {
+        for bad in [
+            "https://api.openai.com",
+            "api.openai.com/v1",
+            "api.openai.com:8443",
+            "bad host.com",
+        ] {
+            let err = RemoteSttProvider::new(
+                bad,
+                8080,
+                "whisper-1",
+                /* allow_public */ true,
+                None,
+                PathBuf::new(),
+                PathBuf::new(),
+            );
+            assert!(
+                matches!(err, Err(AppError::InvalidInput(_))),
+                "malformed host {bad:?} must fail even with allow_public=true"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn new_with_endpoint_uses_ep_bearer_and_set_endpoint_none_restores_static_key() {
+        // 1. new_with_endpoint with api_key=None still authenticates using ep.bearer.
+        let paired_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("Authorization", "Bearer pair-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&paired_server)
+            .await;
+        let ep = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: paired_server.address().port(),
+            bearer: Some("pair-token".into()),
+        };
+        let p = RemoteSttProvider::new_with_endpoint(
+            "127.0.0.1",
+            9,
+            "whisper-1",
+            false,
+            None,
+            PathBuf::new(),
+            PathBuf::new(),
+            Some(ep),
+        )
+        .unwrap();
+        p.transcribe(
+            dummy_audio(),
+            SttConfig::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("ep.bearer must be sent even when api_key arg is None");
+
+        // 2. Static custom server with api_key survives set_endpoint(Some(local_no_bearer))
+        //    -> set_endpoint(None) without leaking static key to local upstream OR losing it!
+        let custom_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("Authorization", "Bearer static-custom-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&custom_server)
+            .await;
+
+        let local_upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header_exists("Authorization"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&local_upstream)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&local_upstream)
+            .await;
+
+        let provider = provider_at(&custom_server.uri(), Some("static-custom-key".into()));
+        // Reroute to local upstream with bearer=None: must NOT leak static key.
+        provider
+            .set_endpoint(
+                Some(RemoteEndpoint {
+                    lan: Some("127.0.0.1".into()),
+                    tailscale: None,
+                    port: local_upstream.address().port(),
+                    bearer: None,
+                }),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("local upstream should receive no Authorization header");
+
+        // Clear endpoint back to None: must restore static-custom-key.
+        provider.set_endpoint(None, None, false).await.unwrap();
+        provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("custom server should receive restored static API key");
+    }
+
+    #[tokio::test]
+    async fn endpoint_offline_invalidates_stale_url_cache_so_retry_fails_over() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ep = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port,
+            bearer: None,
+        };
+        let provider = RemoteSttProvider::new_with_endpoint(
+            "127.0.0.1",
+            9,
+            "whisper-1",
+            false,
+            None,
+            PathBuf::new(),
+            PathBuf::new(),
+            Some(ep),
+        )
+        .unwrap();
+        // Warm cache while listener is alive.
+        let view = provider.bound().await;
+        let resolved = view.current_base_url().await.unwrap();
+        assert_eq!(resolved, format!("http://127.0.0.1:{port}"));
+        assert!(provider.url_cache.slot.lock().await.is_some());
+
+        // Shut down listener: upload hits cached URL, gets ConnectionRefused ->
+        // EndpointOffline, and MUST evict the stale cache slot!
+        drop(listener);
+        let err = view
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("dead server must return EndpointOffline");
+        assert!(matches!(err, AppError::EndpointOffline { .. }));
+        assert!(
+            provider.url_cache.slot.lock().await.is_none(),
+            "EndpointOffline must evict the stale URL cache entry"
+        );
+    }
+
+    #[test]
+    fn remote_diarization_available_rejects_zero_byte_dir_and_truncated_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir.path().join("segmentation-3.0.onnx");
+        let emb = dir.path().join("wespeaker_en_voxceleb_CAM++.onnx");
+        let p = RemoteSttProvider::new(
+            "localhost",
+            8080,
+            "whisper-1",
+            false,
+            None,
+            seg.clone(),
+            emb.clone(),
+        )
+        .unwrap();
+        assert!(!p.diarization_available());
+
+        std::fs::create_dir(&seg).unwrap();
+        std::fs::create_dir(&emb).unwrap();
+        assert!(!p.diarization_available());
+        std::fs::remove_dir(&seg).unwrap();
+        std::fs::remove_dir(&emb).unwrap();
+
+        std::fs::write(&seg, b"").unwrap();
+        std::fs::write(&emb, b"").unwrap();
+        assert!(!p.diarization_available());
+
+        std::fs::write(&seg, b"truncated").unwrap();
+        std::fs::write(&emb, b"truncated").unwrap();
+        assert!(!p.diarization_available());
+
+        std::fs::File::create(&seg)
+            .unwrap()
+            .set_len(5_983_836)
+            .unwrap();
+        std::fs::File::create(&emb)
+            .unwrap()
+            .set_len(29_292_684)
+            .unwrap();
+        assert!(p.diarization_available());
     }
 }

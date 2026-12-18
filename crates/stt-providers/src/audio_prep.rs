@@ -14,6 +14,11 @@ use rubato::{
 const TARGET_RATE: u32 = 16_000;
 const RESAMPLE_CHUNK: usize = 4096;
 
+#[inline]
+fn sanitize_sample(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
 /// Resample audio to 16 kHz mono f32 using polyphase sinc interpolation
 /// (rubato SincFixedIn with a Blackman-Harris windowed sinc).
 ///
@@ -21,21 +26,34 @@ const RESAMPLE_CHUNK: usize = 4096;
 /// no anti-aliasing filter, so frequency content between 8 kHz and the source
 /// Nyquist aliases back into the speech band, degrading consonant features
 /// that Whisper relies on.
+///
+/// Non-finite (`NaN`/`±Inf`) samples are sanitized to `0.0`. Corrupt headers
+/// with `sample_rate == 0` or `channels == 0` (or an extreme ratio rejected by
+/// rubato) return an empty buffer with a warning rather than silently
+/// misinterpreting the buffer as 16 kHz audio.
 pub fn to_16k_mono_f32(audio: &AudioData) -> Vec<f32> {
     if audio.samples.is_empty() {
         return Vec::new();
     }
-    let channels = audio.channels.max(1) as usize;
+    if audio.sample_rate == 0 || audio.channels == 0 {
+        tracing::warn!(
+            sample_rate = audio.sample_rate,
+            channels = audio.channels,
+            "invalid audio header (zero sample_rate or channels); returning empty buffer"
+        );
+        return Vec::new();
+    }
+    let channels = audio.channels as usize;
     let mono: Vec<f32> = if channels > 1 {
         audio
             .samples
             .chunks_exact(channels)
-            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+            .map(|frame| frame.iter().map(|&s| sanitize_sample(s)).sum::<f32>() / channels as f32)
             .collect()
     } else {
-        audio.samples.clone()
+        audio.samples.iter().map(|&s| sanitize_sample(s)).collect()
     };
-    if audio.sample_rate == TARGET_RATE {
+    if mono.is_empty() || audio.sample_rate == TARGET_RATE {
         return mono;
     }
 
@@ -50,14 +68,17 @@ pub fn to_16k_mono_f32(audio: &AudioData) -> Vec<f32> {
     let mut resampler = match SincFixedIn::<f32>::new(ratio, 2.0, params, RESAMPLE_CHUNK, 1) {
         Ok(r) => r,
         Err(_) => {
-            // Extremely unusual ratio (e.g. source_rate near zero); fall back
-            // to returning the mono source unchanged rather than panicking.
-            return mono;
+            tracing::warn!(
+                sample_rate = audio.sample_rate,
+                "unsupported sample rate for 16 kHz resampling; returning empty buffer"
+            );
+            return Vec::new();
         }
     };
 
-    let expected_out = ((mono.len() as f64) * ratio).ceil() as usize + RESAMPLE_CHUNK;
-    let mut out: Vec<f32> = Vec::with_capacity(expected_out);
+    let delay = resampler.output_delay();
+    let expected_len = ((mono.len() as f64) * ratio).round() as usize;
+    let mut out: Vec<f32> = Vec::with_capacity(delay + expected_len + RESAMPLE_CHUNK);
     let mut in_buf = vec![vec![0.0_f32; RESAMPLE_CHUNK]];
     let mut pos = 0;
     while pos + RESAMPLE_CHUNK <= mono.len() {
@@ -67,7 +88,7 @@ pub fn to_16k_mono_f32(audio: &AudioData) -> Vec<f32> {
         }
         pos += RESAMPLE_CHUNK;
     }
-    // Zero-pad the final fractional chunk so the resampler flushes cleanly.
+    // Zero-pad the final fractional chunk so the resampler processes all input.
     if pos < mono.len() {
         let tail = mono.len() - pos;
         in_buf[0][..tail].copy_from_slice(&mono[pos..]);
@@ -76,31 +97,59 @@ pub fn to_16k_mono_f32(audio: &AudioData) -> Vec<f32> {
             out.extend_from_slice(&o[0]);
         }
     }
-    out
+    // Flush the resampler's internal filter delay if exact-chunk input or a
+    // large tail left samples buffered inside rubato.
+    while out.len() < delay + expected_len {
+        in_buf[0].fill(0.0);
+        match resampler.process(&in_buf, None) {
+            Ok(o) if !o[0].is_empty() => out.extend_from_slice(&o[0]),
+            _ => break,
+        }
+    }
+    let start = delay.min(out.len());
+    let end = (start + expected_len).min(out.len());
+    out[start..end].to_vec()
 }
 
 /// Convert f32 PCM samples to i16 (for diarization APIs that expect i16 input).
 pub fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
     samples
         .iter()
-        .map(|&s| (s * 32_767.0).clamp(-32_768.0, 32_767.0) as i16)
+        .map(|&s| (sanitize_sample(s) * 32_767.0).clamp(-32_768.0, 32_767.0) as i16)
         .collect()
 }
 
-/// RMS gate below which a one-second window counts as silence (~-40 dBFS).
+/// RMS gate below which a 200 ms window counts as silence (~-52 dBFS).
 ///
-/// Callers must run [`boost_quiet_audio`] first: the gate is absolute, so a
-/// recording captured through a low-level input would otherwise read as
-/// silence end to end.
-pub const SILENCE_RMS: f32 = 0.01;
+/// Lower than the legacy 0.01 (-40 dBFS) 1 s gate so quiet or distant patient
+/// closing remarks (typically -48 to -42 dBFS) and brief final words survive
+/// even when an earlier near-mic speaker prevents [`boost_quiet_audio`] from
+/// boosting the recording. Callers should still run [`boost_quiet_audio`]
+/// first so very quiet loopback captures (~-56 dBFS) clear the gate too.
+pub const SILENCE_RMS: f32 = 0.0025;
 
 /// RMS the loudest one-second window is boosted to when a recording is quiet.
-/// 0.02 ≈ -34 dBFS — twice the gate, so quiet speech survives it.
+/// 0.02 ≈ -34 dBFS — well above the gate, so quiet speech survives it.
 const NORMALIZE_TARGET_RMS: f32 = 0.02;
 
 /// Ceiling on the boost (20 dB). A recording whose loudest window stays under
-/// `SILENCE_RMS / MAX_BOOST_GAIN` (~-60 dBFS) is treated as genuinely silent.
+/// `SILENCE_RMS / MAX_BOOST_GAIN` (~-72 dBFS) is treated as genuinely silent.
 const MAX_BOOST_GAIN: f32 = 10.0;
+
+#[inline]
+fn window_rms(window: &[f32]) -> f32 {
+    if window.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = window
+        .iter()
+        .map(|&s| {
+            let s = sanitize_sample(s);
+            s * s
+        })
+        .sum();
+    (sum_sq / window.len() as f32).sqrt()
+}
 
 /// Peak window RMS over `samples`, scanning in one-second windows.
 fn loudest_window_rms(samples: &[f32]) -> f32 {
@@ -112,8 +161,7 @@ fn loudest_window_rms(samples: &[f32]) -> f32 {
     let mut pos = 0;
     while pos < samples.len() {
         let end = (pos + WINDOW).min(samples.len());
-        let window = &samples[pos..end];
-        let rms = (window.iter().map(|s| s * s).sum::<f32>() / window.len() as f32).sqrt();
+        let rms = window_rms(&samples[pos..end]);
         loudest = loudest.max(rms);
         pos = end;
     }
@@ -124,14 +172,21 @@ fn loudest_window_rms(samples: &[f32]) -> f32 {
 /// [`NORMALIZE_TARGET_RMS`], returning the gain applied (1.0 = untouched).
 ///
 /// Microphones and virtual loopback devices can deliver speech around -56 dBFS
-/// RMS. Every window then sits below [`SILENCE_RMS`], so
-/// [`trim_trailing_silence`] treats the whole recording as silent and reduces
-/// an hour of speech to a 0.5 s stub. Boosting first also gives Whisper a
-/// healthier input level. Audio already at or above the target is left alone,
-/// and the gain is capped so digital near-silence isn't blown up into noise.
+/// RMS. Boosting first gives Whisper/Cohere a healthier input level and keeps
+/// quiet captures above [`SILENCE_RMS`]. Audio already at or above the target
+/// is left alone (except any non-finite samples are zeroed), the gain is capped
+/// at [`MAX_BOOST_GAIN`] so digital near-silence isn't blown up into noise, and
+/// boosted samples are clamped to `[-1.0, 1.0]` so transients never clip out of
+/// range.
 pub fn boost_quiet_audio(samples: &mut [f32]) -> f32 {
     if samples.is_empty() {
         return 1.0;
+    }
+    // Sanitize non-finite samples so NaN/Inf cannot propagate into RMS or STT.
+    for s in samples.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
     }
     let loudest = loudest_window_rms(samples);
     if loudest >= NORMALIZE_TARGET_RMS || loudest <= 0.0 {
@@ -139,48 +194,48 @@ pub fn boost_quiet_audio(samples: &mut [f32]) -> f32 {
     }
     let gain = (NORMALIZE_TARGET_RMS / loudest).min(MAX_BOOST_GAIN);
     for s in samples.iter_mut() {
-        *s *= gain;
+        *s = (*s * gain).clamp(-1.0, 1.0);
     }
     gain
 }
 
 /// Trim trailing silence from 16 kHz mono f32 audio.
 ///
-/// Scans backward from the end of the buffer in 1-second windows
-/// (16,000 samples). If a window's RMS energy is below the threshold,
-/// it's considered silence and removed. The scan continues backward
-/// until a window exceeds the threshold or the entire buffer is consumed
-/// (in which case the original is returned unchanged).
+/// Scans backward from the end of the buffer in 200 ms windows (3,200 samples).
+/// Using short 200 ms windows avoids diluting brief closing words ("yes"/"no")
+/// with surrounding silence. If a window's RMS energy is below `threshold`,
+/// it is considered silence and removed. The scan continues backward until a
+/// window meets or exceeds `threshold` or the entire buffer is consumed — in
+/// the all-silent case, the buffer is truncated to a 0.5 s minimal stub
+/// (`8,000` samples, or the full buffer if shorter) so Whisper does not
+/// hallucinate loops over minutes of dead air.
 ///
-/// This prevents whisper.cpp from hallucinating repetition loops on
-/// the trailing silence after a conversation ends (the #1 cause of
-/// "so so so" and "I see a counsellor..." ×100 patterns).
-///
-/// A minimum 0.5s tail pad is kept after the last audible window so
-/// final words aren't cut off mid-syllable.
+/// A 1.0 s hangover pad (`16,000` samples) is kept after the last audible
+/// window so quiet trailing consonants and breaths are never cut off.
 ///
 /// # Parameters
 /// - `samples`: 16 kHz mono f32 PCM
-/// - `threshold`: RMS energy threshold below which a window is silent.
-///   0.01 ≈ -40 dBFS — catches room tone but preserves quiet speech.
+/// - `threshold`: RMS energy threshold below which a 200 ms window is silent.
+///   [`SILENCE_RMS`] (0.0025 ≈ -52 dBFS) trims dead room tone while preserving
+///   quiet/distant patient closing remarks.
 pub fn trim_trailing_silence(samples: &[f32], threshold: f32) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
-    const WINDOW: usize = 16_000; // 1 second at 16 kHz
-    const TAIL_PAD: usize = 8_000; // 0.5 second pad
+    const WINDOW: usize = 3_200; // 200 ms at 16 kHz
+    const TAIL_PAD: usize = 16_000; // 1.0 s hangover after last audible window
+    const ALL_SILENT_STUB: usize = 8_000; // 0.5 s minimal stub when all-silent
 
     let total = samples.len();
     if total <= WINDOW {
         return samples.to_vec();
     }
 
-    // Scan backward from the end in 1-second windows.
+    // Scan backward from the end in 200 ms windows.
     let mut last_audible_end = None;
     let mut pos = total;
     while pos >= WINDOW {
-        let window = &samples[pos - WINDOW..pos];
-        let rms = (window.iter().map(|s| s * s).sum::<f32>() / WINDOW as f32).sqrt();
+        let rms = window_rms(&samples[pos - WINDOW..pos]);
         if rms >= threshold {
             last_audible_end = Some(pos);
             break;
@@ -189,11 +244,10 @@ pub fn trim_trailing_silence(samples: &[f32], threshold: f32) -> Vec<f32> {
     }
 
     // Inspect any leading partial window (< WINDOW samples) that the full-window
-    // backward scan did not reach, so short utterances followed by >= 1 s of
-    // trailing silence are not mistaken for an all-silent recording.
+    // backward scan did not reach, so short utterances followed by trailing
+    // silence are not mistaken for an all-silent recording.
     if last_audible_end.is_none() && pos > 0 {
-        let window = &samples[..pos];
-        let rms = (window.iter().map(|s| s * s).sum::<f32>() / pos as f32).sqrt();
+        let rms = window_rms(&samples[..pos]);
         if rms >= threshold {
             last_audible_end = Some(pos);
         }
@@ -201,16 +255,16 @@ pub fn trim_trailing_silence(samples: &[f32], threshold: f32) -> Vec<f32> {
 
     match last_audible_end {
         None => {
-            // Entire audio is silent. Return a minimal stub.
+            // Entire audio is silent. Return a minimal 0.5 s stub.
             tracing::warn!("entire recording is silent; trimming to minimal stub");
-            samples[..TAIL_PAD.min(total)].to_vec()
+            samples[..ALL_SILENT_STUB.min(total)].to_vec()
         }
         Some(end) if end == total => {
             // No trailing silence found.
             samples.to_vec()
         }
         Some(end) => {
-            // Keep a 0.5s pad after the last audible content.
+            // Keep a 1.0 s hangover pad after the last audible content.
             let trimmed_end = (end + TAIL_PAD).min(total);
             let trimmed = samples[..trimmed_end].to_vec();
             tracing::info!(
@@ -393,15 +447,15 @@ mod tests {
             trimmed.len(),
             samples.len()
         );
-        // Should keep ~3s speech + 0.5s pad
+        // Should keep 3s speech + 1.0s hangover pad = 64,000 samples
         assert!(
             trimmed.len() >= 48_000,
             "should keep the speech: got {}",
             trimmed.len()
         );
         assert!(
-            trimmed.len() <= 56_000,
-            "should keep speech + 0.5s pad max: got {}",
+            trimmed.len() <= 64_000,
+            "should keep speech + 1.0s hangover pad max: got {}",
             trimmed.len()
         );
     }
@@ -487,10 +541,9 @@ mod tests {
 
     #[test]
     fn boost_lifts_quiet_speech_past_the_gate() {
-        // Field case (2026-12-02 visit): a virtual loopback device delivered
-        // speech whose loudest 1 s window measured 0.0098 RMS — 2% under the
-        // gate, so every window read as silence.
-        let mut samples = sine(0.0138, 3.0);
+        // Very quiet virtual loopback recording (-56 dBFS RMS ≈ 0.0016):
+        // sits under SILENCE_RMS (0.0025) unboosted, clears it after boost.
+        let mut samples = sine(0.0022, 3.0);
         assert!(
             loudest_window_rms(&samples) < SILENCE_RMS,
             "fixture must sit under the gate"
@@ -508,7 +561,7 @@ mod tests {
     #[test]
     fn quiet_recording_survives_trim_after_boost() {
         // The regression: boost + trim keeps all 3 s instead of stubbing it.
-        let mut quiet = sine(0.0138, 3.0);
+        let mut quiet = sine(0.0022, 3.0);
         let stubbed = trim_trailing_silence(&quiet, SILENCE_RMS);
         assert!(
             stubbed.len() <= 8_000,
@@ -541,25 +594,123 @@ mod tests {
 
     #[test]
     fn trim_preserves_speech_in_leading_partial_window() {
-        // 1.94 s clip (31,000 samples at 16 kHz): 0.5 s lead-in silence,
-        // speech at 8,000..15,000, and 1.0 s trailing silence at 15,000..31,000.
-        // The backward 1 s scan checks only 15,000..31,000 (silent) and leaves
-        // the leading 15,000-sample partial window — which must be inspected so
-        // the spoken utterance is NOT truncated away to samples[..8_000].
-        let mut samples = vec![0.0_f32; 31_000];
-        samples[8_000..15_000].fill(0.5);
+        // 1.5625 s clip (25,000 samples at 16 kHz): 200 ms windows backward from
+        // 25,000 leave a leading partial window 0..2,600 (162.5 ms). Speech in
+        // 1,000..2,500 followed by silence must survive trimming.
+        let mut samples = vec![0.0_f32; 25_000];
+        samples[1_000..2_500].fill(0.5);
 
         let trimmed = trim_trailing_silence(&samples, SILENCE_RMS);
         assert!(
-            trimmed.len() >= 15_000,
+            trimmed.len() >= 2_600,
             "speech in leading partial window must survive trimming, got {} samples",
             trimmed.len()
         );
-        // Leading partial window ends at 15,000 + 8,000 tail pad = 23,000.
-        assert_eq!(trimmed.len(), 23_000);
+        // Leading partial window ends at 2,600 + 16,000 (1.0 s) hangover = 18,600.
+        assert_eq!(trimmed.len(), 18_600);
         assert!(
-            trimmed[8_000..15_000].iter().all(|&s| s == 0.5),
+            trimmed[1_000..2_500].iter().all(|&s| s == 0.5),
             "speech samples must remain intact"
+        );
+    }
+
+    #[test]
+    fn trim_preserves_distant_quiet_patient_closing_after_loud_clinician() {
+        // Clinician near mic (-16 dBFS, RMS ~0.15) -> boost_quiet_audio leaves gain=1.0.
+        // Patient sits across the room and speaks quietly at -44 dBFS (amp ~0.009, RMS ~0.0063)
+        // for 2 s, followed by a brief 200 ms closing word ("yes") and 3 s of silence.
+        let mut samples = sine(0.22, 2.0); // loud clinician (0..2s)
+        samples.extend(sine(0.009, 2.0)); // distant quiet patient (2..4s, -44 dBFS)
+        samples.extend(vec![0.0; 6_400]); // 0.4 s pause
+        samples.extend(sine(0.012, 0.2)); // 200 ms closing word
+        let speech_end = samples.len();
+        samples.extend(vec![0.0; 48_000]); // 3 s trailing silence
+
+        let gain = boost_quiet_audio(&mut samples);
+        assert_eq!(gain, 1.0, "loud clinician means no global boost");
+
+        let trimmed = trim_trailing_silence(&samples, SILENCE_RMS);
+        assert!(
+            trimmed.len() >= speech_end,
+            "distant quiet patient closing remarks must not be truncated: kept {} < speech_end {}",
+            trimmed.len(),
+            speech_end
+        );
+        assert!(
+            trimmed.len() < samples.len(),
+            "trailing 3 s silence after closing remarks should still be trimmed"
+        );
+    }
+
+    #[test]
+    fn boost_clamps_transients_and_sanitizes_non_finite_samples() {
+        // Quiet recording with a sharp impulse spike and NaN/Inf corrupt samples.
+        let mut samples = sine(0.003, 2.0);
+        samples[100] = 0.8; // sharp transient (single sample barely moves 1s RMS)
+        samples[200] = f32::NAN;
+        samples[300] = f32::INFINITY;
+        samples[400] = f32::NEG_INFINITY;
+
+        let gain = boost_quiet_audio(&mut samples);
+        assert!(gain > 1.0, "quiet recording should still be boosted");
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "boosted output must be finite and clamped to [-1.0, 1.0]"
+        );
+        assert_eq!(samples[100], 1.0, "transient spike must clamp at 1.0");
+        assert_eq!(samples[200], 0.0, "NaN must sanitize to 0.0");
+        assert_eq!(samples[300], 0.0, "+Inf must sanitize to 0.0");
+        assert_eq!(samples[400], 0.0, "-Inf must sanitize to 0.0");
+    }
+
+    #[test]
+    fn trim_ignores_nan_samples_in_audible_window() {
+        let mut samples = vec![0.5f32; 32_000];
+        samples[30_000] = f32::NAN; // would poison raw RMS into NaN
+        let trimmed = trim_trailing_silence(&samples, SILENCE_RMS);
+        assert_eq!(
+            trimmed.len(),
+            samples.len(),
+            "NaN sample inside audible window must not falsely classify it as silence"
+        );
+    }
+
+    #[test]
+    fn zero_sample_rate_and_zero_channels_return_empty_instead_of_corrupt_passthrough() {
+        let zero_rate = AudioData {
+            samples: vec![0.5; 1000],
+            sample_rate: 0,
+            channels: 1,
+        };
+        assert!(to_16k_mono_f32(&zero_rate).is_empty());
+
+        let zero_ch = AudioData {
+            samples: vec![0.5; 1000],
+            sample_rate: 16_000,
+            channels: 0,
+        };
+        assert!(to_16k_mono_f32(&zero_ch).is_empty());
+    }
+
+    #[test]
+    fn upsample_8k_to_16k_does_not_append_excessive_trailing_silence() {
+        // 0.6 s at 8 kHz = 4,800 samples -> should yield ~9,600 samples at 16 kHz,
+        // NOT ~16,384 samples from untrimmed zero-padded chunk flush.
+        let samples = vec![0.25f32; 4_800];
+        let audio = AudioData {
+            samples,
+            sample_rate: 8_000,
+            channels: 1,
+        };
+        let out = to_16k_mono_f32(&audio);
+        let expected = 9_600usize;
+        let delta = (out.len() as isize - expected as isize).unsigned_abs();
+        assert!(
+            delta <= 32,
+            "expected ~{expected} samples, got {} (delta {delta})",
+            out.len()
         );
     }
 }

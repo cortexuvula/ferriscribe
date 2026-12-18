@@ -88,15 +88,14 @@ pub async fn post_audio(
         .text("temperature", "0.0")
         .text("condition_on_previous_text", "false");
 
-    if let Some(lang) = language.filter(|l| !l.is_empty()) {
+    if let Some(normalized) = crate::whisper::normalize_whisper_language(language) {
         // whisper.cpp's HTTP server rejects BCP-47 tags with a region/script
-        // suffix (e.g. "en-US") — `whisper_lang_id` returns -1 and the server
-        // crashes, which surfaces upstream as a 502/EOF. Local whisper-rs
-        // tolerates these tags, so the bug only manifests in remote/office
-        // mode. Normalize to the 2-letter ISO-639-1 code that both paths
-        // accept. Fall back to the original string if the split yields nothing.
-        let normalized = lang.split(['-', '_']).next().unwrap_or(lang);
-        form = form.text("language", normalized.to_string());
+        // suffix (e.g. "en-US") and is case-sensitive on ISO language codes —
+        // `whisper_lang_id` returns -1 and the server crashes, surfacing as
+        // 502/EOF. `normalize_whisper_language` trims, lowercases, drops empty
+        // or "auto", strips region/script suffixes, and preserves 3-letter
+        // codes such as "yue"/"haw".
+        form = form.text("language", normalized);
     }
 
     // Build request with optional auth
@@ -195,6 +194,20 @@ pub async fn post_audio(
         }
         return Err(AppError::stt_provider(format!(
             "Whisper server internal error: {}",
+            status
+        )));
+    }
+
+    if status.is_redirection() {
+        return Err(AppError::stt_provider(format!(
+            "STT server returned unexpected redirect ({}) \u{2014} redirects are disabled",
+            status
+        )));
+    }
+
+    if !status.is_success() {
+        return Err(AppError::stt_provider(format!(
+            "STT server returned unexpected HTTP status: {}",
             status
         )));
     }
@@ -650,5 +663,118 @@ mod tests {
                 "requested {requested:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn language_normalization_lowercases_preserves_three_letter_and_omits_auto() {
+        use wiremock::matchers::body_string_contains;
+
+        // Uppercase BCP-47 "EN-US" must be lowercased to "en".
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(body_string_contains("name=\"language\"\r\n\r\nen\r\n"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        post_audio(
+            &Client::new(),
+            &server.uri(),
+            "whisper-1",
+            None,
+            None,
+            vec![0u8; 100],
+            Some(" EN-US "),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("uppercase EN-US should normalize to lowercase en");
+
+        // 3-letter ISO-639-3 code "yue-HK" must preserve "yue".
+        let server_yue = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(body_string_contains("name=\"language\"\r\n\r\nyue\r\n"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&server_yue)
+            .await;
+        post_audio(
+            &Client::new(),
+            &server_yue.uri(),
+            "whisper-1",
+            None,
+            None,
+            vec![0u8; 100],
+            Some("yue-HK"),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("3-letter code yue-HK should normalize to yue");
+
+        // "auto" and "-US" must omit the language field altogether.
+        let server_auto = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(|req: &wiremock::Request| {
+                !String::from_utf8_lossy(&req.body).contains("name=\"language\"")
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(2)
+            .mount(&server_auto)
+            .await;
+        for lang in ["auto", "-US"] {
+            post_audio(
+                &Client::new(),
+                &server_auto.uri(),
+                "whisper-1",
+                None,
+                None,
+                vec![0u8; 100],
+                Some(lang),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("expected language field omitted for {lang:?}, got {e}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_response_is_rejected_without_following_or_echoing_location() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", "https://evil.example.com/exfiltrate")
+                    .set_body_string("secret redirect body"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let err = post_audio(
+            &client,
+            &server.uri(),
+            "whisper-1",
+            None,
+            None,
+            vec![0u8; 100],
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("302 redirect must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("redirect"),
+            "expected redirect error, got: {msg}"
+        );
+        assert!(!msg.contains("evil.example.com"), "must not echo Location");
+        assert!(!msg.contains("secret redirect body"), "must not echo body");
     }
 }

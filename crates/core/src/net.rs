@@ -36,6 +36,14 @@ pub enum DownloadError {
     },
     #[error("sha256 mismatch: expected {expected}, got {got}")]
     HashMismatch { expected: String, got: String },
+    #[error("truncated download from {url}: expected {expected} bytes, got {got}")]
+    Truncated {
+        url: String,
+        expected: u64,
+        got: u64,
+    },
+    #[error("unexpected content-type '{content_type}' fetching {url}")]
+    UnexpectedContentType { url: String, content_type: String },
     #[error("download cancelled")]
     Cancelled,
 }
@@ -208,6 +216,21 @@ where
             url: url.to_string(),
         });
     }
+    if let Some(ct) = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let media_type = ct.split(';').next().unwrap_or("").trim();
+        if media_type.eq_ignore_ascii_case("text/html")
+            || media_type.eq_ignore_ascii_case("application/xhtml+xml")
+        {
+            return Err(DownloadError::UnexpectedContentType {
+                url: url.to_string(),
+                content_type: media_type.to_string(),
+            });
+        }
+    }
     let total = response.content_length().unwrap_or(0);
 
     let mut guard = PartialFileGuard::new(dest);
@@ -263,6 +286,14 @@ where
         });
     }
     drop(file);
+    if total > 0 && downloaded != total {
+        drop(guard);
+        return Err(DownloadError::Truncated {
+            url: url.to_string(),
+            expected: total,
+            got: downloaded,
+        });
+    }
     if let Some(expected) = expected_sha256 {
         let got = hex::encode(hasher.finalize());
         if got != expected {
@@ -384,5 +415,65 @@ mod tests {
         let err = download_file(&server.uri(), &dest, Some("deadbeef"), |_, _| {}).await;
         assert!(err.is_err());
         assert!(!dest.exists(), "partial file must be removed on failure");
+    }
+
+    #[tokio::test]
+    async fn download_file_rejects_truncated_content_length_and_cleans_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Raw HTTP server advertising Content-Length: 1000 but closing after 10 bytes.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let resp =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n0123456789";
+            let _ = sock.write_all(resp).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("truncated.bin");
+        let err = download_file(&format!("http://{addr}/model.bin"), &dest, None, |_, _| {})
+            .await
+            .expect_err("truncated response must fail");
+        assert!(
+            matches!(
+                err,
+                DownloadError::Truncated { .. } | DownloadError::Network { .. }
+            ),
+            "expected Truncated or Network error, got: {err:?}"
+        );
+        assert!(
+            !dest.exists(),
+            "partial file must be deleted on truncated transfer"
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn download_file_rejects_html_content_type() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+                b"<html><body>Captive Portal Login</body></html>".to_vec(),
+                "text/html; charset=utf-8",
+            ))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("portal.bin");
+        let err = download_file(&server.uri(), &dest, None, |_, _| {})
+            .await
+            .expect_err("HTML captive portal response must be rejected");
+        assert!(
+            matches!(err, DownloadError::UnexpectedContentType { .. }),
+            "expected UnexpectedContentType, got: {err:?}"
+        );
+        assert!(!dest.exists(), "HTML body must not be written to disk");
     }
 }

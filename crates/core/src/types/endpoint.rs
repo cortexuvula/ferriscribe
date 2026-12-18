@@ -2,6 +2,64 @@
 
 use crate::error::OfflineReason;
 
+/// Validate that `host` is a syntactically valid bare host (IPv4 literal,
+/// bare or bracketed IPv6 literal, or DNS hostname) with no embedded scheme
+/// (`://`), port, path, query, fragment, userinfo, or whitespace.
+///
+/// Called even when `allow_public` is `true`, so malformed inputs like
+/// `"https://stt.clinic.com"` or `"host/path"` are rejected cleanly instead
+/// of being mangled by [`http_url`].
+pub fn validate_host_syntax(host: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Err("host must not be empty".into());
+    }
+    if host.contains("://")
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+        || host.contains(['/', '\\', '?', '#', '@', '%'])
+    {
+        return Err(format!(
+            "invalid host '{host}': must be a bare hostname or IP address without scheme, path, or whitespace"
+        ));
+    }
+    // Bracketed IPv6 literal: "[fd00::1]".
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(|_| ())
+            .map_err(|_| format!("invalid bracketed IPv6 host '{host}'"));
+    }
+    if host.contains(['[', ']']) {
+        return Err(format!("invalid brackets in host '{host}'"));
+    }
+    // Bare IPv4 or IPv6 literal.
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    // Remaining candidates must be a bare DNS hostname (no colons/ports).
+    if host.contains(':') {
+        return Err(format!(
+            "invalid host '{host}': do not include a port number in the host field"
+        ));
+    }
+    let normalized = host.trim_end_matches('.');
+    if normalized.is_empty() || normalized.len() > 253 {
+        return Err(format!("invalid hostname '{host}'"));
+    }
+    let valid_labels = normalized.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    if !valid_labels {
+        return Err(format!("invalid hostname '{host}'"));
+    }
+    Ok(())
+}
+
 /// Build an HTTP URL from a host and port, bracketing IPv6 literals as
 /// required by RFC 3986.
 ///
@@ -427,5 +485,56 @@ mod tests {
             classify_probe_failure(&unreachable),
             OfflineReason::ConnectionRefused
         );
+    }
+
+    #[test]
+    fn validate_host_syntax_accepts_valid_hosts_and_ips() {
+        for ok in [
+            "localhost",
+            "127.0.0.1",
+            "192.168.1.42",
+            "::1",
+            "[::1]",
+            "fd7a:115c:a1e0::1",
+            "[fd7a:115c:a1e0::1]",
+            "api.openai.com",
+            "tailnet-node",
+            "mac.tail161478.ts.net.",
+            "clinic_1.local",
+        ] {
+            assert!(
+                validate_host_syntax(ok).is_ok(),
+                "expected valid host: {ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_host_syntax_rejects_schemes_paths_ports_and_whitespace() {
+        for bad in [
+            "",
+            " ",
+            "https://api.openai.com",
+            "http://192.168.1.42:8080",
+            "api.openai.com/v1",
+            "api.openai.com\\v1",
+            "api.openai.com?x=1",
+            "api.openai.com#frag",
+            "user@api.openai.com",
+            "api.openai.com:8443",
+            "bad host.com",
+            "host\nnewline",
+            "[127.0.0.1]",
+            "[not-ipv6]",
+            "foo..bar",
+            "-bad.com",
+            "bad-.com",
+            "foo%20bar.com",
+        ] {
+            assert!(
+                validate_host_syntax(bad).is_err(),
+                "expected invalid host to be rejected: {bad:?}"
+            );
+        }
     }
 }

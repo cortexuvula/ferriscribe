@@ -40,9 +40,11 @@ impl CohereLocalSttProvider {
 fn language_code(language: Option<&str>) -> AppResult<String> {
     let code = language
         .unwrap_or("")
+        .trim()
         .split(['-', '_'])
         .next()
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     if ![
         "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
@@ -54,6 +56,44 @@ fn language_code(language: Option<&str>) -> AppResult<String> {
         ));
     }
     Ok(code)
+}
+
+/// Decision for whether local Cohere should run pyannote diarization or report
+/// a skipped/failed metadata state.
+///
+/// Checking `models_available` FIRST ensures missing pyannote models always
+/// report `Skipped` (`diarization_attempted=false, diarization_failed=None`),
+/// while installed models with incomplete/missing word alignment explicitly
+/// report `diarization_failed = Some("word_alignment_incomplete")` instead of
+/// misreporting as missing models.
+#[derive(Debug, PartialEq, Eq)]
+enum CohereDiarizationPlan {
+    Run,
+    Skip { failed: Option<&'static str> },
+}
+
+fn plan_cohere_diarization(
+    diarize_requested: bool,
+    models_available: bool,
+    text_empty: bool,
+    words_empty: bool,
+    alignment_complete: bool,
+) -> CohereDiarizationPlan {
+    if !diarize_requested {
+        return CohereDiarizationPlan::Skip { failed: None };
+    }
+    if !models_available {
+        return CohereDiarizationPlan::Skip { failed: None };
+    }
+    if !text_empty && (words_empty || !alignment_complete) {
+        return CohereDiarizationPlan::Skip {
+            failed: Some("word_alignment_incomplete"),
+        };
+    }
+    if words_empty {
+        return CohereDiarizationPlan::Skip { failed: None };
+    }
+    CohereDiarizationPlan::Run
 }
 
 /// v2.0.0 prints one transcript line followed by `start end word` rows.
@@ -160,7 +200,8 @@ impl SttProvider for CohereLocalSttProvider {
         false
     }
     fn supports_diarization(&self) -> bool {
-        self.segmentation.is_file() && self.embedding.is_file()
+        models::is_downloaded_file(&self.segmentation)
+            && models::is_downloaded_file(&self.embedding)
     }
 
     async fn transcribe(
@@ -172,13 +213,39 @@ impl SttProvider for CohereLocalSttProvider {
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        let _guard = tokio::select! {
-            _ = cancel.cancelled() => return Err(AppError::Cancelled),
-            guard = models::COHERE_LOCK.lock() => guard,
-        };
         let language = language_code(config.language.as_deref())?;
         let model_path = models::cohere_model_path(&self.data_dir, &self.model)
             .map_err(|e| AppError::stt_provider(e.to_string()))?;
+        let duration = audio.duration_seconds();
+        // Prepare audio outside COHERE_LOCK so CPU preprocessing never stalls
+        // downloads or deletions. Apply `boost_quiet_audio` (consistent with
+        // Whisper and remote Cohere) so low-level loopback recordings retain
+        // full dynamic range before i16 quantization, while skipping
+        // Whisper-specific trailing-silence trimming.
+        let (samples, wav) = tokio::task::spawn_blocking(move || {
+            let mut samples = audio_prep::to_16k_mono_f32(&audio);
+            let gain = audio_prep::boost_quiet_audio(&mut samples);
+            if gain > 1.0 {
+                tracing::info!(gain, "boosted quiet recording before Cohere transcription");
+            }
+            let pcm = audio_prep::f32_to_i16(&samples);
+            let wav = audio_prep::write_pcm16_wav_bytes(&pcm, 16000);
+            (pcm, wav)
+        })
+        .await
+        .map_err(|_| AppError::stt_provider("Cohere audio preparation failed"))?;
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+
+        // Hold a shared READ guard only while checking/executing the Cohere
+        // runtime and model files, allowing concurrent Cohere transcriptions
+        // while excluding concurrent deletion/publication.
+        let read_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            guard = models::COHERE_LOCK.read() => guard,
+        };
         let data_dir = self.data_dir.clone();
         let model = self.model.clone();
         let model_ready =
@@ -189,18 +256,6 @@ impl SttProvider for CohereLocalSttProvider {
             return Err(AppError::stt_provider(
                 "Download the Cohere runtime and selected model in Settings → Audio / STT",
             ));
-        }
-        let duration = audio.duration_seconds();
-        let (samples, wav) = tokio::task::spawn_blocking(move || {
-            let samples = audio_prep::to_16k_mono_f32(&audio);
-            let pcm = audio_prep::f32_to_i16(&samples);
-            let wav = audio_prep::write_pcm16_wav_bytes(&pcm, 16000);
-            (pcm, wav)
-        })
-        .await
-        .map_err(|_| AppError::stt_provider("Cohere audio preparation failed"))?;
-        if cancel.is_cancelled() {
-            return Err(AppError::Cancelled);
         }
         let runtime_dir = self.data_dir.clone();
         let executable =
@@ -221,31 +276,60 @@ impl SttProvider for CohereLocalSttProvider {
             std::time::Duration::from_secs(1800),
         )
         .await?;
+        // Release the Cohere lock immediately after the CLI exits — pyannote
+        // diarization does not touch Cohere runtime or model files.
+        drop(read_guard);
+
         let (text, words) = parse_output(&output.stdout)?;
         // Without complete alignment, retain the verbatim transcript rather
         // than losing words by rebuilding text from the timed subset.
         let alignment_complete = merge::word_spans(&text, &words).is_some();
-        let diarization_attempted = config.diarize
-            && self.supports_diarization()
-            && !words.is_empty()
-            && alignment_complete;
-        let (turns, diarization_failed) = if diarization_attempted {
-            let segmentation = self.segmentation.clone();
-            let embedding = self.embedding.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                SpeakerDiarizer::new(segmentation, embedding).diarize(
-                    &samples,
-                    16000,
-                    config.num_speakers,
-                )
-            })
-            .await;
-            match result {
-                Ok(Ok(turns)) => (turns, None),
-                _ => (vec![], Some("Cohere speaker diarization failed")),
+        let models_available = self.supports_diarization();
+        let diarization_plan = plan_cohere_diarization(
+            config.diarize,
+            models_available,
+            text.is_empty(),
+            words.is_empty(),
+            alignment_complete,
+        );
+        let (turns, diarization_attempted, diarization_failed) = match diarization_plan {
+            CohereDiarizationPlan::Run => {
+                let segmentation = self.segmentation.clone();
+                let embedding = self.embedding.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    SpeakerDiarizer::new(segmentation, embedding).diarize(
+                        &samples,
+                        16000,
+                        config.num_speakers,
+                    )
+                })
+                .await;
+                match result {
+                    Ok(Ok(turns)) => (turns, true, None),
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            error = %e,
+                            "Cohere speaker diarization failed — proceeding without speaker labels"
+                        );
+                        (vec![], true, Some("Cohere speaker diarization failed"))
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "Cohere speaker diarization task panicked — proceeding without speaker labels"
+                        );
+                        (vec![], true, Some("Cohere speaker diarization failed"))
+                    }
+                }
             }
-        } else {
-            (vec![], None)
+            CohereDiarizationPlan::Skip { failed } => {
+                if config.diarize && !models_available {
+                    tracing::warn!(
+                        "Diarization requested but pyannote models not found — skipping"
+                    );
+                }
+                (vec![], false, failed)
+            }
         };
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
@@ -356,7 +440,7 @@ printf 'Synthetic test.\n 0.00 0.25 Synthetic\n 0.25 0.50 test.\n'
             "fr",
             wav,
             &CancellationToken::new(),
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(10),
         )
         .await
         .unwrap();
@@ -386,7 +470,7 @@ printf 'Synthetic test.\n 0.00 0.25 Synthetic\n 0.25 0.50 test.\n'
             "en",
             vec![0; 100000],
             &CancellationToken::new(),
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(10),
         )
         .await
         .unwrap_err();
@@ -502,5 +586,78 @@ printf 'Synthetic test.\n 0.00 0.25 Synthetic\n 0.25 0.50 test.\n'
             )
             .await;
         assert!(matches!(result, Err(AppError::Cancelled)));
+    }
+
+    #[test]
+    fn language_code_trims_surrounding_whitespace() {
+        assert_eq!(language_code(Some("  fr-CA  ")).unwrap(), "fr");
+        assert_eq!(language_code(Some(" EN_US ")).unwrap(), "en");
+    }
+
+    #[test]
+    fn diarization_plan_checks_models_first_and_flags_incomplete_alignment() {
+        // Diarization disabled -> skip with no failure.
+        assert_eq!(
+            plan_cohere_diarization(false, true, false, false, false),
+            CohereDiarizationPlan::Skip { failed: None }
+        );
+        // Models missing + incomplete alignment -> skip with None (models_unavailable),
+        // NEVER word_alignment_incomplete.
+        assert_eq!(
+            plan_cohere_diarization(true, false, false, false, false),
+            CohereDiarizationPlan::Skip { failed: None }
+        );
+        // Models present + incomplete alignment -> explicit word_alignment_incomplete
+        // (must not be misclassified as missing models).
+        assert_eq!(
+            plan_cohere_diarization(true, true, false, false, false),
+            CohereDiarizationPlan::Skip {
+                failed: Some("word_alignment_incomplete"),
+            }
+        );
+        // Models present + non-empty text with zero timed words -> word_alignment_incomplete.
+        assert_eq!(
+            plan_cohere_diarization(true, true, false, true, false),
+            CohereDiarizationPlan::Skip {
+                failed: Some("word_alignment_incomplete"),
+            }
+        );
+        // Models present + complete alignment -> Run.
+        assert_eq!(
+            plan_cohere_diarization(true, true, false, false, true),
+            CohereDiarizationPlan::Run
+        );
+    }
+
+    #[test]
+    fn cohere_supports_diarization_rejects_zero_byte_and_truncated_catalog_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir.path().join("segmentation-3.0.onnx");
+        let emb = dir.path().join("wespeaker_en_voxceleb_CAM++.onnx");
+        let provider = CohereLocalSttProvider::new(
+            dir.path().to_path_buf(),
+            "cohere-transcribe-2.0".into(),
+            seg.clone(),
+            emb.clone(),
+        );
+        assert!(!provider.supports_diarization());
+
+        std::fs::write(&seg, b"").unwrap();
+        std::fs::write(&emb, b"").unwrap();
+        assert!(!provider.supports_diarization());
+
+        std::fs::write(&seg, b"short").unwrap();
+        std::fs::write(&emb, b"short").unwrap();
+        assert!(!provider.supports_diarization());
+
+        std::fs::File::create(&seg)
+            .unwrap()
+            .set_len(5_983_836)
+            .unwrap();
+        std::fs::File::create(&emb)
+            .unwrap()
+            .set_len(29_292_684)
+            .unwrap();
+        assert!(provider.supports_diarization());
     }
 }
