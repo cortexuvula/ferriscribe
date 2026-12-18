@@ -449,8 +449,33 @@ pub fn publish_or_create_draft(
         if !metadata.is_object() {
             metadata = serde_json::json!({});
         }
+        let original_metadata = metadata.clone();
+        // C5.2: the STT provider belongs in the recordings.stt_provider
+        // COLUMN (not a shadow metadata key) — bound payload wins, then an
+        // explicit patch entry. Resolve BEFORE mutating `metadata` so we
+        // never install a shadow `metadata.stt_provider` key.
+        let stt_provider_col: Option<String> = (start.target_field == ContentField::Transcript)
+            .then(|| {
+                bound_meta
+                    .as_object()
+                    .and_then(|b| b.get("stt_provider"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        metadata_patch
+                            .iter()
+                            .find(|(k, _)| k == "stt_provider")
+                            .and_then(|(_, v)| v.as_str())
+                            .map(str::to_string)
+                    })
+            })
+            .flatten();
+
         let obj = metadata.as_object_mut().expect("just made object");
         for (k, v) in &metadata_patch {
+            if k == "stt_provider" && stt_provider_col.is_some() {
+                continue;
+            }
             install_patch_entry(obj, k, v.clone());
         }
         // Bound-payload doc-type patch entries (object OR array-of-pairs
@@ -461,6 +486,9 @@ pub fn publish_or_create_draft(
             match patch {
                 serde_json::Value::Object(map) => {
                     for (k, v) in map {
+                        if k == "stt_provider" && stt_provider_col.is_some() {
+                            continue;
+                        }
                         install_patch_entry(obj, k, v.clone());
                     }
                 }
@@ -470,6 +498,9 @@ pub fn publish_or_create_draft(
                             && kv.len() == 2
                             && let Some(k) = kv[0].as_str()
                         {
+                            if k == "stt_provider" && stt_provider_col.is_some() {
+                                continue;
+                            }
                             install_patch_entry(obj, k, kv[1].clone());
                         }
                     }
@@ -489,26 +520,13 @@ pub fn publish_or_create_draft(
                 }
             }
         }
-
-        // C5.2: the STT provider belongs in the recordings.stt_provider
-        // COLUMN (not a shadow metadata key) — bound payload wins, then an
-        // explicit patch entry.
-        let stt_provider_col: Option<String> = (start.target_field == ContentField::Transcript)
-            .then(|| {
-                bound_meta
-                    .as_object()
-                    .and_then(|b| b.get("stt_provider"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        metadata_patch
-                            .iter()
-                            .find(|(k, _)| k == "stt_provider")
-                            .and_then(|(_, v)| v.as_str())
-                            .map(str::to_string)
-                    })
-            })
-            .flatten();
+        // Mirror `GeneratedDraftsRepo::apply_in_tx`: strip any legacy shadow
+        // `metadata.stt_provider` key when the real column is written so the
+        // two can never disagree.
+        if stt_provider_col.is_some() {
+            obj.remove("stt_provider");
+        }
+        let metadata_mutated = metadata != original_metadata;
 
         // Build UPDATE with dynamic columns.
         let mut sets = vec!["metadata = ?1".to_string()];
@@ -593,16 +611,46 @@ pub fn publish_or_create_draft(
             );
         }
 
-        // C5.5: mandatory LWW revision row in the SAME transaction.
-        if let Err(e) = medical_db::content_sync::ContentSyncRepo::upsert_revision(
-            &tx,
-            &start.recording_id,
-            start.target_field.as_str(),
-            now_rfc3339,
-            None,
-        ) {
-            let _ = tx.rollback();
-            return preservation_failed("revision", format!("{e}"));
+        // C5.5: mandatory LWW revision row in the SAME transaction — matching
+        // `GeneratedDraftsRepo::apply_in_tx` and `RecordingsRepo::persist_producer_update`.
+        // Synopsis lives inside `recordings.metadata`, so its syncable field
+        // revision is `"metadata"`; physical-column writes stamp their own
+        // column AND `"metadata"` whenever `recordings.metadata` mutated
+        // (`transcript_segments`, `diarization_outcome`, `icd_codes`, etc.).
+        if start.target_field == ContentField::Synopsis {
+            if let Err(e) = medical_db::content_sync::ContentSyncRepo::upsert_revision(
+                &tx,
+                &start.recording_id,
+                "metadata",
+                now_rfc3339,
+                None,
+            ) {
+                let _ = tx.rollback();
+                return preservation_failed("revision", format!("{e}"));
+            }
+        } else {
+            if let Err(e) = medical_db::content_sync::ContentSyncRepo::upsert_revision(
+                &tx,
+                &start.recording_id,
+                start.target_field.as_str(),
+                now_rfc3339,
+                None,
+            ) {
+                let _ = tx.rollback();
+                return preservation_failed("revision", format!("{e}"));
+            }
+            if metadata_mutated
+                && let Err(e) = medical_db::content_sync::ContentSyncRepo::upsert_revision(
+                    &tx,
+                    &start.recording_id,
+                    "metadata",
+                    now_rfc3339,
+                    None,
+                )
+            {
+                let _ = tx.rollback();
+                return preservation_failed("metadata_revision", format!("{e}"));
+            }
         }
         if processing_guard_col
             && let Err(e) = medical_db::content_sync::ContentSyncRepo::upsert_revision(
@@ -682,25 +730,68 @@ pub fn publish_or_create_draft(
         // write is the draft row itself plus the narrow Processing→
         // Completed status recovery (same transaction, C5.6).
         if start.target_field == ContentField::Transcript {
-            let status_json = completed_status_json(now_rfc3339);
-            if let Err(e) = tx.execute(
-                "UPDATE recordings SET processing_status = ?1, updated_at = ?2
-                 WHERE id = ?3 AND deleted_at IS NULL
-                 AND processing_status LIKE '%\"status\":\"processing\"%'",
-                rusqlite::params![status_json, now_rfc3339, id_str],
+            // Only update a row STILL active and in `Processing`. Mirror
+            // `recover_processing_status_after_preservation_failure`: never
+            // falsely mark an untranscribed (`transcript IS NULL` / empty)
+            // recording `Completed` when its first transcription landed as an
+            // unapplied conflict draft — only transition to `Completed` when
+            // a persisted transcript already exists on the row. Stamp the
+            // `processing_status` LWW revision ONLY when a row was updated.
+            let existing_transcript: Option<Option<String>> = match tx.query_row(
+                "SELECT transcript FROM recordings
+                  WHERE id = ?1 AND deleted_at IS NULL
+                    AND processing_status LIKE '%\"status\":\"processing\"%'",
+                [&id_str],
+                |r| r.get(0),
             ) {
-                let _ = tx.rollback();
-                return preservation_failed("status_recovery", format!("{e}"));
-            }
-            if let Err(e) = medical_db::content_sync::ContentSyncRepo::upsert_revision(
-                &tx,
-                &start.recording_id,
-                "processing_status",
-                now_rfc3339,
-                None,
-            ) {
-                let _ = tx.rollback();
-                return preservation_failed("status_revision", format!("{e}"));
+                Ok(val) => Some(val),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => {
+                    let _ = tx.rollback();
+                    return preservation_failed("status_recovery", format!("{e}"));
+                }
+            };
+            if let Some(transcript_opt) = existing_transcript {
+                let has_persisted_transcript = transcript_opt
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty());
+                let status_json = if has_persisted_transcript {
+                    completed_status_json(now_rfc3339)
+                } else {
+                    serde_json::to_string(&ProcessingStatus::Failed {
+                        error:
+                            "Transcript saved as conflict draft; review and apply from the editor."
+                                .to_string(),
+                        retry_count: 0,
+                    })
+                    .unwrap_or_else(|_| {
+                        r#"{"status":"failed","error":"conflict draft","retry_count":0}"#.into()
+                    })
+                };
+                let affected = match tx.execute(
+                    "UPDATE recordings SET processing_status = ?1, updated_at = ?2
+                     WHERE id = ?3 AND deleted_at IS NULL
+                     AND processing_status LIKE '%\"status\":\"processing\"%'",
+                    rusqlite::params![status_json, now_rfc3339, id_str],
+                ) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = tx.rollback();
+                        return preservation_failed("status_recovery", format!("{e}"));
+                    }
+                };
+                if affected == 1
+                    && let Err(e) = medical_db::content_sync::ContentSyncRepo::upsert_revision(
+                        &tx,
+                        &start.recording_id,
+                        "processing_status",
+                        now_rfc3339,
+                        None,
+                    )
+                {
+                    let _ = tx.rollback();
+                    return preservation_failed("status_revision", format!("{e}"));
+                }
             }
         }
 
@@ -1277,6 +1368,95 @@ mod tests {
         assert!(
             matches!(rec.status, ProcessingStatus::Completed { .. }),
             "clean STT apply must complete processing_status atomically"
+        );
+        // High #10-3: clean STT apply must NOT write a shadow metadata.stt_provider
+        // key AND must stamp the `"metadata"` LWW revision alongside `"transcript"`.
+        assert!(
+            rec.metadata.get("stt_provider").is_none(),
+            "stt_provider must live in the column, never as a shadow metadata key: {}",
+            rec.metadata
+        );
+        let meta_rev_count: i64 = db
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM recording_field_revisions WHERE recording_id = ?1 AND field = 'metadata'",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            meta_rev_count, 1,
+            "clean publish that mutates metadata must stamp the 'metadata' LWW revision"
+        );
+    }
+
+    #[test]
+    fn regression_stt_conflict_on_untranscribed_row_does_not_mark_completed() {
+        let (_t, db, id) = setup();
+        RecordingsRepo::set_processing_status(
+            &db.conn().unwrap(),
+            &id,
+            &ProcessingStatus::Processing {
+                started_at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+        let s = start(&db, &id, ContentField::Transcript, &[]);
+        // Dirty frontier on a brand-new recording (transcript IS NULL):
+        // Branch B retains the draft and must NOT falsely mark Completed.
+        assert!(matches!(
+            publish_or_create_draft(
+                &db,
+                &s,
+                "first transcript draft",
+                "{}",
+                vec![],
+                vec![],
+                false,
+                "2026-11-15T00:00:00Z"
+            ),
+            ProducerPublishOutcome::DraftRetained { .. }
+        ));
+        let rec = RecordingsRepo::get_by_id(&db.conn().unwrap(), &id).unwrap();
+        assert!(rec.transcript.is_none());
+        assert!(
+            matches!(rec.status, ProcessingStatus::Failed { .. }),
+            "untranscribed conflict draft must recover Processing to Failed, not Completed: {:?}",
+            rec.status
+        );
+    }
+
+    #[test]
+    fn regression_stt_conflict_non_processing_row_does_not_stamp_status_revision() {
+        let (_t, db, id) = setup();
+        // Row stays Pending (not Processing).
+        let s = start(&db, &id, ContentField::Transcript, &[]);
+        assert!(matches!(
+            publish_or_create_draft(
+                &db,
+                &s,
+                "draft body",
+                "{}",
+                vec![],
+                vec![],
+                false,
+                "2026-11-15T00:00:00Z"
+            ),
+            ProducerPublishOutcome::DraftRetained { .. }
+        ));
+        let status_rev_count: i64 = db
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM recording_field_revisions WHERE recording_id = ?1 AND field = 'processing_status'",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            status_rev_count, 0,
+            "0-row processing_status UPDATE must not stamp processing_status LWW revision"
         );
     }
 

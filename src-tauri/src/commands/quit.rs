@@ -444,20 +444,11 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
                 }
             }
 
-            // C2: retry-draft barrier (mirrors quit_sequence).
-            let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
-            if remaining > 0 {
-                tracing::info!(
-                    retry_draft_count = remaining,
-                    "close refused: {remaining} retry draft(s) unpersisted"
-                );
-                show_refusal_dialog(
-                    app,
-                    QuitRefusal::RetryDraftsUnpersisted { count: remaining },
-                );
-                return;
-            }
-
+            // Cancel in-flight pipelines/chat and stop sharing FIRST
+            // (accept-and-recover quit policy), then enforce the final
+            // retry-draft / active-publish barrier so only actual unpersisted
+            // drafts or post-inference publishes block close (never
+            // cancellable pre-inference pipelines).
             let settle_refusal =
                 match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_recoverable(&state)).await {
                     Ok(Ok(())) => None,
@@ -472,9 +463,9 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
                     }
                 };
             // C2 (Stage17 R3): FINAL live retry-draft check AFTER the
-            // pipeline/sharing settle — a producer that failed during the
-            // settle window enqueued a new unpersisted draft after the
-            // earlier barrier; the close must refuse, not lose it.
+            // pipeline/sharing settle — any stored retry draft or active
+            // post-inference publish blocks close so completed work is never
+            // lost.
             match settle_refusal {
                 Some(reason) => Some(reason),
                 None => {
@@ -582,24 +573,11 @@ async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGat
         }
     };
 
-    // C2: retry-draft barrier — try to persist any in-memory generated
-    // drafts; if any remain, refuse the quit with count info, keeping
-    // the app alive until the drafts are resolved. This runs BEFORE
-    // the proceed-on-timeout settle, because retry drafts are durable
-    // writes that cannot be safely recovered on next boot.
-    let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
-    if remaining > 0 {
-        tracing::info!(
-            retry_draft_count = remaining,
-            "quit refused: {remaining} retry draft(s) unpersisted"
-        );
-        show_refusal_dialog(
-            &app,
-            QuitRefusal::RetryDraftsUnpersisted { count: remaining },
-        );
-        return;
-    }
-
+    // Step 3b/5: cancel in-flight pre-inference pipelines/chat and stop
+    // sharing FIRST (accept-and-recover quit policy), then enforce the
+    // retry-draft / active-publish barrier so only actual stored retry drafts
+    // or active post-inference publishes block exit — never cancellable
+    // pre-inference pipelines.
     let refusal = match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_recoverable(&state)).await
     {
         Ok(Ok(())) => None,
@@ -615,9 +593,9 @@ async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGat
             None
         }
     };
-    // C2 (Stage17 R3): FINAL live retry-draft check AFTER the settle — a
-    // producer failing during the settle window must block the exit, not
-    // lose its unpersisted output.
+    // C2 (Stage17 R3): FINAL live retry-draft check AFTER the settle — any
+    // stored retry draft or active post-inference publish must block the exit,
+    // never losing completed output.
     let refusal = match refusal {
         Some(reason) => Some(reason),
         None => {
@@ -1046,6 +1024,52 @@ mod tests {
             .expect("idle state must settle cleanly");
         assert!(pipeline_token.is_cancelled());
         assert!(chat_token.is_cancelled());
+    }
+
+    /// High #10-2 / Decision #3 regression: a pre-inference reservation held
+    /// by an in-flight transcription/SOAP run must NOT block quit with a bogus
+    /// `RetryDraftsUnpersisted` refusal — quit must cancel the pipeline and
+    /// settle cleanly. Once the reservation promotes to active publication
+    /// (`enter_publication`), quit MUST refuse with `RetryDraftsUnpersisted`.
+    #[tokio::test]
+    async fn settle_cancels_pre_inference_pipeline_and_blocks_active_publish() {
+        let state = quit_test_state().await;
+        let pipeline_token = CancellationToken::new();
+        state
+            .pipeline_cancels
+            .lock()
+            .unwrap()
+            .insert("r-pre".to_string(), pipeline_token.clone());
+
+        let mut reservation = state
+            .edit_coordinator
+            .reserve_retry_capacity()
+            .expect("reserve");
+        reservation.mark_pre_inference();
+
+        // Pre-inference: quit cancels the pipeline and settles cleanly.
+        settle_for_quit(&state)
+            .await
+            .expect("pre-inference pipeline must cancel cleanly on quit");
+        assert!(
+            pipeline_token.is_cancelled(),
+            "quit must fire the pipeline cancel token"
+        );
+        assert_eq!(
+            state.edit_coordinator.persist_all_retry_drafts().await,
+            0,
+            "pre-inference reservation must not trigger RetryDraftsUnpersisted"
+        );
+
+        // Post-inference active publish: quit must refuse.
+        reservation.enter_publication();
+        assert_eq!(
+            settle_for_quit(&state).await,
+            Err(QuitRefusal::RetryDraftsUnpersisted { count: 1 }),
+            "active post-inference publication must block quit"
+        );
+        drop(reservation);
+        assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 0);
     }
 
     /// The hard bound (step 7): `stop_sharing_inner` waits out the

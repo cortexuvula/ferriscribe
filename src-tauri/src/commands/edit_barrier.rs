@@ -111,9 +111,10 @@ pub(crate) async fn prepare_restart(
         ));
     }
     // C2 (Stage17 R3): FINAL live retry-draft check AFTER the recoverable
-    // settle — a producer that failed during the settle window enqueued a
-    // new unpersisted draft after the barrier inside prepare_exit; the
-    // restart must refuse, not lose it.
+    // settle — cancellable pre-inference reservations are excluded from this
+    // count (Decision #3), while any stored retry draft or active
+    // post-inference publish holds the restart so completed work is never
+    // lost.
     let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
     if remaining > 0 {
         return Err(AppError::InvalidInput(format!(

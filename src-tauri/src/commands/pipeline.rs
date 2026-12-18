@@ -87,30 +87,10 @@ pub async fn process_recording(
     let rid = recording_id.clone();
 
     // Register a cancel token so the frontend can ask us to bail between
-    // stages and interrupt in-flight provider work. Insert-only: a second
-    // pipeline for the same recording must be rejected, not silently
-    // replace the first's token — replacing it arms the first pipeline's
-    // CancelGuard::drop to remove the SECOND's entry, leaving the running
-    // pipeline uncancellable (and both interleave status writes on the
-    // same row).
-    let cancel = CancellationToken::new();
-    {
-        let mut guard = state
-            .pipeline_cancels
-            .lock()
-            .map_err(|e| AppError::MutexPoisoned(format!("pipeline_cancels: {e}")))?;
-        if guard.contains_key(&recording_id) {
-            return Err(AppError::Other(
-                "a pipeline is already running for this recording".to_string(),
-            ));
-        }
-        guard.insert(recording_id.clone(), cancel.clone());
-    }
-    // Ensure the flag is removed on every exit path.
-    let _cancel_guard = CancelGuard {
-        cancels: Arc::clone(&state.pipeline_cancels),
-        key: recording_id.clone(),
-    };
+    // stages and interrupt in-flight provider work, and reject concurrent
+    // pipelines or standalone transcriptions on the same recording.
+    let (cancel, _cancel_guard) =
+        acquire_pipeline_cancel_slot(&state.pipeline_cancels, &recording_id)?;
 
     // NOTE: no template lookup here. When `template` is None,
     // `generate_soap` resolves the user's stored preference from
@@ -141,13 +121,18 @@ pub async fn process_recording(
 
     match transcript_result {
         Err(e) => {
-            let msg = e.to_string();
             error!(
                 recording_id = %rid,
                 error_kind = crate::phi_safe_log::app_error_kind(&e),
                 "Pipeline failed at transcription stage"
             );
-            emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
+            // Preserve EndpointOffline UX parity with `inner.rs`: the offline
+            // dialog owns retry/switch-to-local, so suppress the terminal
+            // `failed` progress event (which would schedule UI cleanup).
+            if !matches!(e, AppError::EndpointOffline { .. }) {
+                let msg = e.to_string();
+                emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
+            }
             // Return the original typed error so the frontend receives a
             // structured {kind, message} payload instead of a plain string.
             return Err(e);
@@ -198,6 +183,31 @@ pub async fn process_recording(
     }
 
     // --- Stage 2: Generate SOAP ---
+    // Decision #1 / High #12-5: when re-processing from RecordingsTab (`↻`),
+    // callers invoke `process_recording` with `context: None` and/or
+    // `patient_context: None`. Fall back to the recording's persisted
+    // `metadata.context` / `metadata.patient_context` so re-processing never
+    // silently wipes saved clinical context.
+    let (context, patient_context) = if context.is_none() || patient_context.is_none() {
+        let db = Arc::clone(&state.db);
+        let rec_id_str = recording_id.clone();
+        let caller_ctx = context;
+        let caller_pc = patient_context;
+        tokio::task::spawn_blocking(move || {
+            let Ok(uuid) = Uuid::parse_str(&rec_id_str) else {
+                return (caller_ctx, caller_pc);
+            };
+            let Ok(conn) = db.conn() else {
+                return (caller_ctx, caller_pc);
+            };
+            resolve_fallback_contexts(&conn, &uuid, caller_ctx, caller_pc)
+        })
+        .await
+        .map_err(crate::commands::join_err)?
+    } else {
+        (context, patient_context)
+    };
+
     emit_progress(&app, &rid, job_stages::GENERATING_SOAP, None);
 
     // generate_soap doesn't take a CancellationToken — race it against the
@@ -273,13 +283,15 @@ pub async fn process_recording(
             Ok(final_result)
         }
         Err(e) => {
-            let msg = e.to_string();
             error!(
                 recording_id = %rid,
                 error_kind = crate::phi_safe_log::app_error_kind(&e),
                 "Pipeline failed at SOAP generation stage"
             );
-            emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
+            if !matches!(e, AppError::EndpointOffline { .. }) {
+                let msg = e.to_string();
+                emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
+            }
             Err(e)
         }
     }
@@ -324,11 +336,75 @@ async fn get_recording_display_name(state: &AppState, recording_id: &str) -> Str
     .unwrap_or_else(|| "Recording".to_string())
 }
 
-/// RAII helper: remove the cancel token from the map when the pipeline exits
-/// (success, error, or panic unwind) so we don't leak entries.
-struct CancelGuard {
+/// Load persisted `metadata.context` and `metadata.patient_context` from the
+/// recording row as fallback for whichever caller argument was `None`.
+/// Explicit caller-provided values (`Some(...)`) always take precedence.
+pub(crate) fn resolve_fallback_contexts(
+    conn: &rusqlite::Connection,
+    recording_id: &Uuid,
+    context: Option<String>,
+    patient_context: Option<PatientContext>,
+) -> (Option<String>, Option<PatientContext>) {
+    if context.is_some() && patient_context.is_some() {
+        return (context, patient_context);
+    }
+    let Ok(recording) = RecordingsRepo::get_by_id(conn, recording_id) else {
+        return (context, patient_context);
+    };
+    let resolved_context = context.or_else(|| {
+        recording
+            .metadata
+            .get("context")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let resolved_patient_context = patient_context.or_else(|| {
+        recording
+            .metadata
+            .get("patient_context")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<PatientContext>(v.clone()).ok())
+    });
+    (resolved_context, resolved_patient_context)
+}
+
+/// RAII helper: remove the cancel token from the map when the pipeline or
+/// standalone transcription exits (success, error, or panic unwind) so we
+/// don't leak entries.
+pub(crate) struct CancelGuard {
     cancels: Arc<std::sync::Mutex<std::collections::HashMap<String, CancellationToken>>>,
     key: String,
+}
+
+/// Register a per-recording cancel token in `pipeline_cancels`, rejecting any
+/// concurrent pipeline or standalone transcription for the same recording.
+///
+/// Insert-only: a second run for the same recording must be rejected, not
+/// silently replace the first's token — replacing it arms the first run's
+/// `CancelGuard::drop` to remove the second's entry, leaving the running job
+/// uncancellable (and both interleave status writes on the same row).
+pub(crate) fn acquire_pipeline_cancel_slot(
+    cancels: &Arc<std::sync::Mutex<std::collections::HashMap<String, CancellationToken>>>,
+    recording_id: &str,
+) -> AppResult<(CancellationToken, CancelGuard)> {
+    let cancel = CancellationToken::new();
+    {
+        let mut guard = cancels
+            .lock()
+            .map_err(|e| AppError::MutexPoisoned(format!("pipeline_cancels: {e}")))?;
+        if guard.contains_key(recording_id) {
+            return Err(AppError::Other(
+                "a pipeline is already running for this recording".to_string(),
+            ));
+        }
+        guard.insert(recording_id.to_string(), cancel.clone());
+    }
+    let cancel_guard = CancelGuard {
+        cancels: Arc::clone(cancels),
+        key: recording_id.to_string(),
+    };
+    Ok((cancel, cancel_guard))
 }
 
 impl Drop for CancelGuard {
@@ -423,6 +499,85 @@ mod tests {
         assert!(
             !code_before_tests.contains("error!(error = %msg"),
             "pipeline.rs must not log raw error text via `error!(error = %msg`"
+        );
+    }
+
+    /// Decision #1 / High #12-5 regression: re-processing via `process_recording`
+    /// with `context: None` / `patient_context: None` must preserve persisted
+    /// `metadata.context` and `metadata.patient_context`, while explicit caller
+    /// arguments still take precedence.
+    #[test]
+    fn resolve_fallback_contexts_preserves_persisted_metadata_when_none() {
+        use medical_core::types::recording::Recording;
+        use medical_db::Database;
+        use medical_db::recordings::RecordingsRepo;
+        use std::path::PathBuf;
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let conn = db.conn().expect("conn");
+        let mut rec = Recording::new("reprocess.wav", PathBuf::from("/tmp/reprocess.wav"));
+        rec.metadata = serde_json::json!({
+            "context": "Prior labs: HbA1c 7.2%",
+            "patient_context": {
+                "patient_name": null,
+                "prior_soap_notes": [],
+                "medications": ["Metformin 500 mg BID"],
+                "allergies": ["Penicillin"],
+                "conditions": ["Type 2 diabetes"]
+            }
+        });
+        RecordingsRepo::insert(&conn, &rec).expect("insert");
+
+        // Both omitted → load both from persisted metadata.
+        let (ctx, pc) = super::resolve_fallback_contexts(&conn, &rec.id, None, None);
+        assert_eq!(ctx.as_deref(), Some("Prior labs: HbA1c 7.2%"));
+        let pc = pc.expect("persisted patient_context must be loaded");
+        assert_eq!(pc.medications, vec!["Metformin 500 mg BID"]);
+        assert_eq!(pc.allergies, vec!["Penicillin"]);
+        assert_eq!(pc.conditions, vec!["Type 2 diabetes"]);
+
+        // Explicit caller context takes precedence over persisted metadata,
+        // while omitted patient_context still falls back to persisted metadata.
+        let (ctx2, pc2) = super::resolve_fallback_contexts(
+            &conn,
+            &rec.id,
+            Some("Updated note".to_string()),
+            None,
+        );
+        assert_eq!(ctx2.as_deref(), Some("Updated note"));
+        assert!(pc2.is_some());
+    }
+
+    /// High #10-2 regression: `acquire_pipeline_cancel_slot` rejects duplicate
+    /// concurrent runs for the same recording and frees the slot on Drop.
+    #[test]
+    fn acquire_pipeline_cancel_slot_rejects_duplicate_and_cleans_up_on_drop() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let cancels = Arc::new(Mutex::new(HashMap::new()));
+        let (token, guard) =
+            super::acquire_pipeline_cancel_slot(&cancels, "rec-1").expect("first slot");
+        assert!(!token.is_cancelled());
+
+        let dup = super::acquire_pipeline_cancel_slot(&cancels, "rec-1");
+        assert!(
+            dup.is_err(),
+            "concurrent run for same recording must be refused"
+        );
+
+        // Another recording is unaffected.
+        let (_t2, _g2) =
+            super::acquire_pipeline_cancel_slot(&cancels, "rec-2").expect("distinct recording");
+
+        // Cancel fires the registered token.
+        cancels.lock().unwrap().get("rec-1").unwrap().cancel();
+        assert!(token.is_cancelled());
+
+        drop(guard);
+        assert!(
+            super::acquire_pipeline_cancel_slot(&cancels, "rec-1").is_ok(),
+            "slot must be released on guard drop"
         );
     }
 }

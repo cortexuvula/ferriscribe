@@ -291,6 +291,8 @@ pub(crate) fn persist_edited_field_in_tx(
         vec![Box::new(value.map(str::to_string))];
     let mut next_idx = 2usize;
 
+    let mut metadata_mutated = false;
+
     if field == "transcript" {
         // TRANSCRIPT SEGMENT INVALIDATION (review contract line C,
         // docs/reviews/transcript-render-2026-09-13, finding 2): saving an
@@ -342,6 +344,7 @@ pub(crate) fn persist_edited_field_in_tx(
         if !metadata.is_object() {
             metadata = serde_json::json!({});
         }
+        let original_metadata = metadata.clone();
         let obj = metadata.as_object_mut().expect("just made an object");
         let fold_evidence = obj
             .get("transcript_segments")
@@ -353,6 +356,7 @@ pub(crate) fn persist_edited_field_in_tx(
                 serde_json::Value::String(evidence.as_str().to_owned()),
             );
         }
+        metadata_mutated = metadata != original_metadata;
         sets.push(format!("metadata = ?{next_idx}"));
         params.push(Box::new(metadata.to_string()));
         next_idx += 1;
@@ -394,6 +398,12 @@ pub(crate) fn persist_edited_field_in_tx(
     // and no identity, silently costing the edit its LWW priority and
     // corrupting identity-vs-content coherence.
     medical_db::ContentSyncRepo::upsert_revision(tx, id, field, &now, None)?;
+    // High #10-3: when a transcript edit clears `transcript_segments` or
+    // records `diarization_fold_evidence`, stamp `"metadata"` in the same
+    // transaction so multi-device LWW sync never resurrects stale segments.
+    if metadata_mutated {
+        medical_db::ContentSyncRepo::upsert_revision(tx, id, "metadata", &now, None)?;
+    }
 
     // Stage14 E1a: durable local identity for this accepted edit, in the
     // same transaction. `field` is whitelist-validated to the six editable
@@ -1301,5 +1311,48 @@ mod tests {
             "unrelated metadata is identity-neutral"
         );
         assert_eq!(identity_generation(&conn, &rec_id, "transcript"), 0);
+    }
+
+    /// High #10-3 regression: editing a transcript clears `transcript_segments`
+    /// and writes `diarization_fold_evidence` in `recordings.metadata`, so it
+    /// must stamp the `"metadata"` LWW revision in the SAME transaction.
+    #[test]
+    fn saving_edited_transcript_stamps_metadata_lww_revision() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let conn = db.conn().unwrap();
+        let id = insert_recording(&conn);
+        let meta = serde_json::json!({
+            "transcript_segments": [
+                {"speaker": "Speaker 1", "text": "Alpha", "start": 0.0, "end": 1.0},
+                {"speaker": null, "text": "Gap", "start": 1.0, "end": 2.0}
+            ]
+        });
+        conn.execute(
+            "UPDATE recordings SET metadata = ?1 WHERE id = ?2",
+            rusqlite::params![meta.to_string(), id.to_string()],
+        )
+        .unwrap();
+
+        save_recording_field_inner(
+            Arc::clone(&db),
+            &conn,
+            &id.to_string(),
+            "transcript",
+            "Edited transcript text",
+            false,
+        )
+        .unwrap();
+
+        let rev_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM recording_field_revisions WHERE recording_id = ?1 AND field = 'metadata'",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rev_count, 1,
+            "transcript edit mutating metadata must stamp 'metadata' LWW revision"
+        );
     }
 }

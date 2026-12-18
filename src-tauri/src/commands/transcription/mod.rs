@@ -55,9 +55,12 @@ pub async fn transcribe_recording(
     language: Option<String>,
     diarize: Option<bool>,
 ) -> AppResult<TranscribeResponse> {
-    // The #[tauri::command] wrapper: frontend callers can't supply a cancel
-    // token, so we pass `None`. Pipeline callers should invoke
-    // `transcribe_recording_inner` directly with `Some(token)` instead.
+    // The #[tauri::command] wrapper: frontend callers don't pass a token, so
+    // `transcribe_recording_inner` registers a per-recording cancel slot in
+    // `state.pipeline_cancels` (rejecting concurrent transcription/pipeline
+    // runs on the same recording and honoring `cancel_pipeline` / quit).
+    // Pipeline callers invoke `transcribe_recording_inner` directly with
+    // `Some(token)` after acquiring the slot themselves.
     let result =
         transcribe_recording_inner(app, state, recording_id, language, diarize, None).await?;
     Ok(TranscribeResponse {

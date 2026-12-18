@@ -731,7 +731,8 @@ pub(crate) fn encrypt_stopped_recording(
         Ok(guard) => guard,
         Err(e) => {
             tracing::info!(
-                error = %e,
+                error_kind = crate::phi_safe_log::artifact_guard_error_kind(&e),
+                io_kind = crate::phi_safe_log::artifact_guard_io_kind(&e),
                 recording_id = %rec_id,
                 "artifact guard unavailable; deferring background encryption to the boot sweep"
             );
@@ -766,7 +767,10 @@ pub(crate) fn encrypt_stopped_recording(
     }
     match medical_security::file_crypto::encrypt_file_in_place(path) {
         Ok(()) => {
-            tracing::debug!(path = %path.display(), "Recording encrypted at rest (background)");
+            tracing::debug!(
+                recording_id = %rec_id,
+                "Recording encrypted at rest (background)"
+            );
             if let Ok(conn) = db.conn() {
                 if verify_and_finalize_local(
                     &conn,
@@ -793,7 +797,12 @@ pub(crate) fn encrypt_stopped_recording(
             // failure semantics (sweeps.rs). Clearing it here
             // would strand the plaintext WAV outside the sweep's
             // view forever after a transient keychain/IO failure.
-            tracing::warn!(error = %e, path = %path.display(), "Could not encrypt recording; keeping encryption_pending for the boot sweep to retry");
+            tracing::warn!(
+                recording_id = %rec_id,
+                error_kind = crate::phi_safe_log::file_crypto_error_kind(&e),
+                io_kind = crate::phi_safe_log::file_crypto_io_kind(&e),
+                "Could not encrypt recording; keeping encryption_pending for the boot sweep to retry"
+            );
         }
     }
 }
@@ -888,28 +897,43 @@ async fn discard_cancelled_recording(state: &AppState) -> AppResult<Option<Curre
     };
     *state.recording_active.lock().await = false;
 
-    if let Some(current) = &taken
-        && current.wav_path.exists()
-    {
-        // Stage02 B1a: the shred/unlink of a discarded capture is an
-        // artifact mutation — it must not race a backup Capture guard or
-        // another mutation. Busy/failed acquisition leaves the plaintext
-        // WAV in place (the slot is already consumed) and logs; the orphan
-        // sweep cleans it up later.
-        match try_acquire_artifact_guard(&state.data_dir, ArtifactAccess::Mutation) {
-            Ok(_guard) => {
-                if let Err(e) = medical_security::file_crypto::shred_and_unlink(&current.wav_path) {
-                    tracing::debug!(error = %e, "cancel: shred/unlink of discarded capture failed");
+    if let Some(current) = &taken {
+        // Offload the artifact guard + full-file overwrite/fsync shred onto
+        // the blocking pool so cancelling a long take never stalls the Tokio
+        // async runtime.
+        let wav_path = current.wav_path.clone();
+        let rec_id = current.id.clone();
+        let data_dir = state.data_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if !wav_path.exists() {
+                return;
+            }
+            // Stage02 B1a: the shred/unlink of a discarded capture is an
+            // artifact mutation — it must not race a backup Capture guard or
+            // another mutation. Busy/failed acquisition leaves the plaintext
+            // WAV in place (the slot is already consumed) and logs; the orphan
+            // sweep cleans it up later.
+            match try_acquire_artifact_guard(&data_dir, ArtifactAccess::Mutation) {
+                Ok(_guard) => {
+                    if let Err(e) = medical_security::file_crypto::shred_and_unlink(&wav_path) {
+                        tracing::debug!(
+                            recording_id = %rec_id,
+                            io_kind = crate::phi_safe_log::io_error_kind(&e),
+                            "cancel: shred/unlink of discarded capture failed"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        recording_id = %rec_id,
+                        error_kind = crate::phi_safe_log::artifact_guard_error_kind(&e),
+                        io_kind = crate::phi_safe_log::artifact_guard_io_kind(&e),
+                        "cancel: artifact guard busy; deferring discarded-capture cleanup to the orphan sweep"
+                    );
                 }
             }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    path = %current.wav_path.display(),
-                    "cancel: artifact guard busy; deferring discarded-capture cleanup to the orphan sweep"
-                );
-            }
-        }
+        })
+        .await;
     }
     Ok(taken)
 }
@@ -1734,6 +1758,51 @@ mod tests {
         assert!(
             body.contains("io_error_kind"),
             "verify_and_finalize_local must classify I/O error via phi_safe_log::io_error_kind"
+        );
+    }
+
+    /// High #10-4 regression: `encrypt_stopped_recording` and
+    /// `discard_cancelled_recording` must never log `path.display()` or raw
+    /// `error = %e`, and `discard_cancelled_recording` must offload
+    /// `shred_and_unlink` onto `spawn_blocking`.
+    #[test]
+    fn encrypt_and_discard_helpers_are_phi_safe_and_nonblocking() {
+        let src = include_str!("audio.rs");
+
+        let enc_start = src
+            .find("pub(crate) fn encrypt_stopped_recording(")
+            .expect("encrypt_stopped_recording present");
+        let enc_end = src[enc_start..]
+            .find("fn verdict_is_silent(")
+            .expect("next fn present");
+        let enc_body = &src[enc_start..enc_start + enc_end];
+        assert!(
+            !enc_body.contains("path.display()"),
+            "encrypt_stopped_recording must not log path.display()"
+        );
+        assert!(
+            !enc_body.contains("error = %e"),
+            "encrypt_stopped_recording must not log raw error = %e"
+        );
+
+        let disc_start = src
+            .find("async fn discard_cancelled_recording(")
+            .expect("discard_cancelled_recording present");
+        let disc_end = src[disc_start..]
+            .find("pub fn pause_recording(")
+            .expect("next fn present");
+        let disc_body = &src[disc_start..disc_start + disc_end];
+        assert!(
+            !disc_body.contains("path.display()"),
+            "discard_cancelled_recording must not log path.display()"
+        );
+        assert!(
+            !disc_body.contains("error = %e"),
+            "discard_cancelled_recording must not log raw error = %e"
+        );
+        assert!(
+            disc_body.contains("spawn_blocking"),
+            "discard_cancelled_recording must offload shred_and_unlink onto spawn_blocking"
         );
     }
 }

@@ -534,10 +534,17 @@ struct Inner {
     clock: ClockFn,
     /// E2: bounded process-owned retry memory for unpersisted drafts.
     retry_drafts: StdMutex<HashMap<Uuid, RetryDraft>>,
-    /// E2/C2: pre-inference capacity reservations. Counted together with
-    /// stored entries against MAX_RETRY_DRAFTS so a full memory refuses
+    /// E2/C2: pre-inference + in-publish capacity reservations. Counted together
+    /// with stored entries against MAX_RETRY_DRAFTS so a full memory refuses
     /// new producer starts BEFORE inference.
     retry_reservations: std::sync::atomic::AtomicUsize,
+    /// Subset of `retry_reservations` still in cancellable pre-inference work
+    /// (WAV load / STT / LLM generation, before any output has entered
+    /// publication). Excluded from the exit-barrier retry-draft refusal so
+    /// Cmd+Q / Restart can cancel in-flight pre-inference pipelines cleanly
+    /// while still refusing on actual stored retry drafts or active
+    /// post-inference publishes.
+    pre_inference_reservations: std::sync::atomic::AtomicUsize,
     /// E2/C2 (R4): once set, new producer admission (reservations) is
     /// sealed for the coordinated exit barrier — no new producer can start
     /// mid-close; outstanding reservations then hold the barrier.
@@ -578,6 +585,7 @@ impl EditCoordinator {
                 clock: live_clock(),
                 retry_drafts: StdMutex::new(HashMap::new()),
                 retry_reservations: std::sync::atomic::AtomicUsize::new(0),
+                pre_inference_reservations: std::sync::atomic::AtomicUsize::new(0),
                 producer_admission_sealed: std::sync::atomic::AtomicBool::new(false),
                 rendezvous_collectors: StdMutex::new(HashMap::new()),
                 #[cfg(test)]
@@ -606,6 +614,7 @@ impl EditCoordinator {
                 clock,
                 retry_drafts: StdMutex::new(HashMap::new()),
                 retry_reservations: std::sync::atomic::AtomicUsize::new(0),
+                pre_inference_reservations: std::sync::atomic::AtomicUsize::new(0),
                 producer_admission_sealed: std::sync::atomic::AtomicBool::new(false),
                 rendezvous_collectors: StdMutex::new(HashMap::new()),
                 #[cfg(test)]
@@ -1881,10 +1890,11 @@ impl EditCoordinator {
                 mem.keys().copied().collect()
             };
             if ids.is_empty() {
-                // C2 (R4): an EMPTY map is NOT completion while unsealed
-                // producers still hold reservations — their unpersisted
+                // C2 (R4): an EMPTY map is NOT completion while active
+                // post-inference publish tasks still hold reservations — their
                 // output is not yet durable, so the barrier must hold.
-                return self.outstanding_reservations();
+                // Cancellable pre-inference reservations do not block exit.
+                return self.outstanding_publish_reservations();
             }
             let mut progressed = false;
             for id in &ids {
@@ -1894,11 +1904,7 @@ impl EditCoordinator {
             }
             let remaining = {
                 let mem = self.inner.retry_drafts.lock().unwrap();
-                mem.len()
-                    + self
-                        .inner
-                        .retry_reservations
-                        .load(std::sync::atomic::Ordering::SeqCst)
+                mem.len() + self.outstanding_publish_reservations()
             };
             if remaining == 0 {
                 return 0;
@@ -1909,15 +1915,26 @@ impl EditCoordinator {
                 return remaining;
             }
         }
-        self.inner.retry_drafts.lock().unwrap().len() + self.outstanding_reservations()
+        self.inner.retry_drafts.lock().unwrap().len() + self.outstanding_publish_reservations()
     }
 
-    /// Number of outstanding pre-inference reservations (unsealed producers).
+    /// Total number of outstanding capacity reservations (pre-inference +
+    /// post-inference publish).
     #[allow(dead_code)]
     pub fn outstanding_reservations(&self) -> usize {
         self.inner
             .retry_reservations
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Number of outstanding post-inference (active-publish) reservations that
+    /// must hold the coordinated exit barrier.
+    #[allow(dead_code)]
+    pub fn outstanding_publish_reservations(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        let total = self.inner.retry_reservations.load(Ordering::SeqCst);
+        let pre = self.inner.pre_inference_reservations.load(Ordering::SeqCst);
+        total.saturating_sub(pre)
     }
 
     /// Seal new producer admission for the coordinated exit barrier (C2/R4).
@@ -2046,7 +2063,26 @@ impl EditCoordinator {
         }
         Ok(RetryReservation {
             coordinator: self.clone(),
+            in_pre_inference: false,
         })
+    }
+
+    /// Release one pre-inference sub-counter (when entering publication or
+    /// dropping a pre-inference reservation).
+    fn release_pre_inference_reservation(&self) {
+        use std::sync::atomic::Ordering;
+        let mut current = self.inner.pre_inference_reservations.load(Ordering::SeqCst);
+        while current > 0 {
+            match self.inner.pre_inference_reservations.compare_exchange(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Release one reservation (called by `RetryReservation::drop` and by
@@ -2316,15 +2352,48 @@ impl Drop for PublicationFence {
     }
 }
 
-/// RAII pre-inference retry-capacity reservation (C2). Released on drop;
-/// converted into a stored `RetryDraft` by `store_retry_draft` when a
-/// producer fails to preserve its output.
+/// RAII retry-capacity reservation (C2). Released on drop; converted into a
+/// stored `RetryDraft` by `store_retry_draft` when a producer fails to
+/// preserve its output.
+///
+/// Callers running cancellable pre-inference work (STT / LLM generation) call
+/// [`Self::mark_pre_inference`] immediately after reserving so coordinated
+/// Quit/Restart can cancel them instead of refusing with a bogus
+/// `RetryDraftsUnpersisted` dialog, then call [`Self::enter_publication`]
+/// right before handing off to the detached publish task so active publishes
+/// hold the exit barrier.
 pub struct RetryReservation {
     coordinator: EditCoordinator,
+    in_pre_inference: bool,
+}
+
+impl RetryReservation {
+    /// Mark this reservation as still in cancellable pre-inference work.
+    pub fn mark_pre_inference(&mut self) {
+        if !self.in_pre_inference {
+            self.coordinator
+                .inner
+                .pre_inference_reservations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.in_pre_inference = true;
+        }
+    }
+
+    /// Promote this reservation to an active post-inference publish so the
+    /// exit barrier waits/refuses until the output is durably settled.
+    pub fn enter_publication(&mut self) {
+        if self.in_pre_inference {
+            self.coordinator.release_pre_inference_reservation();
+            self.in_pre_inference = false;
+        }
+    }
 }
 
 impl Drop for RetryReservation {
     fn drop(&mut self) {
+        if self.in_pre_inference {
+            self.coordinator.release_pre_inference_reservation();
+        }
         self.coordinator.release_retry_reservation();
     }
 }
@@ -2603,5 +2672,48 @@ mod tests {
                 "unexpected outcome: {outcome:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pre_inference_reservation_counts_capacity_without_blocking_exit_until_publication() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(db);
+
+        let mut pre = co.reserve_retry_capacity().unwrap();
+        pre.mark_pre_inference();
+        // Idempotent second call must not double-count.
+        pre.mark_pre_inference();
+
+        assert_eq!(co.outstanding_reservations(), 1);
+        assert_eq!(co.outstanding_publish_reservations(), 0);
+        assert_eq!(
+            co.persist_all_retry_drafts().await,
+            0,
+            "cancellable pre-inference reservation must not block exit barrier"
+        );
+
+        // Promoting to active publication holds the exit barrier.
+        pre.enter_publication();
+        // Idempotent second call must not underflow.
+        pre.enter_publication();
+        assert_eq!(co.outstanding_reservations(), 1);
+        assert_eq!(co.outstanding_publish_reservations(), 1);
+        assert_eq!(
+            co.persist_all_retry_drafts().await,
+            1,
+            "active post-inference publication must hold exit barrier"
+        );
+
+        drop(pre);
+        assert_eq!(co.outstanding_reservations(), 0);
+        assert_eq!(co.outstanding_publish_reservations(), 0);
+        assert_eq!(co.persist_all_retry_drafts().await, 0);
+
+        // Dropping while still pre-inference releases both counters cleanly.
+        let mut pre2 = co.reserve_retry_capacity().unwrap();
+        pre2.mark_pre_inference();
+        drop(pre2);
+        assert_eq!(co.outstanding_reservations(), 0);
+        assert_eq!(co.outstanding_publish_reservations(), 0);
     }
 }

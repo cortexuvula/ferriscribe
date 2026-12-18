@@ -89,10 +89,15 @@ pub(crate) async fn generate_soap_inner(
     // full pool refuses the new producer start cleanly here — never an
     // eviction of an unpersisted draft later. The reservation is MOVED into
     // the backend publish task so caller cancellation cannot release it.
-    let retry_reservation = state
+    let mut retry_reservation = state
         .edit_coordinator
         .reserve_retry_capacity()
         .map_err(AppError::Other)?;
+    // Pre-inference: counts toward MAX_RETRY_DRAFTS capacity without blocking
+    // coordinated Quit/Restart while LLM inference is still cancellable.
+    // Promoted to active publication via `enter_publication()` right before
+    // `run_producer_publish` below.
+    retry_reservation.mark_pre_inference();
 
     let (recording, settings, config) =
         load_recording_and_settings(&state.db, recording_id).await?;
@@ -166,7 +171,7 @@ async fn generate_soap_after_started(
     template: Option<&str>,
     context: Option<&str>,
     patient_context: Option<&PatientContext>,
-    reservation: RetryReservation,
+    mut reservation: RetryReservation,
 ) -> AppResult<super::GenerationOutcome> {
     // Capture frozen dispatch FIRST and preflight that exact bound target so
     // concurrent config/sharing mutations cannot desynchronize preflight and inference.
@@ -375,8 +380,11 @@ async fn generate_soap_after_started(
     .unwrap_or_else(|_| "{}".into());
 
     // C1/C2: coordinator-owned publish task (rendezvous → admission →
-    // CAS → retry-memory conversion). Dropping this future (pipeline
-    // cancellation) never orphans the output.
+    // CAS → retry-memory conversion). Promote the reservation to active
+    // publication BEFORE spawning so the exit barrier holds until the
+    // generated SOAP note is durably persisted. Dropping this future
+    // (pipeline cancellation) never orphans the output.
+    reservation.enter_publication();
     let outcome = super::helpers::run_producer_publish(
         state,
         app,

@@ -9,223 +9,16 @@ use medical_core::types::stt::AudioData;
 use medical_db::recordings::RecordingsRepo;
 use tauri::Emitter;
 
-/// Detect the repeated-short-phrase pattern Whisper produces when fed silence
-/// (classic: "Thank you. Thank you. Thank you. ...").
-///
-/// Conservative by design: requires at least 3 sentence-like segments that are
-/// all identical (case-insensitive, whitespace-normalised) and short. Callers
-/// should gate this on a known-silent source so legitimate short transcripts
-/// aren't rejected.
-pub(super) fn is_repeated_phrase_hallucination(text: &str) -> bool {
-    let segments: Vec<String> = text
-        .split(['.', '!', '?', '\n'])
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segments.len() < 3 {
-        return false;
-    }
-    let first = &segments[0];
-    // Long segments are almost never hallucinations — real speech is varied.
-    if first.chars().count() > 80 {
-        return false;
-    }
-    segments.iter().all(|s| s == first)
-}
-
-/// Collapse whisper.cpp repetition loops within a transcript segment.
-///
-/// Whisper sometimes produces loops like "okay okay okay all right all right
-/// all right all right" within a single segment — a decoding pathology, not
-/// real speech. This function detects when the segment's tokens repeat a
-/// short sub-sequence (1-4 words) 3+ times and collapses the repetition to
-/// a single instance.
-///
-/// Conservative: only collapses when the *entire* segment is dominated by
-/// the repeated pattern (the repeated block covers > 60% of the segment).
-/// A real sentence that happens to repeat a word ("the patient said the
-/// patient said...") won't be touched because the surrounding words break
-/// the pattern.
-pub(super) fn collapse_repetition_loops(text: &str) -> String {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    if tokens.len() < 6 {
-        return text.to_string(); // too short to have a meaningful loop
-    }
-
-    // Try pattern lengths 1..=4 words.
-    for pattern_len in 1..=4usize {
-        if let Some(collapsed) = try_collapse_pattern(&tokens, pattern_len) {
-            return collapsed;
-        }
-    }
-    text.to_string()
-}
-
-/// If the tokens consist of a repeating `pattern_len`-word block (3+ times),
-/// collapse to a single instance of that block.
-fn try_collapse_pattern(tokens: &[&str], pattern_len: usize) -> Option<String> {
-    if tokens.len() < pattern_len * 3 {
-        return None;
-    }
-    let pattern: Vec<&str> = tokens[..pattern_len].to_vec();
-    let pattern_lower: Vec<String> = pattern.iter().map(|t| t.to_lowercase()).collect();
-
-    // Count how many consecutive repetitions of the pattern exist from the start.
-    let mut reps = 1;
-    let mut i = pattern_len;
-    while i + pattern_len <= tokens.len() {
-        let chunk_lower: Vec<String> = tokens[i..i + pattern_len]
-            .iter()
-            .map(|t| t.to_lowercase())
-            .collect();
-        if chunk_lower == pattern_lower {
-            reps += 1;
-            i += pattern_len;
-        } else {
-            break;
-        }
-    }
-
-    if reps >= 3 && i == tokens.len() {
-        // The entire segment is the pattern repeated — collapse to one.
-        return Some(pattern.join(" "));
-    }
-
-    if reps >= 3 {
-        // The repeated block covers the start; check if the remaining tokens
-        // are short enough that the repetition dominates (> 60% of segment).
-        let repeated_count = reps * pattern_len;
-        if repeated_count as f64 / tokens.len() as f64 > 0.6 {
-            let remaining = tokens[i..].join(" ");
-            return Some(format!("{} {}", pattern.join(" "), remaining));
-        }
-    }
-
-    None
-}
-
-/// Cohere verbatim output must bypass Whisper-specific cleanup and retries.
-pub(super) fn is_cohere_transcript(transcript: &medical_core::types::stt::Transcript) -> bool {
-    transcript.provider == "cohere-local"
-        || (transcript.provider == "remote"
-            && transcript
-                .metadata
-                .get("stt_engine")
-                .and_then(|v| v.as_str())
-                == Some("cohere"))
-}
-
-/// Apply repetition-loop collapse to each segment of a transcript, returning
-/// a new transcript text. Called after whisper transcription but before
-/// formatting/storage.
-pub(super) fn filter_segment_repetitions(transcript: &mut medical_core::types::stt::Transcript) {
-    if is_cohere_transcript(transcript) {
-        return;
-    }
-    let mut changed = false;
-    for seg in &mut transcript.segments {
-        let original = &seg.text;
-        let collapsed = collapse_repetition_loops(original);
-        if collapsed != *original {
-            tracing::warn!(
-                original_len = original.len(),
-                collapsed_len = collapsed.len(),
-                "collapsed whisper repetition loop in segment"
-            );
-            seg.text = collapsed;
-            changed = true;
-        }
-    }
-    // Rebuild transcript.text if any segment was modified, so downstream
-    // code (hallucination guard, formatting) sees consistent content.
-    if changed {
-        transcript.text = transcript
-            .segments
-            .iter()
-            .map(|s| s.text.trim())
-            .collect::<Vec<_>>()
-            .join(" ");
-    }
-}
-
-/// Drop runs of 3+ consecutive identical segments — whisper.cpp
-/// repetition hallucinations. These occur when whisper's decoder gets
-/// stuck in a high-probability loop during low-energy/noisy audio.
-///
-/// The original `MAX_WORDS = 5` limit was too restrictive — the real-world
-/// patterns include long phrases ("I don't know if I was going to go
-/// through it" = 10 words, "I see a counsellor once every two weeks"
-/// = 9 words). Any segment text repeated 3+ times consecutively is a
-/// hallucination, regardless of length.
-///
-/// After dropping, `transcript.text` is rebuilt from the surviving
-/// segments so downstream code (hallucination guard, formatting) sees
-/// accurate content.
-pub(super) fn filter_cross_segment_repetitions(
-    transcript: &mut medical_core::types::stt::Transcript,
-) {
-    if is_cohere_transcript(transcript) {
-        return;
-    }
-    const MIN_RUN_LEN: usize = 3;
-
-    let segments = &transcript.segments;
-    if segments.len() < MIN_RUN_LEN {
-        return;
-    }
-
-    // Identify runs of consecutive identical segments.
-    let mut drop_indices: Vec<usize> = Vec::new();
-    let mut i = 0;
-    while i < segments.len() {
-        let current_key = segments[i].text.trim().to_lowercase();
-        if current_key.is_empty() {
-            i += 1;
-            continue;
-        }
-        // Count how many consecutive segments match (case-insensitive, trimmed).
-        let run_end = i
-            + 1
-            + segments[i + 1..]
-                .iter()
-                .take_while(|s| s.text.trim().to_lowercase() == current_key)
-                .count();
-        let run_len = run_end - i;
-        if run_len >= MIN_RUN_LEN {
-            // PHI guard: log the length only — segment text is transcript
-            // content and must never reach the persistent log.
-            tracing::warn!(
-                text_len = current_key.len(),
-                run_len,
-                "dropping cross-segment repetition (whisper hallucination)"
-            );
-            drop_indices.extend(i..run_end);
-        }
-        i = run_end;
-    }
-
-    if drop_indices.is_empty() {
-        return;
-    }
-
-    // Retain only segments not in the drop set.
-    let drop_set: std::collections::HashSet<usize> = drop_indices.into_iter().collect();
-    transcript.segments = transcript
-        .segments
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| !drop_set.contains(idx))
-        .map(|(_, seg)| seg.clone())
-        .collect();
-
-    // Rebuild the joined text so downstream guards see the filtered result.
-    transcript.text = transcript
-        .segments
-        .iter()
-        .map(|s| s.text.trim())
-        .collect::<Vec<_>>()
-        .join(" ");
-}
+// Single source of truth for post-decode transcript transforms — lives in
+// `medical_processing::transcript_post` so the production pipeline and the
+// local eval harness can never drift apart.
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(super) use medical_processing::transcript_post::collapse_repetition_loops;
+pub(super) use medical_processing::transcript_post::{
+    filter_cross_segment_repetitions, filter_segment_repetitions, format_transcript_with_speakers,
+    is_cohere_transcript, is_repeated_phrase_hallucination,
+};
 
 /// Write an orphaned transcript (one whose DB persistence failed despite
 /// successful transcription) to an **encrypted** file inside
@@ -569,6 +362,7 @@ pub(crate) fn load_wav_to_audio_data_checked(
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader
             .into_samples::<f32>()
+            .map(|res| res.map(|s| if s.is_finite() { s } else { 0.0 }))
             .collect::<Result<Vec<f32>, _>>()
             .map_err(|e| AppError::processing(format!("Corrupt WAV sample data: {e}")))?,
         hound::SampleFormat::Int => {

@@ -28,9 +28,9 @@ use crate::commands::unwrap_app_error_message;
 use crate::state::AppState;
 
 use super::helpers::{
-    filter_cross_segment_repetitions, filter_segment_repetitions, is_cohere_transcript,
-    is_repeated_phrase_hallucination, load_wav_to_audio_data_checked, mark_recording_failed,
-    mark_recording_failed_db_only,
+    filter_cross_segment_repetitions, filter_segment_repetitions, format_transcript_with_speakers,
+    is_cohere_transcript, is_repeated_phrase_hallucination, load_wav_to_audio_data_checked,
+    mark_recording_failed, mark_recording_failed_db_only,
 };
 
 /// Outcome of the transcription persist step.
@@ -108,6 +108,23 @@ pub async fn transcribe_recording_inner(
     let uuid = Uuid::parse_str(&recording_id)
         .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
 
+    // Per-recording mutual exclusion & cancellation: `process_recording`
+    // acquires the `pipeline_cancels` slot itself and passes `Some(token)`.
+    // Standalone `transcribe_recording` passes `None`, so we register a slot
+    // here — rejecting concurrent transcription/pipeline runs on the same
+    // recording and allowing `cancel_pipeline` and coordinated Quit to cancel
+    // standalone transcriptions cleanly.
+    let (cancel_token, _standalone_cancel_guard) = match cancel {
+        Some(token) => (token, None),
+        None => {
+            let (token, guard) = crate::commands::pipeline::acquire_pipeline_cancel_slot(
+                &state.pipeline_cancels,
+                &recording_id,
+            )?;
+            (token, Some(guard))
+        }
+    };
+
     // Step 1: Load AppConfig (needed for pre-flight; no recording mutation yet).
     let app_config = crate::commands::load_app_config(&state.db, "preflight").await?;
 
@@ -126,12 +143,16 @@ pub async fn transcribe_recording_inner(
 
     // C2 / P1-27: reserve a bounded retry-capacity slot BEFORE setting the
     // recording to `Processing`. A full pool refuses the new transcription
-    // cleanly without ever stranding the DB row in `Processing`. Moved into
-    // the backend publish task below so caller cancellation cannot release it.
-    let retry_reservation = state
+    // cleanly without ever stranding the DB row in `Processing`. Marked
+    // pre-inference while STT is cancellable (Decision #3: coordinated Quit
+    // cancels in-flight pre-inference work instead of refusing with
+    // `RetryDraftsUnpersisted`), then promoted via `enter_publication()` right
+    // before spawning the detached backend publish task.
+    let mut retry_reservation = state
         .edit_coordinator
         .reserve_retry_capacity()
         .map_err(AppError::Other)?;
+    retry_reservation.mark_pre_inference();
 
     // Step 3: Load the recording and mark as Processing — on a blocking thread.
     // Pre-flight passed, so it is now safe to advance the recording's status.
@@ -279,24 +300,40 @@ pub async fn transcribe_recording_inner(
         }
     };
 
-    // Query persisted audio artifact lifecycle/digest on a blocking worker so
-    // FINALIZED recordings verify their ciphertext SHA-256 and refuse
-    // plaintext downgrade (#23 / R2-4 / P2-24 / P1-27).
-    let (require_encrypted, expected_ciphertext_sha256) = {
+    // Query persisted audio artifact lifecycle/digest AND load/decode the WAV
+    // inside ONE `spawn_blocking` task while holding `ArtifactAccess::Capture`
+    // so FINALIZED recordings verify their ciphertext SHA-256 atomically
+    // against concurrent relocations, encryptions, or purge shreds (#23 /
+    // R2-4 / P2-24 / P1-27).
+    let audio = {
         let db = Arc::clone(&state.db);
+        let data_dir = state.data_dir.clone();
         let rec_id = recording.id;
-        match tokio::task::spawn_blocking(move || -> AppResult<(bool, Option<String>)> {
+        let wav_path_clone = wav_path.clone();
+        match tokio::task::spawn_blocking(move || -> AppResult<AudioData> {
+            let _capture_guard = try_acquire_artifact_guard(&data_dir, ArtifactAccess::Capture)
+                .map_err(|e| match e {
+                    medical_db::ownership::ArtifactGuardError::Busy => AppError::audio(
+                        "Audio files are temporarily busy with maintenance — please try again in a moment."
+                            .to_string(),
+                    ),
+                    other => AppError::audio(format!("Cannot guard audio read: {other}")),
+                })?;
             let conn = db.conn()?;
             let artifact = medical_db::audio_artifacts::AudioArtifactsRepo::state(&conn, &rec_id)?;
-            let is_finalized = artifact.as_ref().is_some_and(|s| {
+            let require_encrypted = artifact.as_ref().is_some_and(|s| {
                 s.lifecycle == medical_db::audio_artifacts::AudioLifecycle::Finalized
             });
-            let sha = artifact.and_then(|s| s.ciphertext_sha256);
-            Ok((is_finalized, sha))
+            let expected_ciphertext_sha256 = artifact.and_then(|s| s.ciphertext_sha256);
+            load_wav_to_audio_data_checked(
+                &wav_path_clone,
+                require_encrypted,
+                expected_ciphertext_sha256.as_deref(),
+            )
         })
         .await
         {
-            Ok(Ok(pair)) => pair,
+            Ok(Ok(audio)) => audio,
             Ok(Err(e)) => {
                 let err_msg = unwrap_app_error_message(e);
                 return Err(AppError::processing(
@@ -312,45 +349,10 @@ pub async fn transcribe_recording_inner(
         }
     };
 
-    // Load and decode the WAV file on a blocking thread (CPU-intensive for large files).
-    let wav_path_clone = wav_path.clone();
-    let audio = match tokio::task::spawn_blocking(move || {
-        load_wav_to_audio_data_checked(
-            &wav_path_clone,
-            require_encrypted,
-            expected_ciphertext_sha256.as_deref(),
-        )
-    })
-    .await
-    {
-        Ok(Ok(audio)) => audio,
-        Ok(Err(e)) => {
-            let err_msg = unwrap_app_error_message(e);
-            return Err(AppError::processing(
-                mark_recording_failed(&app, &state.db, recording, err_msg).await,
-            ));
-        }
-        Err(e) => {
-            let err_msg = format!("Task join error: {e}");
-            return Err(AppError::Other(
-                mark_recording_failed(&app, &state.db, recording, err_msg).await,
-            ));
-        }
-    };
-
-    // Compute audio signal stats to detect silent/corrupt recordings.
-    let (peak, rms) = if audio.samples.is_empty() {
-        (0.0f32, 0.0f32)
-    } else {
-        let peak = audio.samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-        let sum_sq: f64 = audio
-            .samples
-            .iter()
-            .map(|s| (*s as f64) * (*s as f64))
-            .sum();
-        let rms = (sum_sq / audio.samples.len() as f64).sqrt() as f32;
-        (peak, rms)
-    };
+    // Compute audio signal stats to detect silent/corrupt recordings. Non-finite
+    // samples are treated as 0.0 so a corrupt float WAV cannot poison `rms` to
+    // `NaN` and bypass the silence / hallucination guards.
+    let (peak, rms) = compute_signal_stats(&audio.samples);
 
     tracing::info!(
         samples = audio.samples.len(),
@@ -365,7 +367,7 @@ pub async fn transcribe_recording_inner(
     // Detect near-silent recordings: RMS below -60 dBFS (~0.001) means the
     // microphone likely captured no speech.  Warn but proceed — Whisper's
     // empty-segment filter will catch it if there truly is no speech.
-    if !audio.samples.is_empty() && rms < 0.001 {
+    if !audio.samples.is_empty() && is_silent_rms(rms) {
         tracing::warn!(
             peak = %format!("{:.6}", peak),
             rms = %format!("{:.6}", rms),
@@ -400,7 +402,7 @@ pub async fn transcribe_recording_inner(
     };
 
     // Checkpoint: bail before the (potentially 30s+) STT call if cancelled.
-    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+    if cancel_token.is_cancelled() {
         let err_msg = "Transcription cancelled before STT start".to_string();
         tracing::info!("{err_msg}");
         mark_recording_failed_db_only(&state.db, recording, err_msg).await;
@@ -463,7 +465,7 @@ pub async fn transcribe_recording_inner(
             }
         }
     };
-    let token = cancel.clone().unwrap_or_default();
+    let token = cancel_token.clone();
     // Did the USER (per-call override or persisted config) ask for speaker
     // labels? Distinct from `config.diarize` being effective: the provider
     // may still skip the run when models are missing — that gap is what the
@@ -493,7 +495,11 @@ pub async fn transcribe_recording_inner(
                 return Err(e);
             }
             let err_msg = format!("Transcription failed: {e}");
-            tracing::error!(error = %e, "STT transcription failed");
+            tracing::error!(
+                recording_id = %uuid,
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                "STT transcription failed"
+            );
             return Err(AppError::processing(
                 mark_recording_failed(&app, &state.db, recording, err_msg).await,
             ));
@@ -507,35 +513,13 @@ pub async fn transcribe_recording_inner(
         "Transcription complete"
     );
 
-    // Diarization outcome reporting (see `diarization_outcome` below for the
-    // state definitions). A user who explicitly turned the setting on must
-    // not silently get unlabeled text when something went wrong. Recomputed
-    // after a successful beam-search retry so the persisted metadata and the
-    // warnings describe the transcript that is actually saved.
-    let mut outcome = diarization_outcome(&transcript, diarize_requested);
-    emit_diarization_outcome_warnings(&app, &recording_id, &outcome);
-
-    // Collapse whisper.cpp repetition loops ("okay okay okay all right all
-    // right all right") before formatting. This is a decoding pathology, not
-    // real speech; the filter conservatively only collapses when a short
-    // token pattern repeats 3+ times and dominates the segment.
-    let mut transcript = transcript;
-    filter_segment_repetitions(&mut transcript);
-    // Drop runs of 3+ consecutive identical short segments — whisper.cpp
-    // trailing-silence hallucination (e.g., 6× separate "so" segments after
-    // the conversation ends). Rebuilds transcript.text from survivors.
-    filter_cross_segment_repetitions(&mut transcript);
-
-    // Build speaker-attributed text when diarization segments are available.
-    let mut display_text = format_transcript_with_speakers(&transcript);
-
-    // Guard: silent source + repeated-phrase output is a Whisper hallucination.
-    // Rejecting here stops us from generating a bogus SOAP from nonsense like
-    // "Thank you. Thank you. Thank you. ..." that Whisper emits on silence.
-    if !is_cohere_transcript(&transcript)
-        && rms < 0.001
-        && is_repeated_phrase_hallucination(&transcript.text)
-    {
+    // Guard (High #10-1): run the silent-source repeated-phrase hallucination
+    // check BEFORE the repetition filters! Running `filter_segment_repetitions`
+    // or `filter_cross_segment_repetitions` first collapsed single-segment
+    // `"Thank you. Thank you. Thank you."` down to `"Thank you."` (bypassing
+    // the 3-phrase guard and feeding a bogus SOAP) and emptied multi-segment
+    // loops into `""` (wasting a full beam-search retry on digital silence).
+    if is_silent_whisper_hallucination(&transcript, rms) {
         let err_msg = format!(
             "Transcription rejected: the audio was effectively silent (rms={rms:.6}) and the model returned a repeated-phrase hallucination. Check your microphone or audio routing."
         );
@@ -552,6 +536,20 @@ pub async fn transcribe_recording_inner(
         ));
     }
 
+    // Collapse whisper.cpp repetition loops ("okay okay okay all right all
+    // right all right") before formatting. This is a decoding pathology, not
+    // real speech; the filter conservatively only collapses when a short
+    // token pattern repeats 3+ times and dominates the segment.
+    let mut transcript = transcript;
+    filter_segment_repetitions(&mut transcript);
+    // Drop runs of 3+ consecutive identical short segments — whisper.cpp
+    // trailing-silence hallucination (e.g., 6× separate "so" segments after
+    // the conversation ends). Rebuilds transcript.text from survivors.
+    filter_cross_segment_repetitions(&mut transcript);
+
+    // Build speaker-attributed text when diarization segments are available.
+    let mut display_text = format_transcript_with_speakers(&transcript);
+
     // Guard: if transcription produced no text (after the anti-hallucination
     // filters above), retry once with beam-search decode params before
     // failing — see [`retry_empty_first_pass_with_beam_search`] for why.
@@ -565,6 +563,7 @@ pub async fn transcribe_recording_inner(
         &token,
         &transcript,
         &display_text,
+        rms,
     )
     .await
     {
@@ -591,14 +590,6 @@ pub async fn transcribe_recording_inner(
             );
             transcript = retried;
             display_text = retried_display;
-            // The persisted diarization metadata must describe the transcript
-            // that is actually saved; re-report only on change so an unchanged
-            // outcome does not double-fire the frontend warnings.
-            let retry_outcome = diarization_outcome(&transcript, diarize_requested);
-            if retry_outcome != outcome {
-                emit_diarization_outcome_warnings(&app, &recording_id, &retry_outcome);
-                outcome = retry_outcome;
-            }
         }
         Ok(BeamSearchRetryOutcome::StillEmpty { provider, segments }) => {
             let err_msg =
@@ -623,7 +614,11 @@ pub async fn transcribe_recording_inner(
                 return Err(e);
             }
             let err_msg = format!("Transcription retry failed: {e}");
-            tracing::error!(error = %e, "STT retry (beam search) failed");
+            tracing::error!(
+                recording_id = %uuid,
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                "STT retry (beam search) failed"
+            );
             return Err(AppError::processing(
                 mark_recording_failed(&app, &state.db, recording, err_msg).await,
             ));
@@ -631,13 +626,19 @@ pub async fn transcribe_recording_inner(
     }
 
     // Checkpoint: bail before vocabulary correction if cancelled mid-STT.
-    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+    if cancel_token.is_cancelled() {
         let err_msg = "Transcription cancelled after STT completion".to_string();
         tracing::info!("{err_msg}");
         mark_recording_failed_db_only(&state.db, recording, err_msg).await;
         let _ = app.emit("transcription-progress", "failed");
         return Err(AppError::Cancelled);
     }
+
+    // Diarization outcome reporting (computed & emitted ONCE after all
+    // filtering, hallucination guards, retry, and cancel checkpoints settle
+    // on the final transcript — never prematurely on a discarded first pass).
+    let outcome = diarization_outcome(&transcript, diarize_requested);
+    emit_diarization_outcome_warnings(&app, &recording_id, &outcome);
 
     // Apply vocabulary corrections if enabled.
     //
@@ -681,7 +682,8 @@ pub async fn transcribe_recording_inner(
                             Ok(list) => Some(list.into_iter().filter(|e| e.enabled).collect()),
                             Err(e) => {
                                 tracing::warn!(
-                                    "remote vocab fetch failed; skipping corrections: {e}"
+                                    error_kind = crate::phi_safe_log::app_error_kind(&e),
+                                    "remote vocab fetch failed; falling back to local rules"
                                 );
                                 None
                             }
@@ -947,7 +949,7 @@ pub(crate) async fn publish_transcript_output(
     transcript: Transcript,
     display_text: String,
     outcome: DiarizationOutcome,
-    retry_reservation: crate::edit_coordinator::RetryReservation,
+    mut retry_reservation: crate::edit_coordinator::RetryReservation,
 ) -> ProducerPublishOutcome {
     // Store structured segment data (with speaker labels and timestamps) in
     // the recording's metadata JSON so the frontend can render a rich speaker
@@ -1015,19 +1017,22 @@ pub(crate) async fn publish_transcript_output(
 
     // metadata_patch is used by Branch A (auto-apply) to write metadata
     // into the recordings row; metadata_remove cleans stale keys.
+    // `stt_provider` rides `bound_metadata_obj` for the real
+    // `recordings.stt_provider` column — never a shadow metadata key (C5.2).
     let metadata_patch: Vec<(String, serde_json::Value)> = vec![
         ("transcript_segments".into(), segments_json),
         ("diarization_outcome".into(), diarization_outcome_json),
         ("diarization_reason".into(), diarization_reason_json),
         ("transcript_format_version".into(), serde_json::json!(2)),
-        (
-            "stt_provider".into(),
-            serde_json::Value::String(persist_stt_provider.clone()),
-        ),
     ];
     let metadata_remove: Vec<String> = vec!["diarization_fold_evidence".into()];
 
     let now_rfc3339 = Utc::now().to_rfc3339();
+
+    // Promote from cancellable pre-inference to active post-inference publish
+    // BEFORE spawning the detached publish task so coordinated Quit/Restart
+    // waits/refuses until this output is durably persisted.
+    retry_reservation.enter_publication();
 
     // ── Stage17 R3 (C1/C2): CAS publish in a coordinator-owned task ────
     // The full sequence — bounded live-editor rendezvous → shared
@@ -1218,6 +1223,43 @@ enum BeamSearchRetryOutcome {
 /// against a fake [`medical_core::traits::SttProvider`] — see
 /// [`retry_tests`]. Provider errors propagate as-is so the caller keeps its
 /// EndpointOffline routing.
+/// Compute `(peak, rms)` amplitude stats for PCM samples, treating non-finite
+/// samples (`NaN`/`Inf`) as `0.0` so corrupt float32 WAVs cannot poison `rms`
+/// to `NaN` and bypass silence/hallucination checks.
+fn compute_signal_stats(samples: &[f32]) -> (f32, f32) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for &raw in samples {
+        let s = if raw.is_finite() { raw } else { 0.0 };
+        let abs = s.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum_sq += (s as f64) * (s as f64);
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    (peak, rms)
+}
+
+/// True when `rms` represents an effectively silent or corrupt/non-finite
+/// audio source (below -60 dBFS, ~0.001, or `NaN`/`Inf`).
+fn is_silent_rms(rms: f32) -> bool {
+    !rms.is_finite() || rms < 0.001
+}
+
+/// True when a Whisper transcript from a silent source is a repeated-phrase
+/// hallucination (must be checked BEFORE `filter_segment_repetitions` and
+/// `filter_cross_segment_repetitions`, which otherwise collapse or empty the
+/// repetition loop and defeat the guard).
+fn is_silent_whisper_hallucination(transcript: &Transcript, rms: f32) -> bool {
+    !is_cohere_transcript(transcript)
+        && is_silent_rms(rms)
+        && is_repeated_phrase_hallucination(&transcript.text)
+}
+
 async fn retry_empty_first_pass_with_beam_search(
     stt: &Arc<dyn medical_core::traits::SttProvider + Send + Sync>,
     audio: &AudioData,
@@ -1225,12 +1267,13 @@ async fn retry_empty_first_pass_with_beam_search(
     token: &CancellationToken,
     first_pass: &Transcript,
     first_pass_display: &str,
+    rms: f32,
 ) -> AppResult<BeamSearchRetryOutcome> {
     if !first_pass_display.trim().is_empty() {
         return Ok(BeamSearchRetryOutcome::NotNeeded);
     }
 
-    if is_cohere_transcript(first_pass) {
+    if is_cohere_transcript(first_pass) || is_silent_rms(rms) {
         return Ok(BeamSearchRetryOutcome::StillEmpty {
             provider: first_pass.provider.clone(),
             segments: first_pass.segments.len(),
@@ -1262,6 +1305,14 @@ async fn retry_empty_first_pass_with_beam_search(
         .transcribe(audio.clone(), retry_config, token.clone())
         .await?;
 
+    // Defensive raw silence-hallucination guard on retry output too.
+    if is_silent_whisper_hallucination(&retried, rms) {
+        return Ok(BeamSearchRetryOutcome::StillEmpty {
+            provider: retried.provider,
+            segments: retried.segments.len(),
+        });
+    }
+
     // Identical post-processing to the first pass.
     filter_segment_repetitions(&mut retried);
     filter_cross_segment_repetitions(&mut retried);
@@ -1280,124 +1331,23 @@ async fn retry_empty_first_pass_with_beam_search(
     }
 }
 
-/// Format a transcript with speaker labels when diarization data is available.
-///
-/// Format a transcript with speaker labels and per-segment timestamps.
-///
-/// Each whisper segment is emitted as its own block, with an SRT-style
-/// timestamp and a bracketed speaker label:
-///
-/// ```text
-/// 00:00:01,340 --> 00:00:03,750 [Speaker 1]
-/// Good, good. You need some refills today.
-/// ```
-///
-/// This preserves the segment granularity that whisper.cpp produces (one
-/// segment per clause/pause), unlike the previous "one paragraph per
-/// speaker" format that collapsed all of a speaker's consecutive text into
-/// a single run-on blob.
-///
-/// Falls back to the raw text when no speaker segments are present at all.
-fn format_transcript_with_speakers(transcript: &medical_core::types::stt::Transcript) -> String {
-    let any_speakers = transcript.segments.iter().any(|s| s.speaker.is_some());
-    if !any_speakers {
-        return transcript.text.clone();
-    }
-
-    let mut result = String::new();
-
-    for seg in &transcript.segments {
-        let text = if is_cohere_transcript(transcript) {
-            seg.text.as_str()
-        } else {
-            seg.text.trim()
-        };
-        if text.is_empty() {
-            continue;
-        }
-        // DATA INTEGRITY: an unlabeled segment must NEVER inherit the
-        // previous speaker's label. The old fold
-        // (`seg.speaker.or(last_speaker)`) manufactured attribution in the
-        // persisted record: the rich view honestly showed "Speaker
-        // unassigned" while the stored/copied text claimed the previous
-        // speaker — and that text is pasted into clinical notes and fed to
-        // the SOAP/peer prompt verbatim. The original don't-drop-text
-        // concern stays legitimate: the span is retained, but marked with
-        // the shared `[Speaker unassigned]` marker
-        // (medical_processing::transcript_markers) instead of a fabricated
-        // label, so the stored text and the render tell the same story.
-        // The marker cannot collide with a real label: parsers accept only
-        // `[Speaker N]` with decimal digits.
-        let speaker = seg.speaker.as_deref();
-
-        if !result.is_empty() {
-            result.push_str("\n\n");
-        }
-
-        // SRT-style timestamp: HH:MM:SS,mmm --> HH:MM:SS,mmm
-        result.push_str(&format_srt_timestamp(seg.start, seg.end));
-        result.push(' ');
-
-        // Bracketed speaker label: [Speaker 1]
-        //
-        // NUMBERING CONVENTION (B3): "Speaker N" is 1-based everywhere —
-        // merge.rs already emits `format!("Speaker {}", id + 1)`, the rich
-        // view badges render the metadata label verbatim, and this stored /
-        // copied text must match. The old `n - 1` here produced a 0-based
-        // off-by-one against every other surface.
-        // Labels are neutral speaker ordinals with NO clinical role
-        // inference — the diarizer cannot know who is the doctor and who
-        // is the patient, and must never label as such (see
-        // docs/design/speaker-labelling.md).
-        match speaker {
-            Some(label) => result.push_str(&format!("[{label}] ")),
-            // Unattributable span: explicit shared marker, never an
-            // inherited speaker (see the DATA INTEGRITY note above).
-            None => {
-                result.push_str(medical_processing::transcript_markers::SPEAKER_UNASSIGNED_MARKER);
-                result.push(' ');
-            }
-        }
-
-        result.push('\n');
-        result.push_str(text);
-    }
-
-    result
-}
-
-/// Format a start/end timestamp pair (in seconds) as an SRT-style range:
-/// `00:00:01,340 --> 00:00:03,750`
-fn format_srt_timestamp(start: f64, end: f64) -> String {
-    format!("{} --> {}", format_srt_time(start), format_srt_time(end))
-}
-
-/// Format a single timestamp (in seconds) as `HH:MM:SS,mmm`.
-fn format_srt_time(t: f64) -> String {
-    let total_ms = (t * 1000.0).round() as u64;
-    let hours = total_ms / 3_600_000;
-    let minutes = (total_ms % 3_600_000) / 60_000;
-    let seconds = (total_ms % 60_000) / 1_000;
-    let millis = total_ms % 1_000;
-    format!("{hours:02}:{minutes:02}:{seconds:02},{millis:03}")
-}
-
 /// Outcome of the (optional) speaker-diarization stage, reconstructed from
 /// the provider's transcript metadata. Distinguishes the states a user who
 /// explicitly enabled diarization must not have silently conflated:
 ///
 /// - `NotRequested` — diarize is off (default); nothing to report.
 /// - `Skipped` — requested, but the provider never attempted a run because
-///   the pyannote models are absent (`diarization_attempted == false`).
-///   Degrades to unlabeled text; surfaced as `diarization-warning`.
-/// - `Failed` — requested and attempted, but the run errored or panicked.
+///   the pyannote models are absent (`diarization_attempted == false` and no
+///   `diarization_failed`). Degrades to unlabeled text; surfaced as
+///   `diarization-warning`.
+/// - `Failed` — requested and errored/panicked or could not align words.
 ///   The providers deliberately swallow the error so the transcription
-///   still completes, but report it via metadata `diarization_failed`
-///   (added in this change; previously it was only a provider-side `warn!`
-///   log invisible to this call-site). Surfaced as `diarization-failed`.
+///   still completes, but report it via metadata `diarization_failed`.
+///   Surfaced as `diarization-failed`.
 /// - `SucceededNoSpeakers` — attempted, did NOT fail, and no segment got a
-///   speaker label: the diarizer found zero speaker turns, i.e. a
-///   single-speaker recording collapsed to no labels. NOT a failure.
+///   speaker label: the diarizer produced zero speaker turns (note: normal
+///   1-speaker recordings emit `"Speaker 1"` and classify as `Succeeded`;
+///   zero turns occurs only on very short/unattributable audio). NOT a failure.
 /// - `Succeeded` — at least one segment carries a speaker label.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DiarizationOutcome {
@@ -1418,25 +1368,10 @@ pub(crate) fn diarization_outcome(
     if !diarize_requested {
         return DiarizationOutcome::NotRequested;
     }
-    // Attempted: models were present and the provider invoked the diarizer.
-    let attempted = transcript
-        .metadata
-        .get("diarization_attempted")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if transcript
-        .metadata
-        .get("diarization_failed")
-        .and_then(|v| v.as_str())
-        == Some("word_alignment_incomplete")
-    {
-        return DiarizationOutcome::Failed("word_alignment_incomplete".into());
-    }
-    if !attempted {
-        return DiarizationOutcome::Skipped;
-    }
-    // Failed: the run was attempted and errored/panicked; the provider
-    // swallowed the error to keep the transcription alive but reported it.
+    // Check explicit failure BEFORE `!attempted`: a provider that reports a
+    // failure (e.g. `word_alignment_incomplete` or init error before turning
+    // `diarization_attempted` true) must surface as `Failed`, never `Skipped`
+    // (`models_unavailable`).
     if let Some(reason) = transcript
         .metadata
         .get("diarization_failed")
@@ -1448,6 +1383,15 @@ pub(crate) fn diarization_outcome(
         };
         return DiarizationOutcome::Failed(reason);
     }
+    // Attempted: models were present and the provider invoked the diarizer.
+    let attempted = transcript
+        .metadata
+        .get("diarization_attempted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !attempted {
+        return DiarizationOutcome::Skipped;
+    }
     // Attempted and not failed — did any segment get a label?
     if transcript.segments.iter().any(|s| s.speaker.is_some()) {
         DiarizationOutcome::Succeeded
@@ -1458,9 +1402,8 @@ pub(crate) fn diarization_outcome(
 
 /// Surface diarization problems to the user: a requested-but-skipped run
 /// emits `diarization-warning`, a failed run emits `diarization-failed` (see
-/// [`diarization_outcome`] for the state definitions). Split out of the main
-/// flow so the beam-search retry can re-report when its outcome differs from
-/// the first pass's.
+/// [`diarization_outcome`] for the state definitions). Called once after
+/// filtering and any beam-search retry settle on the final transcript.
 fn emit_diarization_outcome_warnings(
     app: &tauri::AppHandle,
     recording_id: &str,
@@ -1475,21 +1418,22 @@ fn emit_diarization_outcome_warnings(
             );
             let _ = app.emit("diarization-warning", recording_id);
         }
-        DiarizationOutcome::Failed(reason) => {
+        DiarizationOutcome::Failed(_) => {
+            // PHI guardrail: log ONLY the bounded reason code — never the raw
+            // provider error string (which can embed paths/stderr/PHI).
             tracing::error!(
                 recording_id = %recording_id,
-                error = %reason,
+                reason_code = outcome.reason_code().unwrap_or("unknown"),
                 "Diarization could not produce reliable labels — emitting diarization-failed"
             );
             let _ = app.emit("diarization-failed", recording_id);
         }
         DiarizationOutcome::SucceededNoSpeakers => {
-            // Attempted, did not fail, and every segment is unlabeled: the
-            // turns list came back empty. Log at info — this is the expected
-            // single-speaker collapse, not a failure.
+            // Attempted, did not fail, and every segment is unlabeled (zero
+            // diarizer turns — normal 1-speaker recordings emit "Speaker 1").
             tracing::info!(
                 recording_id = %recording_id,
-                "Diarization ran but produced no speaker turns (single-speaker collapse) — no labels"
+                "Diarization ran but produced no speaker turns — no labels"
             );
         }
     }
@@ -2033,6 +1977,19 @@ mod format_tests {
         assert_eq!(
             super::diarization_outcome(&t, true),
             super::DiarizationOutcome::Succeeded
+        );
+    }
+
+    #[test]
+    fn diarization_failed_beats_unattempted_for_non_alignment_errors() {
+        let mut t = make_transcript(vec![seg("Hi", None)]);
+        t.metadata = serde_json::json!({
+            "diarization_attempted": false,
+            "diarization_failed": "onnx runtime initialization failed",
+        });
+        assert_eq!(
+            super::diarization_outcome(&t, true),
+            super::DiarizationOutcome::Failed("onnx runtime initialization failed".to_string())
         );
     }
 }
@@ -3268,6 +3225,7 @@ mod retry_tests {
             &CancellationToken::new(),
             &first_pass,
             &first_display,
+            0.01,
         )
         .await;
 
@@ -3326,6 +3284,7 @@ mod retry_tests {
             &CancellationToken::new(),
             &first_pass,
             &first_display,
+            0.01,
         )
         .await;
 
@@ -3366,6 +3325,7 @@ mod retry_tests {
             &CancellationToken::new(),
             &first_pass,
             &first_display,
+            0.01,
         )
         .await;
 
@@ -3398,6 +3358,7 @@ mod retry_tests {
             &cancel,
             &first_pass,
             &first_display,
+            0.01,
         )
         .await;
 
@@ -3406,6 +3367,75 @@ mod retry_tests {
             Ok(BeamSearchRetryOutcome::CancelledBeforeRetry)
         ));
         assert_eq!(provider.call_count(), 0, "no STT call once cancelled");
+    }
+
+    /// High #10-1 regression: silent audio (`rms < 0.001`) and corrupt `NaN`
+    /// RMS must NOT run an expensive beam-search retry after an empty first
+    /// pass — avoiding wasted compute and preventing hallucination rescue.
+    #[tokio::test]
+    async fn silent_or_nan_rms_skips_beam_search_retry() {
+        for bad_rms in [0.0f32, 0.0005, f32::NAN, f32::INFINITY] {
+            let provider = Arc::new(ScriptedStt::new(vec![mk_transcript(vec![seg(
+                "Thank you.",
+                0.0,
+            )])]));
+            let mut first_pass = repetition_loop_transcript();
+            let first_display = first_pass_display(&mut first_pass);
+            let stt: Arc<dyn SttProvider + Send + Sync> = provider.clone();
+
+            let outcome = retry_empty_first_pass_with_beam_search(
+                &stt,
+                &dummy_audio(),
+                &SttConfig::default(),
+                &CancellationToken::new(),
+                &first_pass,
+                &first_display,
+                bad_rms,
+            )
+            .await
+            .expect("must return StillEmpty cleanly");
+            assert!(
+                matches!(outcome, BeamSearchRetryOutcome::StillEmpty { .. }),
+                "rms={bad_rms:?} must skip retry, got {outcome:?}"
+            );
+            assert_eq!(
+                provider.call_count(),
+                0,
+                "rms={bad_rms:?} must make zero retry STT calls"
+            );
+        }
+    }
+
+    /// High #10-1 regression: the silent-source hallucination guard MUST run
+    /// BEFORE `filter_segment_repetitions` and `filter_cross_segment_repetitions`
+    /// so single-segment `"Thank you. Thank you. Thank you."` isn't collapsed
+    /// to `"Thank you."` and multi-segment loops aren't emptied before rejection.
+    #[test]
+    fn silent_hallucination_guard_catches_raw_single_and_multi_segment_loops_before_filters() {
+        let single_seg = mk_transcript(vec![seg("Thank you. Thank you. Thank you.", 0.0)]);
+        assert!(
+            super::is_silent_whisper_hallucination(&single_seg, 0.0002),
+            "raw single-segment silence hallucination must be caught before filter collapse"
+        );
+        assert!(
+            super::is_silent_whisper_hallucination(&single_seg, f32::NAN),
+            "NaN RMS must not bypass silence hallucination rejection"
+        );
+
+        let multi_seg = repetition_loop_transcript();
+        assert!(
+            super::is_silent_whisper_hallucination(&multi_seg, 0.0002),
+            "raw multi-segment silence hallucination must be caught before filter drops all segments"
+        );
+
+        // Non-silent audio (rms >= 0.001) must NOT trip the silence guard.
+        assert!(!super::is_silent_whisper_hallucination(&single_seg, 0.01));
+
+        // Signal stats treat NaN/Inf samples as 0.0 rather than poisoning RMS.
+        let (peak, rms) = super::compute_signal_stats(&[f32::NAN, f32::INFINITY, 0.0]);
+        assert_eq!(peak, 0.0);
+        assert_eq!(rms, 0.0);
+        assert!(super::is_silent_rms(rms));
     }
 }
 
@@ -3677,6 +3707,53 @@ mod cohere_persistence_tests {
         assert!(
             !body.contains("state.db.conn()?"),
             "transcribe_recording_inner must not call state.db.conn() directly on async worker"
+        );
+
+        // High #10-4: no raw error Display (`error = %e`, `{e}` in warn) in
+        // `transcribe_recording_inner` or `emit_diarization_outcome_warnings`.
+        assert!(
+            !body.contains("error = %e"),
+            "transcribe_recording_inner must log error_kind, never raw error = %e"
+        );
+        assert!(
+            !body.contains("skipping corrections: {e}"),
+            "remote vocab warning must log error_kind, never raw {{e}}"
+        );
+
+        let warn_start = src
+            .find("fn emit_diarization_outcome_warnings(")
+            .expect("emit_diarization_outcome_warnings present");
+        let warn_end = src[warn_start..]
+            .find("pub(crate) const REASON_MODELS_UNAVAILABLE")
+            .expect("next const present");
+        let warn_body = &src[warn_start..warn_start + warn_end];
+        assert!(
+            !warn_body.contains("error = %reason"),
+            "emit_diarization_outcome_warnings must log bounded reason_code, never raw error = %reason"
+        );
+
+        // High #10-1: silent hallucination guard precedes repetition filters.
+        let hall_pos = body
+            .find("is_silent_whisper_hallucination(&transcript, rms)")
+            .expect("silent hallucination check present");
+        let seg_filter_pos = body
+            .find("filter_segment_repetitions(&mut transcript)")
+            .expect("filter_segment_repetitions present");
+        assert!(
+            hall_pos < seg_filter_pos,
+            "silent hallucination guard must run BEFORE filter_segment_repetitions"
+        );
+
+        // High #10-2: standalone calls acquire pipeline_cancels slot.
+        assert!(
+            body.contains("acquire_pipeline_cancel_slot"),
+            "transcribe_recording_inner must acquire pipeline_cancels slot for standalone calls"
+        );
+
+        // Medium #10-6: WAV read holds ArtifactAccess::Capture.
+        assert!(
+            body.contains("ArtifactAccess::Capture"),
+            "transcribe_recording_inner must hold ArtifactAccess::Capture across artifact state + WAV read"
         );
     }
 }

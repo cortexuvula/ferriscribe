@@ -112,10 +112,24 @@ fn try_collapse_pattern(tokens: &[&str], pattern_len: usize) -> Option<String> {
     None
 }
 
+/// Cohere verbatim output must bypass Whisper-specific cleanup and retries.
+pub fn is_cohere_transcript(transcript: &Transcript) -> bool {
+    transcript.provider == "cohere-local"
+        || (transcript.provider == "remote"
+            && transcript
+                .metadata
+                .get("stt_engine")
+                .and_then(|v| v.as_str())
+                == Some("cohere"))
+}
+
 /// Apply repetition-loop collapse to each segment of a transcript, returning
 /// a new transcript text. Called after whisper transcription but before
 /// formatting/storage.
 pub fn filter_segment_repetitions(transcript: &mut Transcript) {
+    if is_cohere_transcript(transcript) {
+        return;
+    }
     let mut changed = false;
     for seg in &mut transcript.segments {
         let original = &seg.text;
@@ -156,6 +170,9 @@ pub fn filter_segment_repetitions(transcript: &mut Transcript) {
 /// segments so downstream code (hallucination guard, formatting) sees
 /// accurate content.
 pub fn filter_cross_segment_repetitions(transcript: &mut Transcript) {
+    if is_cohere_transcript(transcript) {
+        return;
+    }
     const MIN_RUN_LEN: usize = 3;
 
     let segments = &transcript.segments;
@@ -237,7 +254,11 @@ pub fn format_transcript_with_speakers(transcript: &Transcript) -> String {
     let mut result = String::new();
 
     for seg in &transcript.segments {
-        let text = seg.text.trim();
+        let text = if is_cohere_transcript(transcript) {
+            seg.text.as_str()
+        } else {
+            seg.text.trim()
+        };
         if text.is_empty() {
             continue;
         }
@@ -469,5 +490,44 @@ mod tests {
         assert_eq!(format_srt_time(0.0), "00:00:00,000");
         assert_eq!(format_srt_time(1.34), "00:00:01,340");
         assert_eq!(format_srt_time(3661.5), "01:01:01,500");
+    }
+
+    #[test]
+    fn cohere_local_and_remote_bypass_whisper_repetition_filters() {
+        for (provider, metadata) in [
+            ("cohere-local", serde_json::Value::Null),
+            ("remote", serde_json::json!({"stt_engine": "cohere"})),
+        ] {
+            let mut t = mk_transcript(vec![
+                seg("yes yes yes yes yes yes", 0.0),
+                seg("so", 2.0),
+                seg("so", 4.0),
+                seg("so", 6.0),
+            ]);
+            t.provider = provider.to_string();
+            t.metadata = metadata;
+            assert!(is_cohere_transcript(&t));
+            let before = t.text.clone();
+            filter_segment_repetitions(&mut t);
+            filter_cross_segment_repetitions(&mut t);
+            assert_eq!(t.text, before);
+            assert_eq!(t.segments.len(), 4);
+        }
+    }
+
+    #[test]
+    fn cohere_speaker_formatting_preserves_segment_whitespace() {
+        let mut s1 = seg("Hello ", 0.0);
+        s1.speaker = Some("Speaker 1".to_string());
+        let mut s2 = seg("world", 1.0);
+        s2.speaker = Some("Speaker 2".to_string());
+        let mut t = mk_transcript(vec![s1, s2]);
+        t.provider = "cohere-local".to_string();
+        let out = format_transcript_with_speakers(&t);
+        let bodies: String = out
+            .split("\n\n")
+            .map(|b| b.split_once('\n').unwrap().1)
+            .collect();
+        assert_eq!(bodies, "Hello world");
     }
 }
