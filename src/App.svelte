@@ -48,6 +48,10 @@
   import { rsvp } from './lib/stores/rsvp.svelte';
   import { getSpellchecker } from './lib/components/rich_editor/spellcheck/spellchecker';
   import { requestSpellcheckRescan } from './lib/components/rich_editor/spellcheck/spellcheck_extension';
+  import { subscribeContentSync } from './lib/api/contentSync';
+  import { subscribeUserDictionary } from './lib/api/userDictionary';
+  import { userDictionary } from './lib/stores/userDictionary.svelte';
+  import { sanitizedErr } from './lib/utils/sanitizedErr';
   import {
     captureRegionOcr,
     toastOcrFailure,
@@ -180,13 +184,28 @@
   });
 
   // Keep the spellchecker's bundled-medical-wordlist flag in sync with
-  // settings once the app shell is active.
+  // settings once the app shell is active. Deriving the primitive avoids
+  // triggering full-document spellcheck rescans on unrelated settings edits
+  // (which replace `settings.state`).
+  const medicalDictEnabled = $derived(appReady ? settings.state.medical_dict_enabled : null);
+  let lastMedicalDictEnabled: boolean | null = null;
   $effect(() => {
-    if (appReady) {
-      getSpellchecker().setMedicalEnabled(settings.state.medical_dict_enabled);
+    if (medicalDictEnabled === null) {
+      lastMedicalDictEnabled = null;
+      return;
+    }
+    const prev = lastMedicalDictEnabled;
+    lastMedicalDictEnabled = medicalDictEnabled;
+    getSpellchecker().setMedicalEnabled(medicalDictEnabled);
+    // Only rescan when toggling an already-active setting (or when a
+    // non-default `false` setting arrives on startup).
+    if (prev !== null || !medicalDictEnabled) {
       requestSpellcheckRescan();
     }
   });
+
+  const USER_DICT_SYNC_DEBOUNCE_MS = 300;
+  let userDictSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
   let progressUnlisten: UnlistenFn | null = null;
   let pipelineCompleteUnlisten: UnlistenFn | null = null;
@@ -250,6 +269,10 @@
     syncCompleteUnlisten = null;
     userDictChangedUnlisten?.();
     userDictChangedUnlisten = null;
+    if (userDictSyncTimer !== null) {
+      clearTimeout(userDictSyncTimer);
+      userDictSyncTimer = null;
+    }
     screenshotOcrUnlisten?.();
     screenshotOcrUnlisten = null;
     restoreModeRequestedUnlisten?.();
@@ -309,215 +332,207 @@
     };
     window.addEventListener('keydown', onGlobalKeydown);
 
-    // Listen for generation progress events globally so state persists across tab switches.
-    const nextProgressUnlisten = await listen<{
-      type: string;
-      status: string;
-      recording_id: string;
-      progress?: GenerationProgressStats;
-    }>(
-      'generation-progress',
-      (event) => {
-        if (generation.state.generating === null) return;
-        if (event.payload.recording_id !== generation.state.generatingRecordingId) return;
-        const prettyType = event.payload.type === 'peer_discussion' ? 'Peer discussion'
-          : event.payload.type.charAt(0).toUpperCase() + event.payload.type.slice(1);
-        generation.setProgress(`${prettyType}: ${event.payload.status}`);
-        if (event.payload.status === 'generating' && event.payload.progress) {
-          generation.setProgressStats(event.payload.progress);
+    const register = (
+      promise: Promise<UnlistenFn>,
+      assign: (unlisten: UnlistenFn) => void,
+    ): Promise<void> =>
+      promise.then((unlisten) => {
+        if (isStale()) {
+          unlisten();
         } else {
-          generation.setProgressStats(null);
+          assign(unlisten);
         }
-      }
-    );
-    if (isStale()) {
-      nextProgressUnlisten();
-      return;
-    }
-    progressUnlisten = nextProgressUnlisten;
+      });
 
-    await pipeline.init();
-    if (isStale()) {
-      pipeline.destroy();
-      return;
-    }
+    const scheduleUserDictRefresh = () => {
+      if (userDictSyncTimer !== null) clearTimeout(userDictSyncTimer);
+      userDictSyncTimer = setTimeout(() => {
+        userDictSyncTimer = null;
+        if (isStale()) return;
+        void userDictionary
+          .refresh()
+          .then(() => {
+            if (isStale()) return;
+            if (getSpellchecker().ready) {
+              requestSpellcheckRescan();
+            }
+          })
+          .catch((e) =>
+            console.error('Failed to reload user dictionary after sync:', sanitizedErr(e)),
+          );
+      }, USER_DICT_SYNC_DEBOUNCE_MS);
+    };
 
-    // Recover orphan recording state (e.g. after a webview reload left the
-    // backend capture running while the frontend thinks it's idle).
-    await audio.rehydrate();
-    if (isStale()) return;
-
-    const nextPipelineCompleteUnlisten = await listen<{ recording_id: string; display_name: string }>(
-      'pipeline-complete',
-      (event) => {
-        const { recording_id, display_name } = event.payload;
-        toasts.add({
-          message: `SOAP note ready for ${display_name}`,
-          type: 'success',
-          recordingId: recording_id,
-          displayName: display_name,
-          autoDismiss: true,
-        });
-      },
-    );
-    if (isStale()) {
-      nextPipelineCompleteUnlisten();
-      return;
-    }
-    pipelineCompleteUnlisten = nextPipelineCompleteUnlisten;
-
-    const nextPipelineFailedUnlisten = await listen<{ recording_id: string; stage: string; error?: string }>(
-      'pipeline-progress',
-      (event) => {
-        if (event.payload.stage === 'failed') {
+    // Register all independent event listeners and subsystem init concurrently
+    // instead of chaining them in a startup waterfall.
+    await Promise.allSettled([
+      // Listen for generation progress events globally so state persists across tab switches.
+      register(
+        listen<{
+          type: string;
+          status: string;
+          recording_id: string;
+          progress?: GenerationProgressStats;
+        }>('generation-progress', (event) => {
+          if (generation.state.generating === null) return;
+          if (event.payload.recording_id !== generation.state.generatingRecordingId) return;
+          const prettyType =
+            event.payload.type === 'peer_discussion'
+              ? 'Peer discussion'
+              : event.payload.type.charAt(0).toUpperCase() + event.payload.type.slice(1);
+          generation.setProgress(`${prettyType}: ${event.payload.status}`);
+          if (event.payload.status === 'generating' && event.payload.progress) {
+            generation.setProgressStats(event.payload.progress);
+          } else {
+            generation.setProgressStats(null);
+          }
+        }),
+        (u) => {
+          progressUnlisten = u;
+        },
+      ),
+      pipeline.init().then(() => {
+        if (isStale()) pipeline.destroy();
+      }),
+      // Recover orphan recording state (e.g. after a webview reload left the
+      // backend capture running while the frontend thinks it's idle).
+      audio.rehydrate(),
+      register(
+        listen<{ recording_id: string; display_name: string }>('pipeline-complete', (event) => {
+          const { recording_id, display_name } = event.payload;
           toasts.add({
-            message: `Processing failed: ${event.payload.error ?? 'Unknown error'}`,
-            type: 'error',
-            recordingId: event.payload.recording_id,
-            autoDismiss: false,
+            message: `SOAP note ready for ${display_name}`,
+            type: 'success',
+            recordingId: recording_id,
+            displayName: display_name,
+            autoDismiss: true,
           });
-        }
-      },
-    );
-    if (isStale()) {
-      nextPipelineFailedUnlisten();
-      return;
-    }
-    pipelineFailedUnlisten = nextPipelineFailedUnlisten;
-
-    // Content sync event listeners — registered globally so they survive tab switches.
-    const { subscribeContentSync } = await import('./lib/api/contentSync');
-    if (isStale()) return;
-
-    const nextContentChangedUnlisten = await listen('content-changed', () => {
-      recordings.syncNow();
-    });
-    if (isStale()) {
-      nextContentChangedUnlisten();
-      return;
-    }
-    contentChangedUnlisten = nextContentChangedUnlisten;
-
-    const nextRecordingUpdatedUnlisten = await listen('recording-updated', (e) => {
-      const payload = e.payload as { id: string };
-      recordings.handleRemoteUpdate(payload.id);
-    });
-    if (isStale()) {
-      nextRecordingUpdatedUnlisten();
-      return;
-    }
-    recordingUpdatedUnlisten = nextRecordingUpdatedUnlisten;
-
-    const nextRetentionUpdatedUnlisten = await listen<RecordingsRetentionUpdatedPayload>(
-      'recordings-retention-updated',
-      (e) => {
-        recordings.handleRetentionUpdated(e.payload);
-      },
-    );
-    if (isStale()) {
-      nextRetentionUpdatedUnlisten();
-      return;
-    }
-    retentionUpdatedUnlisten = nextRetentionUpdatedUnlisten;
-
-    const nextSyncCompleteUnlisten = await listen('content-sync-complete', () => {
-      recordings.lastSyncedAt = new Date();
-    });
-    if (isStale()) {
-      nextSyncCompleteUnlisten();
-      return;
-    }
-    syncCompleteUnlisten = nextSyncCompleteUnlisten;
-
-    try {
-      await subscribeContentSync();
-    } catch (err) {
-      console.error('Failed to start content sync subscription:', err);
-    }
-    if (isStale()) return;
-
-    // User dictionary sync — listen for remote changes and reload the
-    // spellchecker's in-memory wordlist.
-    const { subscribeUserDictionary } = await import('./lib/api/userDictionary');
-    if (isStale()) return;
-
-    const nextUserDictChangedUnlisten = await listen('user-dictionary-changed', () => {
-      getSpellchecker()
-        .reloadUserWords()
-        .then(() => requestSpellcheckRescan())
-        .catch((e) => console.error('Failed to reload user dictionary after sync:', e));
-    });
-    if (isStale()) {
-      nextUserDictChangedUnlisten();
-      return;
-    }
-    userDictChangedUnlisten = nextUserDictChangedUnlisten;
-
-    try {
-      await subscribeUserDictionary();
-    } catch (err) {
-      console.error('Failed to start user dictionary sync subscription:', err);
-    }
-    if (isStale()) return;
-
-    // Screenshot-OCR results from HEADLESS triggers (global hotkey, CLI
-    // delegation) arrive as events — payload carries status/counts/error only.
-    const nextScreenshotOcrUnlisten = await listen<{
-      status: string;
-      chars: number;
-      error?: string;
-    }>('screenshot-ocr', (event) => {
-      const { status, chars, error } = event.payload;
-      if (status === 'failed') {
-        toastOcrFailure(error ?? 'unknown error');
-        return;
-      }
-      toastOcrOutcome({ status: status as CaptureOcrOutcome['status'], chars });
-    });
-    if (isStale()) {
-      nextScreenshotOcrUnlisten();
-      return;
-    }
-    screenshotOcrUnlisten = nextScreenshotOcrUnlisten;
-
-    // Second-instance `--restore-mode` requests arrive as an event so the
-    // running primary can confirm with the user and cleanly close active work
-    // through `enter_restore_mode` / `prepare_restart`.
-    try {
-      const nextRestoreModeUnlisten = await onRestoreModeRequested(() => {
-        if (restoreModePromptOpen || destroyed) return;
-        restoreModePromptOpen = true;
-        void (async () => {
-          try {
-            const ok = await confirmDialog({
-              title: 'Restart into Restore Mode?',
-              message:
-                'FerriScribe will save your state, close the live database, and restart into Restore Mode so you can restore from a backup. Any active recording must be stopped first.',
-              confirmLabel: 'Enter Restore Mode',
-            });
-            if (!ok || destroyed) return;
-            await enterRestoreMode();
-          } catch (err) {
-            if (!destroyed) {
+        }),
+        (u) => {
+          pipelineCompleteUnlisten = u;
+        },
+      ),
+      register(
+        listen<{ recording_id: string; stage: string; error?: string }>(
+          'pipeline-progress',
+          (event) => {
+            if (event.payload.stage === 'failed') {
               toasts.add({
-                message: formatError(err) || 'Could not enter Restore Mode.',
+                message: `Processing failed: ${event.payload.error ?? 'Unknown error'}`,
                 type: 'error',
+                recordingId: event.payload.recording_id,
                 autoDismiss: false,
               });
             }
-          } finally {
-            restoreModePromptOpen = false;
+          },
+        ),
+        (u) => {
+          pipelineFailedUnlisten = u;
+        },
+      ),
+      // Content sync event listeners — registered globally so they survive tab switches.
+      register(
+        listen('content-changed', () => {
+          recordings.syncNow();
+        }),
+        (u) => {
+          contentChangedUnlisten = u;
+        },
+      ),
+      register(
+        listen('recording-updated', (e) => {
+          const payload = e.payload as { id: string };
+          recordings.handleRemoteUpdate(payload.id);
+        }),
+        (u) => {
+          recordingUpdatedUnlisten = u;
+        },
+      ),
+      register(
+        listen<RecordingsRetentionUpdatedPayload>('recordings-retention-updated', (e) => {
+          recordings.handleRetentionUpdated(e.payload);
+        }),
+        (u) => {
+          retentionUpdatedUnlisten = u;
+        },
+      ),
+      register(
+        listen('content-sync-complete', () => {
+          recordings.lastSyncedAt = new Date();
+        }),
+        (u) => {
+          syncCompleteUnlisten = u;
+        },
+      ),
+      // User dictionary sync — debounce bursts of remote changes and refresh
+      // the unified store without eagerly loading nspell before an editor mounts.
+      register(
+        listen('user-dictionary-changed', scheduleUserDictRefresh),
+        (u) => {
+          userDictChangedUnlisten = u;
+        },
+      ),
+      // Screenshot-OCR results from HEADLESS triggers (global hotkey, CLI
+      // delegation) arrive as events — payload carries status/counts/error only.
+      register(
+        listen<{ status: string; chars: number; error?: string }>('screenshot-ocr', (event) => {
+          const { status, chars, error } = event.payload;
+          if (status === 'failed') {
+            toastOcrFailure(error ?? 'unknown error');
+            return;
           }
-        })();
-      });
-      if (isStale()) {
-        nextRestoreModeUnlisten();
-        return;
-      }
-      restoreModeRequestedUnlisten = nextRestoreModeUnlisten;
-    } catch {
-      // Event subscription failing is non-fatal.
-    }
+          toastOcrOutcome({ status: status as CaptureOcrOutcome['status'], chars });
+        }),
+        (u) => {
+          screenshotOcrUnlisten = u;
+        },
+      ),
+      // Second-instance `--restore-mode` requests arrive as an event so the
+      // running primary can confirm with the user and cleanly close active work
+      // through `enter_restore_mode` / `prepare_restart`.
+      register(
+        onRestoreModeRequested(() => {
+          if (restoreModePromptOpen || destroyed) return;
+          restoreModePromptOpen = true;
+          void (async () => {
+            try {
+              const ok = await confirmDialog({
+                title: 'Restart into Restore Mode?',
+                message:
+                  'FerriScribe will save your state, close the live database, and restart into Restore Mode so you can restore from a backup. Any active recording must be stopped first.',
+                confirmLabel: 'Enter Restore Mode',
+              });
+              if (!ok || destroyed) return;
+              await enterRestoreMode();
+            } catch (err) {
+              if (!destroyed) {
+                toasts.add({
+                  message: formatError(err) || 'Could not enter Restore Mode.',
+                  type: 'error',
+                  autoDismiss: false,
+                });
+              }
+            } finally {
+              restoreModePromptOpen = false;
+            }
+          })();
+        }),
+        (u) => {
+          restoreModeRequestedUnlisten = u;
+        },
+      ),
+    ]);
+    if (isStale()) return;
+
+    // Start SSE subscriptions in parallel after their event listeners are registered.
+    await Promise.allSettled([
+      subscribeContentSync().catch((err) => {
+        console.error('Failed to start content sync subscription:', sanitizedErr(err));
+      }),
+      subscribeUserDictionary().catch((err) => {
+        console.error('Failed to start user dictionary sync subscription:', sanitizedErr(err));
+      }),
+    ]);
   }
 
   // Keep the local edit participant ready as soon as ToS is accepted (including

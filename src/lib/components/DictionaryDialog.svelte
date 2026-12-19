@@ -1,11 +1,17 @@
 <script lang="ts">
-  import { getSpellchecker } from './rich_editor/spellcheck/spellchecker';
+  import { untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import { requestSpellcheckRescan } from './rich_editor/spellcheck/spellcheck_extension';
-  import { listUserDict } from '../api/userDictionary';
+  import { userDictionary } from '../stores/userDictionary.svelte';
   import { toasts } from '../stores/toasts.svelte';
   import { pushOverlay, isTopmostOverlay } from '../stores/overlay';
-  import { formatError } from '../types/errors';
+  import { sanitizedErr } from '../utils/sanitizedErr';
   import { onEscape } from '../actions/onEscape';
+
+  const VIRTUALIZE_THRESHOLD = 100;
+  const SEARCH_DEBOUNCE_MS = 120;
+  const ROW_HEIGHT_PX = 36;
+  const OVERSCAN_ROWS = 8;
 
   interface Props {
     open: boolean;
@@ -15,6 +21,7 @@
   const { open, onclose }: Props = $props();
 
   let root: HTMLElement | undefined = $state();
+  let scrollContainer: HTMLDivElement | undefined = $state();
 
   // Overlay-stack membership: this dialog stacks on the Settings modal —
   // the stack decides whose Escape is whose.
@@ -33,70 +40,179 @@
     return true;
   }
 
-  let words = $state<string[]>([]);
-  let loading = $state(false);
   let searchText = $state('');
+  let debouncedSearch = $state('');
   let newWord = $state('');
   let addError = $state('');
+  let adding = $state(false);
+  const removingWords = new SvelteSet<string>();
 
-  async function loadWords() {
-    loading = true;
-    try {
-      words = await listUserDict();
-    } catch (err) {
-      console.error('Failed to load user dictionary:', err);
-      toasts.error(`Failed to load dictionary: ${formatError(err)}`);
-    } finally {
-      loading = false;
-    }
+  let scrollTop = $state(0);
+  let viewportHeight = $state(400);
+  let mutatedInSession = false;
+
+  function flushPendingRescan() {
+    if (!mutatedInSession) return;
+    mutatedInSession = false;
+    requestSpellcheckRescan();
   }
+
+  // Track dialog open lifecycle ONLY: lazy-load once if needed and defer a
+  // single editor spellcheck rescan until close (only if edits occurred).
+  $effect(() => {
+    if (!open) return;
+    let active = true;
+    untrack(() => {
+      mutatedInSession = false;
+      searchText = '';
+      debouncedSearch = '';
+      newWord = '';
+      addError = '';
+      scrollTop = 0;
+      if (!userDictionary.loaded) {
+        void userDictionary.load().catch((err) => {
+          console.error('Failed to load user dictionary:', sanitizedErr(err));
+          if (active) {
+            toasts.error(`Failed to load dictionary: ${sanitizedErr(err)}`);
+          }
+        });
+      }
+    });
+    return () => {
+      active = false;
+      flushPendingRescan();
+    };
+  });
+
+  // Measure the scrollable list viewport for row virtualization.
+  $effect(() => {
+    const el = scrollContainer;
+    if (!el) return;
+    const measure = () => {
+      if (el.clientHeight > 0) viewportHeight = el.clientHeight;
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  // Debounce search input for large dictionaries while keeping small lists and
+  // clearing instant.
+  $effect(() => {
+    const value = searchText;
+    const large = untrack(() => userDictionary.words.length > VIRTUALIZE_THRESHOLD);
+    if (!large || value.trim() === '') {
+      debouncedSearch = value;
+      return;
+    }
+    const timer = setTimeout(() => {
+      debouncedSearch = value;
+    }, SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  });
 
   async function handleAdd() {
     const trimmed = newWord.trim();
-    if (!trimmed) return;
+    if (!trimmed || adding) return;
     addError = '';
+    adding = true;
     try {
-      const added = await getSpellchecker().addToUserDict(trimmed);
+      const added = await userDictionary.add(trimmed);
       if (!added) {
         addError = `"${trimmed}" is already in the dictionary.`;
         return;
       }
+      mutatedInSession = true;
       newWord = '';
-      await loadWords();
-      requestSpellcheckRescan();
     } catch (err) {
-      console.error('Failed to add word:', err);
-      addError = formatError(err) || 'Failed to add word.';
+      console.error('Failed to add word:', sanitizedErr(err));
+      addError = sanitizedErr(err) || 'Failed to add word.';
+    } finally {
+      adding = false;
     }
   }
 
   async function handleRemove(word: string) {
+    const key = word.toLowerCase();
+    if (removingWords.has(key)) return;
+    removingWords.add(key);
     try {
-      await getSpellchecker().removeFromUserDict(word);
-      await loadWords();
-      requestSpellcheckRescan();
+      const removed = await userDictionary.remove(word);
+      if (removed) mutatedInSession = true;
     } catch (err) {
-      console.error('Failed to remove word:', err);
-      toasts.error(`Failed to remove word: ${formatError(err)}`);
+      console.error('Failed to remove word:', sanitizedErr(err));
+      toasts.error(`Failed to remove word: ${sanitizedErr(err)}`);
+    } finally {
+      removingWords.delete(key);
     }
   }
 
   function onAddKeydown(e: KeyboardEvent) {
     if (e.key === 'Enter') {
       e.preventDefault();
-      handleAdd();
+      void handleAdd();
     }
   }
 
-  $effect(() => {
-    if (open) loadWords();
+  function handleScroll(e: Event) {
+    scrollTop = (e.currentTarget as HTMLDivElement).scrollTop;
+  }
+
+  // Pre-lowercase words once per list update instead of on every keystroke.
+  const indexedWords = $derived(
+    userDictionary.words.map((word) => ({ word, lower: word.toLowerCase() })),
+  );
+
+  const trimmedQuery = $derived(debouncedSearch.trim());
+
+  const filtered = $derived.by(() => {
+    if (!trimmedQuery) return userDictionary.words;
+    const q = trimmedQuery.toLowerCase();
+    const matches: string[] = [];
+    for (const item of indexedWords) {
+      if (item.lower.includes(q)) matches.push(item.word);
+    }
+    return matches;
   });
 
-  const filtered = $derived(
-    searchText.trim()
-      ? words.filter((w) => w.toLowerCase().includes(searchText.trim().toLowerCase()))
-      : words,
+  // Reset scroll position when the active search query changes (never on add/remove).
+  let lastQuery = '';
+  $effect(() => {
+    const q = trimmedQuery;
+    if (q !== lastQuery) {
+      lastQuery = q;
+      scrollTop = 0;
+      if (scrollContainer) scrollContainer.scrollTop = 0;
+    }
+  });
+
+  const isVirtualized = $derived(filtered.length > VIRTUALIZE_THRESHOLD);
+
+  const visibleRange = $derived.by(() => {
+    if (!isVirtualized) {
+      return { start: 0, end: filtered.length, topPad: 0, bottomPad: 0 };
+    }
+    const total = filtered.length;
+    const visibleCount = Math.max(1, Math.ceil(viewportHeight / ROW_HEIGHT_PX));
+    const maxStart = Math.max(0, total - visibleCount);
+    const clampedStart = Math.min(maxStart, Math.max(0, Math.floor(scrollTop / ROW_HEIGHT_PX)));
+    const start = Math.max(0, clampedStart - OVERSCAN_ROWS);
+    const end = Math.min(total, clampedStart + visibleCount + OVERSCAN_ROWS);
+    return {
+      start,
+      end,
+      topPad: start * ROW_HEIGHT_PX,
+      bottomPad: (total - end) * ROW_HEIGHT_PX,
+    };
+  });
+
+  const visibleWords = $derived(
+    isVirtualized ? filtered.slice(visibleRange.start, visibleRange.end) : filtered,
   );
+
+  const showInitialLoading = $derived(!userDictionary.loaded && userDictionary.loading);
 </script>
 
 <svelte:window use:onEscape={handleEscape} />
@@ -117,9 +233,12 @@
           type="text"
           placeholder="Add a word…"
           bind:value={newWord}
+          disabled={adding}
           onkeydown={onAddKeydown}
         />
-        <button class="btn-add" onclick={handleAdd} disabled={!newWord.trim()}>+ Add</button>
+        <button class="btn-add" onclick={handleAdd} disabled={adding || !newWord.trim()}>
+          {adding ? 'Adding…' : '+ Add'}
+        </button>
       </div>
       {#if addError}
         <div class="dict-error">{addError}</div>
@@ -134,25 +253,37 @@
         />
       </div>
 
-      <div class="dict-body">
-        {#if loading}
+      <div class="dict-body" bind:this={scrollContainer} onscroll={handleScroll}>
+        {#if showInitialLoading}
           <p class="state-text">Loading…</p>
         {:else if filtered.length === 0}
           <p class="state-text">
-            {words.length === 0
+            {userDictionary.words.length === 0
               ? 'No words in the dictionary yet. Add one above or right-click a misspelled word in the editor.'
               : 'No matches.'}
           </p>
         {:else}
-          <ul class="word-list">
-            {#each filtered as word (word)}
-              <li class="word-row">
+          <ul
+            class="word-list"
+            style={isVirtualized ? `padding-top: ${visibleRange.topPad}px; padding-bottom: ${visibleRange.bottomPad}px;` : undefined}
+            aria-label="User dictionary words"
+          >
+            {#each visibleWords as word, i (word)}
+              {@const idx = visibleRange.start + i + 1}
+              {@const isRemoving = removingWords.has(word.toLowerCase())}
+              <li
+                class="word-row"
+                class:virtual-row={isVirtualized}
+                aria-setsize={filtered.length}
+                aria-posinset={idx}
+              >
                 <span class="word">{word}</span>
                 <button
                   class="btn-remove"
                   aria-label={`Remove ${word}`}
+                  disabled={isRemoving}
                   onclick={() => handleRemove(word)}
-                >Remove</button>
+                >{isRemoving ? 'Removing…' : 'Remove'}</button>
               </li>
             {/each}
           </ul>
@@ -161,7 +292,7 @@
 
       <div class="dict-footer">
         <span class="footer-count">
-          {filtered.length} shown{searchText ? ` of ${words.length}` : ''}
+          {filtered.length} shown{trimmedQuery ? ` of ${userDictionary.words.length}` : ''}
         </span>
       </div>
     </div>
@@ -290,6 +421,10 @@
     border-bottom: 1px solid var(--border-light);
     gap: 12px;
   }
+  .word-row.virtual-row {
+    height: 36px;
+    box-sizing: border-box;
+  }
   .word {
     font-family: var(--font-mono);
     font-size: 0.9rem;
@@ -307,7 +442,8 @@
     cursor: pointer;
     font-size: 0.78rem;
   }
-  .btn-remove:hover { background: var(--danger-bg); color: var(--danger-text); }
+  .btn-remove:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-remove:not(:disabled):hover { background: var(--danger-bg); color: var(--danger-text); }
 
   .dict-footer {
     padding: 10px 20px;

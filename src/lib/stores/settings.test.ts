@@ -502,4 +502,44 @@ describe('SettingsStore — rollback and commit reconciliation', () => {
     await saving;
     expect(settings.committedState?.stt_mode).toBe('remote');
   });
+
+  it('confirmed() preserves settings.state identity and skips duplicate notify() when optimistic values already match', async () => {
+    mockGetSettings.mockResolvedValue(sampleConfig);
+    await settings.load();
+
+    const notifications: AppConfig[] = [];
+    const unsubscribe = settings.subscribe((cfg) => notifications.push(cfg));
+    // subscribe() emits current value immediately.
+    expect(notifications).toHaveLength(1);
+
+    let release!: () => void;
+    mockSaveSettings.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+    const saving = settings.updateField('theme', 'dark');
+    // Optimistic update triggers exactly 1 notification and creates a new state object.
+    expect(notifications).toHaveLength(2);
+    const optimisticRef = settings.state;
+
+    release();
+    await saving;
+
+    // Commit with identical values must NOT replace settings.state or fire a 2nd notification.
+    expect(settings.state).toBe(optimisticRef);
+    expect(notifications).toHaveLength(2);
+    expect(settings.committedState?.theme).toBe('dark');
+
+    // Same for save(): only 1 notification on optimistic write, 0 extra on commit.
+    let releaseSave!: () => void;
+    mockSaveSettings.mockReturnValueOnce(new Promise<void>((resolve) => { releaseSave = resolve; }));
+    const savingAll = settings.save({ ...settings.state, rsvp_wpm: 400 });
+    expect(notifications).toHaveLength(3);
+    const optimisticSaveRef = settings.state;
+
+    releaseSave();
+    await savingAll;
+    expect(settings.state).toBe(optimisticSaveRef);
+    expect(notifications).toHaveLength(3);
+    expect(settings.committedState?.rsvp_wpm).toBe(400);
+
+    unsubscribe();
+  });
 });

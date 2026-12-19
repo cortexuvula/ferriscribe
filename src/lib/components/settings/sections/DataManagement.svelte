@@ -10,7 +10,8 @@
   import DictionaryDialog from '../../DictionaryDialog.svelte';
   import { getVocabularyCount, importVocabularyJson, exportVocabularyJson } from '../../../api/vocabulary';
   import { importContextTemplatesJson, exportContextTemplatesJson } from '../../../api/contextTemplates';
-  import { listUserDict } from '../../../api/userDictionary';
+  import { userDictionary } from '../../../stores/userDictionary.svelte';
+  import { sanitizedErr } from '../../../utils/sanitizedErr';
 
   let vocabDialogOpen = $state(false);
   /** null = the count couldn't be loaded (distinct from a real 0). */
@@ -19,7 +20,7 @@
   const ctxTemplateCount = $derived(contextTemplates.list.length);
   let dictDialogOpen = $state(false);
   /** null = the count couldn't be loaded (distinct from a real 0). */
-  let dictCount = $state<number | null>(null);
+  const dictCount = $derived(userDictionary.count);
 
   async function loadVocabCount() {
     try {
@@ -70,17 +71,28 @@
 
   async function loadDictCount() {
     try {
-      const words = await listUserDict();
-      dictCount = words.length;
+      await userDictionary.load();
     } catch (err) {
-      console.error('Failed to load dictionary count:', err);
-      dictCount = null;
+      console.error('Failed to load dictionary count:', sanitizedErr(err));
     }
   }
 
   function handleDictDialogClose() {
     dictDialogOpen = false;
-    loadDictCount();
+  }
+
+  function handleToggleVocabulary() {
+    void settings.updateField('vocabulary_enabled', !settings.state.vocabulary_enabled).catch((err) => {
+      console.error('Failed to update vocabulary setting:', sanitizedErr(err));
+      toasts.error(`Failed to save setting: ${sanitizedErr(err)}`);
+    });
+  }
+
+  function handleToggleMedicalDict() {
+    void settings.updateField('medical_dict_enabled', !settings.state.medical_dict_enabled).catch((err) => {
+      console.error('Failed to update medical dictionary setting:', sanitizedErr(err));
+      toasts.error(`Failed to save setting: ${sanitizedErr(err)}`);
+    });
   }
 
   async function handleImportCtxTemplates() {
@@ -125,7 +137,7 @@
     const labels = ['loadVocabCount', 'contextTemplates.load', 'loadDictCount'];
     for (const [i, r] of results.entries()) {
       if (r.status === 'rejected') {
-        console.error(`DataManagement init: ${labels[i]} failed:`, r.reason);
+        console.error(`DataManagement init: ${labels[i]} failed:`, sanitizedErr(r.reason));
       }
     }
   });
@@ -139,7 +151,7 @@
     <input
       type="checkbox"
       checked={settings.state.vocabulary_enabled}
-      onchange={() => settings.updateField('vocabulary_enabled', !settings.state.vocabulary_enabled)}
+      onchange={handleToggleVocabulary}
     />
     <span>Enable vocabulary corrections</span>
   </label>
@@ -176,11 +188,11 @@
     <input
       type="checkbox"
       checked={settings.state.medical_dict_enabled}
-      onchange={() => settings.updateField('medical_dict_enabled', !settings.state.medical_dict_enabled)}
+      onchange={handleToggleMedicalDict}
     />
     <span>Use bundled medical wordlist (~110,000 terms)</span>
   </label>
-  <span class="form-hint">Drug names, anatomy, conditions, and syndromes. Toggling applies on the next document open.</span>
+  <span class="form-hint">Drug names, anatomy, conditions, and syndromes. Changes apply immediately to open documents.</span>
 </div>
 
 <div class="form-group">

@@ -87,6 +87,8 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 // Import AFTER mocks are registered.
 import DataManagement from './RecordingRetention.svelte';
+import DataManagementSection from './DataManagement.svelte';
+import { userDictionary } from '../../../stores/userDictionary.svelte';
 
 function renderSection() {
   render(DataManagement);
@@ -396,5 +398,59 @@ describe('DataManagement — Recording Retention', () => {
     );
     await waitFor(() => expect(select.value).toBe('30'));
     expect(document.activeElement).toBe(select);
+  });
+});
+
+describe('DataManagement — Spellcheck Dictionary', () => {
+  beforeEach(() => {
+    userDictionary.reset();
+    mockSettingsState.vocabulary_enabled = false;
+    mockSettingsState.medical_dict_enabled = true;
+  });
+
+  it('lazy-loads userDictionary once across remounts and dialog open/close without duplicate IPCs', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vocabulary_count') return [2, 1];
+      if (cmd === 'user_dict_list') return ['atenolol', 'metformin'];
+      return null;
+    });
+
+    const first = render(DataManagementSection);
+    await waitFor(() => expect(screen.getByText('2 words saved')).toBeTruthy());
+    expect(
+      mockInvoke.mock.calls.filter(([cmd]) => cmd === 'user_dict_list'),
+    ).toHaveLength(1);
+    expect(
+      screen.getByText('Drug names, anatomy, conditions, and syndromes. Changes apply immediately to open documents.'),
+    ).toBeTruthy();
+
+    // Open and close Manage Dictionary dialog — zero extra user_dict_list IPCs.
+    await fireEvent.click(screen.getByRole('button', { name: 'Manage Dictionary' }));
+    expect(screen.getByRole('dialog', { name: 'Manage dictionary' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(
+      mockInvoke.mock.calls.filter(([cmd]) => cmd === 'user_dict_list'),
+    ).toHaveLength(1);
+
+    // Remounting DataManagement reuses the loaded store with zero extra user_dict_list IPCs.
+    first.unmount();
+    render(DataManagementSection);
+    expect(screen.getByText('2 words saved')).toBeTruthy();
+    expect(
+      mockInvoke.mock.calls.filter(([cmd]) => cmd === 'user_dict_list'),
+    ).toHaveLength(1);
+  });
+
+  it('catches updateField rejections on toggles and reports a sanitized error toast', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockUpdateField.mockRejectedValueOnce(new Error('sensitive-backend-detail'));
+    render(DataManagementSection);
+
+    await fireEvent.click(screen.getByLabelText(/Use bundled medical wordlist/));
+    await waitFor(() =>
+      expect(mockToastsError).toHaveBeenCalledWith('Failed to save setting: unexpected error'),
+    );
+    expect(errSpy).toHaveBeenCalledWith('Failed to update medical dictionary setting:', 'unexpected error');
+    errSpy.mockRestore();
   });
 });

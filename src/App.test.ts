@@ -109,19 +109,39 @@ vi.mock('./lib/api/contentSync', () => ({
 }));
 
 const mockSubscribeUserDictionary = vi.fn(async () => {});
+const mockListUserDict = vi.fn(async () => [] as string[]);
+const mockAddUserDict = vi.fn(async () => true);
+const mockRemoveUserDict = vi.fn(async () => true);
 vi.mock('./lib/api/userDictionary', () => ({
   subscribeUserDictionary: () => mockSubscribeUserDictionary(),
+  listUserDict: () => mockListUserDict(),
+  addUserDict: () => mockAddUserDict(),
+  removeUserDict: () => mockRemoveUserDict(),
 }));
 
+const mockUserDictRefresh = vi.fn(async () => [] as string[]);
+vi.mock('./lib/stores/userDictionary.svelte', () => ({
+  userDictionary: {
+    refresh: () => mockUserDictRefresh(),
+  },
+}));
+
+const mockSetMedicalEnabled = vi.fn();
+const mockReloadUserWords = vi.fn(async () => {});
+const mockSpellState = { ready: false };
 vi.mock('./lib/components/rich_editor/spellcheck/spellchecker', () => ({
   getSpellchecker: () => ({
-    setMedicalEnabled: vi.fn(),
-    reloadUserWords: vi.fn(async () => {}),
+    get ready() {
+      return mockSpellState.ready;
+    },
+    setMedicalEnabled: (...args: unknown[]) => mockSetMedicalEnabled(...args),
+    reloadUserWords: () => mockReloadUserWords(),
   }),
 }));
 
+const mockRequestSpellcheckRescan = vi.fn();
 vi.mock('./lib/components/rich_editor/spellcheck/spellcheck_extension', () => ({
-  requestSpellcheckRescan: vi.fn(),
+  requestSpellcheckRescan: (...args: unknown[]) => mockRequestSpellcheckRescan(...args),
 }));
 
 function makeStub(testId: string, label = testId) {
@@ -162,6 +182,7 @@ const baseConfig = JSON.parse(JSON.stringify(settings.state));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockSpellState.ready = false;
   settings.loaded = false;
   settings.loadError = false;
   mockInvoke.mockImplementation(async (cmd: string) => {
@@ -407,5 +428,82 @@ describe('App.svelte first-boot gating & privacy timing', () => {
 
     unmount();
     expect(mockStopBackgroundSync).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not trigger spellcheck rescans on unrelated settings edits and rescans once on medical_dict_enabled toggle', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+      medical_dict_enabled: true,
+      theme: 'system',
+    });
+
+    render(App);
+    await screen.findByTestId('record-tab');
+    await waitFor(() => expect(mockSetMedicalEnabled).toHaveBeenCalledWith(true));
+    // Default `true` on initial boot skips redundant rescan.
+    expect(mockRequestSpellcheckRescan).not.toHaveBeenCalled();
+
+    mockSetMedicalEnabled.mockClear();
+    mockRequestSpellcheckRescan.mockClear();
+
+    // Unrelated settings edits must NOT trigger setMedicalEnabled or requestSpellcheckRescan.
+    await settings.updateField('theme', 'dark');
+    await settings.updateField('rsvp_wpm', 420);
+    expect(mockSetMedicalEnabled).not.toHaveBeenCalled();
+    expect(mockRequestSpellcheckRescan).not.toHaveBeenCalled();
+
+    // Toggling medical_dict_enabled fires setMedicalEnabled + requestSpellcheckRescan exactly ONCE.
+    await settings.updateField('medical_dict_enabled', false);
+    await waitFor(() => expect(mockSetMedicalEnabled).toHaveBeenCalledTimes(1));
+    expect(mockSetMedicalEnabled).toHaveBeenCalledWith(false);
+    expect(mockRequestSpellcheckRescan).toHaveBeenCalledTimes(1);
+  });
+
+  it('debounces user-dictionary-changed SSE bursts and skips rescan when spellchecker is not ready', async () => {
+    vi.useFakeTimers();
+    try {
+      const listeners = new Map<string, () => void>();
+      mockListen.mockImplementation(async (event: string, cb: () => void) => {
+        listeners.set(event, cb);
+        return () => {
+          listeners.delete(event);
+        };
+      });
+      mockGetSettings.mockResolvedValue({
+        ...baseConfig,
+        tos_accepted_at: '2026-12-13T10:00:00.000Z',
+        onboarding_completed: true,
+      });
+
+      render(App);
+      await vi.waitFor(() => expect(listeners.has('user-dictionary-changed')).toBe(true));
+
+      const emitDictChanged = listeners.get('user-dictionary-changed')!;
+      // Burst of 5 SSE events within 300 ms collapses into 1 refresh.
+      emitDictChanged();
+      emitDictChanged();
+      emitDictChanged();
+      emitDictChanged();
+      emitDictChanged();
+      expect(mockUserDictRefresh).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(310);
+      expect(mockUserDictRefresh).toHaveBeenCalledTimes(1);
+      // Spellchecker not ready yet -> no eager reloadUserWords or rescan.
+      expect(mockReloadUserWords).not.toHaveBeenCalled();
+      expect(mockRequestSpellcheckRescan).not.toHaveBeenCalled();
+
+      // Once spellchecker is ready, debounced refresh triggers a single rescan.
+      mockSpellState.ready = true;
+      emitDictChanged();
+      emitDictChanged();
+      await vi.advanceTimersByTimeAsync(310);
+      expect(mockUserDictRefresh).toHaveBeenCalledTimes(2);
+      expect(mockRequestSpellcheckRescan).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

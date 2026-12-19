@@ -194,7 +194,9 @@ class SettingsStore {
 
   /** The public state once `write` has been persisted: its own values are
    *  now what is saved — unless a write still queued owns the same key, in
-   *  which case that newer action stays on show. */
+   *  which case that newer action stays on show. Returns `this.state`
+   *  unchanged when every non-superseded key already matches via `Object.is`,
+   *  avoiding a redundant object allocation + `notify()` pass on every save. */
   private confirmed(write: QueuedWrite): AppConfig {
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient local Set, not reactive state
     const newerKeys = new Set<string>();
@@ -203,10 +205,17 @@ class SettingsStore {
         Object.keys(queued.delta).forEach((key) => newerKeys.add(key));
       }
     }
-    const confirmed = Object.fromEntries(
-      Object.entries(write.delta).filter(([key]) => !newerKeys.has(key)),
-    );
-    return { ...this.state, ...confirmed };
+    let changed = false;
+    const confirmed: Partial<AppConfig> = {};
+    for (const [key, value] of Object.entries(write.delta)) {
+      if (newerKeys.has(key)) continue;
+      if (!Object.is(this.state[key as keyof AppConfig], value)) {
+        changed = true;
+      }
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (confirmed as any)[key] = value;
+    }
+    return changed ? { ...this.state, ...confirmed } : this.state;
   }
 
   private forget(write: QueuedWrite): void {

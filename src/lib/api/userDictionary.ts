@@ -1,7 +1,19 @@
 import { invoke } from '@tauri-apps/api/core';
 
-export async function listUserDict(): Promise<string[]> {
-  return invoke('user_dict_list');
+let inFlightList: Promise<string[]> | null = null;
+
+/**
+ * List active user-dictionary words. Concurrent calls share a single in-flight
+ * IPC round-trip so simultaneous consumers (spellchecker, settings, dialog) do
+ * not trigger duplicate SQLite queries or remote `/sync-full` requests.
+ */
+export function listUserDict(): Promise<string[]> {
+  if (inFlightList) return inFlightList;
+  const pending = invoke<string[]>('user_dict_list').finally(() => {
+    if (inFlightList === pending) inFlightList = null;
+  });
+  inFlightList = pending;
+  return pending;
 }
 
 export async function addUserDict(word: string): Promise<boolean> {
