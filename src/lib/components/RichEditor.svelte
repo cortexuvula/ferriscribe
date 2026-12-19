@@ -93,10 +93,12 @@
   });
 
   // Update content when the value prop changes from outside (e.g. switching
-  // recordings/tabs). Skip if the markdown round-trip matches what we already
-  // have, to avoid clobbering the user's cursor mid-edit.
+  // recordings/tabs). Skip if the value matches what we already admitted via
+  // onUpdate (eliminates a redundant full-document Markdown serialization on
+  // every keystroke), or if the markdown round-trip matches the current doc.
   $effect(() => {
     if (!editor) return;
+    if (value === acceptedValue) return;
     const raw = (editor.storage as { markdown?: { getMarkdown: () => string } })
       .markdown?.getMarkdown() ?? '';
     // Apply the same hard-break-escape strip onUpdate applies before
@@ -108,12 +110,17 @@
     if (value !== current) {
       acceptedValue = value;
       editor.commands.setContent(value, { emitUpdate: false });
+    } else {
+      acceptedValue = value;
     }
   });
 
   // React to readonly toggle.
   $effect(() => {
     if (!editor) return;
+    if (readonly && spellcheckRequest) {
+      spellcheckRequest = null;
+    }
     // Tiptap emits a synthetic update by default, even without a document
     // change. Editability is not user input: do not re-enter onChange (or
     // capture its parent-store reads in this effect). Content transactions,

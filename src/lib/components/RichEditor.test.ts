@@ -113,4 +113,31 @@ describe('RichEditor programmatic editability versus content admission', () => {
     expect(editor.getText()).toBe('Accepted after resume.');
     expect(onChange).toHaveBeenCalledExactlyOnceWith('Accepted after resume.');
   });
+
+  it('skips redundant Markdown serialization when value prop echoes the last admitted edit', async () => {
+    let latestValue = 'Initial draft.';
+    const onChange = vi.fn((md: string) => {
+      latestValue = md;
+    });
+    const view = render(RichEditor, { value: latestValue, onChange });
+    await tick();
+    const editor = realEditor();
+    const mdStorage = (editor.storage as { markdown?: { getMarkdown: () => string } }).markdown!;
+    const getMarkdownSpy = vi.spyOn(mdStorage, 'getMarkdown');
+
+    // User types -> onUpdate serializes once and updates parent's value.
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, ' More.');
+    expect(getMarkdownSpy).toHaveBeenCalledTimes(1);
+
+    // Parent passes the echoed value back -> sync $effect must short-circuit
+    // on `value === acceptedValue` without calling getMarkdown() a second time.
+    await view.rerender({ value: latestValue, onChange });
+    await tick();
+    expect(getMarkdownSpy).toHaveBeenCalledTimes(1);
+
+    // Truly external value update still synchronizes content.
+    await view.rerender({ value: 'External update.', onChange });
+    await tick();
+    expect(editor.getText()).toBe('External update.');
+  });
 });

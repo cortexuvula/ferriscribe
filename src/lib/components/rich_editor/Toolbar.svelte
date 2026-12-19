@@ -24,8 +24,8 @@
 
   $effect(() => {
     if (!editor) return;
-    const update = () => {
-      activeMarks = {
+    const syncMarks = () => {
+      const next = {
         bold: editor.isActive('bold'),
         italic: editor.isActive('italic'),
         underline: editor.isActive('underline'),
@@ -35,13 +35,30 @@
         h2: editor.isActive('heading', { level: 2 }),
         h3: editor.isActive('heading', { level: 3 }),
       };
+      if (
+        next.bold !== activeMarks.bold ||
+        next.italic !== activeMarks.italic ||
+        next.underline !== activeMarks.underline ||
+        next.bulletList !== activeMarks.bulletList ||
+        next.orderedList !== activeMarks.orderedList ||
+        next.h1 !== activeMarks.h1 ||
+        next.h2 !== activeMarks.h2 ||
+        next.h3 !== activeMarks.h3
+      ) {
+        activeMarks = next;
+      }
     };
-    editor.on('selectionUpdate', update);
-    editor.on('transaction', update);
-    update();
+    const onTransaction = ({ transaction }: { transaction: { docChanged: boolean; selectionSet: boolean; storedMarksSet: boolean } }) => {
+      // Skip metadata-only transactions (e.g. spellcheck decoration rescans).
+      if (!transaction.docChanged && !transaction.selectionSet && !transaction.storedMarksSet) {
+        return;
+      }
+      syncMarks();
+    };
+    editor.on('transaction', onTransaction);
+    syncMarks();
     return () => {
-      editor.off('selectionUpdate', update);
-      editor.off('transaction', update);
+      editor.off('transaction', onTransaction);
     };
   });
 

@@ -2,6 +2,10 @@
   Custom contextmenu for misspelled words. Rendered by RichEditor in
   response to the Spellcheck extension's onContextMenu callback.
 
+  Performance: renders immediately and populates suggestions asynchronously via
+  `spell.suggestAsync()` (off-thread Web Worker) so right-clicking never blocks
+  the UI thread.
+
   PHI safety: word content is rendered to the DOM (it's user-visible text
   the user just typed) but never sent to console, logs, or telemetry.
 -->
@@ -12,6 +16,7 @@
     requestSpellcheckRescan,
     type SpellcheckContextMenuRequest,
   } from './spellcheck_extension';
+  import { sanitizedErr } from '../../../utils/sanitizedErr';
 
   interface Props {
     editor: Editor | null;
@@ -24,35 +29,74 @@
   let menuEl = $state<HTMLDivElement | null>(null);
   let menuLeft = $state(0);
   let menuTop = $state(0);
+  let suggestions = $state<string[]>([]);
+  let loadingSuggestions = $state(false);
 
   const spell = getSpellchecker();
 
-  // Clamp the menu to the viewport after it mounts so it stays on-screen
-  // near edges. Runs after `menuEl` is bound.
+  // Fetch suggestions asynchronously whenever the context-menu target changes
+  // so opening the menu never freezes the main thread on edit-distance-2 search.
+  $effect(() => {
+    if (!request) {
+      suggestions = [];
+      loadingSuggestions = false;
+      return;
+    }
+
+    const word = request.word;
+    let cancelled = false;
+    suggestions = [];
+    loadingSuggestions = true;
+
+    const promise =
+      typeof spell.suggestAsync === 'function'
+        ? spell.suggestAsync(word, 5)
+        : Promise.resolve(spell.suggest(word, 5));
+
+    promise
+      .then((res) => {
+        if (!cancelled) {
+          suggestions = res;
+          loadingSuggestions = false;
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          suggestions = [];
+          loadingSuggestions = false;
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // Clamp the menu to the viewport after it mounts (and after async suggestions
+  // arrive and resize the menu) so it stays on-screen near edges.
   $effect(() => {
     if (!request) return;
-    // Start at cursor position.
-    menuLeft = request.clientX;
-    menuTop = request.clientY;
-    // Clamp after DOM measurement (next tick).
+    // Track suggestion count & loading state so height changes re-clamp.
+    void suggestions.length;
+    void loadingSuggestions;
+
+    let nextLeft = request.clientX;
+    let nextTop = request.clientY;
     if (menuEl) {
       const rect = menuEl.getBoundingClientRect();
       const margin = 8;
-      if (menuLeft + rect.width > window.innerWidth - margin) {
-        menuLeft = window.innerWidth - rect.width - margin;
+      if (nextLeft + rect.width > window.innerWidth - margin) {
+        nextLeft = window.innerWidth - rect.width - margin;
       }
-      if (menuTop + rect.height > window.innerHeight - margin) {
-        menuTop = window.innerHeight - rect.height - margin;
+      if (nextTop + rect.height > window.innerHeight - margin) {
+        nextTop = window.innerHeight - rect.height - margin;
       }
-      menuLeft = Math.max(margin, menuLeft);
-      menuTop = Math.max(margin, menuTop);
+      nextLeft = Math.max(margin, nextLeft);
+      nextTop = Math.max(margin, nextTop);
     }
+    menuLeft = nextLeft;
+    menuTop = nextTop;
   });
-
-  // Recompute suggestions when the request changes.
-  const suggestions = $derived(
-    request ? spell.suggest(request.word, 5) : [],
-  );
 
   function applySuggestion(s: string) {
     if (!editor || !request) return;
@@ -66,24 +110,27 @@
 
   async function addToDictionary() {
     if (!request) return;
+    const word = request.word;
     try {
-      await spell.addToUserDict(request.word);
-      // Re-scan all active editors so the squiggle clears everywhere.
-      requestSpellcheckRescan();
+      await spell.addToUserDict(word);
+      // Strip matching decorations in O(D) across all active editors.
+      requestSpellcheckRescan({ removeWord: word });
     } catch (err) {
-      console.error('Failed to add word to dictionary:', err);
+      console.error('Failed to add word to dictionary:', sanitizedErr(err));
     }
     onClose();
   }
 
   function ignoreForSession() {
     if (!request) return;
-    spell.ignoreInSession(request.word);
-    requestSpellcheckRescan();
+    const word = request.word;
+    spell.ignoreInSession(word);
+    requestSpellcheckRescan({ removeWord: word });
     onClose();
   }
 
   function onKey(e: KeyboardEvent) {
+    if (!request) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       onClose();
@@ -113,7 +160,9 @@
     role="menu"
     aria-label="Spelling suggestions for {request.word}"
   >
-    {#if suggestions.length === 0}
+    {#if loadingSuggestions}
+      <div class="empty">Loading suggestions…</div>
+    {:else if suggestions.length === 0}
       <div class="empty">No suggestions</div>
     {:else}
       {#each suggestions as s (s)}

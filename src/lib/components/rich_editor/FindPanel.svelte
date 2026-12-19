@@ -24,16 +24,23 @@
     }
   });
 
+  let hasAppliedSearch = false;
+
   // When the panel is closed, suppress collapse of replace row so the next
   // open starts from a clean state. Also clear the search term to remove
-  // highlight decorations.
+  // highlight decorations (skipping redundant mount-time dispatches when
+  // the panel starts closed with no active search).
   $effect(() => {
     if (!editor) return;
     if (!open) {
-      editor.commands.setSearchTerm('');
-      editor.commands.setReplaceTerm('');
+      if (hasAppliedSearch) {
+        hasAppliedSearch = false;
+        editor.commands.setSearchTerm('');
+        editor.commands.setReplaceTerm('');
+      }
       return;
     }
+    hasAppliedSearch = true;
     // Push current search term into the extension on change.
     editor.commands.setSearchTerm(findText);
     editor.commands.setReplaceTerm(replaceText);
