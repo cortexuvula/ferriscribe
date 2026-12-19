@@ -60,6 +60,11 @@ const TARGET_SAMPLE_RATE: u32 = 16_000;
 #[cfg(test)]
 type TestDiarizer = std::sync::Arc<dyn Fn() -> Vec<crate::diarization::SpeakerTurn> + Send + Sync>;
 
+#[cfg(test)]
+type TestCancellableDiarizer = std::sync::Arc<
+    dyn Fn(CancellationToken) -> AppResult<Vec<crate::diarization::SpeakerTurn>> + Send + Sync,
+>;
+
 /// Where the NEXT request from a [`RemoteSttProvider`] goes, and which engine
 /// it asks for.
 ///
@@ -253,6 +258,8 @@ pub struct RemoteSttProvider {
     client: Client,
     #[cfg(test)]
     test_diarizer: Option<TestDiarizer>,
+    #[cfg(test)]
+    test_cancellable_diarizer: Option<TestCancellableDiarizer>,
     /// Fallback static base URL used when no `endpoint` is configured.
     base_url: String,
     /// Fallback static API key for `base_url` when `endpoint` is cleared back
@@ -297,6 +304,8 @@ impl RemoteSttProvider {
             client,
             #[cfg(test)]
             test_diarizer: None,
+            #[cfg(test)]
+            test_cancellable_diarizer: None,
             base_url,
             static_api_key: api_key.clone(),
             model: model.to_string(),
@@ -348,6 +357,8 @@ impl RemoteSttProvider {
             client,
             #[cfg(test)]
             test_diarizer: None,
+            #[cfg(test)]
+            test_cancellable_diarizer: None,
             base_url,
             static_api_key: api_key,
             model: model.to_string(),
@@ -384,6 +395,8 @@ impl RemoteSttProvider {
             route,
             #[cfg(test)]
             test_diarizer: self.test_diarizer.clone(),
+            #[cfg(test)]
+            test_cancellable_diarizer: self.test_cancellable_diarizer.clone(),
         }
     }
 
@@ -481,6 +494,8 @@ pub struct BoundRemote {
     route: Route,
     #[cfg(test)]
     test_diarizer: Option<TestDiarizer>,
+    #[cfg(test)]
+    test_cancellable_diarizer: Option<TestCancellableDiarizer>,
 }
 
 impl BoundRemote {
@@ -567,11 +582,12 @@ impl BoundRemote {
 
         // Stage 1: resample to 16 kHz mono f32, boost quiet input, trim
         // trailing silence (skipped when explicitly targeting Cohere to match
-        // `CohereLocalSttProvider`), convert to i16, and encode the PCM WAV —
-        // on the blocking pool. The i16 samples come back for local diarization.
+        // `CohereLocalSttProvider`), and encode the PCM WAV — on the blocking
+        // pool. The 16 kHz f32 buffer comes back directly for zero-round-trip
+        // local diarization.
         let cancel_prep = cancel.clone();
         let skip_silence_trim = self.route.engine == Some(LocalSttEngine::Cohere);
-        let (wav_bytes, samples_i16) = tokio::select! {
+        let (wav_bytes, audio_16k) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(AppError::Cancelled),
             res = tokio::task::spawn_blocking(move || {
@@ -595,7 +611,7 @@ impl BoundRemote {
                 }
                 let samples_i16 = audio_prep::f32_to_i16(&audio_16k);
                 let wav_bytes = audio_prep::write_pcm16_wav_bytes(&samples_i16, TARGET_SAMPLE_RATE);
-                Some((wav_bytes, samples_i16))
+                Some((wav_bytes, audio_16k))
             }) => match res.map_err(|e| AppError::stt_provider(format!("Audio preprocessing task panicked: {e}")))? {
                 Some(pair) => pair,
                 None => return Err(AppError::Cancelled),
@@ -608,18 +624,72 @@ impl BoundRemote {
             return Err(AppError::Cancelled);
         }
 
-        // Stage 2: POST to the remote STT server (cancellable via tokio::select!).
+        // Stage 2 + Stage 3 IN PARALLEL via `tokio::join!`:
+        // - Upload WAV to the remote STT server (`post_audio`).
+        // - Concurrently run local pyannote diarization on `audio_16k` (when
+        //   requested and models are present).
+        // A child CancellationToken ensures that both caller cancellation AND
+        // remote HTTP failures (e.g. `EndpointOffline`) stop local diarization
+        // promptly at the next batch/embedding boundary.
+        let models_available = self.diarization_available();
+        let should_run_diarization = config.diarize && models_available;
+        let diar_cancel = cancel.child_token();
+        let diar_cancel_on_post_err = diar_cancel.clone();
+
+        let post_fut = async {
+            let res = self
+                .post_audio(
+                    &resolved_server,
+                    wav_bytes,
+                    config.language.as_deref(),
+                    &cancel,
+                )
+                .await;
+            if res.is_err() {
+                diar_cancel_on_post_err.cancel();
+            }
+            res
+        };
+
+        let diar_fut = async {
+            if !should_run_diarization {
+                return None;
+            }
+            let seg_path = self.segmentation_model_path.clone();
+            let emb_path = self.embedding_model_path.clone();
+            let max_speakers = config.num_speakers;
+            let diar_cancel_worker = diar_cancel.clone();
+            #[cfg(test)]
+            let test_diarizer = self.test_diarizer.clone();
+            #[cfg(test)]
+            let test_cancellable_diarizer = self.test_cancellable_diarizer.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(diarizer) = test_cancellable_diarizer {
+                    return diarizer(diar_cancel_worker);
+                }
+                #[cfg(test)]
+                if let Some(diarizer) = test_diarizer {
+                    return Ok(diarizer());
+                }
+                let diarizer = SpeakerDiarizer::new(seg_path, emb_path);
+                diarizer.diarize_f32_with_cancel(
+                    &audio_16k,
+                    TARGET_SAMPLE_RATE,
+                    max_speakers,
+                    &diar_cancel_worker,
+                    None,
+                )
+            })
+            .await;
+            Some(res)
+        };
+
+        let (post_result, diar_result) = tokio::join!(post_fut, diar_fut);
+
         // On EndpointOffline, evict the cached URL so a retry after roaming off
         // clinic LAN immediately re-probes LAN → Tailscale.
-        let parsed = match self
-            .post_audio(
-                &resolved_server,
-                wav_bytes,
-                config.language.as_deref(),
-                &cancel,
-            )
-            .await
-        {
+        let parsed = match post_result {
             Ok(parsed) => parsed,
             Err(e @ AppError::EndpointOffline { .. }) => {
                 self.url_cache.invalidate_url(&resolved_server).await;
@@ -695,17 +765,11 @@ impl BoundRemote {
         let word_alignment_complete =
             !words.is_empty() && merge::word_spans(&full_text, &words).is_some();
 
-        // Stage 3: local diarization if requested and models present.
-        // Track whether diarization was actually attempted (models present and
-        // diarize requested) vs. skipped. An empty speaker_turns after a
-        // successful run means no speech turns were detected (single-speaker
-        // recordings emit `"Speaker 1"` turns) — that's not a failure and must
-        // not trigger a "models missing" warning.
-        //
+        // Reconcile the concurrent diarization result against the exact
+        // metadata contract:
         // Check `models_available` FIRST so missing pyannote models always
         // surface as Skipped (`models_unavailable`) rather than
         // `word_alignment_incomplete`.
-        let models_available = self.diarization_available();
         let alignment_blocks_diarization = (use_word_spans && !word_alignment_complete)
             || (is_cohere
                 && words.is_empty()
@@ -724,31 +788,18 @@ impl BoundRemote {
                 Some("word_alignment_incomplete".to_string()),
             )
         } else {
-            let seg_path = self.segmentation_model_path.clone();
-            let emb_path = self.embedding_model_path.clone();
-            let audio_for_diarize = samples_i16;
-            let max_speakers = config.num_speakers;
-            #[cfg(test)]
-            let test_diarizer = self.test_diarizer.clone();
-            let (turns, failure) = match tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some(diarizer) = test_diarizer {
-                    return Ok(diarizer());
-                }
-                let diarizer = SpeakerDiarizer::new(seg_path, emb_path);
-                diarizer.diarize(&audio_for_diarize, TARGET_SAMPLE_RATE, max_speakers)
-            })
-            .await
-            {
-                Ok(Ok(turns)) => (turns, None),
-                Ok(Err(e)) => {
+            let (turns, failure) = match diar_result {
+                Some(Ok(Ok(turns))) => (turns, None),
+                Some(Ok(Err(AppError::Cancelled))) => (Vec::new(), None),
+                Some(Ok(Err(e))) => {
                     warn!(error = %e, "Diarization failed — proceeding without speaker labels");
                     (Vec::new(), Some(format!("diarization failed: {e}")))
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     warn!(error = %e, "Diarization task panicked — proceeding without speaker labels");
                     (Vec::new(), Some(format!("diarization task panicked: {e}")))
                 }
+                None => (Vec::new(), None),
             };
             (turns, true, failure)
         };
@@ -2436,5 +2487,106 @@ mod offline_tests {
             .set_len(29_292_684)
             .unwrap();
         assert!(p.diarization_available());
+    }
+
+    #[tokio::test]
+    async fn remote_post_and_diarization_run_concurrently() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(250))
+                    .set_body_json(serde_json::json!({
+                        "text": "Hello doctor.",
+                        "segments": [{"start": 0.0, "end": 1.0, "text": "Hello doctor."}]
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = provider_at(&server.uri(), None);
+        provider.segmentation_model_path = dir.path().join("seg");
+        provider.embedding_model_path = dir.path().join("emb");
+        std::fs::write(&provider.segmentation_model_path, b"synthetic").unwrap();
+        std::fs::write(&provider.embedding_model_path, b"synthetic").unwrap();
+
+        let started_at = std::time::Instant::now();
+        let diar_started_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let diar_started_ms_clone = Arc::clone(&diar_started_ms);
+        provider.test_diarizer = Some(Arc::new(move || {
+            diar_started_ms_clone.store(started_at.elapsed().as_millis() as u64, Ordering::SeqCst);
+            vec![crate::diarization::SpeakerTurn {
+                speaker_id: 0,
+                start: 0.0,
+                end: 1.0,
+            }]
+        }));
+
+        let transcript = provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig {
+                    diarize: true,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("concurrent remote transcribe must succeed");
+
+        let diar_ms = diar_started_ms.load(Ordering::SeqCst);
+        assert!(
+            diar_ms < 200,
+            "diarization must start concurrently BEFORE the 250 ms HTTP response finishes (started at {diar_ms} ms)"
+        );
+        assert_eq!(transcript.segments[0].speaker.as_deref(), Some("Speaker 1"));
+        assert_eq!(transcript.metadata["diarization_attempted"], true);
+    }
+
+    #[tokio::test]
+    async fn remote_endpoint_offline_cancels_in_flight_diarization_promptly() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener); // Closed port → immediate ConnectionRefused → EndpointOffline.
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = provider_at(&format!("http://127.0.0.1:{port}"), None);
+        provider.segmentation_model_path = dir.path().join("seg");
+        provider.embedding_model_path = dir.path().join("emb");
+        std::fs::write(&provider.segmentation_model_path, b"synthetic").unwrap();
+        std::fs::write(&provider.embedding_model_path, b"synthetic").unwrap();
+
+        let observed_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_cancel_clone = Arc::clone(&observed_cancel);
+        provider.test_cancellable_diarizer = Some(Arc::new(move |token: CancellationToken| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if token.is_cancelled() {
+                    observed_cancel_clone.store(true, Ordering::SeqCst);
+                    return Err(AppError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(Vec::new())
+        }));
+
+        let err = provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig {
+                    diarize: true,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("offline server must return EndpointOffline");
+        assert!(matches!(err, AppError::EndpointOffline { .. }));
+        assert!(
+            observed_cancel.load(Ordering::SeqCst),
+            "EndpointOffline must cancel the concurrent diarization token promptly"
+        );
     }
 }

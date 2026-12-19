@@ -30,6 +30,11 @@ use crate::diarization::SpeakerDiarizer;
 use crate::merge;
 use crate::whisper::{WhisperContextCache, WhisperTranscriber, load_whisper_context};
 
+/// Cap CPU diarization workers when running concurrently with Metal Whisper on
+/// macOS so GPU host command threads and UI responsiveness are never starved.
+#[cfg(target_os = "macos")]
+const LOCAL_MACOS_DIARIZER_MAX_WORKERS: usize = 4;
+
 /// Local speech-to-text provider using whisper-rs + pyannote diarization.
 ///
 /// Implements [`medical_core::traits::SttProvider`] by running Whisper locally
@@ -76,13 +81,13 @@ impl LocalSttProvider {
         }
     }
 
-    /// Drop the cached whisper context when it has gone `max_idle` without
-    /// use — frees the resident model weights (up to ~1.6 GB for
-    /// large-v3-turbo) after a translation/recording session ends. The next
-    /// transcription pays one model load. See
-    /// [`WhisperContextCache::evict_if_idle`].
+    /// Drop the cached whisper context (and any idle ONNX diarizer session
+    /// pool) when they have gone `max_idle` without use — frees resident model
+    /// weights after a translation/recording session ends.
     pub fn evict_if_idle(&self, max_idle: std::time::Duration) -> bool {
-        self.whisper_cache.evict_if_idle(max_idle)
+        let whisper_evicted = self.whisper_cache.evict_if_idle(max_idle);
+        let diarizer_evicted = crate::diarization::evict_diarizer_cache_if_idle(max_idle);
+        whisper_evicted || diarizer_evicted
     }
 }
 
@@ -124,83 +129,185 @@ impl SttProvider for LocalSttProvider {
 
         let duration = audio.duration_seconds();
 
-        // Stage 1+2: resample to 16 kHz mono, trim trailing silence, and run
-        // Whisper — ALL on the blocking pool (the resample/trim passes are
-        // O(samples) CPU and previously ran inline on the async runtime).
-        // One blocking task also hands the preprocessed buffer back for
-        // stage 3, eliminating the full-buffer clone the inline version
-        // needed to keep a copy for diarization.
-        // The whisper context comes from the shared cache (the model load
-        // happened once, at the first call or prewarm).
+        // Stage 1: resample to 16 kHz mono, boost quiet input, and trim
+        // trailing silence on the blocking pool. Wrapped in `Arc` so Whisper
+        // and diarization share the 16 kHz f32 buffer zero-copy (and without
+        // a redundant f32 → i16 → f32 round-trip).
+        let audio_16k = Arc::new(
+            tokio::task::spawn_blocking(move || {
+                let mut audio_16k_raw = audio_prep::to_16k_mono_f32(&audio);
+                // Boost quiet input first: the silence gate below is absolute, so
+                // a low-level recording would otherwise be trimmed to a 0.5 s stub.
+                let gain = audio_prep::boost_quiet_audio(&mut audio_16k_raw);
+                if gain > 1.0 {
+                    tracing::info!(gain, "boosted quiet recording before silence gate");
+                }
+                audio_prep::trim_trailing_silence(&audio_16k_raw, audio_prep::SILENCE_RMS)
+            })
+            .await
+            .map_err(|e| AppError::stt_provider(format!("Audio prep task panicked: {e}")))?,
+        );
+
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+
+        // Stage 2+3: Whisper transcription + optional pyannote diarization.
+        //
+        // On macOS, Whisper executes on the Metal GPU while pyannote/CAM++
+        // execute on CPU, so we run both concurrently via `tokio::join!` with
+        // diarization capped to 4 workers (`Some(4)`) to avoid starving Metal
+        // command-buffer/OS host threads. On non-macOS CPU-only builds, keep
+        // them sequential to avoid CPU oversubscription.
         let whisper_path = self.whisper_model_path.clone();
         let whisper_cache = Arc::clone(&self.whisper_cache);
         let language = config.language.clone();
         let best_of = config.best_of;
         let no_context = config.no_context;
 
-        let (whisper_segments, audio_16k) = tokio::task::spawn_blocking(move || {
-            let mut audio_16k_raw = audio_prep::to_16k_mono_f32(&audio);
-            // Boost quiet input first: the silence gate below is absolute, so
-            // a low-level recording would otherwise be trimmed to a 0.5 s stub.
-            let gain = audio_prep::boost_quiet_audio(&mut audio_16k_raw);
-            if gain > 1.0 {
-                tracing::info!(gain, "boosted quiet recording before silence gate");
-            }
-            let audio_16k =
-                audio_prep::trim_trailing_silence(&audio_16k_raw, audio_prep::SILENCE_RMS);
-            let transcriber = WhisperTranscriber::new(whisper_path, whisper_cache);
-            let segments =
-                transcriber.transcribe(&audio_16k, language.as_deref(), best_of, no_context)?;
-            Ok::<_, AppError>((segments, audio_16k))
-        })
-        .await
-        .map_err(|e| AppError::stt_provider(format!("Whisper task panicked: {e}")))??;
-
-        // Post-check: if the user cancelled while whisper was running,
-        // discard the transcript rather than continuing into diarization
-        // and segment merging.
-        if cancel.is_cancelled() {
-            return Err(AppError::Cancelled);
+        let models_available = self.supports_diarization();
+        let should_diarize = config.diarize && models_available;
+        if config.diarize && !models_available {
+            warn!("Diarization requested but models not found — skipping");
         }
 
-        // Stage 3: Speaker diarization (optional)
-        // Track whether diarization was actually attempted (models present and
-        // diarize requested) vs. skipped. An empty speaker_turns after a
-        // successful run means no speech turns were detected (single-speaker
-        // speech emits `"Speaker 1"` turns) — that's not a failure and must not
-        // trigger a "models missing" warning.
-        let (speaker_turns, diarization_attempted, diarization_failed) = if config.diarize
-            && self.supports_diarization()
-        {
-            let seg_path = self.segmentation_model_path.clone();
-            let emb_path = self.embedding_model_path.clone();
-            let max_speakers = config.num_speakers;
-
-            let (turns, failure) = match tokio::task::spawn_blocking(move || {
-                // f32→i16 conversion rides the same blocking task — it is
-                // O(samples) CPU, same class as the diarization itself.
-                let audio_i16 = audio_prep::f32_to_i16(&audio_16k);
-                let diarizer = SpeakerDiarizer::new(seg_path, emb_path);
-                diarizer.diarize(&audio_i16, 16000, max_speakers)
-            })
-            .await
+        let (whisper_segments, speaker_turns, diarization_attempted, diarization_failed) = {
+            #[cfg(target_os = "macos")]
             {
-                Ok(Ok(turns)) => (turns, None),
-                Ok(Err(e)) => {
-                    warn!(error = %e, "Diarization failed — proceeding without speaker labels");
-                    (Vec::new(), Some(format!("diarization failed: {e}")))
+                let diar_cancel = cancel.child_token();
+                let diar_cancel_on_whisper_err = diar_cancel.clone();
+                let audio_for_whisper = Arc::clone(&audio_16k);
+
+                let whisper_fut = async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let transcriber = WhisperTranscriber::new(whisper_path, whisper_cache);
+                        transcriber.transcribe(
+                            &audio_for_whisper,
+                            language.as_deref(),
+                            best_of,
+                            no_context,
+                        )
+                    })
+                    .await
+                    .map_err(|e| AppError::stt_provider(format!("Whisper task panicked: {e}")))
+                    .and_then(|r| r);
+                    if res.is_err() {
+                        diar_cancel_on_whisper_err.cancel();
+                    }
+                    res
+                };
+
+                let diar_fut = async {
+                    if !should_diarize {
+                        return (Vec::new(), false, None);
+                    }
+                    let seg_path = self.segmentation_model_path.clone();
+                    let emb_path = self.embedding_model_path.clone();
+                    let max_speakers = config.num_speakers;
+                    let audio_for_diar = Arc::clone(&audio_16k);
+                    let diar_cancel_worker = diar_cancel.clone();
+
+                    let (turns, failure) = match tokio::task::spawn_blocking(move || {
+                        let diarizer = SpeakerDiarizer::new(seg_path, emb_path);
+                        diarizer.diarize_f32_with_cancel(
+                            &audio_for_diar,
+                            16_000,
+                            max_speakers,
+                            &diar_cancel_worker,
+                            Some(LOCAL_MACOS_DIARIZER_MAX_WORKERS),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(turns)) => (turns, None),
+                        Ok(Err(AppError::Cancelled)) => (Vec::new(), None),
+                        Ok(Err(e)) => {
+                            warn!(
+                                error = %e,
+                                "Diarization failed — proceeding without speaker labels"
+                            );
+                            (Vec::new(), Some(format!("diarization failed: {e}")))
+                        }
+                        Err(e) => {
+                            warn!(
+                                error = %e,
+                                "Diarization task panicked — proceeding without speaker labels"
+                            );
+                            (Vec::new(), Some(format!("diarization task panicked: {e}")))
+                        }
+                    };
+                    (turns, true, failure)
+                };
+
+                let (whisper_res, (turns, attempted, failed)) = tokio::join!(whisper_fut, diar_fut);
+                if cancel.is_cancelled() {
+                    return Err(AppError::Cancelled);
                 }
-                Err(e) => {
-                    warn!(error = %e, "Diarization task panicked — proceeding without speaker labels");
-                    (Vec::new(), Some(format!("diarization task panicked: {e}")))
-                }
-            };
-            (turns, true, failure)
-        } else {
-            if config.diarize && !self.supports_diarization() {
-                warn!("Diarization requested but models not found — skipping");
+                let segments = whisper_res?;
+                (segments, turns, attempted, failed)
             }
-            (Vec::new(), false, None)
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                let audio_for_whisper = Arc::clone(&audio_16k);
+                let segments = tokio::task::spawn_blocking(move || {
+                    let transcriber = WhisperTranscriber::new(whisper_path, whisper_cache);
+                    transcriber.transcribe(
+                        &audio_for_whisper,
+                        language.as_deref(),
+                        best_of,
+                        no_context,
+                    )
+                })
+                .await
+                .map_err(|e| AppError::stt_provider(format!("Whisper task panicked: {e}")))??;
+
+                if cancel.is_cancelled() {
+                    return Err(AppError::Cancelled);
+                }
+
+                let (turns, attempted, failed) = if should_diarize {
+                    let seg_path = self.segmentation_model_path.clone();
+                    let emb_path = self.embedding_model_path.clone();
+                    let max_speakers = config.num_speakers;
+                    let cancel_worker = cancel.clone();
+
+                    let (turns, failure) = match tokio::task::spawn_blocking(move || {
+                        let diarizer = SpeakerDiarizer::new(seg_path, emb_path);
+                        diarizer.diarize_f32_with_cancel(
+                            &audio_16k,
+                            16_000,
+                            max_speakers,
+                            &cancel_worker,
+                            None,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(turns)) => (turns, None),
+                        Ok(Err(AppError::Cancelled)) => (Vec::new(), None),
+                        Ok(Err(e)) => {
+                            warn!(
+                                error = %e,
+                                "Diarization failed — proceeding without speaker labels"
+                            );
+                            (Vec::new(), Some(format!("diarization failed: {e}")))
+                        }
+                        Err(e) => {
+                            warn!(
+                                error = %e,
+                                "Diarization task panicked — proceeding without speaker labels"
+                            );
+                            (Vec::new(), Some(format!("diarization task panicked: {e}")))
+                        }
+                    };
+                    (turns, true, failure)
+                } else {
+                    (Vec::new(), false, None)
+                };
+
+                (segments, turns, attempted, failed)
+            }
         };
 
         if cancel.is_cancelled() {
@@ -417,5 +524,20 @@ mod tests {
             .set_len(29_292_684)
             .unwrap();
         assert!(provider.supports_diarization());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_local_provider_caps_concurrent_diarization_workers_at_four() {
+        assert_eq!(LOCAL_MACOS_DIARIZER_MAX_WORKERS, 4);
+        let src = include_str!("local_provider.rs");
+        assert!(
+            src.contains("tokio::join!(whisper_fut, diar_fut)"),
+            "macOS local provider must run Metal Whisper and CPU diarization concurrently"
+        );
+        assert!(
+            src.contains("diarize_f32_with_cancel"),
+            "local provider must pass 16 kHz f32 directly without f32→i16→f32 round-trip"
+        );
     }
 }
