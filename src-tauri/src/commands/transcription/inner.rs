@@ -15,7 +15,6 @@ use medical_db::audio_artifacts::{AudioArtifactsRepo, EvidenceCategory};
 use medical_db::content_identity::ContentField;
 use medical_db::ownership::{ArtifactAccess, try_acquire_artifact_guard};
 use medical_db::recordings::RecordingsRepo;
-use medical_db::settings::SettingsRepo;
 use medical_db::vocabulary::VocabularyRepo;
 use medical_processing::vocabulary_corrector;
 
@@ -642,35 +641,21 @@ pub async fn transcribe_recording_inner(
 
     // Apply vocabulary corrections if enabled.
     //
-    // When paired with an office server that exposes the vocab API, fetch
-    // entries from there so corrections stay consistent across all paired
-    // clients. On failure (server unreachable, transient HTTP error), fall
-    // back to the LOCAL rules (warned in the log) rather than aborting the
-    // whole transcription or shipping an uncorrected transcript —
+    // Reuse the `app_config` already loaded at step 1 instead of re-reading
+    // SQLite. When paired with an office server that exposes the vocab API,
+    // fetch only enabled entries (`?enabled=1`) so disabled rules are not
+    // serialized over the LAN. On failure (server unreachable, transient HTTP
+    // error), fall back to the LOCAL rules (warned in the log) rather than
+    // aborting the whole transcription or shipping an uncorrected transcript —
     // corrections are best-effort polish on top of the already-successful
     // STT output.
-    let vocab_enabled = {
-        let db_settings = Arc::clone(&state.db);
-        tokio::task::spawn_blocking(move || -> bool {
-            let conn = match db_settings.conn() {
-                Ok(c) => c,
-                Err(_) => return true,
-            };
-            SettingsRepo::load_config(&conn)
-                .ok()
-                .map(|mut c| {
-                    c.migrate();
-                    c.vocabulary_enabled
-                })
-                .unwrap_or(true)
-        })
-        .await
-        .unwrap_or(true)
-    };
+    let vocab_enabled = app_config.vocabulary_enabled;
 
+    let mut is_paired = false;
     let remote_entries: Option<Vec<medical_core::types::vocabulary::VocabularyEntry>> =
         if vocab_enabled {
             if let Some(conn) = crate::state::load_paired_connection_offload().await {
+                is_paired = true;
                 if conn.ports.vocab.is_some() {
                     let bearer = crate::state::load_sharing_bearer_offload().await;
                     if let Some(remote) = crate::vocab_remote::VocabRemote::from(
@@ -678,8 +663,8 @@ pub async fn transcribe_recording_inner(
                         bearer,
                         state.http_client.clone(),
                     ) {
-                        match remote.list(None).await {
-                            Ok(list) => Some(list.into_iter().filter(|e| e.enabled).collect()),
+                        match remote.list_enabled().await {
+                            Ok(list) => Some(list),
                             Err(e) => {
                                 tracing::warn!(
                                     error_kind = crate::phi_safe_log::app_error_kind(&e),
@@ -701,61 +686,63 @@ pub async fn transcribe_recording_inner(
             None
         };
 
-    let db_vocab = Arc::clone(&state.db);
-    let (display_text, transcript) = match tokio::task::spawn_blocking(move || {
-        if !vocab_enabled {
-            return Ok::<_, AppError>((display_text, transcript));
-        }
-        let entries = match remote_entries {
-            Some(remote) => remote,
-            None => {
-                // Paired but the server rules are unavailable (fetch failed,
-                // or the server predates the vocab API). Fall back to the
-                // local rules rather than skipping — some corrections beat
-                // none — and log loudly so the staleness is visible.
-                if crate::state::load_paired_connection().is_some() {
-                    tracing::warn!(
-                        "vocabulary: server rules unavailable (fetch failed or server predates the vocab API) — falling back to local rules, which may be stale"
-                    );
+    let (display_text, transcript) = if !vocab_enabled {
+        (display_text, transcript)
+    } else {
+        let db_vocab = Arc::clone(&state.db);
+        match tokio::task::spawn_blocking(move || {
+            let entries = match remote_entries {
+                Some(remote) => remote,
+                None => {
+                    // Paired but the server rules are unavailable (fetch failed,
+                    // or the server predates the vocab API). Fall back to the
+                    // local rules rather than skipping — some corrections beat
+                    // none — and log loudly so the staleness is visible.
+                    if is_paired {
+                        tracing::warn!(
+                            "vocabulary: server rules unavailable (fetch failed or server predates the vocab API) — falling back to local rules, which may be stale"
+                        );
+                    }
+                    let conn = db_vocab.conn()?;
+                    VocabularyRepo::list_enabled(&conn)?
                 }
-                let conn = db_vocab.conn()?;
-                VocabularyRepo::list_enabled(&conn)?
+            };
+            if entries.is_empty() {
+                return Ok::<_, AppError>((display_text, transcript));
             }
-        };
-        if entries.is_empty() {
-            return Ok((display_text, transcript));
-        }
-        // Correct BOTH representations: each segment's text (the
-        // speaker-labeled editor view reads transcript_segments from
-        // metadata) AND the flat text — format_transcript_with_speakers
-        // falls back to the FLAT text whenever no segment carries a
-        // speaker label (diarization off / no speakers detected), and
-        // corrections applied to segments alone were silently discarded
-        // on that path.
-        let total_replacements = vocabulary_corrector::apply_to_transcript(&mut transcript, &entries);
-        if total_replacements > 0 {
-            tracing::info!(
-                replacements = total_replacements,
-                "Applied vocabulary corrections to transcript"
-            );
-        }
-        let display_text = format_transcript_with_speakers(&transcript);
-        Ok((display_text, transcript))
-    })
-    .await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => {
-            let err_msg = unwrap_app_error_message(e);
-            return Err(AppError::processing(
-                mark_recording_failed(&app, &state.db, recording, err_msg).await,
-            ));
-        }
-        Err(e) => {
-            let err_msg = format!("Task join error: {e}");
-            return Err(AppError::Other(
-                mark_recording_failed(&app, &state.db, recording, err_msg).await,
-            ));
+            // Correct BOTH representations: each segment's text (the
+            // speaker-labeled editor view reads transcript_segments from
+            // metadata) AND the flat text — format_transcript_with_speakers
+            // falls back to the FLAT text whenever no segment carries a
+            // speaker label (diarization off / no speakers detected), and
+            // corrections applied to segments alone were silently discarded
+            // on that path.
+            let total_replacements =
+                vocabulary_corrector::apply_to_transcript(&mut transcript, &entries);
+            if total_replacements > 0 {
+                tracing::info!(
+                    replacements = total_replacements,
+                    "Applied vocabulary corrections to transcript"
+                );
+            }
+            let display_text = format_transcript_with_speakers(&transcript);
+            Ok((display_text, transcript))
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                let err_msg = unwrap_app_error_message(e);
+                return Err(AppError::processing(
+                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
+                ));
+            }
+            Err(e) => {
+                let err_msg = format!("Task join error: {e}");
+                return Err(AppError::Other(
+                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
+                ));
+            }
         }
     };
 

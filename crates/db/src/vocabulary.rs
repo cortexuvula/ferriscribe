@@ -71,6 +71,46 @@ impl VocabularyRepo {
         Ok(entries)
     }
 
+    /// List only enabled entries belonging to a specific category.
+    pub fn list_by_category_enabled(
+        conn: &Connection,
+        category: &VocabularyCategory,
+    ) -> DbResult<Vec<VocabularyEntry>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, find_text, replacement, category, case_sensitive, priority, enabled, created_at, updated_at
+             FROM vocabulary_entries
+             WHERE category = ?1 AND enabled = 1
+             ORDER BY priority DESC, length(find_text) DESC"
+        )?;
+        let rows = stmt.query_map([category.as_str()], Self::row_to_entry)?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    /// Fetch a single vocabulary entry by its unique `find_text` (uses
+    /// `idx_vocabulary_find_text` in O(log N) instead of scanning the table).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::NotFound`] if no entry with the given `find_text` exists.
+    pub fn get_by_find_text(conn: &Connection, find_text: &str) -> DbResult<VocabularyEntry> {
+        conn.query_row(
+            "SELECT id, find_text, replacement, category, case_sensitive, priority, enabled, created_at, updated_at
+             FROM vocabulary_entries WHERE find_text = ?1",
+            [find_text],
+            Self::row_to_entry,
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => {
+                DbError::NotFound("vocabulary entry by find_text".into())
+            }
+            other => DbError::Sqlite(other),
+        })
+    }
+
     /// Fetch a single vocabulary entry by its UUID.
     ///
     /// # Errors
@@ -147,6 +187,85 @@ impl VocabularyRepo {
         Ok(())
     }
 
+    /// Insert or update a vocabulary entry, keyed on `find_text`, and return
+    /// the persisted row (preserving the existing `id` and `created_at` on
+    /// conflict) in a single SQLite statement without a follow-up table scan.
+    pub fn upsert_returning(
+        conn: &Connection,
+        entry: &VocabularyEntry,
+    ) -> DbResult<VocabularyEntry> {
+        conn.query_row(
+            "INSERT INTO vocabulary_entries (id, find_text, replacement, category, case_sensitive, priority, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(find_text) DO UPDATE SET
+                 replacement = excluded.replacement,
+                 category = excluded.category,
+                 case_sensitive = excluded.case_sensitive,
+                 priority = excluded.priority,
+                 enabled = excluded.enabled,
+                 updated_at = excluded.updated_at
+             RETURNING id, find_text, replacement, category, case_sensitive, priority, enabled, created_at, updated_at",
+            rusqlite::params![
+                entry.id.to_string(),
+                entry.find_text,
+                entry.replacement,
+                entry.category.as_str(),
+                entry.case_sensitive as i32,
+                entry.priority,
+                entry.enabled as i32,
+                entry.created_at.to_rfc3339(),
+                entry.updated_at.to_rfc3339(),
+            ],
+            Self::row_to_entry,
+        )
+        .map_err(DbError::Sqlite)
+    }
+
+    /// Batch-upsert multiple vocabulary entries inside a single SQLite
+    /// transaction using one prepared statement (instead of N autocommit
+    /// transactions). Joins an existing transaction if one is already open.
+    pub fn bulk_upsert(conn: &Connection, entries: &[VocabularyEntry]) -> DbResult<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        if conn.is_autocommit() {
+            let tx = crate::unchecked_transaction_immediate(conn)?;
+            Self::bulk_upsert_inner(&tx, entries)?;
+            tx.commit()?;
+        } else {
+            Self::bulk_upsert_inner(conn, entries)?;
+        }
+        Ok(entries.len())
+    }
+
+    fn bulk_upsert_inner(conn: &Connection, entries: &[VocabularyEntry]) -> DbResult<()> {
+        let mut stmt = conn.prepare(
+            "INSERT INTO vocabulary_entries (id, find_text, replacement, category, case_sensitive, priority, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(find_text) DO UPDATE SET
+                 replacement = excluded.replacement,
+                 category = excluded.category,
+                 case_sensitive = excluded.case_sensitive,
+                 priority = excluded.priority,
+                 enabled = excluded.enabled,
+                 updated_at = excluded.updated_at",
+        )?;
+        for entry in entries {
+            stmt.execute(rusqlite::params![
+                entry.id.to_string(),
+                entry.find_text,
+                entry.replacement,
+                entry.category.as_str(),
+                entry.case_sensitive as i32,
+                entry.priority,
+                entry.enabled as i32,
+                entry.created_at.to_rfc3339(),
+                entry.updated_at.to_rfc3339(),
+            ])?;
+        }
+        Ok(())
+    }
+
     /// Update all fields of an existing vocabulary entry by ID.
     ///
     /// # Errors
@@ -195,14 +314,14 @@ impl VocabularyRepo {
         Ok(rows as u32)
     }
 
-    /// Return `(total, enabled)` counts for the vocabulary table.
+    /// Return `(total, enabled)` counts for the vocabulary table in a single
+    /// pass (one atomic query instead of two table scans).
     pub fn count(conn: &Connection) -> DbResult<(u32, u32)> {
-        let total: u32 =
-            conn.query_row("SELECT COUNT(*) FROM vocabulary_entries", [], |r| r.get(0))?;
-        let enabled: u32 = conn.query_row(
-            "SELECT COUNT(*) FROM vocabulary_entries WHERE enabled = 1",
+        let (total, enabled) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN enabled != 0 THEN 1 ELSE 0 END), 0)
+             FROM vocabulary_entries",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
         )?;
         Ok((total, enabled))
     }
@@ -297,5 +416,113 @@ mod tests {
             !err.is_unique_violation(),
             "NOT NULL failure misclassified as duplicate: {err}"
         );
+    }
+
+    #[test]
+    fn count_reports_total_and_enabled_in_single_query() {
+        let db = crate::Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+
+        assert_eq!(VocabularyRepo::count(&conn).expect("empty count"), (0, 0));
+
+        let mut e1 = test_entry("htn");
+        e1.enabled = true;
+        let mut e2 = test_entry("sob");
+        e2.enabled = false;
+        let mut e3 = test_entry("dm");
+        e3.enabled = true;
+        VocabularyRepo::insert(&conn, &e1).expect("insert e1");
+        VocabularyRepo::insert(&conn, &e2).expect("insert e2");
+        VocabularyRepo::insert(&conn, &e3).expect("insert e3");
+
+        assert_eq!(VocabularyRepo::count(&conn).expect("mixed count"), (3, 2));
+    }
+
+    #[test]
+    fn get_by_find_text_and_upsert_returning_preserve_existing_id_and_created_at() {
+        let db = crate::Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+
+        assert!(matches!(
+            VocabularyRepo::get_by_find_text(&conn, "missing"),
+            Err(DbError::NotFound(_))
+        ));
+
+        let original = test_entry("htn");
+        let inserted = VocabularyRepo::upsert_returning(&conn, &original).expect("initial upsert");
+        assert_eq!(inserted.id, original.id);
+        assert_eq!(inserted.replacement, original.replacement);
+
+        let mut updated = test_entry("htn");
+        updated.replacement = "essential hypertension".into();
+        updated.priority = 7;
+        updated.enabled = false;
+        let returned = VocabularyRepo::upsert_returning(&conn, &updated).expect("conflict upsert");
+        assert_eq!(
+            returned.id, original.id,
+            "conflict upsert must preserve existing id"
+        );
+        assert_eq!(
+            returned.created_at, original.created_at,
+            "conflict upsert must preserve original created_at"
+        );
+        assert_eq!(returned.replacement, "essential hypertension");
+        assert_eq!(returned.priority, 7);
+        assert!(!returned.enabled);
+
+        let fetched = VocabularyRepo::get_by_find_text(&conn, "htn").expect("get_by_find_text");
+        assert_eq!(fetched.id, original.id);
+        assert_eq!(fetched.replacement, "essential hypertension");
+    }
+
+    #[test]
+    fn bulk_upsert_inserts_and_updates_atomically_in_one_transaction() {
+        let db = crate::Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+
+        assert_eq!(VocabularyRepo::bulk_upsert(&conn, &[]).expect("empty"), 0);
+
+        let e1 = test_entry("htn");
+        let e2 = test_entry("dm");
+        let written = VocabularyRepo::bulk_upsert(&conn, &[e1.clone(), e2.clone()]).expect("bulk");
+        assert_eq!(written, 2);
+        assert_eq!(VocabularyRepo::count(&conn).expect("count"), (2, 2));
+
+        // Re-upserting with updated replacement + a new entry preserves existing id.
+        let mut e1_updated = test_entry("htn");
+        e1_updated.replacement = "hypertension".into();
+        let mut e3 = test_entry("cad");
+        e3.enabled = false;
+        let written2 = VocabularyRepo::bulk_upsert(&conn, &[e1_updated, e3]).expect("second bulk");
+        assert_eq!(written2, 2);
+        assert_eq!(VocabularyRepo::count(&conn).expect("count2"), (3, 2));
+
+        let fetched = VocabularyRepo::get_by_find_text(&conn, "htn").expect("htn");
+        assert_eq!(fetched.id, e1.id);
+        assert_eq!(fetched.replacement, "hypertension");
+    }
+
+    #[test]
+    fn list_by_category_enabled_filters_both_category_and_enabled() {
+        let db = crate::Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+
+        let mut med_on = test_entry("lisinopril");
+        med_on.category = VocabularyCategory::MedicationNames;
+        med_on.enabled = true;
+        let mut med_off = test_entry("atenolol");
+        med_off.category = VocabularyCategory::MedicationNames;
+        med_off.enabled = false;
+        let mut abbr_on = test_entry("htn");
+        abbr_on.category = VocabularyCategory::Abbreviations;
+        abbr_on.enabled = true;
+
+        VocabularyRepo::bulk_upsert(&conn, &[med_on, med_off, abbr_on]).expect("seed");
+
+        let meds =
+            VocabularyRepo::list_by_category_enabled(&conn, &VocabularyCategory::MedicationNames)
+                .expect("list_by_category_enabled");
+        assert_eq!(meds.len(), 1);
+        assert_eq!(meds[0].find_text, "lisinopril");
     }
 }

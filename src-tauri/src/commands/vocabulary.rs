@@ -152,36 +152,30 @@ pub async fn update_vocabulary_entry(
         return remote.update(uuid, &body).await;
     }
     let db = Arc::clone(&state.db);
-    let db2 = Arc::clone(&state.db);
-
-    let existing = tokio::task::spawn_blocking(move || {
+    let entry = tokio::task::spawn_blocking(move || -> medical_db::DbResult<VocabularyEntry> {
         let conn = db.conn()?;
-        VocabularyRepo::get_by_id(&conn, &uuid).map_err(AppError::from)
+        let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+        let existing = VocabularyRepo::get_by_id(&tx, &uuid)?;
+        let entry = VocabularyEntry {
+            id: existing.id,
+            find_text,
+            replacement,
+            category: VocabularyCategory::from_str(
+                &category.unwrap_or_else(|| existing.category.as_str().to_string()),
+            ),
+            case_sensitive: case_sensitive.unwrap_or(existing.case_sensitive),
+            priority: priority.unwrap_or(existing.priority),
+            enabled: enabled.unwrap_or(existing.enabled),
+            created_at: existing.created_at,
+            updated_at: Utc::now(),
+        };
+        VocabularyRepo::update(&tx, &entry)?;
+        tx.commit()?;
+        Ok(entry)
     })
     .await
-    .map_err(crate::commands::join_err)??;
-
-    let entry = VocabularyEntry {
-        id: existing.id,
-        find_text,
-        replacement,
-        category: VocabularyCategory::from_str(
-            &category.unwrap_or_else(|| existing.category.as_str().to_string()),
-        ),
-        case_sensitive: case_sensitive.unwrap_or(existing.case_sensitive),
-        priority: priority.unwrap_or(existing.priority),
-        enabled: enabled.unwrap_or(existing.enabled),
-        created_at: existing.created_at,
-        updated_at: Utc::now(),
-    };
-
-    let entry_clone = entry.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = db2.conn()?;
-        VocabularyRepo::update(&conn, &entry_clone).map_err(AppError::from)
-    })
-    .await
-    .map_err(crate::commands::join_err)??;
+    .map_err(crate::commands::join_err)?
+    .map_err(AppError::from)?;
     Ok(entry)
 }
 
@@ -245,7 +239,7 @@ pub async fn get_vocabulary_count(state: tauri::State<'_, AppState>) -> AppResul
 /// Accepts either a bare array or a `{ "corrections": [...] }` wrapper.
 /// Returns the number of entries imported.
 #[tauri::command]
-#[instrument(skip(state))]
+#[instrument(skip(state, file_path))]
 pub async fn import_vocabulary_json(
     state: tauri::State<'_, AppState>,
     file_path: String,
@@ -311,21 +305,19 @@ pub async fn import_vocabulary_json(
             };
             remote.upsert(&body).await?;
         }
-        info!(count, path = %file_path.display(), "Imported vocabulary entries (remote)");
+        info!(count, "Imported vocabulary entries (remote)");
         return Ok(count);
     }
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || {
         let conn = db.conn()?;
-        for entry in &entries {
-            VocabularyRepo::upsert(&conn, entry)?;
-        }
+        VocabularyRepo::bulk_upsert(&conn, &entries)?;
         Ok::<_, AppError>(())
     })
     .await
     .map_err(crate::commands::join_err)??;
 
-    info!(count, path = %file_path.display(), "Imported vocabulary entries");
+    info!(count, "Imported vocabulary entries");
     Ok(count)
 }
 
@@ -334,7 +326,7 @@ pub async fn import_vocabulary_json(
 /// Writes a `{ "version": "1.0", "corrections": [...] }` document.
 /// Returns the number of entries exported.
 #[tauri::command]
-#[instrument(skip(state))]
+#[instrument(skip(state, file_path))]
 pub async fn export_vocabulary_json(
     state: tauri::State<'_, AppState>,
     file_path: String,
@@ -370,7 +362,7 @@ pub async fn export_vocabulary_json(
     let json = serde_json::to_string_pretty(&export)?;
     tokio::fs::write(&file_path, json).await?;
 
-    info!(count, path = %file_path.display(), "Exported vocabulary entries");
+    info!(count, "Exported vocabulary entries");
     Ok(count)
 }
 
@@ -386,12 +378,7 @@ pub async fn test_vocabulary_correction(
     let entries: Vec<VocabularyEntry> = if let Some((conn, bearer)) = paired_vocab_target().await {
         let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
-        remote
-            .list(None)
-            .await?
-            .into_iter()
-            .filter(|e| e.enabled)
-            .collect()
+        remote.list_enabled().await?
     } else {
         let db = Arc::clone(&state.db);
         tokio::task::spawn_blocking(move || {
@@ -402,5 +389,7 @@ pub async fn test_vocabulary_correction(
         .map_err(crate::commands::join_err)??
     };
 
-    Ok(vocabulary_corrector::apply_corrections(&text, &entries))
+    tokio::task::spawn_blocking(move || vocabulary_corrector::apply_corrections(&text, &entries))
+        .await
+        .map_err(crate::commands::join_err)
 }
