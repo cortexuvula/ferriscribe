@@ -713,6 +713,13 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
         );
     }
 
+    // Step 3c — cancel any lingering live-diarization worker and drop cached
+    // precomputed turns so no background thread or RAM survives quit.
+    {
+        let live_diar = std::sync::Arc::clone(&state.live_diarization);
+        let _ = tokio::task::spawn_blocking(move || live_diar.shutdown()).await;
+    }
+
     // Edit durability already proved before entering this independently
     // bounded recoverable pipeline/sharing phase.
 
@@ -981,6 +988,9 @@ mod tests {
             content_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             dict_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            live_diarization: std::sync::Arc::new(
+                crate::live_diarization::LiveDiarizationManager::new(),
+            ),
         }
     }
 

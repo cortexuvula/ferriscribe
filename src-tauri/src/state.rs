@@ -508,6 +508,9 @@ pub struct AppState {
     /// mount of ConditionChips, so a token-less task would leak forever.
     pub condition_sse_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
     pub dict_sse_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    /// Phase P4 background live streaming diarization worker + bounded
+    /// precomputed result cache (medical recordings only — never Translate tab).
+    pub live_diarization: Arc<crate::live_diarization::LiveDiarizationManager>,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1371,6 +1374,7 @@ impl AppState {
             content_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             dict_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
+            live_diarization: Arc::new(crate::live_diarization::LiveDiarizationManager::new()),
         })
     }
 }

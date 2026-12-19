@@ -52,6 +52,7 @@ mod edit_coordinator;
 #[cfg(test)]
 mod edit_coordinator_e1b_tests;
 mod job_stages;
+pub(crate) mod live_diarization;
 pub(crate) mod phi_safe_log;
 mod screen_capture;
 mod sharing_vocab_api;

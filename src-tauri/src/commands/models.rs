@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 
@@ -114,13 +114,49 @@ pub async fn list_cohere_models(
     Ok(models)
 }
 
-/// List all available pyannote diarization models with download status.
+/// Diarization / downloadable model entry returned to the Settings UI.
+///
+/// Flattens [`stt_models::ModelInfo`] and adds an optional `category` tag
+/// (e.g. `"pyannote"` or `"pyannote-community1"`) matching the frontend's
+/// `DownloadableModel` interface (`src/lib/api/models.ts`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadableModel {
+    #[serde(flatten)]
+    pub info: stt_models::ModelInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+/// Pure testable helper that lists both legacy Pyannote 3.0 models
+/// (`category: "pyannote"`) and `pyannote/community-1` models
+/// (`category: "pyannote-community1"`).
+pub(crate) fn list_diarization_models_in_dir(data_dir: &Path) -> Vec<DownloadableModel> {
+    let mut out: Vec<DownloadableModel> = stt_models::available_pyannote_models(data_dir)
+        .into_iter()
+        .map(|info| DownloadableModel {
+            info,
+            category: Some("pyannote".to_string()),
+        })
+        .collect();
+    out.extend(
+        stt_models::list_community1_models(data_dir)
+            .into_iter()
+            .map(|info| DownloadableModel {
+                info,
+                category: Some("pyannote-community1".to_string()),
+            }),
+    );
+    out
+}
+
+/// List all available pyannote diarization models (legacy Pyannote 3.0 and
+/// `pyannote/community-1`) with download status and category metadata.
 #[tauri::command]
 pub async fn list_pyannote_models(
     state: tauri::State<'_, AppState>,
-) -> AppResult<Vec<stt_models::ModelInfo>> {
+) -> AppResult<Vec<DownloadableModel>> {
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || stt_models::available_pyannote_models(&data_dir))
+    tokio::task::spawn_blocking(move || list_diarization_models_in_dir(&data_dir))
         .await
         .map_err(crate::commands::join_err)
 }
@@ -160,7 +196,43 @@ where
         })
 }
 
-/// Download a model by ID (whisper, pyannote, or cohere).
+/// Testable core for `pyannote/community-1` downloads with per-model
+/// concurrency locking, verified-artifact short-circuit, SHA-256 verification,
+/// and cooperative cancellation.
+pub(crate) async fn download_community1_model_with_registry<F>(
+    registry: &ModelDownloadRegistry,
+    data_dir: &Path,
+    model_id: &str,
+    on_progress: F,
+) -> AppResult<()>
+where
+    F: Fn(u64, u64) + Send + 'static,
+{
+    let entry = stt_models::community1_catalog_entry(model_id).ok_or_else(|| {
+        AppError::stt_provider(format!("Unknown community-1 model ID: {model_id}"))
+    })?;
+    let slot = registry.try_acquire(model_id)?;
+
+    let dest_path = stt_models::community1_model_path(data_dir, entry.filename);
+    if stt_models::is_downloaded_file_with_size(&dest_path, entry.size_bytes) {
+        return Ok(());
+    }
+
+    stt_models::download_community1_model_cancellable(
+        data_dir,
+        model_id,
+        Some(slot.token()),
+        on_progress,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| match e {
+        medical_stt_providers::SttError::Cancelled => AppError::Cancelled,
+        other => AppError::stt_provider_with_source(other.to_string(), other),
+    })
+}
+
+/// Download a model by ID (whisper, pyannote, community-1, or cohere).
 ///
 /// Emits `model-download-progress` events with `{ model_id, downloaded_bytes, total_bytes }`.
 #[tauri::command]
@@ -212,6 +284,25 @@ pub async fn download_model(
         })
         .await
         .map_err(crate::commands::join_err)??;
+    } else if stt_models::community1_catalog_entry(&model_id).is_some() {
+        let mid = model_id.clone();
+        let app_clone = app.clone();
+        download_community1_model_with_registry(
+            model_download_registry(),
+            &data_dir,
+            &model_id,
+            move |downloaded, total| {
+                let _ = app_clone.emit(
+                    "model-download-progress",
+                    ModelDownloadProgress {
+                        model_id: mid.clone(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                    },
+                );
+            },
+        )
+        .await?;
     } else {
         // Search both whisper and pyannote model lists
         let lookup_dir = data_dir.clone();
@@ -285,6 +376,8 @@ pub(crate) async fn delete_local_model(state: &AppState, model_id: &str) -> AppR
         stt_models::whisper_model_path(&data_dir, &m.filename)
     } else if let Some(m) = all_pyannote.iter().find(|m| m.id == model_id) {
         stt_models::pyannote_model_path(&data_dir, &m.filename)
+    } else if let Some(entry) = stt_models::community1_catalog_entry(model_id) {
+        stt_models::community1_model_path(&data_dir, entry.filename)
     } else {
         return Err(AppError::stt_provider(format!(
             "Unknown model ID: {model_id}"
@@ -745,5 +838,100 @@ mod cohere_delete_tests {
             // Slot is released after cancellation.
             assert!(!registry.cancel(id).unwrap());
         }
+    }
+
+    #[test]
+    fn list_diarization_models_includes_pyannote_and_community1_with_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = list_diarization_models_in_dir(dir.path());
+
+        let legacy: Vec<&DownloadableModel> = models
+            .iter()
+            .filter(|m| m.category.as_deref() == Some("pyannote"))
+            .collect();
+        let c1: Vec<&DownloadableModel> = models
+            .iter()
+            .filter(|m| m.category.as_deref() == Some("pyannote-community1"))
+            .collect();
+
+        assert_eq!(legacy.len(), 2, "expected 2 legacy pyannote models");
+        assert_eq!(
+            c1.len(),
+            stt_models::COMMUNITY1_CATALOG.len(),
+            "expected all community-1 catalog entries"
+        );
+        assert!(c1.iter().all(|m| m.info.id.starts_with("community1-")));
+        assert!(c1.iter().all(|m| !m.info.downloaded));
+
+        // Verify flat JSON shape expected by frontend `DownloadableModel`.
+        let serialized = serde_json::to_value(c1[0]).unwrap();
+        assert_eq!(serialized["category"], "pyannote-community1");
+        assert_eq!(serialized["id"], c1[0].info.id);
+        assert_eq!(serialized["filename"], c1[0].info.filename);
+        assert_eq!(serialized["downloaded"], false);
+    }
+
+    #[tokio::test]
+    async fn delete_local_model_handles_community1_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                AppConfig::default(),
+                "synthetic",
+            )
+            .await;
+        state.data_dir = dir.path().to_owned();
+
+        let entry = &stt_models::COMMUNITY1_CATALOG[0];
+        let path = stt_models::community1_model_path(dir.path(), entry.filename);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"synthetic").unwrap();
+        assert!(path.exists());
+
+        delete_local_model(&state, entry.id).await.unwrap();
+        assert!(!path.exists(), "community-1 model file must be deleted");
+
+        // Deleting a missing community-1 file returns an error (not silent Ok).
+        assert!(delete_local_model(&state, entry.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn download_community1_registry_rejects_unknown_and_honors_cancel_and_short_circuit() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ModelDownloadRegistry::default();
+
+        // Unknown model ID is rejected cleanly.
+        assert!(
+            download_community1_model_with_registry(
+                &registry,
+                dir.path(),
+                "community1-bogus",
+                |_, _| {}
+            )
+            .await
+            .is_err()
+        );
+
+        // Exact-size existing artifact short-circuits without hitting the network.
+        let entry = &stt_models::COMMUNITY1_CATALOG[2]; // plda.npz (~134 KB)
+        let dest = stt_models::community1_model_path(dir.path(), entry.filename);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let f = std::fs::File::create(&dest).unwrap();
+        f.set_len(entry.size_bytes).unwrap();
+
+        download_community1_model_with_registry(&registry, dir.path(), entry.id, |_, _| {})
+            .await
+            .expect("already-downloaded community-1 file should short-circuit");
+        // Slot is released cleanly.
+        assert!(!registry.cancel(entry.id).unwrap());
+
+        // Duplicate concurrent acquire for the same community-1 ID is rejected.
+        let slot = registry.try_acquire(entry.id).unwrap();
+        let dup =
+            download_community1_model_with_registry(&registry, dir.path(), entry.id, |_, _| {})
+                .await
+                .expect_err("concurrent community-1 download must be rejected");
+        assert!(matches!(dup, AppError::InvalidInput(_)));
+        drop(slot);
     }
 }

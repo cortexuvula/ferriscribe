@@ -159,6 +159,7 @@ async fn build_test_state_inner(
         content_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
         condition_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
         dict_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
+        live_diarization: Arc::new(crate::live_diarization::LiveDiarizationManager::new()),
     };
 
     (state, recording_id.to_string())
