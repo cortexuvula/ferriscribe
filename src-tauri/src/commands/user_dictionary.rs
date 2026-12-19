@@ -72,24 +72,28 @@ fn dict_sse_reconnect_decision(
 /// operations through the office server: the `sync_user_dictionary` opt-in is
 /// on AND the client is paired with a server that exposes the vocab/dict port.
 ///
-/// Returns `None` otherwise, in which case commands fall back to the local
-/// SQLite repo. Takes the DB handle directly (not `&AppState`) so the SSE
-/// subscriber task can re-resolve the target on every reconnect.
+/// Short-circuits on `sync_user_dictionary == false`, absent pairing, and
+/// absent `ports.vocab` BEFORE touching the OS keychain. Reads pairing
+/// metadata and bearer through `pairing_cache` to avoid redundant disk reads
+/// and keychain IPC on repeated calls.
 async fn paired_dict_target(
     db: &Arc<medical_db::Database>,
+    pairing_cache: &Arc<state::PairingCache>,
 ) -> Option<(crate::commands::sharing::PairedConnection, String)> {
     // Gate 1: the user must opt in to dictionary sync. Offload SQLite read
     // onto spawn_blocking so async workers never stall (P2-24).
     let config = crate::commands::load_app_config(db, "user_dictionary")
         .await
         .ok()?;
+    if !config.sync_user_dictionary {
+        return None;
+    }
     // Gate 2: this client must be paired with a server that advertises the
     // vocab port (the dictionary API rides on the same port as the vocab API).
-    match dict_sse_reconnect_decision(
-        config.sync_user_dictionary,
-        state::load_paired_connection_offload().await,
-        state::load_sharing_bearer_offload().await,
-    ) {
+    let conn = pairing_cache.load_paired_connection().await?;
+    conn.ports.vocab?;
+    let bearer = pairing_cache.load_sharing_bearer().await?;
+    match dict_sse_reconnect_decision(config.sync_user_dictionary, Some(conn), Some(bearer)) {
         DictSseReconnect::Continue(conn, bearer) => Some((conn, bearer)),
         DictSseReconnect::Stop => None,
     }
@@ -117,7 +121,7 @@ fn now_iso() -> String {
 #[tauri::command]
 #[instrument(skip(state), name = "user_dict::list")]
 pub async fn user_dict_list(state: tauri::State<'_, AppState>) -> AppResult<Vec<String>> {
-    if let Some((conn, bearer)) = paired_dict_target(&state.db).await
+    if let Some((conn, bearer)) = paired_dict_target(&state.db, &state.pairing_cache).await
         && let Some(remote) = crate::user_dict_remote::UserDictRemote::from(
             &conn,
             Some(bearer),
@@ -139,14 +143,18 @@ pub async fn user_dict_list(state: tauri::State<'_, AppState>) -> AppResult<Vec<
                         .collect::<Vec<String>>()
                 });
                 // Merge the server's full list (including tombstones) into
-                // the local store; `merge_incoming` returns the active list.
+                // the local store and prune expired (>365d) local tombstones
+                // in one pass.
                 let db = Arc::clone(&state.db);
+                let cutoff_iso = crate::sweeps::user_dict_tombstone_cutoff_iso();
                 let active = tokio::task::spawn_blocking(move || -> AppResult<Vec<String>> {
                     let conn = db.conn()?;
-                    medical_db::user_dictionary::UserDictionaryRepo::merge_incoming(
+                    medical_db::user_dictionary::UserDictionaryRepo::merge_incoming_and_prune_active(
                         &conn,
                         &server_entries,
+                        &cutoff_iso,
                     )
+                    .map(|(words, _)| words)
                     .map_err(AppError::from)
                 })
                 .await
@@ -157,7 +165,10 @@ pub async fn user_dict_list(state: tauri::State<'_, AppState>) -> AppResult<Vec<
                 return Ok(active);
             }
             Err(e) => {
-                tracing::warn!(error = %e, "dict remote sync failed, using local");
+                tracing::warn!(
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
+                    "dict remote sync failed, using local"
+                );
                 // Fall through to local fallback below.
             }
         }
@@ -189,19 +200,22 @@ pub async fn user_dict_add(state: tauri::State<'_, AppState>, word: String) -> A
     .await
     .map_err(crate::commands::join_err)??;
 
-    // 2. Best-effort background sync push (non-blocking). The owned
-    //    `PairedConnection` is moved into the task and `UserDictRemote`
-    //    borrows it from within the task's scope (it cannot borrow from this
-    //    frame because `tokio::spawn` requires `'static`).
-    if let Some((conn, bearer)) = paired_dict_target(&state.db).await {
+    // 2. Best-effort background sync push (fully non-blocking — even the
+    //    sync-gate / pairing / keychain resolution runs off the command's
+    //    critical path). Skip on no-op duplicate adds.
+    if added {
         let http_client = state.http_client.clone();
         let db2 = Arc::clone(&state.db);
+        let pairing_cache = Arc::clone(&state.pairing_cache);
         tokio::spawn(async move {
+            let Some((conn, bearer)) = paired_dict_target(&db2, &pairing_cache).await else {
+                return;
+            };
             let all_entries = match load_all_local_blocking(db2).await {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::warn!(
-                        error = %e,
+                        error_kind = crate::phi_safe_log::app_error_kind(&e),
                         "failed to load dict for sync push (add)"
                     );
                     return;
@@ -221,7 +235,7 @@ pub async fn user_dict_add(state: tauri::State<'_, AppState>, word: String) -> A
             match remote.sync(all_entries).await {
                 Ok(_) => tracing::debug!("dict sync push (add) succeeded"),
                 Err(e) => tracing::warn!(
-                    error = %e,
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
                     "dict sync push (add) failed (will retry on next pull)"
                 ),
             }
@@ -254,17 +268,21 @@ pub async fn user_dict_remove(state: tauri::State<'_, AppState>, word: String) -
     .map_err(crate::commands::join_err)??;
 
     // 2. Best-effort background sync — push ALL entries (including tombstones)
-    //    so the server records the deletion. The owned `PairedConnection` is
-    //    moved into the task and `UserDictRemote` borrows it there.
-    if let Some((conn, bearer)) = paired_dict_target(&state.db).await {
+    //    so the server records the deletion. Runs fully in the background so
+    //    the UI returns immediately; skipped when no active word was removed.
+    if removed {
         let http_client = state.http_client.clone();
         let db2 = Arc::clone(&state.db);
+        let pairing_cache = Arc::clone(&state.pairing_cache);
         tokio::spawn(async move {
+            let Some((conn, bearer)) = paired_dict_target(&db2, &pairing_cache).await else {
+                return;
+            };
             let all_entries = match load_all_local_blocking(db2).await {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::warn!(
-                        error = %e,
+                        error_kind = crate::phi_safe_log::app_error_kind(&e),
                         "failed to load dict for sync push (remove)"
                     );
                     return;
@@ -284,7 +302,7 @@ pub async fn user_dict_remove(state: tauri::State<'_, AppState>, word: String) -
             match remote.sync(all_entries).await {
                 Ok(_) => tracing::debug!("dict sync push (remove) succeeded"),
                 Err(e) => tracing::warn!(
-                    error = %e,
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
                     "dict sync push (remove) failed (will retry on next pull)"
                 ),
             }
@@ -309,15 +327,14 @@ pub async fn user_dict_remove(state: tauri::State<'_, AppState>, word: String) -
 #[tauri::command]
 #[instrument(skip(state), name = "user_dict::sync")]
 pub async fn sync_user_dictionary_cmd(state: tauri::State<'_, AppState>) -> AppResult<Vec<String>> {
-    let local_all = load_all_local(&state.db).await?;
-
-    if let Some((conn, bearer)) = paired_dict_target(&state.db).await
+    if let Some((conn, bearer)) = paired_dict_target(&state.db, &state.pairing_cache).await
         && let Some(remote) = crate::user_dict_remote::UserDictRemote::from(
             &conn,
             Some(bearer),
             state.http_client.clone(),
         )
     {
+        let local_all = load_all_local(&state.db).await?;
         let (merged_entries, legacy) = remote.sync_full(local_all).await?;
         // Legacy fallback: no tombstones in the response — mirror the
         // server's active words for display (see user_dict_list). Captured
@@ -330,13 +347,18 @@ pub async fn sync_user_dictionary_cmd(state: tauri::State<'_, AppState>) -> AppR
                 .collect::<Vec<String>>()
         });
         // Merge the server's post-merge FULL list (including tombstones)
-        // back into the local store; `merge_incoming` returns the active
-        // list for the UI.
+        // back into the local store and prune expired (>365d) local tombstones.
         let db = Arc::clone(&state.db);
+        let cutoff_iso = crate::sweeps::user_dict_tombstone_cutoff_iso();
         let active = tokio::task::spawn_blocking(move || -> AppResult<Vec<String>> {
             let conn = db.conn()?;
-            medical_db::user_dictionary::UserDictionaryRepo::merge_incoming(&conn, &merged_entries)
-                .map_err(AppError::from)
+            medical_db::user_dictionary::UserDictionaryRepo::merge_incoming_and_prune_active(
+                &conn,
+                &merged_entries,
+                &cutoff_iso,
+            )
+            .map(|(words, _)| words)
+            .map_err(AppError::from)
         })
         .await
         .map_err(crate::commands::join_err)??;
@@ -346,7 +368,7 @@ pub async fn sync_user_dictionary_cmd(state: tauri::State<'_, AppState>) -> AppR
         return Ok(active);
     }
 
-    // Not paired / sync disabled — return the local active list.
+    // Not paired / sync disabled — return the local active list (single DB read).
     load_active_local(&state.db).await
 }
 
@@ -375,7 +397,10 @@ pub async fn subscribe_user_dictionary(
     // not keep reconnecting with stale credentials. The probe result is
     // otherwise unused — the spawned task re-resolves the target (fresh
     // connection + bearer) on EVERY reconnect.
-    if paired_dict_target(&state.db).await.is_none() {
+    if paired_dict_target(&state.db, &state.pairing_cache)
+        .await
+        .is_none()
+    {
         return crate::commands::swap_sse_cancel_token(
             &state.dict_sse_cancel,
             "dict_sse_cancel",
@@ -394,6 +419,7 @@ pub async fn subscribe_user_dictionary(
 
     let http_client = state.http_client.clone();
     let db_for_task = Arc::clone(&state.db);
+    let pairing_cache = Arc::clone(&state.pairing_cache);
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(5);
         loop {
@@ -405,7 +431,8 @@ pub async fn subscribe_user_dictionary(
             // connection (re-pair issued a new token, an unpair revoked the
             // old one, sync was disabled). A captured subscribe-time
             // connection+bearer 401-loops with dead credentials forever.
-            let Some((conn, bearer)) = paired_dict_target(&db_for_task).await else {
+            let Some((conn, bearer)) = paired_dict_target(&db_for_task, &pairing_cache).await
+            else {
                 tracing::info!("dict SSE: pairing gate no longer holds; subscriber exiting");
                 break;
             };
@@ -451,7 +478,7 @@ pub async fn subscribe_user_dictionary(
                     tracing::info!("dict SSE stream ended, reconnecting");
                 }
                 Err(e) => tracing::warn!(
-                    error = %e,
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
                     "dict SSE subscription failed, reconnecting"
                 ),
             }
@@ -556,5 +583,121 @@ mod tests {
             dict_sse_reconnect_decision(true, Some(paired_fixture(Some(11437))), None),
             DictSseReconnect::Stop
         ));
+    }
+
+    struct ClearStringProviderOnDrop;
+    impl Drop for ClearStringProviderOnDrop {
+        fn drop(&mut self) {
+            medical_security::keychain::clear_test_string_provider();
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_dict_target_short_circuits_before_keychain_when_sync_disabled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStringProvider {
+            reads: Arc<AtomicUsize>,
+        }
+        impl medical_security::keychain::StringSecretProvider for CountingStringProvider {
+            fn get_string(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<Option<String>> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(Some("bearer-token".into()))
+            }
+            fn set_string(
+                &self,
+                _account: &str,
+                _secret: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+            fn delete_string(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+        }
+
+        let _app_data_guard = crate::commands::sharing::test_app_data_guard().await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        medical_security::keychain::set_test_string_provider(CountingStringProvider {
+            reads: Arc::clone(&reads),
+        });
+        let _clear = ClearStringProviderOnDrop;
+
+        let db = Arc::new(medical_db::Database::open_in_memory().expect("db"));
+        // Default AppConfig has `sync_user_dictionary == false`.
+        let cache = Arc::new(state::PairingCache::new());
+        let target = paired_dict_target(&db, &cache).await;
+
+        assert!(target.is_none());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "paired_dict_target must short-circuit before touching the OS keychain when sync_user_dictionary is false"
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_cache_caches_bearer_and_invalidates_on_epoch_bump() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStringProvider {
+            reads: Arc<AtomicUsize>,
+            value: std::sync::Mutex<Option<String>>,
+        }
+        impl medical_security::keychain::StringSecretProvider for CountingStringProvider {
+            fn get_string(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<Option<String>> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(self.value.lock().unwrap().clone())
+            }
+            fn set_string(
+                &self,
+                _account: &str,
+                _secret: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+            fn delete_string(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+        }
+
+        let _app_data_guard = crate::commands::sharing::test_app_data_guard().await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let provider = CountingStringProvider {
+            reads: Arc::clone(&reads),
+            value: std::sync::Mutex::new(Some("tok-1".into())),
+        };
+        medical_security::keychain::set_test_string_provider(provider);
+        let _clear = ClearStringProviderOnDrop;
+
+        let cache = state::PairingCache::new();
+        assert_eq!(cache.load_sharing_bearer().await.as_deref(), Some("tok-1"));
+        assert_eq!(cache.load_sharing_bearer().await.as_deref(), Some("tok-1"));
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "second bearer read must hit in-memory cache"
+        );
+
+        // Global invalidation forces a fresh load on next call.
+        state::invalidate_pairing_cache();
+        assert_eq!(cache.load_sharing_bearer().await.as_deref(), Some("tok-1"));
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "invalidation must trigger a fresh keychain read"
+        );
     }
 }

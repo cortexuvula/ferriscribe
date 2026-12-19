@@ -508,6 +508,110 @@ pub struct AppState {
     /// mount of ConditionChips, so a token-less task would leak forever.
     pub condition_sse_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
     pub dict_sse_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    /// In-memory cache of paired-connection metadata (`sharing-paired.json`)
+    /// and the sharing bearer token (OS keychain). Eliminates per-command disk
+    /// reads and OS Keychain IPC on hot paths; invalidated atomically whenever
+    /// pairing metadata or the bearer token is saved, rolled back, or cleared.
+    pub pairing_cache: Arc<PairingCache>,
+}
+
+/// Process-wide invalidation epoch for [`PairingCache`]. Any mutation to
+/// `sharing-paired.json` or `KEYCHAIN_SHARING_BEARER_ACCOUNT` calls
+/// [`invalidate_pairing_cache`], ensuring even code paths that do not hold
+/// `&AppState` cannot leave a stale entry cached.
+static PAIRING_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Invalidate every [`PairingCache`] instance and clear the resolved
+/// [`RemoteEndpoint`] URL cache. Must be called whenever pairing metadata or
+/// the sharing bearer token is written, updated, rolled back, or deleted.
+pub fn invalidate_pairing_cache() {
+    PAIRING_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    RemoteEndpoint::clear_resolve_cache();
+}
+
+/// Cached entry paired with the [`PAIRING_CACHE_EPOCH`] observed before the
+/// backing read started.
+struct EpochSlot<T> {
+    epoch: u64,
+    value: Option<T>,
+}
+
+/// Per-`AppState` cache for `PairedConnection` (disk) and the sharing bearer
+/// token (OS keychain).
+///
+/// The bearer token is stored in [`zeroize::Zeroizing`] so invalidation or
+/// drop scrubs the secret bytes from RAM.
+#[derive(Default)]
+pub struct PairingCache {
+    paired: std::sync::RwLock<Option<EpochSlot<crate::commands::sharing::PairedConnection>>>,
+    bearer: std::sync::RwLock<Option<EpochSlot<medical_security::Zeroizing<String>>>>,
+}
+
+impl PairingCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Immediately drop any cached pairing metadata and zeroize the cached
+    /// bearer token, and advance the global invalidation epoch.
+    pub fn invalidate(&self) {
+        invalidate_pairing_cache();
+        if let Ok(mut guard) = self.paired.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.bearer.write() {
+            *guard = None;
+        }
+    }
+
+    /// Return the cached [`PairedConnection`], loading from disk via
+    /// `spawn_blocking` only on a cache miss or after invalidation.
+    pub async fn load_paired_connection(
+        &self,
+    ) -> Option<crate::commands::sharing::PairedConnection> {
+        let current_epoch = PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if let Ok(guard) = self.paired.read()
+            && let Some(slot) = guard.as_ref()
+            && slot.epoch == current_epoch
+        {
+            return slot.value.clone();
+        }
+        let loaded = load_paired_connection_offload().await;
+        // Only publish if no invalidation raced with our blocking load.
+        if PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == current_epoch
+            && let Ok(mut guard) = self.paired.write()
+        {
+            *guard = Some(EpochSlot {
+                epoch: current_epoch,
+                value: loaded.clone(),
+            });
+        }
+        loaded
+    }
+
+    /// Return the cached sharing bearer token, reading the OS keychain via
+    /// `spawn_blocking` only on a cache miss or after invalidation.
+    pub async fn load_sharing_bearer(&self) -> Option<String> {
+        let current_epoch = PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if let Ok(guard) = self.bearer.read()
+            && let Some(slot) = guard.as_ref()
+            && slot.epoch == current_epoch
+        {
+            return slot.value.as_ref().map(|z| z.as_str().to_string());
+        }
+        let loaded = load_sharing_bearer_offload().await;
+        if PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == current_epoch
+            && let Ok(mut guard) = self.bearer.write()
+        {
+            *guard = Some(EpochSlot {
+                epoch: current_epoch,
+                value: loaded
+                    .as_ref()
+                    .map(|s| medical_security::Zeroizing::new(s.clone())),
+            });
+        }
+        loaded
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1227,6 +1331,7 @@ impl AppState {
         crate::sweeps::translation_wav_sweep(&data_dir.join("translation"));
         crate::sweeps::capture_tmp_sweep(&data_dir);
         crate::sweeps::orphaned_transcripts_sweep(&db, &data_dir);
+        crate::sweeps::user_dict_tombstone_sweep(&db);
         medical_stt_providers::models::sweep_orphaned_model_tmp_files(&data_dir);
 
         let config_dir = data_dir.join("config");
@@ -1371,6 +1476,7 @@ impl AppState {
             content_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             dict_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
+            pairing_cache: Arc::new(PairingCache::new()),
         })
     }
 }

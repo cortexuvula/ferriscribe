@@ -29,6 +29,7 @@ pub mod m022_audio_artifacts;
 pub mod m023_content_identities;
 pub mod m024_recording_edit_receipts;
 pub mod m025_recording_generated_drafts;
+pub mod m026_user_dictionary_deleted_at_index;
 
 use rusqlite::Connection;
 
@@ -177,6 +178,11 @@ pub fn all_migrations() -> &'static [Migration] {
             version: 25,
             name: "recording_generated_drafts",
             up: m025_recording_generated_drafts::up,
+        },
+        Migration {
+            version: 26,
+            name: "user_dictionary_deleted_at_index",
+            up: m026_user_dictionary_deleted_at_index::up,
         },
     ]
 }

@@ -12,6 +12,7 @@
 //! method that mirror `conditions_remote`.
 
 use std::collections::VecDeque;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -22,16 +23,16 @@ use serde::Serialize;
 
 use crate::commands::sharing::PairedConnection;
 
-/// Build a dedicated `reqwest::Client` for a long-lived SSE stream (no total
-/// timeout; liveness via server keep-alive + caller reconnect loop). See
-/// [`UserDictRemote::subscribe_events`] for the rationale.
-fn sse_client() -> reqwest::Client {
+/// Shared `reqwest::Client` for long-lived SSE streams (no total timeout;
+/// liveness via server keep-alive + caller reconnect loop). Reused across
+/// reconnects instead of allocating a fresh connection pool on every drop.
+static SSE_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .tcp_keepalive(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
-}
+});
 
 /// HTTP client for the office server's `/v1/user-dictionary` CRUD API.
 ///
@@ -61,21 +62,31 @@ impl<'a> UserDictRemote<'a> {
         })
     }
 
-    async fn base_url(&self) -> AppResult<String> {
+    fn endpoint(&self) -> AppResult<RemoteEndpoint> {
         let port = self
             .conn
             .ports
             .vocab
             .ok_or_else(|| AppError::Other("paired server has no dictionary address".into()))?;
-        let ep = RemoteEndpoint {
+        Ok(RemoteEndpoint {
             lan: self.conn.lan.clone(),
             tailscale: self.conn.tailscale.clone(),
             port,
             bearer: None,
-        };
-        ep.resolve_base_url()
+        })
+    }
+
+    async fn base_url(&self) -> AppResult<String> {
+        self.endpoint()?
+            .resolve_base_url()
             .await
             .map_err(|e| AppError::Other(format!("paired server unreachable: {:?}", e.reason)))
+    }
+
+    fn invalidate_base_url(&self) {
+        if let Ok(ep) = self.endpoint() {
+            ep.invalidate_cached_url();
+        }
     }
 
     /// List all words in the user dictionary.
@@ -94,7 +105,10 @@ impl<'a> UserDictRemote<'a> {
             .bearer_auth(&self.bearer)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("dict list: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("dict list: {e}"))
+            })?;
         check_status(&resp).await?;
         resp.json::<Vec<String>>()
             .await
@@ -120,34 +134,14 @@ impl<'a> UserDictRemote<'a> {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("dict add: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("dict add: {e}"))
+            })?;
         check_status(&resp).await?;
         resp.json::<bool>()
             .await
             .map_err(|e| AppError::Other(format!("dict add parse: {e}")))
-    }
-
-    /// Remove a word from the user dictionary. Returns `true` if deleted.
-    ///
-    /// (Legacy CRUD endpoint. The sync path soft-deletes locally then pushes
-    /// via [`Self::sync`]. Retained for direct server-side mutation.)
-    #[allow(dead_code)]
-    pub async fn remove(&self, word: &str) -> AppResult<bool> {
-        let base = self.base_url().await?;
-        let encoded = urlencoding::encode(word);
-        let url = format!("{base}/v1/user-dictionary/{encoded}");
-        let resp = self
-            .client
-            .delete(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .send()
-            .await
-            .map_err(|e| AppError::Other(format!("dict remove: {e}")))?;
-        check_status(&resp).await?;
-        resp.json::<bool>()
-            .await
-            .map_err(|e| AppError::Other(format!("dict remove parse: {e}")))
     }
 
     /// Push local entries (active + tombstones) and receive the server-merged
@@ -157,6 +151,14 @@ impl<'a> UserDictRemote<'a> {
     /// and returns the full resulting active list (as `Vec<String>` of words).
     pub async fn sync(&self, local_entries: Vec<UserDictEntry>) -> AppResult<Vec<String>> {
         let base = self.base_url().await?;
+        self.sync_with_base(&base, local_entries).await
+    }
+
+    async fn sync_with_base(
+        &self,
+        base: &str,
+        local_entries: Vec<UserDictEntry>,
+    ) -> AppResult<Vec<String>> {
         let url = format!("{base}/v1/user-dictionary/sync");
         let resp = self
             .client
@@ -166,7 +168,10 @@ impl<'a> UserDictRemote<'a> {
             .json(&local_entries)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("dict sync: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("dict sync: {e}"))
+            })?;
         check_status(&resp).await?;
         resp.json::<Vec<String>>()
             .await
@@ -210,7 +215,10 @@ impl<'a> UserDictRemote<'a> {
             .json(&local_entries)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("dict sync-full: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("dict sync-full: {e}"))
+            })?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND
             || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
@@ -228,7 +236,7 @@ impl<'a> UserDictRemote<'a> {
             let now = chrono::Utc::now()
                 .format("%Y-%m-%dT%H:%M:%S%.3fZ")
                 .to_string();
-            let words = self.sync(local_entries).await?;
+            let words = self.sync_with_base(&base, local_entries).await?;
             return Ok((
                 words
                     .iter()
@@ -258,21 +266,24 @@ impl<'a> UserDictRemote<'a> {
     /// is a hard total deadline from request start (it does NOT reset on
     /// stream chunks). Capping at 300s — as before — forced a reconnect every
     /// 5 min. Liveness is maintained by the server's keep-alive comments +
-    /// the caller's reconnect loop. A dedicated client is built here because
-    /// the shared client carries a 30s total timeout that would cap the
-    /// stream.
+    /// the caller's reconnect loop. A shared no-timeout client (`SSE_HTTP_CLIENT`)
+    /// is reused across reconnects because the app's shared client carries a
+    /// 30s total timeout that would cap the stream.
     ///
     /// The `data: connected` initial event is filtered out (only `changed`
     /// events surface to the caller).
     pub async fn subscribe_events(&self) -> AppResult<impl futures_util::Stream<Item = ()>> {
         let base = self.base_url().await?;
         let url = format!("{base}/v1/user-dictionary/events");
-        let resp = sse_client()
+        let resp = SSE_HTTP_CLIENT
             .get(&url)
             .bearer_auth(&self.bearer)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("dict SSE connect: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("dict SSE connect: {e}"))
+            })?;
         if !resp.status().is_success() {
             return Err(AppError::Other(format!(
                 "dict SSE connect failed: {}",

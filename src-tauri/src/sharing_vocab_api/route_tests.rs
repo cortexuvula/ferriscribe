@@ -69,6 +69,7 @@ async fn test_app_with_db(db: Arc<Database>) -> TestApp {
         data_dir: tmp.path().to_path_buf(),
         app_handle: app.handle().clone(),
         merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+        dict_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
         fail_limiter: Arc::new(medical_security::rate_limiter::AuthAdmissionGuard::new(5)),
         jobs,
     };
@@ -425,6 +426,90 @@ async fn dictionary_add_list_remove_roundtrip() {
 
     let (_, words) = req(&app, "GET", "/v1/user-dictionary", authed(&app), None).await;
     assert_eq!(words, json!([]));
+}
+
+#[tokio::test]
+async fn dictionary_sync_full_ignores_expired_tombstones_and_suppresses_broadcast() {
+    let app = test_app().await;
+    let mut events = app.state.dict_changed_tx.subscribe();
+
+    let expired_ts = (chrono::Utc::now() - chrono::Duration::days(400))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+
+    let (status, body) = req(
+        &app,
+        "POST",
+        "/v1/user-dictionary/sync-full",
+        authed(&app),
+        Some(json!([{
+            "id": "22222222-2222-2222-2222-222222222222",
+            "word": "expiredword",
+            "updated_at": expired_ts,
+            "deleted_at": expired_ts,
+        }])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "sync-full expired: {body}");
+    assert_eq!(body, json!([]));
+    assert!(
+        matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "expired incoming tombstone must not trigger SSE broadcast"
+    );
+}
+
+#[tokio::test]
+async fn dictionary_add_remove_noop_suppresses_broadcast() {
+    let app = test_app().await;
+    let mut events = app.state.dict_changed_tx.subscribe();
+
+    // First add broadcasts.
+    let (status, added) = req(
+        &app,
+        "POST",
+        "/v1/user-dictionary",
+        authed(&app),
+        Some(json!({"word": "lisinopril"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(added, json!(true));
+    assert!(events.try_recv().is_ok());
+
+    // Duplicate add must NOT broadcast.
+    let (status, added_again) = req(
+        &app,
+        "POST",
+        "/v1/user-dictionary",
+        authed(&app),
+        Some(json!({"word": "lisinopril"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(added_again, json!(false));
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+
+    // Removing a missing word must NOT broadcast.
+    let (status, removed_missing) = req(
+        &app,
+        "DELETE",
+        "/v1/user-dictionary/neverexisted",
+        authed(&app),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removed_missing, json!(false));
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 }
 
 // ── Condition chips ─────────────────────────────────────────────────────────

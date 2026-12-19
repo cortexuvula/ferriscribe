@@ -981,6 +981,7 @@ mod tests {
             content_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             dict_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            pairing_cache: std::sync::Arc::new(crate::state::PairingCache::new()),
         }
     }
 

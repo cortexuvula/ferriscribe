@@ -20,14 +20,14 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::Path;
 use axum::extract::State as AxumState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::Stream;
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
-use super::{ApiState, authorize};
+use super::ApiState;
 
 #[derive(Deserialize)]
 pub(super) struct DictAddBody {
@@ -36,9 +36,8 @@ pub(super) struct DictAddBody {
 
 pub(super) async fn dict_list_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
 ) -> Result<Json<Vec<String>>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
+    // Bearer authentication is already enforced by `require_bearer_auth` middleware.
     let db = Arc::clone(&state.db);
     let words = tokio::task::spawn_blocking(
         move || -> Result<Vec<String>, medical_core::error::AppError> {
@@ -50,7 +49,10 @@ pub(super) async fn dict_list_handler<R: tauri::Runtime>(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|e| {
-        warn!("dict_api list failed: {e}");
+        warn!(
+            error_kind = crate::phi_safe_log::app_error_kind(&e),
+            "dict_api list failed"
+        );
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     debug!(count = words.len(), "dict_api: list");
@@ -59,10 +61,8 @@ pub(super) async fn dict_list_handler<R: tauri::Runtime>(
 
 pub(super) async fn dict_add_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Json(body): Json<DictAddBody>,
 ) -> Result<Json<bool>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let db = Arc::clone(&state.db);
     let word = body.word;
     let word_len = word.len();
@@ -76,21 +76,24 @@ pub(super) async fn dict_add_handler<R: tauri::Runtime>(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(|e| {
-            warn!("dict_api add failed: {e}");
+            warn!(
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                "dict_api add failed"
+            );
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     info!(word_len, added, "dict_api: add");
-    // Best-effort notify SSE subscribers (no receivers is not an error).
-    let _ = state.dict_changed_tx.send(());
+    // Only notify SSE subscribers when a word was actually inserted/resurrected.
+    if added {
+        let _ = state.dict_changed_tx.send(());
+    }
     Ok(Json(added))
 }
 
 pub(super) async fn dict_remove_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Path(word): Path<String>,
 ) -> Result<Json<bool>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let db = Arc::clone(&state.db);
     let word_len = word.len();
     let now_iso = now_iso();
@@ -103,12 +106,17 @@ pub(super) async fn dict_remove_handler<R: tauri::Runtime>(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(|e| {
-            warn!("dict_api remove failed: {e}");
+            warn!(
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                "dict_api remove failed"
+            );
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     info!(word_len, removed, "dict_api: remove");
-    // Best-effort notify SSE subscribers (no receivers is not an error).
-    let _ = state.dict_changed_tx.send(());
+    // Only notify SSE subscribers when an active word was actually tombstoned.
+    if removed {
+        let _ = state.dict_changed_tx.send(());
+    }
     Ok(Json(removed))
 }
 
@@ -117,57 +125,42 @@ pub(super) async fn dict_remove_handler<R: tauri::Runtime>(
 /// Body: the client's full entry list (active words + tombstones).
 /// Returns: the merged active word list after applying last-write-wins.
 ///
-/// Mirrors `/v1/condition-chips/sync`. Tombstones older than 365 days are
-/// pruned opportunistically (best-effort — a prune failure must not fail the
-/// sync). Fires `dict_changed_tx` so SSE subscribers refresh.
-///
-/// The `Vec<String>` response cannot carry tombstones back to clients, so
-/// deletions only propagate server-side here; full-fidelity propagation
-/// (both directions) lives in [`dict_sync_full_handler`]. The legacy shape
-/// is kept so old clients keep working unchanged.
+/// Mirrors `/v1/condition-chips/sync`. Incoming tombstones older than 365 days
+/// are ignored before merging (preventing stale clients from re-inserting
+/// already-pruned tombstones and triggering an SSE broadcast storm), and local
+/// tombstones older than 365 days are pruned opportunistically in the same
+/// pass. Fires `dict_changed_tx` only when the merge actually wrote a change.
 pub(super) async fn dict_sync_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Json(incoming): Json<Vec<medical_core::types::user_dict_entry::UserDictEntry>>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let db = Arc::clone(&state.db);
-
     let incoming_count = incoming.len();
 
-    // Serialize concurrent merges (two clients syncing simultaneously) —
-    // same discipline as the content-push handler. The merge's snapshot
-    // read lives inside its transaction, but the whole read-modify-write
-    // must also not interleave ACROSS requests.
-    let merge_guard = state.merge_lock.lock().await;
+    // Dedicated dictionary merge lock so clinical content-sync pushes never
+    // stall dictionary syncs.
+    let merge_guard = state.dict_merge_lock.lock().await;
 
-    // Prune old tombstones opportunistically (365 days — matches
-    // `/sync-full` and the condition-chips sync: a tombstone must outlive
-    // every stale client's next sync, or a machine that syncs rarely would
-    // never learn of the deletion and could resurrect the word). Best-effort
-    // — a prune failure must not fail the sync.
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(365);
-    let cutoff_iso = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let cutoff_iso = crate::sweeps::user_dict_tombstone_cutoff_iso();
 
     let (merged, changed) = tokio::task::spawn_blocking(
         move || -> Result<(Vec<String>, bool), medical_core::error::AppError> {
             let conn = db.conn()?;
-            let result = medical_db::user_dictionary::UserDictionaryRepo::merge_incoming_detailed(
-                &conn, &incoming,
-            )
-            .map_err(medical_core::error::AppError::from)?;
-            // Best-effort prune — don't fail the sync if pruning errors.
-            let _ = medical_db::user_dictionary::UserDictionaryRepo::prune_tombstones(
+            medical_db::user_dictionary::UserDictionaryRepo::merge_incoming_and_prune_active(
                 &conn,
+                &incoming,
                 &cutoff_iso,
-            );
-            Ok(result)
+            )
+            .map_err(medical_core::error::AppError::from)
         },
     )
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|e| {
-        warn!("dict_api sync failed: {e}");
+        warn!(
+            error_kind = crate::phi_safe_log::app_error_kind(&e),
+            "dict_api sync failed"
+        );
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
@@ -199,61 +192,45 @@ pub(super) async fn dict_sync_handler<R: tauri::Runtime>(
 /// Returns: the merged FULL entry list (active words + tombstones) after
 /// applying last-write-wins. Tombstones travel intentionally so a deletion
 /// on the server reaches every client; each client merges the response
-/// locally via `merge_incoming`, which applies the tombstones and returns
-/// the active list for its UI.
+/// locally via `merge_incoming_and_prune_active`, which applies the tombstones
+/// and returns the active list for its UI.
 ///
-/// Mirrors `/v1/condition-chips/sync`. Clients running against an older
-/// server get a 404/405 here and fall back to the legacy `/sync` (see
-/// `UserDictRemote::sync_full`). Tombstones older than 365 days are pruned
-/// opportunistically (best-effort — a prune failure must not fail the
-/// sync). Fires `dict_changed_tx` so SSE subscribers refresh.
+/// Incoming tombstones older than 365 days are ignored before merging so an
+/// unpruned client can never re-insert an expired tombstone and trigger an
+/// infinite SSE reload storm. Uses `merge_incoming_and_prune_full` so no-op
+/// syncs avoid acquiring `BEGIN IMMEDIATE` and never execute redundant
+/// `list_active` / second `list_all` queries.
 pub(super) async fn dict_sync_full_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Json(incoming): Json<Vec<medical_core::types::user_dict_entry::UserDictEntry>>,
 ) -> Result<Json<Vec<medical_core::types::user_dict_entry::UserDictEntry>>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let db = Arc::clone(&state.db);
-
     let incoming_count = incoming.len();
 
-    // Serialize concurrent merges (same discipline as the content-push
-    // handler and the basic dictionary sync).
-    let merge_guard = state.merge_lock.lock().await;
+    // Dedicated dictionary merge lock so clinical content-sync pushes never
+    // stall dictionary syncs.
+    let merge_guard = state.dict_merge_lock.lock().await;
 
-    // Prune old tombstones opportunistically. Retention is 365 days: a
-    // tombstone must outlive every stale client's next sync, or a machine
-    // that syncs rarely (or was offline for weeks) would never learn of the
-    // deletion and could resurrect the word practice-wide. The dictionary
-    // table is tiny, so a year of tombstones costs nothing. Best-effort —
-    // a prune failure must not fail the sync.
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(365);
-    let cutoff_iso = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let cutoff_iso = crate::sweeps::user_dict_tombstone_cutoff_iso();
 
     let (merged, changed) = tokio::task::spawn_blocking(
         move || -> Result<(Vec<medical_core::types::user_dict_entry::UserDictEntry>, bool), medical_core::error::AppError> {
             let conn = db.conn()?;
-            // Merge the client's list in (LWW; ties break toward the
-            // tombstone). The merge's ACTIVE-list return value is discarded
-            // — the FULL list is served so tombstones travel.
-            let (_, changed) = medical_db::user_dictionary::UserDictionaryRepo::merge_incoming_detailed(&conn, &incoming)
-                .map_err(medical_core::error::AppError::from)?;
-            // Best-effort prune — don't fail the sync if pruning errors.
-            let _ = medical_db::user_dictionary::UserDictionaryRepo::prune_tombstones(
+            medical_db::user_dictionary::UserDictionaryRepo::merge_incoming_and_prune_full(
                 &conn,
+                &incoming,
                 &cutoff_iso,
-            );
-            Ok((
-                medical_db::user_dictionary::UserDictionaryRepo::list_all(&conn)
-                    .map_err(medical_core::error::AppError::from)?,
-                changed,
-            ))
+            )
+            .map_err(medical_core::error::AppError::from)
         },
     )
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|e| {
-        warn!("dict_api sync-full failed: {e}");
+        warn!(
+            error_kind = crate::phi_safe_log::app_error_kind(&e),
+            "dict_api sync-full failed"
+        );
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
@@ -271,9 +248,32 @@ pub(super) async fn dict_sync_full_handler<R: tauri::Runtime>(
     info!(
         incoming_count,
         result_count = merged.len(),
+        changed,
         "dict_api: sync-full"
     );
     Ok(Json(merged))
+}
+
+/// Build the SSE stream for `/v1/user-dictionary/events`.
+///
+/// Emits a `connected` sentinel immediately, then a `changed` event for each
+/// broadcast. If the subscriber lags behind the broadcast ring buffer, emits
+/// a single coalesced `changed` event instead of silently dropping updates.
+fn dict_events_stream(
+    mut rx: broadcast::Receiver<()>,
+) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+    async_stream::stream! {
+        yield Ok(Event::default().data("connected"));
+        loop {
+            match rx.recv().await {
+                Ok(()) => yield Ok(Event::default().data("changed")),
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    yield Ok(Event::default().data("changed"));
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
 }
 
 /// GET /v1/user-dictionary/events — Server-Sent Events stream.
@@ -285,20 +285,9 @@ pub(super) async fn dict_sync_full_handler<R: tauri::Runtime>(
 /// or the server shuts down.
 pub(super) async fn dict_events_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
-    let mut rx = state.dict_changed_tx.subscribe();
-    let stream = async_stream::stream! {
-        yield Ok(Event::default().data("connected"));
-        loop {
-            match rx.recv().await {
-                Ok(()) => yield Ok(Event::default().data("changed")),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
+    let rx = state.dict_changed_tx.subscribe();
+    let stream = dict_events_stream(rx);
     // Keep-alive comments (`:\n\n` every 15s by default) prevent NAT / relay
     // idle timeouts from silently dropping the long-lived SSE stream.
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
@@ -310,4 +299,36 @@ fn now_iso() -> String {
     chrono::Utc::now()
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    #[tokio::test]
+    async fn dict_events_stream_emits_coalesced_changed_on_lagged_receiver() {
+        // Capacity 2: sending 5 notifications overflows the receiver before
+        // it polls, triggering `RecvError::Lagged`.
+        let (tx, rx) = broadcast::channel::<()>(2);
+        let stream = dict_events_stream(rx);
+        tokio::pin!(stream);
+
+        // First event is the initial "connected" handshake.
+        assert!(stream.next().await.is_some());
+
+        for _ in 0..5 {
+            let _ = tx.send(());
+        }
+        drop(tx);
+
+        let mut changed_count = 0usize;
+        while let Some(Ok(_ev)) = stream.next().await {
+            changed_count += 1;
+        }
+        // Lagged emits 1 coalesced changed + the 2 buffered messages still in
+        // the ring buffer = 3 events total (at least 1 coalesced event instead
+        // of silently dropping the lagged gap).
+        assert_eq!(changed_count, 3);
+    }
 }

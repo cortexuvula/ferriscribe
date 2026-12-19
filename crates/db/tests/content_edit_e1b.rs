@@ -126,7 +126,7 @@ fn e15_2_migration_23_to_24_encrypted_active_and_trash() {
     let version: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, all_migrations().last().unwrap().version as i64);
     // The table exists and both recordings kept their identity rows
     // (Active AND Trash) through the migration.
     let recordings: i64 = conn

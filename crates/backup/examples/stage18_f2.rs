@@ -159,7 +159,13 @@ fn samples(conn: &Connection, profile: &str, start: u128, count: usize) -> Vec<V
     }).collect()
 }
 fn verify(conn: &Connection, profile: &str) {
-    assert_eq!(MigrationEngine::current_version(conn).unwrap(), 25);
+    assert_eq!(
+        MigrationEngine::current_version(conn).unwrap(),
+        medical_db::migrations::all_migrations()
+            .last()
+            .unwrap()
+            .version
+    );
     assert_eq!(
         conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
             .unwrap(),

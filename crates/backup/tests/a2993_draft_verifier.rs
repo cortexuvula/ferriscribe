@@ -123,7 +123,7 @@ fn a2993_5_schema25_draft_negatives_and_schema24_without_drafts() {
         ),
         (
             "schema24-no-drafts",
-            "DROP TABLE recording_generated_drafts; DELETE FROM schema_version WHERE version=25",
+            "DROP TABLE recording_generated_drafts; DELETE FROM schema_version WHERE version>=25",
             "",
         ),
     ];
@@ -144,7 +144,10 @@ fn a2993_5_schema25_draft_negatives_and_schema24_without_drafts() {
                 if label == "schema24-no-drafts" {
                     24
                 } else {
-                    25
+                    medical_db::migrations::all_migrations()
+                        .last()
+                        .unwrap()
+                        .version as i64
                 },
                 "{label}"
             );

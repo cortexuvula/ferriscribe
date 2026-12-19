@@ -36,9 +36,10 @@
 //!
 //! Vocabulary and context templates carry no patient content. Dictionary
 //! words MAY include patient-context-specific terms a clinician added,
-//! so the dictionary handlers log only word lengths and boolean outcomes
-//! — never the word value. Request paths and status codes remain safe to
-//! log for all three route groups.
+//! so the dictionary handlers log only word lengths, counts, error kinds,
+//! and boolean outcomes — never the word value. Note that the legacy
+//! `DELETE /v1/user-dictionary/{word}` route carries the word in its path
+//! segment, so raw request paths must NOT be logged on dictionary routes.
 
 use std::sync::Arc;
 
@@ -90,11 +91,14 @@ pub(super) struct ApiState<R: tauri::Runtime> {
     /// `recording-updated` Tauri event per changed ID so the server's own
     /// Recordings view reloads — mirroring what the client does on pull.
     pub(super) app_handle: tauri::AppHandle<R>,
-    /// Serializes content-sync merges to prevent concurrent read-modify-write
-    /// races when multiple clients push simultaneously. Held across the
-    /// `spawn_blocking` merge call in the push handler. Wrapped in an `Arc`
-    /// so the `Clone` derive can clone the same underlying lock.
+    /// Serializes content-sync / condition-chip / context-template merges to
+    /// prevent concurrent read-modify-write races when multiple clients push
+    /// simultaneously. Held across the `spawn_blocking` merge call in the push
+    /// handler. Wrapped in an `Arc` so `Clone` shares the same lock.
     pub(super) merge_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Dedicated lock serializing `/v1/user-dictionary/sync*` merges so heavy
+    /// clinical `content_sync` pushes never stall spellcheck dictionary syncs.
+    pub(super) dict_merge_lock: Arc<tokio::sync::Mutex<()>>,
     /// Bounds failed-token attempts BEFORE uncached SQLite bearer validation
     /// (#30): unknown/missing bearer tokens are admitted through a pre-validation
     /// guard; active tokens bypass the guard via `TokenStore::has_active_token_hash`.
@@ -119,6 +123,7 @@ impl<R: tauri::Runtime> Clone for ApiState<R> {
             data_dir: self.data_dir.clone(),
             app_handle: self.app_handle.clone(),
             merge_lock: Arc::clone(&self.merge_lock),
+            dict_merge_lock: Arc::clone(&self.dict_merge_lock),
             fail_limiter: Arc::clone(&self.fail_limiter),
             jobs: Arc::clone(&self.jobs),
         }
@@ -174,6 +179,7 @@ pub async fn spawn(
         data_dir,
         app_handle: app_handle.clone(),
         merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+        dict_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
         fail_limiter: Arc::new(medical_security::rate_limiter::AuthAdmissionGuard::new(5)),
         jobs: Arc::clone(&jobs),
     };
@@ -247,6 +253,7 @@ pub(crate) fn stage19_router(app_handle: AppHandle) -> Result<(Router, String), 
         data_dir: app_state.data_dir.clone(),
         app_handle: app_handle.clone(),
         merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+        dict_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
         fail_limiter: Arc::new(medical_security::rate_limiter::AuthAdmissionGuard::new(5)),
         jobs: Arc::new(mobile::JobRegistry::new()),
     };
@@ -265,12 +272,20 @@ const AUDIO_BODY_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Axum middleware that enforces bearer authentication + pre-validation
 /// admission control BEFORE request body extraction or JSON deserialization (#41).
+///
+/// Offloads `authorize()` onto `tokio::task::spawn_blocking` so SQLCipher
+/// token validation and debounced `last_seen_at` writes never stall Tokio
+/// async worker threads.
 async fn require_bearer_auth<R: tauri::Runtime>(
     axum::extract::State(state): axum::extract::State<ApiState<R>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, StatusCode> {
-    authorize(&state, req.headers())?;
+    let headers = req.headers().clone();
+    let auth_state = state.clone();
+    tokio::task::spawn_blocking(move || authorize(&auth_state, &headers))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     Ok(next.run(req).await)
 }
 

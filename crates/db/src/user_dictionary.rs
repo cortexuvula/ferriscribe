@@ -109,6 +109,152 @@ impl UserDictionaryRepo {
         Self::merge_incoming_detailed(conn, remote).map(|(words, _)| words)
     }
 
+    /// List all entries including tombstones, without sorting (internal helper
+    /// for merge paths that index rows into a `HashMap` immediately, avoiding
+    /// SQLite's `USE TEMP B-TREE FOR ORDER BY` cost).
+    fn list_all_unordered(conn: &Connection) -> DbResult<Vec<UserDictEntry>> {
+        let mut stmt = conn.prepare(
+            "SELECT sync_id, word, updated_at, deleted_at
+             FROM user_dictionary",
+        )?;
+        let entries = stmt
+            .query_map([], Self::row_to_entry)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(entries)
+    }
+
+    /// Sort entries case-insensitively on `word` (matching SQLite `ORDER BY LOWER(word)`).
+    fn sort_entries_ci(entries: &mut [UserDictEntry]) {
+        entries.sort_by(|a, b| {
+            a.word
+                .to_ascii_lowercase()
+                .cmp(&b.word.to_ascii_lowercase())
+                .then_with(|| a.word.cmp(&b.word))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    /// Extract active words from a map of all entries, sorted case-insensitively.
+    fn active_words_from_map(
+        local_map: &std::collections::HashMap<String, UserDictEntry>,
+    ) -> Vec<String> {
+        let mut words: Vec<String> = local_map
+            .values()
+            .filter(|e| e.deleted_at.is_none())
+            .map(|e| e.word.clone())
+            .collect();
+        words.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        words
+    }
+
+    /// Determine whether `remote_entry` wins over `existing` under LWW rules
+    /// (ties break toward tombstone, replaying an identical tombstone is a no-op).
+    fn remote_wins(existing: Option<&UserDictEntry>, remote_entry: &UserDictEntry) -> bool {
+        match existing {
+            None => true,
+            Some(local) => match remote_entry.updated_at.cmp(&local.updated_at) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => {
+                    remote_entry.deleted_at.is_some()
+                        && (local.deleted_at != remote_entry.deleted_at
+                            || local.word != remote_entry.word)
+                }
+            },
+        }
+    }
+
+    /// Core merge + optional tombstone pruning.
+    ///
+    /// Performs an unlocked unordered read first: if no incoming entry wins
+    /// and no local tombstone is expired, returns immediately without
+    /// acquiring a SQLite `BEGIN IMMEDIATE` write lock. Only opens
+    /// `BEGIN IMMEDIATE` when writes or pruning are actually needed, and
+    /// prepares the `UPSERT` statement once for the batch.
+    fn merge_core(
+        conn: &Connection,
+        remote: &[UserDictEntry],
+        prune_cutoff_iso: Option<&str>,
+    ) -> DbResult<(std::collections::HashMap<String, UserDictEntry>, bool)> {
+        let is_expired = |e: &UserDictEntry| -> bool {
+            prune_cutoff_iso
+                .is_some_and(|cutoff| e.deleted_at.as_deref().is_some_and(|d| d < cutoff))
+        };
+
+        // Fast-path unlocked snapshot check: avoid taking a SQLite write lock
+        // (`BEGIN IMMEDIATE`) on no-op syncs (e.g. every `user_dict_list` when
+        // nothing changed).
+        let snapshot = Self::list_all_unordered(conn)?;
+        let snapshot_map: std::collections::HashMap<String, UserDictEntry> =
+            snapshot.into_iter().map(|e| (e.id.clone(), e)).collect();
+
+        let has_local_expired = snapshot_map.values().any(is_expired);
+        let needs_write = remote
+            .iter()
+            .filter(|e| !is_expired(e))
+            .any(|r| Self::remote_wins(snapshot_map.get(&r.id), r));
+
+        if !needs_write && !has_local_expired {
+            return Ok((snapshot_map, false));
+        }
+
+        // Write path: acquire IMMEDIATE write lock BEFORE reading fresh state
+        // so concurrent WAL writers wait on busy_timeout instead of failing
+        // with SQLITE_BUSY_SNAPSHOT.
+        let tx = crate::unchecked_transaction_immediate(conn)?;
+        let local_all = Self::list_all_unordered(&tx)?;
+        let mut local_map: std::collections::HashMap<String, UserDictEntry> =
+            local_all.into_iter().map(|e| (e.id.clone(), e)).collect();
+
+        let mut changed = false;
+        {
+            let mut upsert_stmt = tx.prepare(
+                "INSERT INTO user_dictionary (sync_id, word, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(sync_id) DO UPDATE SET
+                     word = excluded.word,
+                     updated_at = excluded.updated_at,
+                     deleted_at = excluded.deleted_at",
+            )?;
+            for remote_entry in remote {
+                // Never re-insert an already-expired tombstone: otherwise a
+                // client that hasn't pruned yet would re-insert a >365d
+                // tombstone, set `changed = true`, get it immediately pruned
+                // again, and broadcast an infinite SSE reload storm.
+                if is_expired(remote_entry) {
+                    continue;
+                }
+                if Self::remote_wins(local_map.get(&remote_entry.id), remote_entry) {
+                    upsert_stmt.execute(params![
+                        remote_entry.id,
+                        remote_entry.word,
+                        remote_entry.updated_at,
+                        remote_entry.deleted_at,
+                    ])?;
+                    local_map.insert(remote_entry.id.clone(), remote_entry.clone());
+                    changed = true;
+                }
+            }
+        }
+
+        if let Some(cutoff) = prune_cutoff_iso
+            && local_map.values().any(is_expired)
+        {
+            // Best-effort prune inside the same transaction — uses
+            // idx_user_dictionary_deleted_at partial index.
+            if Self::prune_tombstones(&tx, cutoff).is_ok() {
+                local_map.retain(|_, e| !is_expired(e));
+            }
+        }
+
+        tx.commit()?;
+        Ok((local_map, changed))
+    }
+
     /// [`Self::merge_incoming`] with a change report: the second element is
     /// `true` when the merge actually wrote something (a new entry, a newer
     /// remote entry, or a tie-break tombstone). The server sync handlers
@@ -120,58 +266,35 @@ impl UserDictionaryRepo {
         conn: &Connection,
         remote: &[UserDictEntry],
     ) -> DbResult<(Vec<String>, bool)> {
-        // Load all local entries once and index by sync_id for O(1) lookup.
-        // IMMEDIATE: acquires the write lock BEFORE reading so concurrent WAL
-        // writers wait on busy_timeout instead of failing immediately with
-        // SQLITE_BUSY_SNAPSHOT when upgrading a DEFERRED read snapshot.
-        let tx = crate::unchecked_transaction_immediate(conn)?;
-        let local_all = Self::list_all(&tx)?;
-        // Maintain an owned mutable map updated on every accepted write so
-        // duplicate IDs inside a single incoming batch compare against the
-        // latest merged state (preventing an older active duplicate from
-        // resurrecting a newer tombstone in the same batch).
-        let mut local_map: std::collections::HashMap<String, UserDictEntry> =
-            local_all.into_iter().map(|e| (e.id.clone(), e)).collect();
+        let (local_map, changed) = Self::merge_core(conn, remote, None)?;
+        Ok((Self::active_words_from_map(&local_map), changed))
+    }
 
-        let mut changed = false;
-        for remote_entry in remote {
-            match local_map.get(&remote_entry.id) {
-                None => {
-                    // New entry — insert as-is (addition or tombstone).
-                    Self::upsert(&tx, remote_entry)?;
-                    local_map.insert(remote_entry.id.clone(), remote_entry.clone());
-                    changed = true;
-                }
-                Some(local) => match remote_entry.updated_at.cmp(&local.updated_at) {
-                    std::cmp::Ordering::Greater => {
-                        // Remote is newer — remote wins.
-                        Self::upsert(&tx, remote_entry)?;
-                        local_map.insert(remote_entry.id.clone(), remote_entry.clone());
-                        changed = true;
-                    }
-                    std::cmp::Ordering::Less => {
-                        // Local is newer — local wins, do nothing.
-                    }
-                    std::cmp::Ordering::Equal => {
-                        // Tie — tombstone wins to avoid ghost reappearance,
-                        // but replaying an IDENTICAL already-tombstoned entry
-                        // must be a no-op (`changed = false`) so sync-full
-                        // does not loop on SSE broadcasts.
-                        let tombstone_changes_state = remote_entry.deleted_at.is_some()
-                            && (local.deleted_at != remote_entry.deleted_at
-                                || local.word != remote_entry.word);
-                        if tombstone_changes_state {
-                            Self::upsert(&tx, remote_entry)?;
-                            local_map.insert(remote_entry.id.clone(), remote_entry.clone());
-                            changed = true;
-                        }
-                    }
-                },
-            }
-        }
-        tx.commit()?;
+    /// Merge incoming entries, ignore incoming tombstones older than
+    /// `cutoff_iso`, prune local tombstones older than `cutoff_iso`, and
+    /// return `(active_words, changed)` in a single pass.
+    pub fn merge_incoming_and_prune_active(
+        conn: &Connection,
+        remote: &[UserDictEntry],
+        cutoff_iso: &str,
+    ) -> DbResult<(Vec<String>, bool)> {
+        let (local_map, changed) = Self::merge_core(conn, remote, Some(cutoff_iso))?;
+        Ok((Self::active_words_from_map(&local_map), changed))
+    }
 
-        Ok((Self::list_active(conn)?, changed))
+    /// Merge incoming entries, ignore incoming tombstones older than
+    /// `cutoff_iso`, prune local tombstones older than `cutoff_iso`, and
+    /// return `(all_entries_sorted, changed)` directly without a redundant
+    /// `list_active` + second `list_all` query.
+    pub fn merge_incoming_and_prune_full(
+        conn: &Connection,
+        remote: &[UserDictEntry],
+        cutoff_iso: &str,
+    ) -> DbResult<(Vec<UserDictEntry>, bool)> {
+        let (local_map, changed) = Self::merge_core(conn, remote, Some(cutoff_iso))?;
+        let mut all: Vec<UserDictEntry> = local_map.into_values().collect();
+        Self::sort_entries_ci(&mut all);
+        Ok((all, changed))
     }
 
     /// Permanently delete tombstones whose `deleted_at` is older than
@@ -194,55 +317,41 @@ impl UserDictionaryRepo {
     /// was inserted or a tombstone was resurrected, `false` if the word was
     /// already active or input was empty.
     ///
-    /// (Legacy signature kept for the existing server/client command surface;
-    /// now writes through the sync columns so local writes participate in
-    /// sync immediately.)
+    /// Re-adding an already-active word is a true no-op: neither `word` nor
+    /// `updated_at` is mutated, so duplicate adds do not trigger spurious
+    /// sync writes or SSE broadcasts.
     pub fn add(conn: &Connection, word: &str, now_iso: &str) -> DbResult<bool> {
         let trimmed = word.trim();
         if trimmed.is_empty() {
             return Ok(false);
         }
-        let entry = UserDictEntry {
-            id: deterministic_id(trimmed),
-            word: trimmed.to_string(),
-            updated_at: now_iso.to_string(),
-            deleted_at: None,
-        };
-        let rows_before = conn.query_row(
-            "SELECT COUNT(*) FROM user_dictionary WHERE sync_id = ?1 AND deleted_at IS NULL",
-            params![entry.id],
-            |row| row.get::<_, i64>(0),
+        let id = deterministic_id(trimmed);
+        let changed = conn.execute(
+            "INSERT INTO user_dictionary (sync_id, word, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, NULL)
+             ON CONFLICT(sync_id) DO UPDATE SET
+                 word = excluded.word,
+                 updated_at = excluded.updated_at,
+                 deleted_at = NULL
+             WHERE user_dictionary.deleted_at IS NOT NULL",
+            params![id, trimmed, now_iso],
         )?;
-        Self::upsert(conn, &entry)?;
-        let rows_after = conn.query_row(
-            "SELECT COUNT(*) FROM user_dictionary WHERE sync_id = ?1 AND deleted_at IS NULL",
-            params![entry.id],
-            |row| row.get::<_, i64>(0),
-        )?;
-        // Newly inserted or resurrected → counts went 0 → 1.
-        Ok(rows_after > rows_before)
+        Ok(changed > 0)
     }
 
     /// Remove (soft-delete) a word (case-insensitive match). Writes a
     /// tombstone so the deletion can propagate during sync. Returns `true` if
     /// an active row was tombstoned, `false` if no active matching word
     /// existed.
-    ///
-    /// (Legacy signature kept for the existing server/client command surface;
-    /// now writes a tombstone through the sync columns.)
     pub fn remove(conn: &Connection, word: &str, now_iso: &str) -> DbResult<bool> {
         let sync_id = deterministic_id(word);
-        let active_before = conn.query_row(
-            "SELECT COUNT(*) FROM user_dictionary
-             WHERE sync_id = ?1 AND deleted_at IS NULL",
-            params![sync_id],
-            |row| row.get::<_, i64>(0),
+        let changed = conn.execute(
+            "UPDATE user_dictionary
+             SET deleted_at = ?1, updated_at = ?1
+             WHERE sync_id = ?2 AND deleted_at IS NULL",
+            params![now_iso, sync_id],
         )?;
-        if active_before == 0 {
-            return Ok(false);
-        }
-        Self::soft_delete(conn, &sync_id, now_iso)?;
-        Ok(true)
+        Ok(changed > 0)
     }
 
     /// Check whether a word is present and active (case-insensitive).
@@ -574,5 +683,117 @@ mod tests {
             .expect("IMMEDIATE tx must wait and succeed instead of SQLITE_BUSY_SNAPSHOT");
         assert!(changed);
         assert_eq!(words, vec!["Lisinopril", "Metoprolol"]);
+    }
+
+    #[test]
+    fn duplicate_add_preserves_updated_at_and_original_word() {
+        let conn = fresh();
+        assert!(UserDictionaryRepo::add(&conn, "Lisinopril", &now(10)).unwrap());
+        // Re-adding an already-active word with different case and a later timestamp
+        // must return false AND leave `updated_at` and `word` untouched.
+        assert!(!UserDictionaryRepo::add(&conn, "lisinopril", &now(500)).unwrap());
+
+        let all = UserDictionaryRepo::list_all(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].word, "Lisinopril");
+        assert_eq!(
+            all[0].updated_at,
+            now(10),
+            "duplicate add must not mutate updated_at"
+        );
+        assert!(all[0].deleted_at.is_none());
+    }
+
+    #[test]
+    fn remove_already_tombstoned_preserves_tombstone_timestamp() {
+        let conn = fresh();
+        UserDictionaryRepo::add(&conn, "metformin", &now(0)).unwrap();
+        assert!(UserDictionaryRepo::remove(&conn, "metformin", &now(10)).unwrap());
+        assert!(!UserDictionaryRepo::remove(&conn, "metformin", &now(200)).unwrap());
+
+        let all = UserDictionaryRepo::list_all(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].deleted_at.as_deref(), Some(now(10).as_str()));
+        assert_eq!(all[0].updated_at, now(10));
+    }
+
+    #[test]
+    fn merge_and_prune_ignores_expired_incoming_tombstones_preventing_sse_storm() {
+        let conn = fresh();
+        let active = entry("Atenolol", 1000, false);
+        UserDictionaryRepo::upsert(&conn, &active).unwrap();
+
+        // Client sends a >365d expired tombstone that the server already pruned.
+        let expired_tombstone = entry("OldDeletedWord", 0, true);
+        let cutoff = now(500);
+
+        let (all, changed) = UserDictionaryRepo::merge_incoming_and_prune_full(
+            &conn,
+            &[active.clone(), expired_tombstone.clone()],
+            &cutoff,
+        )
+        .expect("merge_and_prune_full");
+
+        assert!(
+            !changed,
+            "an expired incoming tombstone must NOT re-insert or set changed=true"
+        );
+        assert_eq!(all, vec![active]);
+
+        // Same contract for the legacy /sync active-list helper.
+        let (active_words, changed_active) = UserDictionaryRepo::merge_incoming_and_prune_active(
+            &conn,
+            &[expired_tombstone],
+            &cutoff,
+        )
+        .expect("merge_and_prune_active");
+        assert!(!changed_active);
+        assert_eq!(active_words, vec!["Atenolol"]);
+    }
+
+    #[test]
+    fn merge_and_prune_removes_expired_local_tombstones_and_keeps_recent() {
+        let conn = fresh();
+        UserDictionaryRepo::upsert(&conn, &entry("ExpiredLocal", 0, true)).unwrap();
+        UserDictionaryRepo::upsert(&conn, &entry("RecentTomb", 800, true)).unwrap();
+        UserDictionaryRepo::upsert(&conn, &entry("ActiveWord", 200, false)).unwrap();
+
+        let (all, changed) =
+            UserDictionaryRepo::merge_incoming_and_prune_full(&conn, &[], &now(500))
+                .expect("merge_and_prune_full");
+
+        assert!(
+            !changed,
+            "local-only prune does not count as incoming sync change"
+        );
+        let words: Vec<&str> = all.iter().map(|e| e.word.as_str()).collect();
+        assert_eq!(words, vec!["ActiveWord", "RecentTomb"]);
+    }
+
+    #[test]
+    fn noop_merge_does_not_acquire_write_lock_under_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("dict_noop_wal.db");
+        let conn1 = Connection::open(&db_path).unwrap();
+        conn1
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 100;")
+            .unwrap();
+        MigrationEngine::migrate(&conn1).expect("migrate");
+        let existing = entry("Lisinopril", 100, false);
+        UserDictionaryRepo::upsert(&conn1, &existing).unwrap();
+
+        let conn2 = Connection::open(&db_path).unwrap();
+        conn2
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 100;")
+            .unwrap();
+
+        // Hold an active IMMEDIATE write transaction on conn1; a no-op merge on
+        // conn2 must return immediately from the unlocked snapshot without
+        // blocking on or failing against conn1's write lock.
+        let _tx1 = crate::unchecked_transaction_immediate(&conn1).unwrap();
+        let (words, changed) =
+            UserDictionaryRepo::merge_incoming_detailed(&conn2, &[existing]).expect("noop merge");
+        assert!(!changed);
+        assert_eq!(words, vec!["Lisinopril"]);
     }
 }

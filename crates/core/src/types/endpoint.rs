@@ -1,6 +1,21 @@
 //! `RemoteEndpoint` — LAN/Tailscale connection resolver with optional bearer auth.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
 use crate::error::OfflineReason;
+
+/// How long a successful [`RemoteEndpoint::resolve_base_url`] result is cached
+/// before re-probing LAN → Tailscale. Avoids paying a 500 ms LAN connect
+/// timeout on every HTTP request when roaming over Tailscale.
+const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(45);
+const RESOLVE_CACHE_CAP: usize = 64;
+
+type EndpointCacheKey = (Option<String>, Option<String>, u16);
+
+static RESOLVE_CACHE: LazyLock<Mutex<HashMap<EndpointCacheKey, (String, Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Validate that `host` is a syntactically valid bare host (IPv4 literal,
 /// bare or bracketed IPv6 literal, or DNS hostname) with no embedded scheme
@@ -112,8 +127,30 @@ impl std::fmt::Debug for RemoteEndpoint {
 }
 
 impl RemoteEndpoint {
+    fn cache_key(&self) -> EndpointCacheKey {
+        (self.lan.clone(), self.tailscale.clone(), self.port)
+    }
+
+    /// Evict any cached base URL for this `(lan, tailscale, port)` tuple so the
+    /// next [`Self::resolve_base_url`] call performs a fresh probe. Call this
+    /// on HTTP connect/transport failures so network transitions (e.g. leaving
+    /// LAN for Tailscale) recover immediately instead of waiting for TTL expiry.
+    pub fn invalidate_cached_url(&self) {
+        if let Ok(mut cache) = RESOLVE_CACHE.lock() {
+            cache.remove(&self.cache_key());
+        }
+    }
+
+    /// Evict every cached [`Self::resolve_base_url`] entry (e.g. on pair/unpair).
+    pub fn clear_resolve_cache() {
+        if let Ok(mut cache) = RESOLVE_CACHE.lock() {
+            cache.clear();
+        }
+    }
+
     /// Probe the LAN address with a 500 ms connect timeout, then fall
-    /// back to the Tailscale address (2 s timeout).
+    /// back to the Tailscale address (2 s timeout), caching successful
+    /// resolutions for [`RESOLVE_CACHE_TTL`] (45 s) per `(lan, tailscale, port)`.
     ///
     /// Returns `Ok` with the URL prefix (e.g. `"http://192.168.1.42:11435"`)
     /// for the first reachable address, or `Err` with the probe outcome
@@ -132,6 +169,36 @@ impl RemoteEndpoint {
     /// distinct `OfflineReason`s that the offline dialog renders as
     /// distinct messages.
     pub async fn resolve_base_url(&self) -> Result<String, ProbeFailure> {
+        let key = self.cache_key();
+        if let Ok(cache) = RESOLVE_CACHE.lock()
+            && let Some((url, resolved_at)) = cache.get(&key)
+            && resolved_at.elapsed() < RESOLVE_CACHE_TTL
+        {
+            return Ok(url.clone());
+        }
+
+        let result = self.probe_base_url().await;
+        if let Ok(mut cache) = RESOLVE_CACHE.lock() {
+            match &result {
+                Ok(url) => {
+                    if cache.len() >= RESOLVE_CACHE_CAP && !cache.contains_key(&key) {
+                        cache.retain(|_, (_, ts)| ts.elapsed() < RESOLVE_CACHE_TTL);
+                        if cache.len() >= RESOLVE_CACHE_CAP {
+                            cache.clear();
+                        }
+                    }
+                    cache.insert(key, (url.clone(), Instant::now()));
+                }
+                Err(_) => {
+                    cache.remove(&key);
+                }
+            }
+        }
+        result
+    }
+
+    /// Uncached LAN (500 ms) → Tailscale (2 s) TCP probe.
+    async fn probe_base_url(&self) -> Result<String, ProbeFailure> {
         let mut lan_failure: Option<ProbeFailure> = None;
         if let Some(lan) = self.lan.as_deref() {
             match Self::probe_host(lan, self.port, std::time::Duration::from_millis(500)).await {
@@ -536,5 +603,38 @@ mod tests {
                 "expected invalid host to be rejected: {bad:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_base_url_caches_hit_and_invalidate_forces_reprobe() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ep = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port,
+            bearer: None,
+        };
+        ep.invalidate_cached_url();
+
+        // First call probes live and caches.
+        let first = ep.resolve_base_url().await.expect("first resolve");
+        assert_eq!(first, format!("http://127.0.0.1:{port}"));
+
+        // Close the listener: a second call inside TTL returns the cached URL
+        // without performing a TCP connect probe.
+        drop(listener);
+        let cached = ep.resolve_base_url().await.expect("cached hit");
+        assert_eq!(cached, first);
+
+        // Invalidation forces a fresh probe, which now observes the closed port.
+        ep.invalidate_cached_url();
+        let err = ep
+            .resolve_base_url()
+            .await
+            .expect_err("invalidated endpoint must re-probe");
+        assert_eq!(err.reason, OfflineReason::ConnectionRefused);
     }
 }

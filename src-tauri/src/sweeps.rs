@@ -45,6 +45,60 @@ fn artifact_mutation_guard(data_dir: &Path) -> Option<ArtifactLease> {
     }
 }
 
+/// Retention window for `user_dictionary` soft-delete tombstones (365 days).
+/// Shared across client boot/daily sweeps, post-merge client pruning, and
+/// server `/sync` / `/sync-full` handlers so every machine converges on the
+/// same expiration horizon.
+pub const USER_DICT_TOMBSTONE_RETENTION_DAYS: i64 = 365;
+
+/// ISO 8601 UTC cutoff timestamp for pruning expired `user_dictionary`
+/// tombstones (`now - 365 days`).
+pub fn user_dict_tombstone_cutoff_iso() -> String {
+    (chrono::Utc::now() - chrono::Duration::days(USER_DICT_TOMBSTONE_RETENTION_DAYS))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+/// Sweep: permanently delete `user_dictionary` tombstones older than
+/// [`USER_DICT_TOMBSTONE_RETENTION_DAYS`] (365 days).
+///
+/// Runs at boot and during the daily retention sweep on EVERY machine
+/// (standalone and paired clients alike) so local tombstones do not grow
+/// unboundedly and old clients do not re-upload >365d tombstones to the
+/// office server. Best-effort and PHI-safe (logs counts and error kinds only).
+pub fn user_dict_tombstone_sweep(db: &Database) -> usize {
+    let conn = match db.conn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
+                "user_dict tombstone sweep: cannot open DB"
+            );
+            return 0;
+        }
+    };
+    let cutoff = user_dict_tombstone_cutoff_iso();
+    match medical_db::user_dictionary::UserDictionaryRepo::prune_tombstones(&conn, &cutoff) {
+        Ok(0) => 0,
+        Ok(removed) => {
+            info!(
+                count = removed,
+                "Pruned expired user_dictionary tombstone(s)"
+            );
+            removed
+        }
+        Err(e) => {
+            tracing::warn!(
+                error_kind = db_error_kind(&e),
+                sqlite_extended_code = db_error_sqlite_code(&e),
+                "user_dict tombstone sweep failed"
+            );
+            0
+        }
+    }
+}
+
 /// Flip any recordings still marked Processing from the previous session
 /// (crash, hard-quit, SIGKILL mid-pipeline) to Failed so the UI doesn't
 /// show them spinning forever.
@@ -763,6 +817,11 @@ pub fn retention_sweep_tick_with_hooks<R: tauri::Runtime>(
             );
         }
     }
+
+    // ── Phase 3: user_dictionary tombstone pruning (every machine) ─────
+    // Prune expired (>365d) user_dictionary tombstones daily so standalone
+    // machines and paired clients never accumulate tombstones indefinitely.
+    let _ = user_dict_tombstone_sweep(db);
 
     tick_outcome
 }
@@ -3729,5 +3788,61 @@ mod tests {
             captured.contains("error_kind="),
             "PHI-safe error_kind discriminant must still be emitted, got:\n{captured}"
         );
+    }
+
+    #[test]
+    fn user_dict_tombstone_sweep_prunes_only_expired_tombstones() {
+        use medical_core::types::user_dict_entry::{UserDictEntry, deterministic_id};
+        use medical_db::user_dictionary::UserDictionaryRepo;
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let expired_ts = (chrono::Utc::now() - chrono::Duration::days(400))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let recent_ts = (chrono::Utc::now() - chrono::Duration::days(10))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+
+        {
+            let conn = db.conn().expect("conn");
+            UserDictionaryRepo::upsert(
+                &conn,
+                &UserDictEntry {
+                    id: deterministic_id("olddeleted"),
+                    word: "olddeleted".into(),
+                    updated_at: expired_ts.clone(),
+                    deleted_at: Some(expired_ts),
+                },
+            )
+            .unwrap();
+            UserDictionaryRepo::upsert(
+                &conn,
+                &UserDictEntry {
+                    id: deterministic_id("recentdeleted"),
+                    word: "recentdeleted".into(),
+                    updated_at: recent_ts.clone(),
+                    deleted_at: Some(recent_ts.clone()),
+                },
+            )
+            .unwrap();
+            UserDictionaryRepo::upsert(
+                &conn,
+                &UserDictEntry {
+                    id: deterministic_id("activeword"),
+                    word: "activeword".into(),
+                    updated_at: recent_ts,
+                    deleted_at: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let removed = user_dict_tombstone_sweep(&db);
+        assert_eq!(removed, 1, "only the >365d tombstone should be pruned");
+
+        let conn = db.conn().expect("conn");
+        let remaining = UserDictionaryRepo::list_all(&conn).unwrap();
+        let words: Vec<&str> = remaining.iter().map(|e| e.word.as_str()).collect();
+        assert_eq!(words, vec!["activeword", "recentdeleted"]);
     }
 }

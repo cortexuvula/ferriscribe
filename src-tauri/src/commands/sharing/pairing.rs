@@ -452,6 +452,7 @@ fn rollback_phase2(prior_conn: Option<&PairedConnection>, prior_bearer: Option<&
             }
         }
     }
+    crate::state::invalidate_pairing_cache();
 }
 
 /// Phase 1: POST the enroll code, trying LAN first and falling back to
@@ -561,6 +562,9 @@ pub(super) fn persist_connection_metadata(conn: &PairedConnection) -> AppResult<
         Ok(())
     })();
     let _ = std::fs::remove_file(&temporary);
+    if result.is_ok() {
+        crate::state::invalidate_pairing_cache();
+    }
     result
 }
 
@@ -920,7 +924,9 @@ fn store_sharing_bearer(token: &str) -> AppResult<()> {
         medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT,
         token,
     )
-    .map_err(|e| AppError::Other(format!("keychain write: {e}")))
+    .map_err(|e| AppError::Other(format!("keychain write: {e}")))?;
+    crate::state::invalidate_pairing_cache();
+    Ok(())
 }
 
 /// The advertised proxy port for a provider id, or `None` when the server
@@ -1637,6 +1643,9 @@ pub(crate) async fn unpair_inner(state: &AppState) -> AppResult<()> {
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
+    // Immediately scrub any cached pairing metadata and zeroize the cached
+    // bearer token in RAM.
+    state.pairing_cache.invalidate();
 
     // ── Phase 3: clear per-service keychain slots and reset AppConfig ──
     {

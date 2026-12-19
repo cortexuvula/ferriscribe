@@ -83,7 +83,11 @@ fn r2_encrypted_migration_backfills_active_and_trash_rows() {
         let applied = MigrationEngine::migrate(&conn).unwrap();
         // Stage15: migration 24 (recording_edit_receipts) follows 23, so a
         // schema-22 store now takes BOTH pending migrations in one pass.
-        assert_eq!(applied, 3, "exactly migrations 23, 24 and 25 apply");
+        assert_eq!(
+            applied,
+            (all_migrations().len() - 22) as u32,
+            "every migration after schema 22 applies cleanly"
+        );
         // BOTH rows carry a fresh incarnation + all seven fields at 0.
         for rec in [&live, &trashed] {
             let snap = ContentIdentityRepo::snapshot(&conn, &rec.id).unwrap();

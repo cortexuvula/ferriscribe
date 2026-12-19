@@ -3,9 +3,10 @@
 //! Stored as a SQLCipher-encrypted SQLite file. Tokens are hashed before
 //! persistence; the raw token is returned exactly once at issue time.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use medical_security::Zeroizing;
@@ -71,6 +72,11 @@ pub struct ClientRow {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// Minimum interval between SQLite `last_seen_at` writes for the same client ID.
+/// Prevents every authenticated HTTP request from taking the SQLCipher write lock
+/// and flushing WAL frames just to bump the admin UI's "last active" timestamp.
+const TOUCH_DEBOUNCE: Duration = Duration::from_secs(60);
+
 /// Thread-safe wrapper around a `rusqlite::Connection`.
 ///
 /// `rusqlite::Connection` is `Send` but not `Sync`; the internal `Mutex`
@@ -83,6 +89,9 @@ pub struct TokenStore {
     /// guards to reject brute-force floods with 429 before acquiring the
     /// SQLite mutex while preserving instant access for valid tokens.
     active_hashes: RwLock<HashSet<[u8; 32]>>,
+    /// Per-client debounce timestamps for [`Self::touch`] so frequent API calls
+    /// don't issue a SQLCipher `UPDATE` on every single request.
+    last_touched: Mutex<HashMap<i64, Instant>>,
 }
 
 impl std::fmt::Debug for TokenStore {
@@ -106,6 +115,11 @@ impl TokenStore {
         let pragma_val = Zeroizing::new(format!("x'{}'", *key_hex));
         conn.pragma_update(None, "key", pragma_val.as_str())?;
         let _ = conn.execute_batch("PRAGMA cipher_memory_security = ON;");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        )?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS clients (
@@ -135,6 +149,7 @@ impl TokenStore {
         Ok(Self {
             conn: Mutex::new(conn),
             active_hashes: RwLock::new(active),
+            last_touched: Mutex::new(HashMap::new()),
         })
     }
 
@@ -226,8 +241,22 @@ impl TokenStore {
     /// Update `last_seen_at` to the current timestamp for the given client ID.
     ///
     /// Called by the auth proxy after each successfully validated request so
-    /// the admin UI can show when a client was last active.
+    /// the admin UI can show when a client was last active. Debounced per
+    /// client ID (`TOUCH_DEBOUNCE` = 60s) so bursts of authenticated requests
+    /// do not issue redundant SQLCipher `UPDATE`s.
     pub fn touch(&self, id: i64) -> Result<()> {
+        let now_instant = Instant::now();
+        {
+            let guard = self
+                .last_touched
+                .lock()
+                .map_err(|_| TokenStoreError::LockPoisoned)?;
+            if let Some(prev) = guard.get(&id)
+                && now_instant.saturating_duration_since(*prev) < TOUCH_DEBOUNCE
+            {
+                return Ok(());
+            }
+        }
         let now = Utc::now().to_rfc3339();
         let conn = self
             .conn
@@ -237,6 +266,10 @@ impl TokenStore {
             "UPDATE clients SET last_seen_at = ? WHERE id = ?",
             params![now, id],
         )?;
+        drop(conn);
+        if let Ok(mut guard) = self.last_touched.lock() {
+            guard.insert(id, now_instant);
+        }
         Ok(())
     }
 
@@ -269,6 +302,9 @@ impl TokenStore {
             if let Ok(mut set) = self.active_hashes.write() {
                 set.remove(&h);
             }
+        }
+        if let Ok(mut touched) = self.last_touched.lock() {
+            touched.remove(&id);
         }
         Ok(())
     }
@@ -551,5 +587,70 @@ mod tests {
         assert_eq!(ids, vec![a.id, c.id], "revoked row should be filtered out");
         // Each listed row has revoked_at == None.
         assert!(rows.iter().all(|r| r.revoked_at.is_none()));
+    }
+
+    #[test]
+    fn open_enables_wal_normal_sync_and_busy_timeout() {
+        let (store, _dir) = fresh_store();
+        let conn = store.conn.lock().expect("conn lock");
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("journal_mode");
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .expect("synchronous");
+        let busy_timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .expect("busy_timeout");
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(synchronous, 1, "synchronous=NORMAL is 1");
+        assert_eq!(busy_timeout, 5000);
+    }
+
+    #[test]
+    fn touch_is_debounced_within_window() {
+        let (store, _dir) = fresh_store();
+        let issued = store.issue("debounced").expect("issue");
+
+        store.touch(issued.id).expect("first touch");
+        let first_seen = store
+            .validate(&issued.token)
+            .expect("validate")
+            .expect("row")
+            .last_seen_at
+            .expect("last_seen_at set");
+
+        // Second touch within TOUCH_DEBOUNCE must skip the SQLite write and
+        // preserve the exact stored timestamp.
+        std::thread::sleep(Duration::from_millis(5));
+        store.touch(issued.id).expect("debounced touch");
+        let second_seen = store
+            .validate(&issued.token)
+            .expect("validate")
+            .expect("row")
+            .last_seen_at
+            .expect("last_seen_at still set");
+        assert_eq!(
+            first_seen, second_seen,
+            "second touch inside debounce window must not rewrite DB"
+        );
+
+        // Simulate debounce expiration: next touch writes a fresher timestamp.
+        store.last_touched.lock().unwrap().insert(
+            issued.id,
+            Instant::now() - TOUCH_DEBOUNCE - Duration::from_secs(1),
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        store.touch(issued.id).expect("post-debounce touch");
+        let third_seen = store
+            .validate(&issued.token)
+            .expect("validate")
+            .expect("row")
+            .last_seen_at
+            .expect("last_seen_at updated");
+        assert!(
+            third_seen > first_seen,
+            "touch after debounce window must update last_seen_at"
+        );
     }
 }
