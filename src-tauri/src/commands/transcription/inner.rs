@@ -1383,6 +1383,16 @@ fn extract_precomputed_diarization_from_transcript(
     {
         return None;
     }
+    // Prefer the exact raw acoustic diarization output (preserving both
+    // `turns` and `exclusive_turns` even if pass-1 Whisper collapsed to empty
+    // or unreliable segments).
+    if let Some(raw_val) = transcript.metadata.get("diarization_raw")
+        && !raw_val.is_null()
+        && let Ok(raw) = serde_json::from_value::<PrecomputedDiarization>(raw_val.clone())
+        && !raw.turns.is_empty()
+    {
+        return Some(raw);
+    }
     let mut turns = Vec::new();
     for seg in &transcript.segments {
         if let Some(label) = seg.speaker.as_deref()
@@ -4227,5 +4237,55 @@ mod cohere_persistence_tests {
         assert_eq!(refined[1].speaker.as_deref(), Some("Speaker 2"));
         assert_eq!(refined[0].text, segments[0].text);
         assert_eq!(refined[1].text, segments[1].text);
+    }
+
+    #[test]
+    fn extract_precomputed_diarization_prefers_raw_metadata_with_exclusive_turns() {
+        let raw = PrecomputedDiarization {
+            turns: vec![
+                PrecomputedSpeakerTurn {
+                    speaker_id: 0,
+                    start: 0.0,
+                    end: 4.5,
+                },
+                PrecomputedSpeakerTurn {
+                    speaker_id: 1,
+                    start: 3.8,
+                    end: 8.0,
+                },
+            ],
+            exclusive_turns: Some(vec![
+                PrecomputedSpeakerTurn {
+                    speaker_id: 0,
+                    start: 0.0,
+                    end: 4.1,
+                },
+                PrecomputedSpeakerTurn {
+                    speaker_id: 1,
+                    start: 4.1,
+                    end: 8.0,
+                },
+            ]),
+            engine: "community-1".to_string(),
+        };
+        // Even if pass-1 Whisper produced empty segments (triggering beam-search
+        // retry), raw acoustic turns + exclusive_turns must be preserved intact.
+        let transcript = Transcript {
+            text: String::new(),
+            segments: Vec::new(),
+            language: Some("en".into()),
+            duration_seconds: Some(8.0),
+            provider: "local".into(),
+            metadata: serde_json::json!({
+                "diarization_attempted": true,
+                "diarization_failed": serde_json::Value::Null,
+                "diarization_engine": "community-1",
+                "diarization_raw": raw,
+            }),
+        };
+
+        let extracted = extract_precomputed_diarization_from_transcript(&transcript)
+            .expect("raw diarization metadata must survive empty pass-1 segments");
+        assert_eq!(extracted, raw);
     }
 }

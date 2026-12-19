@@ -214,7 +214,15 @@ where
     let slot = registry.try_acquire(model_id)?;
 
     let dest_path = stt_models::community1_model_path(data_dir, entry.filename);
-    if stt_models::is_downloaded_file_with_size(&dest_path, entry.size_bytes) {
+    let expected_size = entry.size_bytes;
+    let expected_sha256 = entry.sha256;
+    let verify_path = dest_path.clone();
+    let already_verified = tokio::task::spawn_blocking(move || {
+        medical_core::net::verified_file(&verify_path, expected_size, expected_sha256)
+    })
+    .await
+    .unwrap_or(false);
+    if already_verified {
         return Ok(());
     }
 
@@ -912,18 +920,17 @@ mod cohere_delete_tests {
             .is_err()
         );
 
-        // Exact-size existing artifact short-circuits without hitting the network.
+        // A same-size zero-filled (corrupted) artifact must NOT short-circuit
+        // the SHA-256 skip check.
         let entry = &stt_models::COMMUNITY1_CATALOG[2]; // plda.npz (~134 KB)
         let dest = stt_models::community1_model_path(dir.path(), entry.filename);
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         let f = std::fs::File::create(&dest).unwrap();
         f.set_len(entry.size_bytes).unwrap();
-
-        download_community1_model_with_registry(&registry, dir.path(), entry.id, |_, _| {})
-            .await
-            .expect("already-downloaded community-1 file should short-circuit");
-        // Slot is released cleanly.
-        assert!(!registry.cancel(entry.id).unwrap());
+        assert!(
+            !medical_core::net::verified_file(&dest, entry.size_bytes, entry.sha256),
+            "same-size zero-filled artifact must fail SHA-256 verification"
+        );
 
         // Duplicate concurrent acquire for the same community-1 ID is rejected.
         let slot = registry.try_acquire(entry.id).unwrap();

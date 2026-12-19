@@ -434,6 +434,13 @@ impl SttProvider for CohereLocalSttProvider {
                 confidence: None,
             });
         }
+        let diarization_raw = crate::diarization::DiarizationOutput::serialize_raw_metadata(
+            &turns,
+            exclusive_turns.as_deref(),
+            diarization_engine,
+            diarization_attempted,
+            diarization_failed,
+        );
         Ok(Transcript {
             text,
             segments,
@@ -445,6 +452,7 @@ impl SttProvider for CohereLocalSttProvider {
                 "cohere_model": self.model,
                 "diarization": !turns.is_empty(),
                 "diarization_engine": diarization_engine,
+                "diarization_raw": diarization_raw,
                 "diarization_attempted": diarization_attempted,
                 "diarization_failed": diarization_failed,
                 "word_alignment_complete": alignment_complete,

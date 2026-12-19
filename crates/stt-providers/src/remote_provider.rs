@@ -937,6 +937,13 @@ impl BoundRemote {
             "Remote transcription complete"
         );
 
+        let diarization_raw = crate::diarization::DiarizationOutput::serialize_raw_metadata(
+            &speaker_turns,
+            exclusive_turns.as_deref(),
+            diarization_engine,
+            diarization_attempted,
+            diarization_failed.as_deref(),
+        );
         let diarization = merged.iter().any(|s| s.speaker.is_some());
         Ok(Transcript {
             text: full_text,
@@ -951,6 +958,7 @@ impl BoundRemote {
                 "word_alignment_complete": word_alignment_complete,
                 "diarization": diarization,
                 "diarization_engine": diarization_engine,
+                "diarization_raw": diarization_raw,
                 // True when the diarization pipeline was actually invoked
                 // (models present, diarize requested). A false value here
                 // means diarization was skipped — models missing or not

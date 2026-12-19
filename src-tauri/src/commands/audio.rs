@@ -196,24 +196,29 @@ pub async fn start_recording(
                 sample_rate,
                 ..CaptureConfig::default()
             };
-            let (handle, waveform_rx) =
-                medical_audio::capture::start_capture(&device, config, &wav_path_clone)
-                    .map_err(|e| AppError::audio_with_source(e.to_string(), e))?;
-            // Phase P4: attach live streaming diarization tap when enabled in
-            // settings (medical recordings only — never Translate tab). Uses the
-            // actual negotiated sample rate & channel count; returns None
-            // cleanly when diarization models are absent.
-            if live_diar_enabled {
-                let tap_tx = live_diar_mgr.start(
-                    handle.sample_rate(),
-                    handle.channels(),
-                    live_diar_data_dir,
-                    live_diar_max_speakers,
-                );
-                if tap_tx.is_some() {
-                    handle.set_audio_tap(tap_tx);
-                }
-            }
+            // Phase P4: attach live streaming diarization tap BEFORE the drain
+            // thread starts (using the actual negotiated sample rate & channel
+            // count) so frame 0 aligns 1:1 with the WAV file with zero missed
+            // initial chunks or mutex contention. Returns None cleanly when
+            // diarization models are absent.
+            let (handle, waveform_rx) = medical_audio::capture::start_capture_with_tap_factory(
+                &device,
+                config,
+                &wav_path_clone,
+                move |actual_rate, actual_channels| {
+                    if live_diar_enabled {
+                        live_diar_mgr.start(
+                            actual_rate,
+                            actual_channels,
+                            live_diar_data_dir,
+                            live_diar_max_speakers,
+                        )
+                    } else {
+                        None
+                    }
+                },
+            )
+            .map_err(|e| AppError::audio_with_source(e.to_string(), e))?;
             let health = handle.health();
             Ok((
                 SendCaptureHandle(Some(handle), Some(Arc::clone(&health))),
@@ -526,8 +531,14 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
         tracing::warn!(path = %current.wav_path.display(), "WAV file is empty — audio may not have been captured");
     }
 
-    let recording_uuid = Uuid::parse_str(&current.id)
-        .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
+    let recording_uuid = match Uuid::parse_str(&current.id) {
+        Ok(id) => id,
+        Err(e) => {
+            let live_diar = Arc::clone(&state.live_diarization);
+            let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+            return Err(AppError::Other(format!("invalid recording id: {e}")));
+        }
+    };
 
     // Phase P4: finalize any active live streaming diarization worker (off the
     // async runtime) now that CaptureHandle has dropped and closed the PCM tap.

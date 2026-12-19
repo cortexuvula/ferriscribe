@@ -488,6 +488,14 @@ impl SttProvider for LocalSttProvider {
             "Local transcription complete"
         );
 
+        let diarization_raw = crate::diarization::DiarizationOutput::serialize_raw_metadata(
+            &speaker_turns,
+            exclusive_turns.as_deref(),
+            diarization_engine,
+            diarization_attempted,
+            diarization_failed.as_deref(),
+        );
+
         Ok(Transcript {
             text: full_text,
             segments,
@@ -500,6 +508,7 @@ impl SttProvider for LocalSttProvider {
                     .unwrap_or("unknown"),
                 "diarization": !speaker_turns.is_empty(),
                 "diarization_engine": diarization_engine,
+                "diarization_raw": diarization_raw,
                 // True when the diarization pipeline was actually invoked
                 // (models present, diarize requested). A false value here
                 // means diarization was skipped — models missing or not

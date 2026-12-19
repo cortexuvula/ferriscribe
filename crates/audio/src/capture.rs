@@ -256,6 +256,10 @@ pub struct CaptureHandle {
     /// Optional non-blocking tap sender receiving copies of raw interleaved f32
     /// drain chunks (e.g. for live streaming diarization). Never stalls WAV I/O.
     audio_tap: Arc<Mutex<Option<mpsc::SyncSender<Vec<f32>>>>>,
+    /// Fast-path indicator for whether `audio_tap` currently holds `Some(_)`.
+    /// Avoids mutex locks and spurious `try_lock` drop counts when no tap is
+    /// attached.
+    tap_attached: Arc<AtomicBool>,
     /// Count of tap chunks dropped because the bounded tap channel was full.
     tap_dropped_chunks: Arc<AtomicUsize>,
 }
@@ -283,11 +287,13 @@ impl CaptureHandle {
     /// in [`tap_dropped_chunks`](Self::tap_dropped_chunks)) without stalling
     /// WAV recording. Passing `None` detaches the tap immediately.
     pub fn set_audio_tap(&self, tap: Option<mpsc::SyncSender<Vec<f32>>>) {
+        let attached = tap.is_some();
         let mut guard = self
             .audio_tap
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = tap;
+        self.tap_attached.store(attached, Ordering::Release);
     }
 
     /// Number of raw audio tap chunks dropped due to back-pressure on the
@@ -321,6 +327,7 @@ impl CaptureHandle {
         }
         // Release any retained tap sender so downstream receivers observe EOF
         // cleanly as soon as stop() finishes.
+        self.tap_attached.store(false, Ordering::Release);
         let mut guard = self
             .audio_tap
             .lock()
@@ -337,11 +344,12 @@ impl CaptureHandle {
 /// - `Full` drops the chunk silently and increments `dropped`.
 /// - `Disconnected` clears the tap slot silently so future batches skip work.
 fn forward_audio_tap(
+    tap_attached: &AtomicBool,
     tap_slot: &Mutex<Option<mpsc::SyncSender<Vec<f32>>>>,
     dropped: &AtomicUsize,
     samples: &[f32],
 ) {
-    if samples.is_empty() {
+    if samples.is_empty() || !tap_attached.load(Ordering::Acquire) {
         return;
     }
     let Ok(mut guard) = tap_slot.try_lock() else {
@@ -361,6 +369,7 @@ fn forward_audio_tap(
     };
     if disconnect {
         *guard = None;
+        tap_attached.store(false, Ordering::Release);
     }
 }
 
@@ -730,6 +739,24 @@ pub fn start_capture_with_tap(
     output_path: &Path,
     audio_tap: Option<mpsc::SyncSender<Vec<f32>>>,
 ) -> AudioResult<(CaptureHandle, mpsc::Receiver<Vec<f32>>)> {
+    start_capture_with_tap_factory(device, config, output_path, move |_, _| audio_tap)
+}
+
+/// Start an audio capture session, creating the optional raw PCM tap from the
+/// actual negotiated `(sample_rate, channels)` BEFORE the drain thread starts.
+///
+/// Unlike calling [`CaptureHandle::set_audio_tap`] after [`start_capture`],
+/// this guarantees frame-0 alignment between the WAV file and the tap consumer
+/// with zero missed initial batches and zero `try_lock` contention.
+pub fn start_capture_with_tap_factory<F>(
+    device: &cpal::Device,
+    config: CaptureConfig,
+    output_path: &Path,
+    tap_factory: F,
+) -> AudioResult<(CaptureHandle, mpsc::Receiver<Vec<f32>>)>
+where
+    F: FnOnce(u32, u16) -> Option<mpsc::SyncSender<Vec<f32>>>,
+{
     // ── Build cpal StreamConfig ───────────────────────────────────────────────
     let (stream_config, sample_format) = negotiate_stream_config(device, &config)?;
 
@@ -809,8 +836,14 @@ pub fn start_capture_with_tap(
         ((actual_rate as usize).saturating_mul(actual_channels as usize) / 20).max(1);
 
     // ── Drain thread ──────────────────────────────────────────────────────────
-    let audio_tap = Arc::new(Mutex::new(audio_tap));
+    // Build the optional tap now that the stream is playing and actual_rate /
+    // actual_channels are known, BEFORE the drain thread pops a single sample
+    // from the ring buffer.
+    let audio_tap_init = tap_factory(actual_rate, actual_channels);
+    let tap_attached = Arc::new(AtomicBool::new(audio_tap_init.is_some()));
+    let audio_tap = Arc::new(Mutex::new(audio_tap_init));
     let tap_dropped_chunks = Arc::new(AtomicUsize::new(0));
+    let tap_attached_drain = Arc::clone(&tap_attached);
     let audio_tap_drain = Arc::clone(&audio_tap);
     let tap_dropped_drain = Arc::clone(&tap_dropped_chunks);
     let health_drain = Arc::clone(&health);
@@ -865,7 +898,12 @@ pub fn start_capture_with_tap(
                 // after a write failure — the watchdog's duration reflects
                 // what the MICROPHONE delivered, while write_error says the
                 // file on disk is empty or truncated.
-                forward_audio_tap(&audio_tap_drain, &tap_dropped_drain, &batch);
+                forward_audio_tap(
+                    &tap_attached_drain,
+                    &audio_tap_drain,
+                    &tap_dropped_drain,
+                    &batch,
+                );
                 acc.extend_from_slice(&batch);
 
                 // Emit waveform snapshot(s). try_send drops on full so a
@@ -908,7 +946,12 @@ pub fn start_capture_with_tap(
                             writer = None;
                         }
                     }
-                    forward_audio_tap(&audio_tap_drain, &tap_dropped_drain, &batch);
+                    forward_audio_tap(
+                        &tap_attached_drain,
+                        &audio_tap_drain,
+                        &tap_dropped_drain,
+                        &batch,
+                    );
                     health_drain.note_chunk(&batch, Instant::now());
                 }
                 break;
@@ -934,6 +977,7 @@ pub fn start_capture_with_tap(
         actual_rate,
         actual_channels,
         audio_tap,
+        tap_attached,
         tap_dropped_chunks,
     };
 
@@ -1283,15 +1327,16 @@ mod tests {
     #[test]
     fn audio_tap_forwards_chunks_and_drops_silently_when_full_or_disconnected() {
         let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(1);
+        let tap_attached = AtomicBool::new(true);
         let tap_slot = Mutex::new(Some(tx));
         let dropped = AtomicUsize::new(0);
 
         // First chunk lands in the bounded channel.
-        forward_audio_tap(&tap_slot, &dropped, &[0.25, -0.5]);
+        forward_audio_tap(&tap_attached, &tap_slot, &dropped, &[0.25, -0.5]);
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
 
         // Second chunk while full must NOT block and must increment dropped count.
-        forward_audio_tap(&tap_slot, &dropped, &[0.75, 0.1]);
+        forward_audio_tap(&tap_attached, &tap_slot, &dropped, &[0.75, 0.1]);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
 
         // First chunk is intact.
@@ -1304,15 +1349,18 @@ mod tests {
 
         // Disconnected receiver auto-detaches the tap without stalling or counting drops.
         drop(rx);
-        forward_audio_tap(&tap_slot, &dropped, &[0.5]);
+        forward_audio_tap(&tap_attached, &tap_slot, &dropped, &[0.5]);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert!(!tap_attached.load(Ordering::Acquire));
         assert!(
             tap_slot.lock().unwrap().is_none(),
             "disconnected tap should be cleared automatically"
         );
 
-        // Further sends with None tap are silent no-ops.
-        forward_audio_tap(&tap_slot, &dropped, &[0.5]);
+        // Contended lock while tap_attached is false must NOT increment dropped count.
+        let _held_guard = tap_slot.lock().unwrap();
+        forward_audio_tap(&tap_attached, &tap_slot, &dropped, &[0.5]);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        drop(_held_guard);
     }
 }

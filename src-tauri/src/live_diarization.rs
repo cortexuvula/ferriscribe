@@ -315,6 +315,15 @@ fn prune_expired(cache: &mut VecDeque<CachedResult>, now: Instant, ttl: Duration
     cache.retain(|entry| now.saturating_duration_since(entry.inserted_at) <= ttl);
 }
 
+fn drain_and_zeroize_rx(rx: &mpsc::Receiver<Vec<f32>>) -> usize {
+    let mut drained = 0usize;
+    while let Ok(mut chunk) = rx.try_recv() {
+        chunk.zeroize();
+        drained += 1;
+    }
+    drained
+}
+
 fn run_worker_loop(
     mut session: LiveDiarizationSession,
     rx: mpsc::Receiver<Vec<f32>>,
@@ -322,6 +331,7 @@ fn run_worker_loop(
 ) -> Option<LiveDiarizationSession> {
     loop {
         if cancel.is_cancelled() {
+            let _ = drain_and_zeroize_rx(&rx);
             session.cancel();
             return None;
         }
@@ -329,6 +339,7 @@ fn run_worker_loop(
             Ok(mut chunk) => {
                 if cancel.is_cancelled() {
                     chunk.zeroize();
+                    let _ = drain_and_zeroize_rx(&rx);
                     session.cancel();
                     return None;
                 }
@@ -339,6 +350,7 @@ fn run_worker_loop(
                         error_kind = crate::phi_safe_log::app_error_kind(&e),
                         "Live diarization push failed; aborting worker"
                     );
+                    let _ = drain_and_zeroize_rx(&rx);
                     session.cancel();
                     return None;
                 }
@@ -346,6 +358,7 @@ fn run_worker_loop(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
                 if cancel.is_cancelled() {
+                    let _ = drain_and_zeroize_rx(&rx);
                     session.cancel();
                     return None;
                 }
@@ -524,5 +537,16 @@ mod tests {
             mgr.take_precomputed(&id).is_none(),
             "dropped chunks must trigger FallbackNeeded and not cache"
         );
+    }
+
+    #[test]
+    fn drain_and_zeroize_rx_empties_queued_pcm_chunks() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(8);
+        for i in 1..=5 {
+            tx.send(vec![i as f32 * 0.1; 128]).unwrap();
+        }
+        assert_eq!(drain_and_zeroize_rx(&rx), 5);
+        assert!(rx.try_recv().is_err(), "channel must be completely drained");
+        drop(tx);
     }
 }

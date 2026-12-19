@@ -626,6 +626,43 @@ impl DiarizationOutput {
         }
     }
 
+    /// Serialize raw diarization turns (including optional `exclusive_turns`)
+    /// into a PHI-free JSON value for `Transcript.metadata["diarization_raw"]`
+    /// so beam-search retries can reuse exact acoustic turns without re-running
+    /// ONNX inference or losing `exclusive_turns`.
+    pub(crate) fn serialize_raw_metadata(
+        turns: &[SpeakerTurn],
+        exclusive_turns: Option<&[SpeakerTurn]>,
+        engine: Option<&str>,
+        attempted: bool,
+        failed: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        if !attempted || failed.is_some() || turns.is_empty() {
+            return None;
+        }
+        let pre = PrecomputedDiarization {
+            turns: turns
+                .iter()
+                .map(|t| PrecomputedSpeakerTurn {
+                    speaker_id: t.speaker_id,
+                    start: t.start,
+                    end: t.end,
+                })
+                .collect(),
+            exclusive_turns: exclusive_turns.map(|ex| {
+                ex.iter()
+                    .map(|t| PrecomputedSpeakerTurn {
+                        speaker_id: t.speaker_id,
+                        start: t.start,
+                        end: t.end,
+                    })
+                    .collect()
+            }),
+            engine: engine.unwrap_or(ENGINE_PYANNOTE30).to_owned(),
+        };
+        serde_json::to_value(pre).ok()
+    }
+
     /// Reconstruct a [`DiarizationOutput`] from a caller-supplied
     /// [`PrecomputedDiarization`].
     pub fn from_precomputed(precomputed: &PrecomputedDiarization) -> Self {
