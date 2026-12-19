@@ -10,6 +10,7 @@
 //! |---|---|
 //! | [`pipeline`] | Pipeline configuration and step/progress vocabulary types. |
 //! | [`batch`] | Multi-recording batch job state tracker. |
+//! | [`diar_refine`] | TPST-verified local-LLM diarization seam cleanup and conservative clinical role tagging. |
 //! | [`soap_generator`] | SOAP note system/user prompts and AI-output post-processing. |
 //! | [`document_generator`] | Prompt builders for referrals, letters, and synopses. |
 //! | [`prompt_resolver`] | `{key}` placeholder substitution in user-editable templates. |
@@ -35,6 +36,7 @@
 //! run the full `soap_generator` test suite — it encodes dozens of invariants.
 
 pub mod batch;
+pub mod diar_refine;
 pub mod document_generator;
 pub mod edit_distance;
 // Private: contract documentation + anti-drift tests for the two markdown
