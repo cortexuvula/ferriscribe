@@ -23,23 +23,51 @@
 //! | [`client`] | Multipart HTTP POST + cancellation + error mapping |
 //! | [`whisper`] | whisper-rs wrapper: greedy decoding, centisecond timestamps |
 //! | [`diarization`] | pyannote VAD + WeSpeaker embeddings + cosine clustering |
+//! | [`community1`] | `pyannote/community-1` ONNX pipeline + Exclusive Speaker Mode |
+//! | [`vbx`] | Pure-Rust PLDA transform, `.npz` loader, and VBx HMM clustering |
 //! | [`audio_prep`] | Resampling (rubato), f32↔i16, WAV encoding |
 //! | [`merge`] | Merge whisper segments with speaker turns by overlap |
 //! | [`models`] | Model catalog, download/delete, path helpers |
 
 pub mod audio_prep;
 pub mod client;
+pub mod community1;
 pub mod diarization;
 pub mod endpoint;
 pub mod local_provider;
 pub mod merge;
 pub mod models;
 pub mod remote_provider;
+pub mod vbx;
 pub mod whisper;
 
 pub mod cohere_provider;
 pub use cohere_provider::CohereLocalSttProvider;
 pub use local_provider::LocalSttProvider;
+
+/// Process-global ONNX Runtime environment shared across `ort = "=2.0.0-rc.15"`
+/// modules with telemetry explicitly disabled.
+///
+/// Built once on first use; `ort` allows only one `Environment` per process.
+pub(crate) fn shared_ort_environment()
+-> medical_core::error::AppResult<&'static ort::environment::Environment> {
+    use std::sync::OnceLock;
+
+    static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+
+    match ENV.get_or_init(|| {
+        ort::init()
+            .with_name("ferriscribe")
+            .with_telemetry(false)
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(env) => Ok(env),
+        Err(e) => Err(medical_core::error::AppError::stt_provider(format!(
+            "Failed to initialize the ONNX Runtime environment: {e}"
+        ))),
+    }
+}
 
 use thiserror::Error;
 

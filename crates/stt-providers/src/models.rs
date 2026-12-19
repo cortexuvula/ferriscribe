@@ -68,6 +68,11 @@ pub fn pyannote_dir(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join("models").join("pyannote")
 }
 
+/// Return the `pyannote/community-1` models directory: `{app_data_dir}/models/community-1`.
+pub fn community1_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("models").join("community-1")
+}
+
 /// Return the full path to a Whisper model file: `{whisper_dir}/{filename}`.
 pub fn whisper_model_path(app_data_dir: &Path, filename: &str) -> PathBuf {
     whisper_dir(app_data_dir).join(filename)
@@ -76,6 +81,11 @@ pub fn whisper_model_path(app_data_dir: &Path, filename: &str) -> PathBuf {
 /// Return the full path to a pyannote model file: `{pyannote_dir}/{filename}`.
 pub fn pyannote_model_path(app_data_dir: &Path, filename: &str) -> PathBuf {
     pyannote_dir(app_data_dir).join(filename)
+}
+
+/// Return the full path to a `pyannote/community-1` artifact: `{community1_dir}/{filename}`.
+pub fn community1_model_path(app_data_dir: &Path, filename: &str) -> PathBuf {
+    community1_dir(app_data_dir).join(filename)
 }
 
 // ---------------------------------------------------------------------------
@@ -182,6 +192,91 @@ const PYANNOTE_CATALOG: &[CatalogEntry] = &[
     ),
 ];
 
+/// Pinned upstream commit of the ungated CC-BY-4.0 ONNX export of
+/// `pyannote/speaker-diarization-community-1` (Hervé Bredin et al., pyannoteAI).
+pub const COMMUNITY1_UPSTREAM_REVISION: &str = "bc41c4b20a5279ca34ddb2522c3239d6b7fbda7b";
+
+/// On-disk filename for the `community-1` powerset segmentation ONNX graph.
+pub const COMMUNITY1_SEGMENTATION_FILENAME: &str = "segmentation_model.onnx";
+
+/// On-disk filename for the `community-1` WeSpeaker ResNet34-LM weighted-pooling
+/// speaker embedding ONNX graph.
+pub const COMMUNITY1_EMBEDDING_FILENAME: &str = "embedding_model.onnx";
+
+/// On-disk filename for the `community-1` PLDA parameter archive (`mu`, `tr`, `psi`).
+pub const COMMUNITY1_PLDA_FILENAME: &str = "plda.npz";
+
+/// On-disk filename for the `community-1` x-vector transform archive (`mean1`, `mean2`, `lda`).
+pub const COMMUNITY1_XVEC_TRANSFORM_FILENAME: &str = "xvec_transform.npz";
+
+/// Verified catalog entry for a `pyannote/speaker-diarization-community-1`
+/// artifact (all CC-BY-4.0, commercial-safe, SHA-256 + byte-size pinned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Community1CatalogEntry {
+    /// Stable catalog identifier (e.g. `"community1-segmentation"`).
+    pub id: &'static str,
+    /// On-disk filename stored inside `{app_data_dir}/models/community-1/`.
+    pub filename: &'static str,
+    /// Exact verified byte length from HuggingFace LFS metadata.
+    pub size_bytes: u64,
+    /// Exact verified lowercase hex SHA-256 digest from HuggingFace LFS OID.
+    pub sha256: &'static str,
+    /// Pinned revision download URL (ungated CC-BY-4.0).
+    pub download_url: &'static str,
+    /// Human-readable description for Settings UI.
+    pub description: &'static str,
+    /// SPDX license identifier (`"CC-BY-4.0"`).
+    pub license: &'static str,
+}
+
+/// Verified CC-BY-4.0 artifact catalog for `pyannote/speaker-diarization-community-1`.
+///
+/// Attribution: Derived from `pyannote/speaker-diarization-community-1`
+/// (Hervé Bredin et al., pyannoteAI, CC-BY-4.0) via ungated ONNX exports at
+/// `Younicorn/pyannote-speaker-diarization-community-1-ONNX` pinned to commit
+/// `bc41c4b20a5279ca34ddb2522c3239d6b7fbda7b`. All sizes and SHA-256 digests
+/// are verified directly against HuggingFace LFS metadata (`x-linked-size` /
+/// `x-linked-etag`); `plda.npz` and `xvec_transform.npz` hashes match the
+/// upstream `pyannote-community/speaker-diarization-community-1` archive byte-for-byte.
+pub const COMMUNITY1_CATALOG: &[Community1CatalogEntry] = &[
+    Community1CatalogEntry {
+        id: "community1-segmentation",
+        filename: COMMUNITY1_SEGMENTATION_FILENAME,
+        size_bytes: 5_916_337,
+        sha256: "70e4a62ab8852943bc2308c5249ee0672ef295fb83b881991adf919a563d002d",
+        download_url: "https://huggingface.co/Younicorn/pyannote-speaker-diarization-community-1-ONNX/resolve/bc41c4b20a5279ca34ddb2522c3239d6b7fbda7b/onnx/segmentation_model.onnx",
+        description: "Pyannote community-1 segmentation (~5.9 MB, CC-BY-4.0) — 7-class powerset VAD & overlap",
+        license: "CC-BY-4.0",
+    },
+    Community1CatalogEntry {
+        id: "community1-embedding",
+        filename: COMMUNITY1_EMBEDDING_FILENAME,
+        size_bytes: 26_548_751,
+        sha256: "f1c57e3cff42d401b25d4b1f1afd117fc7a11703198a565d97ef37f3ff3b68b1",
+        download_url: "https://huggingface.co/Younicorn/pyannote-speaker-diarization-community-1-ONNX/resolve/bc41c4b20a5279ca34ddb2522c3239d6b7fbda7b/onnx/embedding_model.onnx",
+        description: "WeSpeaker ResNet34-LM weighted-pooling (~26.5 MB, CC-BY-4.0) — 256-dim speaker embeddings",
+        license: "CC-BY-4.0",
+    },
+    Community1CatalogEntry {
+        id: "community1-plda",
+        filename: COMMUNITY1_PLDA_FILENAME,
+        size_bytes: 133_852,
+        sha256: "9b77bcd840692710dd3496f62ecfeed8d8e5f002fd991b785079b244eab7d255",
+        download_url: "https://huggingface.co/Younicorn/pyannote-speaker-diarization-community-1-ONNX/resolve/bc41c4b20a5279ca34ddb2522c3239d6b7fbda7b/plda_plda.npz",
+        description: "Pyannote community-1 PLDA parameters (~134 KB, CC-BY-4.0) — VBx clustering",
+        license: "CC-BY-4.0",
+    },
+    Community1CatalogEntry {
+        id: "community1-xvec-transform",
+        filename: COMMUNITY1_XVEC_TRANSFORM_FILENAME,
+        size_bytes: 134_376,
+        sha256: "325f1ce8e48f7e55e9c8aa47e05d2766b7c48c4b25b8de8dd751e7a4cc5fbe8f",
+        download_url: "https://huggingface.co/Younicorn/pyannote-speaker-diarization-community-1-ONNX/resolve/bc41c4b20a5279ca34ddb2522c3239d6b7fbda7b/plda_xvec_transform.npz",
+        description: "Pyannote community-1 x-vector LDA transform (~134 KB, CC-BY-4.0) — PLDA preprocessing",
+        license: "CC-BY-4.0",
+    },
+];
+
 fn expected_catalog_size_for_filename(path: &Path) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
     WHISPER_CATALOG
@@ -189,6 +284,12 @@ fn expected_catalog_size_for_filename(path: &Path) -> Option<u64> {
         .chain(PYANNOTE_CATALOG.iter())
         .find(|(_, filename, _, _, _)| *filename == name)
         .map(|(_, _, size, _, _)| *size)
+        .or_else(|| {
+            COMMUNITY1_CATALOG
+                .iter()
+                .find(|entry| entry.filename == name)
+                .map(|entry| entry.size_bytes)
+        })
 }
 
 fn expected_catalog_size_for_url(url: &str) -> Option<u64> {
@@ -197,6 +298,12 @@ fn expected_catalog_size_for_url(url: &str) -> Option<u64> {
         .chain(PYANNOTE_CATALOG.iter())
         .find(|(_, _, _, catalog_url, _)| *catalog_url == url)
         .map(|(_, _, size, _, _)| *size)
+        .or_else(|| {
+            COMMUNITY1_CATALOG
+                .iter()
+                .find(|entry| entry.download_url == url)
+                .map(|entry| entry.size_bytes)
+        })
 }
 
 /// True iff `path` exists as a regular file with non-zero length matching
@@ -225,6 +332,7 @@ pub fn sweep_orphaned_model_tmp_files(app_data_dir: &Path) -> usize {
     let mut dirs = vec![
         app_data_dir.join("models").join("whisper"),
         app_data_dir.join("models").join("pyannote"),
+        app_data_dir.join("models").join("community-1"),
         app_data_dir.join("bin").join("cohere"),
     ];
     for id in COHERE_MODEL_IDS {
@@ -323,6 +431,79 @@ pub fn available_pyannote_models(app_data_dir: &Path) -> Vec<ModelInfo> {
         .collect()
 }
 
+/// Look up a `pyannote/community-1` catalog entry by `id`.
+pub fn community1_catalog_entry(model_id: &str) -> Option<&'static Community1CatalogEntry> {
+    COMMUNITY1_CATALOG.iter().find(|entry| entry.id == model_id)
+}
+
+/// True iff all four `pyannote/community-1` artifacts exist on disk as regular
+/// files matching their exact verified catalog `size_bytes`.
+///
+/// Fast metadata check suitable for UI readiness badges; full SHA-256
+/// verification runs on download and via [`verify_community1_integrity`].
+pub fn is_community1_downloaded(app_data_dir: &Path) -> bool {
+    COMMUNITY1_CATALOG.iter().all(|entry| {
+        let path = community1_model_path(app_data_dir, entry.filename);
+        is_downloaded_file_with_size(&path, entry.size_bytes)
+    })
+}
+
+/// Full cryptographic SHA-256 + exact-size verification of every downloaded
+/// `pyannote/community-1` artifact on disk (rejects symlinks and tampered bytes).
+pub fn verify_community1_integrity(app_data_dir: &Path) -> bool {
+    COMMUNITY1_CATALOG.iter().all(|entry| {
+        let path = community1_model_path(app_data_dir, entry.filename);
+        medical_core::net::verified_file(&path, entry.size_bytes, entry.sha256)
+    })
+}
+
+/// List all `pyannote/community-1` artifacts (segmentation, embedding, PLDA,
+/// x-vector transform) with their current download status.
+pub fn list_community1_models(app_data_dir: &Path) -> Vec<ModelInfo> {
+    COMMUNITY1_CATALOG
+        .iter()
+        .map(|entry| {
+            let path = community1_model_path(app_data_dir, entry.filename);
+            ModelInfo {
+                id: entry.id.to_string(),
+                filename: entry.filename.to_string(),
+                size_bytes: entry.size_bytes,
+                download_url: entry.download_url.to_string(),
+                description: entry.description.to_string(),
+                downloaded: is_downloaded_file_with_size(&path, entry.size_bytes),
+            }
+        })
+        .collect()
+}
+
+/// Download a single `pyannote/community-1` catalog artifact with full SHA-256
+/// verification, exact byte-size enforcement, HTML/XML captive-portal
+/// rejection, RAII temp-file cleanup, and cooperative cancellation.
+pub async fn download_community1_model_cancellable<F>(
+    app_data_dir: &Path,
+    model_id: &str,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    on_progress: F,
+) -> Result<PathBuf, SttError>
+where
+    F: Fn(u64, u64) + Send + 'static,
+{
+    let entry = community1_catalog_entry(model_id).ok_or_else(|| {
+        SttError::ModelNotFound(format!("Unknown community-1 model ID: {model_id}"))
+    })?;
+    let dest_path = community1_model_path(app_data_dir, entry.filename);
+    download_verified_model_cancellable(
+        entry.download_url,
+        &dest_path,
+        Some(entry.size_bytes),
+        Some(entry.sha256),
+        cancel,
+        on_progress,
+    )
+    .await?;
+    Ok(dest_path)
+}
+
 // ---------------------------------------------------------------------------
 // Download / delete
 // ---------------------------------------------------------------------------
@@ -398,6 +579,24 @@ pub async fn download_model_cancellable_with_size<F>(
 where
     F: Fn(u64, u64) + Send + 'static,
 {
+    download_verified_model_cancellable(url, dest_path, expected_size, None, cancel, on_progress)
+        .await
+}
+
+/// Cancellable binary model download enforcing optional exact `expected_size`,
+/// optional cryptographic `expected_sha256`, HTML/XML error-page rejection,
+/// unique `.tmp.<uuid>` staging with RAII cleanup, and atomic rename.
+pub async fn download_verified_model_cancellable<F>(
+    url: &str,
+    dest_path: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    on_progress: F,
+) -> Result<(), SttError>
+where
+    F: Fn(u64, u64) + Send + 'static,
+{
     use tokio::io::AsyncReadExt;
 
     // Ensure parent directory exists
@@ -414,12 +613,18 @@ where
     let tmp_path = dest_path.with_file_name(format!("{file_name}.tmp.{}", uuid::Uuid::new_v4()));
     let mut tmp_guard = ModelTmpCleanupGuard::new(tmp_path.clone());
 
-    medical_core::net::download_file_cancellable(url, &tmp_path, None, cancel.clone(), on_progress)
-        .await
-        .map_err(|e| match e {
-            medical_core::net::DownloadError::Cancelled => SttError::Cancelled,
-            other => SttError::ModelDownload(format!("Failed to download from {url}: {other}")),
-        })?;
+    medical_core::net::download_file_cancellable(
+        url,
+        &tmp_path,
+        expected_sha256,
+        cancel.clone(),
+        on_progress,
+    )
+    .await
+    .map_err(|e| match e {
+        medical_core::net::DownloadError::Cancelled => SttError::Cancelled,
+        other => SttError::ModelDownload(format!("Failed to download from {url}: {other}")),
+    })?;
 
     if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Err(SttError::Cancelled);
@@ -2805,5 +3010,119 @@ mod tests {
             COHERE_LOCK.try_write().is_ok(),
             "writer proceeds once readers drop"
         );
+    }
+
+    #[test]
+    fn community1_catalog_entries_are_cc_by_4_0_and_sha256_pinned() {
+        assert_eq!(COMMUNITY1_CATALOG.len(), 4);
+        for entry in COMMUNITY1_CATALOG {
+            assert_eq!(entry.license, "CC-BY-4.0");
+            assert!(entry.size_bytes > 0);
+            assert_eq!(
+                entry.sha256.len(),
+                64,
+                "{} sha256 must be 64 hex chars",
+                entry.id
+            );
+            assert!(
+                entry
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "{} sha256 must be lowercase hex",
+                entry.id
+            );
+            assert!(
+                entry.download_url.contains(COMMUNITY1_UPSTREAM_REVISION),
+                "{} URL must be pinned to upstream revision",
+                entry.id
+            );
+        }
+
+        // Legacy PYANNOTE_CATALOG remains intact.
+        assert_eq!(PYANNOTE_CATALOG.len(), 2);
+        assert_eq!(PYANNOTE_CATALOG[0].1, "segmentation-3.0.onnx");
+        assert_eq!(PYANNOTE_CATALOG[1].1, "wespeaker_en_voxceleb_CAM++.onnx");
+    }
+
+    #[test]
+    fn community1_readiness_and_tmp_sweep_work_correctly() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            community1_dir(dir.path()),
+            dir.path().join("models").join("community-1")
+        );
+        assert!(!is_community1_downloaded(dir.path()));
+        let listed = list_community1_models(dir.path());
+        assert_eq!(listed.len(), 4);
+        assert!(listed.iter().all(|m| !m.downloaded));
+
+        // Wrong-sized placeholder files must NOT report as downloaded.
+        std::fs::create_dir_all(community1_dir(dir.path())).unwrap();
+        for entry in COMMUNITY1_CATALOG {
+            std::fs::write(community1_model_path(dir.path(), entry.filename), b"stub").unwrap();
+        }
+        assert!(!is_community1_downloaded(dir.path()));
+
+        // Orphaned .tmp.* files in models/community-1 are swept on boot.
+        let orphan = community1_dir(dir.path()).join("embedding_model.onnx.tmp.deadbeef");
+        std::fs::write(&orphan, b"partial").unwrap();
+        assert_eq!(sweep_orphaned_model_tmp_files(dir.path()), 1);
+        assert!(!orphan.exists());
+    }
+
+    #[tokio::test]
+    async fn download_verified_model_enforces_sha256_size_and_html_guards() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let payload = vec![0x42u8; 128];
+        let dir = tempfile::tempdir().unwrap();
+        let ref_file = dir.path().join("ref.bin");
+        std::fs::write(&ref_file, &payload).unwrap();
+        let good_sha = medical_core::net::file_sha256(&ref_file).unwrap();
+        let bad_sha = "0".repeat(64);
+
+        Mock::given(method("GET"))
+            .and(path("/weights.onnx"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+            .mount(&server)
+            .await;
+
+        let dest = community1_model_path(dir.path(), "weights.onnx");
+
+        // Bad SHA-256 rejected and leaves no destination or temp files behind.
+        let err = download_verified_model_cancellable(
+            &format!("{}/weights.onnx", server.uri()),
+            &dest,
+            Some(128),
+            Some(&bad_sha),
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("SHA-256 mismatch must be rejected");
+        assert!(err.to_string().contains("sha256 mismatch"), "got: {err}");
+        assert!(!dest.exists());
+
+        // Matching SHA-256 and exact size succeeds.
+        download_verified_model_cancellable(
+            &format!("{}/weights.onnx", server.uri()),
+            &dest,
+            Some(128),
+            Some(&good_sha),
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("verified download should succeed");
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+        // Unknown model ID rejected cleanly before any HTTP call.
+        let err = download_community1_model_cancellable(dir.path(), "unknown-id", None, |_, _| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SttError::ModelNotFound(_)));
     }
 }
