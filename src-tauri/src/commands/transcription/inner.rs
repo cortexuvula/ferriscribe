@@ -654,10 +654,10 @@ pub async fn transcribe_recording_inner(
     let mut is_paired = false;
     let remote_entries: Option<Vec<medical_core::types::vocabulary::VocabularyEntry>> =
         if vocab_enabled {
-            if let Some(conn) = crate::state::load_paired_connection_offload().await {
+            if let Some(conn) = state.pairing_cache.load_paired_connection().await {
                 is_paired = true;
                 if conn.ports.vocab.is_some() {
-                    let bearer = crate::state::load_sharing_bearer_offload().await;
+                    let bearer = state.pairing_cache.load_sharing_bearer().await;
                     if let Some(remote) = crate::vocab_remote::VocabRemote::from(
                         &conn,
                         bearer,

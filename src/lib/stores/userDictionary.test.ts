@@ -15,7 +15,7 @@ const mockSpell = {
   addToUserDict: vi.fn<(word: string) => Promise<boolean>>(),
   removeFromUserDict: vi.fn<(word: string) => Promise<boolean>>(),
   reloadUserWords: vi.fn<() => Promise<void>>(),
-  setUserWords: undefined as ((words: string[]) => void) | undefined,
+  setUserWords: vi.fn<(words: string[]) => void>(),
 };
 
 vi.mock('../components/rich_editor/spellcheck/spellchecker', () => ({
@@ -27,7 +27,6 @@ import { userDictionary } from './userDictionary.svelte';
 beforeEach(() => {
   vi.clearAllMocks();
   mockSpell.ready = false;
-  mockSpell.setUserWords = undefined;
   mockSpell.addToUserDict.mockResolvedValue(true);
   mockSpell.removeFromUserDict.mockResolvedValue(true);
   mockSpell.reloadUserWords.mockResolvedValue(undefined);
@@ -88,12 +87,10 @@ describe('userDictionary store', () => {
   });
 
   it('updates words incrementally in sorted order on add/remove without setting loading or refetching', async () => {
-    const setUserWords = vi.fn();
-    mockSpell.setUserWords = setUserWords;
     mockListUserDict.mockResolvedValueOnce(['atenolol', 'metformin']);
     await userDictionary.load();
-    expect(setUserWords).toHaveBeenCalledWith(['atenolol', 'metformin']);
-    setUserWords.mockClear();
+    expect(mockSpell.setUserWords).toHaveBeenCalledWith(['atenolol', 'metformin']);
+    mockSpell.setUserWords.mockClear();
 
     const added = await userDictionary.add('  Lisinopril  ');
     expect(added).toBe(true);
@@ -102,7 +99,7 @@ describe('userDictionary store', () => {
     expect(mockAddUserDict).toHaveBeenCalledWith('Lisinopril');
     expect(userDictionary.words).toEqual(['atenolol', 'Lisinopril', 'metformin']);
     expect(userDictionary.count).toBe(3);
-    expect(setUserWords).toHaveBeenCalledWith(['atenolol', 'Lisinopril', 'metformin']);
+    expect(mockSpell.setUserWords).toHaveBeenCalledWith(['atenolol', 'Lisinopril', 'metformin']);
 
     // Duplicate add (backend returns false) leaves list unchanged.
     mockAddUserDict.mockResolvedValueOnce(false);
@@ -111,7 +108,7 @@ describe('userDictionary store', () => {
     expect(userDictionary.words).toEqual(['atenolol', 'Lisinopril', 'metformin']);
 
     // Incremental remove.
-    setUserWords.mockClear();
+    mockSpell.setUserWords.mockClear();
     const removed = await userDictionary.remove('Lisinopril');
     expect(removed).toBe(true);
     expect(userDictionary.loading).toBe(false);
@@ -119,44 +116,40 @@ describe('userDictionary store', () => {
     expect(mockRemoveUserDict).toHaveBeenCalledWith('Lisinopril');
     expect(userDictionary.words).toEqual(['atenolol', 'metformin']);
     expect(userDictionary.count).toBe(2);
-    expect(setUserWords).toHaveBeenCalledWith(['atenolol', 'metformin']);
+    expect(mockSpell.setUserWords).toHaveBeenCalledWith(['atenolol', 'metformin']);
   });
 
-  it('falls back to spell.addToUserDict/removeFromUserDict when setUserWords is absent', async () => {
-    mockListUserDict.mockResolvedValueOnce(['atenolol']);
-    await userDictionary.load();
+  it('delegates add/remove to spellchecker when store is unloaded without triggering listUserDict', async () => {
+    expect(userDictionary.loaded).toBe(false);
 
-    await userDictionary.add('metformin');
+    const added = await userDictionary.add('  metformin  ');
+    expect(added).toBe(true);
     expect(mockSpell.addToUserDict).toHaveBeenCalledWith('metformin');
     expect(mockAddUserDict).not.toHaveBeenCalled();
-    expect(userDictionary.words).toEqual(['atenolol', 'metformin']);
+    expect(mockListUserDict).not.toHaveBeenCalled();
+    expect(userDictionary.loaded).toBe(false);
+    expect(userDictionary.count).toBeNull();
 
-    await userDictionary.remove('atenolol');
-    expect(mockSpell.removeFromUserDict).toHaveBeenCalledWith('atenolol');
+    const removed = await userDictionary.remove('metformin');
+    expect(removed).toBe(true);
+    expect(mockSpell.removeFromUserDict).toHaveBeenCalledWith('metformin');
     expect(mockRemoveUserDict).not.toHaveBeenCalled();
-    expect(userDictionary.words).toEqual(['metformin']);
+    expect(mockListUserDict).not.toHaveBeenCalled();
+    expect(userDictionary.loaded).toBe(false);
   });
 
-  it('refresh() pushes to setUserWords without triggering reloadUserWords, and skips reloadUserWords when spell is not ready', async () => {
-    // Without setUserWords and spell.ready=false: must NOT call reloadUserWords (avoids eager nspell load).
+  it('refresh() pushes directly to setUserWords without triggering reloadUserWords', async () => {
     mockListUserDict.mockResolvedValueOnce(['ozempic']);
     await userDictionary.refresh();
     expect(userDictionary.words).toEqual(['ozempic']);
+    expect(mockSpell.setUserWords).toHaveBeenCalledWith(['ozempic']);
     expect(mockSpell.reloadUserWords).not.toHaveBeenCalled();
 
-    // Without setUserWords and spell.ready=true: falls back to reloadUserWords().
     mockSpell.ready = true;
-    mockListUserDict.mockResolvedValueOnce(['ozempic', 'wegovy']);
-    await userDictionary.refresh();
-    expect(mockSpell.reloadUserWords).toHaveBeenCalledTimes(1);
-
-    // With setUserWords present: pushes directly and never calls reloadUserWords().
-    mockSpell.reloadUserWords.mockClear();
-    const setUserWords = vi.fn();
-    mockSpell.setUserWords = setUserWords;
+    mockSpell.setUserWords.mockClear();
     mockListUserDict.mockResolvedValueOnce(['ozempic', 'rybelsus', 'wegovy']);
     await userDictionary.refresh();
-    expect(setUserWords).toHaveBeenCalledWith(['ozempic', 'rybelsus', 'wegovy']);
+    expect(mockSpell.setUserWords).toHaveBeenCalledWith(['ozempic', 'rybelsus', 'wegovy']);
     expect(mockSpell.reloadUserWords).not.toHaveBeenCalled();
   });
 
@@ -176,5 +169,6 @@ describe('userDictionary store', () => {
     await loadPromise;
 
     expect(userDictionary.words).toEqual(['lisinopril', 'metformin']);
+    expect(mockSpell.setUserWords).toHaveBeenCalledWith(['lisinopril', 'metformin']);
   });
 });

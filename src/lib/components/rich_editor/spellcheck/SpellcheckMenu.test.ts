@@ -7,8 +7,18 @@ import type { SpellcheckContextMenuRequest } from './spellcheck_extension';
 const suggestSpy = vi.fn<(_word: string, _max?: number) => string[]>(() => []);
 const suggestAsyncSpy = vi.fn<(_word: string, _max?: number) => Promise<string[]>>();
 const addToUserDictSpy = vi.fn<(_word: string) => Promise<boolean>>(async () => true);
+const setUserWordsSpy = vi.fn<(_words: string[]) => void>();
 const ignoreInSessionSpy = vi.fn<(_word: string) => void>();
 const requestRescanSpy = vi.fn();
+const mockListUserDict = vi.fn<() => Promise<string[]>>(async () => []);
+const mockAddUserDict = vi.fn<(_word: string) => Promise<boolean>>(async () => true);
+const mockRemoveUserDict = vi.fn<(_word: string) => Promise<boolean>>(async () => true);
+
+vi.mock('../../../api/userDictionary', () => ({
+  listUserDict: () => mockListUserDict(),
+  addUserDict: (word: string) => mockAddUserDict(word),
+  removeUserDict: (word: string) => mockRemoveUserDict(word),
+}));
 
 vi.mock('./spellchecker', () => ({
   getSpellchecker: () => ({
@@ -22,7 +32,7 @@ vi.mock('./spellchecker', () => ({
     removeFromUserDict: async () => true,
     ignoreInSession: ignoreInSessionSpy,
     setMedicalEnabled: () => {},
-    setUserWords: () => {},
+    setUserWords: setUserWordsSpy,
     reloadUserWords: async () => {},
   }),
 }));
@@ -32,9 +42,15 @@ vi.mock('./spellcheck_extension', () => ({
 }));
 
 import SpellcheckMenu from './SpellcheckMenu.svelte';
+import { userDictionary } from '../../../stores/userDictionary.svelte';
 
 beforeEach(() => {
   vi.clearAllMocks();
+  addToUserDictSpy.mockResolvedValue(true);
+  mockListUserDict.mockResolvedValue([]);
+  mockAddUserDict.mockResolvedValue(true);
+  mockRemoveUserDict.mockResolvedValue(true);
+  userDictionary.reset();
 });
 
 afterEach(() => {
@@ -170,12 +186,37 @@ describe('SpellcheckMenu async suggestions, Escape guard, and O(D) rescan', () =
 
     await fireEvent.click(getByText(/Add “myword” to dictionary/));
     expect(addToUserDictSpy).toHaveBeenCalledWith('myword');
+    expect(mockListUserDict).not.toHaveBeenCalled();
     expect(requestRescanSpy).toHaveBeenCalledWith({ removeWord: 'myword' });
 
     requestRescanSpy.mockClear();
     await fireEvent.click(getByText('Ignore (session)'));
     expect(ignoreInSessionSpy).toHaveBeenCalledWith('myword');
     expect(requestRescanSpy).toHaveBeenCalledWith({ removeWord: 'myword' });
+  });
+
+  it('keeps loaded userDictionary store and spellchecker live-synced without redundant listUserDict IPC', async () => {
+    mockListUserDict.mockResolvedValueOnce(['atenolol']);
+    await userDictionary.load();
+    setUserWordsSpy.mockClear();
+
+    suggestAsyncSpy.mockResolvedValue([]);
+    const onClose = vi.fn();
+    const { getByText } = render(SpellcheckMenu, {
+      editor: null,
+      request: { word: 'metformin', from: 1, to: 10, clientX: 10, clientY: 10 },
+      onClose,
+    });
+    await tick();
+
+    await fireEvent.click(getByText(/Add “metformin” to dictionary/));
+    expect(mockAddUserDict).toHaveBeenCalledWith('metformin');
+    expect(mockListUserDict).toHaveBeenCalledTimes(1); // no redundant reload
+    expect(userDictionary.words).toEqual(['atenolol', 'metformin']);
+    expect(userDictionary.count).toBe(2);
+    expect(setUserWordsSpy).toHaveBeenCalledWith(['atenolol', 'metformin']);
+    expect(requestRescanSpy).toHaveBeenCalledWith({ removeWord: 'metformin' });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('sanitizes errors logged when addToUserDict rejects (PHI-safe)', async () => {

@@ -2,16 +2,6 @@ import { addUserDict, listUserDict, removeUserDict } from '../api/userDictionary
 import { getSpellchecker } from '../components/rich_editor/spellcheck/spellchecker';
 import { sanitizedErr } from '../utils/sanitizedErr';
 
-type SpellcheckerWithSync = ReturnType<typeof getSpellchecker> & {
-  setUserWords?: (words: string[]) => void;
-};
-
-function hasSetUserWords(
-  spell: SpellcheckerWithSync,
-): spell is SpellcheckerWithSync & { setUserWords: (words: string[]) => void } {
-  return 'setUserWords' in spell && typeof spell.setUserWords === 'function';
-}
-
 function compareCaseInsensitive(a: string, b: string): number {
   const la = a.toLowerCase();
   const lb = b.toLowerCase();
@@ -115,10 +105,7 @@ class UserDictionaryStore {
         this.loaded = true;
         this.loadError = null;
 
-        const spell = getSpellchecker() as SpellcheckerWithSync;
-        if (hasSetUserWords(spell)) {
-          spell.setUserWords(next);
-        }
+        getSpellchecker().setUserWords(next);
         return next;
       } catch (err) {
         if (epoch === this.loadEpoch) {
@@ -145,12 +132,7 @@ class UserDictionaryStore {
    * spellchecker without eagerly loading `nspell` before an editor mounts.
    */
   async refresh(): Promise<string[]> {
-    const words = await this.load(true);
-    const spell = getSpellchecker() as SpellcheckerWithSync;
-    if (!hasSetUserWords(spell) && spell.ready) {
-      await spell.reloadUserWords();
-    }
-    return words;
+    return this.load(true);
   }
 
   /**
@@ -161,9 +143,8 @@ class UserDictionaryStore {
     const trimmed = word.trim();
     if (!trimmed) return false;
 
-    const spell = getSpellchecker() as SpellcheckerWithSync;
-    const useDirectApi = this.loaded && hasSetUserWords(spell);
-    const added = useDirectApi
+    const spell = getSpellchecker();
+    const added = this.loaded
       ? await addUserDict(trimmed)
       : await spell.addToUserDict(trimmed);
 
@@ -175,9 +156,7 @@ class UserDictionaryStore {
 
     if (added && this.loaded) {
       this.words = insertWordSorted(this.words, trimmed);
-      if (hasSetUserWords(spell)) {
-        spell.setUserWords(this.words);
-      }
+      spell.setUserWords(this.words);
     }
 
     return added;
@@ -188,9 +167,8 @@ class UserDictionaryStore {
    * incrementally without refetching the full list.
    */
   async remove(word: string): Promise<boolean> {
-    const spell = getSpellchecker() as SpellcheckerWithSync;
-    const useDirectApi = this.loaded && hasSetUserWords(spell);
-    const removed = useDirectApi
+    const spell = getSpellchecker();
+    const removed = this.loaded
       ? await removeUserDict(word)
       : await spell.removeFromUserDict(word);
 
@@ -205,9 +183,7 @@ class UserDictionaryStore {
       if (next !== this.words) {
         this.words = next;
       }
-      if (hasSetUserWords(spell)) {
-        spell.setUserWords(this.words);
-      }
+      spell.setUserWords(this.words);
     }
 
     return removed;

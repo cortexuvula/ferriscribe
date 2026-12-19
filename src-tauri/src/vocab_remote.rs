@@ -43,21 +43,31 @@ impl<'a> VocabRemote<'a> {
         })
     }
 
-    async fn base_url(&self) -> AppResult<String> {
+    fn endpoint(&self) -> AppResult<RemoteEndpoint> {
         let port = self
             .conn
             .ports
             .vocab
             .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
-        let ep = RemoteEndpoint {
+        Ok(RemoteEndpoint {
             lan: self.conn.lan.clone(),
             tailscale: self.conn.tailscale.clone(),
             port,
             bearer: None,
-        };
-        ep.resolve_base_url()
+        })
+    }
+
+    async fn base_url(&self) -> AppResult<String> {
+        self.endpoint()?
+            .resolve_base_url()
             .await
             .map_err(|e| AppError::Other(format!("paired server unreachable: {:?}", e.reason)))
+    }
+
+    fn invalidate_base_url(&self) {
+        if let Ok(ep) = self.endpoint() {
+            ep.invalidate_cached_url();
+        }
     }
 
     /// List vocabulary entries from the office server, optionally filtered by
@@ -102,7 +112,10 @@ impl<'a> VocabRemote<'a> {
             .bearer_auth(&self.bearer)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("vocab list: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("vocab list: {e}"))
+            })?;
         check_status(&resp).await?;
         resp.json::<Vec<VocabularyEntry>>()
             .await
@@ -120,7 +133,10 @@ impl<'a> VocabRemote<'a> {
             .bearer_auth(&self.bearer)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("vocab count: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("vocab count: {e}"))
+            })?;
         check_status(&resp).await?;
         resp.json::<(u32, u32)>()
             .await
@@ -139,7 +155,10 @@ impl<'a> VocabRemote<'a> {
             .json(body)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("vocab insert: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("vocab insert: {e}"))
+            })?;
         check_status(&resp).await?;
         resp.json::<VocabularyEntry>()
             .await
@@ -164,7 +183,10 @@ impl<'a> VocabRemote<'a> {
             .json(body)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("vocab upsert: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("vocab upsert: {e}"))
+            })?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return self.upsert_fallback_insert_or_update(&base, body).await;
         }
@@ -188,7 +210,10 @@ impl<'a> VocabRemote<'a> {
             .json(body)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("vocab insert: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("vocab insert: {e}"))
+            })?;
         if resp.status() == reqwest::StatusCode::CONFLICT {
             let existing = self
                 .list(None)
@@ -221,7 +246,10 @@ impl<'a> VocabRemote<'a> {
             .json(body)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("vocab update: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("vocab update: {e}"))
+            })?;
         check_status(&resp).await?;
         resp.json::<VocabularyEntry>()
             .await
@@ -239,7 +267,10 @@ impl<'a> VocabRemote<'a> {
             .bearer_auth(&self.bearer)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("vocab delete: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("vocab delete: {e}"))
+            })?;
         check_status(&resp).await?;
         Ok(())
     }
@@ -255,7 +286,10 @@ impl<'a> VocabRemote<'a> {
             .bearer_auth(&self.bearer)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("vocab delete_all: {e}")))?;
+            .map_err(|e| {
+                self.invalidate_base_url();
+                AppError::Other(format!("vocab delete_all: {e}"))
+            })?;
         check_status(&resp).await?;
         resp.json::<u32>()
             .await

@@ -16,11 +16,14 @@ use crate::vocab_remote::{UpsertBody as RemoteUpsert, VocabRemote};
 /// Returns `Some((conn, bearer))` when this client is paired with an office
 /// server that advertised a vocab CRUD API. Vocabulary commands route
 /// through HTTP in that case; otherwise they operate on the local SQLite
-/// repo.
-async fn paired_vocab_target() -> Option<(crate::commands::sharing::PairedConnection, String)> {
-    let conn = state::load_paired_connection_offload().await?;
+/// repo. Reads pairing metadata and bearer through `pairing_cache` to avoid
+/// redundant disk reads and keychain IPC on repeated calls.
+async fn paired_vocab_target(
+    pairing_cache: &Arc<state::PairingCache>,
+) -> Option<(crate::commands::sharing::PairedConnection, String)> {
+    let conn = pairing_cache.load_paired_connection().await?;
     conn.ports.vocab?;
-    let bearer = state::load_sharing_bearer_offload().await?;
+    let bearer = pairing_cache.load_sharing_bearer().await?;
     Some((conn, bearer))
 }
 
@@ -33,7 +36,7 @@ pub async fn list_vocabulary_entries(
     state: tauri::State<'_, AppState>,
     category: Option<String>,
 ) -> AppResult<Vec<VocabularyEntry>> {
-    if let Some((conn, bearer)) = paired_vocab_target().await {
+    if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
         let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
         return remote.list(category.as_deref()).await;
@@ -68,7 +71,7 @@ pub async fn add_vocabulary_entry(
     priority: Option<i32>,
     enabled: Option<bool>,
 ) -> AppResult<VocabularyEntry> {
-    if let Some((conn, bearer)) = paired_vocab_target().await {
+    if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
         let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
         let body = RemoteUpsert {
@@ -138,7 +141,7 @@ pub async fn update_vocabulary_entry(
     enabled: Option<bool>,
 ) -> AppResult<VocabularyEntry> {
     let uuid = Uuid::parse_str(&id).map_err(|e| AppError::Other(format!("Invalid ID: {e}")))?;
-    if let Some((conn, bearer)) = paired_vocab_target().await {
+    if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
         let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
         let body = RemoteUpsert {
@@ -186,7 +189,7 @@ pub async fn delete_vocabulary_entry(
     id: String,
 ) -> AppResult<()> {
     let uuid = Uuid::parse_str(&id).map_err(|e| AppError::Other(format!("Invalid ID: {e}")))?;
-    if let Some((conn, bearer)) = paired_vocab_target().await {
+    if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
         let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
         return remote.delete(uuid).await;
@@ -203,7 +206,7 @@ pub async fn delete_vocabulary_entry(
 /// Delete all vocabulary entries.
 #[tauri::command]
 pub async fn delete_all_vocabulary_entries(state: tauri::State<'_, AppState>) -> AppResult<u32> {
-    if let Some((conn, bearer)) = paired_vocab_target().await {
+    if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
         let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
         return remote.delete_all().await;
@@ -220,7 +223,7 @@ pub async fn delete_all_vocabulary_entries(state: tauri::State<'_, AppState>) ->
 /// Get vocabulary counts as `(total, enabled)`.
 #[tauri::command]
 pub async fn get_vocabulary_count(state: tauri::State<'_, AppState>) -> AppResult<(u32, u32)> {
-    if let Some((conn, bearer)) = paired_vocab_target().await {
+    if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
         let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
         return remote.count().await;
@@ -291,7 +294,7 @@ pub async fn import_vocabulary_json(
         .collect();
 
     let count = entries.len() as u32;
-    if let Some((conn, bearer)) = paired_vocab_target().await {
+    if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
         let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
         for entry in &entries {
@@ -332,19 +335,20 @@ pub async fn export_vocabulary_json(
     file_path: String,
 ) -> AppResult<u32> {
     let file_path = crate::commands::validate_user_path(&file_path)?;
-    let entries: Vec<VocabularyEntry> = if let Some((conn, bearer)) = paired_vocab_target().await {
-        let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
-            .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
-        remote.list(None).await?
-    } else {
-        let db = Arc::clone(&state.db);
-        tokio::task::spawn_blocking(move || {
-            let conn = db.conn()?;
-            VocabularyRepo::list_all(&conn).map_err(AppError::from)
-        })
-        .await
-        .map_err(crate::commands::join_err)??
-    };
+    let entries: Vec<VocabularyEntry> =
+        if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
+            let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
+                .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
+            remote.list(None).await?
+        } else {
+            let db = Arc::clone(&state.db);
+            tokio::task::spawn_blocking(move || {
+                let conn = db.conn()?;
+                VocabularyRepo::list_all(&conn).map_err(AppError::from)
+            })
+            .await
+            .map_err(crate::commands::join_err)??
+        };
 
     let count = entries.len() as u32;
     let export = serde_json::json!({
@@ -375,19 +379,20 @@ pub async fn test_vocabulary_correction(
     state: tauri::State<'_, AppState>,
     text: String,
 ) -> AppResult<CorrectionResult> {
-    let entries: Vec<VocabularyEntry> = if let Some((conn, bearer)) = paired_vocab_target().await {
-        let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
-            .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
-        remote.list_enabled().await?
-    } else {
-        let db = Arc::clone(&state.db);
-        tokio::task::spawn_blocking(move || {
-            let conn = db.conn()?;
-            VocabularyRepo::list_enabled(&conn).map_err(AppError::from)
-        })
-        .await
-        .map_err(crate::commands::join_err)??
-    };
+    let entries: Vec<VocabularyEntry> =
+        if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
+            let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
+                .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
+            remote.list_enabled().await?
+        } else {
+            let db = Arc::clone(&state.db);
+            tokio::task::spawn_blocking(move || {
+                let conn = db.conn()?;
+                VocabularyRepo::list_enabled(&conn).map_err(AppError::from)
+            })
+            .await
+            .map_err(crate::commands::join_err)??
+        };
 
     tokio::task::spawn_blocking(move || vocabulary_corrector::apply_corrections(&text, &entries))
         .await

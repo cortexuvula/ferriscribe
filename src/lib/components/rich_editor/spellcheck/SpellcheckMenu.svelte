@@ -16,6 +16,7 @@
     requestSpellcheckRescan,
     type SpellcheckContextMenuRequest,
   } from './spellcheck_extension';
+  import { userDictionary } from '../../../stores/userDictionary.svelte';
   import { sanitizedErr } from '../../../utils/sanitizedErr';
 
   interface Props {
@@ -112,7 +113,7 @@
     if (!request) return;
     const word = request.word;
     try {
-      await spell.addToUserDict(word);
+      await userDictionary.add(word);
       // Strip matching decorations in O(D) across all active editors.
       requestSpellcheckRescan({ removeWord: word });
     } catch (err) {
