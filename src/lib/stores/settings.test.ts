@@ -67,6 +67,12 @@ describe('SettingsStore — subscribe / notify', () => {
     expect(sampleConfig.backup_source_qualification).toBeNull();
   });
 
+  it('defaults diarization options to streaming on and LLM refine/role labels off', () => {
+    expect(sampleConfig.diarization_streaming).toBe(true);
+    expect(sampleConfig.diarization_llm_refine).toBe(false);
+    expect(sampleConfig.diarization_role_labels).toBe(false);
+  });
+
   it('discards an older settings load and a load whose owner stopped', async () => {
     let first!: (config: AppConfig) => void;
     let second!: (config: AppConfig) => void;

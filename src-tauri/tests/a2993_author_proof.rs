@@ -16,6 +16,8 @@ mod corpus_export;
 mod edit_coordinator;
 #[path = "../src/job_stages.rs"]
 mod job_stages;
+#[path = "../src/live_diarization.rs"]
+mod live_diarization;
 #[path = "../src/phi_safe_log.rs"]
 mod phi_safe_log;
 #[path = "../src/screen_capture.rs"]

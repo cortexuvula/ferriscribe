@@ -148,14 +148,21 @@ pub async fn start_recording(
     let friendly_name = capture_wav_filename(now);
     let wav_path = recordings_dir.join(format!("{}.wav", friendly_name));
 
-    // Read the configured input device and sample rate from settings.
-    let (input_device_name, sample_rate) = try_or_reset!(state, {
-        let config = crate::commands::load_app_config(&state.db, "audio").await?;
-        AppResult::Ok((
-            config.input_device.filter(|s| !s.is_empty()),
-            config.sample_rate,
-        ))
-    });
+    // Read the configured input device, sample rate, and live-diarization flags
+    // from settings.
+    let (input_device_name, sample_rate, live_diar_enabled, live_diar_max_speakers) =
+        try_or_reset!(state, {
+            let config = crate::commands::load_app_config(&state.db, "audio").await?;
+            AppResult::Ok((
+                config.input_device.filter(|s| !s.is_empty()),
+                config.sample_rate,
+                config.diarize && config.diarization_streaming,
+                config.max_speakers.map(|m| m as usize),
+            ))
+        });
+
+    let live_diar_mgr = Arc::clone(&state.live_diarization);
+    let live_diar_data_dir = state.data_dir.clone();
 
     // Capture values for logging before they move into closures.
     let device_name_for_log = input_device_name
@@ -189,9 +196,29 @@ pub async fn start_recording(
                 sample_rate,
                 ..CaptureConfig::default()
             };
-            let (handle, waveform_rx) =
-                medical_audio::capture::start_capture(&device, config, &wav_path_clone)
-                    .map_err(|e| AppError::audio_with_source(e.to_string(), e))?;
+            // Phase P4: attach live streaming diarization tap BEFORE the drain
+            // thread starts (using the actual negotiated sample rate & channel
+            // count) so frame 0 aligns 1:1 with the WAV file with zero missed
+            // initial chunks or mutex contention. Returns None cleanly when
+            // diarization models are absent.
+            let (handle, waveform_rx) = medical_audio::capture::start_capture_with_tap_factory(
+                &device,
+                config,
+                &wav_path_clone,
+                move |actual_rate, actual_channels| {
+                    if live_diar_enabled {
+                        live_diar_mgr.start(
+                            actual_rate,
+                            actual_channels,
+                            live_diar_data_dir,
+                            live_diar_max_speakers,
+                        )
+                    } else {
+                        None
+                    }
+                },
+            )
+            .map_err(|e| AppError::audio_with_source(e.to_string(), e))?;
             let health = handle.health();
             Ok((
                 SendCaptureHandle(Some(handle), Some(Arc::clone(&health))),
@@ -245,6 +272,9 @@ pub async fn start_recording(
             Err(e) => Some(AppError::MutexPoisoned(format!("current_recording: {e}"))),
         };
         if let Some(e) = rec_store_err {
+            drop(send_handle);
+            let live_diar = Arc::clone(&state.live_diarization);
+            let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
             *state.recording_active.lock().await = false;
             return Err(e);
         }
@@ -271,6 +301,8 @@ pub async fn start_recording(
         if let Ok(mut rec_lock) = state.current_recording.lock() {
             *rec_lock = None;
         }
+        let live_diar = Arc::clone(&state.live_diarization);
+        let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
         *state.recording_active.lock().await = false;
         return Err(e);
     }
@@ -427,10 +459,21 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
     let capture_health = wrapper.1.clone();
 
     // Drop the wrapper on a blocking worker so CaptureHandle::drop (which
-    // joins the drain thread) doesn't block the async runtime.
-    tokio::task::spawn_blocking(move || drop(wrapper))
-        .await
-        .map_err(|e| AppError::Other(format!("Stop task panicked: {e}")))?;
+    // joins the drain thread and drops any live-diarization audio tap sender)
+    // doesn't block the async runtime. Capture tap drop count right before
+    // dropping so `LiveDiarizationManager::finish_and_store` knows whether any
+    // tap chunks were lost to backpressure.
+    let tap_dropped_chunks = tokio::task::spawn_blocking(move || {
+        let dropped = wrapper
+            .0
+            .as_ref()
+            .map(|h| h.tap_dropped_chunks())
+            .unwrap_or(0);
+        drop(wrapper);
+        dropped
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("Stop task panicked: {e}")))?;
 
     // Final watchdog snapshot — post-join, so all drain-thread writes are in.
     let health_snap = capture_health
@@ -460,8 +503,13 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
         taken
     };
 
-    let current =
-        current.ok_or_else(|| AppError::audio("No current recording info found".to_string()))?;
+    let Some(current) = current else {
+        let live_diar = Arc::clone(&state.live_diarization);
+        let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+        return Err(AppError::audio(
+            "No current recording info found".to_string(),
+        ));
+    };
 
     // Compute duration excluding paused time.
     let total_pause = current.accumulated_pause
@@ -483,8 +531,27 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
         tracing::warn!(path = %current.wav_path.display(), "WAV file is empty — audio may not have been captured");
     }
 
-    let recording_uuid = Uuid::parse_str(&current.id)
-        .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
+    let recording_uuid = match Uuid::parse_str(&current.id) {
+        Ok(id) => id,
+        Err(e) => {
+            let live_diar = Arc::clone(&state.live_diarization);
+            let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+            return Err(AppError::Other(format!("invalid recording id: {e}")));
+        }
+    };
+
+    // Phase P4: finalize any active live streaming diarization worker (off the
+    // async runtime) now that CaptureHandle has dropped and closed the PCM tap.
+    // Fast (~<50 ms clustering); caches PrecomputedDiarization under
+    // `recording_uuid` for immediate consumption by transcription.
+    {
+        let live_diar = Arc::clone(&state.live_diarization);
+        let finish_id = recording_uuid;
+        let _ = tokio::task::spawn_blocking(move || {
+            live_diar.finish_and_store(finish_id, tap_dropped_chunks);
+        })
+        .await;
+    }
 
     // Build the Recording struct.
     let filename = current
@@ -855,11 +922,15 @@ pub async fn cancel_recording(state: tauri::State<'_, AppState>) -> AppResult<()
             // Nothing running. Also clear any stale current_recording slot
             // (e.g. a start that failed between storing the recording info
             // and publishing the handle).
-            let mut rec_lock = state
-                .current_recording
-                .lock()
-                .map_err(|e| AppError::MutexPoisoned(format!("current_recording: {e}")))?;
-            *rec_lock = None;
+            {
+                let mut rec_lock = state
+                    .current_recording
+                    .lock()
+                    .map_err(|e| AppError::MutexPoisoned(format!("current_recording: {e}")))?;
+                *rec_lock = None;
+            }
+            let live_diar = Arc::clone(&state.live_diarization);
+            let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
             return Err(AppError::audio("No active recording to cancel".to_string()));
         }
     };
@@ -896,6 +967,13 @@ async fn discard_cancelled_recording(state: &AppState) -> AppResult<Option<Curre
         rec_lock.take()
     };
     *state.recording_active.lock().await = false;
+
+    // Immediately cancel any active live-diarization worker and zeroize its
+    // in-RAM PCM buffers.
+    {
+        let live_diar = Arc::clone(&state.live_diarization);
+        let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+    }
 
     if let Some(current) = &taken {
         // Offload the artifact guard + full-file overwrite/fsync shred onto

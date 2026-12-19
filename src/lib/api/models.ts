@@ -12,6 +12,9 @@ export interface DownloadableModel {
   download_url: string;
   description: string;
   downloaded: boolean;
+  /** Optional model category returned by the backend (e.g. 'pyannote',
+   *  'pyannote-community1'). */
+  category?: string;
 }
 
 export async function listWhisperModels(): Promise<DownloadableModel[]> {

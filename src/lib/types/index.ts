@@ -208,6 +208,18 @@ export interface AppConfig {
    *  crates/core/src/types/settings.rs. Off = no speaker labels ever,
    *  regardless of downloaded models. */
   diarize: boolean;
+  /** Run live background diarization during recording for near-instant speaker
+   *  labels after stop (default true). Mirrors `diarization_streaming: bool`
+   *  in crates/core/src/types/settings.rs. */
+  diarization_streaming: boolean;
+  /** Refine speaker turn seams with local AI while preserving verbatim words
+   *  (default false). Mirrors `diarization_llm_refine: bool` in
+   *  crates/core/src/types/settings.rs. */
+  diarization_llm_refine: boolean;
+  /** Conservatively label speakers as Clinician / Patient when high confidence
+   *  using local AI (default false). Mirrors `diarization_role_labels: bool`
+   *  in crates/core/src/types/settings.rs. */
+  diarization_role_labels: boolean;
   custom_context_templates: ContextTemplate[];
   /** Selected specialty prompt-pack id; null = built-in family-medicine
    *  defaults. The pack's per-doc-type prompt artifacts override the

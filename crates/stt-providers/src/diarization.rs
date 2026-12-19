@@ -2,13 +2,15 @@
 //!
 //! Implements the pyannote pipeline directly in Rust (no Python dependency):
 //!
-//! 1. **Powerset speech activity + speaker segmentation** — pyannote
-//!    `segmentation-3.0` ONNX model processes overlapping 10-second sliding
-//!    windows (`HOP_FRAMES = 296` ≈ 4.995 s hop, exact multiple of `FRAME_SIZE`
-//!    so adjacent windows align sample-for-sample) of 16 kHz i16 audio. Its
-//!    output is a `(1, 589, 7)` log-softmax tensor per 10 s window, where each
-//!    of the 589 frames covers 270 samples starting at sample 721 and the 7
-//!    channels are pyannote's 3-speaker powerset classes:
+//! 1. **Batched parallel powerset segmentation** — pyannote `segmentation-3.0`
+//!    ONNX model processes overlapping 10-second sliding windows
+//!    (`HOP_FRAMES = 296` ≈ 4.995 s hop, exact multiple of `FRAME_SIZE` so
+//!    adjacent windows align sample-for-sample) in batches of `B = 4` across a
+//!    cached [`PrepackedWeights`] worker pool (`GraphOptimizationLevel::Level3`,
+//!    `intra_threads = 1` per worker) on normalized `[-1.0, 1.0]` 16 kHz audio.
+//!    Its output is a `(B, 589, 7)` log-softmax tensor, where each of the 589
+//!    frames covers 270 samples starting at sample 721 and the 7 channels are
+//!    pyannote's 3-speaker powerset classes:
 //!    `0 = {}`, `1 = {S0}`, `2 = {S1}`, `3 = {S2}`, `4 = {S0,S1}`,
 //!    `5 = {S0,S2}`, `6 = {S1,S2}`.
 //!    Slots are permuted per window, so adjacent overlapping windows are aligned
@@ -18,59 +20,52 @@
 //!    turn emission, but are excluded from embedding extraction so dual-voice
 //!    audio never contaminates centroids.
 //!
-//! 2. **Speaker embedding extraction** — WeSpeaker `CAM++` ONNX model converts
-//!    each turn's clean (non-overlap) fbank features (80-dim Mel filterbank via
-//!    knf-rs) into a fixed-size speaker embedding vector. Embeddings are
-//!    validated for finiteness/uniform dimension and L2-normalized.
+//! 2. **Parallel variable-length speaker embedding extraction** — `knf-rs`
+//!    80-dim Mel filterbank features and WeSpeaker `CAM++` ONNX inference
+//!    (`GraphOptimizationLevel::Level3`, `B = 1` per worker — never zero-padded)
+//!    run in parallel across the worker pool in longest-first order on each
+//!    turn's clean (non-overlap) audio. Embeddings are validated for
+//!    finiteness/uniform dimension and L2-normalized.
 //!
-//! 3. **Cosine-similarity speaker clustering** — greedy clustering: each
-//!    L2-normalized embedding is compared against known speaker centroids
-//!    (`ASSIGN_THRESHOLD = 0.7`). Similar centroids (`> CENTROID_MERGE_THRESHOLD`)
-//!    are merged by member weight, and when `max_speakers` is set, the `target`
-//!    dominant clusters (ranked by total speech duration) are protected while
-//!    every remaining cluster is absorbed into its **most-similar** protected
-//!    cluster. All tie-breaks and enumerations are deterministic.
+//! 3. **Offline duration-weighted AHC clustering** — initial clusters are seeded
+//!    from turns with `clean_duration_s >= 1.0` (falling back to all turns if
+//!    none reach `1.0 s`), merged via clean-duration-weighted centroid linkage
+//!    with L2-normalized centroids (`ASSIGN_THRESHOLD = 0.7`) while enforcing
+//!    cannot-link constraints between simultaneously overlapping turns. When
+//!    `max_speakers` is set, the `target` dominant clusters (ranked by total
+//!    speech duration) are protected while remaining clusters are absorbed into
+//!    their most-similar non-conflicting protected cluster. Short turns
+//!    (`< 1.0 s`) are assigned afterward against converged centroids while
+//!    respecting cannot-link constraints. All tie-breaks and enumerations are
+//!    deterministic.
 //!
 //! All inference runs on CPU via the `ort` crate (ONNX Runtime bindings) with
 //! telemetry disabled. The diarization pipeline runs inside `spawn_blocking` to
 //! avoid blocking the async runtime.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ndarray::{Array1, ArrayViewD, IxDyn};
 use ort::session::Session;
+use ort::session::builder::{GraphOptimizationLevel, PrepackedWeights};
 use ort::value::{Tensor, TensorRef};
+use tokio_util::sync::CancellationToken;
 
-/// Process-global ONNX Runtime environment.
-///
-/// `ort` 2.0.0-rc.15 made `Session::builder` take an `&Environment`: the
-/// environment is explicitly process-global configuration (thread pools,
-/// default execution providers, telemetry), so one shared instance is the
-/// shape the crate intends rather than a per-diarizer value. Built once on
-/// first use; the failure is cached too, so a broken runtime reports the same
-/// error instead of retrying initialization on every call.
+/// Process-global ONNX Runtime environment, unified via
+/// [`crate::shared_ort_environment`] so `diarization`, `community1`, and
+/// `streaming_diar` never collide on ORT's single-environment-per-process limit.
 fn ort_environment() -> AppResult<&'static ort::environment::Environment> {
-    use std::sync::OnceLock;
-
-    static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
-
-    match ENV.get_or_init(|| {
-        ort::init()
-            .with_name("ferriscribe")
-            .with_telemetry(false)
-            .build()
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(env) => Ok(env),
-        Err(e) => Err(AppError::stt_provider(format!(
-            "Failed to initialize the ONNX Runtime environment: {e}"
-        ))),
-    }
+    crate::shared_ort_environment()
 }
 use tracing::{debug, info};
 
 use medical_core::error::{AppError, AppResult};
+use medical_core::types::{PrecomputedDiarization, PrecomputedSpeakerTurn};
 
 /// Exit-guard re-arm hook (2026-10-06 quit-time SIGABRT on v0.77.12).
 ///
@@ -94,12 +89,15 @@ use medical_core::error::{AppError, AppResult};
 static EXIT_REARM_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
 
 /// Register the app's exit-guard re-arm callback. Called once, early in
-/// the app's `run()`. Overwrites any previous registration.
+/// the app's `run()`. Overwrites any previous registration and forwards to
+/// [`crate::community1::set_exit_rearm_hook`] so both ONNX engines stay
+/// exit-protected.
 pub fn set_exit_rearm_hook(hook: fn()) {
     let mut slot = EXIT_REARM_HOOK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *slot = Some(hook);
+    crate::community1::set_exit_rearm_hook(hook);
 }
 
 /// Fire the re-arm hook if one is registered. Never panics: a poisoned
@@ -119,7 +117,7 @@ fn run_exit_rearm_hook() {
 /// included: the ORT statics may have initialized even on a failed call
 /// (sessions load before inference), and every one of those paths leaves
 /// the process exit-ordered wrongly without a re-arm.
-struct ExitRearmOnDrop;
+pub(crate) struct ExitRearmOnDrop;
 
 impl Drop for ExitRearmOnDrop {
     fn drop(&mut self) {
@@ -128,88 +126,451 @@ impl Drop for ExitRearmOnDrop {
 }
 
 /// Required input sample rate for both pyannote segmentation-3.0 and knf-rs fbank.
-const EXPECTED_SAMPLE_RATE: u32 = 16_000;
+pub(crate) const EXPECTED_SAMPLE_RATE: u32 = 16_000;
 
 /// Number of output channels of pyannote segmentation-3.0: 7 powerset classes
 /// for up to 3 local speakers (max 2 simultaneous):
 /// `0 = {}`, `1 = {S0}`, `2 = {S1}`, `3 = {S2}`,
 /// `4 = {S0,S1}`, `5 = {S0,S2}`, `6 = {S1,S2}`.
-const SEGMENTATION_CHANNELS: usize = 7;
+pub(crate) const SEGMENTATION_CHANNELS: usize = 7;
 
 /// Number of local speaker tracks decoded from the 7 powerset classes.
-const NUM_LOCAL_SPEAKERS: usize = 3;
+pub(crate) const NUM_LOCAL_SPEAKERS: usize = 3;
 
 /// Frames in the segmentation output for one 10 s window at 16 kHz.
 /// (589 = (160000 - receptive_field) / 270 + 1; matches pyannote's pyannote.audio
 /// framing for a 10 s chunk.)
-const SEGMENTATION_FRAMES: usize = 589;
+pub(crate) const SEGMENTATION_FRAMES: usize = 589;
 
 /// Sample offset of the first output frame within a 10 s window.
-const FRAME_START: usize = 721;
+pub(crate) const FRAME_START: usize = 721;
 
 /// Samples covered by each output frame.
-const FRAME_SIZE: usize = 270;
+pub(crate) const FRAME_SIZE: usize = 270;
 
 /// Sliding-window hop in frames (~4.995 s). Chosen as an exact multiple of
 /// [`FRAME_SIZE`] so consecutive 10 s windows align sample-for-sample across
 /// their 293-frame (~4.94 s) shared overlap — eliminating the deterministic
 /// 60.6 ms inter-window gap and boundary sliver drops.
-const HOP_FRAMES: usize = 296;
+pub(crate) const HOP_FRAMES: usize = 296;
 
 /// Sliding-window hop in samples (`HOP_FRAMES * FRAME_SIZE = 79_920`).
-const HOP_SAMPLES: usize = HOP_FRAMES * FRAME_SIZE;
+pub(crate) const HOP_SAMPLES: usize = HOP_FRAMES * FRAME_SIZE;
 
 /// Frames shared between consecutive overlapping 10 s windows (`589 - 296 = 293`).
-const OVERLAP_FRAMES: usize = SEGMENTATION_FRAMES - HOP_FRAMES;
+pub(crate) const OVERLAP_FRAMES: usize = SEGMENTATION_FRAMES - HOP_FRAMES;
 
 /// Midpoint frame inside the next window's overlap region where ownership
 /// transitions from window `w` to window `w + 1` (`293 / 2 = 146`).
-const SEAM_IN_NEXT: usize = OVERLAP_FRAMES / 2;
+pub(crate) const SEAM_IN_NEXT: usize = OVERLAP_FRAMES / 2;
 
 /// Corresponding frame inside the previous window where ownership ends
 /// (`296 + 146 = 442`). Guarantees exact sample-for-sample continuity:
 /// `w * HOP_FRAMES + SEAM_IN_PREV == (w + 1) * HOP_FRAMES + SEAM_IN_NEXT`.
-const SEAM_IN_PREV: usize = HOP_FRAMES + SEAM_IN_NEXT;
+pub(crate) const SEAM_IN_PREV: usize = HOP_FRAMES + SEAM_IN_NEXT;
 
 /// Consecutive active frames required to confirm a turn onset on a speaker
 /// track. Guards against 1–2 frame flicker; 3 frames ≈ 51 ms.
-const SLOT_CHANGE_FRAMES: usize = 3;
+pub(crate) const SLOT_CHANGE_FRAMES: usize = 3;
 
 /// Consecutive inactive frames on a track that close an open turn.
 /// 24 frames ≈ 405 ms: bridges brief breaths/plosives without stretching a
 /// turn across multi-second pauses.
-const SILENCE_CLOSE_FRAMES: usize = 24;
+pub(crate) const SILENCE_CLOSE_FRAMES: usize = 24;
 
 /// Minimum shared active frames in the overlap band required to link a local
 /// speaker track across a sliding-window seam (3 frames ≈ 51 ms).
-const MIN_SEAM_OVERLAP_FRAMES: usize = 3;
+pub(crate) const MIN_SEAM_OVERLAP_FRAMES: usize = 3;
 
 /// Turns shorter than this are dropped (VAD flicker, not a real turn).
-const MIN_TURN_S: f64 = 0.5;
+pub(crate) const MIN_TURN_S: f64 = 0.5;
 
 /// Minimum clean (non-overlap) speech required inside a turn to run WeSpeaker
 /// CAM++ embedding extraction (0.25 s = 4,000 samples ≫ 1 fbank frame).
-const MIN_CLEAN_EMBED_S: f64 = 0.25;
+pub(crate) const MIN_CLEAN_EMBED_S: f64 = 0.25;
 
-/// Post-clustering merge threshold for centroid cosine similarity.
-const CENTROID_MERGE_THRESHOLD: f32 = 0.75;
+/// Minimum clean speech duration required for a turn to seed an offline AHC
+/// cluster. Turns shorter than this (e.g. brief backchannels) are deferred and
+/// assigned against the converged centroids after AHC completes so noisy
+/// sub-second embeddings never skew centroids or spawn phantom speakers.
+const AHC_SEED_MIN_CLEAN_S: f64 = 1.0;
 
-/// Greedy-assignment cosine-similarity threshold.
+/// Minimum simultaneous time overlap (seconds) between two turns from distinct
+/// local speaker tracks to emit a cannot-link constraint (≈ 3 frames / 51 ms).
+const CANNOT_LINK_MIN_OVERLAP_S: f64 = 0.05;
+
+/// Batch size per segmentation worker for `segmentation-3.0.onnx`.
+const SEG_BATCH_SIZE: usize = 4;
+
+/// Whether to normalize `segmentation-3.0` waveform inputs to `[-1.0, 1.0]`
+/// (`i16 / 32768.0`). Empirically validated via A/B eval against AMI EN2009c
+/// SDM + `tests/diar_eval/`.
+const NORMALIZE_SEG_INPUT: bool = true;
+
+/// Default idle duration after which cached ONNX diarizer session pools are
+/// eligible for eviction via [`evict_diarizer_sessions_if_idle`] (30 minutes).
+pub const DIARIZER_CACHE_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Offline AHC cosine-similarity merge threshold.
 ///
-/// Calibrated on the eval fixture (tests/diar_eval): WeSpeaker CAM++
-/// same-speaker turn similarity is 0.92–0.98 and cross-speaker (different
-/// synthetic voices) is 0.43–0.50, so the historical 0.5 sat inside the
-/// cross-speaker band and snapped a new speaker's first turn onto an existing
-/// cluster. 0.7 is the midpoint of the measured separation with ~0.2 margin
-/// on both sides.
-const ASSIGN_THRESHOLD: f32 = 0.7;
+/// Calibrated on the eval fixtures (tests/diar_eval + tests/diar_eval_ami):
+/// WeSpeaker CAM++ same-speaker turn similarity is ~0.75–0.98 and
+/// cross-speaker similarity is ~0.20–0.50. 0.70 sits cleanly in the margin.
+pub(crate) const ASSIGN_THRESHOLD: f32 = 0.7;
+
+/// Loader function for [`DiarizerSessionCache`], injectable for unit tests.
+pub type DiarizerPoolLoader<P> =
+    Arc<dyn Fn(&Path, &Path, usize) -> AppResult<Arc<P>> + Send + Sync>;
+
+/// Clock function for [`DiarizerSessionCache`], injectable for deterministic
+/// idle-eviction tests (production uses [`Instant::now`]).
+pub type DiarizerCacheClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// Cache of one loaded ONNX diarizer session pool, keyed by
+/// `(segmentation_path, embedding_path)` and minimum worker count.
+///
+/// Mirrors [`crate::whisper::WhisperContextCache`]: avoids reloading and
+/// re-optimizing `segmentation-3.0.onnx` + `wespeaker_en_voxceleb_CAM++.onnx`
+/// on every recording while supporting idle eviction after disuse so resident
+/// weights do not pin RAM indefinitely.
+pub struct DiarizerSessionCache<P> {
+    loader: DiarizerPoolLoader<P>,
+    clock: DiarizerCacheClock,
+    inner: Mutex<Option<CachedDiarizerPool<P>>>,
+}
+
+struct CachedDiarizerPool<P> {
+    segmentation_path: PathBuf,
+    embedding_path: PathBuf,
+    workers: usize,
+    pool: Arc<P>,
+    last_used: Instant,
+}
+
+impl<P> DiarizerSessionCache<P> {
+    /// Create an empty cache using `loader` and the system monotonic clock.
+    pub fn new(loader: DiarizerPoolLoader<P>) -> Self {
+        Self::with_clock(loader, Arc::new(Instant::now))
+    }
+
+    /// Test seam: [`new`](Self::new) with an injectable clock.
+    pub fn with_clock(loader: DiarizerPoolLoader<P>, clock: DiarizerCacheClock) -> Self {
+        Self {
+            loader,
+            clock,
+            inner: Mutex::new(None),
+        }
+    }
+
+    /// Return a cached pool for `(segmentation_path, embedding_path)` with at
+    /// least `min_workers` worker sessions, loading/growing it on demand and
+    /// refreshing the idle timestamp on every hit. Failed loads are never cached.
+    pub fn get(
+        &self,
+        segmentation_path: &Path,
+        embedding_path: &Path,
+        min_workers: usize,
+    ) -> AppResult<Arc<P>> {
+        let min_workers = min_workers.max(1);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.as_mut()
+            && cached.segmentation_path == segmentation_path
+            && cached.embedding_path == embedding_path
+            && cached.workers >= min_workers
+        {
+            cached.last_used = (self.clock)();
+            return Ok(Arc::clone(&cached.pool));
+        }
+        let pool = (self.loader)(segmentation_path, embedding_path, min_workers)?;
+        *guard = Some(CachedDiarizerPool {
+            segmentation_path: segmentation_path.to_owned(),
+            embedding_path: embedding_path.to_owned(),
+            workers: min_workers,
+            pool: Arc::clone(&pool),
+            last_used: (self.clock)(),
+        });
+        Ok(pool)
+    }
+
+    /// Drop the cached session pool if it has been idle for at least `max_idle`.
+    /// Returns `true` if a pool was evicted. In-flight diarizations holding an
+    /// `Arc<P>` remain valid until they finish.
+    pub fn evict_if_idle(&self, max_idle: Duration) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
+            Some(cached) if (self.clock)().duration_since(cached.last_used) < max_idle => false,
+            _ => guard.take().is_some(),
+        }
+    }
+
+    /// Unconditionally drop any cached session pool. Returns `true` if one was present.
+    pub fn clear(&self) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take().is_some()
+    }
+}
+
+/// Shared ONNX Runtime session pool using [`PrepackedWeights`] so all `W`
+/// worker sessions share one read-only packed weight buffer in RAM.
+struct DiarizerSessionPool {
+    _seg_weights: PrepackedWeights,
+    _emb_weights: PrepackedWeights,
+    seg_sessions: Vec<Mutex<Session>>,
+    emb_sessions: Vec<Mutex<Session>>,
+}
+
+/// Compute a RAM/core-aware worker pool size for a machine with `cores`
+/// logical CPUs and an optional caller cap (`max_workers`, e.g. `Some(4)` when
+/// running concurrently with Metal Whisper on macOS).
+fn resolve_worker_count_for_cores(cores: usize, max_workers: Option<usize>) -> usize {
+    let base = if cores <= 1 {
+        1
+    } else {
+        (cores / 2).clamp(2, 8)
+    };
+    match max_workers {
+        Some(cap) => base.min(cap.max(1)),
+        None => base,
+    }
+}
+
+/// Resolve the ONNX worker count for the current host and optional cap.
+pub fn resolve_diarizer_worker_count(max_workers: Option<usize>) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(4);
+    resolve_worker_count_for_cores(cores, max_workers)
+}
+
+/// Build a pool of `workers` segmentation sessions and `workers` CAM++
+/// embedding sessions sharing one read-only [`PrepackedWeights`] buffer per
+/// model (`GraphOptimizationLevel::Level3`, `intra_threads = 1`,
+/// `inter_threads = 1`). Fires [`run_exit_rearm_hook`] immediately after pool
+/// creation so ORT's lazy `atexit` registrations never outrun the exit guard.
+fn load_diarizer_session_pool(
+    segmentation_path: &Path,
+    embedding_path: &Path,
+    workers: usize,
+) -> AppResult<Arc<DiarizerSessionPool>> {
+    let workers = workers.max(1);
+    let env = ort_environment()?;
+    let seg_weights = PrepackedWeights::new();
+    let emb_weights = PrepackedWeights::new();
+
+    let mut seg_sessions = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let session = Session::builder(env)
+            .map_err(|e| {
+                AppError::stt_provider(format!(
+                    "Failed to create segmentation session builder: {e}"
+                ))
+            })?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| AppError::stt_provider(format!("Failed to set optimization level: {e}")))?
+            .with_intra_threads(1)
+            .map_err(|e| AppError::stt_provider(format!("Failed to set intra threads: {e}")))?
+            .with_inter_threads(1)
+            .map_err(|e| AppError::stt_provider(format!("Failed to set inter threads: {e}")))?
+            .with_prepacked_weights(&seg_weights)
+            .map_err(|e| {
+                AppError::stt_provider(format!("Failed to attach prepacked weights: {e}"))
+            })?
+            .commit_from_file(segmentation_path)
+            .map_err(|e| {
+                AppError::stt_provider(format!("Failed to load segmentation model: {e}"))
+            })?;
+        seg_sessions.push(Mutex::new(session));
+    }
+
+    let mut emb_sessions = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let session = Session::builder(env)
+            .map_err(|e| {
+                AppError::stt_provider(format!("Failed to create embedding session builder: {e}"))
+            })?
+            // GraphOptimizationLevel::Level3 is bit-identical (cos = 1.0) on
+            // bundled ORT 1.31.0 (ort = "=2.0.0-rc.15"); the historical L1+
+            // norm explosion was specific to ORT ~1.22 (ort rc.13) and is fixed
+            // upstream.
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| AppError::stt_provider(format!("Failed to set optimization level: {e}")))?
+            .with_intra_threads(1)
+            .map_err(|e| AppError::stt_provider(format!("Failed to set intra threads: {e}")))?
+            .with_inter_threads(1)
+            .map_err(|e| AppError::stt_provider(format!("Failed to set inter threads: {e}")))?
+            .with_prepacked_weights(&emb_weights)
+            .map_err(|e| {
+                AppError::stt_provider(format!("Failed to attach prepacked weights: {e}"))
+            })?
+            .commit_from_file(embedding_path)
+            .map_err(|e| AppError::stt_provider(format!("Failed to load embedding model: {e}")))?;
+        emb_sessions.push(Mutex::new(session));
+    }
+
+    // Re-arm exit guard immediately after ORT session pool creation so any
+    // lazily registered C++ static destructors run after our atexit shim.
+    run_exit_rearm_hook();
+
+    info!(
+        workers,
+        "Loaded cached ONNX diarizer session pool with PrepackedWeights"
+    );
+
+    Ok(Arc::new(DiarizerSessionPool {
+        _seg_weights: seg_weights,
+        _emb_weights: emb_weights,
+        seg_sessions,
+        emb_sessions,
+    }))
+}
+
+fn global_diarizer_cache() -> &'static DiarizerSessionCache<DiarizerSessionPool> {
+    static CACHE: OnceLock<DiarizerSessionCache<DiarizerSessionPool>> = OnceLock::new();
+    CACHE.get_or_init(|| DiarizerSessionCache::new(Arc::new(load_diarizer_session_pool)))
+}
+
+/// Evict the process-global ONNX diarizer session caches (both legacy
+/// `pyannote-3.0` and `pyannote/community-1`) if they have been idle for at
+/// least `max_idle`. Returns `true` if any cached pool was dropped.
+pub fn evict_diarizer_cache_if_idle(max_idle: Duration) -> bool {
+    let legacy = global_diarizer_cache().evict_if_idle(max_idle);
+    let community1 = crate::community1::evict_idle_sessions(max_idle) > 0;
+    legacy || community1
+}
+
+/// Evict the process-global ONNX diarizer session cache if it has been idle for
+/// at least [`DIARIZER_CACHE_IDLE_TIMEOUT`] (30 minutes).
+pub fn evict_diarizer_sessions_if_idle() -> bool {
+    evict_diarizer_cache_if_idle(DIARIZER_CACHE_IDLE_TIMEOUT)
+}
+
+/// Zero-copy view over caller-supplied 16 kHz mono samples (`i16` or `f32`),
+/// eliminating the redundant `f32 → i16 → f32` round-trip when providers
+/// already hold 16 kHz mono `f32` audio.
+#[derive(Copy, Clone)]
+enum AudioSamples<'a> {
+    I16(&'a [i16]),
+    F32(&'a [f32]),
+}
+
+impl<'a> AudioSamples<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::I16(s) => s.len(),
+            Self::F32(s) => s.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Fill `dst[..actual_len]` with a segmentation window slice and zero-pad
+    /// the remainder of `dst`.
+    fn fill_segmentation_window(
+        &self,
+        chunk_start: usize,
+        chunk_end: usize,
+        dst: &mut [f32],
+        normalize_to_unit: bool,
+    ) {
+        let actual_len = chunk_end.saturating_sub(chunk_start).min(dst.len());
+        match self {
+            Self::I16(samples) => {
+                let src = &samples[chunk_start..chunk_start + actual_len];
+                if normalize_to_unit {
+                    for (d, &s) in dst[..actual_len].iter_mut().zip(src.iter()) {
+                        *d = s as f32 / 32_768.0;
+                    }
+                } else {
+                    for (d, &s) in dst[..actual_len].iter_mut().zip(src.iter()) {
+                        *d = s as f32;
+                    }
+                }
+            }
+            Self::F32(samples) => {
+                let src = &samples[chunk_start..chunk_start + actual_len];
+                if normalize_to_unit {
+                    for (d, &s) in dst[..actual_len].iter_mut().zip(src.iter()) {
+                        *d = if s.is_finite() {
+                            s.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                } else {
+                    for (d, &s) in dst[..actual_len].iter_mut().zip(src.iter()) {
+                        *d = if s.is_finite() {
+                            (s * 32_767.0).clamp(-32_768.0, 32_767.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+            }
+        }
+        dst[actual_len..].fill(0.0);
+    }
+
+    /// Gather clean (non-overlap) sample ranges into `out` in `[-1.0, 1.0]`
+    /// f32 format for `knf_rs::compute_fbank`.
+    fn gather_fbank_f32(&self, ranges: &[(usize, usize)], out: &mut Vec<f32>) {
+        let clean_len: usize = ranges.iter().map(|&(s, e)| e.saturating_sub(s)).sum();
+        out.resize(clean_len, 0.0);
+        let mut cursor = 0usize;
+        match self {
+            Self::I16(samples) => {
+                for &(s, e) in ranges {
+                    let s = s.min(samples.len());
+                    let e = e.min(samples.len());
+                    if s < e {
+                        let len = e - s;
+                        knf_rs::convert_integer_to_float_audio(
+                            &samples[s..e],
+                            &mut out[cursor..cursor + len],
+                        );
+                        cursor += len;
+                    }
+                }
+            }
+            Self::F32(samples) => {
+                for &(s, e) in ranges {
+                    let s = s.min(samples.len());
+                    let e = e.min(samples.len());
+                    if s < e {
+                        let len = e - s;
+                        for (dst, &src) in out[cursor..cursor + len].iter_mut().zip(&samples[s..e])
+                        {
+                            *dst = if src.is_finite() {
+                                src.clamp(-1.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                        }
+                        cursor += len;
+                    }
+                }
+            }
+        }
+        out.truncate(cursor);
+    }
+}
 
 /// A speaker turn: a contiguous time range attributed to one speaker.
 ///
-/// Speaker IDs are zero-based and assigned by the greedy clustering algorithm
-/// in [`SpeakerDiarizer::diarize()`]. The merge layer formats them as
+/// Speaker IDs are zero-based and assigned by the offline AHC clustering
+/// algorithm in [`SpeakerDiarizer::diarize()`]. The merge layer formats them as
 /// `"Speaker N"` (1-based) for display.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpeakerTurn {
     /// Zero-based speaker cluster ID.
     pub speaker_id: usize,
@@ -219,35 +580,293 @@ pub struct SpeakerTurn {
     pub end: f64,
 }
 
+/// Engine identifier for `pyannote/community-1` (VBx + Exclusive Speaker Mode).
+pub const ENGINE_COMMUNITY1: &str = "community-1";
+
+/// Engine identifier for legacy `pyannote segmentation-3.0 + WeSpeaker CAM++`.
+pub const ENGINE_PYANNOTE30: &str = "pyannote-3.0";
+
+/// Unified diarization result returned by [`diarize_best_available`] and
+/// [`crate::streaming_diar::LiveDiarizationSession::finish`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiarizationOutput {
+    /// Standard overlapping speaker turns.
+    pub turns: Vec<SpeakerTurn>,
+    /// Optional Exclusive Speaker Mode turns (single foreground speaker per
+    /// frame), populated by `pyannote/community-1` for clean ASR word alignment.
+    pub exclusive_turns: Option<Vec<SpeakerTurn>>,
+    /// Active engine identifier (`"community-1"` or `"pyannote-3.0"`).
+    pub engine: &'static str,
+}
+
+impl DiarizationOutput {
+    /// Convert into the PHI-free [`PrecomputedDiarization`] carrier attached to
+    /// [`medical_core::types::SttConfig::precomputed_diarization`].
+    pub fn to_precomputed(&self) -> PrecomputedDiarization {
+        PrecomputedDiarization {
+            turns: self
+                .turns
+                .iter()
+                .map(|t| PrecomputedSpeakerTurn {
+                    speaker_id: t.speaker_id,
+                    start: t.start,
+                    end: t.end,
+                })
+                .collect(),
+            exclusive_turns: self.exclusive_turns.as_ref().map(|ex| {
+                ex.iter()
+                    .map(|t| PrecomputedSpeakerTurn {
+                        speaker_id: t.speaker_id,
+                        start: t.start,
+                        end: t.end,
+                    })
+                    .collect()
+            }),
+            engine: self.engine.to_owned(),
+        }
+    }
+
+    /// Serialize raw diarization turns (including optional `exclusive_turns`)
+    /// into a PHI-free JSON value for `Transcript.metadata["diarization_raw"]`
+    /// so beam-search retries can reuse exact acoustic turns without re-running
+    /// ONNX inference or losing `exclusive_turns`.
+    pub(crate) fn serialize_raw_metadata(
+        turns: &[SpeakerTurn],
+        exclusive_turns: Option<&[SpeakerTurn]>,
+        engine: Option<&str>,
+        attempted: bool,
+        failed: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        if !attempted || failed.is_some() || turns.is_empty() {
+            return None;
+        }
+        let pre = PrecomputedDiarization {
+            turns: turns
+                .iter()
+                .map(|t| PrecomputedSpeakerTurn {
+                    speaker_id: t.speaker_id,
+                    start: t.start,
+                    end: t.end,
+                })
+                .collect(),
+            exclusive_turns: exclusive_turns.map(|ex| {
+                ex.iter()
+                    .map(|t| PrecomputedSpeakerTurn {
+                        speaker_id: t.speaker_id,
+                        start: t.start,
+                        end: t.end,
+                    })
+                    .collect()
+            }),
+            engine: engine.unwrap_or(ENGINE_PYANNOTE30).to_owned(),
+        };
+        serde_json::to_value(pre).ok()
+    }
+
+    /// Reconstruct a [`DiarizationOutput`] from a caller-supplied
+    /// [`PrecomputedDiarization`].
+    pub fn from_precomputed(precomputed: &PrecomputedDiarization) -> Self {
+        let engine = match precomputed.engine.as_str() {
+            ENGINE_COMMUNITY1 => ENGINE_COMMUNITY1,
+            ENGINE_PYANNOTE30 => ENGINE_PYANNOTE30,
+            _ => "precomputed",
+        };
+        Self {
+            turns: precomputed
+                .turns
+                .iter()
+                .map(|t| SpeakerTurn {
+                    speaker_id: t.speaker_id,
+                    start: t.start,
+                    end: t.end,
+                })
+                .collect(),
+            exclusive_turns: precomputed.exclusive_turns.as_ref().map(|ex| {
+                ex.iter()
+                    .map(|t| SpeakerTurn {
+                        speaker_id: t.speaker_id,
+                        start: t.start,
+                        end: t.end,
+                    })
+                    .collect()
+            }),
+            engine,
+        }
+    }
+}
+
+/// Legacy pyannote segmentation ONNX filename.
+pub(crate) const LEGACY_SEG_FILENAME: &str = "segmentation-3.0.onnx";
+/// Legacy WeSpeaker CAM++ embedding ONNX filename.
+pub(crate) const LEGACY_EMB_FILENAME: &str = "wespeaker_en_voxceleb_CAM++.onnx";
+
+/// Resolve the `app_data_dir` containing a complete `pyannote/community-1`
+/// install. Accepts either `app_data_dir` directly (`{dir}/models/community-1/*`)
+/// or `{app_data_dir}/models` (`{dir}/community-1/*`).
+pub(crate) fn resolve_community1_app_data_dir(dir: &Path) -> Option<PathBuf> {
+    if crate::models::is_community1_downloaded(dir) {
+        return Some(dir.to_path_buf());
+    }
+    if dir.file_name() == Some(std::ffi::OsStr::new("models"))
+        && let Some(parent) = dir.parent()
+        && crate::models::is_community1_downloaded(parent)
+    {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
+/// Resolve legacy `segmentation-3.0.onnx` + `wespeaker_en_voxceleb_CAM++.onnx`
+/// paths from `dir`, accepting `app_data_dir` (`{dir}/models/pyannote/*`),
+/// `models_dir` (`{dir}/pyannote/*`), or a flat directory (`{dir}/*`).
+pub(crate) fn resolve_legacy_pyannote_paths(dir: &Path) -> (PathBuf, PathBuf) {
+    let std_seg = crate::models::pyannote_model_path(dir, LEGACY_SEG_FILENAME);
+    let std_emb = crate::models::pyannote_model_path(dir, LEGACY_EMB_FILENAME);
+    if crate::models::is_downloaded_file(&std_seg) && crate::models::is_downloaded_file(&std_emb) {
+        return (std_seg, std_emb);
+    }
+    let sub_seg = dir.join("pyannote").join(LEGACY_SEG_FILENAME);
+    let sub_emb = dir.join("pyannote").join(LEGACY_EMB_FILENAME);
+    if crate::models::is_downloaded_file(&sub_seg) && crate::models::is_downloaded_file(&sub_emb) {
+        return (sub_seg, sub_emb);
+    }
+    let flat_seg = dir.join(LEGACY_SEG_FILENAME);
+    let flat_emb = dir.join(LEGACY_EMB_FILENAME);
+    if crate::models::is_downloaded_file(&flat_seg) && crate::models::is_downloaded_file(&flat_emb)
+    {
+        return (flat_seg, flat_emb);
+    }
+    (std_seg, std_emb)
+}
+
+/// Infer `app_data_dir` from a standard legacy pyannote model path
+/// (`{app_data_dir}/models/pyannote/<filename>`). Returns `None` for non-standard
+/// or flat test paths.
+pub(crate) fn infer_app_data_dir_from_pyannote_path(seg_path: &Path) -> Option<PathBuf> {
+    let pyannote_dir = seg_path.parent()?;
+    if pyannote_dir.file_name() != Some(std::ffi::OsStr::new("pyannote")) {
+        return None;
+    }
+    let models_dir = pyannote_dir.parent()?;
+    if models_dir.file_name() != Some(std::ffi::OsStr::new("models")) {
+        return None;
+    }
+    models_dir.parent().map(Path::to_path_buf)
+}
+
+/// Run the best available local speaker diarization engine for `models_dir`.
+///
+/// Auto-engine dispatch:
+/// 1. When all four `pyannote/community-1` artifacts are installed under
+///    `models_dir` (accepting either `app_data_dir` or `{app_data_dir}/models`),
+///    runs [`crate::community1::Community1Diarizer`] and returns both `turns`
+///    and `Some(exclusive_turns)` with `engine: "community-1"`.
+/// 2. Otherwise falls back to the upgraded P1 `segmentation-3.0 + WeSpeaker CAM++`
+///    pipeline ([`SpeakerDiarizer::diarize_f32_with_cancel`]) with
+///    `exclusive_turns: None` and `engine: "pyannote-3.0"`.
+pub fn diarize_best_available(
+    models_dir: &Path,
+    samples_f32: &[f32],
+    sample_rate: u32,
+    max_speakers: Option<usize>,
+    max_workers: Option<usize>,
+    cancel: Option<&CancellationToken>,
+) -> AppResult<DiarizationOutput> {
+    let (seg_path, emb_path) = resolve_legacy_pyannote_paths(models_dir);
+    diarize_best_available_with_legacy_paths(
+        Some(models_dir),
+        &seg_path,
+        &emb_path,
+        samples_f32,
+        sample_rate,
+        max_speakers,
+        max_workers,
+        cancel,
+    )
+}
+
+/// Internal dispatcher used by STT providers that carry explicit legacy
+/// `(seg_path, emb_path)` overrides alongside an optional `app_data_dir` for
+/// `pyannote/community-1` discovery.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn diarize_best_available_with_legacy_paths(
+    app_data_dir: Option<&Path>,
+    seg_path: &Path,
+    emb_path: &Path,
+    samples_f32: &[f32],
+    sample_rate: u32,
+    max_speakers: Option<usize>,
+    max_workers: Option<usize>,
+    cancel: Option<&CancellationToken>,
+) -> AppResult<DiarizationOutput> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::Cancelled);
+    }
+
+    if let Some(c1_root) = app_data_dir.and_then(resolve_community1_app_data_dir) {
+        let paths = crate::community1::Community1ModelPaths::from_app_data_dir(&c1_root);
+        let mut config = crate::community1::Community1Config::default();
+        config.max_speakers = max_speakers.filter(|&m| m > 0);
+        if let Some(w) = max_workers {
+            config.num_workers = config.num_workers.min(w.max(1)).clamp(1, 4);
+        }
+        let samples_i16 = crate::audio_prep::f32_to_i16(samples_f32);
+        let diarizer = crate::community1::Community1Diarizer::with_config(paths, config);
+        let output = diarizer.diarize_cancellable(&samples_i16, sample_rate, cancel)?;
+        return Ok(DiarizationOutput {
+            turns: output.turns,
+            exclusive_turns: Some(output.exclusive_turns),
+            engine: ENGINE_COMMUNITY1,
+        });
+    }
+
+    let fallback_cancel = CancellationToken::new();
+    let effective_cancel = cancel.unwrap_or(&fallback_cancel);
+    let max_spk_u32 = max_speakers.and_then(|m| u32::try_from(m).ok());
+    let diarizer = SpeakerDiarizer::new(seg_path.to_path_buf(), emb_path.to_path_buf());
+    let turns = diarizer.diarize_f32_with_cancel(
+        samples_f32,
+        sample_rate,
+        max_spk_u32,
+        effective_cancel,
+        max_workers,
+    )?;
+    Ok(DiarizationOutput {
+        turns,
+        exclusive_turns: None,
+        engine: ENGINE_PYANNOTE30,
+    })
+}
+
 /// A raw speech segment (one speaker-homogeneous turn candidate) referencing
 /// clean (single-speaker, non-overlap) sample index ranges in the caller's
 /// buffer so no full-audio copy is retained.
 #[derive(Debug, Clone)]
-struct SpeechSegment {
-    start: f64,
-    end: f64,
+pub(crate) struct SpeechSegment {
+    pub(crate) start: f64,
+    pub(crate) end: f64,
     /// Non-overlapping sample index ranges `(start_idx, end_idx)` into
     /// `samples_i16` containing only single-speaker (clean) frames.
-    clean_ranges: Vec<(usize, usize)>,
+    pub(crate) clean_ranges: Vec<(usize, usize)>,
     /// Stitched local-track identity within a connected window chain, allowing
     /// heavily overlapped turns to inherit the clean cluster ID of the same
     /// local speaker without feeding dual-voice audio into CAM++.
-    local_group_id: usize,
+    pub(crate) local_group_id: usize,
 }
 
 impl SpeechSegment {
-    fn duration_s(&self) -> f64 {
+    pub(crate) fn duration_s(&self) -> f64 {
         (self.end - self.start).max(0.0)
     }
 
-    fn clean_sample_count(&self) -> usize {
+    pub(crate) fn clean_sample_count(&self) -> usize {
         self.clean_ranges
             .iter()
             .map(|&(s, e)| e.saturating_sub(s))
             .sum()
     }
 
-    fn clean_duration_s(&self, sample_rate: f64) -> f64 {
+    pub(crate) fn clean_duration_s(&self, sample_rate: f64) -> f64 {
         self.clean_sample_count() as f64 / sample_rate
     }
 }
@@ -300,7 +919,7 @@ fn push_segment_if_valid(
 /// - `4`: `{S0, S1}` (overlap)
 /// - `5`: `{S0, S2}` (overlap)
 /// - `6`: `{S1, S2}` (overlap)
-fn decode_powerset_class(class_idx: usize) -> [bool; NUM_LOCAL_SPEAKERS] {
+pub(crate) fn decode_powerset_class(class_idx: usize) -> [bool; NUM_LOCAL_SPEAKERS] {
     match class_idx {
         1 => [true, false, false],
         2 => [false, true, false],
@@ -313,7 +932,7 @@ fn decode_powerset_class(class_idx: usize) -> [bool; NUM_LOCAL_SPEAKERS] {
 }
 
 /// Append a sample range `[start, end)` to a coalesced list of clean ranges.
-fn push_clean_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+pub(crate) fn push_clean_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
     if start >= end {
         return;
     }
@@ -329,7 +948,7 @@ fn push_clean_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) 
 /// L2-normalize an embedding vector in place, validating that it is non-empty
 /// and contains only finite values. A zero-norm vector stays zero rather than
 /// producing `NaN`.
-fn l2_normalize(emb: &[f32]) -> AppResult<Vec<f32>> {
+pub(crate) fn l2_normalize(emb: &[f32]) -> AppResult<Vec<f32>> {
     if emb.is_empty() {
         return Err(AppError::stt_provider(
             "Embedding model returned an empty vector".to_string(),
@@ -356,7 +975,7 @@ fn l2_normalize(emb: &[f32]) -> AppResult<Vec<f32>> {
 /// plus any heavily/purely overlapped segments whose local-track group has a
 /// clean anchor. Pure-overlap turns with no clean anchor in their local group
 /// are dropped so dual-voice audio never enters CAM++ or spawns phantom IDs.
-fn assemble_turns(
+pub(crate) fn assemble_turns(
     embeddable: &[SpeechSegment],
     speaker_ids: &[usize],
     overlap_only: &[SpeechSegment],
@@ -409,10 +1028,17 @@ fn assemble_turns(
 
 /// Speaker diarization using pyannote ONNX models.
 ///
-/// Runs the three-stage pipeline: segmentation → embedding extraction → clustering.
-/// Models are loaded fresh on each `diarize()` call. Both ONNX sessions
-/// are configured with `intra_threads: 1` to avoid thread contention when
-/// running inside `spawn_blocking` alongside other blocking tasks.
+/// Runs the three-stage pipeline:
+/// 1. **Batched parallel segmentation** — `segmentation-3.0.onnx` (`B = 4` per
+///    worker across a cached [`PrepackedWeights`] session pool) + deterministic
+///    sliding-window seam stitching.
+/// 2. **Parallel variable-length embeddings** — `knf-rs` Mel filterbank +
+///    WeSpeaker `CAM++` (`B = 1` per worker, `GraphOptimizationLevel::Level3`,
+///    never zero-padded) scheduled longest-first across worker threads.
+/// 3. **Offline duration-weighted AHC clustering** — centroid linkage weighted
+///    by clean speech duration with L2-normalized centroids, simultaneous
+///    cannot-link enforcement, deferred short-turn assignment (`< 1.0 s`), and
+///    duration-ranked most-similar `max_speakers` absorption.
 pub struct SpeakerDiarizer {
     segmentation_path: PathBuf,
     embedding_path: PathBuf,
@@ -422,7 +1048,8 @@ impl SpeakerDiarizer {
     /// Create a diarizer with paths to the pyannote segmentation and WeSpeaker
     /// embedding ONNX models.
     ///
-    /// No models are loaded at construction time — loading happens inside `diarize()`.
+    /// No models are loaded at construction time — loading happens lazily into
+    /// the process-global [`DiarizerSessionCache`] on first use.
     pub fn new(segmentation_path: PathBuf, embedding_path: PathBuf) -> Self {
         Self {
             segmentation_path,
@@ -433,17 +1060,8 @@ impl SpeakerDiarizer {
     /// Run speaker diarization on 16 kHz mono i16 audio.
     ///
     /// Returns a list of [`SpeakerTurn`]s with start/end timestamps and speaker IDs.
-    /// The three stages run sequentially:
-    ///
-    /// 1. **Segmentation** — pyannote segmentation model detects speech regions and
-    ///    speaker changes in 10 s windows (dominant-slot tracking, see module docs)
-    /// 2. **Embeddings** — WeSpeaker CAM++ extracts per-segment speaker vectors
-    /// 3. **Clustering** — greedy cosine-similarity clustering with weight-carrying
-    ///    centroid merges. If `max_speakers` is set, clusters are
-    ///    merged until the count is at or below the limit.
-    ///
     /// Returns `Ok(vec![])` if no speech is detected. Returns `Err` if models
-    /// fail to load or inference panics.
+    /// fail to load or inference fails.
     pub fn diarize(
         &self,
         samples_i16: &[i16],
@@ -459,6 +1077,93 @@ impl SpeakerDiarizer {
             samples = samples_i16.len(),
             sample_rate, "Starting speaker diarization"
         );
+        let cancel = CancellationToken::new();
+        self.diarize_samples_inner(
+            AudioSamples::I16(samples_i16),
+            sample_rate,
+            max_speakers,
+            &cancel,
+            None,
+            NORMALIZE_SEG_INPUT,
+            MIN_TURN_S,
+            ASSIGN_THRESHOLD,
+        )
+    }
+
+    /// Cancellable variant of [`Self::diarize`] on 16 kHz mono `i16` audio with
+    /// an optional worker-count cap (`max_workers`).
+    pub fn diarize_with_cancel(
+        &self,
+        samples_i16: &[i16],
+        sample_rate: u32,
+        max_speakers: Option<u32>,
+        cancel: &CancellationToken,
+        max_workers: Option<usize>,
+    ) -> AppResult<Vec<SpeakerTurn>> {
+        let _exit_rearm = ExitRearmOnDrop;
+        info!(
+            samples = samples_i16.len(),
+            sample_rate,
+            max_workers = ?max_workers,
+            "Starting speaker diarization (i16, cancellable)"
+        );
+        self.diarize_samples_inner(
+            AudioSamples::I16(samples_i16),
+            sample_rate,
+            max_speakers,
+            cancel,
+            max_workers,
+            NORMALIZE_SEG_INPUT,
+            MIN_TURN_S,
+            ASSIGN_THRESHOLD,
+        )
+    }
+
+    /// Zero-round-trip cancellable diarization directly on 16 kHz mono `f32`
+    /// audio (`[-1.0, 1.0]`), avoiding the redundant `f32 → i16 → f32`
+    /// conversion when STT providers already hold 16 kHz `f32` PCM.
+    pub fn diarize_f32_with_cancel(
+        &self,
+        samples_f32: &[f32],
+        sample_rate: u32,
+        max_speakers: Option<u32>,
+        cancel: &CancellationToken,
+        max_workers: Option<usize>,
+    ) -> AppResult<Vec<SpeakerTurn>> {
+        let _exit_rearm = ExitRearmOnDrop;
+        info!(
+            samples = samples_f32.len(),
+            sample_rate,
+            max_workers = ?max_workers,
+            "Starting speaker diarization (f32, cancellable)"
+        );
+        self.diarize_samples_inner(
+            AudioSamples::F32(samples_f32),
+            sample_rate,
+            max_speakers,
+            cancel,
+            max_workers,
+            NORMALIZE_SEG_INPUT,
+            MIN_TURN_S,
+            ASSIGN_THRESHOLD,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diarize_samples_inner(
+        &self,
+        audio: AudioSamples<'_>,
+        sample_rate: u32,
+        max_speakers: Option<u32>,
+        cancel: &CancellationToken,
+        max_workers: Option<usize>,
+        normalize_seg_input: bool,
+        min_turn_s: f64,
+        ahc_threshold: f32,
+    ) -> AppResult<Vec<SpeakerTurn>> {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
 
         if sample_rate != EXPECTED_SAMPLE_RATE {
             return Err(AppError::stt_provider(format!(
@@ -466,8 +1171,30 @@ impl SpeakerDiarizer {
             )));
         }
 
-        // Stage 1: segmentation — powerset 3-track decoding across overlapping 10 s windows
-        let segments = self.detect_speech_segments(samples_i16, sample_rate)?;
+        if audio.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let effective_workers = resolve_diarizer_worker_count(max_workers);
+        let pool = global_diarizer_cache().get(
+            &self.segmentation_path,
+            &self.embedding_path,
+            effective_workers,
+        )?;
+
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+
+        // Stage 1: batched parallel segmentation + sequential seam stitching
+        let segments = self.detect_speech_segments_with_pool(
+            &pool,
+            audio,
+            sample_rate,
+            effective_workers,
+            cancel,
+            normalize_seg_input,
+        )?;
         info!(segments = segments.len(), "Segmentation stage complete");
         for (i, seg) in segments.iter().enumerate() {
             debug!(
@@ -484,20 +1211,19 @@ impl SpeakerDiarizer {
             return Ok(Vec::new());
         }
 
-        // Drop sub-MIN_TURN_S slivers BEFORE embedding/clustering: a ~0.2 s
-        // sliver rarely carries reliable speaker identity and wastes compute.
+        // Drop sub-min_turn_s slivers BEFORE embedding/clustering: tiny slivers
+        // rarely carry reliable speaker identity and waste compute.
         let mut segments: Vec<SpeechSegment> = segments
             .into_iter()
-            .filter(|seg| seg.duration_s() >= MIN_TURN_S)
+            .filter(|seg| seg.duration_s() >= min_turn_s)
             .collect();
 
         if segments.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Chronological order keeps Cluster 0 = first-speaking voice and gives
-        // deterministic greedy clustering input when overlapping turns close
-        // out of start order.
+        // Chronological order gives deterministic clustering input and ensures
+        // Cluster 0 is always the first-speaking voice.
         segments.sort_by(|a, b| {
             a.start
                 .total_cmp(&b.start)
@@ -522,16 +1248,34 @@ impl SpeakerDiarizer {
             return Ok(Vec::new());
         }
 
-        // Stage 2: Extract L2-normalized speaker embeddings from clean frames only
-        let embeddings = self.extract_embeddings(samples_i16, &embeddable)?;
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+
+        // Stage 2: Parallel variable-length fbank + CAM++ embeddings from clean frames only
+        let embeddings = self.extract_embeddings_with_pool(
+            &pool,
+            audio,
+            &embeddable,
+            effective_workers,
+            cancel,
+        )?;
         info!(embeddings = embeddings.len(), "Embedding stage complete");
 
-        // Stage 3: Cluster embeddings into speakers (protected clusters ranked by duration)
-        let durations_s: Vec<f64> = embeddable.iter().map(SpeechSegment::duration_s).collect();
-        let speaker_ids = cluster_speakers_with_durations(
+        // Stage 3: Offline duration-weighted AHC + cannot-link + deferred short turns
+        let clean_durations_s: Vec<f64> = embeddable
+            .iter()
+            .map(|s| s.clean_duration_s(sr_f64))
+            .collect();
+        let total_durations_s: Vec<f64> =
+            embeddable.iter().map(SpeechSegment::duration_s).collect();
+        let cannot_link = build_cannot_link_pairs(&embeddable);
+        let speaker_ids = cluster_speakers_ahc(
             &embeddings,
-            &durations_s,
-            ASSIGN_THRESHOLD,
+            &clean_durations_s,
+            &total_durations_s,
+            &cannot_link,
+            ahc_threshold,
             max_speakers,
         );
 
@@ -548,29 +1292,27 @@ impl SpeakerDiarizer {
             embeddings = embeddings.len(),
             turns = turns.len(),
             speakers = num_speakers,
+            workers = effective_workers,
             "Diarization complete (stage counts)"
         );
 
         Ok(turns)
     }
 
-    /// Stage 1: Run pyannote segmentation model across overlapping 10 s windows
-    /// (`HOP_FRAMES = 296` ≈ 4.995 s) and decode the 7-class powerset output
-    /// into 3 per-speaker activity tracks stitched across window seams.
-    ///
-    /// Output contract:
-    /// - Input `(1, 1, 160000)` f32; output `(1, 589, 7)` f32 log-softmax.
-    /// - Dim 1 is time: 589 frames, frame `i` covering samples
-    ///   `[721 + 270*i, 721 + 270*i + 270)` of the window.
-    /// - Dim 2 is the 7-class powerset over 3 local speakers:
-    ///   `0 = {}`, `1 = {S0}`, `2 = {S1}`, `3 = {S2}`, `4 = {S0,S1}`,
-    ///   `5 = {S0,S2}`, `6 = {S1,S2}`.
-    fn detect_speech_segments(
+    /// Stage 1: Run batched pyannote segmentation (`B = 4` per worker) across
+    /// overlapping 10 s windows (`HOP_FRAMES = 296` ≈ 4.995 s) in parallel via
+    /// `std::thread::scope`, then decode the 7-class powerset outputs in exact
+    /// chronological window order through [`SlidingWindowDecoder`].
+    fn detect_speech_segments_with_pool(
         &self,
-        samples_i16: &[i16],
+        pool: &DiarizerSessionPool,
+        audio: AudioSamples<'_>,
         sample_rate: u32,
+        effective_workers: usize,
+        cancel: &CancellationToken,
+        normalize_seg_input: bool,
     ) -> AppResult<Vec<SpeechSegment>> {
-        if samples_i16.is_empty() {
+        if audio.is_empty() {
             return Ok(Vec::new());
         }
         if sample_rate != EXPECTED_SAMPLE_RATE {
@@ -579,105 +1321,182 @@ impl SpeakerDiarizer {
             )));
         }
 
-        let mut session = Session::builder(ort_environment()?)
-            .map_err(|e| {
-                AppError::stt_provider(format!(
-                    "Failed to create segmentation session builder: {e}"
-                ))
-            })?
-            .with_intra_threads(1)
-            .map_err(|e| AppError::stt_provider(format!("Failed to set intra threads: {e}")))?
-            .commit_from_file(&self.segmentation_path)
-            .map_err(|e| {
-                AppError::stt_provider(format!("Failed to load segmentation model: {e}"))
-            })?;
-
         let window_size = (sample_rate as usize) * 10; // 160,000 samples (10 s)
         let sr_f64 = sample_rate as f64;
 
         // Build overlapping sliding-window start offsets (step = HOP_SAMPLES).
         let mut chunk_starts = vec![0usize];
         let mut next_start = 0usize;
-        while next_start + window_size < samples_i16.len() {
+        while next_start + window_size < audio.len() {
             next_start += HOP_SAMPLES;
             chunk_starts.push(next_start);
         }
 
-        // Single reusable 10 s f32 scratch buffer — avoids copying the entire
-        // recording into a padded Vec (saves >115 MB on a 60-min encounter).
-        let mut window_f32 = vec![0.0_f32; window_size];
-        let mut decoder = SlidingWindowDecoder::new(samples_i16.len(), sr_f64);
+        let num_windows = chunk_starts.len();
+        let num_batches = num_windows.div_ceil(SEG_BATCH_SIZE);
+        let workers = effective_workers
+            .min(num_batches)
+            .min(pool.seg_sessions.len())
+            .max(1);
 
-        for (win_idx, &chunk_start) in chunk_starts.iter().enumerate() {
-            let chunk_end = (chunk_start + window_size).min(samples_i16.len());
-            let actual_len = chunk_end.saturating_sub(chunk_start);
-            for (dst, &src) in window_f32[..actual_len]
-                .iter_mut()
-                .zip(&samples_i16[chunk_start..chunk_end])
-            {
-                *dst = src as f32;
+        let next_batch = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let chunk_starts_ref = &chunk_starts;
+
+        type WorkerMasks = Vec<(usize, Vec<[bool; NUM_LOCAL_SPEAKERS]>)>;
+
+        let worker_results: Vec<AppResult<WorkerMasks>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for session_mutex in pool.seg_sessions.iter().take(workers) {
+                let next_batch = &next_batch;
+                let abort = &abort;
+                handles.push(scope.spawn(move || -> AppResult<WorkerMasks> {
+                    let mut session = session_mutex
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut batch_buf = vec![0.0_f32; SEG_BATCH_SIZE * window_size];
+                    let mut local_out: WorkerMasks = Vec::new();
+
+                    loop {
+                        if cancel.is_cancelled() {
+                            abort.store(true, Ordering::Release);
+                            return Err(AppError::Cancelled);
+                        }
+                        if abort.load(Ordering::Acquire) {
+                            return Ok(local_out);
+                        }
+
+                        let batch_idx = next_batch.fetch_add(1, Ordering::Relaxed);
+                        if batch_idx >= num_batches {
+                            break;
+                        }
+
+                        let win_start = batch_idx * SEG_BATCH_SIZE;
+                        let win_end = (win_start + SEG_BATCH_SIZE).min(num_windows);
+                        let batch_len = win_end - win_start;
+
+                        for k in 0..batch_len {
+                            let chunk_start = chunk_starts_ref[win_start + k];
+                            let chunk_end = (chunk_start + window_size).min(audio.len());
+                            let slot = &mut batch_buf[k * window_size..(k + 1) * window_size];
+                            audio.fill_segmentation_window(
+                                chunk_start,
+                                chunk_end,
+                                slot,
+                                normalize_seg_input,
+                            );
+                        }
+
+                        let input = TensorRef::from_array_view((
+                            [batch_len, 1_usize, window_size],
+                            &batch_buf[..batch_len * window_size],
+                        ))
+                        .map_err(|e| {
+                            abort.store(true, Ordering::Release);
+                            AppError::stt_provider(format!("Failed to create input tensor: {e}"))
+                        })?;
+
+                        let outputs = session.run(ort::inputs![input]).map_err(|e| {
+                            abort.store(true, Ordering::Release);
+                            AppError::stt_provider(format!("Segmentation inference failed: {e}"))
+                        })?;
+
+                        let (_, output) = outputs.iter().next().ok_or_else(|| {
+                            abort.store(true, Ordering::Release);
+                            AppError::stt_provider(
+                                "Segmentation model returned no outputs".to_string(),
+                            )
+                        })?;
+                        let (shape, data) = output.try_extract_tensor::<f32>().map_err(|e| {
+                            abort.store(true, Ordering::Release);
+                            AppError::stt_provider(format!(
+                                "Failed to extract segmentation output: {e}"
+                            ))
+                        })?;
+
+                        if shape.len() != 3 || shape.iter().any(|&d| d < 0) {
+                            abort.store(true, Ordering::Release);
+                            return Err(AppError::stt_provider(format!(
+                                "Unexpected segmentation output rank/shape: {shape:?}"
+                            )));
+                        }
+                        let shape_slice: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+                        if shape_slice[0] != batch_len
+                            || shape_slice[1] != SEGMENTATION_FRAMES
+                            || shape_slice[2] != SEGMENTATION_CHANNELS
+                        {
+                            abort.store(true, Ordering::Release);
+                            return Err(AppError::stt_provider(format!(
+                                "Unexpected segmentation output shape: {:?} (expected [{}, {}, {}])",
+                                shape_slice,
+                                batch_len,
+                                SEGMENTATION_FRAMES,
+                                SEGMENTATION_CHANNELS
+                            )));
+                        }
+
+                        let view = ArrayViewD::<f32>::from_shape(IxDyn(&shape_slice), data)
+                            .map_err(|e| {
+                                abort.store(true, Ordering::Release);
+                                AppError::stt_provider(format!("Failed to reshape output: {e}"))
+                            })?;
+
+                        for (k, frames) in view.outer_iter().enumerate() {
+                            let mut masks = Vec::with_capacity(SEGMENTATION_FRAMES);
+                            for frame in frames.axis_iter(ndarray::Axis(0)) {
+                                let max_index = frame
+                                    .iter()
+                                    .enumerate()
+                                    .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                                    .map(|(idx, _)| idx)
+                                    .unwrap_or(0);
+                                masks.push(decode_powerset_class(max_index));
+                            }
+                            local_out.push((win_start + k, masks));
+                        }
+                    }
+
+                    Ok(local_out)
+                }));
             }
-            window_f32[actual_len..].fill(0.0);
 
-            // Shape: [1, 1, window_size]
-            let input = TensorRef::from_array_view(([1_usize, 1, window_f32.len()], &*window_f32))
-                .map_err(|e| {
-                    AppError::stt_provider(format!("Failed to create input tensor: {e}"))
-                })?;
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().map_err(|_| {
+                        AppError::stt_provider("Segmentation worker thread panicked".to_string())
+                    })?
+                })
+                .collect()
+        });
 
-            let outputs = session.run(ort::inputs![input]).map_err(|e| {
-                AppError::stt_provider(format!("Segmentation inference failed: {e}"))
-            })?;
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
 
-            let (_, output) = outputs.iter().next().ok_or_else(|| {
-                AppError::stt_provider("Segmentation model returned no outputs".to_string())
-            })?;
-            let (shape, data) = output.try_extract_tensor::<f32>().map_err(|e| {
-                AppError::stt_provider(format!("Failed to extract segmentation output: {e}"))
-            })?;
-
-            if shape.len() != 3 || shape.iter().any(|&d| d < 0) {
-                return Err(AppError::stt_provider(format!(
-                    "Unexpected segmentation output rank/shape: {shape:?}"
-                )));
+        let mut ordered_masks: Vec<Option<Vec<[bool; NUM_LOCAL_SPEAKERS]>>> =
+            vec![None; num_windows];
+        for res in worker_results {
+            for (win_idx, masks) in res? {
+                ordered_masks[win_idx] = Some(masks);
             }
-            let shape_slice: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
-            if shape_slice[0] == 0
-                || shape_slice[1] != SEGMENTATION_FRAMES
-                || shape_slice[2] != SEGMENTATION_CHANNELS
-            {
-                return Err(AppError::stt_provider(format!(
-                    "Unexpected segmentation output shape: {:?} (expected [>=1, {}, {}])",
-                    shape_slice, SEGMENTATION_FRAMES, SEGMENTATION_CHANNELS
-                )));
-            }
+        }
 
-            let view = ArrayViewD::<f32>::from_shape(IxDyn(&shape_slice), data)
-                .map_err(|e| AppError::stt_provider(format!("Failed to reshape output: {e}")))?;
-
-            let frames = view.outer_iter().next().ok_or_else(|| {
-                AppError::stt_provider("Segmentation output missing batch dimension".to_string())
+        let mut decoder = SlidingWindowDecoder::new(audio.len(), sr_f64);
+        for (win_idx, masks_opt) in ordered_masks.into_iter().enumerate() {
+            let masks = masks_opt.ok_or_else(|| {
+                AppError::stt_provider(format!("Missing segmentation output for window {win_idx}"))
             })?;
-
-            let mut masks = Vec::with_capacity(SEGMENTATION_FRAMES);
-            for frame in frames.axis_iter(ndarray::Axis(0)) {
-                let max_index = frame
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0);
-                masks.push(decode_powerset_class(max_index));
-            }
-
-            let is_last = win_idx + 1 == chunk_starts.len();
+            let is_last = win_idx + 1 == num_windows;
             decoder.push_window(masks, is_last);
         }
 
         let segments = decoder.finish();
 
         debug!(
-            windows = chunk_starts.len(),
+            windows = num_windows,
+            batches = num_batches,
+            workers,
             segments = segments.len(),
             "Segmentation turn candidates"
         );
@@ -686,105 +1505,169 @@ impl SpeakerDiarizer {
     }
 
     /// Stage 2: Extract L2-normalized speaker embeddings for each speech segment
-    /// using ONLY its clean (non-overlap) audio frames via WeSpeaker CAM++.
-    fn extract_embeddings(
+    /// using ONLY its clean (non-overlap) audio frames via parallel
+    /// `knf_rs::compute_fbank` + variable-length WeSpeaker `CAM++` (`B = 1` per
+    /// worker — never zero-padded!).
+    fn extract_embeddings_with_pool(
         &self,
-        samples_i16: &[i16],
+        pool: &DiarizerSessionPool,
+        audio: AudioSamples<'_>,
         segments: &[SpeechSegment],
+        effective_workers: usize,
+        cancel: &CancellationToken,
     ) -> AppResult<Vec<Vec<f32>>> {
-        let mut session = Session::builder(ort_environment()?)
-            .map_err(|e| {
-                AppError::stt_provider(format!("Failed to create embedding session builder: {e}"))
-            })?
-            // CORRECTNESS: graph optimizations MUST stay disabled for this
-            // model. The ONNX Runtime ~1.22 binaries shipped by ort
-            // 2.0.0-rc.13 mis-execute the WeSpeaker CAM++ graph at
-            // optimization Level 1+ — embeddings come back with exploded
-            // norms (22 -> 70/541) and near-zero cosine to the reference,
-            // which collapses speaker clustering. Verified against Python
-            // onnxruntime 1.30 (bit-identical at L0; the bug is fixed
-            // upstream) on byte-identical fbank inputs; the pyannote
-            // segmentation model is NOT affected (identical at every
-            // level). See the eval test `diar_eval_two_speaker_no_silence`.
-            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable)
-            .map_err(|e| AppError::stt_provider(format!("Failed to set optimization level: {e}")))?
-            .with_intra_threads(1)
-            .map_err(|e| AppError::stt_provider(format!("Failed to set intra threads: {e}")))?
-            .commit_from_file(&self.embedding_path)
-            .map_err(|e| AppError::stt_provider(format!("Failed to load embedding model: {e}")))?;
+        if segments.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let mut embeddings = Vec::with_capacity(segments.len());
-        let mut samples_f32: Vec<f32> = Vec::new();
+        // Longest-processing-time-first (LPT) work order keeps threads balanced
+        // when variable-length turns range from 0.25 s to 30+ s.
+        let mut work_order: Vec<usize> = (0..segments.len()).collect();
+        work_order.sort_unstable_by(|&a, &b| {
+            segments[b]
+                .clean_sample_count()
+                .cmp(&segments[a].clean_sample_count())
+                .then_with(|| a.cmp(&b))
+        });
+
+        let workers = effective_workers
+            .min(segments.len())
+            .min(pool.emb_sessions.len())
+            .max(1);
+        let next_job = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let work_order_ref = &work_order;
+
+        type WorkerEmbs = Vec<(usize, Vec<f32>)>;
+
+        let worker_results: Vec<AppResult<WorkerEmbs>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for session_mutex in pool.emb_sessions.iter().take(workers) {
+                let next_job = &next_job;
+                let abort = &abort;
+                handles.push(scope.spawn(move || -> AppResult<WorkerEmbs> {
+                    let mut session = session_mutex
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut samples_f32: Vec<f32> = Vec::new();
+                    let mut local_out: WorkerEmbs = Vec::new();
+
+                    loop {
+                        if cancel.is_cancelled() {
+                            abort.store(true, Ordering::Release);
+                            return Err(AppError::Cancelled);
+                        }
+                        if abort.load(Ordering::Acquire) {
+                            return Ok(local_out);
+                        }
+
+                        let job = next_job.fetch_add(1, Ordering::Relaxed);
+                        if job >= work_order_ref.len() {
+                            break;
+                        }
+                        let seg_idx = work_order_ref[job];
+                        let seg = &segments[seg_idx];
+
+                        let clean_len = seg.clean_sample_count();
+                        if clean_len == 0 {
+                            abort.store(true, Ordering::Release);
+                            return Err(AppError::stt_provider(
+                                "Segment passed to embedding extraction has no clean audio"
+                                    .to_string(),
+                            ));
+                        }
+
+                        audio.gather_fbank_f32(&seg.clean_ranges, &mut samples_f32);
+
+                        // Compute 80-dim Mel filterbank features in parallel across workers.
+                        let features = knf_rs::compute_fbank(&samples_f32).map_err(|e| {
+                            abort.store(true, Ordering::Release);
+                            AppError::stt_provider(format!("fbank computation failed: {e}"))
+                        })?;
+                        let feat_shape = features.shape().to_vec(); // [frames, 80]
+                        if feat_shape.len() != 2 || feat_shape[0] == 0 || feat_shape[1] == 0 {
+                            abort.store(true, Ordering::Release);
+                            return Err(AppError::stt_provider(format!(
+                                "Unexpected fbank feature shape: {feat_shape:?}"
+                            )));
+                        }
+                        let feat_data = features.into_raw_vec_and_offset().0;
+
+                        // Variable-length B=1 input [1, frames, 80] — NEVER zero-pad CAM++!
+                        let input = Tensor::from_array((
+                            [1_usize, feat_shape[0], feat_shape[1]],
+                            feat_data.into_boxed_slice(),
+                        ))
+                        .map_err(|e| {
+                            abort.store(true, Ordering::Release);
+                            AppError::stt_provider(format!("Failed to create embedding input: {e}"))
+                        })?;
+
+                        let outputs = session.run(ort::inputs!["feats" => input]).map_err(|e| {
+                            abort.store(true, Ordering::Release);
+                            AppError::stt_provider(format!("Embedding inference failed: {e}"))
+                        })?;
+
+                        let emb_output = outputs.get("embs").ok_or_else(|| {
+                            abort.store(true, Ordering::Release);
+                            AppError::stt_provider(
+                                "Embedding model missing 'embs' output".to_string(),
+                            )
+                        })?;
+
+                        let (_, data) = emb_output.try_extract_tensor::<f32>().map_err(|e| {
+                            abort.store(true, Ordering::Release);
+                            AppError::stt_provider(format!("Failed to extract embedding: {e}"))
+                        })?;
+
+                        let normalized = l2_normalize(data).inspect_err(|_| {
+                            abort.store(true, Ordering::Release);
+                        })?;
+                        local_out.push((seg_idx, normalized));
+                    }
+
+                    Ok(local_out)
+                }));
+            }
+
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().map_err(|_| {
+                        AppError::stt_provider("Embedding worker thread panicked".to_string())
+                    })?
+                })
+                .collect()
+        });
+
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+
+        let mut ordered_embs: Vec<Option<Vec<f32>>> = vec![None; segments.len()];
+        for res in worker_results {
+            for (seg_idx, emb) in res? {
+                ordered_embs[seg_idx] = Some(emb);
+            }
+        }
+
         let mut expected_dim: Option<usize> = None;
-
-        for seg in segments {
-            let clean_len = seg.clean_sample_count();
-            if clean_len == 0 {
-                return Err(AppError::stt_provider(
-                    "Segment passed to embedding extraction has no clean audio".to_string(),
-                ));
-            }
-            samples_f32.resize(clean_len, 0.0);
-            let mut cursor = 0usize;
-            for &(s, e) in &seg.clean_ranges {
-                let s = s.min(samples_i16.len());
-                let e = e.min(samples_i16.len());
-                if s < e {
-                    let len = e - s;
-                    knf_rs::convert_integer_to_float_audio(
-                        &samples_i16[s..e],
-                        &mut samples_f32[cursor..cursor + len],
-                    );
-                    cursor += len;
-                }
-            }
-            samples_f32.truncate(cursor);
-
-            // Compute fbank features (80-dim Mel filterbank)
-            // knf-rs returns ndarray 0.16 types; extract raw data to bridge to ort's ndarray 0.17
-            let features = knf_rs::compute_fbank(&samples_f32)
-                .map_err(|e| AppError::stt_provider(format!("fbank computation failed: {e}")))?;
-            let feat_shape = features.shape().to_vec(); // [frames, 80]
-            if feat_shape.len() != 2 || feat_shape[0] == 0 || feat_shape[1] == 0 {
-                return Err(AppError::stt_provider(format!(
-                    "Unexpected fbank feature shape: {feat_shape:?}"
-                )));
-            }
-            let feat_data = features.into_raw_vec_and_offset().0;
-
-            // Reshape to [1, frames, 80] for batch dimension
-            let input = Tensor::from_array((
-                [1_usize, feat_shape[0], feat_shape[1]],
-                feat_data.into_boxed_slice(),
-            ))
-            .map_err(|e| {
-                AppError::stt_provider(format!("Failed to create embedding input: {e}"))
+        let mut embeddings = Vec::with_capacity(segments.len());
+        for (idx, emb_opt) in ordered_embs.into_iter().enumerate() {
+            let emb = emb_opt.ok_or_else(|| {
+                AppError::stt_provider(format!("Missing embedding output for segment {idx}"))
             })?;
-
-            let outputs = session
-                .run(ort::inputs!["feats" => input])
-                .map_err(|e| AppError::stt_provider(format!("Embedding inference failed: {e}")))?;
-
-            let emb_output = outputs.get("embs").ok_or_else(|| {
-                AppError::stt_provider("Embedding model missing 'embs' output".to_string())
-            })?;
-
-            let (_, data) = emb_output
-                .try_extract_tensor::<f32>()
-                .map_err(|e| AppError::stt_provider(format!("Failed to extract embedding: {e}")))?;
-
-            let normalized = l2_normalize(data)?;
             match expected_dim {
-                None => expected_dim = Some(normalized.len()),
-                Some(dim) if dim != normalized.len() => {
+                None => expected_dim = Some(emb.len()),
+                Some(dim) if dim != emb.len() => {
                     return Err(AppError::stt_provider(format!(
                         "Inconsistent embedding dimension: expected {dim}, got {}",
-                        normalized.len()
+                        emb.len()
                     )));
                 }
                 _ => {}
             }
-            embeddings.push(normalized);
+            embeddings.push(emb);
         }
 
         Ok(embeddings)
@@ -849,7 +1732,7 @@ impl TrackState {
 /// to the next window's 3 local speakers over their 293-frame shared overlap.
 /// Returns `(perm, scores)` where `perm[prev] = next` and `scores[prev]` is the
 /// number of shared active frames for that matched pair.
-fn match_overlap_tracks(
+pub(crate) fn match_overlap_tracks(
     prev_overlap: &[[bool; NUM_LOCAL_SPEAKERS]],
     next_overlap: &[[bool; NUM_LOCAL_SPEAKERS]],
 ) -> ([usize; NUM_LOCAL_SPEAKERS], [usize; NUM_LOCAL_SPEAKERS]) {
@@ -1046,152 +1929,416 @@ impl SlidingWindowDecoder {
     }
 }
 
-/// Speaker cluster state tracked during Stage 3 clustering.
-#[derive(Debug, Clone)]
-struct Cluster {
-    centroid: Array1<f32>,
-    weight: usize,
-    duration_s: f64,
+/// Normalize an `Array1<f32>` to unit L2 norm in place (leaving zero-norm
+/// vectors untouched rather than producing `NaN`).
+fn normalize_array1_in_place(v: &mut Array1<f32>) {
+    let norm = v.dot(v).sqrt();
+    if norm.is_finite() && norm > 0.0 {
+        for x in v.iter_mut() {
+            *x /= norm;
+        }
+    }
 }
 
-/// Stage 3: Cluster speaker embeddings using cosine similarity (with per-segment
-/// speech durations used to rank dominant speakers under `max_speakers`).
-///
-/// Greedy clustering with centroid updates: each L2-normalized embedding is
-/// compared against known speaker centroids (running mean of all assigned
-/// segments). If the best match exceeds `threshold`, the segment is assigned
-/// and the centroid is updated; otherwise a new speaker is created.
-///
-/// After greedy clustering, similar centroids (cosine similarity >
-/// [`CENTROID_MERGE_THRESHOLD`]) are merged by member weight, then — if
-/// `max_speakers` is set — the `target` dominant clusters (ranked by total
-/// speech duration) are protected while every remaining cluster is absorbed
-/// into its **most-similar** protected cluster.
+/// Build symmetric cannot-link pairs `(i, j)` (`i < j`) for speech segments
+/// whose spans co-occur simultaneously by at least [`CANNOT_LINK_MIN_OVERLAP_S`]
+/// on distinct local speaker tracks (`local_group_id`).
+pub(crate) fn build_cannot_link_pairs(segments: &[SpeechSegment]) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for i in 0..segments.len() {
+        for j in (i + 1)..segments.len() {
+            if segments[j].start >= segments[i].end {
+                break;
+            }
+            let overlap =
+                segments[i].end.min(segments[j].end) - segments[i].start.max(segments[j].start);
+            if overlap >= CANNOT_LINK_MIN_OVERLAP_S
+                && segments[i].local_group_id != segments[j].local_group_id
+            {
+                pairs.push((i, j));
+            }
+        }
+    }
+    pairs
+}
+
+/// Cluster state for offline duration-weighted Agglomerative Hierarchical
+/// Clustering (AHC) with L2-normalized centroids and cannot-link constraints.
+#[derive(Debug, Clone)]
+struct AhcCluster {
+    /// Unit L2-normalized centroid weighted by `clean_duration_s`.
+    centroid: Array1<f32>,
+    /// Total clean (non-overlap) speech duration used to weight centroid merges.
+    clean_duration_s: f64,
+    /// Total speech duration (including overlap) used to rank dominant speakers.
+    total_duration_s: f64,
+    /// Number of member segments currently in this cluster.
+    weight: usize,
+    /// Member segment indices (used for deterministic earliest-speaker ordering
+    /// and cannot-link checks during deferred short-turn assignment).
+    members: Vec<usize>,
+    /// Cluster IDs that cannot be merged with this cluster due to simultaneous
+    /// speech co-occurrence.
+    cannot_link: HashSet<usize>,
+}
+
+/// Merge AHC cluster `from` into `to` using clean-duration-weighted centroid
+/// averaging followed by L2 normalization, propagating cannot-link edges.
+fn merge_ahc_clusters(clusters: &mut HashMap<usize, AhcCluster>, to: usize, from: usize) {
+    let from_cluster = clusters.remove(&from).expect("absorbed AHC cluster exists");
+
+    // Rewire every neighbor that referenced `from` in its cannot-link set so it
+    // now references `to` (ignoring self-links if any).
+    let from_cl: Vec<usize> = from_cluster.cannot_link.iter().copied().collect();
+    for neighbor in &from_cl {
+        if let Some(nc) = clusters.get_mut(neighbor) {
+            nc.cannot_link.remove(&from);
+            if *neighbor != to {
+                nc.cannot_link.insert(to);
+            }
+        }
+    }
+
+    let to_cluster = clusters.get_mut(&to).expect("surviving AHC cluster exists");
+    let w_to = to_cluster.clean_duration_s.max(1e-6) as f32;
+    let w_from = from_cluster.clean_duration_s.max(1e-6) as f32;
+    let total_w = w_to + w_from;
+    for (c, &f) in to_cluster
+        .centroid
+        .iter_mut()
+        .zip(from_cluster.centroid.iter())
+    {
+        *c = (*c * w_to + f * w_from) / total_w;
+    }
+    normalize_array1_in_place(&mut to_cluster.centroid);
+
+    to_cluster.clean_duration_s += from_cluster.clean_duration_s;
+    to_cluster.total_duration_s += from_cluster.total_duration_s;
+    to_cluster.weight += from_cluster.weight;
+    to_cluster.members.extend(from_cluster.members);
+    to_cluster.cannot_link.remove(&from);
+    for neighbor in from_cl {
+        if neighbor != to && neighbor != from {
+            to_cluster.cannot_link.insert(neighbor);
+        }
+    }
+}
+
+/// Cap AHC cluster count to at most `target` by protecting the `target`
+/// dominant clusters (ranked by total speech duration desc, weight desc, id
+/// asc) and absorbing each remaining cluster into its most-similar
+/// non-conflicting protected cluster (falling back to most-similar protected
+/// cluster only if all protected clusters have a cannot-link constraint).
+fn merge_ahc_to_limit(clusters: &mut HashMap<usize, AhcCluster>, target: usize) {
+    if target == 0 || clusters.len() <= target {
+        return;
+    }
+
+    let mut ranked: Vec<(usize, f64, usize)> = clusters
+        .iter()
+        .map(|(&id, c)| (id, c.total_duration_s, c.weight))
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut protected: Vec<usize> = ranked.iter().take(target).map(|&(id, _, _)| id).collect();
+    protected.sort_unstable();
+
+    let best_protected_sim = |clusters: &HashMap<usize, AhcCluster>, u_id: usize| -> f32 {
+        let u = &clusters[&u_id];
+        let mut best_allowed = f32::NEG_INFINITY;
+        let mut best_any = f32::NEG_INFINITY;
+        for &p_id in &protected {
+            let sim = cosine_similarity(&u.centroid, &clusters[&p_id].centroid);
+            if sim > best_any {
+                best_any = sim;
+            }
+            if !u.cannot_link.contains(&p_id) && sim > best_allowed {
+                best_allowed = sim;
+            }
+        }
+        if best_allowed.is_finite() {
+            best_allowed
+        } else {
+            best_any
+        }
+    };
+
+    let mut unprotected: Vec<(usize, f32)> = ranked
+        .iter()
+        .skip(target)
+        .map(|&(u_id, _, _)| (u_id, best_protected_sim(clusters, u_id)))
+        .collect();
+    unprotected.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (u_id, _) in unprotected {
+        let mut best_allowed: Option<(usize, f32)> = None;
+        let mut best_any: Option<(usize, f32)> = None;
+        for &p_id in &protected {
+            let sim = cosine_similarity(&clusters[&u_id].centroid, &clusters[&p_id].centroid);
+            if best_any.is_none_or(|(_, s)| sim > s) {
+                best_any = Some((p_id, sim));
+            }
+            if !clusters[&u_id].cannot_link.contains(&p_id)
+                && best_allowed.is_none_or(|(_, s)| sim > s)
+            {
+                best_allowed = Some((p_id, sim));
+            }
+        }
+        if let Some((p_id, sim)) = best_allowed.or(best_any) {
+            debug!(
+                surviving = p_id,
+                absorbed = u_id,
+                similarity = format!("{:.4}", sim),
+                clusters = clusters.len(),
+                "Capping AHC speaker count (duration-ranked most-similar absorption)"
+            );
+            merge_ahc_clusters(clusters, p_id, u_id);
+        }
+    }
+}
+
+/// Stage 3: Offline duration-weighted Agglomerative Hierarchical Clustering
+/// (centroid linkage with L2-normalized centroids) + simultaneous cannot-link
+/// enforcement + deferred short-turn (`< 1.0 s`) assignment + duration-ranked
+/// `max_speakers` cap.
+pub(crate) fn cluster_speakers_ahc(
+    embeddings: &[Vec<f32>],
+    clean_durations_s: &[f64],
+    total_durations_s: &[f64],
+    cannot_link_pairs: &[(usize, usize)],
+    threshold: f32,
+    max_speakers: Option<u32>,
+) -> Vec<usize> {
+    let n = embeddings.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let norm_embs: Vec<Array1<f32>> = embeddings
+        .iter()
+        .map(|emb| {
+            let norm = l2_normalize(emb).unwrap_or_else(|_| vec![0.0; emb.len()]);
+            Array1::from_vec(norm)
+        })
+        .collect();
+
+    // Symmetric per-segment cannot-link adjacency list.
+    let mut seg_cl: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+    for &(a, b) in cannot_link_pairs {
+        if a < n && b < n && a != b {
+            seg_cl[a].insert(b);
+            seg_cl[b].insert(a);
+        }
+    }
+
+    // Seed AHC only with long turns (clean_duration_s >= AHC_SEED_MIN_CLEAN_S);
+    // fall back to all turns when no turn reaches the threshold.
+    let mut long_indices: Vec<usize> = Vec::with_capacity(n);
+    let mut short_indices: Vec<usize> = Vec::new();
+    for i in 0..n {
+        let clean_dur = clean_durations_s.get(i).copied().unwrap_or(1.0);
+        if clean_dur >= AHC_SEED_MIN_CLEAN_S {
+            long_indices.push(i);
+        } else {
+            short_indices.push(i);
+        }
+    }
+    if long_indices.is_empty() {
+        long_indices = (0..n).collect();
+        short_indices.clear();
+    }
+    let long_set: HashSet<usize> = long_indices.iter().copied().collect();
+
+    let mut clusters: HashMap<usize, AhcCluster> = HashMap::with_capacity(long_indices.len());
+    for &idx in &long_indices {
+        let clean_dur = clean_durations_s.get(idx).copied().unwrap_or(1.0).max(1e-6);
+        let total_dur = total_durations_s
+            .get(idx)
+            .copied()
+            .unwrap_or(clean_dur)
+            .max(0.0);
+        let cl: HashSet<usize> = seg_cl[idx]
+            .iter()
+            .copied()
+            .filter(|other| long_set.contains(other))
+            .collect();
+        clusters.insert(
+            idx,
+            AhcCluster {
+                centroid: norm_embs[idx].clone(),
+                clean_duration_s: clean_dur,
+                total_duration_s: total_dur,
+                weight: 1,
+                members: vec![idx],
+                cannot_link: cl,
+            },
+        );
+    }
+
+    // Offline AHC loop: iteratively merge the highest-similarity pair not
+    // barred by cannot-link constraints while similarity > threshold.
+    loop {
+        if clusters.len() < 2 {
+            break;
+        }
+        let mut ids: Vec<usize> = clusters.keys().copied().collect();
+        ids.sort_unstable();
+
+        let mut best_pair: Option<(usize, usize, f32)> = None;
+        for i in 0..ids.len() {
+            let id_a = ids[i];
+            let c_a = &clusters[&id_a];
+            for &id_b in &ids[(i + 1)..] {
+                if c_a.cannot_link.contains(&id_b) {
+                    continue;
+                }
+                let sim = cosine_similarity(&c_a.centroid, &clusters[&id_b].centroid);
+                if sim > threshold && best_pair.is_none_or(|(_, _, best_sim)| sim > best_sim) {
+                    best_pair = Some((id_a, id_b, sim));
+                }
+            }
+        }
+
+        match best_pair {
+            Some((id_to, id_from, sim)) => {
+                debug!(
+                    speaker_a = id_to,
+                    speaker_b = id_from,
+                    similarity = format!("{:.4}", sim),
+                    "AHC duration-weighted cluster merge"
+                );
+                merge_ahc_clusters(&mut clusters, id_to, id_from);
+            }
+            None => break,
+        }
+    }
+
+    // Enforce max_speakers cap on converged clusters (0 treated as no-limit).
+    let effective_max = max_speakers.filter(|&m| m > 0).map(|m| m as usize);
+    if let Some(max) = effective_max
+        && clusters.len() > max
+    {
+        merge_ahc_to_limit(&mut clusters, max);
+    }
+
+    // Deferred short-turn assignment against converged centroids, respecting
+    // cannot-link constraints so backchannels overlapping Speaker A land on
+    // Speaker B instead of Speaker A.
+    let mut next_new_id = n;
+    for &seg_idx in &short_indices {
+        let mut candidate_ids: Vec<usize> = clusters.keys().copied().collect();
+        candidate_ids.sort_unstable();
+
+        let mut best_allowed: Option<(usize, f32)> = None;
+        let mut best_any: Option<(usize, f32)> = None;
+        for cid in candidate_ids {
+            let c = &clusters[&cid];
+            let sim = cosine_similarity(&norm_embs[seg_idx], &c.centroid);
+            if best_any.is_none_or(|(_, s)| sim > s) {
+                best_any = Some((cid, sim));
+            }
+            let conflicts = c.members.iter().any(|m| seg_cl[seg_idx].contains(m));
+            if !conflicts && best_allowed.is_none_or(|(_, s)| sim > s) {
+                best_allowed = Some((cid, sim));
+            }
+        }
+
+        if let Some((cid, _)) = best_allowed {
+            let c = clusters.get_mut(&cid).expect("target cluster exists");
+            c.members.push(seg_idx);
+            c.weight += 1;
+            c.total_duration_s += total_durations_s
+                .get(seg_idx)
+                .copied()
+                .unwrap_or(0.0)
+                .max(0.0);
+        } else if effective_max.is_none_or(|max| clusters.len() < max) {
+            // Room under max_speakers (or unconstrained) and every existing
+            // cluster overlaps this turn simultaneously: spawn a dedicated cluster.
+            let id = next_new_id;
+            next_new_id += 1;
+            let clean_dur = clean_durations_s
+                .get(seg_idx)
+                .copied()
+                .unwrap_or(0.25)
+                .max(1e-6);
+            let total_dur = total_durations_s
+                .get(seg_idx)
+                .copied()
+                .unwrap_or(clean_dur)
+                .max(0.0);
+            clusters.insert(
+                id,
+                AhcCluster {
+                    centroid: norm_embs[seg_idx].clone(),
+                    clean_duration_s: clean_dur,
+                    total_duration_s: total_dur,
+                    weight: 1,
+                    members: vec![seg_idx],
+                    cannot_link: HashSet::new(),
+                },
+            );
+        } else if let Some((cid, _)) = best_any {
+            let c = clusters.get_mut(&cid).expect("fallback cluster exists");
+            c.members.push(seg_idx);
+            c.weight += 1;
+            c.total_duration_s += total_durations_s
+                .get(seg_idx)
+                .copied()
+                .unwrap_or(0.0)
+                .max(0.0);
+        }
+    }
+
+    // Renumber surviving clusters 0, 1, 2, ... deterministically ordered by each
+    // cluster's earliest member segment index so Speaker 0 is always the
+    // first-speaking voice.
+    let mut ordered_clusters: Vec<(usize, usize)> = clusters
+        .iter()
+        .map(|(&cid, c)| (cid, c.members.iter().copied().min().unwrap_or(cid)))
+        .collect();
+    ordered_clusters.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut assignments = vec![0usize; n];
+    for (new_id, (cid, _)) in ordered_clusters.iter().enumerate() {
+        for &seg_idx in &clusters[cid].members {
+            assignments[seg_idx] = new_id;
+        }
+    }
+
+    debug!(
+        embeddings = n,
+        long_seeds = long_indices.len(),
+        deferred_short = short_indices.len(),
+        cannot_link_edges = cannot_link_pairs.len(),
+        final_clusters = ordered_clusters.len(),
+        "Offline AHC clustering complete"
+    );
+
+    assignments
+}
+
+/// Convenience wrapper for clustering with uniform clean/total durations and no
+/// cannot-link pairs (retained for existing unit tests).
+#[cfg(test)]
 fn cluster_speakers_with_durations(
     embeddings: &[Vec<f32>],
     durations_s: &[f64],
     threshold: f32,
     max_speakers: Option<u32>,
 ) -> Vec<usize> {
-    let mut clusters: HashMap<usize, Cluster> = HashMap::new();
-    let mut next_id: usize = 0;
-    let mut assignments = Vec::with_capacity(embeddings.len());
-
-    // Greedy clustering with centroid updates
-    for (idx, emb) in embeddings.iter().enumerate() {
-        let seg_dur = durations_s.get(idx).copied().unwrap_or(1.0).max(0.0);
-        let norm_emb = l2_normalize(emb).unwrap_or_else(|_| vec![0.0; emb.len()]);
-        let emb_arr = Array1::from_vec(norm_emb);
-
-        let mut best_id = None;
-        let mut best_sim = threshold;
-
-        // Deterministic candidate order: iterate cluster IDs ascending so a
-        // similarity TIE resolves to the lowest cluster ID. HashMap iteration
-        // order must never influence assignment (D3 determinism: probes
-        // equidistant from two centroids flipped labels run-to-run).
-        let mut candidate_ids: Vec<usize> = clusters.keys().copied().collect();
-        candidate_ids.sort_unstable();
-        for id in candidate_ids {
-            let sim = cosine_similarity(&emb_arr, &clusters[&id].centroid);
-            debug!(
-                segment = idx,
-                speaker = id,
-                similarity = format!("{:.4}", sim),
-                threshold = format!("{:.4}", threshold),
-                "Comparing segment to speaker centroid"
-            );
-            if sim > best_sim {
-                best_id = Some(id);
-                best_sim = sim;
-            }
-        }
-
-        let assigned = match best_id {
-            Some(id) => {
-                // Update centroid: running mean of all assigned embeddings
-                let cluster = clusters.get_mut(&id).unwrap();
-                let n = cluster.weight as f32;
-                for (c, &e) in cluster.centroid.iter_mut().zip(emb_arr.iter()) {
-                    *c = (*c * n + e) / (n + 1.0);
-                }
-                cluster.weight += 1;
-                cluster.duration_s += seg_dur;
-                debug!(
-                    segment = idx,
-                    speaker = id,
-                    similarity = format!("{:.4}", best_sim),
-                    "Assigned to existing speaker"
-                );
-                id
-            }
-            None => {
-                let id = next_id;
-                clusters.insert(
-                    id,
-                    Cluster {
-                        centroid: emb_arr,
-                        weight: 1,
-                        duration_s: seg_dur,
-                    },
-                );
-                next_id += 1;
-                debug!(segment = idx, speaker = id, "Created new speaker");
-                id
-            }
-        };
-
-        assignments.push(assigned);
-    }
-
-    debug!(
-        embeddings = embeddings.len(),
-        greedy_clusters = clusters.len(),
-        "Greedy clustering complete"
-    );
-
-    // Post-clustering merge: merge centroids with cosine similarity above threshold
-    merge_similar_centroids(&mut clusters, &mut assignments, CENTROID_MERGE_THRESHOLD);
-
-    // If max_speakers is set, protect the `max` dominant clusters (by total
-    // speech duration) and absorb every other cluster into its most-similar
-    // protected cluster.
-    // Guard: a zero cap would collapse everything into one cluster — treat 0 as
-    // no-limit (the save-time validator rejects it, but this is defense-in-depth
-    // for configs arriving via sync or migration).
-    if let Some(max) = max_speakers.filter(|&m| m > 0) {
-        let max = max as usize;
-        if clusters.len() > max {
-            merge_to_limit(&mut clusters, &mut assignments, max);
-        }
-    }
-
-    // Renumber surviving cluster IDs to 0, 1, 2, ... sequentially. Without
-    // this, merging can leave gaps (e.g. clusters 0 and 4 survive → speakers
-    // labeled "Speaker 1" and "Speaker 5", skipping 2/3/4). Sort the IDs so
-    // the lowest original ID becomes 0 (stable across runs).
-    let sorted_ids: Vec<usize> = {
-        let mut ids: Vec<usize> = clusters.keys().copied().collect();
-        ids.sort_unstable();
-        ids
-    };
-    let remap: HashMap<usize, usize> = sorted_ids
-        .iter()
-        .enumerate()
-        .map(|(new_id, &old_id)| (old_id, new_id))
-        .collect();
-    for a in assignments.iter_mut() {
-        if let Some(&new_id) = remap.get(a) {
-            *a = new_id;
-        }
-    }
-
-    debug!(
-        final_clusters = sorted_ids.len(),
-        "Final cluster count after merges"
-    );
-
-    assignments
+    cluster_speakers_ahc(
+        embeddings,
+        durations_s,
+        durations_s,
+        &[],
+        threshold,
+        max_speakers,
+    )
 }
 
 #[cfg(test)]
@@ -1204,7 +2351,18 @@ fn cluster_speakers(
     cluster_speakers_with_durations(embeddings, &durations, threshold, max_speakers)
 }
 
+/// Legacy cluster struct retained for v0.93.4 unit-test coverage of
+/// `merge_weighted` and `merge_to_limit`.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct Cluster {
+    centroid: Array1<f32>,
+    weight: usize,
+    duration_s: f64,
+}
+
 /// Deterministic enumeration of cluster pairs, ordered (min_id, max_id).
+#[cfg(test)]
 fn sorted_cluster_pairs(clusters: &HashMap<usize, Cluster>) -> Vec<(usize, usize)> {
     if clusters.len() < 2 {
         return Vec::new();
@@ -1221,10 +2379,7 @@ fn sorted_cluster_pairs(clusters: &HashMap<usize, Cluster>) -> Vec<(usize, usize
 }
 
 /// Merge cluster `from` into cluster `to`, combining centroids by member weight.
-///
-/// The merged centroid is `(to.centroid * to.weight + from.centroid * from.weight)
-/// / (to.weight + from.weight)`, the merged weight is `to.weight + from.weight`,
-/// and the merged duration is `to.duration_s + from.duration_s`.
+#[cfg(test)]
 fn merge_weighted(
     clusters: &mut HashMap<usize, Cluster>,
     assignments: &mut [usize],
@@ -1263,6 +2418,8 @@ fn merge_weighted(
 
 /// Merge centroids with cosine similarity above `merge_threshold`.
 /// Reassigns affected segments to the surviving centroid.
+#[cfg(test)]
+#[allow(dead_code)]
 fn merge_similar_centroids(
     clusters: &mut HashMap<usize, Cluster>,
     assignments: &mut [usize],
@@ -1308,6 +2465,7 @@ fn merge_similar_centroids(
 /// *most-similar* protected cluster (in descending order of best match
 /// confidence) ensures outlier turns of Speaker A fold into Speaker A rather
 /// than Speaker B.
+#[cfg(test)]
 fn merge_to_limit(
     clusters: &mut HashMap<usize, Cluster>,
     assignments: &mut [usize],
@@ -2203,15 +3361,26 @@ mod tests {
 
     #[test]
     fn ort_environment_disables_telemetry() {
-        let src = include_str!("diarization.rs");
-        let body = src
+        let diar_src = include_str!("diarization.rs");
+        let diar_body = diar_src
             .split("fn ort_environment()")
             .nth(1)
             .and_then(|rest| rest.split("static EXIT_REARM_HOOK").next())
             .expect("ort_environment body must exist");
         assert!(
-            body.contains(".with_telemetry(false)"),
-            "ort_environment() must disable ONNX Runtime telemetry"
+            diar_body.contains("crate::shared_ort_environment()"),
+            "ort_environment() must delegate to crate::shared_ort_environment()"
+        );
+
+        let lib_src = include_str!("lib.rs");
+        let lib_body = lib_src
+            .split("fn shared_ort_environment()")
+            .nth(1)
+            .and_then(|rest| rest.split("pub(crate) fn is_word_alignment_usable").next())
+            .expect("shared_ort_environment body must exist");
+        assert!(
+            lib_body.contains(".with_telemetry(false)"),
+            "shared_ort_environment() must disable ONNX Runtime telemetry"
         );
     }
 
@@ -2739,5 +3908,944 @@ mod tests {
                 alternations
             );
         }
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // P1 Speed Engine + AHC Unit Tests
+    // ════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn resolve_worker_count_for_cores_clamps_and_respects_cap() {
+        assert_eq!(resolve_worker_count_for_cores(1, None), 1);
+        assert_eq!(resolve_worker_count_for_cores(2, None), 2);
+        assert_eq!(resolve_worker_count_for_cores(4, None), 2);
+        assert_eq!(resolve_worker_count_for_cores(8, None), 4);
+        assert_eq!(resolve_worker_count_for_cores(10, None), 5);
+        assert_eq!(resolve_worker_count_for_cores(12, None), 6);
+        assert_eq!(resolve_worker_count_for_cores(16, None), 8);
+        assert_eq!(resolve_worker_count_for_cores(32, None), 8);
+        // Caller cap (e.g. Metal concurrent STT cap = 4)
+        assert_eq!(resolve_worker_count_for_cores(16, Some(4)), 4);
+        assert_eq!(resolve_worker_count_for_cores(4, Some(4)), 2);
+        assert_eq!(resolve_worker_count_for_cores(16, Some(0)), 1);
+    }
+
+    #[test]
+    fn diarizer_session_cache_reuses_grows_evicts_and_never_caches_failures() {
+        struct DummyPool(usize);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(false));
+        let now = Arc::new(Mutex::new(Instant::now()));
+
+        let loader: DiarizerPoolLoader<DummyPool> = {
+            let calls = Arc::clone(&calls);
+            let fail = Arc::clone(&fail);
+            Arc::new(move |_seg, _emb, workers| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                if fail.load(AtomicOrdering::SeqCst) {
+                    Err(AppError::stt_provider("load failed"))
+                } else {
+                    Ok(Arc::new(DummyPool(workers)))
+                }
+            })
+        };
+        let clock: DiarizerCacheClock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || *now.lock().unwrap())
+        };
+
+        let cache = DiarizerSessionCache::with_clock(loader, clock);
+        let seg = Path::new("/models/seg.onnx");
+        let emb = Path::new("/models/emb.onnx");
+
+        // Empty eviction is a no-op.
+        assert!(!cache.evict_if_idle(Duration::from_secs(1800)));
+
+        // Failed load is not cached.
+        fail.store(true, AtomicOrdering::SeqCst);
+        assert!(cache.get(seg, emb, 4).is_err());
+        fail.store(false, AtomicOrdering::SeqCst);
+
+        // Initial load at 4 workers.
+        let p4 = cache.get(seg, emb, 4).expect("load 4");
+        assert_eq!(p4.0, 4);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Requesting <= 4 workers reuses the cached pool.
+        let p2 = cache.get(seg, emb, 2).expect("reuse 4 for 2");
+        assert!(Arc::ptr_eq(&p4, &p2));
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Requesting > 4 workers grows/reloads the pool.
+        let p6 = cache.get(seg, emb, 6).expect("grow to 6");
+        assert_eq!(p6.0, 6);
+        assert!(!Arc::ptr_eq(&p4, &p6));
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+
+        // Idle check before 30 min keeps the pool; after 30 min evicts it.
+        *now.lock().unwrap() += Duration::from_secs(29 * 60);
+        assert!(!cache.evict_if_idle(DIARIZER_CACHE_IDLE_TIMEOUT));
+        *now.lock().unwrap() += Duration::from_secs(2 * 60);
+        assert!(cache.evict_if_idle(DIARIZER_CACHE_IDLE_TIMEOUT));
+        assert!(!cache.evict_if_idle(DIARIZER_CACHE_IDLE_TIMEOUT));
+
+        // Held Arc remains alive after eviction.
+        assert_eq!(p6.0, 6);
+
+        // Next get reloads.
+        let _reloaded = cache.get(seg, emb, 4).expect("reload");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 4);
+    }
+
+    #[test]
+    fn diarize_with_cancel_and_f32_bail_immediately_when_pre_cancelled() {
+        let diarizer = SpeakerDiarizer::new(
+            PathBuf::from("/nonexistent/seg.onnx"),
+            PathBuf::from("/nonexistent/emb.onnx"),
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err_i16 = diarizer
+            .diarize_with_cancel(&[0i16; 16_000], 16_000, None, &cancel, Some(2))
+            .expect_err("pre-cancelled i16 must return Cancelled");
+        assert!(matches!(err_i16, AppError::Cancelled));
+
+        let err_f32 = diarizer
+            .diarize_f32_with_cancel(&[0.0_f32; 16_000], 16_000, None, &cancel, Some(2))
+            .expect_err("pre-cancelled f32 must return Cancelled");
+        assert!(matches!(err_f32, AppError::Cancelled));
+    }
+
+    #[test]
+    fn audio_samples_f32_and_i16_produce_consistent_fbank_and_seg_inputs() {
+        let raw_f32 = vec![0.0_f32, 0.5, -0.5, 1.0, -1.0, f32::NAN];
+        let raw_i16: Vec<i16> = vec![0, 16_384, -16_384, 32_767, -32_768, 0];
+
+        let mut seg_from_f32 = vec![0.0_f32; 8];
+        let mut seg_from_i16 = vec![0.0_f32; 8];
+        AudioSamples::F32(&raw_f32).fill_segmentation_window(0, 6, &mut seg_from_f32, true);
+        AudioSamples::I16(&raw_i16).fill_segmentation_window(0, 6, &mut seg_from_i16, true);
+        for (a, b) in seg_from_f32.iter().zip(seg_from_i16.iter()) {
+            assert!((a - b).abs() < 1e-4, "unit-normalized mismatch: {a} vs {b}");
+        }
+        assert_eq!(seg_from_f32[6], 0.0);
+        assert_eq!(seg_from_f32[7], 0.0);
+
+        let mut fbank_f32 = Vec::new();
+        let mut fbank_i16 = Vec::new();
+        AudioSamples::F32(&raw_f32).gather_fbank_f32(&[(0, 6)], &mut fbank_f32);
+        AudioSamples::I16(&raw_i16).gather_fbank_f32(&[(0, 6)], &mut fbank_i16);
+        assert_eq!(fbank_f32.len(), 6);
+        for (a, b) in fbank_f32.iter().zip(fbank_i16.iter()) {
+            assert!((a - b).abs() < 1e-4, "fbank mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn build_cannot_link_pairs_detects_simultaneous_overlap_not_adjacent_handoff() {
+        let segs = vec![
+            SpeechSegment {
+                start: 0.0,
+                end: 4.0,
+                clean_ranges: vec![(0, 48_000)],
+                local_group_id: 0,
+            },
+            // Overlaps seg 0 by 1.0 s on a different local group -> cannot-link!
+            SpeechSegment {
+                start: 3.0,
+                end: 6.0,
+                clean_ranges: vec![(64_000, 96_000)],
+                local_group_id: 1,
+            },
+            // Adjacent handoff starting right at 6.0 s -> NOT a cannot-link!
+            SpeechSegment {
+                start: 6.0,
+                end: 9.0,
+                clean_ranges: vec![(96_000, 144_000)],
+                local_group_id: 2,
+            },
+        ];
+        let pairs = build_cannot_link_pairs(&segs);
+        assert_eq!(pairs, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn ahc_duration_weighted_merge_normalizes_centroid_and_weights_by_clean_duration() {
+        let mut clusters: HashMap<usize, AhcCluster> = HashMap::new();
+        clusters.insert(
+            0,
+            AhcCluster {
+                centroid: Array1::from_vec(vec![1.0, 0.0]),
+                clean_duration_s: 9.0,
+                total_duration_s: 10.0,
+                weight: 1,
+                members: vec![0],
+                cannot_link: HashSet::new(),
+            },
+        );
+        clusters.insert(
+            1,
+            AhcCluster {
+                centroid: Array1::from_vec(vec![0.0, 1.0]),
+                clean_duration_s: 1.0,
+                total_duration_s: 1.5,
+                weight: 1,
+                members: vec![1],
+                cannot_link: HashSet::new(),
+            },
+        );
+
+        merge_ahc_clusters(&mut clusters, 0, 1);
+        let c = &clusters[&0];
+        let norm = c.centroid.dot(&c.centroid).sqrt();
+        assert!((norm - 1.0).abs() < 1e-6, "centroid must stay unit L2 norm");
+        // Weighted 9:1 -> ratio c[0]/c[1] must be 9.0.
+        assert!((c.centroid[0] / c.centroid[1] - 9.0).abs() < 1e-5);
+        assert!((c.clean_duration_s - 10.0).abs() < 1e-9);
+        assert!((c.total_duration_s - 11.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ahc_cannot_link_prevents_merging_overlapping_speakers() {
+        // Two very similar embeddings (cos ~0.95) that overlap simultaneously:
+        // cannot-link must keep them in distinct clusters!
+        let embeddings = vec![
+            vec![1.0, 0.0],
+            vec![0.95, 0.31], // cos ≈ 0.95 with seg 0, but overlaps seg 0!
+            vec![0.99, 0.02], // belongs to seg 0
+        ];
+        let durations = vec![3.0, 3.0, 3.0];
+        let cannot_link = vec![(0, 1)];
+        let ids =
+            cluster_speakers_ahc(&embeddings, &durations, &durations, &cannot_link, 0.7, None);
+        assert_ne!(
+            ids[0], ids[1],
+            "simultaneously overlapping turns must never merge"
+        );
+        assert_eq!(
+            ids[0], ids[2],
+            "non-overlapping matching turn merges with seg 0"
+        );
+    }
+
+    #[test]
+    fn ahc_deferred_short_turns_assign_against_converged_centroids_with_cannot_link() {
+        // Long turns: Speaker 0 [1, 0] (5s), Speaker 1 [0, 1] (5s).
+        // Short backchannel (0.4s): noisy embedding slightly closer to Speaker 0
+        // [0.75, 0.66], BUT it overlaps Speaker 0 simultaneously! Cannot-link must
+        // route the backchannel to Speaker 1 without spawning a 3rd speaker.
+        let embeddings = vec![
+            vec![1.0, 0.0],
+            vec![0.0, 1.0],
+            vec![0.75, 0.66],
+            vec![0.90, 0.43], // non-overlapping short turn -> Speaker 0
+        ];
+        let clean_durs = vec![5.0, 5.0, 0.4, 0.4];
+        let total_durs = vec![5.0, 5.0, 0.6, 0.4];
+        let cannot_link = vec![(0, 2)];
+
+        let ids = cluster_speakers_ahc(
+            &embeddings,
+            &clean_durs,
+            &total_durs,
+            &cannot_link,
+            0.7,
+            None,
+        );
+        assert_eq!(ids[0], 0);
+        assert_eq!(ids[1], 1);
+        assert_eq!(
+            ids[2], 1,
+            "overlapping short backchannel must route to non-conflicting Speaker 1"
+        );
+        assert_eq!(
+            ids[3], 0,
+            "non-overlapping short turn must route to closest converged centroid"
+        );
+    }
+
+    #[test]
+    fn ahc_falls_back_to_all_turns_when_none_reach_one_second() {
+        let embeddings = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.99, 0.01]];
+        let short_durs = vec![0.5, 0.6, 0.4];
+        let ids = cluster_speakers_ahc(&embeddings, &short_durs, &short_durs, &[], 0.7, None);
+        assert_eq!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn ahc_max_speakers_respects_cannot_link_and_duration_ranking() {
+        // 3 clusters capped to max_speakers=2:
+        // Cluster 0 (20s), Cluster 1 (18s), Cluster 2 (3s).
+        // Cluster 2 has slightly higher cosine to 0 (0.65) than 1 (0.60),
+        // BUT has a cannot-link with 0 -> must absorb into 1!
+        let embeddings = vec![
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+            vec![0.65, 0.60, 0.46],
+        ];
+        let durs = vec![20.0, 18.0, 3.0];
+        let cannot_link = vec![(0, 2)];
+        let ids = cluster_speakers_ahc(&embeddings, &durs, &durs, &cannot_link, 0.85, Some(2));
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(
+            ids[2], ids[1],
+            "max_speakers absorption should prefer non-conflicting protected speaker"
+        );
+    }
+
+    #[test]
+    fn ahc_deferred_short_backchannel_spawns_second_speaker_under_max_speakers_when_headroom_exists()
+     {
+        // Clinical edge case: Speaker 0 gives long monologues (>= 1.0s) so AHC
+        // converges to 1 cluster, while Speaker 1 only utters short (< 1.0s)
+        // overlapping backchannels. Under max_speakers = Some(2), clusters.len() == 1 < 2
+        // has room for Speaker 2, so cannot-link must spawn a new cluster rather
+        // than folding the overlapping backchannel into Speaker 0.
+        let embeddings = vec![
+            vec![1.0, 0.0],   // seg 0: Speaker 0 long turn (6.0s)
+            vec![0.98, 0.2],  // seg 1: Speaker 0 long turn (5.0s)
+            vec![0.4, 0.92],  // seg 2: Speaker 1 short backchannel (0.4s) overlapping seg 0
+            vec![0.35, 0.94], // seg 3: Speaker 1 short backchannel (0.45s) overlapping seg 1
+        ];
+        let clean_durs = vec![6.0, 5.0, 0.4, 0.45];
+        let total_durs = vec![6.0, 5.0, 0.5, 0.55];
+        let cannot_link = vec![(0, 2), (1, 3)];
+
+        let ids = cluster_speakers_ahc(
+            &embeddings,
+            &clean_durs,
+            &total_durs,
+            &cannot_link,
+            0.7,
+            Some(2),
+        );
+        assert_eq!(ids[0], ids[1], "Speaker 0 long turns stay together");
+        assert_ne!(
+            ids[2], ids[0],
+            "overlapping short backchannel must spawn Speaker 2 when clusters.len() < max_speakers"
+        );
+        assert_eq!(
+            ids[3], ids[2],
+            "second short backchannel joins Speaker 2 without exceeding max_speakers=2"
+        );
+        let unique: HashSet<usize> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 2);
+    }
+
+    /// Empirical P1 A/B benchmark on real local pyannote models against
+    /// `tests/diar_eval_ami/ami_en2009c_290-380_sdm.wav` + `tests/diar_eval/`.
+    ///
+    /// Run with:
+    /// `FERRISCRIBE_P1_AB_EVAL=1 CARGO_TARGET_DIR=... cargo test -p medical-stt-providers --lib p1_ab_eval_ami_and_nosilence -- --nocapture`
+    #[test]
+    fn p1_ab_eval_ami_and_nosilence() {
+        if std::env::var_os("FERRISCRIBE_P1_AB_EVAL").is_none() {
+            eprintln!("skipping: set FERRISCRIBE_P1_AB_EVAL=1 to run");
+            return;
+        }
+        let home = std::env::var("HOME").expect("HOME set");
+        let models_dir = PathBuf::from(&home)
+            .join("Library/Application Support/rust-medical-assistant/models/pyannote");
+        let seg_path = models_dir.join("segmentation-3.0.onnx");
+        let emb_path = models_dir.join("wespeaker_en_voxceleb_CAM++.onnx");
+        assert!(
+            seg_path.exists() && emb_path.exists(),
+            "pyannote models missing at {}",
+            models_dir.display()
+        );
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ami_wav = manifest_dir.join("tests/diar_eval_ami/ami_en2009c_290-380_sdm.wav");
+        let ami_ref = manifest_dir.join("tests/diar_eval_ami/ami_en2009c_290-380_reference.json");
+        let nosil_wav = manifest_dir.join("tests/diar_eval/mix_two_speaker_nosilence.wav");
+        let nosil_ref = manifest_dir.join("tests/diar_eval/ground_truth.json");
+
+        let load_wav_i16 = |p: &Path| -> Vec<i16> {
+            let mut r = hound::WavReader::open(p).expect("open wav");
+            r.samples::<i16>().map(|s| s.expect("sample")).collect()
+        };
+
+        let ami_samples = load_wav_i16(&ami_wav);
+        let nosil_samples = load_wav_i16(&nosil_wav);
+
+        // Parse AMI reference turns by merging adjacent same-speaker words within 0.3s gap.
+        let ami_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ami_ref).expect("read ami ref")).unwrap();
+        let mut ami_gt_turns: Vec<(usize, f64, f64)> = Vec::new();
+        for w in ami_json["words"].as_array().unwrap() {
+            let spk = match w["speaker"].as_str().unwrap() {
+                "A" => 0usize,
+                "B" => 1usize,
+                other => panic!("unexpected speaker {other}"),
+            };
+            let s = w["start"].as_f64().unwrap();
+            let e = w["end"].as_f64().unwrap();
+            if let Some(last) = ami_gt_turns.iter_mut().rev().find(|(sp, _, _)| *sp == spk)
+                && s - last.2 <= 0.3
+            {
+                last.2 = last.2.max(e);
+            } else {
+                ami_gt_turns.push((spk, s, e));
+            }
+        }
+
+        let nosil_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&nosil_ref).expect("read nosil ref")).unwrap();
+        let nosil_gt_turns: Vec<(usize, f64, f64)> = nosil_json["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let sp = if t["speaker"].as_str().unwrap() == "spk_A" {
+                    0
+                } else {
+                    1
+                };
+                (sp, t["start"].as_f64().unwrap(), t["end"].as_f64().unwrap())
+            })
+            .collect();
+
+        // Multi-speaker DER breakdown (handles overlapping GT and overlapping hyp turns).
+        let score_der = |turns: &[SpeakerTurn],
+                         gt_turns: &[(usize, f64, f64)],
+                         duration_s: f64,
+                         collar_s: f64|
+         -> (f64, f64, f64, f64) {
+            const STEP: f64 = 0.01;
+            let hyp_ids: Vec<usize> = {
+                let mut v: Vec<usize> = turns.iter().map(|t| t.speaker_id).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            let gt_ids: Vec<usize> = {
+                let mut v: Vec<usize> = gt_turns.iter().map(|&(s, _, _)| s).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            if hyp_ids.is_empty() {
+                return (1.0, 1.0, 0.0, 0.0);
+            }
+            let boundaries: Vec<f64> = gt_turns
+                .iter()
+                .flat_map(|&(_, s, e)| [s, e])
+                .filter(|&b| b > 0.0 && b < duration_s)
+                .collect();
+
+            // Enumerate all injective mappings hyp -> gt (standard NIST/pyannote DER:
+            // two distinct hypothesis speakers cannot map to the same GT speaker).
+            // Each hyp speaker maps either to a distinct gt_id (0..gt_ids.len()) or
+            // to `None` (unmatched, always counts as confusion).
+            let n_opts = gt_ids.len() + 1; // last index = unmatched
+            let mut choice = vec![0usize; hyp_ids.len()];
+            let mut best = (f64::INFINITY, 0.0, 0.0, 0.0);
+            loop {
+                let mut used_gt = vec![false; gt_ids.len()];
+                let mut valid = true;
+                for &c in &choice {
+                    if c < gt_ids.len() {
+                        if used_gt[c] {
+                            valid = false;
+                            break;
+                        }
+                        used_gt[c] = true;
+                    }
+                }
+                if valid {
+                    let mut miss = 0.0_f64;
+                    let mut fa = 0.0_f64;
+                    let mut conf = 0.0_f64;
+                    let mut total_gt = 0.0_f64;
+                    let mut t = 0.0_f64;
+                    while t < duration_s {
+                        let collared =
+                            collar_s > 0.0 && boundaries.iter().any(|&b| (t - b).abs() <= collar_s);
+                        if !collared {
+                            let mut gt_active: Vec<usize> = Vec::new();
+                            for &(sp, s, e) in gt_turns {
+                                if t >= s && t < e && !gt_active.contains(&sp) {
+                                    gt_active.push(sp);
+                                }
+                            }
+                            let mut hyp_active: Vec<usize> = Vec::new();
+                            let mut hyp_unmatched = 0usize;
+                            for tr in turns {
+                                if t >= tr.start && t < tr.end {
+                                    let hi =
+                                        hyp_ids.iter().position(|&h| h == tr.speaker_id).unwrap();
+                                    let c = choice[hi];
+                                    if c < gt_ids.len() {
+                                        let mapped = gt_ids[c];
+                                        if !hyp_active.contains(&mapped) {
+                                            hyp_active.push(mapped);
+                                        }
+                                    } else {
+                                        hyp_unmatched += 1;
+                                    }
+                                }
+                            }
+                            let n_ref = gt_active.len();
+                            let n_hyp = hyp_active.len() + hyp_unmatched;
+                            let n_match =
+                                gt_active.iter().filter(|g| hyp_active.contains(g)).count();
+                            total_gt += (n_ref as f64) * STEP;
+                            if n_ref > n_hyp {
+                                miss += ((n_ref - n_hyp) as f64) * STEP;
+                            } else if n_hyp > n_ref {
+                                fa += ((n_hyp - n_ref) as f64) * STEP;
+                            }
+                            conf += ((n_ref.min(n_hyp) - n_match) as f64) * STEP;
+                        }
+                        t += STEP;
+                    }
+                    if total_gt > 0.0 {
+                        let der = (miss + fa + conf) / total_gt;
+                        if der < best.0 {
+                            best = (der, miss / total_gt, fa / total_gt, conf / total_gt);
+                        }
+                    }
+                }
+                let mut i = choice.len();
+                loop {
+                    if i == 0 {
+                        return best;
+                    }
+                    i -= 1;
+                    choice[i] += 1;
+                    if choice[i] < n_opts {
+                        break;
+                    }
+                    choice[i] = 0;
+                }
+            }
+        };
+
+        // 0) Verify B=4 batched segmentation matches B=1 unbatched segmentation
+        //    AND inspect raw vs unit-normalized segmentation frame differences!
+        {
+            let env = ort_environment().unwrap();
+            let mut s_seg = Session::builder(env)
+                .unwrap()
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .unwrap()
+                .with_intra_threads(1)
+                .unwrap()
+                .commit_from_file(&seg_path)
+                .unwrap();
+            let win_sz = 160_000usize;
+            for (scale_name, norm) in [("RAW_i16", false), ("UNIT_f32", true)] {
+                let mut b4_buf = vec![0.0_f32; 4 * win_sz];
+                for k in 0..4 {
+                    let st = k * HOP_SAMPLES;
+                    let en = (st + win_sz).min(ami_samples.len());
+                    AudioSamples::I16(&ami_samples).fill_segmentation_window(
+                        st,
+                        en,
+                        &mut b4_buf[k * win_sz..(k + 1) * win_sz],
+                        norm,
+                    );
+                }
+                let inp4 = TensorRef::from_array_view(([4_usize, 1, win_sz], &*b4_buf)).unwrap();
+                let d4_vec = {
+                    let out4 = s_seg.run(ort::inputs![inp4]).unwrap();
+                    let (_, o4) = out4.iter().next().unwrap();
+                    let (_, d4) = o4.try_extract_tensor::<f32>().unwrap();
+                    d4.to_vec()
+                };
+
+                let mut max_diff = 0.0_f32;
+                let mut class_diffs = 0usize;
+                for k in 0..4 {
+                    let inp1 = TensorRef::from_array_view((
+                        [1_usize, 1, win_sz],
+                        &b4_buf[k * win_sz..(k + 1) * win_sz],
+                    ))
+                    .unwrap();
+                    let d1_vec = {
+                        let out1 = s_seg.run(ort::inputs![inp1]).unwrap();
+                        let (_, o1) = out1.iter().next().unwrap();
+                        let (_, d1) = o1.try_extract_tensor::<f32>().unwrap();
+                        d1.to_vec()
+                    };
+                    let base = k * SEGMENTATION_FRAMES * SEGMENTATION_CHANNELS;
+                    for f in 0..SEGMENTATION_FRAMES {
+                        let off = f * SEGMENTATION_CHANNELS;
+                        let mut a4 = 0;
+                        let mut a1 = 0;
+                        for c in 0..SEGMENTATION_CHANNELS {
+                            let v4 = d4_vec[base + off + c];
+                            let v1 = d1_vec[off + c];
+                            max_diff = max_diff.max((v4 - v1).abs());
+                            if v4 > d4_vec[base + off + a4] {
+                                a4 = c;
+                            }
+                            if v1 > d1_vec[off + a1] {
+                                a1 = c;
+                            }
+                        }
+                        if a4 != a1 {
+                            class_diffs += 1;
+                        }
+                    }
+                }
+                eprintln!(
+                    "SEG B=4 vs B=1 ({scale_name}): max_logit_diff={max_diff:.6}, argmax_class_diffs={class_diffs}/{}",
+                    4 * SEGMENTATION_FRAMES
+                );
+            }
+        }
+
+        // 1) Verify CAM++ GraphOptimizationLevel::Disable vs Level3 cosine == 1.0
+        {
+            let env = ort_environment().unwrap();
+            let mut s_dis = Session::builder(env)
+                .unwrap()
+                .with_optimization_level(GraphOptimizationLevel::Disable)
+                .unwrap()
+                .with_intra_threads(1)
+                .unwrap()
+                .commit_from_file(&emb_path)
+                .unwrap();
+            let mut s_l3 = Session::builder(env)
+                .unwrap()
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .unwrap()
+                .with_intra_threads(1)
+                .unwrap()
+                .commit_from_file(&emb_path)
+                .unwrap();
+            let mut f32_slice = vec![0.0_f32; 48_000];
+            knf_rs::convert_integer_to_float_audio(&ami_samples[0..48_000], &mut f32_slice);
+            let feats = knf_rs::compute_fbank(&f32_slice).unwrap();
+            let shape = feats.shape().to_vec();
+            let raw = feats.into_raw_vec_and_offset().0;
+            let t1 = Tensor::from_array((
+                [1_usize, shape[0], shape[1]],
+                raw.clone().into_boxed_slice(),
+            ))
+            .unwrap();
+            let t2 = Tensor::from_array(([1_usize, shape[0], shape[1]], raw.into_boxed_slice()))
+                .unwrap();
+            let o1 = s_dis.run(ort::inputs!["feats" => t1]).unwrap();
+            let o2 = s_l3.run(ort::inputs!["feats" => t2]).unwrap();
+            let e1 = Array1::from_vec(
+                l2_normalize(
+                    o1.get("embs")
+                        .unwrap()
+                        .try_extract_tensor::<f32>()
+                        .unwrap()
+                        .1,
+                )
+                .unwrap(),
+            );
+            let e2 = Array1::from_vec(
+                l2_normalize(
+                    o2.get("embs")
+                        .unwrap()
+                        .try_extract_tensor::<f32>()
+                        .unwrap()
+                        .1,
+                )
+                .unwrap(),
+            );
+            let cos = cosine_similarity(&e1, &e2);
+            eprintln!("CAM++ Disable vs Level3 cosine = {:.8}", cos);
+            assert!(cos >= 0.999999, "CAM++ Level3 diverged: cos={cos}");
+        }
+
+        // 2) A/B matrix on AMI SDM (90s, max_speakers=2) + NoSilence (22s, max_speakers=None)
+        let diarizer = SpeakerDiarizer::new(seg_path.clone(), emb_path.clone());
+        let cancel = CancellationToken::new();
+
+        // Cold run (builds pool)
+        global_diarizer_cache().clear();
+        let t0 = Instant::now();
+        let ami_norm_cold = diarizer
+            .diarize_samples_inner(
+                AudioSamples::I16(&ami_samples),
+                16_000,
+                Some(2),
+                &cancel,
+                None,
+                true,
+                0.5,
+                0.7,
+            )
+            .expect("ami norm cold");
+        let cold_ms = t0.elapsed().as_millis();
+
+        // Warm runs for all A/B cells
+        for (label, norm_seg, min_turn_s, ahc_thresh) in [
+            ("RAW_i16  min=0.50 thr=0.70", false, 0.50, 0.70),
+            ("UNIT_f32 min=0.50 thr=0.70", true, 0.50, 0.70),
+            ("UNIT_f32 min=0.25 thr=0.70", true, 0.25, 0.70),
+            ("RAW_i16  min=0.25 thr=0.70", false, 0.25, 0.70),
+            ("UNIT_f32 min=0.50 thr=0.60", true, 0.50, 0.60),
+            ("UNIT_f32 min=0.25 thr=0.60", true, 0.25, 0.60),
+        ] {
+            let t_ami = Instant::now();
+            let ami_turns = diarizer
+                .diarize_samples_inner(
+                    AudioSamples::I16(&ami_samples),
+                    16_000,
+                    Some(2),
+                    &cancel,
+                    None,
+                    norm_seg,
+                    min_turn_s,
+                    ahc_thresh,
+                )
+                .expect("ami");
+            let ami_ms = t_ami.elapsed().as_millis();
+            let (d25, m25, f25, c25) = score_der(&ami_turns, &ami_gt_turns, 90.0, 0.25);
+            let (d0, m0, f0, c0) = score_der(&ami_turns, &ami_gt_turns, 90.0, 0.0);
+
+            let t_ns = Instant::now();
+            let ns_turns = diarizer
+                .diarize_samples_inner(
+                    AudioSamples::I16(&nosil_samples),
+                    16_000,
+                    None,
+                    &cancel,
+                    None,
+                    norm_seg,
+                    min_turn_s,
+                    ahc_thresh,
+                )
+                .expect("nosil");
+            let ns_ms = t_ns.elapsed().as_millis();
+            let (nd25, nm25, nf25, nc25) = score_der(&ns_turns, &nosil_gt_turns, 22.0, 0.25);
+
+            eprintln!(
+                "[{label}] AMI(90s, {ami_ms}ms, turns={}): DER25={:.2}% (Miss={:.2}% FA={:.2}% Conf={:.2}%) | DER0={:.2}% (Miss={:.2}% FA={:.2}% Conf={:.2}%) || NoSil(22s, {ns_ms}ms, turns={}): DER25={:.2}% (Miss={:.2}% FA={:.2}% Conf={:.2}%)",
+                ami_turns.len(),
+                d25 * 100.0,
+                m25 * 100.0,
+                f25 * 100.0,
+                c25 * 100.0,
+                d0 * 100.0,
+                m0 * 100.0,
+                f0 * 100.0,
+                c0 * 100.0,
+                ns_turns.len(),
+                nd25 * 100.0,
+                nm25 * 100.0,
+                nf25 * 100.0,
+                nc25 * 100.0,
+            );
+        }
+        eprintln!(
+            "Cold AMI run (incl. session pool build): {cold_ms}ms, turns={}",
+            ami_norm_cold.len()
+        );
+        for (i, t) in ami_norm_cold.iter().take(15).enumerate() {
+            eprintln!(
+                "  AMI hyp turn[{i}]: spk={} {:.2}..{:.2} ({:.2}s)",
+                t.speaker_id,
+                t.start,
+                t.end,
+                t.end - t.start
+            );
+        }
+        // Check legacy single-worker B=1 Disable-opt baseline timing on AMI (90s)
+        {
+            let env = ort_environment().unwrap();
+            let t_base = Instant::now();
+            let mut s_seg = Session::builder(env)
+                .unwrap()
+                .with_intra_threads(1)
+                .unwrap()
+                .commit_from_file(&seg_path)
+                .unwrap();
+            let mut s_emb = Session::builder(env)
+                .unwrap()
+                .with_optimization_level(GraphOptimizationLevel::Disable)
+                .unwrap()
+                .with_intra_threads(1)
+                .unwrap()
+                .commit_from_file(&emb_path)
+                .unwrap();
+            let win_sz = 160_000usize;
+            let mut starts = vec![0usize];
+            let mut ns = 0usize;
+            while ns + win_sz < ami_samples.len() {
+                ns += HOP_SAMPLES;
+                starts.push(ns);
+            }
+            let mut win_buf = vec![0.0_f32; win_sz];
+            let mut dec = SlidingWindowDecoder::new(ami_samples.len(), 16_000.0);
+            for (wi, &cs) in starts.iter().enumerate() {
+                let ce = (cs + win_sz).min(ami_samples.len());
+                AudioSamples::I16(&ami_samples).fill_segmentation_window(
+                    cs,
+                    ce,
+                    &mut win_buf,
+                    false,
+                );
+                let inp = TensorRef::from_array_view(([1_usize, 1, win_sz], &*win_buf)).unwrap();
+                let out = s_seg.run(ort::inputs![inp]).unwrap();
+                let (_, o_val) = out.iter().next().unwrap();
+                let (sh, da) = o_val.try_extract_tensor::<f32>().unwrap();
+                let sh_u: Vec<usize> = sh.iter().map(|&d| d as usize).collect();
+                let vw = ArrayViewD::<f32>::from_shape(IxDyn(&sh_u), da).unwrap();
+                let fr = vw.outer_iter().next().unwrap();
+                let mut masks = Vec::with_capacity(SEGMENTATION_FRAMES);
+                for f in fr.axis_iter(ndarray::Axis(0)) {
+                    let mi = f
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    masks.push(decode_powerset_class(mi));
+                }
+                dec.push_window(masks, wi + 1 == starts.len());
+            }
+            let segs: Vec<SpeechSegment> = dec
+                .finish()
+                .into_iter()
+                .filter(|s| s.duration_s() >= 0.5 && s.clean_duration_s(16_000.0) >= 0.25)
+                .collect();
+            let mut f32_buf = Vec::new();
+            for s in &segs {
+                AudioSamples::I16(&ami_samples).gather_fbank_f32(&s.clean_ranges, &mut f32_buf);
+                let fb = knf_rs::compute_fbank(&f32_buf).unwrap();
+                let sh = fb.shape().to_vec();
+                let raw = fb.into_raw_vec_and_offset().0;
+                let inp =
+                    Tensor::from_array(([1_usize, sh[0], sh[1]], raw.into_boxed_slice())).unwrap();
+                let _ = s_emb.run(ort::inputs!["feats" => inp]).unwrap();
+            }
+            let base_ms = t_base.elapsed().as_millis();
+            eprintln!(
+                "Legacy baseline AMI (90s, cold reload, B=1, W=1, Disable CAM++): {base_ms}ms, segs={}",
+                segs.len()
+            );
+        }
+
+        // 3) Measure single-worker (W=1) warm time for speedup ratio comparison
+        let t_w1 = Instant::now();
+        let _ = diarizer
+            .diarize_samples_inner(
+                AudioSamples::I16(&ami_samples),
+                16_000,
+                Some(2),
+                &cancel,
+                Some(1),
+                true,
+                0.50,
+                0.70,
+            )
+            .expect("ami w1");
+        let w1_ms = t_w1.elapsed().as_millis();
+        eprintln!(
+            "Warm AMI W=1 (batched B=4, Level3): {w1_ms}ms | default W={}",
+            resolve_diarizer_worker_count(None)
+        );
+    }
+
+    #[test]
+    fn diarize_best_available_pre_cancelled_returns_cancelled_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = diarize_best_available(
+            dir.path(),
+            &[0.1_f32; 1600],
+            16_000,
+            Some(2),
+            None,
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::Cancelled));
+    }
+
+    #[test]
+    fn diarize_best_available_empty_audio_falls_back_to_pyannote30_when_c1_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = diarize_best_available(dir.path(), &[], 16_000, Some(2), None, None).unwrap();
+        assert_eq!(out.engine, ENGINE_PYANNOTE30);
+        assert!(out.turns.is_empty());
+        assert!(out.exclusive_turns.is_none());
+    }
+
+    #[test]
+    fn diarize_best_available_selects_community1_when_all_four_artifacts_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let c1_dir = crate::models::community1_dir(dir.path());
+        std::fs::create_dir_all(&c1_dir).unwrap();
+        for entry in crate::models::COMMUNITY1_CATALOG {
+            let file = std::fs::File::create(c1_dir.join(entry.filename)).unwrap();
+            file.set_len(entry.size_bytes).unwrap();
+        }
+        // Accepts both app_data_dir and {app_data_dir}/models
+        assert_eq!(
+            resolve_community1_app_data_dir(dir.path()).as_deref(),
+            Some(dir.path())
+        );
+        assert_eq!(
+            resolve_community1_app_data_dir(&dir.path().join("models")).as_deref(),
+            Some(dir.path())
+        );
+
+        // Empty audio short-circuits inside Community1Diarizer and returns engine = "community-1"
+        let out = diarize_best_available(dir.path(), &[], 16_000, Some(2), None, None).unwrap();
+        assert_eq!(out.engine, ENGINE_COMMUNITY1);
+        assert!(out.turns.is_empty());
+        assert_eq!(out.exclusive_turns, Some(vec![]));
+    }
+
+    #[test]
+    fn infer_app_data_dir_handles_standard_and_flat_paths() {
+        let std_seg = Path::new("/tmp/app/models/pyannote/segmentation-3.0.onnx");
+        assert_eq!(
+            infer_app_data_dir_from_pyannote_path(std_seg),
+            Some(PathBuf::from("/tmp/app"))
+        );
+        let flat_seg = Path::new("/tmp/segmentation-3.0.onnx");
+        assert_eq!(infer_app_data_dir_from_pyannote_path(flat_seg), None);
+    }
+
+    #[test]
+    fn precomputed_diarization_round_trip_preserves_turns_exclusive_and_engine() {
+        let orig = DiarizationOutput {
+            turns: vec![SpeakerTurn {
+                speaker_id: 0,
+                start: 0.5,
+                end: 2.0,
+            }],
+            exclusive_turns: Some(vec![SpeakerTurn {
+                speaker_id: 0,
+                start: 0.5,
+                end: 1.9,
+            }]),
+            engine: ENGINE_COMMUNITY1,
+        };
+        let pre = orig.to_precomputed();
+        let back = DiarizationOutput::from_precomputed(&pre);
+        assert_eq!(back, orig);
+    }
+
+    #[test]
+    fn ort_environment_points_to_shared_environment_and_evict_forwards_to_community1() {
+        let src = include_str!("diarization.rs");
+        assert!(
+            src.contains("crate::shared_ort_environment()"),
+            "diarization::ort_environment must delegate to crate::shared_ort_environment()"
+        );
+        assert!(
+            src.contains("crate::community1::set_exit_rearm_hook(hook)"),
+            "set_exit_rearm_hook must forward to community1"
+        );
+        assert!(
+            src.contains("crate::community1::evict_idle_sessions(max_idle)"),
+            "evict_diarizer_cache_if_idle must forward to community1"
+        );
+        // Safe to call when caches are empty (no panic).
+        let _ = evict_diarizer_cache_if_idle(Duration::from_secs(60));
     }
 }

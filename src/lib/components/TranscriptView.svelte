@@ -1,9 +1,4 @@
 <script lang="ts">
-  // Note: deliberately NOT SvelteMap — getSpeakerColor assigns palette
-  // entries lazily during template rendering, and mutating reactive state
-  // inside a template expression is a Svelte 5 runtime error
-  // (state_unsafe_mutation). The assignment is deterministic per label and
-  // never needs to trigger reactivity, so a plain Map is correct.
   interface SpeakerSection {
     speaker: string | null;
     text: string;
@@ -245,10 +240,11 @@
     for (const rawPara of paragraphs) {
       const para = rawPara.trimStart();
       // B3: stored/copied text is `HH:MM:SS,mmm --> HH:MM:SS,mmm [Speaker N]\ntext`
-      // (format_transcript_with_speakers, 1-based labels). The optional
-      // timestamp prefix is skipped so the badge shows just "Speaker N".
+      // (or clinical role labels `[Clinician]` / `[Patient]` when P5 role
+      // labeling succeeded). The optional timestamp prefix is skipped so the
+      // badge shows just the speaker/role label.
       const match = para.match(
-        /^(?:\d{2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{2}:\d{2}:\d{2},\d{3}\s*)?\[(Speaker \d+)\]\s*\n?([\s\S]*)$/,
+        /^(?:\d{2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{2}:\d{2}:\d{2},\d{3}\s*)?\[(Speaker \d+|Clinician|Patient)\]\s*\n?([\s\S]*)$/,
       );
       // UNASSIGNED MARKER: `[Speaker unassigned]` (written by
       // format_transcript_with_speakers via
@@ -256,16 +252,14 @@
       // same bytes, single source). An unattributable span must render as
       // its own unassigned section, never inherit the previous speaker.
       // The marker cannot be mis-parsed as a real speaker: it matches
-      // neither this bracket arm (digits only) nor the colon arm below.
+      // neither this bracket arm (digits/roles only) nor the colon arm below.
       const unassigned = para.match(
         /^(?:\d{2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{2}:\d{2}:\d{2},\d{3}\s*)?\[Speaker unassigned\]\s*\n?([\s\S]*)$/,
       );
-      // LEGACY colon form: `Speaker N: text` paragraphs (the pre-bracket
-      // convention AND hand-edited text). Both formats stay supported —
-      // the bracketed form must supplement, never replace, this parser
-      // (compatibility regression flagged in review: replacing it stripped
-      // badges from every stored colon-formatted transcript).
-      const colon = para.match(/^(Speaker \d+):\s*([\s\S]*)$/);
+      // LEGACY / HAND-EDITED colon form: `Speaker N: text`, `Clinician: text`,
+      // or `Patient: text` paragraphs. Both formats stay supported — the
+      // bracketed form supplements, never replaces, this parser.
+      const colon = para.match(/^(Speaker \d+|Clinician|Patient):\s*([\s\S]*)$/);
       if (match) {
         appendSection(match[1], match[2]);
       } else if (unassigned) {
@@ -281,11 +275,6 @@
     return result;
   }
 
-  // Deterministic color per speaker — hash the speaker label to a hue.
-  // Plain Map is deliberate: mutating this cache during template rendering
-  // is exactly what we want, and SvelteMap would throw
-  // state_unsafe_mutation (see the note at the top of this file).
-  const speakerColors = new Map<string, number>(); // eslint-disable-line svelte/prefer-svelte-reactivity
   // #108 finding (c) / contract line H: the old palette set badge TEXT to
   // the saturated base colour on a 12% tint — 1.82–3.42:1 in light mode,
   // four entries below 4.5:1 in dark. The palette now supplies ONLY the
@@ -306,13 +295,37 @@
     { bg: 'rgba(244, 63, 94, 0.12)', border: '#f43f5e' },    // rose
   ];
 
-  function getSpeakerSlot(speaker: string): number {
-    let idx = speakerColors.get(speaker);
-    if (idx === undefined) {
-      idx = speakerColors.size % palette.length;
-      speakerColors.set(speaker, idx);
+  // Fixed WCAG-verified palette slots for clinical role labels:
+  // Clinician -> slot 0 (blue), Patient -> slot 1 (emerald).
+  const CLINICAL_ROLE_SLOTS: Record<string, number> = {
+    Clinician: 0,
+    Patient: 1,
+  };
+
+  // Purely derived slot assignment per rendered transcript — reserves slots
+  // 0 and 1 whenever Clinician / Patient role labels are present so any
+  // additional neutral speaker (e.g. "Speaker 3") gets a distinct color.
+  const speakerSlotMap = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient local Map rebuilt inside $derived
+    const slots = new Map<string, number>();
+    const hasClinicalRoles = sections.some(
+      (s) => s.speaker !== null && s.speaker in CLINICAL_ROLE_SLOTS,
+    );
+    let nextSlot = hasClinicalRoles ? Object.keys(CLINICAL_ROLE_SLOTS).length : 0;
+    for (const s of sections) {
+      if (!s.speaker || slots.has(s.speaker)) continue;
+      if (s.speaker in CLINICAL_ROLE_SLOTS) {
+        slots.set(s.speaker, CLINICAL_ROLE_SLOTS[s.speaker]);
+      } else {
+        slots.set(s.speaker, nextSlot % palette.length);
+        nextSlot++;
+      }
     }
-    return idx;
+    return slots;
+  });
+
+  function getSpeakerSlot(speaker: string): number {
+    return speakerSlotMap.get(speaker) ?? CLINICAL_ROLE_SLOTS[speaker] ?? 0;
   }
 
   function startEdit() {

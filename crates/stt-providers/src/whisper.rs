@@ -29,6 +29,206 @@ pub struct WhisperSegment {
     pub end: f64,
 }
 
+/// A timestamped word from local Whisper transcription, stitched from BPE
+/// subword tokens with Whisper special tokens removed.
+///
+/// Timestamps are in seconds (converted from whisper.cpp's centisecond output).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedWord {
+    /// The stitched word text, trimmed of leading/trailing whitespace.
+    pub text: String,
+    /// Word start time in seconds.
+    pub start: f64,
+    /// Word end time in seconds.
+    pub end: f64,
+}
+
+impl From<TimedWord> for WhisperSegment {
+    fn from(word: TimedWord) -> Self {
+        Self {
+            text: word.text,
+            start: word.start,
+            end: word.end,
+        }
+    }
+}
+
+/// Combined segment-level and word-level output from
+/// [`WhisperTranscriber::transcribe_with_words`].
+#[derive(Debug, Clone)]
+pub struct WhisperTranscriptWithWords {
+    /// Segment-level timestamps and text (identical to [`WhisperTranscriber::transcribe`]).
+    pub segments: Vec<WhisperSegment>,
+    /// Word-level timestamps stitched from BPE subword tokens.
+    pub words: Vec<TimedWord>,
+}
+
+/// A single raw token emitted by whisper.cpp before BPE subword stitching and
+/// special-token filtering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawWhisperToken {
+    /// Raw token text (leading whitespace marks a GPT-2/Whisper BPE word boundary).
+    pub text: String,
+    /// Token start time in seconds.
+    pub start: f64,
+    /// Token end time in seconds.
+    pub end: f64,
+    /// True when whisper.cpp flagged the token ID as special (`id >= token_eot`).
+    pub is_special: bool,
+}
+
+/// True if `trimmed` is a Whisper special or non-speech control token such as
+/// `[_BEG_]`, `[_TT_50]`, `[BLANK_AUDIO]`, `[MUSIC]`, or `<|startoftranscript|>`.
+fn is_special_token_text(trimmed: &str) -> bool {
+    (trimmed.starts_with("<|") && trimmed.ends_with("|>") && trimmed.len() >= 4)
+        || (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2)
+}
+
+/// True if `c` is a CJK ideograph or kana/hangul syllable where words are not
+/// space-delimited, so consecutive CJK tokens must remain separate timed units.
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{309F}' // Hiragana
+            | '\u{30A0}'..='\u{30FF}' // Katakana
+            | '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
+    )
+}
+
+/// True when `trimmed` consists solely of closing/trailing punctuation that
+/// belongs attached to the preceding word (e.g. `,`, `.`, `?`, `!`, `...`, `)`).
+fn is_attaching_punctuation(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed.chars().all(|c| {
+            matches!(
+                c,
+                '.' | ','
+                    | '!'
+                    | '?'
+                    | ';'
+                    | ':'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '%'
+                    | '…'
+                    | '。'
+                    | '，'
+                    | '！'
+                    | '？'
+                    | '；'
+                    | '：'
+                    | '、'
+            )
+        })
+}
+
+/// Stitch raw whisper.cpp BPE tokens (for a single segment) into word-level
+/// [`TimedWord`]s.
+///
+/// - Drops special tokens (`is_special == true`, `[...]`, `<|...|>`).
+/// - Merges continuation BPE subwords (tokens without leading whitespace, e.g.
+///   `" hyper"` + `"tensive"` → `"hypertensive"`, `" don"` + `"'t"` → `"don't"`).
+/// - Attaches trailing/closing punctuation (`,`, `.`, `?`, `!`, `;`, `:`, etc.)
+///   to the preceding word while extending its `end` timestamp.
+/// - Preserves separate timestamps for non-space-delimited CJK characters.
+pub fn stitch_tokens_to_words(tokens: &[RawWhisperToken]) -> Vec<TimedWord> {
+    let mut words: Vec<TimedWord> = Vec::new();
+    let mut word_broken = true;
+
+    for tok in tokens {
+        if tok.is_special {
+            word_broken = true;
+            continue;
+        }
+        let trimmed = tok.text.trim();
+        if trimmed.is_empty() || is_special_token_text(trimmed) {
+            word_broken = true;
+            continue;
+        }
+
+        let start = if tok.start.is_finite() {
+            tok.start.max(0.0)
+        } else {
+            0.0
+        };
+        let end = if tok.end.is_finite() {
+            tok.end.max(start)
+        } else {
+            start
+        };
+
+        let has_leading_space = tok.text.starts_with(char::is_whitespace);
+        let has_trailing_space = tok.text.ends_with(char::is_whitespace);
+
+        // Rare multi-word token containing internal whitespace: split cleanly
+        // and interpolate timestamps proportionally by character count.
+        if trimmed.chars().any(char::is_whitespace) {
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            let total_chars: usize = parts
+                .iter()
+                .map(|p| p.chars().count())
+                .sum::<usize>()
+                .max(1);
+            let span = (end - start).max(0.0);
+            let mut offset_chars = 0usize;
+            for (idx, part) in parts.iter().enumerate() {
+                if is_special_token_text(part) {
+                    word_broken = true;
+                    continue;
+                }
+                let part_chars = part.chars().count();
+                let p_start = start + span * (offset_chars as f64 / total_chars as f64);
+                offset_chars += part_chars;
+                let p_end = start + span * (offset_chars as f64 / total_chars as f64);
+                let attach = idx == 0
+                    && !word_broken
+                    && words.last().is_some()
+                    && ((!has_leading_space && !part.chars().next().is_some_and(is_cjk_char))
+                        || is_attaching_punctuation(part));
+                if attach {
+                    let prev = words.last_mut().expect("checked above");
+                    prev.text.push_str(part);
+                    prev.end = prev.end.max(p_end);
+                } else {
+                    words.push(TimedWord {
+                        text: (*part).to_owned(),
+                        start: p_start,
+                        end: p_end.max(p_start),
+                    });
+                }
+                word_broken = false;
+            }
+            word_broken = has_trailing_space;
+            continue;
+        }
+
+        let starts_cjk = trimmed.chars().next().is_some_and(is_cjk_char);
+        let is_punct = is_attaching_punctuation(trimmed);
+        let should_attach = !word_broken
+            && words.last().is_some()
+            && ((!has_leading_space && !starts_cjk) || is_punct);
+
+        if should_attach {
+            let prev = words.last_mut().expect("checked above");
+            prev.text.push_str(trimmed);
+            prev.end = prev.end.max(end);
+        } else {
+            words.push(TimedWord {
+                text: trimmed.to_owned(),
+                start,
+                end,
+            });
+        }
+
+        word_broken = has_trailing_space;
+    }
+
+    words
+}
+
 /// How a cache loads a context — injectable so tests can pin the cache's
 /// contracts (reuse, eviction, failure-not-cached) without a real ggml file.
 pub type ContextLoader<C> = Arc<dyn Fn(&Path) -> AppResult<Arc<C>> + Send + Sync>;
@@ -237,6 +437,35 @@ impl WhisperTranscriber {
         best_of: Option<u32>,
         no_context: Option<bool>,
     ) -> AppResult<Vec<WhisperSegment>> {
+        self.transcribe_inner(audio_16k_mono, language, best_of, no_context, false)
+            .map(|out| out.segments)
+    }
+
+    /// Transcribe 16 kHz mono f32 audio with both segment-level and word-level
+    /// timestamps enabled (`params.set_token_timestamps(true)`).
+    ///
+    /// BPE subword tokens are stitched into words via [`stitch_tokens_to_words`]
+    /// with Whisper special tokens (`[...]`, `<|...|>`, `id >= token_eot`)
+    /// filtered out. Must be called inside `tokio::task::spawn_blocking`.
+    #[instrument(skip(self, audio_16k_mono), fields(provider = "whisper_local"))]
+    pub fn transcribe_with_words(
+        &self,
+        audio_16k_mono: &[f32],
+        language: Option<&str>,
+        best_of: Option<u32>,
+        no_context: Option<bool>,
+    ) -> AppResult<WhisperTranscriptWithWords> {
+        self.transcribe_inner(audio_16k_mono, language, best_of, no_context, true)
+    }
+
+    fn transcribe_inner(
+        &self,
+        audio_16k_mono: &[f32],
+        language: Option<&str>,
+        best_of: Option<u32>,
+        no_context: Option<bool>,
+        token_timestamps: bool,
+    ) -> AppResult<WhisperTranscriptWithWords> {
         let ctx = self.cache.get(&self.model_path)?;
         let mut state = ctx
             .create_state()
@@ -260,6 +489,7 @@ impl WhisperTranscriber {
         params.set_print_timestamps(false);
         params.set_translate(false);
         params.set_no_timestamps(false);
+        params.set_token_timestamps(token_timestamps);
         // Temperature fallback breaks repetition loops: if a decoding attempt
         // looks degenerate, whisper.cpp retries with temperature += 0.2. These
         // are whisper.cpp's own default values.
@@ -297,6 +527,7 @@ impl WhisperTranscriber {
         info!(
             samples = audio_16k_mono.len(),
             duration_s = audio_16k_mono.len() as f64 / 16_000.0,
+            token_timestamps,
             "Running local Whisper inference"
         );
 
@@ -306,6 +537,12 @@ impl WhisperTranscriber {
 
         let num_segments = state.full_n_segments();
         let mut segments = Vec::with_capacity(num_segments as usize);
+        let mut words = Vec::new();
+        let eot_id = if token_timestamps {
+            Some(ctx.token_eot())
+        } else {
+            None
+        };
 
         for i in 0..num_segments {
             let segment = state
@@ -327,11 +564,49 @@ impl WhisperTranscriber {
                     start,
                     end,
                 });
+
+                if let Some(eot) = eot_id {
+                    let n_tokens = segment.n_tokens();
+                    let mut raw_tokens = Vec::with_capacity(n_tokens.max(0) as usize);
+                    for t in 0..n_tokens {
+                        let Some(tok) = segment.get_token(t) else {
+                            continue;
+                        };
+                        let data = tok.token_data();
+                        let is_special = data.id >= eot;
+                        let tok_text = tok.to_str_lossy().map_err(|e| {
+                            AppError::stt_provider(format!(
+                                "Failed to get segment {i} token {t} text: {e}"
+                            ))
+                        })?;
+                        let t_start = if data.t0 >= 0 {
+                            data.t0 as f64 / 100.0
+                        } else {
+                            start
+                        };
+                        let t_end = if data.t1 >= 0 {
+                            (data.t1 as f64 / 100.0).max(t_start)
+                        } else {
+                            end.max(t_start)
+                        };
+                        raw_tokens.push(RawWhisperToken {
+                            text: tok_text.into_owned(),
+                            start: t_start,
+                            end: t_end,
+                            is_special,
+                        });
+                    }
+                    words.extend(stitch_tokens_to_words(&raw_tokens));
+                }
             }
         }
 
-        info!(segments = segments.len(), "Whisper transcription complete");
-        Ok(segments)
+        info!(
+            segments = segments.len(),
+            words = words.len(),
+            "Whisper transcription complete"
+        );
+        Ok(WhisperTranscriptWithWords { segments, words })
     }
 }
 
@@ -594,5 +869,193 @@ mod tests {
             normalize_whisper_language(Some("haw")).as_deref(),
             Some("haw")
         );
+    }
+
+    fn raw_tok(text: &str, start: f64, end: f64) -> RawWhisperToken {
+        RawWhisperToken {
+            text: text.to_owned(),
+            start,
+            end,
+            is_special: false,
+        }
+    }
+
+    fn special_tok(text: &str, start: f64, end: f64) -> RawWhisperToken {
+        RawWhisperToken {
+            text: text.to_owned(),
+            start,
+            end,
+            is_special: true,
+        }
+    }
+
+    #[test]
+    fn stitch_tokens_merges_bpe_subwords_and_preserves_span() {
+        let tokens = vec![
+            raw_tok(" Patient", 0.10, 0.40),
+            raw_tok(" has", 0.40, 0.55),
+            raw_tok(" hyper", 0.60, 0.85),
+            raw_tok("tensive", 0.85, 1.25),
+            raw_tok(" cardio", 1.30, 1.55),
+            raw_tok("my", 1.55, 1.70),
+            raw_tok("opathy", 1.70, 2.05),
+        ];
+        let words = stitch_tokens_to_words(&tokens);
+        assert_eq!(
+            words,
+            vec![
+                TimedWord {
+                    text: "Patient".into(),
+                    start: 0.10,
+                    end: 0.40,
+                },
+                TimedWord {
+                    text: "has".into(),
+                    start: 0.40,
+                    end: 0.55,
+                },
+                TimedWord {
+                    text: "hypertensive".into(),
+                    start: 0.60,
+                    end: 1.25,
+                },
+                TimedWord {
+                    text: "cardiomyopathy".into(),
+                    start: 1.30,
+                    end: 2.05,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stitch_tokens_attaches_punctuation_contractions_and_hyphens() {
+        let tokens = vec![
+            raw_tok(" I", 0.00, 0.10),
+            raw_tok("'m", 0.10, 0.25),
+            raw_tok(" don", 0.30, 0.45),
+            raw_tok("'t", 0.45, 0.60),
+            raw_tok(",", 0.60, 0.65),
+            raw_tok(" follow", 0.70, 1.00),
+            raw_tok("-", 1.00, 1.05),
+            raw_tok("up", 1.05, 1.25),
+            raw_tok(" ?", 1.25, 1.30),
+        ];
+        let words = stitch_tokens_to_words(&tokens);
+        assert_eq!(
+            words,
+            vec![
+                TimedWord {
+                    text: "I'm".into(),
+                    start: 0.00,
+                    end: 0.25,
+                },
+                TimedWord {
+                    text: "don't,".into(),
+                    start: 0.30,
+                    end: 0.65,
+                },
+                TimedWord {
+                    text: "follow-up?".into(),
+                    start: 0.70,
+                    end: 1.30,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stitch_tokens_filters_special_tokens_and_breaks_adjacent_words() {
+        let tokens = vec![
+            special_tok("[_BEG_]", 0.00, 0.00),
+            raw_tok("<|startoftranscript|>", 0.00, 0.00),
+            raw_tok("<|en|>", 0.00, 0.00),
+            raw_tok(" Hello", 0.10, 0.40),
+            special_tok("[_TT_40]", 0.40, 0.40),
+            raw_tok("[MUSIC]", 0.40, 0.90),
+            // No leading space after [MUSIC]: special token must prevent fusing "Hello" + "world".
+            raw_tok("world", 0.95, 1.30),
+            raw_tok(".", 1.30, 1.35),
+            raw_tok("[BLANK_AUDIO]", 1.35, 1.50),
+            raw_tok("<|endoftext|>", 1.50, 1.50),
+        ];
+        let words = stitch_tokens_to_words(&tokens);
+        assert_eq!(
+            words,
+            vec![
+                TimedWord {
+                    text: "Hello".into(),
+                    start: 0.10,
+                    end: 0.40,
+                },
+                TimedWord {
+                    text: "world.".into(),
+                    start: 0.95,
+                    end: 1.35,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stitch_tokens_preserves_cjk_boundaries_and_handles_whitespace_and_nan() {
+        let tokens = vec![
+            raw_tok("   ", 0.0, 0.1),
+            raw_tok("你", 0.10, 0.30),
+            raw_tok("好", 0.30, 0.50),
+            raw_tok("，", 0.50, 0.55),
+            raw_tok("世", 0.60, 0.80),
+            raw_tok("界", 0.80, 1.00),
+            raw_tok("。", 1.00, 1.05),
+            raw_tok(" ok", f64::NAN, f64::INFINITY),
+        ];
+        let words = stitch_tokens_to_words(&tokens);
+        assert_eq!(
+            words,
+            vec![
+                TimedWord {
+                    text: "你".into(),
+                    start: 0.10,
+                    end: 0.30,
+                },
+                TimedWord {
+                    text: "好，".into(),
+                    start: 0.30,
+                    end: 0.55,
+                },
+                TimedWord {
+                    text: "世".into(),
+                    start: 0.60,
+                    end: 0.80,
+                },
+                TimedWord {
+                    text: "界。".into(),
+                    start: 0.80,
+                    end: 1.05,
+                },
+                TimedWord {
+                    text: "ok".into(),
+                    start: 0.0,
+                    end: 0.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stitch_tokens_splits_rare_multiword_token_and_converts_to_segment() {
+        let tokens = vec![raw_tok(" good morning", 1.00, 2.20)];
+        let words = stitch_tokens_to_words(&tokens);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "good");
+        assert_eq!(words[1].text, "morning");
+        assert!((words[0].start - 1.00).abs() < 1e-6);
+        assert!(words[0].end > words[0].start && words[0].end < words[1].end);
+        assert!((words[1].end - 2.20).abs() < 1e-6);
+
+        let seg: WhisperSegment = words[0].clone().into();
+        assert_eq!(seg.text, "good");
+        assert_eq!(seg.start, words[0].start);
+        assert_eq!(seg.end, words[0].end);
     }
 }

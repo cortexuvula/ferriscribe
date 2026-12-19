@@ -1005,6 +1005,7 @@ mod preflight_tests {
             condition_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             dict_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             pairing_cache: Arc::new(crate::state::PairingCache::new()),
+            live_diarization: Arc::new(crate::live_diarization::LiveDiarizationManager::new()),
         };
 
         (state, tmp)

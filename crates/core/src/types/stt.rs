@@ -30,6 +30,33 @@ impl AudioData {
     }
 }
 
+/// A single precomputed speaker turn (numeric speaker ID + timestamps; strictly PHI-free).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrecomputedSpeakerTurn {
+    /// Zero-based speaker cluster ID.
+    pub speaker_id: usize,
+    /// Turn start time in seconds.
+    pub start: f64,
+    /// Turn end time in seconds.
+    pub end: f64,
+}
+
+/// Precomputed speaker diarization output attached to [`SttConfig`] so STT
+/// providers can bypass re-running local diarization (used by live streaming
+/// diarization and Whisper beam-search retry reuse).
+///
+/// Strictly PHI-free: carries only opaque speaker indices, timestamps, and the
+/// engine identifier (`"community-1"` / `"pyannote-3.0"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrecomputedDiarization {
+    /// Standard overlapping speaker turns.
+    pub turns: Vec<PrecomputedSpeakerTurn>,
+    /// Optional Exclusive Speaker Mode turns (populated by `pyannote/community-1`).
+    pub exclusive_turns: Option<Vec<PrecomputedSpeakerTurn>>,
+    /// Diarization engine identifier (e.g. `"community-1"` or `"pyannote-3.0"`).
+    pub engine: String,
+}
+
 /// Configuration for a speech-to-text request.
 ///
 /// Passed to [`SttProvider::transcribe`](crate::traits::SttProvider::transcribe)
@@ -57,6 +84,11 @@ pub struct SttConfig {
     /// across segments as prompt context. `None` (the default) keeps
     /// `no_context = true`.
     pub no_context: Option<bool>,
+    /// Optional precomputed speaker diarization (from live streaming diarization
+    /// or a prior decode pass). When `Some`, STT providers skip running local
+    /// diarization inference and merge directly with these turns. Not serialized.
+    #[serde(skip)]
+    pub precomputed_diarization: Option<PrecomputedDiarization>,
 }
 
 impl Default for SttConfig {
@@ -70,6 +102,7 @@ impl Default for SttConfig {
             profanity_filter: false,
             best_of: None,
             no_context: None,
+            precomputed_diarization: None,
         }
     }
 }
@@ -187,5 +220,37 @@ mod tests {
         assert!(!config.profanity_filter);
         assert!(config.best_of.is_none());
         assert!(config.no_context.is_none());
+        assert!(config.precomputed_diarization.is_none());
+    }
+
+    #[test]
+    fn stt_config_precomputed_diarization_is_skipped_in_serde() {
+        let config = SttConfig {
+            diarize: true,
+            precomputed_diarization: Some(PrecomputedDiarization {
+                turns: vec![PrecomputedSpeakerTurn {
+                    speaker_id: 0,
+                    start: 0.0,
+                    end: 1.5,
+                }],
+                exclusive_turns: Some(vec![PrecomputedSpeakerTurn {
+                    speaker_id: 0,
+                    start: 0.0,
+                    end: 1.5,
+                }]),
+                engine: "community-1".into(),
+            }),
+            ..SttConfig::default()
+        };
+        let cloned = config.clone();
+        assert_eq!(
+            cloned.precomputed_diarization,
+            config.precomputed_diarization
+        );
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(!json.contains("precomputed_diarization"));
+        let decoded: SttConfig = serde_json::from_str(&json).unwrap();
+        assert!(decoded.diarize);
+        assert!(decoded.precomputed_diarization.is_none());
     }
 }

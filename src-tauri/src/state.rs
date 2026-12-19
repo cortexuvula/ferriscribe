@@ -513,6 +513,9 @@ pub struct AppState {
     /// reads and OS Keychain IPC on hot paths; invalidated atomically whenever
     /// pairing metadata or the bearer token is saved, rolled back, or cleared.
     pub pairing_cache: Arc<PairingCache>,
+    /// Phase P4 background live streaming diarization worker + bounded
+    /// precomputed result cache (medical recordings only — never Translate tab).
+    pub live_diarization: Arc<crate::live_diarization::LiveDiarizationManager>,
 }
 
 /// Process-wide invalidation epoch for [`PairingCache`]. Any mutation to
@@ -1477,6 +1480,7 @@ impl AppState {
             condition_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             dict_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             pairing_cache: Arc::new(PairingCache::new()),
+            live_diarization: Arc::new(crate::live_diarization::LiveDiarizationManager::new()),
         })
     }
 }

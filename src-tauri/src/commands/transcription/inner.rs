@@ -10,7 +10,10 @@ use uuid::Uuid;
 
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::recording::ProcessingStatus;
-use medical_core::types::stt::{AudioData, SttConfig, Transcript};
+use medical_core::types::stt::{
+    AudioData, PrecomputedDiarization, PrecomputedSpeakerTurn, SttConfig, Transcript,
+    TranscriptSegment,
+};
 use medical_db::audio_artifacts::{AudioArtifactsRepo, EvidenceCategory};
 use medical_db::content_identity::ContentField;
 use medical_db::ownership::{ArtifactAccess, try_acquire_artifact_guard};
@@ -393,10 +396,27 @@ pub async fn transcribe_recording_inner(
     let effective_language = language
         .or_else(|| Some(app_config.language.clone()))
         .filter(|l| !l.is_empty());
+    let diarize_effective = diarize.unwrap_or(app_config.diarize);
+    let precomputed_diarization = if diarize_effective {
+        state.live_diarization.take_precomputed(&uuid)
+    } else {
+        // Drain any stale precomputed entry when diarization is turned off.
+        let _ = state.live_diarization.take_precomputed(&uuid);
+        None
+    };
+    if let Some(ref pre) = precomputed_diarization {
+        tracing::info!(
+            recording_id = %uuid,
+            engine = %pre.engine,
+            turns = pre.turns.len(),
+            "Using precomputed live streaming diarization"
+        );
+    }
     let config = SttConfig {
         language: effective_language,
-        diarize: diarize.unwrap_or(app_config.diarize),
+        diarize: diarize_effective,
         num_speakers: app_config.max_speakers,
+        precomputed_diarization,
         ..SttConfig::default()
     };
 
@@ -535,6 +555,17 @@ pub async fn transcribe_recording_inner(
         ));
     }
 
+    // Preserve any pass-1 diarization turns BEFORE repetition filters potentially
+    // empty `transcript.segments`, so a beam-search retry never runs local ONNX
+    // diarization twice on the same audio.
+    let retry_config_base = if config.diarize && config.precomputed_diarization.is_none() {
+        let mut cfg = config.clone();
+        cfg.precomputed_diarization = extract_precomputed_diarization_from_transcript(&transcript);
+        cfg
+    } else {
+        config.clone()
+    };
+
     // Collapse whisper.cpp repetition loops ("okay okay okay all right all
     // right all right") before formatting. This is a decoding pathology, not
     // real speech; the filter conservatively only collapses when a short
@@ -558,7 +589,7 @@ pub async fn transcribe_recording_inner(
     match retry_empty_first_pass_with_beam_search(
         &stt,
         &audio,
-        &config,
+        &retry_config_base,
         &token,
         &transcript,
         &display_text,
@@ -624,13 +655,76 @@ pub async fn transcribe_recording_inner(
         }
     }
 
-    // Checkpoint: bail before vocabulary correction if cancelled mid-STT.
+    // Checkpoint: bail before refinement & vocabulary correction if cancelled mid-STT.
     if cancel_token.is_cancelled() {
         let err_msg = "Transcription cancelled after STT completion".to_string();
         tracing::info!("{err_msg}");
         mark_recording_failed_db_only(&state.db, recording, err_msg).await;
         let _ = app.emit("transcription-progress", "failed");
         return Err(AppError::Cancelled);
+    }
+
+    // Phase P5: Opt-in local-LLM turn-seam cleanup (TPST verbatim-verified)
+    // and conservative clinical role tagging (Clinician / Patient). Runs only
+    // when diarization produced speaker labels and at least one opt-in toggle
+    // is enabled; never fails transcription if the local LLM is unavailable.
+    if diarize_requested
+        && !transcript.segments.is_empty()
+        && transcript.segments.iter().any(|s| s.speaker.is_some())
+        && (app_config.diarization_llm_refine || app_config.diarization_role_labels)
+    {
+        let refine_model = app_config.ai_model.trim().to_string();
+        if refine_model.is_empty() {
+            tracing::debug!(
+                recording_id = %uuid,
+                "Skipping opt-in diarization LLM refinement: no local AI model configured"
+            );
+        } else {
+            match crate::commands::providers::capture_ai_dispatch(&state, &app_config.ai_provider)
+                .await
+            {
+                Ok(ai_dispatch) => {
+                    let original_segments = std::mem::take(&mut transcript.segments);
+                    let run_seams = app_config.diarization_llm_refine;
+                    let run_roles = app_config.diarization_role_labels;
+                    let refined_opt = tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => None,
+                        res = apply_opt_in_diarization_refinement(
+                            ai_dispatch.provider.as_ref(),
+                            &refine_model,
+                            original_segments.clone(),
+                            run_seams,
+                            run_roles,
+                        ) => Some(res),
+                    };
+                    match refined_opt {
+                        Some((refined_segments, changed)) => {
+                            transcript.segments = refined_segments;
+                            if changed {
+                                display_text = format_transcript_with_speakers(&transcript);
+                            }
+                        }
+                        None => {
+                            transcript.segments = original_segments;
+                            let err_msg =
+                                "Transcription cancelled during diarization refinement".to_string();
+                            tracing::info!("{err_msg}");
+                            mark_recording_failed_db_only(&state.db, recording, err_msg).await;
+                            let _ = app.emit("transcription-progress", "failed");
+                            return Err(AppError::Cancelled);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        recording_id = %uuid,
+                        error_kind = crate::phi_safe_log::app_error_kind(&e),
+                        "Skipping opt-in diarization LLM refinement: local AI provider unavailable"
+                    );
+                }
+            }
+        }
     }
 
     // Diarization outcome reporting (computed & emitted ONCE after all
@@ -1247,6 +1341,120 @@ fn is_silent_whisper_hallucination(transcript: &Transcript, rms: f32) -> bool {
         && is_repeated_phrase_hallucination(&transcript.text)
 }
 
+/// Parse a neutral 1-based `"Speaker N"` label into a 0-based speaker cluster
+/// index for [`PrecomputedSpeakerTurn`].
+fn parse_speaker_label_index(label: &str) -> Option<usize> {
+    let rest = label.trim().strip_prefix("Speaker ")?;
+    let one_based = rest.trim().parse::<usize>().ok()?;
+    one_based.checked_sub(1)
+}
+
+/// Extract reusable [`PrecomputedDiarization`] turns from a first-pass
+/// [`Transcript`] that already ran diarization cleanly, so a beam-search retry
+/// never pays for ONNX diarization twice.
+fn extract_precomputed_diarization_from_transcript(
+    transcript: &Transcript,
+) -> Option<PrecomputedDiarization> {
+    let attempted = transcript
+        .metadata
+        .get("diarization_attempted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !attempted {
+        return None;
+    }
+    if transcript
+        .metadata
+        .get("diarization_failed")
+        .is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    // Prefer the exact raw acoustic diarization output (preserving both
+    // `turns` and `exclusive_turns` even if pass-1 Whisper collapsed to empty
+    // or unreliable segments).
+    if let Some(raw_val) = transcript.metadata.get("diarization_raw")
+        && !raw_val.is_null()
+        && let Ok(raw) = serde_json::from_value::<PrecomputedDiarization>(raw_val.clone())
+        && !raw.turns.is_empty()
+    {
+        return Some(raw);
+    }
+    let mut turns = Vec::new();
+    for seg in &transcript.segments {
+        if let Some(label) = seg.speaker.as_deref()
+            && let Some(speaker_id) = parse_speaker_label_index(label)
+            && seg.start.is_finite()
+            && seg.end.is_finite()
+            && seg.end > seg.start
+        {
+            turns.push(PrecomputedSpeakerTurn {
+                speaker_id,
+                start: seg.start,
+                end: seg.end,
+            });
+        }
+    }
+    if turns.is_empty() {
+        return None;
+    }
+    let engine = transcript
+        .metadata
+        .get("diarization_engine")
+        .and_then(|v| v.as_str())
+        .unwrap_or("pyannote-3.0")
+        .to_string();
+    Some(PrecomputedDiarization {
+        turns,
+        exclusive_turns: None,
+        engine,
+    })
+}
+
+/// Apply opt-in Phase P5 local-LLM diarization refinement:
+/// 1. `refine_turn_seams` (TPST verbatim-verified boundary cleanup) when `run_seam_refine` is true.
+/// 2. `infer_clinical_roles` (strictly conservative `"Clinician"` / `"Patient"` relabeling)
+///    when `run_role_labels` is true.
+///
+/// Returns `(segments, any_change_applied)`. On any provider error, malformed
+/// response, ambiguity, or verbatim violation, the underlying helpers return
+/// the original segments untouched.
+async fn apply_opt_in_diarization_refinement(
+    provider: &dyn medical_core::traits::AiProvider,
+    model: &str,
+    segments: Vec<TranscriptSegment>,
+    run_seam_refine: bool,
+    run_role_labels: bool,
+) -> (Vec<TranscriptSegment>, bool) {
+    use medical_processing::diar_refine::{
+        RoleTaggingConfig, RoleTaggingOutcome, SeamRefinementConfig, SeamRefinementOutcome,
+        infer_clinical_roles, refine_turn_seams,
+    };
+
+    let mut current = segments;
+    let mut changed = false;
+
+    if run_seam_refine {
+        let cfg = SeamRefinementConfig::new(model);
+        let res = refine_turn_seams(provider, current, &cfg).await;
+        if res.outcome == SeamRefinementOutcome::Applied {
+            changed = true;
+        }
+        current = res.segments;
+    }
+
+    if run_role_labels {
+        let cfg = RoleTaggingConfig::new(model);
+        let res = infer_clinical_roles(provider, current, &cfg).await;
+        if res.outcome == RoleTaggingOutcome::Applied {
+            changed = true;
+        }
+        current = res.segments;
+    }
+
+    (current, changed)
+}
+
 async fn retry_empty_first_pass_with_beam_search(
     stt: &Arc<dyn medical_core::traits::SttProvider + Send + Sync>,
     audio: &AudioData,
@@ -1283,9 +1491,18 @@ async fn retry_empty_first_pass_with_beam_search(
         return Ok(BeamSearchRetryOutcome::CancelledBeforeRetry);
     }
 
+    // Reuse precomputed diarization (from live streaming P4 or extracted from
+    // pass 1) so beam-search retry never re-runs ONNX diarization.
+    let reused_precomputed = config.precomputed_diarization.clone().or_else(|| {
+        config
+            .diarize
+            .then(|| extract_precomputed_diarization_from_transcript(first_pass))
+            .flatten()
+    });
     let retry_config = SttConfig {
         best_of: Some(5),
         no_context: Some(false),
+        precomputed_diarization: reused_precomputed,
         ..config.clone()
     };
     let mut retried = stt
@@ -3393,6 +3610,119 @@ mod retry_tests {
         }
     }
 
+    #[tokio::test]
+    async fn beam_search_retry_preserves_precomputed_diarization_from_config() {
+        let precomputed = super::PrecomputedDiarization {
+            turns: vec![super::PrecomputedSpeakerTurn {
+                speaker_id: 0,
+                start: 0.0,
+                end: 4.5,
+            }],
+            exclusive_turns: Some(vec![super::PrecomputedSpeakerTurn {
+                speaker_id: 0,
+                start: 0.0,
+                end: 4.5,
+            }]),
+            engine: "community-1".to_string(),
+        };
+        let real = mk_transcript(vec![seg("Rescued speech from beam search.", 0.0)]);
+        let provider = Arc::new(ScriptedStt::new(vec![real]));
+
+        let mut first_pass = repetition_loop_transcript();
+        let first_display = first_pass_display(&mut first_pass);
+        assert!(first_display.trim().is_empty());
+
+        let stt: Arc<dyn SttProvider + Send + Sync> = provider.clone();
+        let config = SttConfig {
+            diarize: true,
+            precomputed_diarization: Some(precomputed.clone()),
+            ..SttConfig::default()
+        };
+        let outcome = retry_empty_first_pass_with_beam_search(
+            &stt,
+            &dummy_audio(),
+            &config,
+            &CancellationToken::new(),
+            &first_pass,
+            &first_display,
+            0.02,
+        )
+        .await
+        .expect("retry should succeed");
+        assert!(matches!(outcome, BeamSearchRetryOutcome::Rescued { .. }));
+
+        let configs = provider.configs();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(
+            configs[0].precomputed_diarization,
+            Some(precomputed),
+            "retry SttConfig must carry precomputed_diarization unchanged so diarization never runs twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn beam_search_retry_extracts_turns_from_pass1_when_not_precomputed() {
+        let mut raw_pass1 = Transcript {
+            text: "".into(),
+            segments: vec![
+                TranscriptSegment {
+                    text: "okay".into(),
+                    start: 0.0,
+                    end: 2.0,
+                    speaker: Some("Speaker 1".into()),
+                    confidence: None,
+                },
+                TranscriptSegment {
+                    text: "okay".into(),
+                    start: 2.5,
+                    end: 5.0,
+                    speaker: Some("Speaker 2".into()),
+                    confidence: None,
+                },
+            ],
+            language: Some("en".into()),
+            duration_seconds: Some(5.0),
+            provider: "local".into(),
+            metadata: serde_json::json!({
+                "diarization_attempted": true,
+                "diarization_failed": null,
+                "diarization_engine": "community-1"
+            }),
+        };
+        let extracted = super::extract_precomputed_diarization_from_transcript(&raw_pass1)
+            .expect("should extract speaker turns from clean pass-1 diarization");
+        assert_eq!(extracted.engine, "community-1");
+        assert_eq!(extracted.turns.len(), 2);
+        assert_eq!(extracted.turns[0].speaker_id, 0);
+        assert_eq!(extracted.turns[1].speaker_id, 1);
+
+        raw_pass1.text.clear();
+        let real = mk_transcript(vec![seg("Rescued speech.", 0.0)]);
+        let provider = Arc::new(ScriptedStt::new(vec![real]));
+        let stt: Arc<dyn SttProvider + Send + Sync> = provider.clone();
+        let config = SttConfig {
+            diarize: true,
+            precomputed_diarization: None,
+            ..SttConfig::default()
+        };
+        let outcome = retry_empty_first_pass_with_beam_search(
+            &stt,
+            &dummy_audio(),
+            &config,
+            &CancellationToken::new(),
+            &raw_pass1,
+            "",
+            0.02,
+        )
+        .await
+        .expect("retry should succeed");
+        assert!(matches!(outcome, BeamSearchRetryOutcome::Rescued { .. }));
+
+        let configs = provider.configs();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].precomputed_diarization, Some(extracted));
+    }
+
     /// High #10-1 regression: the silent-source hallucination guard MUST run
     /// BEFORE `filter_segment_repetitions` and `filter_cross_segment_repetitions`
     /// so single-segment `"Thank you. Thank you. Thank you."` isn't collapsed
@@ -3742,5 +4072,207 @@ mod cohere_persistence_tests {
             body.contains("ArtifactAccess::Capture"),
             "transcribe_recording_inner must hold ArtifactAccess::Capture across artifact state + WAV read"
         );
+    }
+
+    struct ScriptedLocalAi {
+        responses: std::sync::Mutex<std::collections::VecDeque<AppResult<String>>>,
+    }
+
+    impl ScriptedLocalAi {
+        fn new(responses: Vec<AppResult<String>>) -> Self {
+            Self {
+                responses: std::sync::Mutex::new(responses.into()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl medical_core::traits::AiProvider for ScriptedLocalAi {
+        fn name(&self) -> &str {
+            "ollama"
+        }
+
+        async fn available_models(&self) -> AppResult<Vec<medical_core::types::ModelInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn complete(
+            &self,
+            _request: medical_core::types::CompletionRequest,
+        ) -> AppResult<medical_core::types::CompletionResponse> {
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra AI call")?;
+            Ok(medical_core::types::CompletionResponse {
+                content: next,
+                model: "qwen3:8b".into(),
+                usage: medical_core::types::UsageInfo::default(),
+                tool_calls: Vec::new(),
+            })
+        }
+
+        async fn complete_stream(
+            &self,
+            _request: medical_core::types::CompletionRequest,
+        ) -> AppResult<
+            Box<
+                dyn futures_util::Stream<Item = AppResult<medical_core::types::StreamChunk>>
+                    + Send
+                    + Unpin,
+            >,
+        > {
+            Err(AppError::ai_provider("unused in test"))
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _request: medical_core::types::CompletionRequest,
+            _tools: Vec<medical_core::types::ToolDef>,
+        ) -> AppResult<medical_core::types::ToolCompletionResponse> {
+            Err(AppError::ai_provider("unused in test"))
+        }
+    }
+
+    #[tokio::test]
+    async fn opt_in_p5_refinement_applies_seam_shift_and_clinical_roles_verbatim() {
+        let provider = ScriptedLocalAi::new(vec![
+            Ok(r#"{"shifts":[{"boundary_index":0,"shift_words":1}],"reassignments":[]}"#.into()),
+            Ok(
+                r#"{"roles":{"Speaker 1":"Clinician","Speaker 2":"Patient"},"confidence":"high"}"#
+                    .into(),
+            ),
+        ]);
+        let segments = vec![
+            TranscriptSegment {
+                text: "How long have you had this cough? Since".into(),
+                start: 0.0,
+                end: 3.0,
+                speaker: Some("Speaker 1".into()),
+                confidence: None,
+            },
+            TranscriptSegment {
+                text: "Tuesday morning and it gets worse at night.".into(),
+                start: 3.0,
+                end: 6.0,
+                speaker: Some("Speaker 2".into()),
+                confidence: None,
+            },
+        ];
+
+        let (refined, changed) = apply_opt_in_diarization_refinement(
+            &provider,
+            "qwen3:8b",
+            segments.clone(),
+            true,
+            true,
+        )
+        .await;
+        assert!(changed);
+        assert!(medical_processing::diar_refine::verify_verbatim_text(
+            &segments, &refined
+        ));
+        assert_eq!(refined[0].speaker.as_deref(), Some("Clinician"));
+        assert_eq!(refined[0].text, "How long have you had this cough?");
+        assert_eq!(refined[1].speaker.as_deref(), Some("Patient"));
+        assert_eq!(
+            refined[1].text,
+            "Since Tuesday morning and it gets worse at night."
+        );
+    }
+
+    #[tokio::test]
+    async fn opt_in_p5_refinement_preserves_original_segments_on_provider_error_or_low_confidence()
+    {
+        let provider = ScriptedLocalAi::new(vec![
+            Err(AppError::ai_provider("local server offline")),
+            Ok(
+                r#"{"roles":{"Speaker 1":"Clinician","Speaker 2":"Patient"},"confidence":"low"}"#
+                    .into(),
+            ),
+        ]);
+        let segments = vec![
+            TranscriptSegment {
+                text: "Hello there.".into(),
+                start: 0.0,
+                end: 1.0,
+                speaker: Some("Speaker 1".into()),
+                confidence: None,
+            },
+            TranscriptSegment {
+                text: "Hi doctor.".into(),
+                start: 1.0,
+                end: 2.0,
+                speaker: Some("Speaker 2".into()),
+                confidence: None,
+            },
+        ];
+
+        let (refined, changed) = apply_opt_in_diarization_refinement(
+            &provider,
+            "qwen3:8b",
+            segments.clone(),
+            true,
+            true,
+        )
+        .await;
+        assert!(!changed);
+        assert_eq!(refined.len(), 2);
+        assert_eq!(refined[0].speaker.as_deref(), Some("Speaker 1"));
+        assert_eq!(refined[1].speaker.as_deref(), Some("Speaker 2"));
+        assert_eq!(refined[0].text, segments[0].text);
+        assert_eq!(refined[1].text, segments[1].text);
+    }
+
+    #[test]
+    fn extract_precomputed_diarization_prefers_raw_metadata_with_exclusive_turns() {
+        let raw = PrecomputedDiarization {
+            turns: vec![
+                PrecomputedSpeakerTurn {
+                    speaker_id: 0,
+                    start: 0.0,
+                    end: 4.5,
+                },
+                PrecomputedSpeakerTurn {
+                    speaker_id: 1,
+                    start: 3.8,
+                    end: 8.0,
+                },
+            ],
+            exclusive_turns: Some(vec![
+                PrecomputedSpeakerTurn {
+                    speaker_id: 0,
+                    start: 0.0,
+                    end: 4.1,
+                },
+                PrecomputedSpeakerTurn {
+                    speaker_id: 1,
+                    start: 4.1,
+                    end: 8.0,
+                },
+            ]),
+            engine: "community-1".to_string(),
+        };
+        // Even if pass-1 Whisper produced empty segments (triggering beam-search
+        // retry), raw acoustic turns + exclusive_turns must be preserved intact.
+        let transcript = Transcript {
+            text: String::new(),
+            segments: Vec::new(),
+            language: Some("en".into()),
+            duration_seconds: Some(8.0),
+            provider: "local".into(),
+            metadata: serde_json::json!({
+                "diarization_attempted": true,
+                "diarization_failed": serde_json::Value::Null,
+                "diarization_engine": "community-1",
+                "diarization_raw": raw,
+            }),
+        };
+
+        let extracted = extract_precomputed_diarization_from_transcript(&transcript)
+            .expect("raw diarization metadata must survive empty pass-1 segments");
+        assert_eq!(extracted, raw);
     }
 }
