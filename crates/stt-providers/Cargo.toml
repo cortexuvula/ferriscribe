@@ -25,6 +25,8 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["ndarray
 ndarray = "0.17"
 knf-rs = "0.3.2"
 rubato = "0.16"
+zeroize = { workspace = true }
+libc = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16", features = ["metal"] }
@@ -39,8 +41,6 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 wiremock = { workspace = true }
 tempfile = { workspace = true }
 hound = { workspace = true }
-# ort_exit_repro_guard_rearm harness only: the _exit(0) atexit shim
-libc = "0.2"
 
 [lints]
 workspace = true

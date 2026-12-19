@@ -49,7 +49,12 @@ use medical_core::types::{
 
 use crate::audio_prep;
 use crate::client;
-use crate::diarization::SpeakerDiarizer;
+#[cfg(test)]
+use crate::diarization::ENGINE_PYANNOTE30;
+use crate::diarization::{
+    DiarizationOutput, diarize_best_available_with_legacy_paths,
+    infer_app_data_dir_from_pyannote_path,
+};
 use crate::endpoint;
 use crate::merge;
 use crate::whisper::WhisperSegment;
@@ -269,6 +274,7 @@ pub struct RemoteSttProvider {
     model: String,
     segmentation_model_path: PathBuf,
     embedding_model_path: PathBuf,
+    app_data_dir: Option<PathBuf>,
     /// The resolved-URL cache, shared with the views bound from this
     /// provider.
     url_cache: Arc<UrlCache>,
@@ -311,6 +317,7 @@ impl RemoteSttProvider {
             model: model.to_string(),
             segmentation_model_path,
             embedding_model_path,
+            app_data_dir: None,
             url_cache: Arc::new(UrlCache::default()),
             route: RwLock::new(Route {
                 endpoint: None,
@@ -364,6 +371,7 @@ impl RemoteSttProvider {
             model: model.to_string(),
             segmentation_model_path,
             embedding_model_path,
+            app_data_dir: None,
             url_cache: Arc::new(UrlCache::default()),
             route: RwLock::new(Route {
                 endpoint: ep,
@@ -371,6 +379,14 @@ impl RemoteSttProvider {
                 engine: None,
             }),
         })
+    }
+
+    /// Explicitly configure the `app_data_dir` used to discover
+    /// `pyannote/community-1` models (optional — standard
+    /// `{app_data_dir}/models/pyannote/*` paths are inferred automatically).
+    pub fn with_app_data_dir(mut self, app_data_dir: PathBuf) -> Self {
+        self.app_data_dir = Some(app_data_dir);
+        self
     }
 
     /// Pin the engine this provider asks the office server for on every
@@ -391,6 +407,7 @@ impl RemoteSttProvider {
             model: self.model.clone(),
             segmentation_model_path: self.segmentation_model_path.clone(),
             embedding_model_path: self.embedding_model_path.clone(),
+            app_data_dir: self.app_data_dir.clone(),
             url_cache: Arc::clone(&self.url_cache),
             route,
             #[cfg(test)]
@@ -442,9 +459,19 @@ impl RemoteSttProvider {
         Ok(())
     }
 
+    fn effective_app_data_dir(&self) -> Option<PathBuf> {
+        self.app_data_dir
+            .clone()
+            .or_else(|| infer_app_data_dir_from_pyannote_path(&self.segmentation_model_path))
+    }
+
     fn diarization_available(&self) -> bool {
-        crate::models::is_downloaded_file(&self.segmentation_model_path)
-            && crate::models::is_downloaded_file(&self.embedding_model_path)
+        let community1_ready = self
+            .effective_app_data_dir()
+            .is_some_and(|d| crate::models::is_community1_downloaded(&d));
+        let legacy_ready = crate::models::is_downloaded_file(&self.segmentation_model_path)
+            && crate::models::is_downloaded_file(&self.embedding_model_path);
+        community1_ready || legacy_ready
     }
 
     /// What the next request from this provider will target — the identity
@@ -489,6 +516,7 @@ pub struct BoundRemote {
     model: String,
     segmentation_model_path: PathBuf,
     embedding_model_path: PathBuf,
+    app_data_dir: Option<PathBuf>,
     /// Shared with the provider this view was bound from.
     url_cache: Arc<UrlCache>,
     route: Route,
@@ -528,9 +556,19 @@ impl BoundRemote {
             .await
     }
 
+    fn effective_app_data_dir(&self) -> Option<PathBuf> {
+        self.app_data_dir
+            .clone()
+            .or_else(|| infer_app_data_dir_from_pyannote_path(&self.segmentation_model_path))
+    }
+
     fn diarization_available(&self) -> bool {
-        crate::models::is_downloaded_file(&self.segmentation_model_path)
-            && crate::models::is_downloaded_file(&self.embedding_model_path)
+        let community1_ready = self
+            .effective_app_data_dir()
+            .is_some_and(|d| crate::models::is_community1_downloaded(&d));
+        let legacy_ready = crate::models::is_downloaded_file(&self.segmentation_model_path)
+            && crate::models::is_downloaded_file(&self.embedding_model_path);
+        community1_ready || legacy_ready
     }
 
     async fn post_audio(
@@ -631,8 +669,15 @@ impl BoundRemote {
         // A child CancellationToken ensures that both caller cancellation AND
         // remote HTTP failures (e.g. `EndpointOffline`) stop local diarization
         // promptly at the next batch/embedding boundary.
+        let precomputed = config
+            .diarize
+            .then_some(config.precomputed_diarization.as_ref())
+            .flatten()
+            .map(DiarizationOutput::from_precomputed);
         let models_available = self.diarization_available();
-        let should_run_diarization = config.diarize && models_available;
+        let has_diarization_source = precomputed.is_some() || models_available;
+        let should_run_diarization = config.diarize && precomputed.is_none() && models_available;
+        let app_data_dir = self.effective_app_data_dir();
         let diar_cancel = cancel.child_token();
         let diar_cancel_on_post_err = diar_cancel.clone();
 
@@ -657,7 +702,8 @@ impl BoundRemote {
             }
             let seg_path = self.segmentation_model_path.clone();
             let emb_path = self.embedding_model_path.clone();
-            let max_speakers = config.num_speakers;
+            let app_dir = app_data_dir.clone();
+            let max_speakers = config.num_speakers.map(|m| m as usize);
             let diar_cancel_worker = diar_cancel.clone();
             #[cfg(test)]
             let test_diarizer = self.test_diarizer.clone();
@@ -666,19 +712,29 @@ impl BoundRemote {
             let res = tokio::task::spawn_blocking(move || {
                 #[cfg(test)]
                 if let Some(diarizer) = test_cancellable_diarizer {
-                    return diarizer(diar_cancel_worker);
+                    return diarizer(diar_cancel_worker).map(|turns| DiarizationOutput {
+                        turns,
+                        exclusive_turns: None,
+                        engine: ENGINE_PYANNOTE30,
+                    });
                 }
                 #[cfg(test)]
                 if let Some(diarizer) = test_diarizer {
-                    return Ok(diarizer());
+                    return Ok(DiarizationOutput {
+                        turns: diarizer(),
+                        exclusive_turns: None,
+                        engine: ENGINE_PYANNOTE30,
+                    });
                 }
-                let diarizer = SpeakerDiarizer::new(seg_path, emb_path);
-                diarizer.diarize_f32_with_cancel(
+                diarize_best_available_with_legacy_paths(
+                    app_dir.as_deref(),
+                    &seg_path,
+                    &emb_path,
                     &audio_16k,
                     TARGET_SAMPLE_RATE,
                     max_speakers,
-                    &diar_cancel_worker,
                     None,
+                    Some(&diar_cancel_worker),
                 )
             })
             .await;
@@ -742,14 +798,10 @@ impl BoundRemote {
         }
 
         let is_cohere = remote_engine.as_deref() == Some("cohere");
-        // Use the word-span attribution path ONLY for Cohere or when the server
-        // returned no segments at all. OpenAI-compatible Whisper servers that
-        // return both `segments` and `words` must not lose clause timestamps or
-        // fail diarization when word tokens don't byte-align with `text`.
-        let use_word_spans = !words.is_empty() && (is_cohere || whisper_segments.is_empty());
+        let prefer_words_for_text = !words.is_empty() && (is_cohere || whisper_segments.is_empty());
 
         let full_text = server_text.unwrap_or_else(|| {
-            let source = if use_word_spans {
+            let source = if prefer_words_for_text {
                 &words
             } else if !whisper_segments.is_empty() {
                 &whisper_segments
@@ -762,63 +814,108 @@ impl BoundRemote {
                 .collect::<Vec<_>>()
                 .join(" ")
         });
-        let word_alignment_complete =
-            !words.is_empty() && merge::word_spans(&full_text, &words).is_some();
+        let word_alignment_complete = !words.is_empty() && {
+            let aligned = merge::word_spans_graceful(&full_text, &words);
+            crate::is_word_alignment_usable(
+                &full_text,
+                &aligned,
+                merge::DEFAULT_MIN_ALIGNMENT_COVERAGE,
+            )
+        };
+
+        // Use word-level attribution for Cohere / segment-less responses, AND
+        // for remote Whisper responses with `diarize: true` whenever graceful
+        // alignment coverage >= 0.5. Keep `diarize: false` preserving
+        // `whisper_segments` as before.
+        let use_word_spans = !words.is_empty()
+            && (is_cohere
+                || whisper_segments.is_empty()
+                || (config.diarize && word_alignment_complete));
 
         // Reconcile the concurrent diarization result against the exact
         // metadata contract:
-        // Check `models_available` FIRST so missing pyannote models always
-        // surface as Skipped (`models_unavailable`) rather than
+        // Check `has_diarization_source` FIRST so missing diarization models
+        // always surface as Skipped (`models_unavailable`) rather than
         // `word_alignment_incomplete`.
-        let alignment_blocks_diarization = (use_word_spans && !word_alignment_complete)
-            || (is_cohere
-                && words.is_empty()
-                && whisper_segments.is_empty()
-                && !full_text.is_empty());
+        let requires_word_alignment = is_cohere || whisper_segments.is_empty();
+        let alignment_blocks_diarization =
+            (requires_word_alignment && !words.is_empty() && !word_alignment_complete)
+                || (is_cohere
+                    && words.is_empty()
+                    && whisper_segments.is_empty()
+                    && !full_text.is_empty());
 
-        let (speaker_turns, diarization_attempted, diarization_failed) = if !config.diarize {
-            (Vec::new(), false, None)
-        } else if !models_available {
-            warn!("Diarization requested but pyannote models not found — skipping");
-            (Vec::new(), false, None)
+        let (
+            speaker_turns,
+            exclusive_turns,
+            diarization_engine,
+            diarization_attempted,
+            diarization_failed,
+        ) = if !config.diarize {
+            (Vec::new(), None, None, false, None)
+        } else if !has_diarization_source {
+            warn!("Diarization requested but diarization models not found — skipping");
+            (Vec::new(), None, None, false, None)
         } else if alignment_blocks_diarization {
             (
                 Vec::new(),
+                None,
+                None,
                 false,
                 Some("word_alignment_incomplete".to_string()),
             )
+        } else if let Some(pre) = precomputed {
+            (pre.turns, pre.exclusive_turns, Some(pre.engine), true, None)
         } else {
-            let (turns, failure) = match diar_result {
-                Some(Ok(Ok(turns))) => (turns, None),
-                Some(Ok(Err(AppError::Cancelled))) => (Vec::new(), None),
+            let (turns, exclusive, engine, failure) = match diar_result {
+                Some(Ok(Ok(out))) => (out.turns, out.exclusive_turns, Some(out.engine), None),
+                Some(Ok(Err(AppError::Cancelled))) => (Vec::new(), None, None, None),
                 Some(Ok(Err(e))) => {
                     warn!(error = %e, "Diarization failed — proceeding without speaker labels");
-                    (Vec::new(), Some(format!("diarization failed: {e}")))
+                    (
+                        Vec::new(),
+                        None,
+                        None,
+                        Some(format!("diarization failed: {e}")),
+                    )
                 }
                 Some(Err(e)) => {
                     warn!(error = %e, "Diarization task panicked — proceeding without speaker labels");
-                    (Vec::new(), Some(format!("diarization task panicked: {e}")))
+                    (
+                        Vec::new(),
+                        None,
+                        None,
+                        Some(format!("diarization task panicked: {e}")),
+                    )
                 }
-                None => (Vec::new(), None),
+                None => (Vec::new(), None, None, None),
             };
-            (turns, true, failure)
+            (turns, exclusive, engine, true, failure)
         };
 
         // Word spans preserve the server's verbatim text, including untimed punctuation.
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
+        let merge_opts = merge::MergeOptions {
+            exclusive_turns: exclusive_turns.as_deref(),
+            ..merge::MergeOptions::default()
+        };
         let mut merged: Vec<TranscriptSegment> = if use_word_spans {
             if word_alignment_complete {
-                merge::merge_words_with_speakers(&full_text, &words, &speaker_turns)
-                    .unwrap_or_default()
+                merge::merge_words_with_speakers_v2(&full_text, &words, &speaker_turns, &merge_opts)
+                    .segments
             } else if !whisper_segments.is_empty() && !is_cohere {
-                merge::merge_segments_with_speakers(&whisper_segments, &speaker_turns)
+                merge::merge_segments_with_speakers_v2(
+                    &whisper_segments,
+                    &speaker_turns,
+                    &merge_opts,
+                )
             } else {
                 Vec::new()
             }
         } else {
-            merge::merge_segments_with_speakers(&whisper_segments, &speaker_turns)
+            merge::merge_segments_with_speakers_v2(&whisper_segments, &speaker_turns, &merge_opts)
         };
         // Match `CohereLocalSttProvider`: when falling back with empty segments
         // and non-empty text (e.g. incomplete word alignment or text-only
@@ -836,6 +933,7 @@ impl BoundRemote {
         info!(
             segments = merged.len(),
             text_len = full_text.len(),
+            engine = diarization_engine.unwrap_or("none"),
             "Remote transcription complete"
         );
 
@@ -852,6 +950,7 @@ impl BoundRemote {
                 "stt_engine": remote_engine,
                 "word_alignment_complete": word_alignment_complete,
                 "diarization": diarization,
+                "diarization_engine": diarization_engine,
                 // True when the diarization pipeline was actually invoked
                 // (models present, diarize requested). A false value here
                 // means diarization was skipped — models missing or not
@@ -2588,5 +2687,114 @@ mod offline_tests {
             observed_cancel.load(Ordering::SeqCst),
             "EndpointOffline must cancel the concurrent diarization token promptly"
         );
+    }
+
+    #[test]
+    fn diarization_available_returns_true_when_only_community1_models_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = crate::models::pyannote_model_path(dir.path(), "segmentation-3.0.onnx");
+        let emb =
+            crate::models::pyannote_model_path(dir.path(), "wespeaker_en_voxceleb_CAM++.onnx");
+        let provider =
+            RemoteSttProvider::new("localhost", 8080, "whisper", false, None, seg, emb).unwrap();
+        assert!(!provider.supports_diarization());
+
+        let c1_dir = crate::models::community1_dir(dir.path());
+        std::fs::create_dir_all(&c1_dir).unwrap();
+        for entry in crate::models::COMMUNITY1_CATALOG {
+            std::fs::File::create(c1_dir.join(entry.filename))
+                .unwrap()
+                .set_len(entry.size_bytes)
+                .unwrap();
+        }
+        assert!(provider.supports_diarization());
+    }
+
+    #[tokio::test]
+    async fn precomputed_diarization_reuses_turns_and_exclusive_turns_without_running_diarizer() {
+        use medical_core::types::{PrecomputedDiarization, PrecomputedSpeakerTurn};
+
+        let server = MockServer::start().await;
+        // Remote Whisper returns both segments AND words with 1 isolated token mismatch ("$5" vs "five")
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "text": "Cost is $5. Thank you.",
+                "segments": [
+                    { "start": 0.0, "end": 2.0, "text": "Cost is $5. Thank you." }
+                ],
+                "words": [
+                    { "start": 0.0, "end": 0.3, "word": "Cost" },
+                    { "start": 0.3, "end": 0.6, "word": "is" },
+                    { "start": 0.6, "end": 0.9, "word": "five" },
+                    { "start": 1.1, "end": 1.5, "word": "Thank" },
+                    { "start": 1.5, "end": 1.9, "word": "you." }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut provider = provider_at(&server.uri(), None);
+        // Deliberately poison `test_diarizer` to panic if invoked — precomputed must bypass it!
+        provider.test_diarizer = Some(Arc::new(|| {
+            panic!("test_diarizer must NOT be called when precomputed_diarization is supplied");
+        }));
+
+        let precomputed = PrecomputedDiarization {
+            // Overlapping primary turns make "Thank you." ambiguous without exclusive_turns.
+            turns: vec![
+                PrecomputedSpeakerTurn {
+                    speaker_id: 0,
+                    start: 0.0,
+                    end: 2.0,
+                },
+                PrecomputedSpeakerTurn {
+                    speaker_id: 1,
+                    start: 1.0,
+                    end: 2.0,
+                },
+            ],
+            exclusive_turns: Some(vec![
+                PrecomputedSpeakerTurn {
+                    speaker_id: 0,
+                    start: 0.0,
+                    end: 1.0,
+                },
+                PrecomputedSpeakerTurn {
+                    speaker_id: 1,
+                    start: 1.0,
+                    end: 2.0,
+                },
+            ]),
+            engine: "community-1".into(),
+        };
+
+        let transcript = provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig {
+                    diarize: true,
+                    precomputed_diarization: Some(precomputed),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("precomputed diarization with graceful 1-token mismatch must succeed");
+
+        assert_eq!(transcript.metadata["diarization"], true);
+        assert_eq!(transcript.metadata["diarization_attempted"], true);
+        assert_eq!(transcript.metadata["diarization_engine"], "community-1");
+        assert!(transcript.metadata["diarization_failed"].is_null());
+        // Lossless verbatim text split cleanly across Speaker 1 and Speaker 2!
+        let joined: String = transcript
+            .segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(joined, "Cost is $5. Thank you.");
+        assert_eq!(transcript.segments.len(), 2);
+        assert_eq!(transcript.segments[0].speaker.as_deref(), Some("Speaker 1"));
+        assert_eq!(transcript.segments[1].speaker.as_deref(), Some("Speaker 2"));
     }
 }

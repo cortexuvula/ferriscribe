@@ -26,9 +26,15 @@ use medical_core::types::{
 };
 
 use crate::audio_prep;
-use crate::diarization::SpeakerDiarizer;
+use crate::diarization::{
+    DiarizationOutput, SpeakerTurn, diarize_best_available_with_legacy_paths,
+    infer_app_data_dir_from_pyannote_path,
+};
 use crate::merge;
-use crate::whisper::{WhisperContextCache, WhisperTranscriber, load_whisper_context};
+use crate::whisper::{
+    TimedWord, WhisperContextCache, WhisperSegment, WhisperTranscriber, WhisperTranscriptWithWords,
+    load_whisper_context,
+};
 
 /// Cap CPU diarization workers when running concurrently with Metal Whisper on
 /// macOS so GPU host command threads and UI responsiveness are never starved.
@@ -58,6 +64,7 @@ pub struct LocalSttProvider {
     whisper_model_path: PathBuf,
     segmentation_model_path: PathBuf,
     embedding_model_path: PathBuf,
+    app_data_dir: Option<PathBuf>,
     whisper_cache: Arc<WhisperContextCache<whisper_rs::WhisperContext>>,
 }
 
@@ -77,8 +84,23 @@ impl LocalSttProvider {
             whisper_model_path,
             segmentation_model_path,
             embedding_model_path,
+            app_data_dir: None,
             whisper_cache: Arc::new(WhisperContextCache::new(Arc::new(load_whisper_context))),
         }
+    }
+
+    /// Explicitly configure the `app_data_dir` used to discover
+    /// `pyannote/community-1` models (optional — standard `{app_data_dir}/models/pyannote/*`
+    /// paths are inferred automatically).
+    pub fn with_app_data_dir(mut self, app_data_dir: PathBuf) -> Self {
+        self.app_data_dir = Some(app_data_dir);
+        self
+    }
+
+    fn effective_app_data_dir(&self) -> Option<PathBuf> {
+        self.app_data_dir
+            .clone()
+            .or_else(|| infer_app_data_dir_from_pyannote_path(&self.segmentation_model_path))
     }
 
     /// Drop the cached whisper context (and any idle ONNX diarizer session
@@ -89,6 +111,60 @@ impl LocalSttProvider {
         let diarizer_evicted = crate::diarization::evict_diarizer_cache_if_idle(max_idle);
         whisper_evicted || diarizer_evicted
     }
+}
+
+/// Merge local Whisper output with diarization turns using upgraded v2 word-level
+/// alignment (with `exclusive_turns`, `±0.25 s` collar, and punctuation-aware
+/// Viterbi smoothing), falling back cleanly to `merge_segments_with_speakers_v2`
+/// when timed words are empty or word/text alignment coverage is `< 0.5`.
+fn merge_local_transcript(
+    whisper_segments: &[WhisperSegment],
+    whisper_words: &[TimedWord],
+    speaker_turns: &[SpeakerTurn],
+    exclusive_turns: Option<&[SpeakerTurn]>,
+    diarize_requested: bool,
+) -> (String, Vec<TranscriptSegment>) {
+    let full_text: String = whisper_segments
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let merge_opts = merge::MergeOptions {
+        exclusive_turns,
+        ..merge::MergeOptions::default()
+    };
+
+    if diarize_requested && !speaker_turns.is_empty() && !whisper_words.is_empty() {
+        let word_segs: Vec<WhisperSegment> = whisper_words
+            .iter()
+            .map(|w| WhisperSegment {
+                text: w.text.clone(),
+                start: w.start,
+                end: w.end,
+            })
+            .collect();
+        let aligned = merge::word_spans_graceful(&full_text, &word_segs);
+        if crate::is_word_alignment_usable(
+            &full_text,
+            &aligned,
+            merge::DEFAULT_MIN_ALIGNMENT_COVERAGE,
+        ) {
+            let res = merge::merge_words_with_speakers_v2(
+                &full_text,
+                &word_segs,
+                speaker_turns,
+                &merge_opts,
+            );
+            if !res.segments.is_empty() {
+                return (full_text, res.segments);
+            }
+        }
+    }
+
+    let segments =
+        merge::merge_segments_with_speakers_v2(whisper_segments, speaker_turns, &merge_opts);
+    (full_text, segments)
 }
 
 #[async_trait]
@@ -102,8 +178,12 @@ impl SttProvider for LocalSttProvider {
     }
 
     fn supports_diarization(&self) -> bool {
-        crate::models::is_downloaded_file(&self.segmentation_model_path)
-            && crate::models::is_downloaded_file(&self.embedding_model_path)
+        let community1_ready = self
+            .effective_app_data_dir()
+            .is_some_and(|d| crate::models::is_community1_downloaded(&d));
+        let legacy_ready = crate::models::is_downloaded_file(&self.segmentation_model_path)
+            && crate::models::is_downloaded_file(&self.embedding_model_path);
+        community1_ready || legacy_ready
     }
 
     async fn transcribe(
@@ -165,28 +245,57 @@ impl SttProvider for LocalSttProvider {
         let best_of = config.best_of;
         let no_context = config.no_context;
 
+        let precomputed = config
+            .diarize
+            .then_some(config.precomputed_diarization.as_ref())
+            .flatten()
+            .map(DiarizationOutput::from_precomputed);
         let models_available = self.supports_diarization();
-        let should_diarize = config.diarize && models_available;
-        if config.diarize && !models_available {
+        let diarization_enabled = config.diarize && (precomputed.is_some() || models_available);
+        let should_run_diarizer = config.diarize && precomputed.is_none() && models_available;
+        if config.diarize && precomputed.is_none() && !models_available {
             warn!("Diarization requested but models not found — skipping");
         }
+        let app_data_dir = self.effective_app_data_dir();
 
-        let (whisper_segments, speaker_turns, diarization_attempted, diarization_failed) = {
+        let (
+            whisper_out,
+            speaker_turns,
+            exclusive_turns,
+            diarization_engine,
+            diarization_attempted,
+            diarization_failed,
+        ) = {
             #[cfg(target_os = "macos")]
             {
                 let diar_cancel = cancel.child_token();
                 let diar_cancel_on_whisper_err = diar_cancel.clone();
                 let audio_for_whisper = Arc::clone(&audio_16k);
+                let want_words = diarization_enabled;
 
                 let whisper_fut = async move {
                     let res = tokio::task::spawn_blocking(move || {
                         let transcriber = WhisperTranscriber::new(whisper_path, whisper_cache);
-                        transcriber.transcribe(
-                            &audio_for_whisper,
-                            language.as_deref(),
-                            best_of,
-                            no_context,
-                        )
+                        if want_words {
+                            transcriber.transcribe_with_words(
+                                &audio_for_whisper,
+                                language.as_deref(),
+                                best_of,
+                                no_context,
+                            )
+                        } else {
+                            transcriber
+                                .transcribe(
+                                    &audio_for_whisper,
+                                    language.as_deref(),
+                                    best_of,
+                                    no_context,
+                                )
+                                .map(|segments| WhisperTranscriptWithWords {
+                                    segments,
+                                    words: Vec::new(),
+                                })
+                        }
                     })
                     .await
                     .map_err(|e| AppError::stt_provider(format!("Whisper task panicked: {e}")))
@@ -198,66 +307,99 @@ impl SttProvider for LocalSttProvider {
                 };
 
                 let diar_fut = async {
-                    if !should_diarize {
-                        return (Vec::new(), false, None);
+                    if let Some(pre) = precomputed {
+                        return (pre.turns, pre.exclusive_turns, Some(pre.engine), true, None);
+                    }
+                    if !should_run_diarizer {
+                        return (Vec::new(), None, None, false, None);
                     }
                     let seg_path = self.segmentation_model_path.clone();
                     let emb_path = self.embedding_model_path.clone();
-                    let max_speakers = config.num_speakers;
+                    let app_dir = app_data_dir.clone();
+                    let max_speakers = config.num_speakers.map(|m| m as usize);
                     let audio_for_diar = Arc::clone(&audio_16k);
                     let diar_cancel_worker = diar_cancel.clone();
 
-                    let (turns, failure) = match tokio::task::spawn_blocking(move || {
-                        let diarizer = SpeakerDiarizer::new(seg_path, emb_path);
-                        diarizer.diarize_f32_with_cancel(
-                            &audio_for_diar,
-                            16_000,
-                            max_speakers,
-                            &diar_cancel_worker,
-                            Some(LOCAL_MACOS_DIARIZER_MAX_WORKERS),
-                        )
-                    })
-                    .await
-                    {
-                        Ok(Ok(turns)) => (turns, None),
-                        Ok(Err(AppError::Cancelled)) => (Vec::new(), None),
-                        Ok(Err(e)) => {
-                            warn!(
-                                error = %e,
-                                "Diarization failed — proceeding without speaker labels"
-                            );
-                            (Vec::new(), Some(format!("diarization failed: {e}")))
-                        }
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                "Diarization task panicked — proceeding without speaker labels"
-                            );
-                            (Vec::new(), Some(format!("diarization task panicked: {e}")))
-                        }
-                    };
-                    (turns, true, failure)
+                    let (turns, exclusive, engine, failure) =
+                        match tokio::task::spawn_blocking(move || {
+                            diarize_best_available_with_legacy_paths(
+                                app_dir.as_deref(),
+                                &seg_path,
+                                &emb_path,
+                                &audio_for_diar,
+                                16_000,
+                                max_speakers,
+                                Some(LOCAL_MACOS_DIARIZER_MAX_WORKERS),
+                                Some(&diar_cancel_worker),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(out)) => (out.turns, out.exclusive_turns, Some(out.engine), None),
+                            Ok(Err(AppError::Cancelled)) => (Vec::new(), None, None, None),
+                            Ok(Err(e)) => {
+                                warn!(
+                                    error = %e,
+                                    "Diarization failed — proceeding without speaker labels"
+                                );
+                                (
+                                    Vec::new(),
+                                    None,
+                                    None,
+                                    Some(format!("diarization failed: {e}")),
+                                )
+                            }
+                            Err(e) => {
+                                warn!(
+                                    error = %e,
+                                    "Diarization task panicked — proceeding without speaker labels"
+                                );
+                                (
+                                    Vec::new(),
+                                    None,
+                                    None,
+                                    Some(format!("diarization task panicked: {e}")),
+                                )
+                            }
+                        };
+                    (turns, exclusive, engine, true, failure)
                 };
 
-                let (whisper_res, (turns, attempted, failed)) = tokio::join!(whisper_fut, diar_fut);
+                let (whisper_res, (turns, exclusive, engine, attempted, failed)) =
+                    tokio::join!(whisper_fut, diar_fut);
                 if cancel.is_cancelled() {
                     return Err(AppError::Cancelled);
                 }
-                let segments = whisper_res?;
-                (segments, turns, attempted, failed)
+                let whisper_out = whisper_res?;
+                (whisper_out, turns, exclusive, engine, attempted, failed)
             }
 
             #[cfg(not(target_os = "macos"))]
             {
                 let audio_for_whisper = Arc::clone(&audio_16k);
-                let segments = tokio::task::spawn_blocking(move || {
+                let want_words = diarization_enabled;
+                let whisper_out = tokio::task::spawn_blocking(move || {
                     let transcriber = WhisperTranscriber::new(whisper_path, whisper_cache);
-                    transcriber.transcribe(
-                        &audio_for_whisper,
-                        language.as_deref(),
-                        best_of,
-                        no_context,
-                    )
+                    if want_words {
+                        transcriber.transcribe_with_words(
+                            &audio_for_whisper,
+                            language.as_deref(),
+                            best_of,
+                            no_context,
+                        )
+                    } else {
+                        transcriber
+                            .transcribe(
+                                &audio_for_whisper,
+                                language.as_deref(),
+                                best_of,
+                                no_context,
+                            )
+                            .map(|segments| WhisperTranscriptWithWords {
+                                segments,
+                                words: Vec::new(),
+                            })
+                    }
                 })
                 .await
                 .map_err(|e| AppError::stt_provider(format!("Whisper task panicked: {e}")))??;
@@ -266,47 +408,63 @@ impl SttProvider for LocalSttProvider {
                     return Err(AppError::Cancelled);
                 }
 
-                let (turns, attempted, failed) = if should_diarize {
+                let (turns, exclusive, engine, attempted, failed) = if let Some(pre) = precomputed {
+                    (pre.turns, pre.exclusive_turns, Some(pre.engine), true, None)
+                } else if should_run_diarizer {
                     let seg_path = self.segmentation_model_path.clone();
                     let emb_path = self.embedding_model_path.clone();
-                    let max_speakers = config.num_speakers;
+                    let app_dir = app_data_dir.clone();
+                    let max_speakers = config.num_speakers.map(|m| m as usize);
                     let cancel_worker = cancel.clone();
 
-                    let (turns, failure) = match tokio::task::spawn_blocking(move || {
-                        let diarizer = SpeakerDiarizer::new(seg_path, emb_path);
-                        diarizer.diarize_f32_with_cancel(
-                            &audio_16k,
-                            16_000,
-                            max_speakers,
-                            &cancel_worker,
-                            None,
-                        )
-                    })
-                    .await
-                    {
-                        Ok(Ok(turns)) => (turns, None),
-                        Ok(Err(AppError::Cancelled)) => (Vec::new(), None),
-                        Ok(Err(e)) => {
-                            warn!(
-                                error = %e,
-                                "Diarization failed — proceeding without speaker labels"
-                            );
-                            (Vec::new(), Some(format!("diarization failed: {e}")))
-                        }
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                "Diarization task panicked — proceeding without speaker labels"
-                            );
-                            (Vec::new(), Some(format!("diarization task panicked: {e}")))
-                        }
-                    };
-                    (turns, true, failure)
+                    let (turns, exclusive, engine, failure) =
+                        match tokio::task::spawn_blocking(move || {
+                            diarize_best_available_with_legacy_paths(
+                                app_dir.as_deref(),
+                                &seg_path,
+                                &emb_path,
+                                &audio_16k,
+                                16_000,
+                                max_speakers,
+                                None,
+                                Some(&cancel_worker),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(out)) => (out.turns, out.exclusive_turns, Some(out.engine), None),
+                            Ok(Err(AppError::Cancelled)) => (Vec::new(), None, None, None),
+                            Ok(Err(e)) => {
+                                warn!(
+                                    error = %e,
+                                    "Diarization failed — proceeding without speaker labels"
+                                );
+                                (
+                                    Vec::new(),
+                                    None,
+                                    None,
+                                    Some(format!("diarization failed: {e}")),
+                                )
+                            }
+                            Err(e) => {
+                                warn!(
+                                    error = %e,
+                                    "Diarization task panicked — proceeding without speaker labels"
+                                );
+                                (
+                                    Vec::new(),
+                                    None,
+                                    None,
+                                    Some(format!("diarization task panicked: {e}")),
+                                )
+                            }
+                        };
+                    (turns, exclusive, engine, true, failure)
                 } else {
-                    (Vec::new(), false, None)
+                    (Vec::new(), None, None, false, None)
                 };
 
-                (segments, turns, attempted, failed)
+                (whisper_out, turns, exclusive, engine, attempted, failed)
             }
         };
 
@@ -314,19 +472,19 @@ impl SttProvider for LocalSttProvider {
             return Err(AppError::Cancelled);
         }
 
-        // Stage 4: Merge whisper segments with speaker turns
-        let segments: Vec<TranscriptSegment> =
-            merge::merge_segments_with_speakers(&whisper_segments, &speaker_turns);
-
-        let full_text: String = segments
-            .iter()
-            .map(|s| s.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
+        // Stage 4: Merge whisper words/segments with speaker turns (v2 merge)
+        let (full_text, segments) = merge_local_transcript(
+            &whisper_out.segments,
+            &whisper_out.words,
+            &speaker_turns,
+            exclusive_turns.as_deref(),
+            diarization_enabled,
+        );
 
         info!(
             segments = segments.len(),
             text_len = full_text.len(),
+            engine = diarization_engine.unwrap_or("none"),
             "Local transcription complete"
         );
 
@@ -341,6 +499,7 @@ impl SttProvider for LocalSttProvider {
                     .and_then(|n| n.to_str())
                     .unwrap_or("unknown"),
                 "diarization": !speaker_turns.is_empty(),
+                "diarization_engine": diarization_engine,
                 // True when the diarization pipeline was actually invoked
                 // (models present, diarize requested). A false value here
                 // means diarization was skipped — models missing or not
@@ -536,8 +695,112 @@ mod tests {
             "macOS local provider must run Metal Whisper and CPU diarization concurrently"
         );
         assert!(
-            src.contains("diarize_f32_with_cancel"),
-            "local provider must pass 16 kHz f32 directly without f32→i16→f32 round-trip"
+            src.contains("diarize_best_available_with_legacy_paths"),
+            "local provider must pass 16 kHz f32 directly via auto-engine dispatch"
         );
+    }
+
+    #[test]
+    fn supports_diarization_returns_true_when_only_community1_models_are_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = crate::models::pyannote_model_path(dir.path(), "segmentation-3.0.onnx");
+        let emb =
+            crate::models::pyannote_model_path(dir.path(), "wespeaker_en_voxceleb_CAM++.onnx");
+        let provider = LocalSttProvider::new(dir.path().join("w.bin"), seg, emb);
+        assert!(!provider.supports_diarization());
+
+        let c1_dir = crate::models::community1_dir(dir.path());
+        std::fs::create_dir_all(&c1_dir).unwrap();
+        for entry in crate::models::COMMUNITY1_CATALOG {
+            std::fs::File::create(c1_dir.join(entry.filename))
+                .unwrap()
+                .set_len(entry.size_bytes)
+                .unwrap();
+        }
+        assert!(provider.supports_diarization());
+    }
+
+    #[test]
+    fn merge_local_transcript_uses_word_v2_with_exclusive_turns_and_falls_back_on_low_coverage() {
+        let whisper_segments = vec![WhisperSegment {
+            text: "Any chest pain? No.".into(),
+            start: 0.0,
+            end: 2.0,
+        }];
+        let whisper_words = vec![
+            TimedWord {
+                text: "Any".into(),
+                start: 0.0,
+                end: 0.3,
+            },
+            TimedWord {
+                text: "chest".into(),
+                start: 0.3,
+                end: 0.6,
+            },
+            TimedWord {
+                text: "pain?".into(),
+                start: 0.6,
+                end: 1.0,
+            },
+            TimedWord {
+                text: "No.".into(),
+                start: 1.1,
+                end: 1.5,
+            },
+        ];
+        // Overlapping primary turns make "No." ambiguous unless exclusive_turns resolves it.
+        let turns = vec![
+            SpeakerTurn {
+                speaker_id: 0,
+                start: 0.0,
+                end: 1.6,
+            },
+            SpeakerTurn {
+                speaker_id: 1,
+                start: 1.0,
+                end: 1.6,
+            },
+        ];
+        let exclusive = vec![
+            SpeakerTurn {
+                speaker_id: 0,
+                start: 0.0,
+                end: 1.05,
+            },
+            SpeakerTurn {
+                speaker_id: 1,
+                start: 1.05,
+                end: 1.6,
+            },
+        ];
+
+        let (text, segs) = merge_local_transcript(
+            &whisper_segments,
+            &whisper_words,
+            &turns,
+            Some(&exclusive),
+            true,
+        );
+        assert_eq!(text, "Any chest pain? No.");
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].speaker.as_deref(), Some("Speaker 1"));
+        assert_eq!(segs[1].speaker.as_deref(), Some("Speaker 2"));
+
+        // Low word coverage (< 0.5) falls back cleanly to segment-level v2 merge.
+        let sparse_words = vec![TimedWord {
+            text: "Any".into(),
+            start: 0.0,
+            end: 0.3,
+        }];
+        let (_, fallback_segs) = merge_local_transcript(
+            &whisper_segments,
+            &sparse_words,
+            &turns,
+            Some(&exclusive),
+            true,
+        );
+        assert_eq!(fallback_segs.len(), 1);
+        assert_eq!(fallback_segs[0].text, "Any chest pain? No.");
     }
 }

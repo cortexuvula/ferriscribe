@@ -12,7 +12,12 @@ use medical_core::{
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::{audio_prep, diarization::SpeakerDiarizer, merge, models, whisper::WhisperSegment};
+use crate::{
+    audio_prep,
+    diarization::{DiarizationOutput, diarize_best_available_with_legacy_paths},
+    merge, models,
+    whisper::WhisperSegment,
+};
 
 pub struct CohereLocalSttProvider {
     data_dir: PathBuf,
@@ -200,8 +205,9 @@ impl SttProvider for CohereLocalSttProvider {
         false
     }
     fn supports_diarization(&self) -> bool {
-        models::is_downloaded_file(&self.segmentation)
-            && models::is_downloaded_file(&self.embedding)
+        models::is_community1_downloaded(&self.data_dir)
+            || (models::is_downloaded_file(&self.segmentation)
+                && models::is_downloaded_file(&self.embedding))
     }
 
     async fn transcribe(
@@ -269,11 +275,19 @@ impl SttProvider for CohereLocalSttProvider {
                     )
                 })?;
 
-        // Run Cohere CLI and pyannote diarization CONCURRENTLY via `tokio::join!`.
+        // Run Cohere CLI and local diarization CONCURRENTLY via `tokio::join!`.
         // `COHERE_LOCK.read()` is moved into `cohere_fut` and dropped immediately
         // when `run_cli` finishes — NEVER held while waiting for diarization.
+        // When `config.precomputed_diarization` is supplied, skip running local
+        // diarization and merge directly with the precomputed turns.
+        let precomputed = config
+            .diarize
+            .then_some(config.precomputed_diarization.as_ref())
+            .flatten()
+            .map(DiarizationOutput::from_precomputed);
         let models_available = self.supports_diarization();
-        let should_run_diarization = config.diarize && models_available;
+        let has_diarization_source = precomputed.is_some() || models_available;
+        let should_run_diarization = config.diarize && precomputed.is_none() && models_available;
         let diar_cancel = cancel.child_token();
         let diar_cancel_on_cli_err = diar_cancel.clone();
 
@@ -288,7 +302,7 @@ impl SttProvider for CohereLocalSttProvider {
                 std::time::Duration::from_secs(1800),
             )
             .await;
-            // Release COHERE_LOCK immediately after the CLI exits — pyannote
+            // Release COHERE_LOCK immediately after the CLI exits — local
             // diarization does not touch Cohere runtime or model files.
             drop(_guard);
             if res.is_err() {
@@ -301,21 +315,25 @@ impl SttProvider for CohereLocalSttProvider {
             if !should_run_diarization {
                 return None;
             }
+            let data_dir = self.data_dir.clone();
             let segmentation = self.segmentation.clone();
             let embedding = self.embedding.clone();
-            let max_speakers = config.num_speakers;
+            let max_speakers = config.num_speakers.map(|m| m as usize);
             let diar_cancel_worker = diar_cancel.clone();
             #[cfg(target_os = "macos")]
             let max_workers = Some(4);
             #[cfg(not(target_os = "macos"))]
             let max_workers = None;
             let res = tokio::task::spawn_blocking(move || {
-                SpeakerDiarizer::new(segmentation, embedding).diarize_f32_with_cancel(
+                diarize_best_available_with_legacy_paths(
+                    Some(&data_dir),
+                    &segmentation,
+                    &embedding,
                     &samples_f32,
                     16000,
                     max_speakers,
-                    &diar_cancel_worker,
                     max_workers,
+                    Some(&diar_cancel_worker),
                 )
             })
             .await;
@@ -326,50 +344,86 @@ impl SttProvider for CohereLocalSttProvider {
         let output = cohere_result?;
 
         let (text, words) = parse_output(&output.stdout)?;
-        // Without complete alignment, retain the verbatim transcript rather
-        // than losing words by rebuilding text from the timed subset.
-        let alignment_complete = merge::word_spans(&text, &words).is_some();
+        // Graceful partial alignment: allow isolated token mismatches as long as
+        // both word and verbatim-text coverage reach >= 0.5; only flag
+        // `word_alignment_incomplete` when coverage falls below 0.5.
+        let aligned = merge::word_spans_graceful(&text, &words);
+        let alignment_complete = text.is_empty()
+            || (!words.is_empty()
+                && crate::is_word_alignment_usable(
+                    &text,
+                    &aligned,
+                    merge::DEFAULT_MIN_ALIGNMENT_COVERAGE,
+                ));
         let diarization_plan = plan_cohere_diarization(
             config.diarize,
-            models_available,
+            has_diarization_source,
             text.is_empty(),
             words.is_empty(),
             alignment_complete,
         );
-        let (turns, diarization_attempted, diarization_failed) = match diarization_plan {
-            CohereDiarizationPlan::Run => match diar_result {
-                Some(Ok(Ok(turns))) => (turns, true, None),
-                Some(Ok(Err(AppError::Cancelled))) => (vec![], true, None),
-                Some(Ok(Err(e))) => {
-                    tracing::warn!(
-                        error = %e,
-                        "Cohere speaker diarization failed — proceeding without speaker labels"
-                    );
-                    (vec![], true, Some("Cohere speaker diarization failed"))
+        let (turns, exclusive_turns, diarization_engine, diarization_attempted, diarization_failed) =
+            match diarization_plan {
+                CohereDiarizationPlan::Run => {
+                    if let Some(pre) = precomputed {
+                        (pre.turns, pre.exclusive_turns, Some(pre.engine), true, None)
+                    } else {
+                        match diar_result {
+                            Some(Ok(Ok(out))) => {
+                                (out.turns, out.exclusive_turns, Some(out.engine), true, None)
+                            }
+                            Some(Ok(Err(AppError::Cancelled))) => (vec![], None, None, true, None),
+                            Some(Ok(Err(e))) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "Cohere speaker diarization failed — proceeding without speaker labels"
+                                );
+                                (
+                                    vec![],
+                                    None,
+                                    None,
+                                    true,
+                                    Some("Cohere speaker diarization failed"),
+                                )
+                            }
+                            Some(Err(e)) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "Cohere speaker diarization task panicked — proceeding without speaker labels"
+                                );
+                                (
+                                    vec![],
+                                    None,
+                                    None,
+                                    true,
+                                    Some("Cohere speaker diarization failed"),
+                                )
+                            }
+                            None => (vec![], None, None, false, None),
+                        }
+                    }
                 }
-                Some(Err(e)) => {
-                    tracing::warn!(
-                        error = %e,
-                        "Cohere speaker diarization task panicked — proceeding without speaker labels"
-                    );
-                    (vec![], true, Some("Cohere speaker diarization failed"))
+                CohereDiarizationPlan::Skip { failed } => {
+                    if config.diarize && !has_diarization_source {
+                        tracing::warn!(
+                            "Diarization requested but diarization models not found — skipping"
+                        );
+                    }
+                    (vec![], None, None, false, failed)
                 }
-                None => (vec![], false, None),
-            },
-            CohereDiarizationPlan::Skip { failed } => {
-                if config.diarize && !models_available {
-                    tracing::warn!(
-                        "Diarization requested but pyannote models not found — skipping"
-                    );
-                }
-                (vec![], false, failed)
-            }
-        };
+            };
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        let mut segments =
-            merge::merge_words_with_speakers(&text, &words, &turns).unwrap_or_default();
+        let merge_opts = merge::MergeOptions {
+            exclusive_turns: exclusive_turns.as_deref(),
+            ..merge::MergeOptions::default()
+        };
+        let mut segments = if alignment_complete && !words.is_empty() {
+            merge::merge_words_with_speakers_v2(&text, &words, &turns, &merge_opts).segments
+        } else {
+            Vec::new()
+        };
         if (!alignment_complete || segments.is_empty()) && !text.is_empty() {
             segments.clear();
             segments.push(medical_core::types::TranscriptSegment {
@@ -386,9 +440,15 @@ impl SttProvider for CohereLocalSttProvider {
             language: Some(language),
             duration_seconds: Some(duration),
             provider: "cohere-local".into(),
-            metadata: serde_json::json!({"local_stt_engine": "cohere", "cohere_model": self.model,
-                "diarization": !turns.is_empty(), "diarization_attempted": diarization_attempted,
-                "diarization_failed": diarization_failed, "word_alignment_complete": alignment_complete}),
+            metadata: serde_json::json!({
+                "local_stt_engine": "cohere",
+                "cohere_model": self.model,
+                "diarization": !turns.is_empty(),
+                "diarization_engine": diarization_engine,
+                "diarization_attempted": diarization_attempted,
+                "diarization_failed": diarization_failed,
+                "word_alignment_complete": alignment_complete,
+            }),
         })
     }
 
@@ -717,8 +777,32 @@ printf 'Synthetic test.\n 0.00 0.25 Synthetic\n 0.25 0.50 test.\n'
             "COHERE_LOCK read guard must be dropped inside cohere_fut right after run_cli"
         );
         assert!(
-            body.contains("diarize_f32_with_cancel"),
-            "Cohere must use zero-round-trip cancellable f32 diarization"
+            body.contains("diarize_best_available_with_legacy_paths"),
+            "Cohere must use zero-round-trip auto-engine f32 diarization"
         );
+    }
+
+    #[test]
+    fn cohere_supports_diarization_true_when_only_community1_models_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = models::pyannote_model_path(dir.path(), "segmentation-3.0.onnx");
+        let emb = models::pyannote_model_path(dir.path(), "wespeaker_en_voxceleb_CAM++.onnx");
+        let provider = CohereLocalSttProvider::new(
+            dir.path().to_path_buf(),
+            "cohere-transcribe-2.0".into(),
+            seg,
+            emb,
+        );
+        assert!(!provider.supports_diarization());
+
+        let c1_dir = models::community1_dir(dir.path());
+        std::fs::create_dir_all(&c1_dir).unwrap();
+        for entry in models::COMMUNITY1_CATALOG {
+            std::fs::File::create(c1_dir.join(entry.filename))
+                .unwrap()
+                .set_len(entry.size_bytes)
+                .unwrap();
+        }
+        assert!(provider.supports_diarization());
     }
 }

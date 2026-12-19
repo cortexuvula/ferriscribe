@@ -4027,6 +4027,7 @@ dependencies = [
  "uuid",
  "whisper-rs",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

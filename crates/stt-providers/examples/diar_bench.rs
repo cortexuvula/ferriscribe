@@ -21,9 +21,6 @@
 //! cargo test -p medical-stt-providers --example diar_bench
 //! ```
 
-#[path = "../src/diar_scoring.rs"]
-mod diar_scoring;
-
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -31,19 +28,19 @@ use std::time::Instant;
 
 use medical_core::types::AudioData;
 use medical_stt_providers::audio_prep;
-use medical_stt_providers::diarization::{SpeakerDiarizer, SpeakerTurn};
-use medical_stt_providers::merge;
+use medical_stt_providers::diar_scoring::{
+    ClinicalEdgeMetrics, DEFAULT_SHORT_TURN_THRESHOLD_S, DerReport, JerReport, Segment,
+    StageTimings, WderReport, WordAttribution, compute_clinical_edge_metrics, compute_der,
+    compute_jer, compute_wder, peak_rss_bytes,
+};
+use medical_stt_providers::diarization::{DiarizationOutput, SpeakerTurn, diarize_best_available};
+use medical_stt_providers::merge::{self, MergeOptions};
+use medical_stt_providers::streaming_diar::{LiveDiarizationSession, StreamingDiarizationOutcome};
 use medical_stt_providers::whisper::WhisperSegment;
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 use serde::{Deserialize, Serialize};
-
-use diar_scoring::{
-    ClinicalEdgeMetrics, DEFAULT_SHORT_TURN_THRESHOLD_S, DerReport, JerReport, Segment,
-    StageTimings, WderReport, WordAttribution, compute_clinical_edge_metrics, compute_der,
-    compute_jer, compute_wder, peak_rss_bytes,
-};
 
 const SAMPLE_RATE: u32 = 16_000;
 const SEG_MODEL_NAME: &str = "segmentation-3.0.onnx";
@@ -608,9 +605,14 @@ fn group_acoustic_segments(words: &[RefWord]) -> Vec<(f64, f64, Vec<usize>)> {
     segs
 }
 
-/// Run `merge::merge_words_with_speakers` using opaque content-free word tokens
-/// and recover the exact predicted `Option<String>` speaker per word.
-fn score_word_merge(words: &[RefWord], turns: &[SpeakerTurn]) -> (WderReport, f64) {
+/// Run `merge::merge_words_with_speakers_v2` using opaque content-free word tokens
+/// and configurable [`MergeOptions`], recovering the exact predicted `Option<String>`
+/// speaker per word.
+fn score_word_merge_with_options(
+    words: &[RefWord],
+    turns: &[SpeakerTurn],
+    options: &MergeOptions<'_>,
+) -> (WderReport, f64) {
     if words.is_empty() {
         return (compute_wder(&[]), 0.0);
     }
@@ -633,8 +635,8 @@ fn score_word_merge(words: &[RefWord], turns: &[SpeakerTurn]) -> (WderReport, f6
     }
 
     let t0 = Instant::now();
-    let merged = merge::merge_words_with_speakers(&text, &whisper_words, turns)
-        .expect("opaque sequential tokens must align in merge_words_with_speakers");
+    let merged =
+        merge::merge_words_with_speakers_v2(&text, &whisper_words, turns, options).segments;
     let merge_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     // Map each word's byte start back to the merged segment that owns it.
@@ -663,12 +665,29 @@ fn score_word_merge(words: &[RefWord], turns: &[SpeakerTurn]) -> (WderReport, f6
     (compute_wder(&attrs), merge_ms)
 }
 
-/// Run `merge::merge_segments_with_speakers` on acoustic segments and propagate
+/// Legacy v1 word merge options (zero collar, no Viterbi smoothing, no exclusive turns).
+fn merge_v1_options() -> MergeOptions<'static> {
+    MergeOptions {
+        exclusive_turns: None,
+        nearest_turn_collar_s: 0.0,
+        enable_viterbi_smoothing: false,
+        ..MergeOptions::default()
+    }
+}
+
+/// Run `merge::merge_words_with_speakers_v2` with default v2 options.
+#[cfg(test)]
+fn score_word_merge(words: &[RefWord], turns: &[SpeakerTurn]) -> (WderReport, f64) {
+    score_word_merge_with_options(words, turns, &MergeOptions::default())
+}
+
+/// Run `merge::merge_segments_with_speakers_v2` on acoustic segments and propagate
 /// each segment's assigned speaker down to its constituent words for WDER.
-fn score_segment_merge(
+fn score_segment_merge_with_options(
     words: &[RefWord],
     explicit_segments: Option<&[(f64, f64, Vec<usize>)]>,
     turns: &[SpeakerTurn],
+    options: &MergeOptions<'_>,
 ) -> (WderReport, f64) {
     if words.is_empty() {
         return (compute_wder(&[]), 0.0);
@@ -694,7 +713,7 @@ fn score_segment_merge(
         .collect();
 
     let t0 = Instant::now();
-    let merged = merge::merge_segments_with_speakers(&whisper_segs, turns);
+    let merged = merge::merge_segments_with_speakers_v2(&whisper_segs, turns, options);
     let merge_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut word_hyp: Vec<Option<String>> = vec![None; words.len()];
@@ -716,33 +735,81 @@ fn score_segment_merge(
     (compute_wder(&attrs), merge_ms)
 }
 
+#[cfg(test)]
+fn score_segment_merge(
+    words: &[RefWord],
+    explicit_segments: Option<&[(f64, f64, Vec<usize>)]>,
+    turns: &[SpeakerTurn],
+) -> (WderReport, f64) {
+    score_segment_merge_with_options(words, explicit_segments, turns, &MergeOptions::default())
+}
+
 // ───────────────────────── report & runner ─────────────────────────
+
+#[derive(Serialize)]
+struct StreamingReport {
+    case: String,
+    engine: String,
+    push_total_ms: f64,
+    post_stop_finish_ms: f64,
+    der_0s: Option<DerReport>,
+    der_250ms: Option<DerReport>,
+    wder_v2: Option<WderReport>,
+    fallback_reason: Option<String>,
+}
 
 #[derive(Serialize)]
 struct CaseReport {
     case: String,
+    engine: String,
     audio_duration_s: f64,
     max_speakers: Option<u32>,
     hyp_turns: usize,
     der_0s: DerReport,
     der_250ms: DerReport,
     jer_0s: JerReport,
+    wder_words_v1: WderReport,
     wder_words: WderReport,
+    wder_segments_v1: WderReport,
     wder_segments: WderReport,
     clinical_edge: ClinicalEdgeMetrics,
     timings: StageTimings,
+    warm_ms: Option<f64>,
+    warm_rtf: Option<f64>,
 }
 
-fn run_case(diarizer: &SpeakerDiarizer, case: &BenchCase) -> CaseReport {
+fn samples_i16_to_f32(samples: &[i16]) -> Vec<f32> {
+    samples.iter().map(|&s| s as f32 / 32_768.0).collect()
+}
+
+fn run_case(models_dir: &Path, case: &BenchCase, measure_warm: bool) -> CaseReport {
     let audio_duration_s = case.samples_i16.len() as f64 / SAMPLE_RATE as f64;
+    let samples_f32 = samples_i16_to_f32(&case.samples_i16);
+    let max_spk = case.max_speakers.map(|m| m as usize);
 
     let t0 = Instant::now();
-    let turns = diarizer
-        .diarize(&case.samples_i16, SAMPLE_RATE, case.max_speakers)
-        .unwrap_or_else(|e| panic!("diarize failed on {}: {e}", case.name));
+    let output: DiarizationOutput =
+        diarize_best_available(models_dir, &samples_f32, SAMPLE_RATE, max_spk, None, None)
+            .unwrap_or_else(|e| panic!("diarize_best_available failed on {}: {e}", case.name));
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let hyp_segments: Vec<Segment> = turns
+    let (warm_ms, warm_rtf) = if measure_warm {
+        let tw = Instant::now();
+        let _ = diarize_best_available(models_dir, &samples_f32, SAMPLE_RATE, max_spk, None, None)
+            .unwrap_or_else(|e| panic!("warm diarize failed on {}: {e}", case.name));
+        let ms = tw.elapsed().as_secs_f64() * 1000.0;
+        let rtf = if audio_duration_s > 0.0 {
+            (ms / 1000.0) / audio_duration_s
+        } else {
+            0.0
+        };
+        (Some(ms), Some(rtf))
+    } else {
+        (None, None)
+    };
+
+    let hyp_segments: Vec<Segment> = output
+        .turns
         .iter()
         .map(|t| Segment::new(format!("Speaker {}", t.speaker_id + 1), t.start, t.end))
         .collect();
@@ -750,9 +817,29 @@ fn run_case(diarizer: &SpeakerDiarizer, case: &BenchCase) -> CaseReport {
     let der_0s = compute_der(&case.ref_turns, &hyp_segments, 0.0);
     let der_250ms = compute_der(&case.ref_turns, &hyp_segments, 0.25);
     let jer_0s = compute_jer(&case.ref_turns, &hyp_segments, 0.0);
-    let (wder_words, merge_words_ms) = score_word_merge(&case.ref_words, &turns);
-    let (wder_segments, merge_segments_ms) =
-        score_segment_merge(&case.ref_words, case.explicit_segments.as_deref(), &turns);
+
+    let v1_opts = merge_v1_options();
+    let v2_opts = MergeOptions {
+        exclusive_turns: output.exclusive_turns.as_deref(),
+        ..MergeOptions::default()
+    };
+
+    let (wder_words_v1, _) =
+        score_word_merge_with_options(&case.ref_words, &output.turns, &v1_opts);
+    let (wder_words, merge_words_ms) =
+        score_word_merge_with_options(&case.ref_words, &output.turns, &v2_opts);
+    let (wder_segments_v1, _) = score_segment_merge_with_options(
+        &case.ref_words,
+        case.explicit_segments.as_deref(),
+        &output.turns,
+        &v1_opts,
+    );
+    let (wder_segments, merge_segments_ms) = score_segment_merge_with_options(
+        &case.ref_words,
+        case.explicit_segments.as_deref(),
+        &output.turns,
+        &v2_opts,
+    );
     let clinical_edge = compute_clinical_edge_metrics(
         &case.ref_turns,
         &hyp_segments,
@@ -766,16 +853,81 @@ fn run_case(diarizer: &SpeakerDiarizer, case: &BenchCase) -> CaseReport {
 
     CaseReport {
         case: case.name.clone(),
+        engine: output.engine.to_string(),
         audio_duration_s,
         max_speakers: case.max_speakers,
-        hyp_turns: turns.len(),
+        hyp_turns: output.turns.len(),
         der_0s,
         der_250ms,
         jer_0s,
+        wder_words_v1,
         wder_words,
+        wder_segments_v1,
         wder_segments,
         clinical_edge,
         timings,
+        warm_ms,
+        warm_rtf,
+    }
+}
+
+fn run_streaming_case(models_dir: &Path, case: &BenchCase) -> StreamingReport {
+    let samples_f32 = samples_i16_to_f32(&case.samples_i16);
+    let max_spk = case.max_speakers.map(|m| m as usize);
+    let mut session =
+        LiveDiarizationSession::new(SAMPLE_RATE, 1, models_dir.to_path_buf(), max_spk)
+            .expect("create LiveDiarizationSession");
+    let engine = session.engine().to_string();
+
+    // Feed audio in 50 ms live-capture chunks (800 samples at 16 kHz).
+    let chunk_size = (SAMPLE_RATE as usize) / 20;
+    let t_push = Instant::now();
+    for chunk in samples_f32.chunks(chunk_size) {
+        session
+            .push_samples(chunk)
+            .expect("streaming push_samples failed");
+    }
+    let push_total_ms = t_push.elapsed().as_secs_f64() * 1000.0;
+
+    let t_finish = Instant::now();
+    let outcome = session.finish(None).expect("streaming finish failed");
+    let post_stop_finish_ms = t_finish.elapsed().as_secs_f64() * 1000.0;
+
+    match outcome {
+        StreamingDiarizationOutcome::Ready(out) => {
+            let hyp_segments: Vec<Segment> = out
+                .turns
+                .iter()
+                .map(|t| Segment::new(format!("Speaker {}", t.speaker_id + 1), t.start, t.end))
+                .collect();
+            let der_0s = compute_der(&case.ref_turns, &hyp_segments, 0.0);
+            let der_250ms = compute_der(&case.ref_turns, &hyp_segments, 0.25);
+            let v2_opts = MergeOptions {
+                exclusive_turns: out.exclusive_turns.as_deref(),
+                ..MergeOptions::default()
+            };
+            let (wder_v2, _) = score_word_merge_with_options(&case.ref_words, &out.turns, &v2_opts);
+            StreamingReport {
+                case: case.name.clone(),
+                engine: out.engine.to_string(),
+                push_total_ms,
+                post_stop_finish_ms,
+                der_0s: Some(der_0s),
+                der_250ms: Some(der_250ms),
+                wder_v2: Some(wder_v2),
+                fallback_reason: None,
+            }
+        }
+        StreamingDiarizationOutcome::FallbackNeeded(reason) => StreamingReport {
+            case: case.name.clone(),
+            engine,
+            push_total_ms,
+            post_stop_finish_ms,
+            der_0s: None,
+            der_250ms: None,
+            wder_v2: None,
+            fallback_reason: Some(reason.to_string()),
+        },
     }
 }
 
@@ -790,12 +942,12 @@ fn fmt_rss_mib(bytes: Option<u64>) -> String {
     }
 }
 
-fn print_markdown_summary(reports: &[CaseReport]) {
+fn print_markdown_summary(reports: &[CaseReport], streaming: &[StreamingReport]) {
     println!("### Diarization Benchmark Summary (content-free)\n");
     println!(
-        "| Case | Dur (s) | DER@0s | Miss / FA / Conf (0s) | DER@0.25s | JER@0s | WDER (word / seg) | None% (word / seg) | Spk (p/r, err, 1-split) | Short<1.5s Rec | Time (ms) | RTF | Peak RSS (MiB) |"
+        "| Case | Engine | Dur (s) | DER@0s | Miss / FA / Conf (0s) | DER@0.25s | JER@0s | WDER v2 (word / seg) | None% v2 (word / seg) | Spk (p/r, err, 1-split) | Short<1.5s Rec | Time (ms) | Warm (ms / RTF) | Peak RSS (MiB) |"
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 
     for r in reports {
         let short_rec = match r.clinical_edge.short_turn_recall {
@@ -816,9 +968,14 @@ fn print_markdown_summary(reports: &[CaseReport]) {
         } else {
             "-"
         };
+        let warm_str = match (r.warm_ms, r.warm_rtf) {
+            (Some(ms), Some(rtf)) => format!("{ms:.1} / {rtf:.3}x"),
+            _ => format!("{:.1} / {:.3}x", r.timings.total_ms, r.timings.rtf),
+        };
         println!(
-            "| `{}` | {:.1} | {} | {} / {} / {} | {} | {} | {} / {} | {} / {} | {}/{}, {}, {} | {} | {:.1} | {:.3}x | {} |",
+            "| `{}` | `{}` | {:.1} | {} | {} / {} / {} | {} | {} | {} / {} | {} / {} | {}/{}, {}, {} | {} | {:.1} | {} | {} |",
             r.case,
+            r.engine,
             r.audio_duration_s,
             fmt_pct(r.der_0s.total_der),
             fmt_pct(r.der_0s.miss_rate),
@@ -836,8 +993,28 @@ fn print_markdown_summary(reports: &[CaseReport]) {
             split_flag,
             short_rec,
             r.timings.total_ms,
-            r.timings.rtf,
+            warm_str,
             fmt_rss_mib(r.timings.peak_rss_bytes),
+        );
+    }
+
+    println!("\n#### Merge v1 (Legacy) vs Merge v2 (Collar ±0.25s + Viterbi + Exclusive)\n");
+    println!(
+        "| Case | Word WDER v1 → v2 | Word None% v1 → v2 | Seg WDER v1 → v2 | Seg None% v1 → v2 |"
+    );
+    println!("|---|---:|---:|---:|---:|");
+    for r in reports {
+        println!(
+            "| `{}` | {} → {} | {} → {} | {} → {} | {} → {} |",
+            r.case,
+            fmt_pct(r.wder_words_v1.wder),
+            fmt_pct(r.wder_words.wder),
+            fmt_pct(r.wder_words_v1.unattributed_rate),
+            fmt_pct(r.wder_words.unattributed_rate),
+            fmt_pct(r.wder_segments_v1.wder),
+            fmt_pct(r.wder_segments.wder),
+            fmt_pct(r.wder_segments_v1.unattributed_rate),
+            fmt_pct(r.wder_segments.unattributed_rate),
         );
     }
 
@@ -859,13 +1036,41 @@ fn print_markdown_summary(reports: &[CaseReport]) {
             r.hyp_turns,
         );
     }
+
+    if !streaming.is_empty() {
+        println!("\n#### Phase P4 Live Streaming Diarization (Post-Stop Latency & Parity)\n");
+        println!(
+            "| Case | Engine | In-Recording Push Total (ms) | Post-Stop `finish()` (ms) | Stream DER@0s | Stream DER@0.25s | Stream WDER v2 | Status |"
+        );
+        println!("|---|---|---:|---:|---:|---:|---:|---|");
+        for s in streaming {
+            let der0 = s
+                .der_0s
+                .as_ref()
+                .map_or_else(|| "n/a".into(), |d| fmt_pct(d.total_der));
+            let der25 = s
+                .der_250ms
+                .as_ref()
+                .map_or_else(|| "n/a".into(), |d| fmt_pct(d.total_der));
+            let wder = s
+                .wder_v2
+                .as_ref()
+                .map_or_else(|| "n/a".into(), |w| fmt_pct(w.wder));
+            let status = s
+                .fallback_reason
+                .as_deref()
+                .map_or_else(|| "Ready".into(), |r| format!("Fallback({r})"));
+            println!(
+                "| `{}` | `{}` | {:.1} | {:.1} | {} | {} | {} | {} |",
+                s.case, s.engine, s.push_total_ms, s.post_stop_finish_ms, der0, der25, wder, status
+            );
+        }
+    }
 }
 
 fn main() {
     let cli = parse_args();
     let models_dir = resolve_models_dir(cli.models_dir.as_deref());
-    let seg_model = models_dir.join(SEG_MODEL_NAME);
-    let emb_model = models_dir.join(EMB_MODEL_NAME);
 
     eprintln!(
         "diar_bench: models={} max_speakers={:?}",
@@ -876,10 +1081,9 @@ fn main() {
     let cases = load_cases(&cli);
     assert!(!cases.is_empty(), "no benchmark cases selected");
 
-    let diarizer = SpeakerDiarizer::new(seg_model, emb_model);
     let mut reports = Vec::with_capacity(cases.len());
 
-    for case in &cases {
+    for (idx, case) in cases.iter().enumerate() {
         eprintln!(
             "running case={} dur_s={:.1} words={} turns={}...",
             case.name,
@@ -887,10 +1091,47 @@ fn main() {
             case.ref_words.len(),
             case.ref_turns.len(),
         );
-        reports.push(run_case(&diarizer, case));
+        // Measure warm repeat on the first case (ami_sdm_90s) to report both cold & warm P1 speed.
+        reports.push(run_case(&models_dir, case, idx == 0));
     }
 
-    print_markdown_summary(&reports);
+    let mut streaming_reports = Vec::new();
+    for case in cases
+        .iter()
+        .filter(|c| c.name == "ami_sdm_90s" || c.name == "tts_nosilence_22s")
+    {
+        eprintln!("running streaming_diar case={}...", case.name);
+        streaming_reports.push(run_streaming_case(&models_dir, case));
+        if case.name == "ami_sdm_90s" {
+            // Also benchmark a normal-level clinic-mic gain version (RMS ~ 0.05)
+            // so we measure both far-field ultra-quiet fallback AND 90 s live post-stop latency!
+            let mut norm_f32 = samples_i16_to_f32(&case.samples_i16);
+            let rms = (norm_f32
+                .iter()
+                .map(|&s| (s as f64) * (s as f64))
+                .sum::<f64>()
+                / norm_f32.len().max(1) as f64)
+                .sqrt() as f32;
+            if rms > 0.0 && rms < 0.05 {
+                let gain = (0.05 / rms).min(10.0);
+                for s in &mut norm_f32 {
+                    *s = (*s * gain).clamp(-1.0, 1.0);
+                }
+            }
+            let norm_case = BenchCase {
+                name: "ami_sdm_90s_norm".to_string(),
+                samples_i16: audio_prep::f32_to_i16(&norm_f32),
+                ref_turns: case.ref_turns.clone(),
+                ref_words: case.ref_words.clone(),
+                explicit_segments: case.explicit_segments.clone(),
+                max_speakers: case.max_speakers,
+            };
+            eprintln!("running streaming_diar case={}...", norm_case.name);
+            streaming_reports.push(run_streaming_case(&models_dir, &norm_case));
+        }
+    }
+
+    print_markdown_summary(&reports, &streaming_reports);
 
     if let Some(ref json_path) = cli.json_out {
         if let Some(parent) = json_path.parent()

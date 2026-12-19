@@ -786,6 +786,21 @@ pub struct AppConfig {
     /// never pretend to. See docs/design/speaker-labelling.md.
     #[serde(default)]
     pub diarize: bool,
+    /// Run live background diarization during recording so speaker labels are
+    /// ready almost immediately after Stop (~<50 ms clustering instead of a
+    /// full post-stop scan). Default `true`.
+    #[serde(default = "default_true")]
+    pub diarization_streaming: bool,
+    /// Opt-in post-diarization local-LLM turn-seam refinement (TPST-verified,
+    /// strict verbatim text preservation — never modifies any word). Default
+    /// `false`.
+    #[serde(default)]
+    pub diarization_llm_refine: bool,
+    /// Opt-in conservative local-LLM Clinician / Patient role labeling (only
+    /// relabels when confidence clears threshold; falls back to neutral
+    /// `"Speaker N"` labels otherwise). Default `false`.
+    #[serde(default)]
+    pub diarization_role_labels: bool,
     // RSVP speed-reader
     #[serde(default = "default_rsvp_wpm")]
     pub rsvp_wpm: u32,
@@ -1084,6 +1099,18 @@ mod tests {
         assert!(!config.omlx_disable_thinking);
         assert!(config.vocabulary_enabled);
         assert!(!config.diarize, "diarize must default to off");
+        assert!(
+            config.diarization_streaming,
+            "diarization_streaming must default to on"
+        );
+        assert!(
+            !config.diarization_llm_refine,
+            "diarization_llm_refine must default to off"
+        );
+        assert!(
+            !config.diarization_role_labels,
+            "diarization_role_labels must default to off"
+        );
         assert_eq!(config.rsvp_wpm, 300);
         assert_eq!(config.rsvp_font_size, 48);
         assert_eq!(config.rsvp_chunk_size, 1);
@@ -1106,6 +1133,31 @@ mod tests {
         assert_eq!(back.ai_provider, config.ai_provider);
         assert_eq!(back.theme, config.theme);
         assert_eq!(back.window_width, config.window_width);
+        assert_eq!(back.diarization_streaming, config.diarization_streaming);
+        assert_eq!(back.diarization_llm_refine, config.diarization_llm_refine);
+        assert_eq!(back.diarization_role_labels, config.diarization_role_labels);
+    }
+
+    #[test]
+    fn diarization_v2_flags_round_trip_and_default_from_legacy_json() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.diarization_streaming);
+        assert!(!legacy.diarization_llm_refine);
+        assert!(!legacy.diarization_role_labels);
+
+        let custom: AppConfig = serde_json::from_str(
+            r#"{"diarization_streaming": false, "diarization_llm_refine": true, "diarization_role_labels": true}"#,
+        )
+        .unwrap();
+        assert!(!custom.diarization_streaming);
+        assert!(custom.diarization_llm_refine);
+        assert!(custom.diarization_role_labels);
+
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
+        assert!(!decoded.diarization_streaming);
+        assert!(decoded.diarization_llm_refine);
+        assert!(decoded.diarization_role_labels);
     }
 
     #[test]

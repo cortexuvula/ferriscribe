@@ -56,35 +56,16 @@ use ort::session::builder::{GraphOptimizationLevel, PrepackedWeights};
 use ort::value::{Tensor, TensorRef};
 use tokio_util::sync::CancellationToken;
 
-/// Process-global ONNX Runtime environment.
-///
-/// `ort` 2.0.0-rc.15 made `Session::builder` take an `&Environment`: the
-/// environment is explicitly process-global configuration (thread pools,
-/// default execution providers, telemetry), so one shared instance is the
-/// shape the crate intends rather than a per-diarizer value. Built once on
-/// first use; the failure is cached too, so a broken runtime reports the same
-/// error instead of retrying initialization on every call.
+/// Process-global ONNX Runtime environment, unified via
+/// [`crate::shared_ort_environment`] so `diarization`, `community1`, and
+/// `streaming_diar` never collide on ORT's single-environment-per-process limit.
 fn ort_environment() -> AppResult<&'static ort::environment::Environment> {
-    use std::sync::OnceLock;
-
-    static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
-
-    match ENV.get_or_init(|| {
-        ort::init()
-            .with_name("ferriscribe")
-            .with_telemetry(false)
-            .build()
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(env) => Ok(env),
-        Err(e) => Err(AppError::stt_provider(format!(
-            "Failed to initialize the ONNX Runtime environment: {e}"
-        ))),
-    }
+    crate::shared_ort_environment()
 }
 use tracing::{debug, info};
 
 use medical_core::error::{AppError, AppResult};
+use medical_core::types::{PrecomputedDiarization, PrecomputedSpeakerTurn};
 
 /// Exit-guard re-arm hook (2026-10-06 quit-time SIGABRT on v0.77.12).
 ///
@@ -108,12 +89,15 @@ use medical_core::error::{AppError, AppResult};
 static EXIT_REARM_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
 
 /// Register the app's exit-guard re-arm callback. Called once, early in
-/// the app's `run()`. Overwrites any previous registration.
+/// the app's `run()`. Overwrites any previous registration and forwards to
+/// [`crate::community1::set_exit_rearm_hook`] so both ONNX engines stay
+/// exit-protected.
 pub fn set_exit_rearm_hook(hook: fn()) {
     let mut slot = EXIT_REARM_HOOK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *slot = Some(hook);
+    crate::community1::set_exit_rearm_hook(hook);
 }
 
 /// Fire the re-arm hook if one is registered. Never panics: a poisoned
@@ -133,7 +117,7 @@ fn run_exit_rearm_hook() {
 /// included: the ORT statics may have initialized even on a failed call
 /// (sessions load before inference), and every one of those paths leaves
 /// the process exit-ordered wrongly without a re-arm.
-struct ExitRearmOnDrop;
+pub(crate) struct ExitRearmOnDrop;
 
 impl Drop for ExitRearmOnDrop {
     fn drop(&mut self) {
@@ -142,68 +126,68 @@ impl Drop for ExitRearmOnDrop {
 }
 
 /// Required input sample rate for both pyannote segmentation-3.0 and knf-rs fbank.
-const EXPECTED_SAMPLE_RATE: u32 = 16_000;
+pub(crate) const EXPECTED_SAMPLE_RATE: u32 = 16_000;
 
 /// Number of output channels of pyannote segmentation-3.0: 7 powerset classes
 /// for up to 3 local speakers (max 2 simultaneous):
 /// `0 = {}`, `1 = {S0}`, `2 = {S1}`, `3 = {S2}`,
 /// `4 = {S0,S1}`, `5 = {S0,S2}`, `6 = {S1,S2}`.
-const SEGMENTATION_CHANNELS: usize = 7;
+pub(crate) const SEGMENTATION_CHANNELS: usize = 7;
 
 /// Number of local speaker tracks decoded from the 7 powerset classes.
-const NUM_LOCAL_SPEAKERS: usize = 3;
+pub(crate) const NUM_LOCAL_SPEAKERS: usize = 3;
 
 /// Frames in the segmentation output for one 10 s window at 16 kHz.
 /// (589 = (160000 - receptive_field) / 270 + 1; matches pyannote's pyannote.audio
 /// framing for a 10 s chunk.)
-const SEGMENTATION_FRAMES: usize = 589;
+pub(crate) const SEGMENTATION_FRAMES: usize = 589;
 
 /// Sample offset of the first output frame within a 10 s window.
-const FRAME_START: usize = 721;
+pub(crate) const FRAME_START: usize = 721;
 
 /// Samples covered by each output frame.
-const FRAME_SIZE: usize = 270;
+pub(crate) const FRAME_SIZE: usize = 270;
 
 /// Sliding-window hop in frames (~4.995 s). Chosen as an exact multiple of
 /// [`FRAME_SIZE`] so consecutive 10 s windows align sample-for-sample across
 /// their 293-frame (~4.94 s) shared overlap — eliminating the deterministic
 /// 60.6 ms inter-window gap and boundary sliver drops.
-const HOP_FRAMES: usize = 296;
+pub(crate) const HOP_FRAMES: usize = 296;
 
 /// Sliding-window hop in samples (`HOP_FRAMES * FRAME_SIZE = 79_920`).
-const HOP_SAMPLES: usize = HOP_FRAMES * FRAME_SIZE;
+pub(crate) const HOP_SAMPLES: usize = HOP_FRAMES * FRAME_SIZE;
 
 /// Frames shared between consecutive overlapping 10 s windows (`589 - 296 = 293`).
-const OVERLAP_FRAMES: usize = SEGMENTATION_FRAMES - HOP_FRAMES;
+pub(crate) const OVERLAP_FRAMES: usize = SEGMENTATION_FRAMES - HOP_FRAMES;
 
 /// Midpoint frame inside the next window's overlap region where ownership
 /// transitions from window `w` to window `w + 1` (`293 / 2 = 146`).
-const SEAM_IN_NEXT: usize = OVERLAP_FRAMES / 2;
+pub(crate) const SEAM_IN_NEXT: usize = OVERLAP_FRAMES / 2;
 
 /// Corresponding frame inside the previous window where ownership ends
 /// (`296 + 146 = 442`). Guarantees exact sample-for-sample continuity:
 /// `w * HOP_FRAMES + SEAM_IN_PREV == (w + 1) * HOP_FRAMES + SEAM_IN_NEXT`.
-const SEAM_IN_PREV: usize = HOP_FRAMES + SEAM_IN_NEXT;
+pub(crate) const SEAM_IN_PREV: usize = HOP_FRAMES + SEAM_IN_NEXT;
 
 /// Consecutive active frames required to confirm a turn onset on a speaker
 /// track. Guards against 1–2 frame flicker; 3 frames ≈ 51 ms.
-const SLOT_CHANGE_FRAMES: usize = 3;
+pub(crate) const SLOT_CHANGE_FRAMES: usize = 3;
 
 /// Consecutive inactive frames on a track that close an open turn.
 /// 24 frames ≈ 405 ms: bridges brief breaths/plosives without stretching a
 /// turn across multi-second pauses.
-const SILENCE_CLOSE_FRAMES: usize = 24;
+pub(crate) const SILENCE_CLOSE_FRAMES: usize = 24;
 
 /// Minimum shared active frames in the overlap band required to link a local
 /// speaker track across a sliding-window seam (3 frames ≈ 51 ms).
-const MIN_SEAM_OVERLAP_FRAMES: usize = 3;
+pub(crate) const MIN_SEAM_OVERLAP_FRAMES: usize = 3;
 
 /// Turns shorter than this are dropped (VAD flicker, not a real turn).
-const MIN_TURN_S: f64 = 0.5;
+pub(crate) const MIN_TURN_S: f64 = 0.5;
 
 /// Minimum clean (non-overlap) speech required inside a turn to run WeSpeaker
 /// CAM++ embedding extraction (0.25 s = 4,000 samples ≫ 1 fbank frame).
-const MIN_CLEAN_EMBED_S: f64 = 0.25;
+pub(crate) const MIN_CLEAN_EMBED_S: f64 = 0.25;
 
 /// Minimum clean speech duration required for a turn to seed an offline AHC
 /// cluster. Turns shorter than this (e.g. brief backchannels) are deferred and
@@ -232,7 +216,7 @@ pub const DIARIZER_CACHE_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Calibrated on the eval fixtures (tests/diar_eval + tests/diar_eval_ami):
 /// WeSpeaker CAM++ same-speaker turn similarity is ~0.75–0.98 and
 /// cross-speaker similarity is ~0.20–0.50. 0.70 sits cleanly in the margin.
-const ASSIGN_THRESHOLD: f32 = 0.7;
+pub(crate) const ASSIGN_THRESHOLD: f32 = 0.7;
 
 /// Loader function for [`DiarizerSessionCache`], injectable for unit tests.
 pub type DiarizerPoolLoader<P> =
@@ -454,10 +438,13 @@ fn global_diarizer_cache() -> &'static DiarizerSessionCache<DiarizerSessionPool>
     CACHE.get_or_init(|| DiarizerSessionCache::new(Arc::new(load_diarizer_session_pool)))
 }
 
-/// Evict the process-global ONNX diarizer session cache if it has been idle for
-/// at least `max_idle`. Returns `true` if a cached pool was dropped.
+/// Evict the process-global ONNX diarizer session caches (both legacy
+/// `pyannote-3.0` and `pyannote/community-1`) if they have been idle for at
+/// least `max_idle`. Returns `true` if any cached pool was dropped.
 pub fn evict_diarizer_cache_if_idle(max_idle: Duration) -> bool {
-    global_diarizer_cache().evict_if_idle(max_idle)
+    let legacy = global_diarizer_cache().evict_if_idle(max_idle);
+    let community1 = crate::community1::evict_idle_sessions(max_idle) > 0;
+    legacy || community1
 }
 
 /// Evict the process-global ONNX diarizer session cache if it has been idle for
@@ -583,7 +570,7 @@ impl<'a> AudioSamples<'a> {
 /// Speaker IDs are zero-based and assigned by the offline AHC clustering
 /// algorithm in [`SpeakerDiarizer::diarize()`]. The merge layer formats them as
 /// `"Speaker N"` (1-based) for display.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpeakerTurn {
     /// Zero-based speaker cluster ID.
     pub speaker_id: usize,
@@ -593,35 +580,256 @@ pub struct SpeakerTurn {
     pub end: f64,
 }
 
+/// Engine identifier for `pyannote/community-1` (VBx + Exclusive Speaker Mode).
+pub const ENGINE_COMMUNITY1: &str = "community-1";
+
+/// Engine identifier for legacy `pyannote segmentation-3.0 + WeSpeaker CAM++`.
+pub const ENGINE_PYANNOTE30: &str = "pyannote-3.0";
+
+/// Unified diarization result returned by [`diarize_best_available`] and
+/// [`crate::streaming_diar::LiveDiarizationSession::finish`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiarizationOutput {
+    /// Standard overlapping speaker turns.
+    pub turns: Vec<SpeakerTurn>,
+    /// Optional Exclusive Speaker Mode turns (single foreground speaker per
+    /// frame), populated by `pyannote/community-1` for clean ASR word alignment.
+    pub exclusive_turns: Option<Vec<SpeakerTurn>>,
+    /// Active engine identifier (`"community-1"` or `"pyannote-3.0"`).
+    pub engine: &'static str,
+}
+
+impl DiarizationOutput {
+    /// Convert into the PHI-free [`PrecomputedDiarization`] carrier attached to
+    /// [`medical_core::types::SttConfig::precomputed_diarization`].
+    pub fn to_precomputed(&self) -> PrecomputedDiarization {
+        PrecomputedDiarization {
+            turns: self
+                .turns
+                .iter()
+                .map(|t| PrecomputedSpeakerTurn {
+                    speaker_id: t.speaker_id,
+                    start: t.start,
+                    end: t.end,
+                })
+                .collect(),
+            exclusive_turns: self.exclusive_turns.as_ref().map(|ex| {
+                ex.iter()
+                    .map(|t| PrecomputedSpeakerTurn {
+                        speaker_id: t.speaker_id,
+                        start: t.start,
+                        end: t.end,
+                    })
+                    .collect()
+            }),
+            engine: self.engine.to_owned(),
+        }
+    }
+
+    /// Reconstruct a [`DiarizationOutput`] from a caller-supplied
+    /// [`PrecomputedDiarization`].
+    pub fn from_precomputed(precomputed: &PrecomputedDiarization) -> Self {
+        let engine = match precomputed.engine.as_str() {
+            ENGINE_COMMUNITY1 => ENGINE_COMMUNITY1,
+            ENGINE_PYANNOTE30 => ENGINE_PYANNOTE30,
+            _ => "precomputed",
+        };
+        Self {
+            turns: precomputed
+                .turns
+                .iter()
+                .map(|t| SpeakerTurn {
+                    speaker_id: t.speaker_id,
+                    start: t.start,
+                    end: t.end,
+                })
+                .collect(),
+            exclusive_turns: precomputed.exclusive_turns.as_ref().map(|ex| {
+                ex.iter()
+                    .map(|t| SpeakerTurn {
+                        speaker_id: t.speaker_id,
+                        start: t.start,
+                        end: t.end,
+                    })
+                    .collect()
+            }),
+            engine,
+        }
+    }
+}
+
+/// Legacy pyannote segmentation ONNX filename.
+pub(crate) const LEGACY_SEG_FILENAME: &str = "segmentation-3.0.onnx";
+/// Legacy WeSpeaker CAM++ embedding ONNX filename.
+pub(crate) const LEGACY_EMB_FILENAME: &str = "wespeaker_en_voxceleb_CAM++.onnx";
+
+/// Resolve the `app_data_dir` containing a complete `pyannote/community-1`
+/// install. Accepts either `app_data_dir` directly (`{dir}/models/community-1/*`)
+/// or `{app_data_dir}/models` (`{dir}/community-1/*`).
+pub(crate) fn resolve_community1_app_data_dir(dir: &Path) -> Option<PathBuf> {
+    if crate::models::is_community1_downloaded(dir) {
+        return Some(dir.to_path_buf());
+    }
+    if dir.file_name() == Some(std::ffi::OsStr::new("models"))
+        && let Some(parent) = dir.parent()
+        && crate::models::is_community1_downloaded(parent)
+    {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
+/// Resolve legacy `segmentation-3.0.onnx` + `wespeaker_en_voxceleb_CAM++.onnx`
+/// paths from `dir`, accepting `app_data_dir` (`{dir}/models/pyannote/*`),
+/// `models_dir` (`{dir}/pyannote/*`), or a flat directory (`{dir}/*`).
+pub(crate) fn resolve_legacy_pyannote_paths(dir: &Path) -> (PathBuf, PathBuf) {
+    let std_seg = crate::models::pyannote_model_path(dir, LEGACY_SEG_FILENAME);
+    let std_emb = crate::models::pyannote_model_path(dir, LEGACY_EMB_FILENAME);
+    if crate::models::is_downloaded_file(&std_seg) && crate::models::is_downloaded_file(&std_emb) {
+        return (std_seg, std_emb);
+    }
+    let sub_seg = dir.join("pyannote").join(LEGACY_SEG_FILENAME);
+    let sub_emb = dir.join("pyannote").join(LEGACY_EMB_FILENAME);
+    if crate::models::is_downloaded_file(&sub_seg) && crate::models::is_downloaded_file(&sub_emb) {
+        return (sub_seg, sub_emb);
+    }
+    let flat_seg = dir.join(LEGACY_SEG_FILENAME);
+    let flat_emb = dir.join(LEGACY_EMB_FILENAME);
+    if crate::models::is_downloaded_file(&flat_seg) && crate::models::is_downloaded_file(&flat_emb)
+    {
+        return (flat_seg, flat_emb);
+    }
+    (std_seg, std_emb)
+}
+
+/// Infer `app_data_dir` from a standard legacy pyannote model path
+/// (`{app_data_dir}/models/pyannote/<filename>`). Returns `None` for non-standard
+/// or flat test paths.
+pub(crate) fn infer_app_data_dir_from_pyannote_path(seg_path: &Path) -> Option<PathBuf> {
+    let pyannote_dir = seg_path.parent()?;
+    if pyannote_dir.file_name() != Some(std::ffi::OsStr::new("pyannote")) {
+        return None;
+    }
+    let models_dir = pyannote_dir.parent()?;
+    if models_dir.file_name() != Some(std::ffi::OsStr::new("models")) {
+        return None;
+    }
+    models_dir.parent().map(Path::to_path_buf)
+}
+
+/// Run the best available local speaker diarization engine for `models_dir`.
+///
+/// Auto-engine dispatch:
+/// 1. When all four `pyannote/community-1` artifacts are installed under
+///    `models_dir` (accepting either `app_data_dir` or `{app_data_dir}/models`),
+///    runs [`crate::community1::Community1Diarizer`] and returns both `turns`
+///    and `Some(exclusive_turns)` with `engine: "community-1"`.
+/// 2. Otherwise falls back to the upgraded P1 `segmentation-3.0 + WeSpeaker CAM++`
+///    pipeline ([`SpeakerDiarizer::diarize_f32_with_cancel`]) with
+///    `exclusive_turns: None` and `engine: "pyannote-3.0"`.
+pub fn diarize_best_available(
+    models_dir: &Path,
+    samples_f32: &[f32],
+    sample_rate: u32,
+    max_speakers: Option<usize>,
+    max_workers: Option<usize>,
+    cancel: Option<&CancellationToken>,
+) -> AppResult<DiarizationOutput> {
+    let (seg_path, emb_path) = resolve_legacy_pyannote_paths(models_dir);
+    diarize_best_available_with_legacy_paths(
+        Some(models_dir),
+        &seg_path,
+        &emb_path,
+        samples_f32,
+        sample_rate,
+        max_speakers,
+        max_workers,
+        cancel,
+    )
+}
+
+/// Internal dispatcher used by STT providers that carry explicit legacy
+/// `(seg_path, emb_path)` overrides alongside an optional `app_data_dir` for
+/// `pyannote/community-1` discovery.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn diarize_best_available_with_legacy_paths(
+    app_data_dir: Option<&Path>,
+    seg_path: &Path,
+    emb_path: &Path,
+    samples_f32: &[f32],
+    sample_rate: u32,
+    max_speakers: Option<usize>,
+    max_workers: Option<usize>,
+    cancel: Option<&CancellationToken>,
+) -> AppResult<DiarizationOutput> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::Cancelled);
+    }
+
+    if let Some(c1_root) = app_data_dir.and_then(resolve_community1_app_data_dir) {
+        let paths = crate::community1::Community1ModelPaths::from_app_data_dir(&c1_root);
+        let mut config = crate::community1::Community1Config::default();
+        config.max_speakers = max_speakers.filter(|&m| m > 0);
+        if let Some(w) = max_workers {
+            config.num_workers = config.num_workers.min(w.max(1)).clamp(1, 4);
+        }
+        let samples_i16 = crate::audio_prep::f32_to_i16(samples_f32);
+        let diarizer = crate::community1::Community1Diarizer::with_config(paths, config);
+        let output = diarizer.diarize_cancellable(&samples_i16, sample_rate, cancel)?;
+        return Ok(DiarizationOutput {
+            turns: output.turns,
+            exclusive_turns: Some(output.exclusive_turns),
+            engine: ENGINE_COMMUNITY1,
+        });
+    }
+
+    let fallback_cancel = CancellationToken::new();
+    let effective_cancel = cancel.unwrap_or(&fallback_cancel);
+    let max_spk_u32 = max_speakers.and_then(|m| u32::try_from(m).ok());
+    let diarizer = SpeakerDiarizer::new(seg_path.to_path_buf(), emb_path.to_path_buf());
+    let turns = diarizer.diarize_f32_with_cancel(
+        samples_f32,
+        sample_rate,
+        max_spk_u32,
+        effective_cancel,
+        max_workers,
+    )?;
+    Ok(DiarizationOutput {
+        turns,
+        exclusive_turns: None,
+        engine: ENGINE_PYANNOTE30,
+    })
+}
+
 /// A raw speech segment (one speaker-homogeneous turn candidate) referencing
 /// clean (single-speaker, non-overlap) sample index ranges in the caller's
 /// buffer so no full-audio copy is retained.
 #[derive(Debug, Clone)]
-struct SpeechSegment {
-    start: f64,
-    end: f64,
+pub(crate) struct SpeechSegment {
+    pub(crate) start: f64,
+    pub(crate) end: f64,
     /// Non-overlapping sample index ranges `(start_idx, end_idx)` into
     /// `samples_i16` containing only single-speaker (clean) frames.
-    clean_ranges: Vec<(usize, usize)>,
+    pub(crate) clean_ranges: Vec<(usize, usize)>,
     /// Stitched local-track identity within a connected window chain, allowing
     /// heavily overlapped turns to inherit the clean cluster ID of the same
     /// local speaker without feeding dual-voice audio into CAM++.
-    local_group_id: usize,
+    pub(crate) local_group_id: usize,
 }
 
 impl SpeechSegment {
-    fn duration_s(&self) -> f64 {
+    pub(crate) fn duration_s(&self) -> f64 {
         (self.end - self.start).max(0.0)
     }
 
-    fn clean_sample_count(&self) -> usize {
+    pub(crate) fn clean_sample_count(&self) -> usize {
         self.clean_ranges
             .iter()
             .map(|&(s, e)| e.saturating_sub(s))
             .sum()
     }
 
-    fn clean_duration_s(&self, sample_rate: f64) -> f64 {
+    pub(crate) fn clean_duration_s(&self, sample_rate: f64) -> f64 {
         self.clean_sample_count() as f64 / sample_rate
     }
 }
@@ -674,7 +882,7 @@ fn push_segment_if_valid(
 /// - `4`: `{S0, S1}` (overlap)
 /// - `5`: `{S0, S2}` (overlap)
 /// - `6`: `{S1, S2}` (overlap)
-fn decode_powerset_class(class_idx: usize) -> [bool; NUM_LOCAL_SPEAKERS] {
+pub(crate) fn decode_powerset_class(class_idx: usize) -> [bool; NUM_LOCAL_SPEAKERS] {
     match class_idx {
         1 => [true, false, false],
         2 => [false, true, false],
@@ -687,7 +895,7 @@ fn decode_powerset_class(class_idx: usize) -> [bool; NUM_LOCAL_SPEAKERS] {
 }
 
 /// Append a sample range `[start, end)` to a coalesced list of clean ranges.
-fn push_clean_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+pub(crate) fn push_clean_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
     if start >= end {
         return;
     }
@@ -703,7 +911,7 @@ fn push_clean_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) 
 /// L2-normalize an embedding vector in place, validating that it is non-empty
 /// and contains only finite values. A zero-norm vector stays zero rather than
 /// producing `NaN`.
-fn l2_normalize(emb: &[f32]) -> AppResult<Vec<f32>> {
+pub(crate) fn l2_normalize(emb: &[f32]) -> AppResult<Vec<f32>> {
     if emb.is_empty() {
         return Err(AppError::stt_provider(
             "Embedding model returned an empty vector".to_string(),
@@ -730,7 +938,7 @@ fn l2_normalize(emb: &[f32]) -> AppResult<Vec<f32>> {
 /// plus any heavily/purely overlapped segments whose local-track group has a
 /// clean anchor. Pure-overlap turns with no clean anchor in their local group
 /// are dropped so dual-voice audio never enters CAM++ or spawns phantom IDs.
-fn assemble_turns(
+pub(crate) fn assemble_turns(
     embeddable: &[SpeechSegment],
     speaker_ids: &[usize],
     overlap_only: &[SpeechSegment],
@@ -1487,7 +1695,7 @@ impl TrackState {
 /// to the next window's 3 local speakers over their 293-frame shared overlap.
 /// Returns `(perm, scores)` where `perm[prev] = next` and `scores[prev]` is the
 /// number of shared active frames for that matched pair.
-fn match_overlap_tracks(
+pub(crate) fn match_overlap_tracks(
     prev_overlap: &[[bool; NUM_LOCAL_SPEAKERS]],
     next_overlap: &[[bool; NUM_LOCAL_SPEAKERS]],
 ) -> ([usize; NUM_LOCAL_SPEAKERS], [usize; NUM_LOCAL_SPEAKERS]) {
@@ -1698,7 +1906,7 @@ fn normalize_array1_in_place(v: &mut Array1<f32>) {
 /// Build symmetric cannot-link pairs `(i, j)` (`i < j`) for speech segments
 /// whose spans co-occur simultaneously by at least [`CANNOT_LINK_MIN_OVERLAP_S`]
 /// on distinct local speaker tracks (`local_group_id`).
-fn build_cannot_link_pairs(segments: &[SpeechSegment]) -> Vec<(usize, usize)> {
+pub(crate) fn build_cannot_link_pairs(segments: &[SpeechSegment]) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
     for i in 0..segments.len() {
         for j in (i + 1)..segments.len() {
@@ -1860,7 +2068,7 @@ fn merge_ahc_to_limit(clusters: &mut HashMap<usize, AhcCluster>, target: usize) 
 /// (centroid linkage with L2-normalized centroids) + simultaneous cannot-link
 /// enforcement + deferred short-turn (`< 1.0 s`) assignment + duration-ranked
 /// `max_speakers` cap.
-fn cluster_speakers_ahc(
+pub(crate) fn cluster_speakers_ahc(
     embeddings: &[Vec<f32>],
     clean_durations_s: &[f64],
     total_durations_s: &[f64],
@@ -3116,15 +3324,26 @@ mod tests {
 
     #[test]
     fn ort_environment_disables_telemetry() {
-        let src = include_str!("diarization.rs");
-        let body = src
+        let diar_src = include_str!("diarization.rs");
+        let diar_body = diar_src
             .split("fn ort_environment()")
             .nth(1)
             .and_then(|rest| rest.split("static EXIT_REARM_HOOK").next())
             .expect("ort_environment body must exist");
         assert!(
-            body.contains(".with_telemetry(false)"),
-            "ort_environment() must disable ONNX Runtime telemetry"
+            diar_body.contains("crate::shared_ort_environment()"),
+            "ort_environment() must delegate to crate::shared_ort_environment()"
+        );
+
+        let lib_src = include_str!("lib.rs");
+        let lib_body = lib_src
+            .split("fn shared_ort_environment()")
+            .nth(1)
+            .and_then(|rest| rest.split("pub(crate) fn is_word_alignment_usable").next())
+            .expect("shared_ort_environment body must exist");
+        assert!(
+            lib_body.contains(".with_telemetry(false)"),
+            "shared_ort_environment() must disable ONNX Runtime telemetry"
         );
     }
 
@@ -4489,5 +4708,107 @@ mod tests {
             "Warm AMI W=1 (batched B=4, Level3): {w1_ms}ms | default W={}",
             resolve_diarizer_worker_count(None)
         );
+    }
+
+    #[test]
+    fn diarize_best_available_pre_cancelled_returns_cancelled_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = diarize_best_available(
+            dir.path(),
+            &[0.1_f32; 1600],
+            16_000,
+            Some(2),
+            None,
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::Cancelled));
+    }
+
+    #[test]
+    fn diarize_best_available_empty_audio_falls_back_to_pyannote30_when_c1_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = diarize_best_available(dir.path(), &[], 16_000, Some(2), None, None).unwrap();
+        assert_eq!(out.engine, ENGINE_PYANNOTE30);
+        assert!(out.turns.is_empty());
+        assert!(out.exclusive_turns.is_none());
+    }
+
+    #[test]
+    fn diarize_best_available_selects_community1_when_all_four_artifacts_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let c1_dir = crate::models::community1_dir(dir.path());
+        std::fs::create_dir_all(&c1_dir).unwrap();
+        for entry in crate::models::COMMUNITY1_CATALOG {
+            let file = std::fs::File::create(c1_dir.join(entry.filename)).unwrap();
+            file.set_len(entry.size_bytes).unwrap();
+        }
+        // Accepts both app_data_dir and {app_data_dir}/models
+        assert_eq!(
+            resolve_community1_app_data_dir(dir.path()).as_deref(),
+            Some(dir.path())
+        );
+        assert_eq!(
+            resolve_community1_app_data_dir(&dir.path().join("models")).as_deref(),
+            Some(dir.path())
+        );
+
+        // Empty audio short-circuits inside Community1Diarizer and returns engine = "community-1"
+        let out = diarize_best_available(dir.path(), &[], 16_000, Some(2), None, None).unwrap();
+        assert_eq!(out.engine, ENGINE_COMMUNITY1);
+        assert!(out.turns.is_empty());
+        assert_eq!(out.exclusive_turns, Some(vec![]));
+    }
+
+    #[test]
+    fn infer_app_data_dir_handles_standard_and_flat_paths() {
+        let std_seg = Path::new("/tmp/app/models/pyannote/segmentation-3.0.onnx");
+        assert_eq!(
+            infer_app_data_dir_from_pyannote_path(std_seg),
+            Some(PathBuf::from("/tmp/app"))
+        );
+        let flat_seg = Path::new("/tmp/segmentation-3.0.onnx");
+        assert_eq!(infer_app_data_dir_from_pyannote_path(flat_seg), None);
+    }
+
+    #[test]
+    fn precomputed_diarization_round_trip_preserves_turns_exclusive_and_engine() {
+        let orig = DiarizationOutput {
+            turns: vec![SpeakerTurn {
+                speaker_id: 0,
+                start: 0.5,
+                end: 2.0,
+            }],
+            exclusive_turns: Some(vec![SpeakerTurn {
+                speaker_id: 0,
+                start: 0.5,
+                end: 1.9,
+            }]),
+            engine: ENGINE_COMMUNITY1,
+        };
+        let pre = orig.to_precomputed();
+        let back = DiarizationOutput::from_precomputed(&pre);
+        assert_eq!(back, orig);
+    }
+
+    #[test]
+    fn ort_environment_points_to_shared_environment_and_evict_forwards_to_community1() {
+        let src = include_str!("diarization.rs");
+        assert!(
+            src.contains("crate::shared_ort_environment()"),
+            "diarization::ort_environment must delegate to crate::shared_ort_environment()"
+        );
+        assert!(
+            src.contains("crate::community1::set_exit_rearm_hook(hook)"),
+            "set_exit_rearm_hook must forward to community1"
+        );
+        assert!(
+            src.contains("crate::community1::evict_idle_sessions(max_idle)"),
+            "evict_diarizer_cache_if_idle must forward to community1"
+        );
+        // Safe to call when caches are empty (no panic).
+        let _ = evict_diarizer_cache_if_idle(Duration::from_secs(60));
     }
 }

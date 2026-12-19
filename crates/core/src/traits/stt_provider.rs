@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::AppResult;
 use crate::types::{AudioData, AudioStream, SttConfig, Transcript, TranscriptChunk};
+pub use crate::types::{PrecomputedDiarization, PrecomputedSpeakerTurn};
 
 /// Abstraction over any speech-to-text provider.
 ///

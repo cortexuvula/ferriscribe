@@ -23,6 +23,8 @@
 //! | [`client`] | Multipart HTTP POST + cancellation + error mapping |
 //! | [`whisper`] | whisper-rs wrapper: greedy decoding, centisecond timestamps |
 //! | [`diarization`] | pyannote VAD + WeSpeaker embeddings + cosine clustering |
+//! | [`diar_scoring`] | Offline content-free DER / JER / WDER benchmark scoring |
+//! | [`streaming_diar`] | Live in-RAM streaming diarization with online resampling |
 //! | [`community1`] | `pyannote/community-1` ONNX pipeline + Exclusive Speaker Mode |
 //! | [`vbx`] | Pure-Rust PLDA transform, `.npz` loader, and VBx HMM clustering |
 //! | [`audio_prep`] | Resampling (rubato), f32↔i16, WAV encoding |
@@ -32,12 +34,14 @@
 pub mod audio_prep;
 pub mod client;
 pub mod community1;
+pub mod diar_scoring;
 pub mod diarization;
 pub mod endpoint;
 pub mod local_provider;
 pub mod merge;
 pub mod models;
 pub mod remote_provider;
+pub mod streaming_diar;
 pub mod vbx;
 pub mod whisper;
 
@@ -67,6 +71,43 @@ pub(crate) fn shared_ort_environment()
             "Failed to initialize the ONNX Runtime environment: {e}"
         ))),
     }
+}
+
+/// Evaluate whether a graceful word-level alignment covers enough of BOTH the
+/// supplied timed words AND the verbatim transcript text to drive word-level
+/// speaker attribution safely.
+///
+/// Checking word coverage alone (`matched_words / total_words`) can pass when
+/// an ASR server returns a truncated word list (e.g. only 1 of 4 words timed:
+/// `1/1 = 100%` of words matched, but only 25% of the transcript text timed).
+/// Requiring BOTH `stats.meets_threshold(min_coverage)` AND matched alphanumeric
+/// character coverage `>= min_coverage` prevents attributing an entire untimed
+/// suffix to the wrong speaker while still tolerating isolated token mismatches
+/// (e.g. `"$5"` vs `"five"`).
+pub(crate) fn is_word_alignment_usable(
+    text: &str,
+    aligned: &merge::GracefulAlignment,
+    min_coverage: f64,
+) -> bool {
+    if !aligned.stats.meets_threshold(min_coverage) {
+        return false;
+    }
+    let total_alnum = text.chars().filter(|c| c.is_alphanumeric()).count();
+    if total_alnum == 0 {
+        return true;
+    }
+    let matched_alnum: usize = aligned
+        .spans
+        .iter()
+        .filter(|s| s.matched)
+        .map(|s| {
+            text[s.range.clone()]
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .count()
+        })
+        .sum();
+    (matched_alnum as f64 / total_alnum as f64) >= min_coverage
 }
 
 use thiserror::Error;
