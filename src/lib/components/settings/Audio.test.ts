@@ -9,7 +9,9 @@ import { remoteStt } from '../../stores/remoteStt.svelte';
 const state = vi.hoisted(() => ({
   language: 'en-US', input_device: null, stt_mode: 'local', whisper_model: 'tiny',
   local_stt_engine: 'whisper', cohere_model: 'cohere-transcribe-2.0',
-  max_speakers: 3, diarize: false, sample_rate: 44100, auto_generate_soap: false,
+  max_speakers: 3, diarize: false, diarization_streaming: true,
+  diarization_llm_refine: false, diarization_role_labels: false,
+  sample_rate: 44100, auto_generate_soap: false,
   stt_remote_host: 'localhost', stt_remote_port: 8080, stt_remote_model: 'whisper-1',
   stt_remote_engine: null as 'whisper' | 'cohere' | null,
 }));
@@ -24,7 +26,7 @@ const download = vi.hoisted(() => vi.fn(async () => {}));
 const deleteCohere = vi.hoisted(() => vi.fn(async () => {}));
 const reinit = vi.hoisted(() => vi.fn(async () => {}));
 const unlisten = vi.hoisted(() => vi.fn());
-const listPyannote = vi.hoisted(() => vi.fn(async () => [
+const listPyannote = vi.hoisted(() => vi.fn<() => Promise<Array<{ id: string; description: string; size_bytes: number; downloaded: boolean; category?: string }>>>(async () => [
   { id: 'speaker-model', description: 'Synthetic speaker model', size_bytes: 1024, downloaded: false },
 ]));
 const listCohere = vi.hoisted(() => vi.fn(async () => [
@@ -64,7 +66,9 @@ beforeEach(() => {
   Object.assign(state, {
     language: 'en-US', input_device: null, stt_mode: 'local', whisper_model: 'tiny',
     local_stt_engine: 'whisper', cohere_model: 'cohere-transcribe-2.0',
-    max_speakers: 3, sample_rate: 44100, auto_generate_soap: false,
+    max_speakers: 3, diarize: false, diarization_streaming: true,
+    diarization_llm_refine: false, diarization_role_labels: false,
+    sample_rate: 44100, auto_generate_soap: false,
     stt_remote_host: 'localhost', stt_remote_port: 8080, stt_remote_model: 'whisper-1',
     stt_remote_engine: null,
   });
@@ -540,5 +544,116 @@ describe('Audio diarization toggle when models are missing (#12-7)', () => {
     const toggle = screen.getByLabelText(/Identify speakers \(diarization\)/) as HTMLInputElement;
     expect(toggle.checked).toBe(false);
     expect(toggle.disabled).toBe(true);
+  });
+});
+
+describe('Audio Community-1 diarization models and options', () => {
+  const community1Models = (downloaded: boolean) => [
+    { id: 'community1-segmentation', category: 'pyannote-community1', description: 'Segmentation', size_bytes: 5_916_337, downloaded },
+    { id: 'community1-embedding', category: 'pyannote-community1', description: 'Embedding', size_bytes: 26_548_751, downloaded },
+    { id: 'community1-plda', category: 'pyannote-community1', description: 'PLDA', size_bytes: 133_852, downloaded },
+    { id: 'community1-xvec-transform', category: 'pyannote-community1', description: 'X-vector transform', size_bytes: 134_376, downloaded },
+  ];
+  const legacyModels = (downloaded: boolean) => [
+    { id: 'pyannote-segmentation-3.0', category: 'pyannote', description: 'Legacy seg', size_bytes: 5_983_836, downloaded },
+    { id: 'pyannote-wespeaker-cam', category: 'pyannote', description: 'Legacy CAM++', size_bytes: 29_292_684, downloaded },
+  ];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.diarize = false;
+    state.diarization_streaming = true;
+    state.diarization_llm_refine = false;
+    state.diarization_role_labels = false;
+  });
+
+  afterEach(() => {
+    cleanup();
+    listPyannote.mockResolvedValue([
+      { id: 'speaker-model', description: 'Synthetic speaker model', size_bytes: 1024, downloaded: false },
+    ]);
+  });
+
+  it('enables diarization when ONLY pyannote-community1 models are downloaded', async () => {
+    listPyannote.mockResolvedValue([...community1Models(true), ...legacyModels(false)]);
+    render(Audio);
+    await screen.findByTestId('community1-pack-section');
+    const advanced = screen.getByText('Advanced transcription').closest('details')!;
+    expect(advanced.querySelector('summary')?.textContent).toContain('Speaker models ready');
+    expect(screen.getByTestId('diarization-engine-badge').textContent?.trim()).toBe('Community-1 (VBx)');
+
+    const toggle = screen.getByLabelText(/Identify speakers \(diarization\)/) as HTMLInputElement;
+    expect(toggle.disabled).toBe(false);
+    expect((screen.getByLabelText(/Max speakers/) as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it('toggles diarization_streaming, diarization_llm_refine, and diarization_role_labels when diarize is enabled', async () => {
+    listPyannote.mockResolvedValue([...community1Models(true), ...legacyModels(false)]);
+    render(Audio);
+    await screen.findByTestId('community1-pack-section');
+    const advanced = screen.getByText('Advanced transcription').closest('details')!;
+    advanced.open = true;
+
+    // Hidden while diarize is false
+    expect(screen.queryByTestId('diarization-options')).toBeNull();
+
+    // Turn diarize on
+    await fireEvent.click(screen.getByLabelText(/Identify speakers \(diarization\)/));
+    await waitFor(() => expect(updateField).toHaveBeenCalledWith('diarize', true));
+
+    const options = await screen.findByTestId('diarization-options');
+    const streaming = within(options).getByLabelText(/Live diarization during recording/) as HTMLInputElement;
+    const refine = within(options).getByLabelText(/Refine speaker turn seams with local AI/) as HTMLInputElement;
+    const roles = within(options).getByLabelText(/Label speakers as Clinician \/ Patient/) as HTMLInputElement;
+
+    expect(streaming.checked).toBe(true);
+    expect(refine.checked).toBe(false);
+    expect(roles.checked).toBe(false);
+
+    await fireEvent.click(streaming);
+    await waitFor(() => expect(updateField).toHaveBeenCalledWith('diarization_streaming', false));
+
+    await fireEvent.click(refine);
+    await waitFor(() => expect(updateField).toHaveBeenCalledWith('diarization_llm_refine', true));
+
+    await fireEvent.click(roles);
+    await waitFor(() => expect(updateField).toHaveBeenCalledWith('diarization_role_labels', true));
+  });
+
+  it('still allows disabling diarize if all models are deleted/missing', async () => {
+    state.diarize = true;
+    listPyannote.mockResolvedValue([...community1Models(false), ...legacyModels(false)]);
+    render(Audio);
+    await screen.findByTestId('community1-pack-section');
+
+    expect(screen.getByTestId('diarization-engine-badge').textContent?.trim()).toBe('Not installed');
+    const toggle = screen.getByLabelText(/Identify speakers \(diarization\)/) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    expect(toggle.disabled).toBe(false);
+
+    await fireEvent.click(toggle);
+    await waitFor(() => expect(updateField).toHaveBeenCalledWith('diarize', false));
+  });
+
+  it('downloads only missing community1 models sequentially when clicking Download Community-1 Pack', async () => {
+    const models = [
+      { id: 'community1-segmentation', category: 'pyannote-community1', description: 'Segmentation', size_bytes: 5_916_337, downloaded: true },
+      { id: 'community1-embedding', category: 'pyannote-community1', description: 'Embedding', size_bytes: 26_548_751, downloaded: false },
+      { id: 'community1-plda', category: 'pyannote-community1', description: 'PLDA', size_bytes: 133_852, downloaded: false },
+      { id: 'community1-xvec-transform', category: 'pyannote-community1', description: 'X-vector transform', size_bytes: 134_376, downloaded: true },
+      ...legacyModels(false),
+    ];
+    listPyannote.mockResolvedValue(models);
+    render(Audio);
+    await screen.findByTestId('community1-pack-section');
+    const advanced = screen.getByText('Advanced transcription').closest('details')!;
+    advanced.open = true;
+
+    const packButton = screen.getByRole('button', { name: 'Download Community-1 Pack' });
+    await fireEvent.click(packButton);
+
+    await waitFor(() => expect(download).toHaveBeenCalledTimes(2));
+    expect(download).toHaveBeenNthCalledWith(1, 'community1-embedding');
+    expect(download).toHaveBeenNthCalledWith(2, 'community1-plda');
   });
 });

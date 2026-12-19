@@ -17,6 +17,8 @@
   import { toasts } from '../../stores/toasts.svelte';
   import { confirmDialog } from '../../stores/confirm.svelte';
   import { formatError } from '../../types/errors';
+  import { sanitizedErr } from '../../utils/sanitizedErr';
+  import { partitionDiarizationModels } from '../../utils/diarizationModels';
 
   let audioDevices = $state<AudioDevice[]>([]);
   let devicesLoading = $state(false);
@@ -26,22 +28,21 @@
   let modelActionError = $state('');
   let whisperModels = $state<WhisperModelInfo[]>([]);
   let pyannoteModels = $state<WhisperModelInfo[]>([]);
+  const diarizationPartition = $derived(partitionDiarizationModels(pyannoteModels));
+  // Mirrors the backend's supports_diarization(): either the complete
+  // Community-1 (VBx) pack OR all legacy pyannote 3.0 models on disk.
+  // The diarize toggle and max-speakers control are disabled until this
+  // is true — flipping them without models would only ever produce the
+  // "models missing" warning.
+  const diarizationSupported = $derived(diarizationPartition.supported);
   const speakerModelsSummary = $derived(
-    pyannoteModels.length > 0 && pyannoteModels.every((model) => model.downloaded)
-      ? 'Speaker models ready' : 'Speaker models needed',
+    diarizationSupported ? 'Speaker models ready' : 'Speaker models needed',
   );
   let modelsRefreshing = $state(false);
   let downloadingModels = $state<Set<string>>(new Set());
   let downloadProgress = $state<Record<string, { downloaded: number; total: number }>>({});
   let sttMode = $state<'local' | 'remote'>((settings.state.stt_mode as 'local' | 'remote') ?? 'local');
   $effect(() => { sttMode = (settings.state.stt_mode as 'local' | 'remote') ?? 'local'; });
-  // Mirrors the backend's supports_diarization(): both pyannote models on
-  // disk. The diarize toggle and max-speakers control are disabled until
-  // this is true — flipping them without models would only ever produce
-  // the "models missing" warning.
-  const diarizationSupported = $derived(
-    pyannoteModels.length > 0 && pyannoteModels.every((model) => model.downloaded),
-  );
   let progressUnlisten: UnlistenFn | null = null;
 
   /** Whether the engine that will transcribe this room's recordings is
@@ -117,23 +118,36 @@
     }
   }
 
-  async function handleDownloadModel(modelId: string) {
-    if (downloadingModels.has(modelId)) return; // Already downloading
+  async function downloadModelInternal(modelId: string): Promise<boolean> {
+    if (downloadingModels.has(modelId)) return false; // Already downloading
     modelActionError = '';
     downloadingModels = new Set([...downloadingModels, modelId]);
     try {
       await downloadModel(modelId);
       toasts.success(`Downloaded ${modelId}`);
       await Promise.all([fetchWhisperModels(), fetchPyannoteModels()]);
+      return true;
     } catch (e) {
       console.error(`Failed to download model ${modelId}:`, e);
       modelActionError = `Could not download ${modelId}: ${formatError(e)}`;
       toasts.error(modelActionError);
+      return false;
     } finally {
       // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient local Set, not reactive state
       const next = new Set(downloadingModels);
       next.delete(modelId);
       downloadingModels = next;
+    }
+  }
+
+  async function handleDownloadModel(modelId: string): Promise<void> {
+    await downloadModelInternal(modelId);
+  }
+
+  async function handleDownloadModelPack(modelIds: string[]): Promise<void> {
+    for (const modelId of modelIds) {
+      const ok = await downloadModelInternal(modelId);
+      if (!ok) break;
     }
   }
 
@@ -144,7 +158,7 @@
     const isDiarization = pyannoteModels.some((m) => m.id === modelId) && !whisperModels.some((m) => m.id === modelId);
     const size = entry ? ` (${formatBytes(entry.size_bytes)})` : '';
     const diarizationNote = isDiarization
-      ? '\n\nBoth diarization models are required for speaker labels. Speaker identification is off by default and only uses these models when enabled in Settings — until re-downloaded, transcripts fall back to unlabeled text.'
+      ? '\n\nA complete diarization model set (Community-1 or Legacy Pyannote 3.0) is required for speaker labels. Speaker identification is off by default and only uses these models when enabled in Settings — until re-downloaded, transcripts fall back to unlabeled text.'
       : '';
     const ok = await confirmDialog({
       title: 'Delete model?',
@@ -241,8 +255,24 @@
   }
 
   async function handleDiarizeToggle(checked: boolean) {
-    try { await settings.updateField('diarize', checked); }
-    catch { /* store reverts on failed save; nothing to do */ }
+    try {
+      await settings.updateField('diarize', checked);
+    } catch (err) {
+      toasts.error(`Could not save speaker identification setting: ${sanitizedErr(err)}`);
+    }
+  }
+
+  type DiarizationOptionKey =
+    | 'diarization_streaming'
+    | 'diarization_llm_refine'
+    | 'diarization_role_labels';
+
+  async function handleDiarizationOptionToggle(key: DiarizationOptionKey, checked: boolean) {
+    try {
+      await settings.updateField(key, checked);
+    } catch (err) {
+      toasts.error(`Could not save diarization option: ${sanitizedErr(err)}`);
+    }
   }
 </script>
 
@@ -324,6 +354,7 @@
     downloadingModels={downloadingModels}
     {downloadProgress}
     onDownload={handleDownloadModel}
+    onDownloadPack={handleDownloadModelPack}
     onDelete={handleDeleteModel}
     {formatBytes}
   />
@@ -342,13 +373,62 @@
       <span>Identify speakers (diarization)</span>
     </label>
     {#if diarizationSupported}
-      <span class="form-hint">Off by default. Labels speakers as neutral &quot;Speaker 1 / Speaker 2&quot; — attribution is automatic and may be wrong; it never claims who is doctor or patient. Requires both diarization models above.</span>
+      <span class="form-hint">Off by default. Labels speakers automatically (&quot;Speaker 1 / Speaker 2&quot;, or Clinician / Patient if role labeling is enabled below) — attribution is automatic and may be wrong. Uses Community-1 (VBx) when installed, or Legacy Pyannote 3.0.</span>
     {:else if settings.state.diarize}
-      <span class="form-hint">Speaker identification is enabled, but one or both diarization models above are missing. Uncheck to turn off speaker labels, or re-download both models above.</span>
+      <span class="form-hint">Speaker identification is enabled, but no complete diarization model set above is installed. Uncheck to turn off speaker labels, or download the Community-1 pack (recommended) or legacy models above.</span>
     {:else}
-      <span class="form-hint">Both diarization models above must be downloaded before speaker labels can be turned on.</span>
+      <span class="form-hint">Download the Community-1 pack (recommended) or legacy Pyannote 3.0 models above before speaker labels can be turned on.</span>
     {/if}
   </div>
+
+  {#if settings.state.diarize}
+    <div class="diarization-options" data-testid="diarization-options">
+      <div class="form-group">
+        <label class="form-label checkbox-label">
+          <input
+            type="checkbox"
+            checked={settings.state.diarization_streaming ?? true}
+            onchange={(e: Event) => {
+              const checked = (e.target as HTMLInputElement).checked;
+              void handleDiarizationOptionToggle('diarization_streaming', checked);
+            }}
+          />
+          <span>Live diarization during recording</span>
+        </label>
+        <span class="form-hint">Runs speaker analysis in the background while recording for near-instant speaker labels after stopping.</span>
+      </div>
+
+      <div class="form-group">
+        <label class="form-label checkbox-label">
+          <input
+            type="checkbox"
+            checked={settings.state.diarization_llm_refine ?? false}
+            onchange={(e: Event) => {
+              const checked = (e.target as HTMLInputElement).checked;
+              void handleDiarizationOptionToggle('diarization_llm_refine', checked);
+            }}
+          />
+          <span>Refine speaker turn seams with local AI</span>
+        </label>
+        <span class="form-hint">Uses your configured local AI model to clean up awkward mid-sentence speaker boundaries while strictly preserving verbatim transcript words.</span>
+      </div>
+
+      <div class="form-group">
+        <label class="form-label checkbox-label">
+          <input
+            type="checkbox"
+            checked={settings.state.diarization_role_labels ?? false}
+            onchange={(e: Event) => {
+              const checked = (e.target as HTMLInputElement).checked;
+              void handleDiarizationOptionToggle('diarization_role_labels', checked);
+            }}
+          />
+          <span>Label speakers as Clinician / Patient (local AI)</span>
+        </label>
+        <span class="form-hint">Conservatively labels speakers as Clinician and Patient only when local AI has high confidence; otherwise keeps neutral &quot;Speaker 1 / Speaker 2&quot; labels.</span>
+      </div>
+    </div>
+  {/if}
 
   <div class="form-group">
     <label for="max-speakers" class="form-label">
@@ -368,7 +448,7 @@
       }}
       onchange={handleMaxSpeakersCommit}
     />
-    <span class="form-hint">{#if diarizationSupported}Limits the number of speaker clusters. Set to the expected number of people in the conversation (typically 2–3). Only applies when speaker identification is enabled.{:else}Requires both diarization models above.{/if}</span>
+    <span class="form-hint">{#if diarizationSupported}Limits the number of speaker clusters. Set to the expected number of people in the conversation (typically 2–3). Only applies when speaker identification is enabled.{:else}Requires the Community-1 pack or legacy Pyannote 3.0 models above.{/if}</span>
   </div>
 
   <div class="form-group">
@@ -412,7 +492,15 @@
     color: var(--text-primary);
     cursor: pointer;
   }
-  .settings-disclosure > .form-group { margin-top: 16px; }
+  .settings-disclosure > .form-group,
+  .settings-disclosure > .diarization-options { margin-top: 16px; }
+  .diarization-options {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-left: 14px;
+    border-left: 2px solid var(--border);
+  }
   .disclosure-hint {
     display: block;
     margin-top: 4px;

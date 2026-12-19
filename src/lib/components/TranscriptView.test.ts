@@ -710,3 +710,156 @@ describe('TranscriptView issue #108 render contract', () => {
     ).toBeTruthy();
   });
 });
+
+describe('TranscriptView clinical role labels (Clinician / Patient)', () => {
+  afterEach(cleanup);
+
+  it('parses timestamped and bare [Clinician] / [Patient] blocks without falling back to Speaker unassigned', () => {
+    const transcript = [
+      '00:00:01,000 --> 00:00:03,500 [Clinician]',
+      'How has your breathing been this week?',
+      '',
+      '00:00:04,000 --> 00:00:06,500 [Patient]',
+      'Much better since starting the inhaler.',
+      '',
+      '[Clinician]',
+      'Glad to hear that.',
+    ].join('\n');
+
+    render(TranscriptView, { value: transcript, diarizationOutcome: 'completed' });
+    expect(screen.getAllByText('Clinician')).toHaveLength(2);
+    expect(screen.getAllByText('Patient')).toHaveLength(1);
+    expect(screen.queryByText('Speaker unassigned')).toBeNull();
+    expect(screen.getByText('How has your breathing been this week?')).toBeTruthy();
+    expect(screen.getByText('Much better since starting the inhaler.')).toBeTruthy();
+    expect(screen.getByText('Glad to hear that.')).toBeTruthy();
+  });
+
+  it('parses colon-formatted Clinician: / Patient: paragraphs and ignores plain clinical prose', () => {
+    const colonTranscript = [
+      'Clinician: Any chest pain or shortness of breath?',
+      '',
+      'Patient: No chest pain.',
+    ].join('\n');
+
+    render(TranscriptView, { value: colonTranscript, diarizationOutcome: 'completed' });
+    expect(screen.getAllByText('Clinician')).toHaveLength(1);
+    expect(screen.getAllByText('Patient')).toHaveLength(1);
+    expect(screen.queryByText('Speaker unassigned')).toBeNull();
+    expect(screen.getByText('Any chest pain or shortness of breath?')).toBeTruthy();
+    expect(screen.getByText('No chest pain.')).toBeTruthy();
+
+    // Plain prose starting with "Patient" without a colon must NOT manufacture a Patient badge.
+    cleanup();
+    render(TranscriptView, {
+      value: 'Patient denies chest pain or dyspnea.',
+      diarizationOutcome: 'off',
+    });
+    expect(screen.queryByText('Patient')).toBeNull();
+    expect(screen.getByText('Patient denies chest pain or dyspnea.')).toBeTruthy();
+  });
+
+  it('handles CRLF breaks and merges consecutive identical [Clinician]/[Patient] blocks', () => {
+    const crlf = [
+      '00:00:01,000 --> 00:00:02,000 [Clinician]',
+      'First clinical question.',
+      '',
+      '00:00:02,500 --> 00:00:04,000 [Clinician]',
+      'Follow-up question.',
+      '',
+      '00:00:04,500 --> 00:00:06,000 [Speaker unassigned]',
+      'Brief muffled crosstalk.',
+      '',
+      '00:00:06,500 --> 00:00:08,000 [Patient]',
+      'First answer clause.',
+      '',
+      '00:00:08,500 --> 00:00:10,000 [Patient]',
+      'Second answer clause.',
+    ].join('\r\n');
+
+    render(TranscriptView, { value: crlf, diarizationOutcome: 'completed-with-unassigned' });
+    expect(screen.getAllByText('Clinician')).toHaveLength(1);
+    expect(screen.getAllByText('Patient')).toHaveLength(1);
+    expect(screen.getAllByText('Speaker unassigned')).toHaveLength(1);
+    expect(screen.getByText('First clinical question. Follow-up question.')).toBeTruthy();
+    expect(screen.getByText('Brief muffled crosstalk.')).toBeTruthy();
+    expect(screen.getByText('First answer clause. Second answer clause.')).toBeTruthy();
+  });
+
+  it('supports segment-mode Clinician / Patient rendering and edited text-mode roundtrip', async () => {
+    const segments = [
+      { speaker: 'Clinician', text: 'Let us review your blood pressure.', start: 0, end: 3 },
+      { speaker: 'Patient', text: 'It was 128 over 78 this morning.', start: 3.5, end: 7 },
+    ];
+    const initialText = [
+      '00:00:00,000 --> 00:00:03,000 [Clinician]',
+      'Let us review your blood pressure.',
+      '',
+      '00:00:03,500 --> 00:00:07,000 [Patient]',
+      'It was 128 over 78 this morning.',
+    ].join('\n');
+    const editedText = [
+      '00:00:00,000 --> 00:00:03,000 [Clinician]',
+      'Let us review your home blood pressure.',
+      '',
+      '00:00:03,500 --> 00:00:07,000 [Patient]',
+      'It was 124 over 76 this morning.',
+    ].join('\n');
+
+    const onChange = vi.fn(() => true);
+    const { rerender } = render(TranscriptView, {
+      value: initialText,
+      segments,
+      diarizationOutcome: 'completed',
+      onChange,
+    });
+
+    // Segment mode renders both role badges with no unassigned fallback.
+    expect(screen.getAllByText('Clinician')).toHaveLength(1);
+    expect(screen.getAllByText('Patient')).toHaveLength(1);
+    expect(screen.queryByText('Speaker unassigned')).toBeNull();
+
+    // Edit and save — parent strips stale segments after manual edit, leaving text-only mode.
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const textarea = document.querySelector('textarea') as HTMLTextAreaElement;
+    await fireEvent.input(textarea, { target: { value: editedText } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    expect(onChange).toHaveBeenCalledWith(editedText);
+
+    await rerender({
+      value: editedText,
+      segments: undefined,
+      diarizationOutcome: 'completed',
+      onChange,
+    });
+
+    // Edited text-mode roundtrip still renders attributed Clinician / Patient badges.
+    expect(screen.getAllByText('Clinician')).toHaveLength(1);
+    expect(screen.getAllByText('Patient')).toHaveLength(1);
+    expect(screen.queryByText('Speaker unassigned')).toBeNull();
+    expect(screen.getByText('Let us review your home blood pressure.')).toBeTruthy();
+    expect(screen.getByText('It was 124 over 76 this morning.')).toBeTruthy();
+  });
+
+  it('assigns deterministic WCAG slots (Clinician=slot-0, Patient=slot-1) even when Patient speaks first, and avoids colliding with Speaker 3', () => {
+    const transcript = [
+      '[Patient]',
+      'I brought my spouse today.',
+      '',
+      '[Clinician]',
+      'Welcome both of you.',
+      '',
+      '[Speaker 3]',
+      'Hello doctor.',
+    ].join('\n');
+
+    render(TranscriptView, { value: transcript, diarizationOutcome: 'completed' });
+    const clinicianBadge = screen.getByText('Clinician');
+    const patientBadge = screen.getByText('Patient');
+    const thirdBadge = screen.getByText('Speaker 3');
+
+    expect(clinicianBadge.classList.contains('slot-0')).toBe(true);
+    expect(patientBadge.classList.contains('slot-1')).toBe(true);
+    expect(thirdBadge.classList.contains('slot-2')).toBe(true);
+  });
+});
