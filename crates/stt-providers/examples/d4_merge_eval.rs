@@ -19,23 +19,27 @@
 //!   2. Real diarizer (pyannote segmentation + CAM++ embeddings, prod path)
 //!      runs on the fixture audio.
 //!   3. Real D4 merge labels each synthetic segment.
-//!   4. cluster-id -> GT speaker resolved by majority turn overlap
-//!      (permutation-safe).
+//!   4. cluster-id -> GT speaker resolved by exact 1-to-1 optimal Hungarian
+//!      bijection via `diar_scoring` (permutation-safe, never many-to-one).
 //!   5. Word granularity: a word slot is CORRECT iff its segment is labeled
 //!      and the label maps to the GT speaker that covers the majority of
 //!      the slot's interval. Attribution = correct word-time / total
 //!      word-time. Segment granularity: a segment is CORRECT iff labeled
 //!      and >50% of its word-time is in GT turns of the assigned speaker.
-//!   6. DER (250 ms collar, permutation-invariant, same algorithm as the
-//!      gated eval's der_with_collar) computed from the diarizer turns —
-//!      D4 does not touch the diarizer, so DER is unchanged by the merge.
+//!   6. DER (250 ms collar, exact 1-to-1 Hungarian bijection, overlap-aware)
+//!      computed via `diar_scoring::compute_der` — D4 does not touch the
+//!      diarizer, so DER is unchanged by the merge.
 //!
 //! Run: FERRISCRIBE_DIAR_EVAL=<dir with mix_two_speaker_nosilence.wav + pyannote/> \
 //!      cargo run -p medical-stt-providers --example d4_merge_eval --release
 
+#[path = "../src/diar_scoring.rs"]
+mod diar_scoring;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use diar_scoring::{Segment, compute_der, compute_jer};
 use medical_stt_providers::diarization::SpeakerDiarizer;
 use medical_stt_providers::merge;
 use medical_stt_providers::whisper::WhisperSegment;
@@ -140,28 +144,27 @@ fn main() {
         );
     }
 
-    // ---- (4) cluster-id -> GT speaker by majority turn overlap.
-    let mut overlap: HashMap<usize, HashMap<usize, f64>> = HashMap::new();
-    for t in &turns {
-        let entry = overlap.entry(t.speaker_id).or_default();
-        for &(gsp, gs, ge) in &gt_turns {
-            let o = (t.end.min(ge) - t.start.max(gs)).max(0.0);
-            if o > 0.0 {
-                *entry.entry(gsp).or_insert(0.0) += o;
-            }
-        }
-    }
-    let mut cluster_to_gt: HashMap<usize, usize> = HashMap::new();
-    for (&cid, by_gt) in &overlap {
-        let mut best: Option<(usize, f64)> = None;
-        for (&g, &o) in by_gt {
-            if best.is_none() || o > best.unwrap().1 {
-                best = Some((g, o));
-            }
-        }
-        cluster_to_gt.insert(cid, best.unwrap().0);
-    }
-    eprintln!("cluster->GT speaker map: {:?}", cluster_to_gt);
+    // ---- (4) Exact 1-to-1 optimal speaker bijection + DER/JER via diar_scoring.
+    let ref_segments: Vec<Segment> = gt_turns
+        .iter()
+        .map(|&(gsp, gs, ge)| Segment::new(gsp.to_string(), gs, ge))
+        .collect();
+    let hyp_segments: Vec<Segment> = turns
+        .iter()
+        .map(|t| Segment::new(t.speaker_id.to_string(), t.start, t.end))
+        .collect();
+    let der_report = compute_der(&ref_segments, &hyp_segments, 0.25);
+    let jer_report = compute_jer(&ref_segments, &hyp_segments, 0.0);
+
+    let cluster_to_gt: HashMap<usize, usize> = der_report
+        .speaker_mapping
+        .iter()
+        .filter_map(|(h, r)| Some((h.parse::<usize>().ok()?, r.parse::<usize>().ok()?)))
+        .collect();
+    eprintln!(
+        "cluster->GT speaker map (1-to-1 Hungarian): {:?}",
+        cluster_to_gt
+    );
 
     // ---- (5) Score at word and segment granularity.
     let mut total_word_time = 0.0f64;
@@ -217,8 +220,8 @@ fn main() {
         0.0
     };
 
-    // ---- (6) DER from the diarizer turns (same algorithm as gated eval).
-    let der = der_with_collar(&turns, &gt_turns, duration_s, 0.25);
+    // ---- (6) DER (250 ms collar) + JER (0 ms collar) from diar_scoring.
+    let der = der_report.total_der;
 
     eprintln!(
         "word-granularity attribution: {:.2}s / {:.2}s = {:.1}%",
@@ -232,106 +235,24 @@ fn main() {
         merged.len(),
         n_none
     );
-    eprintln!("DER (250ms collar): {:.1}%", der * 100.0);
+    eprintln!(
+        "DER (250ms collar, 1-to-1): {:.1}% (miss={:.1}% fa={:.1}% conf={:.1}%) JER@0s: {:.1}%",
+        der * 100.0,
+        der_report.miss_rate * 100.0,
+        der_report.fa_rate * 100.0,
+        der_report.confusion_rate * 100.0,
+        jer_report.jer * 100.0,
+    );
 
     println!(
-        "RESULT: method=option-b-synthetic-segments attribution_pct={:.1} word_time={:.2} credited={:.2} seg_correct={} seg_total={} none_segs={} der_pct={:.1}",
+        "RESULT: method=option-b-synthetic-segments attribution_pct={:.1} word_time={:.2} credited={:.2} seg_correct={} seg_total={} none_segs={} der_pct={:.1} jer_pct={:.1}",
         accuracy * 100.0,
         total_word_time,
         credited_word_time,
         seg_correct,
         merged.len(),
         n_none,
-        der * 100.0
+        der * 100.0,
+        jer_report.jer * 100.0,
     );
-}
-
-/// Optimal-map DER on a 10 ms grid with a 250 ms collar around every internal
-/// GT boundary and permutation-invariant speaker matching. Copied verbatim in
-/// spirit from diarization.rs's gated eval (test-module private, not exported).
-fn der_with_collar(
-    turns: &[medical_stt_providers::diarization::SpeakerTurn],
-    gt_turns: &[(usize, f64, f64)],
-    duration_s: f64,
-    collar_s: f64,
-) -> f64 {
-    const STEP: f64 = 0.01;
-    let hyp_ids: Vec<usize> = {
-        let mut v: Vec<usize> = turns.iter().map(|t| t.speaker_id).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    let gt_speakers: Vec<usize> = {
-        let mut v: Vec<usize> = gt_turns.iter().map(|&(s, _, _)| s).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    if hyp_ids.is_empty() {
-        return 1.0;
-    }
-    let hyp_index = |id: usize| hyp_ids.iter().position(|&h| h == id).unwrap_or(0);
-
-    let boundaries: Vec<f64> = gt_turns
-        .iter()
-        .flat_map(|&(_, s, e)| [s, e])
-        .filter(|&b| b > 0.0 && b < duration_s)
-        .collect();
-
-    let mut choice = vec![0usize; hyp_ids.len()];
-    let mut best_der = f64::INFINITY;
-    loop {
-        let mut confusion = 0.0_f64;
-        let mut missed = 0.0_f64;
-        let mut false_alarm = 0.0_f64;
-        let mut total = 0.0_f64;
-        let mut t = 0.0;
-        while t < duration_s {
-            let collared = boundaries.iter().any(|&b| (t - b).abs() <= collar_s);
-            if !collared {
-                let gt = gt_turns
-                    .iter()
-                    .find(|&&(_, s, e)| t >= s && t < e)
-                    .map(|&(s, _, _)| s);
-                let hyp = turns
-                    .iter()
-                    .find(|tr| t >= tr.start && t < tr.end)
-                    .map(|tr| tr.speaker_id);
-                match (gt, hyp) {
-                    (Some(g), Some(h)) => {
-                        total += STEP;
-                        if gt_speakers[choice[hyp_index(h)]] != g {
-                            confusion += STEP;
-                        }
-                    }
-                    (Some(_), None) => {
-                        total += STEP;
-                        missed += STEP;
-                    }
-                    (None, Some(_)) => false_alarm += STEP,
-                    (None, None) => {}
-                }
-            }
-            t += STEP;
-        }
-        if total > 0.0 {
-            let der = (confusion + missed + false_alarm) / total;
-            if der < best_der {
-                best_der = der;
-            }
-        }
-        let mut i = choice.len();
-        loop {
-            if i == 0 {
-                return best_der;
-            }
-            i -= 1;
-            choice[i] += 1;
-            if choice[i] < gt_speakers.len() {
-                break;
-            }
-            choice[i] = 0;
-        }
-    }
 }

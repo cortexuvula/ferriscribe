@@ -51,7 +51,10 @@
 //!   FS_EVAL_LARGEV3_DIR=~/Downloads/fs-eval-models \
 //!     cargo run --release -p medical-stt-providers --example fs_local_eval
 
-use std::collections::HashMap;
+#[path = "../src/diar_scoring.rs"]
+mod diar_scoring;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -137,6 +140,9 @@ struct Span {
 struct DiarizationArt {
     /// Production diarize(max_speakers=2): (speaker_id, start, end).
     turns: Vec<(usize, f64, f64)>,
+    /// Wall-clock time spent in `diarize_clip` (milliseconds).
+    #[serde(default)]
+    diar_ms: u128,
 }
 
 /// Per-clip, per-variant stage texts, both attribution rules, stage counts.
@@ -145,6 +151,8 @@ struct VariantArt {
     clip: String,
     variant: String,
     decode_ms: u128,
+    #[serde(default)]
+    diar_ms: u128,
     dur_s: f64,
     /// Raw spans (stage A), opaque IDs, with word windows.
     spans_raw: Vec<Span>,
@@ -173,6 +181,7 @@ struct MetricsLine {
     clip: String,
     variant: String,
     decode_ms: u128,
+    diar_ms: u128,
     dur_s: f64,
     a_segments: usize,
     a_words: usize,
@@ -242,18 +251,39 @@ fn collect_clips(samples_dir: &Path) -> Vec<Clip> {
         .collect()
 }
 
-/// Decode MP3 -> 16 kHz mono f32 via afconvert into a temp WAV (macOS).
+/// Create (or ensure) a private `0700` staging directory under `local-eval/`
+/// for transient WAV decodes so PHI audio is never written to shared `/tmp`.
+fn private_wav_staging_dir() -> PathBuf {
+    let dir = PathBuf::from("local-eval").join(".wav-staging");
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|e| panic!("create private staging dir {}: {e}", dir.display()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|e| panic!("chmod 0700 {}: {e}", dir.display()));
+    }
+    dir
+}
+
+/// Decode MP3 -> 16 kHz mono f32 via afconvert into a private `0700` staging
+/// directory under `local-eval/` (never `std::env::temp_dir()`).
 fn load_clip_16k(clip: &Clip) -> Vec<f32> {
-    let tmp = std::env::temp_dir().join(format!("fs-eval-{}-{}.wav", std::process::id(), clip.id));
+    let staging = private_wav_staging_dir();
+    let tmp = staging.join(format!("fs-eval-{}-{}.wav", std::process::id(), clip.id));
     let status = std::process::Command::new("afconvert")
         .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
         .arg(&clip.path)
         .arg(&tmp)
         .status()
         .expect("afconvert spawn");
-    assert!(status.success(), "afconvert failed on {}", clip.id);
-    let bytes = std::fs::read(&tmp).expect("read converted wav");
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        panic!("afconvert failed on {}", clip.id);
+    }
+    let bytes = std::fs::read(&tmp);
     let _ = std::fs::remove_file(&tmp);
+    let bytes = bytes.expect("read converted wav");
     decode_wav_i16_bytes(&bytes)
         .into_iter()
         .map(|s| s as f32 / 32768.0)
@@ -417,7 +447,15 @@ fn run_all(samples_dir: &Path, artifacts: &Path) {
         // Diarization once per clip — the SAME turns feed both attribution
         // rules and all variants (attribution is decode-dependent only).
         eprintln!("diarize {} ({:.0}s)", clip.id, dur_s);
+        let diar_t0 = Instant::now();
         let diar = diarize_clip(&models_dir, &samples);
+        let diar_ms = diar_t0.elapsed().as_millis();
+        eprintln!(
+            "diarize {} done: diar_ms={} turns={}",
+            clip.id,
+            diar_ms,
+            diar.len()
+        );
         std::fs::write(
             clip_dir.join("diarization.json"),
             serde_json::to_string_pretty(&DiarizationArt {
@@ -425,6 +463,7 @@ fn run_all(samples_dir: &Path, artifacts: &Path) {
                     .iter()
                     .map(|t| (t.speaker_id, t.start, t.end))
                     .collect(),
+                diar_ms,
             })
             .unwrap(),
         )
@@ -465,7 +504,9 @@ fn run_all(samples_dir: &Path, artifacts: &Path) {
             let spans_raw = decode(&ctx, &samples, variant);
             let decode_ms = t0.elapsed().as_millis();
 
-            let art = build_stages(&clip.id, variant, decode_ms, spans_raw, &diar, dur_s);
+            let art = build_stages(
+                &clip.id, variant, decode_ms, diar_ms, spans_raw, &diar, dur_s,
+            );
             std::fs::write(
                 clip_dir.join(format!("{}.json", variant.id())),
                 serde_json::to_string_pretty(&art).unwrap(),
@@ -479,10 +520,11 @@ fn run_all(samples_dir: &Path, artifacts: &Path) {
             metrics_file.flush().unwrap();
 
             println!(
-                "RUN {} {} decode_ms={} a_seg={} a_w={} b_drop_w={} b_drop_seg={} collapses={} runs_dropped={} c_unattr(seg={}/{} ww={}/{}) rule_flips={}",
+                "RUN {} {} decode_ms={} diar_ms={} a_seg={} a_w={} b_drop_w={} b_drop_seg={} collapses={} runs_dropped={} c_unattr(seg={}/{} ww={}/{}) rule_flips={}",
                 m.clip,
                 m.variant,
                 m.decode_ms,
+                m.diar_ms,
                 m.a_segments,
                 m.a_words,
                 m.b_dropped_words,
@@ -597,6 +639,7 @@ fn build_stages(
     clip_id: &str,
     variant: Variant,
     decode_ms: u128,
+    diar_ms: u128,
     spans_raw: Vec<Span>,
     turns: &[Turn],
     dur_s: f64,
@@ -713,6 +756,7 @@ fn build_stages(
         clip: clip_id.to_string(),
         variant: variant.id().to_string(),
         decode_ms,
+        diar_ms,
         dur_s,
         spans_raw: spans_raw
             .into_iter()
@@ -821,6 +865,7 @@ fn metrics_line(art: &VariantArt) -> MetricsLine {
         clip: art.clip.clone(),
         variant: art.variant.clone(),
         decode_ms: art.decode_ms,
+        diar_ms: art.diar_ms,
         dur_s: art.dur_s,
         a_segments: art.spans_raw.len(),
         a_words: art.a_words,
@@ -1510,29 +1555,102 @@ fn row_uncovered_is_deletion(row: &RefRow, cues: &[(f64, f64)]) -> bool {
     row_covered_fraction(row, cues) < 0.5
 }
 
+/// Separate, permutation-invariant speaker error counts for segment-level vs
+/// word-window attribution rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpeakerErrorCounts {
+    /// Spans whose plurality reference row is a confirmed Speech row.
+    matches: usize,
+    /// Speaker errors under the segment-span attribution rule (exact 1-to-1 bijection).
+    seg_errors: usize,
+    /// Speaker errors under the word-window attribution rule (exact 1-to-1 bijection).
+    wordwin_errors: usize,
+}
+
+/// Count permutation-invariant speaker errors for ONE attribution rule using an
+/// exact 1-to-1 optimal Hungarian speaker bijection over matched Speech spans.
+fn count_rule_speaker_errors(pairs: &[(Option<usize>, Option<usize>)]) -> usize {
+    if pairs.is_empty() {
+        return 0;
+    }
+
+    let mut ref_ids: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut hyp_ids: BTreeMap<usize, usize> = BTreeMap::new();
+    for &(r, h) in pairs {
+        if let Some(rr) = r {
+            let next = ref_ids.len();
+            ref_ids.entry(rr).or_insert(next);
+        }
+        if let Some(hh) = h {
+            let next = hyp_ids.len();
+            hyp_ids.entry(hh).or_insert(next);
+        }
+    }
+
+    let ref_vec: Vec<usize> = {
+        let mut v = vec![0usize; ref_ids.len()];
+        for (&id, &idx) in &ref_ids {
+            v[idx] = id;
+        }
+        v
+    };
+    let hyp_vec: Vec<usize> = {
+        let mut v = vec![0usize; hyp_ids.len()];
+        for (&id, &idx) in &hyp_ids {
+            v[idx] = id;
+        }
+        v
+    };
+
+    let mut weights = vec![vec![0.0_f64; hyp_vec.len()]; ref_vec.len()];
+    for &(r, h) in pairs {
+        if let (Some(rr), Some(hh)) = (r, h) {
+            weights[ref_ids[&rr]][hyp_ids[&hh]] += 1.0;
+        }
+    }
+
+    let mapping = diar_scoring::optimal_one_to_one_mapping(&weights);
+    let mut hyp_to_ref: HashMap<usize, usize> = HashMap::with_capacity(mapping.len());
+    for (r_idx, h_idx) in mapping {
+        hyp_to_ref.insert(hyp_vec[h_idx], ref_vec[r_idx]);
+    }
+
+    let mut errors = 0usize;
+    for &(r, h) in pairs {
+        match (r, h) {
+            (Some(rr), Some(hh)) if hyp_to_ref.get(&hh) == Some(&rr) => {}
+            (None, None) => {}
+            _ => errors += 1,
+        }
+    }
+    errors
+}
+
 /// Speaker errors under both attribution rules, using the same plurality
 /// cue→row assignment as the insertion/deletion classes. Cues whose
 /// plurality row is not a confirmed Speech row (silence = insertion class,
 /// UNINTEL = speaker unconfirmed) are excluded from BOTH numerator and
 /// denominator — the old rule counted hallucinations over silence as
-/// speaker errors.
+/// speaker errors. Each rule is scored independently with an exact 1-to-1
+/// optimal speaker permutation and reported in its own counter.
 fn count_speaker_errors(
     spans: &[Span],
     seg_rule: &[Option<String>],
     wordwin_rule: &[Option<String>],
     rows: &[RefRow],
-) -> (usize, usize) {
-    let hyp_speaker_of = |sp: &Span, rule: &[Option<String>]| -> Option<usize> {
-        let idx = spans.iter().position(|s| s.id == sp.id)?;
+) -> SpeakerErrorCounts {
+    let parse_label = |rule: &[Option<String>], idx: usize| -> Option<usize> {
         rule.get(idx)?.as_ref().and_then(|l| {
             l.strip_prefix("Speaker ")
                 .and_then(|n| n.parse::<usize>().ok())
-                .map(|n| n - 1)
+                .and_then(|n| n.checked_sub(1))
         })
     };
-    let mut matches = 0usize;
-    let mut errors = 0usize;
-    for sp in spans {
+
+    let mut seg_pairs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+    let mut wordwin_pairs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+
+    for (idx, sp) in spans.iter().enumerate() {
         let span_dur = sp.end - sp.start;
         if span_dur <= 0.0 {
             continue;
@@ -1540,18 +1658,16 @@ fn count_speaker_errors(
         if let Some(r) = assign_cue_to_row(sp.start, sp.end, rows)
             && matches!(r.status, RowStatus::Speech(_))
         {
-            matches += 1;
-            for rule in [seg_rule, wordwin_rule] {
-                let hyp = hyp_speaker_of(sp, rule);
-                match (hyp, r.speaker) {
-                    (Some(h), Some(rr)) if h == rr => {}
-                    (None, None) => {}
-                    _ => errors += 1,
-                }
-            }
+            seg_pairs.push((r.speaker, parse_label(seg_rule, idx)));
+            wordwin_pairs.push((r.speaker, parse_label(wordwin_rule, idx)));
         }
     }
-    (matches, errors)
+
+    SpeakerErrorCounts {
+        matches: seg_pairs.len(),
+        seg_errors: count_rule_speaker_errors(&seg_pairs),
+        wordwin_errors: count_rule_speaker_errors(&wordwin_pairs),
+    }
 }
 
 /// Word-level S/I/D via Levenshtein backtrace (reference -> hypothesis).
@@ -1639,9 +1755,10 @@ struct ScoreLine {
     hyp_cues: usize,
     /// Reference cue count (human rows with text; includes row-90+ adds).
     ref_cues: usize,
-    /// Speaker errors: hyp cues matched to reference rows by time overlap
-    /// (>50% of the cue inside the row) whose speaker label differs.
-    speaker_errors_matched: usize,
+    /// Permutation-invariant speaker errors under the segment-span attribution rule.
+    speaker_errors_seg: usize,
+    /// Permutation-invariant speaker errors under the word-window attribution rule.
+    speaker_errors_wordwin: usize,
     speaker_matches: usize,
     /// Repetition regressions: cross-segment runs dropped (from run stage).
     crossseg_runs_dropped: usize,
@@ -1657,8 +1774,8 @@ fn score(artifacts: &Path, samples_dir: &Path) {
     let run_dir = artifacts.join("run");
     let ref_dir = artifacts.join("reference");
 
-    // Locate the filled reference (any *.filled.txt, review-v2 format).
-    let filled: Vec<PathBuf> = std::fs::read_dir(&ref_dir)
+    // Locate all filled references (*.filled.txt, review-v2 format) in deterministic order.
+    let mut filled: Vec<PathBuf> = std::fs::read_dir(&ref_dir)
         .expect("reference dir (run FS_EVAL_MODE=template first)")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
@@ -1668,275 +1785,257 @@ fn score(artifacts: &Path, samples_dir: &Path) {
                     .is_some_and(|n| n.ends_with(".filled.txt"))
         })
         .collect();
+    filled.sort();
     assert!(
         !filled.is_empty(),
         "no *.filled.txt under {}",
         ref_dir.display()
     );
-    assert_eq!(filled.len(), 1, "exactly one filled reference expected");
 
-    let clip_id = filled[0]
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .trim_end_matches(".filled.txt")
-        .to_string();
-    let reference = load_reviewed(&ref_dir, &clip_id);
-
-    // LOUD FAILURE (kept from the 2026-09-13 incident): a reference with
-    // unreviewed rows or zero tokens is never scoreable. Refusing is the
-    // correct behavior; this must not regress.
-    if reference.not_reviewed > 0 {
-        panic!(
-            "reference NOT fully reviewed: {} row(s) ??? or deleted (first: {:?}) — \
-             every row must end in OK (empty text + OK = confirmed silence)",
-            reference.not_reviewed, reference.first_not_reviewed
-        );
-    }
-    if reference.uncovered_s > 1e-6 {
-        // Uncovered audio is unreviewed audio, reported exactly like a ???
-        // row. Content-free: interval bounds only, never text.
-        panic!(
-            "reference does not cover the DECLARED interval [0, {:.2}s]: \
-             {:.2}s covered by no row (first gap: [{:.2}, {:.2})) — add a \
-             row-{}+ spanning each gap (OK + empty text if it is silence)",
-            reference.dur_s,
-            reference.uncovered_s,
-            reference.first_uncovered.map(|g| g.0).unwrap_or(0.0),
-            reference.first_uncovered.map(|g| g.1).unwrap_or(0.0),
-            HUMAN_ROW_MIN
-        );
-    }
-    let ref_tokens = &reference.ref_tokens;
-    let ref_words = ref_tokens.len();
-    let ref_cues = reference
-        .rows
-        .iter()
-        .filter(|r| matches!(r.status, RowStatus::Speech(_)))
-        .count();
-    assert!(
-        ref_words > 0,
-        "reference has 0 tokens — the filled file is empty or was not parsed; \
-         refusing to score"
-    );
-
-    // ── REVIEW COMPLETION — reported separately from SCORABLE COVERAGE ──
-    // (ui-consultant, 2026-09-13) A file can be fully reviewed without
-    // supporting an accuracy score over all of its audio: UNINTEL rows are
-    // excluded from the WER denominator BY DESIGN. Reporting only WER would
-    // hide that exclusion; a variant cannot earn a better word error by
-    // being scored over a smaller interval because the excluded duration is
-    // FIXED BY THE REVIEW (same reference for every variant), computed once
-    // here, and shown on its own row before any SCORE line.
-    let reviewed_rows = reference.rows.len();
-    let unintel_rows = reference
-        .rows
-        .iter()
-        .filter(|r| matches!(r.status, RowStatus::Unintelligible))
-        .count();
-    let unintel_s: f64 = reference
-        .rows
-        .iter()
-        .filter(|r| matches!(r.status, RowStatus::Unintelligible))
-        .map(|r| r.end - r.start)
-        .sum();
-    let declared_s = reference.dur_s;
-    let scorable_s: f64 = reference
-        .rows
-        .iter()
-        .filter(|r| !matches!(r.status, RowStatus::Unintelligible))
-        .map(|r| r.end - r.start)
-        .sum();
-    println!(
-        "REVIEW {clip_id} COMPLETE rows={reviewed_rows} not_reviewed=0 uncovered_s={:.2} \
-         unintel_rows={unintel_rows} unintel_s={unintel_s:.2} scorable_s={scorable_s:.2} \
-         ({:.1}% of declared_s={declared_s:.2})",
-        reference.uncovered_s,
-        if declared_s > 0.0 {
-            100.0 * scorable_s / declared_s
-        } else {
-            f64::NAN
-        }
-    );
-
-    // EL transcript for the same clip (secondary disagreement).
     let clips = collect_clips(samples_dir);
-    let clip = clips
-        .iter()
-        .find(|c| c.id == clip_id)
-        .unwrap_or_else(|| panic!("clip {clip_id} not found in samples dir"));
-    let el_path = samples_dir.join(format!("Elevenlabs Transcript {}.txt", clip.stem));
-    let el_tokens: Vec<String> = std::fs::read_to_string(&el_path)
-        .map(|t| tokens(&t))
-        .unwrap_or_default();
-
     let mut out = std::fs::File::create(run_dir.join("scores.jsonl")).expect("scores.jsonl");
-    for variant in Variant::all() {
-        let art: VariantArt = serde_json::from_str(
-            &std::fs::read_to_string(
-                run_dir
-                    .join(&clip_id)
-                    .join(format!("{}.json", variant.id())),
-            )
-            .unwrap(),
-        )
-        .expect("variant artifacts");
 
-        // Stage-B text vs hand reference (S/I/D on normalized tokens).
-        // SEGMENTATION-INVARIANT: tokens are concatenated across cues, so
-        // identical words in identical order score identically whether the
-        // decoder emitted one cue or ten. Cue-count deltas are reported on
-        // the SEPARATE seg_boundary_error row and can never touch WER.
-        let hyp_tokens: Vec<String> = art.b_spans.iter().flat_map(|s| tokens(&s.text)).collect();
-        let (sub, ins, del) = sid(ref_tokens, &hyp_tokens);
-        let wer = if ref_words == 0 {
-            f64::NAN
-        } else {
-            (sub + ins + del) as f64 / ref_words as f64
-        };
+    for filled_path in &filled {
+        let clip_id = filled_path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_end_matches(".filled.txt")
+            .to_string();
+        let reference = load_reviewed(&ref_dir, &clip_id);
 
-        // Per-row localized counts (diagnostics with explicit semantics):
-        // INSERTION class — nonempty hypothesis whose plurality row is a
-        // confirmed-silence interval; DELETION class — reference speech
-        // row covered by cue time < 50% of its own duration. Both use the
-        // same plurality cue→row assignment (assign_cue_to_row); the old
-        // >50%-of-the-CUE rule mis-binned cues straddling a speech/silence
-        // boundary and cues longer than the row they fully contained.
-        let cue_ivs: Vec<(f64, f64)> = art
-            .b_spans
-            .iter()
-            .filter(|s| !s.text.trim().is_empty())
-            .map(|s| (s.start, s.end))
-            .collect();
-        // Deliberate asymmetry (Codie review faf018b, informational):
-        // cue_ivs (deletion coverage) keeps only NONEMPTY-text cues — a
-        // wordless span decodes no words, so it cannot cover speech. The
-        // speaker pass below uses ALL spans: attribution is about cue/speaker
-        // alignment, and an empty-text span still carries a speaker label.
-        let ins_on_confirmed_silence: usize = cue_ivs
-            .iter()
-            .filter(|&&(cs, ce)| cue_is_insertion_class(cs, ce, &reference.rows))
-            .count();
-        let del_in_speech_rows: usize = reference
+        // LOUD FAILURE (kept from the 2026-09-13 incident): a reference with
+        // unreviewed rows or zero tokens is never scoreable. Refusing is the
+        // correct behavior; this must not regress.
+        if reference.not_reviewed > 0 {
+            panic!(
+                "reference {clip_id} NOT fully reviewed: {} row(s) ??? or deleted (first: {:?}) — \
+                 every row must end in OK (empty text + OK = confirmed silence)",
+                reference.not_reviewed, reference.first_not_reviewed
+            );
+        }
+        if reference.uncovered_s > 1e-6 {
+            // Uncovered audio is unreviewed audio, reported exactly like a ???
+            // row. Content-free: interval bounds only, never text.
+            panic!(
+                "reference {clip_id} does not cover the DECLARED interval [0, {:.2}s]: \
+                 {:.2}s covered by no row (first gap: [{:.2}, {:.2})) — add a \
+                 row-{}+ spanning each gap (OK + empty text if it is silence)",
+                reference.dur_s,
+                reference.uncovered_s,
+                reference.first_uncovered.map(|g| g.0).unwrap_or(0.0),
+                reference.first_uncovered.map(|g| g.1).unwrap_or(0.0),
+                HUMAN_ROW_MIN
+            );
+        }
+        let ref_tokens = &reference.ref_tokens;
+        let ref_words = ref_tokens.len();
+        let ref_cues = reference
             .rows
             .iter()
             .filter(|r| matches!(r.status, RowStatus::Speech(_)))
-            .filter(|r| row_uncovered_is_deletion(r, &cue_ivs))
             .count();
+        assert!(
+            ref_words > 0,
+            "reference {clip_id} has 0 tokens — the filled file is empty or was not parsed; \
+             refusing to score"
+        );
 
-        // Segmentation quality, SEPARATE row: per speech row, |mapped hyp
-        // cues − 1| (a row's speech should be covered by exactly one cue),
-        // averaged over speech rows. 0 = perfect cue alignment.
-        let hyp_cues = art.b_spans.len();
-        let seg_boundary_error = {
-            let speech_rows = reference
+        // ── REVIEW COMPLETION — reported separately from SCORABLE COVERAGE ──
+        let reviewed_rows = reference.rows.len();
+        let unintel_rows = reference
+            .rows
+            .iter()
+            .filter(|r| matches!(r.status, RowStatus::Unintelligible))
+            .count();
+        let unintel_s: f64 = reference
+            .rows
+            .iter()
+            .filter(|r| matches!(r.status, RowStatus::Unintelligible))
+            .map(|r| r.end - r.start)
+            .sum();
+        let declared_s = reference.dur_s;
+        let scorable_s: f64 = reference
+            .rows
+            .iter()
+            .filter(|r| !matches!(r.status, RowStatus::Unintelligible))
+            .map(|r| r.end - r.start)
+            .sum();
+        println!(
+            "REVIEW {clip_id} COMPLETE rows={reviewed_rows} not_reviewed=0 uncovered_s={:.2} \
+             unintel_rows={unintel_rows} unintel_s={unintel_s:.2} scorable_s={scorable_s:.2} \
+             ({:.1}% of declared_s={declared_s:.2})",
+            reference.uncovered_s,
+            if declared_s > 0.0 {
+                100.0 * scorable_s / declared_s
+            } else {
+                f64::NAN
+            }
+        );
+
+        // EL transcript for the same clip (secondary disagreement).
+        let clip = clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .unwrap_or_else(|| panic!("clip {clip_id} not found in samples dir"));
+        let el_path = samples_dir.join(format!("Elevenlabs Transcript {}.txt", clip.stem));
+        let el_tokens: Vec<String> = std::fs::read_to_string(&el_path)
+            .map(|t| tokens(&t))
+            .unwrap_or_default();
+
+        for variant in Variant::all() {
+            let art: VariantArt = serde_json::from_str(
+                &std::fs::read_to_string(
+                    run_dir
+                        .join(&clip_id)
+                        .join(format!("{}.json", variant.id())),
+                )
+                .unwrap(),
+            )
+            .expect("variant artifacts");
+
+            // Stage-B text vs hand reference (S/I/D on normalized tokens).
+            let hyp_tokens: Vec<String> =
+                art.b_spans.iter().flat_map(|s| tokens(&s.text)).collect();
+            let (sub, ins, del) = sid(ref_tokens, &hyp_tokens);
+            let wer = if ref_words == 0 {
+                f64::NAN
+            } else {
+                (sub + ins + del) as f64 / ref_words as f64
+            };
+
+            let cue_ivs: Vec<(f64, f64)> = art
+                .b_spans
+                .iter()
+                .filter(|s| !s.text.trim().is_empty())
+                .map(|s| (s.start, s.end))
+                .collect();
+            let ins_on_confirmed_silence: usize = cue_ivs
+                .iter()
+                .filter(|&&(cs, ce)| cue_is_insertion_class(cs, ce, &reference.rows))
+                .count();
+            let del_in_speech_rows: usize = reference
                 .rows
                 .iter()
                 .filter(|r| matches!(r.status, RowStatus::Speech(_)))
-                .count() as f64;
-            if speech_rows == 0.0 {
-                0.0
-            } else {
-                let tot: f64 = reference
+                .filter(|r| row_uncovered_is_deletion(r, &cue_ivs))
+                .count();
+
+            let hyp_cues = art.b_spans.len();
+            let seg_boundary_error = {
+                let speech_rows = reference
                     .rows
                     .iter()
                     .filter(|r| matches!(r.status, RowStatus::Speech(_)))
-                    .map(|r| {
-                        let n = art
-                            .b_spans
-                            .iter()
-                            .filter(|s| {
-                                (s.end.min(r.end) - s.start.max(r.start)).max(0.0)
-                                    / (s.end - s.start)
-                                    > 0.5
-                            })
-                            .count();
-                        (n as f64 - 1.0).abs()
-                    })
-                    .sum();
-                tot / speech_rows
-            }
-        };
+                    .count() as f64;
+                if speech_rows == 0.0 {
+                    0.0
+                } else {
+                    let tot: f64 = reference
+                        .rows
+                        .iter()
+                        .filter(|r| matches!(r.status, RowStatus::Speech(_)))
+                        .map(|r| {
+                            let n = art
+                                .b_spans
+                                .iter()
+                                .filter(|s| {
+                                    (s.end.min(r.end) - s.start.max(r.start)).max(0.0)
+                                        / (s.end - s.start)
+                                        > 0.5
+                                })
+                                .count();
+                            (n as f64 - 1.0).abs()
+                        })
+                        .sum();
+                    tot / speech_rows
+                }
+            };
 
-        // Speaker errors: same plurality cue→row assignment as the
-        // insertion/deletion classes; cues landing on silence (insertion
-        // class) or UNINTEL rows are excluded from both numerator and
-        // denominator. Compare speaker labels under BOTH attribution rules.
-        let (speaker_matches, speaker_errors) = count_speaker_errors(
-            &art.b_spans,
-            &art.speakers_segment_rule,
-            &art.speakers_wordwin_rule,
-            &reference.rows,
-        );
+            // Permutation-invariant speaker errors, reported separately for
+            // segment-level vs word-window attribution rules.
+            let spk_errs = count_speaker_errors(
+                &art.b_spans,
+                &art.speakers_segment_rule,
+                &art.speakers_wordwin_rule,
+                &reference.rows,
+            );
 
-        // EL secondary disagreement (whole clip, stage-B text vs EL text).
-        let (el_sub, el_ins, el_del) = sid(&el_tokens, &hyp_tokens);
-        let el_dis = if el_tokens.is_empty() {
-            f64::NAN
-        } else {
-            (el_sub + el_ins + el_del) as f64 / el_tokens.len().max(hyp_tokens.len()) as f64
-        };
+            // EL secondary disagreement (whole clip, stage-B text vs EL text).
+            let (el_sub, el_ins, el_del) = sid(&el_tokens, &hyp_tokens);
+            let el_dis = if el_tokens.is_empty() {
+                f64::NAN
+            } else {
+                (el_sub + el_ins + el_del) as f64 / el_tokens.len().max(hyp_tokens.len()) as f64
+            };
 
-        let rule_flips = art
-            .speakers_segment_rule
-            .iter()
-            .zip(art.speakers_wordwin_rule.iter())
-            .filter(|(a, b)| a != b)
-            .count();
+            let rule_flips = art
+                .speakers_segment_rule
+                .iter()
+                .zip(art.speakers_wordwin_rule.iter())
+                .filter(|(a, b)| a != b)
+                .count();
 
-        let line = ScoreLine {
-            clip: clip_id.clone(),
-            variant: variant.id().to_string(),
-            sub,
-            ins,
-            del,
-            ref_words,
-            hyp_words: hyp_tokens.len(),
-            wer,
-            ins_on_confirmed_silence,
-            del_in_speech_rows,
-            ref_scorable_words: ref_words,
-            unintel_excluded_s: unintel_s,
-            reviewed_rows,
-            unintel_rows,
-            unintel_s,
-            scorable_s,
-            seg_boundary_error,
-            hyp_cues,
-            ref_cues,
-            speaker_errors_matched: speaker_errors,
-            speaker_matches,
-            crossseg_runs_dropped: art.b_crossseg_runs_dropped,
-            el_disagreement_secondary: el_dis,
-            attribution_rule_flips: rule_flips,
-        };
-        let mut json = serde_json::to_string(&line).unwrap();
-        json.push('\n');
-        out.write_all(json.as_bytes()).unwrap();
+            let line = ScoreLine {
+                clip: clip_id.clone(),
+                variant: variant.id().to_string(),
+                sub,
+                ins,
+                del,
+                ref_words,
+                hyp_words: hyp_tokens.len(),
+                wer,
+                ins_on_confirmed_silence,
+                del_in_speech_rows,
+                ref_scorable_words: ref_words,
+                unintel_excluded_s: unintel_s,
+                reviewed_rows,
+                unintel_rows,
+                unintel_s,
+                scorable_s,
+                seg_boundary_error,
+                hyp_cues,
+                ref_cues,
+                speaker_errors_seg: spk_errs.seg_errors,
+                speaker_errors_wordwin: spk_errs.wordwin_errors,
+                speaker_matches: spk_errs.matches,
+                crossseg_runs_dropped: art.b_crossseg_runs_dropped,
+                el_disagreement_secondary: el_dis,
+                attribution_rule_flips: rule_flips,
+            };
+            let mut json = serde_json::to_string(&line).unwrap();
+            json.push('\n');
+            out.write_all(json.as_bytes()).unwrap();
 
-        println!(
-            "SCORE {} {} sub={} ins={} del={} wer={:.3} ref_scorable_w={} unintel_excl_s={:.2} ins_sil={} del_rows={} seg_err={:.3} cues={}/{} spk_err={}/{} (x2 rules) el_disagree_sec={:.3} rule_flips={}",
-            line.clip,
-            line.variant,
-            line.sub,
-            line.ins,
-            line.del,
-            line.wer,
-            line.ref_scorable_words,
-            line.unintel_excluded_s,
-            line.ins_on_confirmed_silence,
-            line.del_in_speech_rows,
-            line.seg_boundary_error,
-            line.hyp_cues,
-            line.ref_cues,
-            line.speaker_errors_matched,
-            line.speaker_matches,
-            line.el_disagreement_secondary,
-            line.attribution_rule_flips
-        );
+            println!(
+                "SCORE {} {} sub={} ins={} del={} wer={:.3} ref_scorable_w={} unintel_excl_s={:.2} ins_sil={} del_rows={} seg_err={:.3} cues={}/{} spk_err_seg={}/{} spk_err_ww={}/{} el_disagree_sec={:.3} rule_flips={}",
+                line.clip,
+                line.variant,
+                line.sub,
+                line.ins,
+                line.del,
+                line.wer,
+                line.ref_scorable_words,
+                line.unintel_excluded_s,
+                line.ins_on_confirmed_silence,
+                line.del_in_speech_rows,
+                line.seg_boundary_error,
+                line.hyp_cues,
+                line.ref_cues,
+                line.speaker_errors_seg,
+                line.speaker_matches,
+                line.speaker_errors_wordwin,
+                line.speaker_matches,
+                line.el_disagreement_secondary,
+                line.attribution_rule_flips
+            );
+        }
     }
-    println!("SCORE complete; content-free lines above; scores.jsonl written");
+    println!(
+        "SCORE complete ({} clip(s)); content-free lines above; scores.jsonl written",
+        filled.len()
+    );
 }
 
 // ───────────────────────── report ─────────────────────────
@@ -1948,10 +2047,11 @@ fn report(artifacts: &Path) {
         for line in raw.lines().filter(|l| !l.trim().is_empty()) {
             let m: serde_json::Value = serde_json::from_str(line).expect("metrics line");
             println!(
-                "{:<8} {:<11} rt={:>5}ms a_seg={:>3} a_w={:>5} b_dw={:>4} b_ds={:>3} col={:>2} runs={:>2} unattr_s={:>3} unattr_w={:>3} flips={:>3}",
+                "{:<8} {:<11} rt={:>5}ms diar={:>5}ms a_seg={:>3} a_w={:>5} b_dw={:>4} b_ds={:>3} col={:>2} runs={:>2} unattr_s={:>3} unattr_w={:>3} flips={:>3}",
                 m["clip"].as_str().unwrap_or("?"),
                 m["variant"].as_str().unwrap_or("?"),
                 m["decode_ms"].as_u64().unwrap_or(0),
+                m["diar_ms"].as_u64().unwrap_or(0),
                 m["a_segments"].as_u64().unwrap_or(0),
                 m["a_words"].as_u64().unwrap_or(0),
                 m["b_dropped_words"].as_u64().unwrap_or(0),
@@ -1966,30 +2066,25 @@ fn report(artifacts: &Path) {
     } else {
         println!("(no metrics.jsonl — run FS_EVAL_MODE=run)");
     }
-    println!("\n== scores (hand-reference clip only; EL is SECONDARY DISAGREEMENT) ==");
+    println!("\n== scores (hand-reference clips; EL is SECONDARY DISAGREEMENT) ==");
     if let Ok(raw) = std::fs::read_to_string(run_dir.join("scores.jsonl")) {
-        // `break` after the first parsed line (one REVIEW row per
-        // reference, not per variant) trips clippy::never_loop (deny by
-        // default) — write the take-first as a take-first.
-        if let Some(line) = raw.lines().find(|l| !l.trim().is_empty()) {
-            let s: serde_json::Value = serde_json::from_str(line).expect("score line");
-            // REVIEW COMPLETION vs SCORABLE COVERAGE, visible here too: the
-            // UNINTEL exclusion is fixed by the review and identical for
-            // every variant — it can never be a per-variant scoring choice.
-            println!(
-                "REVIEW {} COMPLETE rows={} unintel_rows={} unintel_s={:.2} scorable_s={:.2}",
-                s["clip"].as_str().unwrap_or("?"),
-                s["reviewed_rows"].as_u64().unwrap_or(0),
-                s["unintel_rows"].as_u64().unwrap_or(0),
-                s["unintel_s"].as_f64().unwrap_or(f64::NAN),
-                s["scorable_s"].as_f64().unwrap_or(f64::NAN),
-            );
-        }
+        let mut seen_review_clips: BTreeSet<String> = BTreeSet::new();
         for line in raw.lines().filter(|l| !l.trim().is_empty()) {
             let s: serde_json::Value = serde_json::from_str(line).expect("score line");
+            let clip_name = s["clip"].as_str().unwrap_or("?").to_string();
+            if seen_review_clips.insert(clip_name.clone()) {
+                println!(
+                    "REVIEW {} COMPLETE rows={} unintel_rows={} unintel_s={:.2} scorable_s={:.2}",
+                    clip_name,
+                    s["reviewed_rows"].as_u64().unwrap_or(0),
+                    s["unintel_rows"].as_u64().unwrap_or(0),
+                    s["unintel_s"].as_f64().unwrap_or(f64::NAN),
+                    s["scorable_s"].as_f64().unwrap_or(f64::NAN),
+                );
+            }
             println!(
-                "{:<8} {:<11} sub={:>3} ins={:>3} del={:>3} wer={:.3} unintel_excl_s={:.2} ins_sil={:>2} del_rows={:>2} seg_err={:.3} cues={:>3}/{} spk_err={:>3} (of {} matches) runs={:>2} EL-disagree={:.3} flips={:>3}",
-                s["clip"].as_str().unwrap_or("?"),
+                "{:<8} {:<11} sub={:>3} ins={:>3} del={:>3} wer={:.3} unintel_excl_s={:.2} ins_sil={:>2} del_rows={:>2} seg_err={:.3} cues={:>3}/{} spk_err_seg={:>3}/{} spk_err_ww={:>3}/{} runs={:>2} EL-disagree={:.3} flips={:>3}",
+                clip_name,
                 s["variant"].as_str().unwrap_or("?"),
                 s["sub"].as_u64().unwrap_or(0),
                 s["ins"].as_u64().unwrap_or(0),
@@ -2001,7 +2096,9 @@ fn report(artifacts: &Path) {
                 s["seg_boundary_error"].as_f64().unwrap_or(f64::NAN),
                 s["hyp_cues"].as_u64().unwrap_or(0),
                 s["ref_cues"].as_u64().unwrap_or(0),
-                s["speaker_errors_matched"].as_u64().unwrap_or(0),
+                s["speaker_errors_seg"].as_u64().unwrap_or(0),
+                s["speaker_matches"].as_u64().unwrap_or(0),
+                s["speaker_errors_wordwin"].as_u64().unwrap_or(0),
                 s["speaker_matches"].as_u64().unwrap_or(0),
                 s["crossseg_runs_dropped"].as_u64().unwrap_or(0),
                 s["el_disagreement_secondary"].as_f64().unwrap_or(f64::NAN),
@@ -2372,9 +2469,134 @@ mod tests {
             },
         ];
         let rule = vec![Some("Speaker 1".into()), Some("Speaker 1".into())];
-        let (matches, errors) = count_speaker_errors(&spans, &rule, &rule, &rows);
-        assert_eq!(matches, 1, "only the speech-row cue is in the denominator");
-        assert_eq!(errors, 0, "cue over silence must not be a speaker error");
+        let errs = count_speaker_errors(&spans, &rule, &rule, &rows);
+        assert_eq!(
+            errs.matches, 1,
+            "only the speech-row cue is in the denominator"
+        );
+        assert_eq!(
+            errs.seg_errors, 0,
+            "cue over silence must not be a segment speaker error"
+        );
+        assert_eq!(
+            errs.wordwin_errors, 0,
+            "cue over silence must not be a wordwin speaker error"
+        );
+    }
+
+    #[test]
+    fn speaker_errors_are_permutation_invariant_and_separate_per_rule() {
+        let rows = vec![
+            RefRow {
+                id: "row-01".into(),
+                start: 0.0,
+                end: 4.0,
+                speaker: Some(0), // S1
+                status: RowStatus::Speech("alpha".into()),
+            },
+            RefRow {
+                id: "row-02".into(),
+                start: 4.0,
+                end: 8.0,
+                speaker: Some(1), // S2
+                status: RowStatus::Speech("beta".into()),
+            },
+            RefRow {
+                id: "row-03".into(),
+                start: 8.0,
+                end: 12.0,
+                speaker: Some(0), // S1
+                status: RowStatus::Speech("gamma".into()),
+            },
+        ];
+        let spans = vec![
+            Span {
+                id: "span-A".into(),
+                start: 0.0,
+                end: 4.0,
+                text: "alpha".into(),
+                words: vec![],
+            },
+            Span {
+                id: "span-B".into(),
+                start: 4.0,
+                end: 8.0,
+                text: "beta".into(),
+                words: vec![],
+            },
+            Span {
+                id: "span-C".into(),
+                start: 8.0,
+                end: 12.0,
+                text: "gamma".into(),
+                words: vec![],
+            },
+        ];
+        // Segment rule has swapped labels (Speaker 2 <-> Speaker 1): 0 errors under optimal 1-to-1!
+        let seg_rule = vec![
+            Some("Speaker 2".into()),
+            Some("Speaker 1".into()),
+            Some("Speaker 2".into()),
+        ];
+        // Word-window rule gets span-B wrong and leaves span-C None: 2 errors!
+        let ww_rule = vec![Some("Speaker 1".into()), Some("Speaker 1".into()), None];
+
+        let errs = count_speaker_errors(&spans, &seg_rule, &ww_rule, &rows);
+        assert_eq!(errs.matches, 3);
+        assert_eq!(
+            errs.seg_errors, 0,
+            "swapped speaker IDs must score 0 errors"
+        );
+        assert_eq!(
+            errs.wordwin_errors, 2,
+            "wordwin errors reported separately from seg errors"
+        );
+    }
+
+    #[test]
+    fn speaker_errors_penalize_oversplitting_with_one_to_one_bijection() {
+        let rows = vec![
+            RefRow {
+                id: "row-01".into(),
+                start: 0.0,
+                end: 4.0,
+                speaker: Some(0),
+                status: RowStatus::Speech("one".into()),
+            },
+            RefRow {
+                id: "row-02".into(),
+                start: 4.0,
+                end: 8.0,
+                speaker: Some(0),
+                status: RowStatus::Speech("two".into()),
+            },
+            RefRow {
+                id: "row-03".into(),
+                start: 8.0,
+                end: 12.0,
+                speaker: Some(0),
+                status: RowStatus::Speech("three".into()),
+            },
+        ];
+        let spans: Vec<Span> = (0..3)
+            .map(|i| Span {
+                id: span_id(i),
+                start: i as f64 * 4.0,
+                end: (i + 1) as f64 * 4.0,
+                text: "w".into(),
+                words: vec![],
+            })
+            .collect();
+        // Splits 1 ref speaker into 3 distinct hypothesis clusters: only 1 can map to S1 -> 2 errors.
+        let split_rule = vec![
+            Some("Speaker 1".into()),
+            Some("Speaker 2".into()),
+            Some("Speaker 3".into()),
+        ];
+        let errs = count_speaker_errors(&spans, &split_rule, &split_rule, &rows);
+        assert_eq!(errs.matches, 3);
+        assert_eq!(errs.seg_errors, 2);
+        assert_eq!(errs.wordwin_errors, 2);
     }
 
     // ── duplicate row IDs and status-token junk (Codie probes 2+3) ──
