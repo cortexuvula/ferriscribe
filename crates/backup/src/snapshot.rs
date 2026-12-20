@@ -2735,28 +2735,8 @@ pub fn restore_snapshot(
         };
         let canonical_dest =
             fs::canonicalize(dest_data_dir).unwrap_or_else(|_| dest_data_dir.to_path_buf());
-        let restored_db = dest_data_dir.join("medical.db");
-        let conn = rusqlite::Connection::open(&restored_db)?;
-        medical_db::encryption::apply_pragma_key(&conn, key)?;
-        for entry in &coverage.entries {
-            if entry.disposition != RowDisposition::Captured.as_wire() {
-                continue;
-            }
-            let Some(restored_rel) = entry.restored_path.as_deref() else {
-                return Err(BackupError::Verification(
-                    "captured coverage entry lacks restored path during remap".into(),
-                ));
-            };
-            let new_path = safe_join(&canonical_dest, restored_rel)?;
-            let updated = conn.execute(
-                "UPDATE recordings SET audio_path = ?1 WHERE id = ?2",
-                rusqlite::params![new_path.to_string_lossy().to_string(), entry.recording_uuid],
-            )?;
-            remapped_bindings += updated as u64;
-        }
-        // Deliberate fsync-free commit: the restored tree is material the
-        // caller (restore/drill) verifies immediately after.
-        drop(conn);
+        remapped_bindings =
+            remap_audio_bindings_in_db(dest_data_dir, &canonical_dest, key, &manifest)?;
     }
 
     // D3/D6: verify the restored tree BEFORE any keychain effect, and
@@ -2948,37 +2928,82 @@ pub(crate) fn remap_audio_bindings_in_db(
     db_key: &[u8; 32],
     manifest: &SnapshotManifest,
 ) -> BackupResult<u64> {
-    let mut remapped_bindings: u64 = 0;
-    if let Some(coverage) = manifest.coverage.as_ref() {
-        let has_captured = coverage
-            .entries
-            .iter()
-            .any(|e| e.disposition == RowDisposition::Captured.as_wire());
-        if !has_captured {
-            return Ok(0);
+    let Some(coverage) = manifest.coverage.as_ref() else {
+        return Ok(0);
+    };
+
+    let mut bindings: Vec<(String, &str)> = Vec::new();
+    for entry in &coverage.entries {
+        if entry.disposition != RowDisposition::Captured.as_wire() {
+            continue;
         }
-        let restored_db = db_dir.join("medical.db");
-        let conn = rusqlite::Connection::open(&restored_db)?;
-        medical_db::encryption::apply_pragma_key(&conn, db_key)?;
-        for entry in &coverage.entries {
-            if entry.disposition != RowDisposition::Captured.as_wire() {
-                continue;
-            }
-            let Some(restored_rel) = entry.restored_path.as_deref() else {
-                return Err(BackupError::Verification(
-                    "captured coverage entry lacks restored path during remap".into(),
-                ));
-            };
-            let new_path = safe_join(target_data_dir, restored_rel)?;
-            let updated = conn.execute(
-                "UPDATE recordings SET audio_path = ?1 WHERE id = ?2",
-                rusqlite::params![new_path.to_string_lossy().to_string(), entry.recording_uuid],
-            )?;
+        let Some(restored_rel) = entry.restored_path.as_deref() else {
+            return Err(BackupError::Verification(
+                "captured coverage entry lacks restored path during remap".into(),
+            ));
+        };
+        let new_path = safe_join(target_data_dir, restored_rel)?;
+        bindings.push((
+            new_path.to_string_lossy().to_string(),
+            entry.recording_uuid.as_str(),
+        ));
+    }
+    if bindings.is_empty() {
+        return Ok(0);
+    }
+
+    let restored_db = db_dir.join("medical.db");
+    let mut conn = rusqlite::Connection::open(&restored_db)?;
+    medical_db::encryption::apply_pragma_key(&conn, db_key)?;
+
+    // `recordings_fts` is an external-content FTS5 table whose legacy
+    // `m001_initial` trigger `recordings_fts_update` is unscoped
+    // (`AFTER UPDATE ON recordings`) and fires on every UPDATE — including
+    // non-FTS columns like `audio_path`. Soft-deleted (Trash) rows and any
+    // rows with FTS index drift are absent from `recordings_fts`, so letting
+    // the trigger emit `'delete'` against absent index state either aborts
+    // with `SQLITE_CORRUPT` ("database disk image is malformed") or silently
+    // re-indexes trashed PHI into `recordings_fts` and corrupts FTS5 state.
+    //
+    // Because `audio_path` is not indexed in `recordings_fts`, temporarily
+    // dropping and recreating the snapshot's exact `recordings_fts_update`
+    // trigger inside ONE atomic `IMMEDIATE` transaction:
+    // - works on existing snapshots without requiring a DB migration;
+    // - leaves `recordings_fts` and its shadow tables completely untouched;
+    // - preserves the snapshot's exact original trigger DDL; and
+    // - rolls back DDL and row updates atomically on any failure.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let fts_update_trigger_sql: Option<String> = {
+        use rusqlite::OptionalExtension;
+        tx.query_row(
+            "SELECT sql FROM sqlite_master \
+             WHERE type = 'trigger' AND tbl_name = 'recordings' AND name = 'recordings_fts_update'",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+    };
+    if fts_update_trigger_sql.is_some() {
+        tx.execute("DROP TRIGGER recordings_fts_update", [])?;
+    }
+
+    let mut remapped_bindings: u64 = 0;
+    {
+        let mut stmt = tx.prepare("UPDATE recordings SET audio_path = ?1 WHERE id = ?2")?;
+        for (new_path, recording_uuid) in &bindings {
+            let updated = stmt.execute(rusqlite::params![new_path, recording_uuid])?;
             remapped_bindings += updated as u64;
         }
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-        drop(conn);
     }
+
+    if let Some(ref trigger_sql) = fts_update_trigger_sql {
+        tx.execute(trigger_sql, [])?;
+    }
+    tx.commit()?;
+
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    drop(conn);
     Ok(remapped_bindings)
 }
 
@@ -4666,7 +4691,7 @@ mod stage03_tests {
             write_audio("legacy.enc", "RIFF legacy audio TWO");
 
             // trashed but finalized (retained Trash must be captured)
-            let rec = Recording::new("{}".to_string(), recordings.join("trash.enc"));
+            let rec = Recording::new("trash.enc".to_string(), recordings.join("trash.enc"));
             RecordingsRepo::insert(&conn, &rec).unwrap();
             let blob = write_audio("trash.enc", "RIFF trashed audio");
             let res = AudioArtifactsRepo::reserve(
@@ -4696,11 +4721,9 @@ mod stage03_tests {
                 Ev::LocalCapture,
             )
             .unwrap();
-            conn.execute(
-                "UPDATE recordings SET deleted_at = datetime('now') WHERE id = ?1",
-                rusqlite::params![rec.id.to_string()],
-            )
-            .unwrap();
+            // Use real soft_delete so the trashed row is genuinely de-indexed
+            // from `recordings_fts` (mirrors production Trash state).
+            RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
 
             // legacy miss (no state, no file) → UNKNOWN
             if with_unknown {
@@ -5974,9 +5997,11 @@ mod stage03_tests {
             let db_path = stg.join("medical.db");
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             medical_db::encryption::apply_pragma_key(&conn, key).unwrap();
-            // Delete a recording row — FK will fail.
+            // Delete an active recording row — FK will fail (filter to
+            // `deleted_at IS NULL` so `recordings_fts_delete` doesn't fire
+            // against a soft-deleted row already de-indexed from FTS5).
             conn.execute(
-                "DELETE FROM recordings WHERE id IN (SELECT id FROM recordings LIMIT 1)",
+                "DELETE FROM recordings WHERE id IN (SELECT id FROM recordings WHERE deleted_at IS NULL LIMIT 1)",
                 [],
             )
             .unwrap();
@@ -6041,7 +6066,7 @@ mod stage03_tests {
                     // removed payload). The verifier's coverage row-count
                     // boundary must refuse this BEFORE placement.
                     conn.execute(
-                        "DELETE FROM recordings WHERE id IN (SELECT id FROM recordings LIMIT 1)",
+                        "DELETE FROM recordings WHERE id IN (SELECT id FROM recordings WHERE deleted_at IS NULL LIMIT 1)",
                         [],
                     )
                     .unwrap();
@@ -6939,5 +6964,452 @@ mod stage03_tests {
         );
         let valid = uuid::Uuid::new_v4().to_string();
         assert_eq!(safe_recording_id_prefix(&valid), &valid[..8]);
+    }
+
+    #[test]
+    fn restore_drill_and_staged_remap_succeed_with_soft_deleted_trash_and_fts_deindexed_rows() {
+        let src = tempfile::tempdir().unwrap();
+        let db_path = src.path().join("medical.db");
+        let recordings = src.path().join("recordings");
+        fs::create_dir_all(&recordings).unwrap();
+        let db_key = [0x9Au8; 32];
+        let wrapping_key = [0x9Bu8; 32];
+        let wav_key = file_crypto::derive_file_key(&db_key);
+
+        let write_finalized =
+            |conn: &rusqlite::Connection, rec: &Recording, audio_name: &str, audio_body: &str| {
+                RecordingsRepo::insert(conn, rec).unwrap();
+                let blob =
+                    file_crypto::encrypt_bytes_with_key(&wav_key, audio_body.as_bytes()).unwrap();
+                let path = recordings.join(audio_name);
+                fs::write(&path, &blob).unwrap();
+                let res = AudioArtifactsRepo::reserve(
+                    conn,
+                    &rec.id,
+                    Obl::Required,
+                    Pl::RequiredHere,
+                    Ev::LocalCapture,
+                    None,
+                )
+                .unwrap();
+                let binding_gen = AudioArtifactsRepo::publish_binding(
+                    conn,
+                    &rec.id,
+                    &path,
+                    Some(blob.len() as u64),
+                    &res.generation,
+                    Ev::LocalCapture,
+                    None,
+                )
+                .unwrap();
+                AudioArtifactsRepo::finalize(
+                    conn,
+                    &rec.id,
+                    &binding_gen,
+                    &VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&blob),
+                    Ev::LocalCapture,
+                )
+                .unwrap();
+            };
+
+        let mut active_rec = Recording::new(
+            "active-visit-alpha.enc".to_string(),
+            recordings.join("active-visit-alpha.enc"),
+        );
+        active_rec.transcript = Some("active patient alpha cardiology followup".to_string());
+        active_rec.soap_note = Some("S: chest pain resolved A: stable angina".to_string());
+
+        let mut trashed_rec = Recording::new(
+            "trashed-visit-beta.enc".to_string(),
+            recordings.join("trashed-visit-beta.enc"),
+        );
+        trashed_rec.transcript = Some("trashed patient beta dermatology note".to_string());
+        trashed_rec.soap_note = Some("S: eczema flare P: topical hydrocortisone".to_string());
+
+        let mut drifted_rec = Recording::new(
+            "drifted-visit-gamma.enc".to_string(),
+            recordings.join("drifted-visit-gamma.enc"),
+        );
+        drifted_rec.transcript = Some("drifted patient gamma neurology consult".to_string());
+
+        let expected_trigger_sql: String;
+        {
+            let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = database.conn().unwrap();
+            write_finalized(&conn, &active_rec, "active-visit-alpha.enc", "RIFF active");
+            write_finalized(
+                &conn,
+                &trashed_rec,
+                "trashed-visit-beta.enc",
+                "RIFF trashed",
+            );
+            write_finalized(
+                &conn,
+                &drifted_rec,
+                "drifted-visit-gamma.enc",
+                "RIFF drifted",
+            );
+
+            // Real soft_delete: genuinely removes the trashed row from `recordings_fts`.
+            RecordingsRepo::soft_delete(&conn, &trashed_rec.id).unwrap();
+
+            // Seed enough additional active recordings so an unguarded autocommit
+            // UPDATE loop triggers FTS5 automerge and immediately hits SQLITE_CORRUPT.
+            for i in 0..8 {
+                let name = format!("extra-active-{i}.enc");
+                let mut extra = Recording::new(name.clone(), recordings.join(&name));
+                extra.transcript = Some(format!("extra active encounter {i} orthopedics visit"));
+                write_finalized(&conn, &extra, &name, &format!("RIFF extra {i}"));
+            }
+
+            // Simulate pre-existing FTS index drift on an active row (de-indexed
+            // even though `deleted_at IS NULL`).
+            conn.execute(
+                "INSERT INTO recordings_fts(recordings_fts, rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
+                 SELECT 'delete', rowid, id, filename, transcript, soap_note, referral, letter, patient_name
+                 FROM recordings WHERE id = ?1",
+                [drifted_rec.id.to_string()],
+            )
+            .unwrap();
+
+            // Confirm pre-snapshot FTS state: active indexed, trashed & drifted absent.
+            let trashed_in_fts: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM recordings_fts_docsize WHERE id = (SELECT rowid FROM recordings WHERE id = ?1))",
+                    [trashed_rec.id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!trashed_in_fts, "soft_delete must de-index trashed row");
+
+            expected_trigger_sql = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'recordings_fts_update'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        }
+
+        let snap_parent = tempfile::tempdir().unwrap();
+        let lease = source_lease(src.path());
+        let receipt = build_snapshot(
+            &BuildOptions {
+                db_path: db_path.clone(),
+                recordings_dir: recordings.clone(),
+                keystore_path: None,
+                dest_dir: snap_parent.path().to_path_buf(),
+                db_key,
+                wrapping_key,
+                staging: StagingMode::PrivateCopy,
+                scope: BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .expect("build v4 snapshot with trashed + drifted rows");
+        drop(lease);
+        let snap_dir = snap_parent.path().join(&receipt.snapshot_id);
+
+        let assert_restored_db_invariants =
+            |db_file: &Path, expected_prefix: &Path, expect_files_exist: bool| {
+                let conn = rusqlite::Connection::open(db_file).unwrap();
+                medical_db::encryption::apply_pragma_key(&conn, &db_key).unwrap();
+
+                // (a) Trashed, active, and drifted recordings all have remapped audio_path.
+                for (label, id) in [
+                    ("active", &active_rec.id),
+                    ("trashed", &trashed_rec.id),
+                    ("drifted", &drifted_rec.id),
+                ] {
+                    let remapped: String = conn
+                        .query_row(
+                            "SELECT audio_path FROM recordings WHERE id = ?1",
+                            [id.to_string()],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let p = PathBuf::from(&remapped);
+                    assert!(
+                        p.starts_with(expected_prefix),
+                        "{label} audio_path must be remapped under destination"
+                    );
+                    if expect_files_exist {
+                        assert!(p.is_file(), "{label} remapped audio file must exist");
+                    }
+                }
+
+                // (b) Active recording remains searchable in recordings_fts.
+                let active_hits: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM recordings_fts WHERE recordings_fts MATCH 'cardiology'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    active_hits, 1,
+                    "active recording must remain searchable in recordings_fts"
+                );
+
+                // (c) Trashed recording is NOT in recordings_fts.
+                let trashed_hits: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM recordings_fts WHERE recordings_fts MATCH 'dermatology'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    trashed_hits, 0,
+                    "trashed recording must NOT appear in recordings_fts MATCH"
+                );
+                let trashed_docsize: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM recordings_fts_docsize WHERE id = (SELECT rowid FROM recordings WHERE id = ?1))",
+                        [trashed_rec.id.to_string()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    !trashed_docsize,
+                    "trashed recording must NOT exist in recordings_fts_docsize"
+                );
+
+                // (d) `recordings_fts_update` trigger is still intact with the exact DDL,
+                // PRAGMA integrity_check passes, and FTS5 integrity-check passes.
+                let actual_trigger_sql: String = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'recordings_fts_update'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("recordings_fts_update trigger must exist after remap");
+                assert_eq!(
+                    actual_trigger_sql, expected_trigger_sql,
+                    "recordings_fts_update trigger DDL must be preserved intact"
+                );
+                let integrity: String = conn
+                    .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(integrity, "ok", "PRAGMA integrity_check must pass");
+                conn.execute(
+                    "INSERT INTO recordings_fts(recordings_fts) VALUES('integrity-check')",
+                    [],
+                )
+                .expect("FTS5 integrity-check must pass");
+
+                // Prove the recreated trigger is live: updating the active row updates FTS.
+                conn.execute(
+                    "UPDATE recordings SET transcript = 'active patient alpha pulmonology updated' WHERE id = ?1",
+                    [active_rec.id.to_string()],
+                )
+                .expect("updating active row with recreated trigger must succeed");
+                let updated_hits: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM recordings_fts WHERE recordings_fts MATCH 'pulmonology'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    updated_hits, 1,
+                    "recreated recordings_fts_update trigger must index subsequent edits"
+                );
+                conn.execute(
+                    "INSERT INTO recordings_fts(recordings_fts) VALUES('integrity-check')",
+                    [],
+                )
+                .expect("FTS5 integrity-check must still pass after post-restore edit");
+            };
+
+        // 1. Source drill (`drill::run_drill` -> `restore_snapshot`).
+        let drill_outcome = crate::drill::run_drill(&snap_dir, &wrapping_key);
+        assert!(
+            drill_outcome.passed,
+            "drill must pass with soft-deleted & FTS-deindexed rows; failures={:?}",
+            drill_outcome.failures
+        );
+        assert_eq!(drill_outcome.qualification, "DEVICE");
+
+        // 2. Direct `restore_snapshot` path.
+        let restore_dest = tempfile::tempdir().unwrap();
+        let restore_lease =
+            try_acquire_exclusive(restore_dest.path(), LeaseMode::ExclusiveMaintenance)
+                .expect("restore dest lease");
+        let report = restore_snapshot(
+            &snap_dir,
+            &wrapping_key,
+            restore_dest.path(),
+            KeyInstall::Skip,
+            false,
+            &restore_lease,
+        )
+        .expect("restore_snapshot must succeed with soft-deleted & FTS-deindexed rows");
+        assert!(report.tree_verification.passed);
+        assert_eq!(report.remapped_bindings, 11);
+        let canonical_restore_dest = fs::canonicalize(restore_dest.path()).unwrap();
+        assert_restored_db_invariants(
+            &restore_dest.path().join("medical.db"),
+            &canonical_restore_dest,
+            true,
+        );
+
+        // 3. Staged real-restore path (`extract_payloads` + `remap_audio_bindings_in_db`).
+        let staging_dir = tempfile::tempdir().unwrap();
+        let final_dest = tempfile::tempdir().unwrap();
+        let canonical_final_dest = fs::canonicalize(final_dest.path()).unwrap();
+        let extracted = extract_payloads(&snap_dir, &wrapping_key, staging_dir.path())
+            .expect("extract_payloads");
+        let recovered_key = extracted.db_key.expect("recovered db key");
+        let remapped = remap_audio_bindings_in_db(
+            staging_dir.path(),
+            &canonical_final_dest,
+            &recovered_key,
+            &extracted.manifest,
+        )
+        .expect("remap_audio_bindings_in_db must succeed with soft-deleted & FTS-deindexed rows");
+        assert_eq!(remapped, 11);
+        assert_restored_db_invariants(
+            &staging_dir.path().join("medical.db"),
+            &canonical_final_dest,
+            false,
+        );
+    }
+
+    #[test]
+    fn restore_and_drill_succeed_with_trash_only_snapshot_and_empty_fts() {
+        let src = tempfile::tempdir().unwrap();
+        let db_path = src.path().join("medical.db");
+        let recordings = src.path().join("recordings");
+        fs::create_dir_all(&recordings).unwrap();
+        let db_key = [0xAAu8; 32];
+        let wrapping_key = [0xABu8; 32];
+        let wav_key = file_crypto::derive_file_key(&db_key);
+
+        let mut trashed_rec = Recording::new(
+            "only-trashed-visit.enc".to_string(),
+            recordings.join("only-trashed-visit.enc"),
+        );
+        trashed_rec.transcript = Some("sole trashed patient oncology transcript".to_string());
+
+        {
+            let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = database.conn().unwrap();
+            RecordingsRepo::insert(&conn, &trashed_rec).unwrap();
+            let blob =
+                file_crypto::encrypt_bytes_with_key(&wav_key, b"RIFF sole trashed audio").unwrap();
+            let path = recordings.join("only-trashed-visit.enc");
+            fs::write(&path, &blob).unwrap();
+            let res = AudioArtifactsRepo::reserve(
+                &conn,
+                &trashed_rec.id,
+                Obl::Required,
+                Pl::RequiredHere,
+                Ev::LocalCapture,
+                None,
+            )
+            .unwrap();
+            let binding_gen = AudioArtifactsRepo::publish_binding(
+                &conn,
+                &trashed_rec.id,
+                &path,
+                Some(blob.len() as u64),
+                &res.generation,
+                Ev::LocalCapture,
+                None,
+            )
+            .unwrap();
+            AudioArtifactsRepo::finalize(
+                &conn,
+                &trashed_rec.id,
+                &binding_gen,
+                &VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&blob),
+                Ev::LocalCapture,
+            )
+            .unwrap();
+            RecordingsRepo::soft_delete(&conn, &trashed_rec.id).unwrap();
+            // Optimize FTS5 after de-indexing so the index has 0 live documents
+            // and merged segments (sharpest SQLITE_CORRUPT trigger condition).
+            conn.execute(
+                "INSERT INTO recordings_fts(recordings_fts) VALUES('optimize')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let snap_parent = tempfile::tempdir().unwrap();
+        let lease = source_lease(src.path());
+        let receipt = build_snapshot(
+            &BuildOptions {
+                db_path,
+                recordings_dir: recordings,
+                keystore_path: None,
+                dest_dir: snap_parent.path().to_path_buf(),
+                db_key,
+                wrapping_key,
+                staging: StagingMode::PrivateCopy,
+                scope: BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .expect("build trash-only snapshot");
+        drop(lease);
+        let snap_dir = snap_parent.path().join(&receipt.snapshot_id);
+
+        // Drill succeeds cleanly (no SQLITE_CORRUPT).
+        let drill = crate::drill::run_drill(&snap_dir, &wrapping_key);
+        assert!(
+            drill.passed,
+            "trash-only drill failed: {:?}",
+            drill.failures
+        );
+
+        // Restore succeeds cleanly and leaves FTS empty + healthy + trigger intact.
+        let restore_dest = tempfile::tempdir().unwrap();
+        let restore_lease =
+            try_acquire_exclusive(restore_dest.path(), LeaseMode::ExclusiveMaintenance)
+                .expect("restore dest lease");
+        let report = restore_snapshot(
+            &snap_dir,
+            &wrapping_key,
+            restore_dest.path(),
+            KeyInstall::Skip,
+            false,
+            &restore_lease,
+        )
+        .expect("trash-only restore must succeed");
+        assert_eq!(report.remapped_bindings, 1);
+
+        let conn = rusqlite::Connection::open(restore_dest.path().join("medical.db")).unwrap();
+        medical_db::encryption::apply_pragma_key(&conn, &db_key).unwrap();
+        let docsize_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM recordings_fts_docsize", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(docsize_count, 0, "trashed row must stay de-indexed");
+        let trigger_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'recordings_fts_update')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(trigger_exists, "recordings_fts_update must remain intact");
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        conn.execute(
+            "INSERT INTO recordings_fts(recordings_fts) VALUES('integrity-check')",
+            [],
+        )
+        .expect("FTS5 integrity-check must pass on empty FTS after trash-only restore");
     }
 }
