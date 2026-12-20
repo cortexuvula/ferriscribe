@@ -407,6 +407,15 @@ pub fn run() {
             crate::commands::settings::start_post_consent_subsystems_once(app.handle(), config);
         }
 
+        // Best-effort, non-blocking startup refresh of the staged
+        // `<data_dir>/bin/ferriscribe-backup` sidecar copy when a macOS
+        // launchd backup schedule is installed, so app updates never leave
+        // launchd executing an older backup binary.
+        {
+            let state = app.state::<crate::state::AppState>();
+            crate::sweeps::spawn_backup_sidecar_refresh(state.data_dir.clone());
+        }
+
         // Coordinated window-CLOSE (2026-10-14 close-while-recording
         // fix): destroying the LAST window makes the runtime request
         // exit, so the close path IS a quit for data-safety purposes

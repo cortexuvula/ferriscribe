@@ -299,6 +299,31 @@ pub fn bundled_binary_path() -> Option<PathBuf> {
     sibling.is_file().then_some(sibling)
 }
 
+/// Outcome of [`sync_binary_copy_from`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BinaryCopyOutcome {
+    /// Staged copy already matched the bundled sidecar (regular file,
+    /// executable, matching byte length and SHA-256).
+    AlreadyCurrent(PathBuf),
+    /// Staged copy was missing, stale, non-executable, or a symlink and was
+    /// atomically replaced from the bundled sidecar.
+    Updated(PathBuf),
+}
+
+impl BinaryCopyOutcome {
+    pub fn into_path(self) -> PathBuf {
+        match self {
+            Self::AlreadyCurrent(p) | Self::Updated(p) => p,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::AlreadyCurrent(p) | Self::Updated(p) => p,
+        }
+    }
+}
+
 /// Copy the bundled sidecar into `dest_dir` and return the stable path.
 /// The stable copy is what the launchd plist points at — it survives the
 /// app being moved, updated, or dragged to the trash, none of which are
@@ -315,38 +340,79 @@ pub fn ensure_binary_copy(dest_dir: &Path) -> BackupResult<PathBuf> {
     copy_binary_if_changed(&bundled, dest_dir)
 }
 
-/// Testable core of [`ensure_binary_copy`]: copy `bundled` into `dest_dir`
-/// when missing, non-executable, or content-different from what's there.
-/// ATOMIC: copies to a temp sibling, fsyncs, marks executable, then
-/// renames — a crash mid-copy can never leave a truncated binary for
-/// launchd to execute.
-pub(crate) fn copy_binary_if_changed(bundled: &Path, dest_dir: &Path) -> BackupResult<PathBuf> {
+/// Copy `bundled` into `dest_dir/ferriscribe-backup` if missing, stale,
+/// non-executable, or a symlink, returning whether a copy was performed.
+///
+/// ATOMIC: creates a unique same-dir temp file (`create_new`, `O_NOFOLLOW`,
+/// mode `0755` on Unix), streams bytes, calls `sync_all`, renames onto
+/// `dest`, and syncs `dest_dir` — a crash, concurrent refresh, or
+/// concurrently executing `launchd` sidecar can never see a truncated binary
+/// or suffer in-place Mach-O signature invalidation.
+pub fn sync_binary_copy_from(bundled: &Path, dest_dir: &Path) -> BackupResult<BinaryCopyOutcome> {
+    let bundled_meta = std::fs::metadata(bundled)?;
+    if !bundled_meta.is_file() {
+        return Err(crate::BackupError::Setup(
+            "bundled ferriscribe-backup path is not a regular file".into(),
+        ));
+    }
     std::fs::create_dir_all(dest_dir)?;
     let dest = dest_dir.join("ferriscribe-backup");
-    let src_hash = file_hash(bundled)?;
-    let needs_copy = match std::fs::read(&dest) {
-        Ok(existing) => {
-            let dest_hash = sha256_hex(&existing);
-            dest_hash != src_hash || !is_executable(&dest)
-        }
-        Err(_) => true,
-    };
-    if needs_copy {
-        let tmp = dest.with_extension("tmp");
-        std::fs::copy(bundled, &tmp)?;
-        // fsync before rename so the published bytes are durable, and set
-        // the exec bit on the TEMP file so the rename lands an executable
-        // atomically. A permissions failure here must NOT be swallowed —
-        // a non-executable binary means every scheduled run fails.
-        std::fs::File::open(&tmp)?.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-        }
-        std::fs::rename(&tmp, &dest)?;
+    if binary_copy_matches(bundled, &dest) {
+        return Ok(BinaryCopyOutcome::AlreadyCurrent(dest));
     }
-    Ok(dest)
+
+    let tmp = dest_dir.join(format!(
+        ".ferriscribe-backup.tmp-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_res: std::io::Result<()> = (|| {
+        let mut src = std::fs::File::open(bundled)?;
+        #[cfg(unix)]
+        let mut dst = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?;
+            // Enforce exact 0755 on the open descriptor regardless of umask.
+            // A permissions failure must NOT be swallowed — a non-executable
+            // binary means every scheduled run fails.
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            file
+        };
+        #[cfg(not(unix))]
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        std::io::copy(&mut src, &mut dst)?;
+        // fsync before rename so the published bytes are durable on the new
+        // inode before becoming visible at `dest`.
+        dst.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    {
+        let df = std::fs::File::open(dest_dir)?;
+        df.sync_all()?;
+    }
+    Ok(BinaryCopyOutcome::Updated(dest))
+}
+
+/// Testable core of [`ensure_binary_copy`]: copy `bundled` into `dest_dir`
+/// when missing, non-executable, or content-different from what's there.
+pub(crate) fn copy_binary_if_changed(bundled: &Path, dest_dir: &Path) -> BackupResult<PathBuf> {
+    sync_binary_copy_from(bundled, dest_dir).map(BinaryCopyOutcome::into_path)
 }
 
 #[cfg(unix)]
@@ -363,28 +429,34 @@ fn is_executable(_path: &Path) -> bool {
 }
 
 fn file_hash(path: &Path) -> BackupResult<String> {
-    Ok(sha256_hex(&std::fs::read(path)?))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Check whether `stable` matches `bundled` using the exact same criteria as
-/// [`copy_binary_if_changed`]: regular file, executable bit present, matching
-/// byte length, and matching SHA-256 content hash (independent of mtime so
-/// identical-content copies never stay stuck as outdated after repair).
+/// [`sync_binary_copy_from`]: non-symlink regular file, executable bit
+/// present, matching byte length, and matching SHA-256 content hash
+/// (independent of mtime so identical-content copies never stay stuck as
+/// outdated after repair).
 pub fn binary_copy_matches(bundled: &Path, stable: &Path) -> bool {
     let Ok(bundled_meta) = std::fs::metadata(bundled) else {
         return false;
     };
-    let Ok(stable_meta) = std::fs::metadata(stable) else {
+    let Ok(stable_meta) = std::fs::symlink_metadata(stable) else {
         return false;
     };
-    if !bundled_meta.is_file() || !stable_meta.is_file() {
+    if !bundled_meta.is_file() || stable_meta.file_type().is_symlink() || !stable_meta.is_file() {
         return false;
     }
     if !is_executable(stable) || bundled_meta.len() != stable_meta.len() {
@@ -749,5 +821,90 @@ mod tests {
         // Normal removal succeeds.
         uninstall_with(&present, |_| Ok(())).expect("normal uninstall succeeds");
         assert!(!present.exists());
+    }
+
+    #[test]
+    fn sync_binary_copy_from_replaces_atomically_with_new_inode_and_no_temp_residue() {
+        let src_dir = tempfile::TempDir::new().unwrap();
+        let bundled = src_dir.path().join("ferriscribe-backup");
+        std::fs::write(&bundled, b"sidecar-v1").unwrap();
+
+        let dest_dir = tempfile::TempDir::new().unwrap();
+        let first = sync_binary_copy_from(&bundled, dest_dir.path()).unwrap();
+        let dest = match first {
+            BinaryCopyOutcome::Updated(p) => p,
+            other => panic!("expected Updated on first copy, got {other:?}"),
+        };
+        assert_eq!(std::fs::read(&dest).unwrap(), b"sidecar-v1");
+
+        // No leftover temp siblings in dest_dir.
+        let entries = || -> Vec<String> {
+            std::fs::read_dir(dest_dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(entries(), vec!["ferriscribe-backup".to_string()]);
+
+        #[cfg(unix)]
+        let ino_v1 = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = std::fs::metadata(&dest).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+            meta.ino()
+        };
+
+        // Already current -> no rewrite (same inode on Unix).
+        let second = sync_binary_copy_from(&bundled, dest_dir.path()).unwrap();
+        assert_eq!(second, BinaryCopyOutcome::AlreadyCurrent(dest.clone()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&dest).unwrap().ino(),
+                ino_v1,
+                "AlreadyCurrent must not rewrite or swap inode"
+            );
+        }
+
+        // Updated bundled bytes -> atomic rename onto a fresh inode so any
+        // concurrently executing launchd process keeps running off the old inode.
+        std::fs::write(&bundled, b"sidecar-v2-updated").unwrap();
+        let third = sync_binary_copy_from(&bundled, dest_dir.path()).unwrap();
+        assert_eq!(third, BinaryCopyOutcome::Updated(dest.clone()));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"sidecar-v2-updated");
+        assert_eq!(entries(), vec!["ferriscribe-backup".to_string()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = std::fs::metadata(&dest).unwrap();
+            assert_ne!(
+                meta.ino(),
+                ino_v1,
+                "atomic update must replace via a new inode, never overwrite in place"
+            );
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+
+            // A symlink at `dest` pointing at `bundled` is NOT considered a valid
+            // stable copy and must be atomically replaced with a real file copy
+            // without modifying `bundled`.
+            std::fs::remove_file(&dest).unwrap();
+            std::os::unix::fs::symlink(&bundled, &dest).unwrap();
+            assert!(
+                !binary_copy_matches(&bundled, &dest),
+                "symlink at stable path must not count as a valid stable copy"
+            );
+            let fourth = sync_binary_copy_from(&bundled, dest_dir.path()).unwrap();
+            assert_eq!(fourth, BinaryCopyOutcome::Updated(dest.clone()));
+            assert!(
+                !std::fs::symlink_metadata(&dest)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "symlink must be replaced with a regular file copy"
+            );
+            assert_eq!(std::fs::read(&bundled).unwrap(), b"sidecar-v2-updated");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"sidecar-v2-updated");
+        }
     }
 }

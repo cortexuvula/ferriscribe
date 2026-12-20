@@ -1278,6 +1278,121 @@ pub fn capture_tmp_sweep(data_dir: &Path) {
     }
 }
 
+/// Outcome of the startup backup sidecar refresh sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupSidecarRefreshOutcome {
+    /// No macOS launchd backup schedule is installed — nothing to stage.
+    SkippedNoSchedule,
+    /// Bundled sidecar binary is not present next to the app executable
+    /// (e.g. `cargo test` or dev builds without `npm run build:sidecar`).
+    SkippedNoBundledSidecar,
+    /// Staged `<data_dir>/bin/ferriscribe-backup` already matches the bundled
+    /// sidecar (regular file, executable, matching SHA-256).
+    AlreadyCurrent,
+    /// Staged `<data_dir>/bin/ferriscribe-backup` was missing, stale, or
+    /// non-executable and was atomically refreshed.
+    Refreshed,
+    /// Refresh failed (I/O or permissions error); logged as warning and boot
+    /// continues cleanly — manual "Update backup tool" remains as fallback.
+    Failed,
+}
+
+/// Testable core of [`refresh_backup_sidecar_on_startup`].
+///
+/// Only runs when a backup schedule plist exists at `plist_path` so users who
+/// never installed (or uninstalled) scheduled backups never get unnecessary
+/// binary copies. Compares `<data_dir>/bin/ferriscribe-backup` against
+/// `bundled_sidecar` (SHA-256 + executable bit) and atomically refreshes it
+/// when stale, missing, or non-executable.
+///
+/// Best-effort and PHI-safe: never panics, never fails boot, and logs only
+/// static statuses / error categories.
+pub fn refresh_backup_sidecar_with(
+    data_dir: &Path,
+    plist_path: Option<&Path>,
+    bundled_sidecar: Option<&Path>,
+) -> BackupSidecarRefreshOutcome {
+    let schedule_installed = plist_path.is_some_and(|p| p.exists());
+    if !schedule_installed {
+        tracing::debug!(
+            schedule_installed = false,
+            "backup sidecar refresh: no schedule installed; skipping"
+        );
+        return BackupSidecarRefreshOutcome::SkippedNoSchedule;
+    }
+
+    let Some(bundled) = bundled_sidecar.filter(|p| p.is_file()) else {
+        tracing::debug!(
+            schedule_installed = true,
+            bundled_present = false,
+            "backup sidecar refresh: bundled sidecar absent; skipping"
+        );
+        return BackupSidecarRefreshOutcome::SkippedNoBundledSidecar;
+    };
+
+    let bin_dir = data_dir.join("bin");
+    match medical_backup::schedule::sync_binary_copy_from(bundled, &bin_dir) {
+        Ok(medical_backup::schedule::BinaryCopyOutcome::AlreadyCurrent(_)) => {
+            tracing::debug!(
+                schedule_installed = true,
+                status = "already_current",
+                "backup sidecar refresh: staged copy already matches bundled binary"
+            );
+            BackupSidecarRefreshOutcome::AlreadyCurrent
+        }
+        Ok(medical_backup::schedule::BinaryCopyOutcome::Updated(_)) => {
+            info!(
+                schedule_installed = true,
+                status = "refreshed",
+                "Refreshed staged backup sidecar copy to match bundled app version"
+            );
+            BackupSidecarRefreshOutcome::Refreshed
+        }
+        Err(e) => {
+            let io_kind = match &e {
+                medical_backup::BackupError::Io(io_err) => io_error_kind(io_err),
+                _ => "none",
+            };
+            tracing::warn!(
+                error_kind = e.phi_safe_category(),
+                io_kind,
+                "backup sidecar refresh failed; manual Update backup tool remains available"
+            );
+            BackupSidecarRefreshOutcome::Failed
+        }
+    }
+}
+
+/// Production boot-time refresh of `<data_dir>/bin/ferriscribe-backup` for
+/// macOS launchd schedules. No-op on non-macOS platforms, when no schedule
+/// plist is installed, or when no bundled sidecar sits next to the executable.
+pub fn refresh_backup_sidecar_on_startup(data_dir: &Path) -> BackupSidecarRefreshOutcome {
+    if !cfg!(target_os = "macos") {
+        return BackupSidecarRefreshOutcome::SkippedNoSchedule;
+    }
+    let plist = medical_backup::schedule::plist_path().ok();
+    let bundled = medical_backup::schedule::bundled_binary_path();
+    refresh_backup_sidecar_with(data_dir, plist.as_deref(), bundled.as_deref())
+}
+
+/// Spawn a non-blocking, best-effort startup task to refresh the staged
+/// `<data_dir>/bin/ferriscribe-backup` sidecar copy after app updates.
+///
+/// Runs the comparison and atomic copy on Tokio's blocking pool so it never
+/// blocks `AppState::initialize`, Tauri `setup`, or async worker threads.
+pub fn spawn_backup_sidecar_refresh(data_dir: PathBuf) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) =
+            tokio::task::spawn_blocking(move || refresh_backup_sidecar_on_startup(&data_dir)).await
+        {
+            tracing::warn!(
+                error_kind = join_error_kind(&e),
+                "backup sidecar refresh task failed"
+            );
+        }
+    });
+}
+
 /// Spawn the periodic sweeper: first tick 5 minutes after boot, then daily.
 /// Machines that are powered off overnight (most clinician laptops) never
 /// accumulate 24h of uptime, so sleeping a full day BEFORE the first tick
@@ -3844,5 +3959,183 @@ mod tests {
         let remaining = UserDictionaryRepo::list_all(&conn).unwrap();
         let words: Vec<&str> = remaining.iter().map(|e| e.word.as_str()).collect();
         assert_eq!(words, vec!["activeword", "recentdeleted"]);
+    }
+
+    #[test]
+    fn backup_sidecar_refresh_updates_stale_copy_when_schedule_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let plist = dir.path().join("com.cortexuvula.ferriscribe.backup.plist");
+        std::fs::write(&plist, b"<plist/>").unwrap();
+
+        let bundled = dir.path().join("bundled-ferriscribe-backup");
+        std::fs::write(&bundled, b"sidecar-v2-bytes").unwrap();
+
+        let staged = bin_dir.join("ferriscribe-backup");
+        std::fs::write(&staged, b"sidecar-v1-stale").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let outcome = refresh_backup_sidecar_with(&data_dir, Some(&plist), Some(&bundled));
+        assert_eq!(outcome, BackupSidecarRefreshOutcome::Refreshed);
+        assert_eq!(std::fs::read(&staged).unwrap(), b"sidecar-v2-bytes");
+        assert!(medical_backup::schedule::binary_copy_matches(
+            &bundled, &staged
+        ));
+
+        // No temporary files left behind in bin/.
+        let bin_entries: Vec<String> = std::fs::read_dir(&bin_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(bin_entries, vec!["ferriscribe-backup".to_string()]);
+    }
+
+    #[test]
+    fn backup_sidecar_refresh_stages_missing_copy_when_schedule_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let plist = dir.path().join("com.cortexuvula.ferriscribe.backup.plist");
+        std::fs::write(&plist, b"<plist/>").unwrap();
+
+        let bundled = dir.path().join("bundled-ferriscribe-backup");
+        std::fs::write(&bundled, b"sidecar-v2-bytes").unwrap();
+
+        let outcome = refresh_backup_sidecar_with(&data_dir, Some(&plist), Some(&bundled));
+        assert_eq!(outcome, BackupSidecarRefreshOutcome::Refreshed);
+
+        let staged = data_dir.join("bin").join("ferriscribe-backup");
+        assert!(staged.is_file());
+        assert_eq!(std::fs::read(&staged).unwrap(), b"sidecar-v2-bytes");
+        assert!(medical_backup::schedule::binary_copy_matches(
+            &bundled, &staged
+        ));
+    }
+
+    #[test]
+    fn backup_sidecar_refresh_skips_when_already_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let bin_dir = data_dir.join("bin");
+
+        let plist = dir.path().join("com.cortexuvula.ferriscribe.backup.plist");
+        std::fs::write(&plist, b"<plist/>").unwrap();
+
+        let bundled = dir.path().join("bundled-ferriscribe-backup");
+        std::fs::write(&bundled, b"sidecar-v2-bytes").unwrap();
+
+        let staged = medical_backup::schedule::sync_binary_copy_from(&bundled, &bin_dir)
+            .unwrap()
+            .into_path();
+        #[cfg(unix)]
+        let ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&staged).unwrap().ino()
+        };
+
+        let outcome = refresh_backup_sidecar_with(&data_dir, Some(&plist), Some(&bundled));
+        assert_eq!(outcome, BackupSidecarRefreshOutcome::AlreadyCurrent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&staged).unwrap().ino(),
+                ino_before,
+                "already-matching staged copy must not be rewritten"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_sidecar_refresh_skips_when_no_schedule_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let missing_plist = dir.path().join("missing.plist");
+        let bundled = dir.path().join("bundled-ferriscribe-backup");
+        std::fs::write(&bundled, b"sidecar-v2-bytes").unwrap();
+
+        // Case 1: neither plist nor bin/ exists -> skip without creating bin/.
+        assert_eq!(
+            refresh_backup_sidecar_with(&data_dir, Some(&missing_plist), Some(&bundled)),
+            BackupSidecarRefreshOutcome::SkippedNoSchedule
+        );
+        assert_eq!(
+            refresh_backup_sidecar_with(&data_dir, None, Some(&bundled)),
+            BackupSidecarRefreshOutcome::SkippedNoSchedule
+        );
+        assert!(
+            !data_dir.join("bin").exists(),
+            "must not create bin/ when no backup schedule is installed"
+        );
+
+        // Case 2: leftover stale copy from a previously uninstalled schedule ->
+        // still skip when no plist is installed.
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let staged = bin_dir.join("ferriscribe-backup");
+        std::fs::write(&staged, b"sidecar-v1-leftover").unwrap();
+        assert_eq!(
+            refresh_backup_sidecar_with(&data_dir, Some(&missing_plist), Some(&bundled)),
+            BackupSidecarRefreshOutcome::SkippedNoSchedule
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), b"sidecar-v1-leftover");
+    }
+
+    #[test]
+    fn backup_sidecar_refresh_graceful_noop_when_bundled_sidecar_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let plist = dir.path().join("com.cortexuvula.ferriscribe.backup.plist");
+        std::fs::write(&plist, b"<plist/>").unwrap();
+
+        let staged = bin_dir.join("ferriscribe-backup");
+        std::fs::write(&staged, b"sidecar-v1-existing").unwrap();
+
+        assert_eq!(
+            refresh_backup_sidecar_with(&data_dir, Some(&plist), None),
+            BackupSidecarRefreshOutcome::SkippedNoBundledSidecar
+        );
+
+        let absent_bundled = dir.path().join("nonexistent-sidecar");
+        assert_eq!(
+            refresh_backup_sidecar_with(&data_dir, Some(&plist), Some(&absent_bundled)),
+            BackupSidecarRefreshOutcome::SkippedNoBundledSidecar
+        );
+
+        // Existing staged copy remains untouched.
+        assert_eq!(std::fs::read(&staged).unwrap(), b"sidecar-v1-existing");
+    }
+
+    #[test]
+    fn backup_sidecar_refresh_handles_io_error_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let plist = dir.path().join("com.cortexuvula.ferriscribe.backup.plist");
+        std::fs::write(&plist, b"<plist/>").unwrap();
+
+        let bundled = dir.path().join("bundled-ferriscribe-backup");
+        std::fs::write(&bundled, b"sidecar-v2-bytes").unwrap();
+
+        // Block `<data_dir>/bin` with a regular file so `create_dir_all` fails
+        // deterministically on every OS (even if tests run as root).
+        std::fs::write(data_dir.join("bin"), b"not-a-directory").unwrap();
+
+        let outcome = refresh_backup_sidecar_with(&data_dir, Some(&plist), Some(&bundled));
+        assert_eq!(outcome, BackupSidecarRefreshOutcome::Failed);
     }
 }
