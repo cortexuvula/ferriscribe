@@ -889,6 +889,15 @@ pub(crate) fn import_audio_file_inner(
     data_dir: &std::path::Path,
     file_path: &str,
 ) -> AppResult<String> {
+    import_audio_file_with_hook(db, data_dir, file_path, |_, _| {})
+}
+
+fn import_audio_file_with_hook(
+    db: &Arc<medical_db::Database>,
+    data_dir: &std::path::Path,
+    file_path: &str,
+    after_publish: impl FnOnce(Uuid, &std::path::Path),
+) -> AppResult<String> {
     let source = PathBuf::from(file_path);
     if !source.exists() {
         return Err(AppError::Other(format!("File not found: {file_path}")));
@@ -1052,58 +1061,46 @@ pub(crate) fn import_audio_file_inner(
     };
 
     if file_size > 0 {
-        // Stage02 B1a: artifact mutation (in-place encryption) takes the
-        // shared mutation lease; Busy defers to the boot sweep instead of
-        // failing a row that already committed.
-        let guard = try_acquire_artifact_guard(data_dir, ArtifactAccess::Mutation);
-        match guard {
+        after_publish(recording_id, &recording.audio_path);
+        // Recovery can finish between publication and this lease. Decide
+        // whether to encrypt only after excluding the other writers.
+        match try_acquire_artifact_guard(data_dir, ArtifactAccess::Mutation) {
             Ok(_guard) => {
-                match medical_security::file_crypto::encrypt_file_in_place(&recording.audio_path) {
-                    Ok(()) => {
-                        let conn = db.conn()?;
-                        // Full-AEAD verification gates the flag AND the
-                        // evidence finalization — an FE1 magic prefix
-                        // alone certifies nothing.
-                        if crate::commands::audio::verify_and_finalize_local(
-                            &conn,
-                            recording_id,
-                            &recording.audio_path,
-                            binding_generation
-                                .as_deref()
-                                .expect("nonzero import implies a binding generation"),
-                            EvidenceCategory::Import,
-                        ) {
-                            RecordingsRepo::set_encryption_done(&conn, &recording_id)?;
-                        } else {
-                            tracing::warn!(
-                                recording_id = %recording_id,
-                                "import: fresh ciphertext failed full AEAD verification; keeping encryption_pending"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        // Leave the flag set — the boot sweep retries, matching
-                        // the capture path's failure semantics.
-                        use medical_security::file_crypto::FileCryptoError;
-                        match e {
-                            FileCryptoError::Keychain(e) => {
-                                tracing::warn!(error = %e, "import: could not encrypt (keychain unavailable); encryption_pending stays set for the boot sweep")
-                            }
-                            e => {
-                                // Id + error only — the import path embeds the
-                                // user's filename, which is PHI per the logging
-                                // rules (counts/lengths/ids, never paths).
-                                tracing::warn!(error = %e, recording_id = %recording_id, "import: could not encrypt; encryption_pending stays set for the boot sweep")
-                            }
-                        }
-                    }
+                if !medical_security::file_crypto::is_encrypted(&recording.audio_path)
+                    && let Err(e) =
+                        medical_security::file_crypto::encrypt_file_in_place(&recording.audio_path)
+                {
+                    tracing::warn!(
+                        error_kind = crate::phi_safe_log::file_crypto_error_kind(&e),
+                        io_kind = crate::phi_safe_log::file_crypto_io_kind(&e),
+                        "import: encryption failed; keeping encryption_pending"
+                    );
+                    return Ok(recording_id.to_string());
+                }
+                // A magic prefix prevents a second encryption, but only full
+                // authentication and finalization permit clearing the flag.
+                let conn = db.conn()?;
+                if crate::commands::audio::verify_and_finalize_local(
+                    &conn,
+                    recording_id,
+                    &recording.audio_path,
+                    binding_generation
+                        .as_deref()
+                        .expect("nonzero import implies a binding generation"),
+                    EvidenceCategory::Import,
+                ) {
+                    RecordingsRepo::set_encryption_done(&conn, &recording_id)?;
+                } else {
+                    tracing::warn!(
+                        "import: verification or finalization failed; keeping encryption_pending"
+                    );
                 }
             }
             Err(e) => {
                 tracing::info!(
-                    error = %e,
-                    recording_id = %recording_id,
-                    "import: artifact guard busy; deferring encryption to the boot sweep"
+                    error_kind = crate::phi_safe_log::artifact_guard_error_kind(&e),
+                    io_kind = crate::phi_safe_log::artifact_guard_io_kind(&e),
+                    "import: artifact guard unavailable; deferring encryption to recovery"
                 );
             }
         }
@@ -1152,19 +1149,7 @@ mod tests {
     #[test]
     fn successful_import_finalizes_import_evidence() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let src = tmp.path().join("fixture.wav");
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: 8000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = hound::WavWriter::create(&src, spec).expect("wav writer");
-        for i in 0..800i32 {
-            writer.write_sample((i % 256 - 128) as i16).expect("sample");
-        }
-        writer.finalize().expect("finalize wav");
-
+        let src = fixture_wav(tmp.path());
         let db = Arc::new(medical_db::Database::open_in_memory().expect("db"));
         let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xCEu8; 32]);
         let id =
@@ -1214,6 +1199,97 @@ mod tests {
         assert!(
             bytes.starts_with(medical_security::file_crypto::MAGIC),
             "imported artifact must be encrypted at rest"
+        );
+    }
+
+    fn fixture_wav(dir: &std::path::Path) -> PathBuf {
+        let src = dir.join("fixture.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&src, spec).expect("wav writer");
+        for i in 0..800i32 {
+            writer.write_sample((i % 256 - 128) as i16).expect("sample");
+        }
+        writer.finalize().expect("finalize wav");
+        src
+    }
+
+    #[test]
+    fn import_keeps_unverifiable_ciphertext_pending_without_reencrypting() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xAB; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let src = fixture_wav(tmp.path());
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let junk = b"FE1 synthetic invalid ciphertext";
+        let id = import_audio_file_with_hook(&db, tmp.path(), src.to_str().unwrap(), |_, path| {
+            std::fs::write(path, junk).unwrap();
+        })
+        .unwrap();
+        let conn = db.conn().unwrap();
+        let pending = RecordingsRepo::list_encryption_pending(&conn).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0.to_string(), id);
+        assert_eq!(std::fs::read(&pending[0].1).unwrap(), junk);
+        assert_eq!(
+            AudioArtifactsRepo::state(&conn, &pending[0].0)
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            medical_db::audio_artifacts::AudioLifecycle::Pending
+        );
+    }
+
+    #[test]
+    fn import_does_not_reencrypt_after_pending_sweep_finalizes_binding() {
+        use medical_db::audio_artifacts::AudioLifecycle;
+        use sha2::{Digest, Sha256};
+
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xCE; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let src = fixture_wav(tmp.path());
+        let original = std::fs::read(&src).unwrap();
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let mut swept = None;
+        let id = import_audio_file_with_hook(&db, tmp.path(), src.to_str().unwrap(), |id, path| {
+            assert_eq!(
+                AudioArtifactsRepo::state(&db.conn().unwrap(), &id)
+                    .unwrap()
+                    .unwrap()
+                    .lifecycle,
+                AudioLifecycle::Pending
+            );
+            crate::sweeps::encryption_pending_sweep(&db, tmp.path());
+            let state = AudioArtifactsRepo::state(&db.conn().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+            swept = Some((path.to_owned(), state));
+        })
+        .unwrap();
+        let (path, swept_state) = swept.unwrap();
+        let conn = db.conn().unwrap();
+        let state = AudioArtifactsRepo::state(&conn, &Uuid::parse_str(&id).unwrap())
+            .unwrap()
+            .unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(state, swept_state);
+        assert_eq!(state.ciphertext_len, Some(bytes.len() as u64));
+        assert_eq!(
+            state.ciphertext_sha256,
+            Some(hex::encode(Sha256::digest(&bytes)))
+        );
+        assert_eq!(
+            medical_security::file_crypto::decrypt_bytes(&bytes).unwrap(),
+            original
+        );
+        assert!(
+            RecordingsRepo::list_encryption_pending(&conn)
+                .unwrap()
+                .is_empty()
         );
     }
 
