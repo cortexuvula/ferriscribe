@@ -216,7 +216,7 @@ describe('app.css WCAG 2.1 contrast matrix & token hygiene', () => {
 });
 
 describe('Rust/TS default-theme parity and pre-paint hydration wiring', () => {
-  it('Rust Theme::default() matches TypeScript settings defaults.theme ("system")', () => {
+  it('Rust Theme::default() matches TypeScript settings defaults.theme ("dark")', () => {
     const rustSettings = readFileSync(
       path.join(ROOT, 'crates/core/src/types/settings.rs'),
       'utf8',
@@ -235,7 +235,7 @@ describe('Rust/TS default-theme parity and pre-paint hydration wiring', () => {
     expect(tsDefault, 'TS defaults.theme found').toBeTruthy();
 
     expect(rustDefault![1].toLowerCase()).toBe(tsDefault![1]);
-    expect(tsDefault![1]).toBe('system');
+    expect(tsDefault![1]).toBe('dark');
   });
 
   it('index.html loads CSP-safe external /theme-init.js synchronously in <head>', () => {
