@@ -52,14 +52,15 @@ use std::path::{Component, Path};
 use medical_db::cleanup_intent::{
     CleanupIntent, CleanupTarget, CryptoKind, FilePlatform, FileTarget, PreparedCleanupProof,
 };
-use medical_db::file_identity::{PinError, PinnedFile};
+use medical_db::file_identity::{PinError, PinnedFile, UnlinkError};
 use medical_db::ownership::{ArtifactAccess, ArtifactLease, try_acquire_artifact_guard};
 use medical_db::{Connection, ContentSyncRepo, DbResult};
 use uuid::Uuid;
 
 use crate::phi_safe_log::{
     artifact_guard_error_kind, artifact_guard_io_kind, db_error_kind, db_error_sqlite_code,
-    file_crypto_error_kind, io_error_kind, pin_error_io_kind, pin_error_kind,
+    file_crypto_error_kind, io_error_kind, io_raw_os_error, pin_error_io_kind, pin_error_kind,
+    pin_error_os_errno, unlink_error_kind,
 };
 
 /// Allowed file extensions for audio artifacts eligible for cleanup
@@ -440,6 +441,7 @@ fn process_intent(
                 Err(e) => {
                     tracing::warn!(
                         io_kind = io_error_kind(&e),
+                        os_errno = io_raw_os_error(&e),
                         category = "parent_not_found",
                         "cleanup drain: missing-target parent unavailable — stays pending"
                     );
@@ -464,6 +466,7 @@ fn process_intent(
                 Err(e) => {
                     tracing::warn!(
                         io_kind = io_error_kind(&e),
+                        os_errno = io_raw_os_error(&e),
                         category = "missing_stat_failed",
                         "cleanup drain: missing-target stat failed — stays pending"
                     );
@@ -524,6 +527,7 @@ fn drain_plain_unbound(conn: &Connection, intent: &CleanupIntent) -> DrainStatus
         Err(PinError::Io(e)) => {
             tracing::warn!(
                 io_kind = io_error_kind(&e),
+                os_errno = io_raw_os_error(&e),
                 category = "unbound_read_failed",
                 "cleanup drain: unbound target unreadable — stays pending"
             );
@@ -598,6 +602,7 @@ fn drain_authorized_evidence(
         Err(PinError::Io(e)) => {
             tracing::warn!(
                 io_kind = io_error_kind(&e),
+                os_errno = io_raw_os_error(&e),
                 category = "open_failed",
                 "cleanup drain: evidence target open failed — stays pending"
             );
@@ -618,6 +623,7 @@ fn drain_authorized_evidence(
         Err(e) => {
             tracing::warn!(
                 io_kind = io_error_kind(&e),
+                os_errno = io_raw_os_error(&e),
                 category = "bytes_read_failed",
                 "cleanup drain: evidence target unreadable — stays pending"
             );
@@ -649,31 +655,7 @@ fn drain_authorized_evidence(
         );
         return DrainStatus::Blocked;
     }
-    let destroy = if evidence.crypto_kind == CryptoKind::LegacyPlaintext {
-        pinned.shred_and_unlink()
-    } else {
-        pinned.unlink()
-    };
-    if let Err(e) = destroy {
-        tracing::warn!(
-            io_kind = io_error_kind(&e),
-            category = "unlink_failed",
-            "cleanup drain: destruction failed — exact intent stays durable"
-        );
-        return DrainStatus::Pending;
-    }
-    match ack_intent(conn, &intent.intent_id) {
-        Ok(()) => DrainStatus::Resolved,
-        Err(e) => {
-            tracing::warn!(
-                error_kind = db_error_kind(&e),
-                sqlite_extended_code = db_error_sqlite_code(&e),
-                category = "ack_failed",
-                "cleanup drain: ack persist failed — exact intent stays durable for idempotent retry"
-            );
-            DrainStatus::Pending
-        }
-    }
+    destroy_and_ack(conn, intent, pinned, evidence.crypto_kind)
 }
 
 /// The `file`-target leg: re-verify the pinned object identity against
@@ -736,6 +718,7 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
         Err(PinError::Io(e)) => {
             tracing::warn!(
                 io_kind = io_error_kind(&e),
+                os_errno = io_raw_os_error(&e),
                 category = "open_failed",
                 "cleanup drain: bound file open failed — stays pending"
             );
@@ -758,6 +741,7 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
         Err(e) => {
             tracing::warn!(
                 io_kind = io_error_kind(&e),
+                os_errno = io_raw_os_error(&e),
                 category = "identity_read_failed",
                 "cleanup drain: identity read failed — stays pending"
             );
@@ -780,6 +764,7 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
         Err(e) => {
             tracing::warn!(
                 io_kind = io_error_kind(&e),
+                os_errno = io_raw_os_error(&e),
                 category = "bytes_read_failed",
                 "cleanup drain: bound bytes unreadable — stays pending"
             );
@@ -815,20 +800,65 @@ fn drain_file_target(conn: &Connection, intent: &CleanupIntent, proof: &FileTarg
         return DrainStatus::Blocked;
     }
 
+    destroy_and_ack(conn, intent, pinned, proof.crypto_kind)
+}
+
+fn log_unlink_error(err: &UnlinkError) {
+    let category = unlink_error_kind(err);
+    match err {
+        UnlinkError::PreStatFailed(e) => tracing::warn!(
+            category,
+            io_kind = io_error_kind(e),
+            os_errno = io_raw_os_error(e),
+            "cleanup drain: pre-delete stat failed — intent stays pending"
+        ),
+        UnlinkError::IdentityChangedBeforeDelete => tracing::warn!(
+            category,
+            "cleanup drain: file identity changed before delete — refused; intent stays pending"
+        ),
+        UnlinkError::UnlinkOs(e) => tracing::warn!(
+            category,
+            io_kind = io_error_kind(e),
+            os_errno = io_raw_os_error(e),
+            "cleanup drain: OS deletion failed — intent stays pending"
+        ),
+        UnlinkError::PostUnlinkStatFailed(e) => tracing::warn!(
+            category,
+            io_kind = io_error_kind(e),
+            os_errno = io_raw_os_error(e),
+            "cleanup drain: unlink succeeded but open-handle stat failed — intent stays pending for verification"
+        ),
+        UnlinkError::PostUnlinkLinkCountUnchanged {
+            pre_nlink,
+            post_nlink,
+        } => tracing::warn!(
+            category,
+            pre_nlink,
+            post_nlink,
+            "cleanup drain: unlink succeeded but open-handle link count did not drop — intent stays pending for verification"
+        ),
+    }
+}
+
+/// Both proof routes retain the exact intent on any failed or unverified deletion.
+fn destroy_and_ack(
+    conn: &Connection,
+    intent: &CleanupIntent,
+    pinned: PinnedFile,
+    kind: CryptoKind,
+) -> DrainStatus {
     // Destruct: AEAD ciphertext → unlink; plaintext → shred then unlink.
     // Both go through the pinned parent, and the open handle verifies the
     // removed link was the verified object's.
-    let destroy = if proof.crypto_kind == CryptoKind::LegacyPlaintext {
+    #[cfg(all(test, unix))]
+    stage10_tests::before_unlink(Path::new(&intent.path));
+    let destroy = if kind == CryptoKind::LegacyPlaintext {
         pinned.shred_and_unlink()
     } else {
         pinned.unlink()
     };
     if let Err(e) = destroy {
-        tracing::warn!(
-            io_kind = io_error_kind(&e),
-            category = "unlink_failed",
-            "cleanup drain: destruction failed — exact intent stays durable"
-        );
+        log_unlink_error(&e);
         return DrainStatus::Pending;
     }
     match ack_intent(conn, &intent.intent_id) {
@@ -1107,6 +1137,7 @@ fn qualify_one(path: &str, recording_id: Uuid, generation: Option<String>) -> Qu
             tracing::warn!(
                 error_kind = pin_error_kind(&e),
                 io_kind = pin_error_io_kind(&e),
+                os_errno = pin_error_os_errno(&e),
                 recording_id = %recording_id,
                 category = "preflight_open_failed",
                 "cleanup preflight: open failed — unqualified"
@@ -2220,13 +2251,8 @@ mod stage10_tests {
         );
     }
 
-    /// #6-HIGH-5: PHI-safe logging in `cleanup_drain` must never leak raw
-    /// `DbError` / SQLite trigger messages / `PathBuf`s / filenames into logs.
-    #[test]
-    fn cleanup_drain_phi_safe_logging_emits_no_raw_error_or_path() {
+    fn capture_logs(run: impl FnOnce()) -> String {
         use std::sync::{Arc, Mutex};
-
-        const PHI_SENTINEL: &str = "PHI-SENTINEL-JaneDoe-2026-visit";
 
         #[derive(Clone)]
         struct BufWriter(Arc<Mutex<Vec<u8>>>);
@@ -2247,7 +2273,79 @@ mod stage10_tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || BufWriter(Arc::clone(&writer_buf)))
             .finish();
-        let dispatch = tracing::Dispatch::new(subscriber);
+        tracing::subscriber::with_default(subscriber, run);
+        String::from_utf8(buf.lock().unwrap().clone()).unwrap()
+    }
+
+    // Introduce the race only after pinning and byte verification. The drain is
+    // synchronous, so a one-shot thread-local hook cannot affect sibling tests.
+    #[cfg(unix)]
+    thread_local! {
+        static BEFORE_UNLINK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    pub(super) fn before_unlink(path: &Path) {
+        if let Some(hook) = BEFORE_UNLINK.take() {
+            hook(path);
+        }
+    }
+
+    #[cfg(unix)]
+    fn capture_unlink_race(hook: fn(&Path), make_intent: fn(&Path) -> CleanupIntent) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("PATIENT_SMITH_SECRET_999.enc");
+        std::fs::write(&audio, b"FE1 synthetic fixture").unwrap();
+        let db = medical_db::Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let intent = make_intent(&audio);
+        enqueue(&conn, std::slice::from_ref(&intent));
+        let captured = capture_logs(|| {
+            BEFORE_UNLINK.set(Some(hook));
+            let first = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+            assert_eq!((first.pending, first.resolved, first.blocked), (1, 0, 0));
+        });
+        assert!(!captured.contains("PATIENT_SMITH_SECRET_999"));
+        assert!(!audio.try_exists().unwrap());
+        assert_eq!(queue_ids(&conn), [intent.intent_id]);
+        let retry = drain_cleanup_intents(&conn, tmp.path(), &queue_ids_ids(&conn));
+        assert_eq!(retry.resolved, 1);
+        assert!(queue_ids(&conn).is_empty());
+        captured
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_link_count_warning_keeps_evidence_pending_until_absent() {
+        let log = capture_unlink_race(
+            |path| std::fs::hard_link(path, path.with_extension("alias")).unwrap(),
+            |path| evidence_intent(path, "g1"),
+        );
+        assert!(
+            log.contains("category=\"post_unlink_link_count_unchanged\""),
+            "{log}"
+        );
+        assert!(log.contains("pre_nlink=1") && log.contains("post_nlink=1"));
+        assert!(!log.contains("unlink_failed") && !log.contains("unlink_os_failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_os_warning_includes_errno_and_keeps_file_intent_pending() {
+        let log = capture_unlink_race(
+            |path| std::fs::remove_file(path).unwrap(),
+            |path| file_intent(path, None),
+        );
+        assert!(log.contains("category=\"unlink_os_failed\""), "{log}");
+        assert!(log.contains("io_kind=\"not_found\""));
+        assert!(log.contains(&format!("os_errno={}", libc::ENOENT)));
+    }
+
+    /// #6-HIGH-5: PHI-safe logging in `cleanup_drain` must never leak raw
+    /// `DbError` / SQLite trigger messages / `PathBuf`s / filenames into logs.
+    #[test]
+    fn cleanup_drain_phi_safe_logging_emits_no_raw_error_or_path() {
+        const PHI_SENTINEL: &str = "PHI-SENTINEL-JaneDoe-2026-visit";
 
         let tmp = tempfile::tempdir().unwrap();
         let phi_data_dir = tmp.path().join(format!("{PHI_SENTINEL}-missing-dir"));
@@ -2270,7 +2368,7 @@ mod stage10_tests {
         )
         .unwrap();
 
-        tracing::dispatcher::with_default(&dispatch, || {
+        let captured = capture_logs(|| {
             // 1. ArtifactGuardError on nonexistent PHI-named data_dir.
             let _ = mutation_guard(&phi_data_dir);
             // 2. Drain triggers ack failure with PHI_SENTINEL in rusqlite error.
@@ -2279,7 +2377,6 @@ mod stage10_tests {
             assert_eq!(summary.pending, 1);
         });
 
-        let captured = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
         assert!(
             !captured.contains(PHI_SENTINEL),
             "cleanup_drain logs must NEVER emit PHI paths or raw SQLite error strings, got:\n{captured}"

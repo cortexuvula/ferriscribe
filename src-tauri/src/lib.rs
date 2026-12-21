@@ -414,6 +414,12 @@ pub fn run() {
         {
             let state = app.state::<crate::state::AppState>();
             crate::sweeps::spawn_backup_sidecar_refresh(state.data_dir.clone());
+            // Crash recovery and already-committed cleanup do not require consent.
+            crate::sweeps::spawn_boot_file_sweeps(
+                Arc::clone(&state.db),
+                state.data_dir.clone(),
+                Arc::clone(&state.file_sweep_lock),
+            );
         }
 
         // Coordinated window-CLOSE (2026-10-14 close-while-recording

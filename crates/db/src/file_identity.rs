@@ -72,6 +72,22 @@ pub enum PinError {
     Io(#[from] io::Error),
 }
 
+/// A failed or unverified removal. Even after OS success the caller must
+/// retain the cleanup intent until it can verify removal or absence.
+#[derive(Debug, thiserror::Error)]
+pub enum UnlinkError {
+    #[error("pre-delete file information unavailable")]
+    PreStatFailed(#[source] io::Error),
+    #[error("delete handle does not match the verified pin")]
+    IdentityChangedBeforeDelete,
+    #[error("OS file deletion failed")]
+    UnlinkOs(#[source] io::Error),
+    #[error("post-unlink file information unavailable")]
+    PostUnlinkStatFailed(#[source] io::Error),
+    #[error("open-handle link count did not drop after unlink")]
+    PostUnlinkLinkCountUnchanged { pre_nlink: u64, post_nlink: u64 },
+}
+
 /// First-bytes classification of the bound file. `AeadCiphertext` only
 /// means the FE1 magic prefix is present — full AEAD authentication is a
 /// SEPARATE step performed by the caller on the exact bytes
@@ -296,18 +312,17 @@ mod imp {
 
         /// Remove the pinned entry through the pinned parent. After the
         /// `unlinkat`, the still-open handle's link count must have
-        /// dropped by exactly one — otherwise the entry we removed was
-        /// not the object we verified (a foreign swap), which is reported
-        /// honestly instead of claimed as a clean removal.
-        pub fn unlink(self) -> io::Result<()> {
+        /// dropped relative to the initial pin. Otherwise we cannot verify
+        /// removal of that object, even when the system call succeeded.
+        pub fn unlink(self) -> Result<(), UnlinkError> {
             // SAFETY: dir fd + entry name are owned by `self` (live for
             // the call); `unlinkat` performs no user-controlled pointer
             // writes.
             let rc = unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.entry_c.as_ptr(), 0) };
             if rc != 0 {
-                return Err(io::Error::last_os_error());
+                return Err(UnlinkError::UnlinkOs(io::Error::last_os_error()));
             }
-            self.verify_link_removed()
+            Self::verify_link_removed_on(&self.handle, self.pre_nlink)
         }
 
         /// Re-open the pinned entry with WRITE access through the SAME
@@ -351,10 +366,10 @@ mod imp {
         /// an overwrite is never a guaranteed physical erasure): a failed
         /// zero-fill is logged and the unlink still runs — the RETURN
         /// value is the unlink + identity-verification result.
-        pub fn shred_and_unlink(self) -> io::Result<()> {
+        pub fn shred_and_unlink(self) -> Result<(), UnlinkError> {
             use std::io::Write;
             let len = {
-                let st = fstat(&self.handle)?;
+                let st = fstat(&self.handle).map_err(UnlinkError::PreStatFailed)?;
                 st.st_size as u64
             };
             let overwrite = self.reopen_writable().and_then(|mut w| -> io::Result<()> {
@@ -371,24 +386,17 @@ mod imp {
             if let Err(e) = overwrite {
                 tracing::debug!(io_kind = ?e.kind(), "shred overwrite best-effort step failed");
             }
-            let rc = unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.entry_c.as_ptr(), 0) };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Self::verify_link_removed_on(&self.handle, self.pre_nlink)
+            self.unlink()
         }
 
-        fn verify_link_removed(self) -> io::Result<()> {
-            Self::verify_link_removed_on(&self.handle, self.pre_nlink)
-        }
-
-        fn verify_link_removed_on(handle: &File, pre_nlink: u64) -> io::Result<()> {
-            let st = fstat(handle)?;
-            let post = st.st_nlink as u64;
-            if post >= pre_nlink {
-                return Err(io::Error::other(
-                    "post-unlink link count did not drop — removed entry was not the verified object",
-                ));
+        fn verify_link_removed_on(handle: &File, pre_nlink: u64) -> Result<(), UnlinkError> {
+            let st = fstat(handle).map_err(UnlinkError::PostUnlinkStatFailed)?;
+            let post_nlink = st.st_nlink as u64;
+            if post_nlink >= pre_nlink {
+                return Err(UnlinkError::PostUnlinkLinkCountUnchanged {
+                    pre_nlink,
+                    post_nlink,
+                });
             }
             Ok(())
         }
@@ -532,18 +540,17 @@ mod imp {
         /// following reparse points, re-verifying volume + file index
         /// identity against `self.handle`, and setting `FileDispositionInfo`
         /// directly on the verified handle.
-        pub fn unlink(self) -> io::Result<()> {
+        pub fn unlink(self) -> Result<(), UnlinkError> {
             let del_handle = std::fs::OpenOptions::new()
                 .access_mode(DELETE | FILE_READ_ATTRIBUTES)
                 .share_mode(SHARE_ALL)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&self.bound_path)?;
-            let mine = get_file_info(&self.handle)?;
-            let other = get_file_info(&del_handle)?;
+                .open(&self.bound_path)
+                .map_err(UnlinkError::UnlinkOs)?;
+            let mine = get_file_info(&self.handle).map_err(UnlinkError::PreStatFailed)?;
+            let other = get_file_info(&del_handle).map_err(UnlinkError::PreStatFailed)?;
             if !is_regular_non_reparse(&other) || !same_object(&mine, &other) {
-                return Err(io::Error::other(
-                    "delete re-open resolved a different object than the verified pin",
-                ));
+                return Err(UnlinkError::IdentityChangedBeforeDelete);
             }
             let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
             // SAFETY: `disp` is a valid `FILE_DISPOSITION_INFO` struct for the
@@ -558,7 +565,7 @@ mod imp {
                 )
             };
             if ok == 0 {
-                return Err(io::Error::last_os_error());
+                return Err(UnlinkError::UnlinkOs(io::Error::last_os_error()));
             }
             // Drop both handles before returning so the directory entry is
             // removed before the caller checks filesystem state.
@@ -569,9 +576,9 @@ mod imp {
 
         /// Best-effort zero-fill + flush on the verified writable handle,
         /// then delete via handle-verified `unlink`.
-        pub fn shred_and_unlink(self) -> io::Result<()> {
+        pub fn shred_and_unlink(self) -> Result<(), UnlinkError> {
             let len = {
-                let info = get_file_info(&self.handle)?;
+                let info = get_file_info(&self.handle).map_err(UnlinkError::PreStatFailed)?;
                 ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64)
             };
             let overwrite = self.reopen_writable().and_then(|mut w| -> io::Result<()> {
@@ -612,10 +619,10 @@ mod imp {
         pub fn hash_and_classify(&mut self) -> io::Result<(String, u64, ByteClass)> {
             unreachable!()
         }
-        pub fn unlink(self) -> io::Result<()> {
+        pub fn unlink(self) -> Result<(), UnlinkError> {
             unreachable!()
         }
-        pub fn shred_and_unlink(self) -> io::Result<()> {
+        pub fn shred_and_unlink(self) -> Result<(), UnlinkError> {
             unreachable!()
         }
         pub fn entry_name(&self) -> &str {
@@ -749,6 +756,49 @@ mod tests {
         let pinned = PinnedFile::open(&q).unwrap();
         pinned.shred_and_unlink().unwrap();
         assert!(!q.exists());
+    }
+
+    #[cfg(unix)]
+    fn assert_link_count_unchanged(remove: fn(PinnedFile) -> Result<(), UnlinkError>) {
+        let dir = tmp();
+        let path = dir.path().join("pinned.wav");
+        std::fs::write(&path, b"RIFF synthetic").unwrap();
+        let pinned = PinnedFile::open(&path).unwrap();
+        assert_eq!(pinned.pre_nlink(), 1);
+        std::fs::hard_link(&path, dir.path().join("alias.wav")).unwrap();
+        assert_eq!(pinned.identity().unwrap().nlink, 2);
+        assert!(matches!(
+            remove(pinned),
+            Err(UnlinkError::PostUnlinkLinkCountUnchanged {
+                pre_nlink: 1,
+                post_nlink: 1,
+            })
+        ));
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_reports_unchanged_link_count_after_success() {
+        assert_link_count_unchanged(PinnedFile::unlink);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shred_and_unlink_reports_unchanged_link_count_after_success() {
+        assert_link_count_unchanged(PinnedFile::shred_and_unlink);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_reports_os_enoent_after_external_removal() {
+        let dir = tmp();
+        let path = dir.path().join("gone.enc");
+        std::fs::write(&path, b"FE1 synthetic").unwrap();
+        let pinned = PinnedFile::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(pinned.unlink(), Err(UnlinkError::UnlinkOs(e))
+            if e.raw_os_error() == Some(libc::ENOENT)));
     }
 
     #[test]

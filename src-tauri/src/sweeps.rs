@@ -1393,6 +1393,52 @@ pub fn spawn_backup_sidecar_refresh(data_dir: PathBuf) {
     });
 }
 
+/// Preserve recovery order: drain authorized removals before scanning for
+/// orphans, and leave deferred WAVs untouched by the orphan encryptor.
+pub fn run_boot_file_sweeps(db: &Database, data_dir: &Path) {
+    encryption_pending_sweep(db, data_dir);
+    if let Ok(conn) = db.conn() {
+        pending_file_removals_sweep(&conn, data_dir);
+    }
+    if let Ok(dir) = crate::commands::resolve_recordings_dir(db, data_dir) {
+        orphaned_wav_sweep(db, &dir, data_dir);
+        orphaned_enc_sweep(db, &dir, data_dir);
+    }
+    translation_wav_sweep(&data_dir.join("translation"));
+    capture_tmp_sweep(data_dir);
+    orphaned_transcripts_sweep(db, data_dir);
+}
+
+/// Take this lock only on blocking workers, before any DB or artifact guard.
+/// It protects scheduling, not data; a previous panic must not disable retries.
+fn with_file_sweep_lock<T>(lock: Option<&std::sync::Mutex<()>>, sweep: impl FnOnce() -> T) -> T {
+    let _guard = lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    sweep()
+}
+
+pub fn spawn_boot_file_sweeps(
+    db: Arc<Database>,
+    data_dir: PathBuf,
+    sweep_lock: Arc<std::sync::Mutex<()>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            with_file_sweep_lock(Some(&sweep_lock), || {
+                info!("boot file sweeps started");
+                run_boot_file_sweeps(&db, &data_dir);
+                info!("boot file sweeps completed");
+            });
+        })
+        .await
+        {
+            tracing::warn!(
+                error_kind = join_error_kind(&e),
+                "boot file sweep task failed"
+            );
+        }
+    });
+}
+
 /// Spawn the periodic sweeper: first tick 5 minutes after boot, then daily.
 /// Machines that are powered off overnight (most clinician laptops) never
 /// accumulate 24h of uptime, so sleeping a full day BEFORE the first tick
@@ -1405,6 +1451,7 @@ pub fn spawn_retention_sweeper(
     edit_coordinator: Option<Arc<crate::edit_coordinator::EditCoordinator>>,
     pending_edit: Option<Arc<tokio::sync::Mutex<Option<crate::state::PendingEdit>>>>,
     http_client: Option<Arc<reqwest::Client>>,
+    file_sweep_lock: Option<Arc<std::sync::Mutex<()>>>,
 ) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(300)).await;
@@ -1416,13 +1463,16 @@ pub fn spawn_retention_sweeper(
             let tick_dir = data_dir.clone();
             let tick_app = app_handle.clone();
             let tick_co = edit_coordinator.clone();
+            let tick_lock = file_sweep_lock.clone();
             match tokio::task::spawn_blocking(move || {
-                retention_sweep_tick_with_hooks(
-                    &tick_db,
-                    &tick_dir,
-                    tick_app.as_ref(),
-                    tick_co.as_deref(),
-                )
+                with_file_sweep_lock(tick_lock.as_deref(), || {
+                    retention_sweep_tick_with_hooks(
+                        &tick_db,
+                        &tick_dir,
+                        tick_app.as_ref(),
+                        tick_co.as_deref(),
+                    )
+                })
             })
             .await
             {
@@ -1520,6 +1570,122 @@ mod tests {
     use medical_core::types::settings::AppConfig;
     use medical_db::settings::SettingsRepo;
     use uuid::Uuid;
+
+    #[test]
+    fn boot_file_sweeps_recover_and_clean_without_mutating_deferred_wav() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xA7; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let db = Database::open_in_memory().unwrap();
+        let recordings = crate::commands::resolve_recordings_dir(&db, root).unwrap();
+        let pending = write_aged_wav(&recordings, "pending.wav");
+        let orphan = write_aged_wav(&recordings, "orphan.wav");
+        let queued = write_aged_wav(&recordings, "queued.wav");
+        let deferred = write_aged_wav(&recordings, "deferred.wav");
+        let original = std::fs::read(&deferred).unwrap();
+        let purged_id = Uuid::new_v4();
+        let stale = [
+            recordings.join(format!("{}.enc", Uuid::new_v4())),
+            root.join("translation/utterance-stale.wav"),
+            root.join("capture-tmp/capture-stale.png"),
+            root.join(format!("orphaned_transcripts/{purged_id}.enc")),
+        ];
+        for path in &stale {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"synthetic").unwrap();
+            backdate(path);
+        }
+        let fresh = root.join("capture-tmp/capture-fresh.png");
+        std::fs::write(&fresh, b"fresh").unwrap();
+        {
+            let conn = db.conn().unwrap();
+            let rec = seed_days_old(&conn, 0, "pending.wav", pending.clone());
+            conn.execute(
+                "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+                [rec.id.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO purged_recordings (id, purged_at) VALUES (?1, ?2)",
+                [purged_id.to_string(), chrono::Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+            // An unbound legacy intent cannot authorize removal. It must still
+            // exclude these bytes from orphan encryption (#6-HIGH-2).
+            seed_legacy_queue(&conn, &[deferred.to_str().unwrap()]);
+            seed_qualified_file_intent(&conn, &queued);
+        }
+
+        run_boot_file_sweeps(&db, root);
+
+        let conn = db.conn().unwrap();
+        assert!(
+            RecordingsRepo::list_encryption_pending(&conn)
+                .unwrap()
+                .is_empty()
+        );
+        for path in [pending, orphan] {
+            let encrypted = std::fs::read(path).unwrap();
+            assert_eq!(
+                medical_security::file_crypto::decrypt_bytes(&encrypted).unwrap(),
+                original
+            );
+        }
+        assert!(!queued.try_exists().unwrap());
+        let remaining = ContentSyncRepo::get_pending_file_removals(&conn).unwrap();
+        assert_eq!(queue_paths(&remaining), [deferred.to_str().unwrap()]);
+        assert_eq!(std::fs::read(deferred).unwrap(), original);
+        for path in stale {
+            assert!(
+                !path.try_exists().unwrap(),
+                "stale fixture not removed: {path:?}"
+            );
+        }
+        assert!(fresh.is_file());
+    }
+
+    #[test]
+    fn file_sweep_lock_serializes_boot_and_retention_after_poison() {
+        use std::sync::{Mutex, TryLockError, mpsc};
+
+        let lock = Mutex::new(());
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("synthetic previous sweep failure");
+        });
+        assert!(poisoned.is_err() && lock.is_poisoned());
+        let db = Database::open_in_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (started, ready) = mpsc::channel();
+        let (contended, observed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let tick_lock = &lock;
+            let tick_db = &db;
+            let dir = tmp.path();
+            let tick = scope.spawn(move || {
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                // Prove contention before letting boot proceed, not by sleeping.
+                assert!(matches!(
+                    tick_lock.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                contended.send(()).unwrap();
+                with_file_sweep_lock(Some(tick_lock), || {
+                    assert!(matches!(
+                        tick_lock.try_lock(),
+                        Err(TryLockError::WouldBlock)
+                    ));
+                    retention_sweep_tick(tick_db, dir, None);
+                });
+            });
+            with_file_sweep_lock(Some(&lock), || {
+                started.send(()).unwrap();
+                observed.recv_timeout(Duration::from_secs(5)).unwrap();
+                run_boot_file_sweeps(&db, dir);
+            });
+            tick.join().unwrap();
+        });
+    }
 
     /// Insert a recording whose `created_at` is `days` days in the past.
     /// The connection must be scoped and dropped by the caller before any

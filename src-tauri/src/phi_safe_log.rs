@@ -8,14 +8,14 @@
 //! `tracing::*` in deletion, sweep, cleanup-drain, or content-sync paths.
 //!
 //! Every helper here returns ONLY static variant names (`&'static str`) or
-//! numeric SQLite extended error codes (`i32`) — never dynamic error text,
+//! numeric SQLite or OS error codes (`i32`) — never dynamic error text,
 //! paths, or patient/file identifiers.
 
 use std::io::ErrorKind;
 
 use medical_core::error::AppError;
 use medical_db::DbError;
-use medical_db::file_identity::PinError;
+use medical_db::file_identity::{PinError, UnlinkError};
 use medical_db::ownership::ArtifactGuardError;
 use medical_security::file_crypto::FileCryptoError;
 
@@ -100,6 +100,29 @@ pub(crate) fn pin_error_io_kind(err: &PinError) -> &'static str {
         PinError::Io(e) => io_error_kind(e),
         _ => "none",
     }
+}
+
+pub(crate) fn pin_error_os_errno(err: &PinError) -> i32 {
+    match err {
+        PinError::Io(e) => io_raw_os_error(e),
+        _ => 0,
+    }
+}
+
+/// Keep the failure stage distinct from the underlying OS error kind.
+pub(crate) fn unlink_error_kind(err: &UnlinkError) -> &'static str {
+    match err {
+        UnlinkError::PreStatFailed(_) => "pre_unlink_stat_failed",
+        UnlinkError::IdentityChangedBeforeDelete => "identity_changed_before_delete",
+        UnlinkError::UnlinkOs(_) => "unlink_os_failed",
+        UnlinkError::PostUnlinkStatFailed(_) => "post_unlink_stat_failed",
+        UnlinkError::PostUnlinkLinkCountUnchanged { .. } => "post_unlink_link_count_unchanged",
+    }
+}
+
+/// A synthetic I/O error has no OS code; never fall back to its message.
+pub(crate) fn io_raw_os_error(err: &std::io::Error) -> i32 {
+    err.raw_os_error().unwrap_or(0)
 }
 
 /// Static discriminant for a [`FileCryptoError`].
