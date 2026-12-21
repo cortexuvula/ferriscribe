@@ -45,7 +45,7 @@ function getDarkMediaQuery(): MediaQueryList | null {
 function resolvePreference(
   pref: ThemePreference,
   mediaQuery: MediaQueryList | null,
-  fallbackResolved: ResolvedTheme = 'light',
+  fallbackResolved: ResolvedTheme = 'dark',
 ): ResolvedTheme {
   if (pref === 'light' || pref === 'dark') {
     return pref;
@@ -63,8 +63,8 @@ function applyDomTheme(resolved: ResolvedTheme): void {
 }
 
 export class ThemeStore {
-  preference = $state<ThemePreference>('system');
-  resolved = $state<ResolvedTheme>('light');
+  preference = $state<ThemePreference>('dark');
+  resolved = $state<ResolvedTheme>('dark');
 
   private mediaQuery: MediaQueryList | null = null;
   private onMediaChange: ((event: MediaQueryListEvent) => void) | null = null;
@@ -72,10 +72,10 @@ export class ThemeStore {
   constructor() {
     const storedPref = safeGetStorage(THEME_PREF_STORAGE_KEY);
     const storedResolved = safeGetStorage(THEME_RESOLVED_STORAGE_KEY);
-    const initialPref: ThemePreference = isThemePreference(storedPref) ? storedPref : 'system';
+    const initialPref: ThemePreference = isThemePreference(storedPref) ? storedPref : 'dark';
     const fallbackResolved: ResolvedTheme = isResolvedTheme(storedResolved)
       ? storedResolved
-      : 'light';
+      : 'dark';
 
     this.mediaQuery = getDarkMediaQuery();
     this.preference = initialPref;
@@ -100,7 +100,7 @@ export class ThemeStore {
   }
 
   set(value: ThemePreference): void {
-    const pref: ThemePreference = isThemePreference(value) ? value : 'system';
+    const pref: ThemePreference = isThemePreference(value) ? value : 'dark';
     const nextResolved = resolvePreference(pref, this.mediaQuery ?? getDarkMediaQuery(), this.resolved);
     this.preference = pref;
     this.resolved = nextResolved;

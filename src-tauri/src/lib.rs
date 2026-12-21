@@ -366,7 +366,7 @@ pub fn run() {
         if !app_state_managed {
             crate::commands::settings::apply_window_theme(
                 app.handle(),
-                medical_core::types::settings::Theme::System,
+                medical_core::types::settings::Theme::default(),
             );
             // Protect recovery / fatal / Maintenance Restore Mode windows from
             // native close (red X / Cmd+W) while a restore or recovery holds

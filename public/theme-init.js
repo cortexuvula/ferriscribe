@@ -1,7 +1,7 @@
 // Pre-paint theme hydration (loaded synchronously in <head>, CSP-safe under script-src 'self').
 // Reads the non-PHI UI theme preference cached in localStorage so first paint —
 // including early DatabaseRecoveryDialog / FatalErrorDialog boots — matches the
-// user's saved or OS theme with zero flash of unstyled/wrong-theme content.
+// user's saved theme (defaulting to dark when unset) with zero flash of wrong-theme content.
 (function () {
   if (
     window.location.hash === '#ocr-progress' ||
@@ -10,7 +10,7 @@
     return;
   }
 
-  var pref = 'system';
+  var pref = 'dark';
   var cachedResolved = null;
   try {
     var stored = window.localStorage.getItem('ferriscribe:theme-pref');
@@ -33,7 +33,7 @@
       ? 'dark'
       : 'light';
   } else {
-    resolved = cachedResolved || 'light';
+    resolved = cachedResolved || 'dark';
   }
 
   document.documentElement.dataset.theme = resolved;

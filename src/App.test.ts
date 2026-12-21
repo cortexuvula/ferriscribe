@@ -397,7 +397,7 @@ describe('App.svelte first-boot gating & privacy timing', () => {
       tos_accepted_at: '2026-12-13T10:00:00.000Z',
       onboarding_completed: true,
       sync_content: true,
-      theme: 'system',
+      theme: 'dark',
     });
 
     const { unmount } = render(App);
@@ -406,7 +406,7 @@ describe('App.svelte first-boot gating & privacy timing', () => {
     expect(mockStopBackgroundSync).not.toHaveBeenCalled();
 
     // Unrelated setting edit (theme) must NOT restart or stop the 5-min timer.
-    await settings.updateField('theme', 'dark');
+    await settings.updateField('theme', 'light');
     expect(mockStartBackgroundSync).toHaveBeenCalledTimes(1);
     expect(mockStopBackgroundSync).not.toHaveBeenCalled();
 
@@ -436,7 +436,7 @@ describe('App.svelte first-boot gating & privacy timing', () => {
       tos_accepted_at: '2026-12-13T10:00:00.000Z',
       onboarding_completed: true,
       medical_dict_enabled: true,
-      theme: 'system',
+      theme: 'dark',
     });
 
     render(App);
@@ -449,7 +449,7 @@ describe('App.svelte first-boot gating & privacy timing', () => {
     mockRequestSpellcheckRescan.mockClear();
 
     // Unrelated settings edits must NOT trigger setMedicalEnabled or requestSpellcheckRescan.
-    await settings.updateField('theme', 'dark');
+    await settings.updateField('theme', 'light');
     await settings.updateField('rsvp_wpm', 420);
     expect(mockSetMedicalEnabled).not.toHaveBeenCalled();
     expect(mockRequestSpellcheckRescan).not.toHaveBeenCalled();

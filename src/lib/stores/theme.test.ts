@@ -76,31 +76,35 @@ describe('ThemeStore', () => {
     vi.unstubAllGlobals();
   });
 
-  it('defaults to system preference and resolves from matchMedia (dark OS)', () => {
+  it('defaults to dark preference regardless of OS matchMedia (dark OS)', () => {
     createMockMatchMedia(true);
     const store = makeStore();
 
-    expect(store.preference).toBe('system');
+    expect(store.preference).toBe('dark');
     expect(store.resolved).toBe('dark');
     expect(store.current).toBe('dark');
     expect(document.documentElement.dataset.theme).toBe('dark');
   });
 
-  it('defaults to system preference and resolves from matchMedia (light OS)', () => {
+  it('defaults to dark preference regardless of OS matchMedia (light OS)', () => {
     createMockMatchMedia(false);
     const store = makeStore();
 
-    expect(store.preference).toBe('system');
-    expect(store.resolved).toBe('light');
-    expect(store.current).toBe('light');
-    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(store.preference).toBe('dark');
+    expect(store.resolved).toBe('dark');
+    expect(store.current).toBe('dark');
+    expect(document.documentElement.dataset.theme).toBe('dark');
   });
 
-  it('follows live matchMedia change events when preference is system', () => {
+  it('follows live matchMedia change events when preference is explicitly set to system', () => {
     const mock = createMockMatchMedia(false);
     const store = makeStore();
 
+    store.set('system');
+    expect(store.preference).toBe('system');
     expect(store.resolved).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('light');
+
     mock.setMatches(true);
     expect(store.preference).toBe('system');
     expect(store.resolved).toBe('dark');
@@ -127,11 +131,18 @@ describe('ThemeStore', () => {
     expect(store.preference).toBe('dark');
     expect(store.resolved).toBe('dark');
     expect(document.documentElement.dataset.theme).toBe('dark');
+
+    store.set('light');
+    mock.setMatches(true);
+    expect(store.preference).toBe('light');
+    expect(store.resolved).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('light');
   });
 
   it('dispose() removes the matchMedia listener so OS changes stop firing', () => {
     const mock = createMockMatchMedia(false);
     const store = makeStore();
+    store.set('system');
 
     expect(mock.listenerCount()).toBe(1);
     store.dispose();
@@ -144,23 +155,29 @@ describe('ThemeStore', () => {
   it('caches preference and resolved theme in localStorage and hydrates on construction', () => {
     createMockMatchMedia(false);
     const first = makeStore();
-    first.set('dark');
+    first.set('light');
 
-    expect(window.localStorage.getItem(THEME_PREF_STORAGE_KEY)).toBe('dark');
-    expect(window.localStorage.getItem(THEME_RESOLVED_STORAGE_KEY)).toBe('dark');
+    expect(window.localStorage.getItem(THEME_PREF_STORAGE_KEY)).toBe('light');
+    expect(window.localStorage.getItem(THEME_RESOLVED_STORAGE_KEY)).toBe('light');
 
-    const hydrated = makeStore();
-    expect(hydrated.preference).toBe('dark');
-    expect(hydrated.resolved).toBe('dark');
-    expect(document.documentElement.dataset.theme).toBe('dark');
+    const hydratedLight = makeStore();
+    expect(hydratedLight.preference).toBe('light');
+    expect(hydratedLight.resolved).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('light');
+
+    first.set('system');
+    const hydratedSystem = makeStore();
+    expect(hydratedSystem.preference).toBe('system');
+    expect(hydratedSystem.resolved).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('light');
   });
 
   it('toggle() flips explicit light/dark from resolved theme and returns the new value', () => {
-    createMockMatchMedia(true);
+    createMockMatchMedia(false);
     const store = makeStore();
 
-    // Currently system -> resolved dark; toggle should switch to explicit light.
-    expect(store.preference).toBe('system');
+    // Default dark -> toggle switches to explicit light.
+    expect(store.preference).toBe('dark');
     expect(store.resolved).toBe('dark');
 
     const next1 = store.toggle();
@@ -176,6 +193,12 @@ describe('ThemeStore', () => {
     expect(store.resolved).toBe('dark');
     expect(store.current).toBe('dark');
     expect(document.documentElement.dataset.theme).toBe('dark');
+
+    // From system (resolved light on light OS) -> toggle switches to explicit dark.
+    store.set('system');
+    expect(store.resolved).toBe('light');
+    expect(store.toggle()).toBe('dark');
+    expect(store.preference).toBe('dark');
   });
 
   it('exported singleton supports set, toggle, and current backwards compatibility', () => {
@@ -205,25 +228,44 @@ describe('public/theme-init.js pre-paint hydration', () => {
     vi.unstubAllGlobals();
   });
 
-  it('applies explicit cached theme synchronously before paint', () => {
+  it('defaults to dark synchronously before paint when localStorage has no saved preference', () => {
     createMockMatchMedia(false);
-    window.localStorage.setItem(THEME_PREF_STORAGE_KEY, 'dark');
 
     // Execute the exact CSP-safe script shipped in public/theme-init.js
     new Function(initScript)();
     expect(document.documentElement.dataset.theme).toBe('dark');
   });
 
-  it('resolves system preference via matchMedia when unset or system', () => {
+  it('applies explicit cached light and dark themes synchronously before paint', () => {
+    createMockMatchMedia(true);
+    window.localStorage.setItem(THEME_PREF_STORAGE_KEY, 'light');
+    new Function(initScript)();
+    expect(document.documentElement.dataset.theme).toBe('light');
+
+    delete document.documentElement.dataset.theme;
+    createMockMatchMedia(false);
+    window.localStorage.setItem(THEME_PREF_STORAGE_KEY, 'dark');
+    new Function(initScript)();
+    expect(document.documentElement.dataset.theme).toBe('dark');
+  });
+
+  it('resolves explicit system preference via matchMedia', () => {
+    window.localStorage.setItem(THEME_PREF_STORAGE_KEY, 'system');
     createMockMatchMedia(true);
     new Function(initScript)();
     expect(document.documentElement.dataset.theme).toBe('dark');
 
     delete document.documentElement.dataset.theme;
     createMockMatchMedia(false);
-    window.localStorage.setItem(THEME_PREF_STORAGE_KEY, 'system');
     new Function(initScript)();
     expect(document.documentElement.dataset.theme).toBe('light');
+  });
+
+  it('falls back to dark when system preference is set without matchMedia or cached resolution', () => {
+    vi.stubGlobal('matchMedia', undefined);
+    window.localStorage.setItem(THEME_PREF_STORAGE_KEY, 'system');
+    new Function(initScript)();
+    expect(document.documentElement.dataset.theme).toBe('dark');
   });
 
   it('skips setting data-theme on isolated #ocr-progress and #screen-region-overlay hash routes', () => {
