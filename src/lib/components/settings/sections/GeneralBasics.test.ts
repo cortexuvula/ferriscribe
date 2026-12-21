@@ -21,16 +21,16 @@ const initial = JSON.parse(JSON.stringify(settings.state));
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  vi.mocked(getSettings).mockResolvedValue({ ...initial, theme: 'system' });
+  vi.mocked(getSettings).mockResolvedValue({ ...initial });
   vi.mocked(saveSettings).mockResolvedValue(undefined);
   await settings.load();
-  theme.set('system');
+  theme.set('dark');
 });
 
 afterEach(cleanup);
 
 describe('GeneralBasics theme segmented radiogroup', () => {
-  it('renders an accessible 3-option radiogroup with System selected by default', () => {
+  it('renders an accessible 3-option radiogroup with Dark selected by default', () => {
     render(GeneralBasics);
     const group = screen.getByRole('radiogroup', { name: 'Theme' });
     expect(group).toBeTruthy();
@@ -39,23 +39,32 @@ describe('GeneralBasics theme segmented radiogroup', () => {
     const lightRadio = screen.getByRole('radio', { name: /Light/ });
     const darkRadio = screen.getByRole('radio', { name: /Dark/ });
 
-    expect(systemRadio.getAttribute('aria-checked')).toBe('true');
-    expect(systemRadio.getAttribute('tabindex')).toBe('0');
+    expect(darkRadio.getAttribute('aria-checked')).toBe('true');
+    expect(darkRadio.getAttribute('tabindex')).toBe('0');
+    expect(systemRadio.getAttribute('aria-checked')).toBe('false');
+    expect(systemRadio.getAttribute('tabindex')).toBe('-1');
     expect(lightRadio.getAttribute('aria-checked')).toBe('false');
     expect(lightRadio.getAttribute('tabindex')).toBe('-1');
-    expect(darkRadio.getAttribute('aria-checked')).toBe('false');
-    expect(darkRadio.getAttribute('tabindex')).toBe('-1');
   });
 
-  it('switches theme immediately on click and persists via settings.updateField', async () => {
+  it('switches theme immediately on click to light or system and persists via settings.updateField', async () => {
     render(GeneralBasics);
-    const darkRadio = screen.getByRole('radio', { name: /Dark/ });
-    await fireEvent.click(darkRadio);
+    const lightRadio = screen.getByRole('radio', { name: /Light/ });
+    await fireEvent.click(lightRadio);
 
-    expect(theme.preference).toBe('dark');
-    expect(theme.resolved).toBe('dark');
-    expect(darkRadio.getAttribute('aria-checked')).toBe('true');
+    expect(theme.preference).toBe('light');
+    expect(theme.resolved).toBe('light');
+    expect(lightRadio.getAttribute('aria-checked')).toBe('true');
     await waitFor(() => expect(saveSettings).toHaveBeenCalledTimes(1));
+    expect(saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({ theme: 'light' }));
+
+    const systemRadio = screen.getByRole('radio', { name: /System/ });
+    await fireEvent.click(systemRadio);
+
+    expect(theme.preference).toBe('system');
+    expect(systemRadio.getAttribute('aria-checked')).toBe('true');
+    await waitFor(() => expect(saveSettings).toHaveBeenCalledTimes(2));
+    expect(saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({ theme: 'system' }));
   });
 
   it('supports keyboard arrow, Home, and End navigation across options', async () => {
@@ -64,7 +73,12 @@ describe('GeneralBasics theme segmented radiogroup', () => {
     const lightRadio = screen.getByRole('radio', { name: /Light/ });
     const darkRadio = screen.getByRole('radio', { name: /Dark/ });
 
-    systemRadio.focus();
+    darkRadio.focus();
+    await fireEvent.keyDown(darkRadio, { key: 'ArrowRight' });
+    expect(systemRadio.getAttribute('aria-checked')).toBe('true');
+    expect(document.activeElement).toBe(systemRadio);
+    expect(theme.preference).toBe('system');
+
     await fireEvent.keyDown(systemRadio, { key: 'ArrowRight' });
     expect(lightRadio.getAttribute('aria-checked')).toBe('true');
     expect(document.activeElement).toBe(lightRadio);

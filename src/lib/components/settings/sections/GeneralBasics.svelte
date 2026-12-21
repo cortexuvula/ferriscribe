@@ -16,7 +16,7 @@
     { value: 'dark', label: 'Dark', desc: 'Low light' },
   ];
 
-  const currentTheme = $derived<ThemePreference>(settings.state.theme ?? 'system');
+  const currentTheme = $derived<ThemePreference>(settings.state.theme ?? 'dark');
 
   async function selectTheme(next: ThemePreference) {
     if (next === currentTheme) return;

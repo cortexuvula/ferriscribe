@@ -9,7 +9,7 @@ interface QueuedWrite {
 }
 
 const defaults: AppConfig = {
-  theme: 'system',
+  theme: 'dark',
   language: 'en-US',
   translation_provider_language: 'en',
   translation_patient_language: '',

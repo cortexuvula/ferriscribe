@@ -172,6 +172,29 @@ describe('OnboardingWizard', () => {
     expect(dialog.textContent).toContain('Step 1 of 9 — Welcome');
   });
 
+  it('always scopes data-theme="dark" on the onboarding overlay even when the app is in light mode', async () => {
+    const prevTheme = document.documentElement.dataset.theme;
+    document.documentElement.dataset.theme = 'light';
+    try {
+      const { container } = render(OnboardingWizard);
+      const overlay = container.querySelector('.onboarding-overlay');
+      expect(overlay?.getAttribute('data-theme')).toBe('dark');
+      const dialog = screen.getByRole('dialog');
+      expect(dialog.closest('[data-theme="dark"]')).toBe(overlay);
+
+      // Selecting Light in StepWelcome updates app theme preference while keeping onboarding dark.
+      const lightRadio = screen.getByRole('radio', { name: 'Light' });
+      await fireEvent.click(lightRadio);
+      expect(overlay?.getAttribute('data-theme')).toBe('dark');
+    } finally {
+      if (prevTheme === undefined) {
+        delete document.documentElement.dataset.theme;
+      } else {
+        document.documentElement.dataset.theme = prevTheme;
+      }
+    }
+  });
+
   it('supports Back navigation across pre-branch steps and moves focus to step heading', async () => {
     render(OnboardingWizard);
 

@@ -431,7 +431,7 @@
     font-size: 13px;
     color: var(--text-primary);
     background-color: var(--bg-input);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     box-sizing: border-box;
   }
@@ -511,6 +511,9 @@
     align-items: center;
     gap: 10px;
   }
+  .summary-header strong {
+    color: var(--text-primary);
+  }
   .status-badge {
     width: 24px;
     height: 24px;
@@ -552,7 +555,7 @@
     border-radius: var(--radius-md);
     background-color: var(--warning-bg);
     color: var(--warning-text);
-    border: 1px solid var(--border);
+    border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
     font-size: 12px;
     line-height: 1.45;
   }
@@ -584,7 +587,7 @@
     font-weight: 500;
     color: var(--text-primary);
     background-color: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
   }

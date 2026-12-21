@@ -98,15 +98,18 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     cursor: pointer;
-    transition: border-color 0.15s ease, background-color 0.15s ease;
+    transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
   }
   .mode-card:hover {
     border-color: var(--accent);
+  }
+  .mode-card:hover:not(.selected) {
     background-color: var(--bg-hover);
   }
   .mode-card.selected {
     border-color: var(--accent);
     background-color: var(--accent-light);
+    box-shadow: 0 0 0 1px var(--accent);
   }
   .mode-icon {
     font-size: 24px;
@@ -141,7 +144,7 @@
     font-weight: 500;
     color: var(--text-primary);
     background-color: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
   }

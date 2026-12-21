@@ -647,7 +647,7 @@ mod tests {
         assert!(stt_config_changed(&before, &after));
         assert!(stt_config_changed(&after, &before));
         let unrelated = AppConfig {
-            theme: Theme::Dark,
+            theme: Theme::Light,
             ..before.clone()
         };
         assert!(!stt_config_changed(&before, &unrelated));
@@ -755,6 +755,11 @@ mod tests {
 
     #[test]
     fn resolve_window_theme_maps_all_variants_to_native_chrome_and_bg() {
+        assert_eq!(Theme::default(), Theme::Dark);
+        assert_eq!(
+            resolve_window_theme(Theme::default(), None),
+            (Some(tauri::Theme::Dark), Some(DARK_WINDOW_BG))
+        );
         assert_eq!(
             resolve_window_theme(Theme::Light, None),
             (Some(tauri::Theme::Light), Some(LIGHT_WINDOW_BG))
@@ -772,6 +777,16 @@ mod tests {
             (None, Some(DARK_WINDOW_BG))
         );
         assert_eq!(resolve_window_theme(Theme::System, None), (None, None));
+    }
+
+    #[test]
+    fn tauri_conf_main_window_defaults_to_dark_theme_and_bg() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../../tauri.conf.json"))
+            .expect("valid tauri.conf.json");
+        let main_window = &conf["app"]["windows"][0];
+        assert_eq!(main_window["theme"], "Dark");
+        assert_eq!(main_window["backgroundColor"], "#1a1b1e");
+        assert_eq!(main_window["visible"], false);
     }
 
     fn safe_tempdir() -> tempfile::TempDir {
@@ -1001,7 +1016,7 @@ mod tests {
         //    later disappears (e.g. unplugged external drive).
         std::fs::remove_dir_all(&good_dir).unwrap();
         let mut unrelated = saved.clone();
-        unrelated.theme = Theme::Dark;
+        unrelated.theme = Theme::Light;
         save_settings_config(&state, &unrelated, None)
             .await
             .expect("unchanged storage_path must not block unrelated saves");

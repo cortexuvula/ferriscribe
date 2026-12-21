@@ -160,6 +160,9 @@
   .mode-card:hover:not(:disabled) {
     border-color: var(--accent);
   }
+  .mode-card:hover:not(:disabled):not(.selected) {
+    background-color: var(--bg-hover);
+  }
   .mode-icon { font-size: 26px; line-height: 1; flex-shrink: 0; }
   .mode-info { display: flex; flex-direction: column; gap: 3px; }
   .mode-info strong { font-size: 14px; color: var(--text-primary); }
@@ -170,6 +173,7 @@
     font-size: 12px;
     color: var(--danger-text);
     background-color: var(--danger-bg);
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
     border-radius: var(--radius-sm);
   }
   .actions {
@@ -192,7 +196,7 @@
     font-weight: 500;
     color: var(--text-primary);
     background-color: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
   }

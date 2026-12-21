@@ -490,7 +490,7 @@
     border-radius: var(--radius-md);
     color: var(--text-primary);
     cursor: pointer;
-    transition: border-color 0.15s ease, background-color 0.15s ease;
+    transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
   }
   .engine-btn strong {
     font-size: 13px;
@@ -502,9 +502,13 @@
   .engine-btn.active {
     border-color: var(--accent);
     background-color: var(--accent-light);
+    box-shadow: 0 0 0 1px var(--accent);
   }
   .engine-btn:hover:not(:disabled) {
     border-color: var(--accent);
+  }
+  .engine-btn:hover:not(:disabled):not(.active) {
+    background-color: var(--bg-hover);
   }
   .engine-btn:disabled {
     opacity: 0.55;
@@ -516,7 +520,7 @@
     border-radius: var(--radius-md);
     background-color: var(--warning-bg);
     color: var(--warning-text);
-    border: 1px solid var(--border);
+    border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
     font-size: 12px;
     line-height: 1.45;
   }
@@ -565,7 +569,7 @@
     font-size: 13px;
     color: var(--text-primary);
     background-color: var(--bg-input);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
   }
   select:focus {
@@ -598,14 +602,16 @@
     padding: 5px 12px;
     font-size: 12px;
     font-weight: 500;
-    color: var(--accent);
+    color: var(--accent-hover);
     background-color: var(--accent-light);
     border: 1px solid var(--accent);
     border-radius: var(--radius-sm);
     cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
   }
   .btn-download:hover:not(:disabled) {
-    background-color: var(--bg-hover);
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
   }
   .btn-download:disabled {
     opacity: 0.6;
@@ -653,7 +659,7 @@
     font-weight: 500;
     color: var(--text-primary);
     background-color: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
   }

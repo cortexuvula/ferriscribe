@@ -134,7 +134,7 @@
   }
 </script>
 
-<div class="onboarding-overlay">
+<div class="onboarding-overlay" data-theme="dark">
   <div
     class="onboarding-card"
     class:wide={isWideStep}
@@ -246,7 +246,14 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background-color: var(--bg-secondary);
+    color-scheme: dark;
+    color: var(--text-primary);
+    background-color: var(--bg-primary);
+    background-image: radial-gradient(
+      ellipse at 50% 0%,
+      color-mix(in srgb, var(--accent) 8%, var(--bg-primary)),
+      var(--bg-primary) 70%
+    );
     padding: 24px;
   }
   .onboarding-card {
@@ -305,7 +312,7 @@
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background-color: var(--border);
+    background-color: var(--border-input);
     transition: background-color 0.15s ease, width 0.15s ease;
   }
   .dot.active {
@@ -322,6 +329,7 @@
     font-size: 12px;
     color: var(--danger-text);
     background-color: var(--danger-bg);
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
     border-radius: var(--radius-sm);
   }
   .step-body {
@@ -362,7 +370,7 @@
     font-weight: 500;
     color: var(--text-primary);
     background-color: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
   }

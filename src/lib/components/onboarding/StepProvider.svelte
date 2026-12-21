@@ -765,9 +765,13 @@
     font-weight: 500;
     color: var(--success-text);
     background-color: var(--success-bg);
-    border: 1px solid var(--border);
+    border: 1px solid color-mix(in srgb, var(--success) 45%, var(--border));
     border-radius: var(--radius-sm);
     cursor: pointer;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .detect-chip:hover {
+    border-color: var(--accent);
   }
   .detect-chip.active {
     border-color: var(--accent);
@@ -783,7 +787,7 @@
   .callout.warning {
     background-color: var(--warning-bg);
     color: var(--warning-text);
-    border: 1px solid var(--border);
+    border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
   }
   .callout p {
     margin: 0 0 8px;
@@ -835,7 +839,7 @@
     font-size: 13px;
     color: var(--text-primary);
     background-color: var(--bg-input);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     box-sizing: border-box;
   }
@@ -887,7 +891,7 @@
     font-weight: 500;
     color: var(--text-primary);
     background-color: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
   }
