@@ -9,6 +9,18 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.95.0] — 2026-12-21 — Dark default theme & dark-themed onboarding
+
+Defaults new installs to the dark theme across native window chrome, pre-paint
+hydration, and application settings, and renders the onboarding wizard and
+terms gate consistently in dark mode with WCAG-compliant contrast.
+
+### Changed
+- **Dark theme as the default (`crates/core/src/types/settings.rs`, `src-tauri/tauri.conf.json`, `src-tauri/src/lib.rs`, `public/theme-init.js`, `src/lib/stores/theme.svelte.ts`, `src/lib/stores/settings.svelte.ts`, `GeneralBasics.svelte`):**
+  Changed `Theme::default()` from `System` to `Dark`, defaulted the main Tauri window to `"theme": "Dark"` with `"backgroundColor": "#1a1b1e"` to eliminate pre-paint white flash on startup, updated recovery/fatal boot fallback and pre-paint `theme-init.js` to default to `'dark'`, and preserved explicit `'light'` and `'system'` user preferences with live `matchMedia` tracking.
+- **Always-dark onboarding & first-run gate (`OnboardingWizard.svelte`, `TermsGate.svelte`, `src/app.css`, `src/lib/components/onboarding/Step*.svelte`):**
+  Scoped `data-theme="dark"`, `color-scheme: dark`, and `color: var(--text-primary)` on `OnboardingWizard` and `TermsGate` so onboarding always renders dark-themed (including when re-opened from Settings while the app is in Light mode), removed hardcoded color literals, upgraded low-contrast input/button borders to `--border-input` (≥ 3:1), and aligned `StepBackup` and step callout surfaces with dark theme tokens.
+
 ## [0.94.2] — 2026-12-21 — Stop-to-transcribe busy race, background boot sweeps & typed unlink diagnostics
 
 Fixes three field reliability issues observed on v0.94.1 (#209):
