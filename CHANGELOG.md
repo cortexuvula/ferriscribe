@@ -9,6 +9,18 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.94.2] — 2026-12-21 — Stop-to-transcribe busy race, background boot sweeps & typed unlink diagnostics
+
+Fixes three field reliability issues observed on v0.94.1 (#209):
+
+### Fixed
+- **Stop-recording → transcription/SOAP immediate "busy with maintenance" error (`commands/transcription/inner.rs`):**
+  `stop_recording` spawns background encryption that holds `ArtifactAccess::Mutation` for several seconds while encrypting and verifying the WAV, causing the immediately triggered `process_recording` pipeline to fail on a single non-blocking `ArtifactAccess::Capture` attempt and require a manual Retry. Added a bounded, cancel-aware async wait (`load_audio_data_guarded_with_retry`) that sleeps outside `spawn_blocking`, wakes immediately on Cancel/Quit, re-verifies active recording state and any relocated audio path under the acquired `Capture` lease, and preserves full finalized ciphertext SHA-256 verification.
+- **Slow startup blocking on boot file sweeps (`state.rs`, `sweeps.rs`, `lib.rs`, `commands/recordings.rs`, `commands/audio.rs`):**
+  Moved the seven boot file sweeps (`encryption_pending_sweep`, `pending_file_removals_sweep`, `orphaned_wav_sweep`, `orphaned_enc_sweep`, `translation_wav_sweep`, `capture_tmp_sweep`, `orphaned_transcripts_sweep`) out of synchronous `AppState::initialize` into a background startup task serialized with the retention sweeper via `AppState::file_sweep_lock`, while hardening import encryption idempotency, orphan `.enc` live-ownership revalidation, and bounded same-session retry on busy encryption.
+- **Misleading cleanup `unlink_failed` / `io_kind="other"` warnings (`crates/db/src/file_identity.rs`, `cleanup_drain.rs`, `phi_safe_log.rs`):**
+  Introduced typed `UnlinkError` and distinct PHI-safe log categories with numeric `os_errno` so genuine OS unlink errors are distinguished from post-unlink link-count/stat verification checks while preserving fail-closed durable `Pending` retries.
+
 ## [0.93.1] — 2026-12-16 — Backup SMB durability, recovery sheet printing & AI stream stall fixes
 
 Fixes three user-facing reliability bugs across backup anchor promotion on network
