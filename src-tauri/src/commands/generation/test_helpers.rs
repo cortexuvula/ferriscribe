@@ -128,6 +128,7 @@ async fn build_test_state_inner(
         db,
         keys: Arc::new(keys),
         data_dir: std::path::PathBuf::from("/tmp/test-data"),
+        file_sweep_lock: Default::default(),
         recording_active: Arc::new(Mutex::new(false)),
         pending_edit: Arc::new(Mutex::new(None)),
         edit_coordinator,

@@ -956,6 +956,7 @@ mod tests {
             db,
             keys: std::sync::Arc::new(keys),
             data_dir: std::path::PathBuf::from("/tmp/quit-test-data"),
+            file_sweep_lock: Default::default(),
             recording_active: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
             pending_edit: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             ai_providers: std::sync::Arc::new(tokio::sync::Mutex::new(

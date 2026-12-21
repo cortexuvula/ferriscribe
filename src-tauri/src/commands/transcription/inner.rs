@@ -2,6 +2,7 @@
 //! plus the speaker-attributed transcript formatter it relies on.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use tauri::Emitter;
@@ -14,9 +15,9 @@ use medical_core::types::stt::{
     AudioData, PrecomputedDiarization, PrecomputedSpeakerTurn, SttConfig, Transcript,
     TranscriptSegment,
 };
-use medical_db::audio_artifacts::{AudioArtifactsRepo, EvidenceCategory};
+use medical_db::audio_artifacts::{AudioArtifactsRepo, AudioLifecycle, EvidenceCategory};
 use medical_db::content_identity::ContentField;
-use medical_db::ownership::{ArtifactAccess, try_acquire_artifact_guard};
+use medical_db::ownership::{ArtifactAccess, ArtifactGuardError, try_acquire_artifact_guard};
 use medical_db::recordings::RecordingsRepo;
 use medical_db::vocabulary::VocabularyRepo;
 use medical_processing::vocabulary_corrector;
@@ -183,9 +184,7 @@ pub async fn transcribe_recording_inner(
     .await
     .map_err(crate::commands::join_err)??;
 
-    let wav_path = if recording.audio_path.exists() {
-        recording.audio_path.clone()
-    } else {
+    if !recording.audio_path.exists() {
         // The stored path may be stale (user changed storage_path setting or
         // moved files). Try the current recordings directory by filename
         // (offloading the settings DB lookup onto `spawn_blocking`).
@@ -281,7 +280,6 @@ pub async fn transcribe_recording_inner(
                             ));
                         }
                     }
-                    candidate
                 } else {
                     let err_msg = "WAV file not found for recording".to_string();
                     return Err(AppError::processing(
@@ -300,54 +298,38 @@ pub async fn transcribe_recording_inner(
                 mark_recording_failed(&app, &state.db, recording, err_msg).await,
             ));
         }
-    };
+    }
 
-    // Query persisted audio artifact lifecycle/digest AND load/decode the WAV
-    // inside ONE `spawn_blocking` task while holding `ArtifactAccess::Capture`
-    // so FINALIZED recordings verify their ciphertext SHA-256 atomically
-    // against concurrent relocations, encryptions, or purge shreds (#23 /
-    // R2-4 / P2-24 / P1-27).
-    let audio = {
-        let db = Arc::clone(&state.db);
-        let data_dir = state.data_dir.clone();
-        let rec_id = recording.id;
-        let wav_path_clone = wav_path.clone();
-        match tokio::task::spawn_blocking(move || -> AppResult<AudioData> {
-            let _capture_guard = try_acquire_artifact_guard(&data_dir, ArtifactAccess::Capture)
-                .map_err(|e| match e {
-                    medical_db::ownership::ArtifactGuardError::Busy => AppError::audio(
-                        "Audio files are temporarily busy with maintenance — please try again in a moment."
-                            .to_string(),
-                    ),
-                    other => AppError::audio(format!("Cannot guard audio read: {other}")),
-                })?;
-            let conn = db.conn()?;
-            let artifact = medical_db::audio_artifacts::AudioArtifactsRepo::state(&conn, &rec_id)?;
-            let require_encrypted = artifact.as_ref().is_some_and(|s| {
-                s.lifecycle == medical_db::audio_artifacts::AudioLifecycle::Finalized
-            });
-            let expected_ciphertext_sha256 = artifact.and_then(|s| s.ciphertext_sha256);
-            load_wav_to_audio_data_checked(
-                &wav_path_clone,
-                require_encrypted,
-                expected_ciphertext_sha256.as_deref(),
-            )
-        })
-        .await
-        {
-            Ok(Ok(audio)) => audio,
-            Ok(Err(e)) => {
-                let err_msg = unwrap_app_error_message(e);
-                return Err(AppError::processing(
-                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
-                ));
-            }
-            Err(e) => {
-                let err_msg = format!("Task join error: {e}");
-                return Err(AppError::Other(
-                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
-                ));
-            }
+    // Stop-time encryption may still own Mutation. Defer the read without
+    // blocking a worker or marking a transient conflict as Failed.
+    let audio = match load_audio_data_guarded_with_retry(
+        &state.db,
+        &state.data_dir,
+        &recording,
+        &cancel_token,
+        ARTIFACT_CAPTURE_WAIT_BUDGET,
+        ARTIFACT_CAPTURE_POLL_INTERVAL,
+        || tracing::debug!(access = ?ArtifactAccess::Capture, "Transcription deferred while audio artifacts are busy"),
+    )
+    .await
+    {
+        Ok(audio) => audio,
+        Err(AppError::Cancelled) => {
+            let err_msg = "Transcription cancelled before STT start".to_string();
+            mark_recording_failed_db_only(&state.db, recording, err_msg).await;
+            let _ = app.emit("transcription-progress", "failed");
+            return Err(AppError::Cancelled);
+        }
+        Err(AppError::Other(err_msg)) => {
+            return Err(AppError::Other(
+                mark_recording_failed(&app, &state.db, recording, err_msg).await,
+            ));
+        }
+        Err(e) => {
+            let err_msg = unwrap_app_error_message(e);
+            return Err(AppError::processing(
+                mark_recording_failed(&app, &state.db, recording, err_msg).await,
+            ));
         }
     };
 
@@ -935,6 +917,87 @@ pub async fn transcribe_recording_inner(
                 job_id: Some(job_id),
                 conflict_reason: Some(conflict_reason),
             })
+        }
+    }
+}
+
+const ARTIFACT_CAPTURE_WAIT_BUDGET: Duration = Duration::from_secs(60);
+const ARTIFACT_CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Only contention is retryable. Once Capture succeeds, recheck membership,
+/// read the latest evidence and decode under that same lease. The deadline
+/// bounds contention, not a successful read of a large recording.
+async fn load_audio_data_guarded_with_retry(
+    db: &Arc<medical_db::Database>,
+    data_dir: &std::path::Path,
+    recording: &medical_core::types::recording::Recording,
+    cancel_token: &CancellationToken,
+    wait_budget: Duration,
+    poll_interval: Duration,
+    on_first_busy: impl FnOnce(),
+) -> AppResult<AudioData> {
+    enum CaptureAttempt {
+        Busy,
+        Loaded(AudioData),
+    }
+
+    let mut on_first_busy = Some(on_first_busy);
+    let deadline = tokio::time::Instant::now() + wait_budget;
+    loop {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let db = Arc::clone(db);
+        let data_dir = data_dir.to_owned();
+        let rec_id = recording.id;
+        let wav_path = recording.audio_path.clone();
+        let attempt = tokio::task::spawn_blocking(move || -> AppResult<CaptureAttempt> {
+            let _capture_guard =
+                match try_acquire_artifact_guard(&data_dir, ArtifactAccess::Capture) {
+                    Ok(guard) => guard,
+                    Err(ArtifactGuardError::Busy) => return Ok(CaptureAttempt::Busy),
+                    Err(other) => {
+                        return Err(AppError::audio(format!("Cannot guard audio read: {other}")));
+                    }
+                };
+            let conn = db.conn()?;
+            let active = RecordingsRepo::get_by_id_active(&conn, &rec_id)?;
+            // Prefer the freshly-committed path under Capture (picks up any
+            // relocation while waiting), falling back to the pre-resolved path
+            // only if a stale-path relocation was deferred earlier.
+            let effective_path = if active.audio_path.exists() {
+                active.audio_path
+            } else {
+                wav_path
+            };
+            let artifact = AudioArtifactsRepo::state(&conn, &rec_id)?;
+            let require_encrypted = artifact
+                .as_ref()
+                .is_some_and(|s| s.lifecycle == AudioLifecycle::Finalized);
+            let expected_ciphertext_sha256 = artifact.and_then(|s| s.ciphertext_sha256);
+            load_wav_to_audio_data_checked(
+                &effective_path,
+                require_encrypted,
+                expected_ciphertext_sha256.as_deref(),
+            )
+            .map(CaptureAttempt::Loaded)
+        })
+        .await
+        .map_err(crate::commands::join_err)??;
+
+        if let CaptureAttempt::Loaded(audio) = attempt {
+            return Ok(audio);
+        }
+        if let Some(notify) = on_first_busy.take() {
+            notify();
+        }
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => return Err(AppError::audio(
+                "Audio files are temporarily busy with maintenance — please try again in a moment.",
+            )),
+            _ = tokio::time::sleep(poll_interval) => {}
         }
     }
 }
@@ -1690,6 +1753,214 @@ impl DiarizationOutcome {
             Some(code) => serde_json::Value::String(code.to_string()),
             None => serde_json::Value::Null,
         }
+    }
+}
+
+#[cfg(test)]
+mod capture_wait_tests {
+    use super::*;
+    use medical_core::types::recording::Recording;
+    use medical_db::audio_artifacts::{AudioObligation, AudioPlacement};
+
+    struct Fixture {
+        rt: tokio::runtime::Runtime,
+        dir: tempfile::TempDir,
+        db: Arc<medical_db::Database>,
+        rec: Recording,
+        cancel: CancellationToken,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+            let rec = Recording::new("stop.wav", dir.path().join("stop.wav"));
+            RecordingsRepo::insert(&db.conn().unwrap(), &rec).unwrap();
+            Self {
+                rt: tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap(),
+                dir,
+                db,
+                rec,
+                cancel: CancellationToken::new(),
+            }
+        }
+
+        fn mutation(&self) -> medical_db::ownership::ArtifactLease {
+            try_acquire_artifact_guard(self.dir.path(), ArtifactAccess::Mutation).unwrap()
+        }
+
+        // Pause the current-thread runtime only after a real Busy, not after an
+        // arbitrary sleep. The writer and mock guard stay in synchronous code.
+        fn load_after_busy(
+            &self,
+            poll: Duration,
+            after_busy: impl FnOnce(),
+        ) -> AppResult<AudioData> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut load = std::pin::pin!(load_audio_data_guarded_with_retry(
+                &self.db,
+                self.dir.path(),
+                &self.rec,
+                &self.cancel,
+                Duration::from_secs(30),
+                poll,
+                || tx.send(()).unwrap(),
+            ));
+            self.rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    result = rx => result.expect("first Busy"),
+                    result = &mut load => panic!("load returned before deferring: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("no Busy observed"),
+                }
+            });
+            after_busy();
+            self.rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), load)
+                    .await
+                    .expect("load stalled")
+            })
+        }
+    }
+
+    #[test]
+    fn capture_wait_loads_finalized_wav_and_checks_digest() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xCC; 32]);
+        let samples = [0.0_f32, -0.25, 0.5, 1.0];
+        for (tamper, relocate) in [(false, false), (true, false), (false, true)] {
+            let f = Fixture::new();
+            let mutation = f.mutation();
+            let path = &f.rec.audio_path;
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::create(path, spec).unwrap();
+            for sample in samples {
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+            let id = f.rec.id;
+            let category = EvidenceCategory::LocalCapture;
+            let generation = {
+                let conn = f.db.conn().unwrap();
+                let reservation = AudioArtifactsRepo::reserve(
+                    &conn,
+                    &id,
+                    AudioObligation::Required,
+                    AudioPlacement::RequiredHere,
+                    category,
+                    None,
+                )
+                .unwrap();
+                AudioArtifactsRepo::publish_binding(
+                    &conn,
+                    &id,
+                    path,
+                    Some(path.metadata().unwrap().len()),
+                    &reservation.generation,
+                    category,
+                    None,
+                )
+                .unwrap()
+            };
+            let result = f.load_after_busy(Duration::from_millis(10), || {
+                medical_security::file_crypto::encrypt_file_in_place(path).unwrap();
+                assert!(crate::commands::audio::verify_and_finalize_local(
+                    &f.db.conn().unwrap(),
+                    id,
+                    path,
+                    &generation,
+                    category,
+                ));
+                if tamper {
+                    let mut bytes = std::fs::read(path).unwrap();
+                    *bytes.last_mut().unwrap() ^= 1;
+                    std::fs::write(path, bytes).unwrap();
+                }
+                if relocate {
+                    let moved = f.dir.path().join("moved.wav");
+                    std::fs::rename(path, &moved).unwrap();
+                    let conn = f.db.conn().unwrap();
+                    let generation = AudioArtifactsRepo::relocate_binding(
+                        &conn,
+                        &id,
+                        &moved,
+                        Some(moved.metadata().unwrap().len()),
+                        EvidenceCategory::Relocation,
+                    )
+                    .unwrap();
+                    assert!(crate::commands::audio::verify_and_finalize_local(
+                        &conn,
+                        id,
+                        &moved,
+                        &generation,
+                        EvidenceCategory::Relocation,
+                    ));
+                }
+                drop(mutation);
+            });
+            if tamper {
+                assert!(matches!(result, Err(AppError::Processing { message, .. })
+                    if message.contains("ciphertext digest mismatch")));
+            } else {
+                let audio = result.unwrap();
+                assert_eq!(audio.samples, samples);
+                assert_eq!(audio.sample_rate, spec.sample_rate);
+                assert_eq!(audio.channels, spec.channels);
+            }
+        }
+    }
+
+    #[test]
+    fn capture_wait_reports_busy_at_deadline() {
+        let f = Fixture::new();
+        let _mutation = f.mutation();
+        let budget = Duration::from_millis(80);
+        let start = std::time::Instant::now();
+        let result = f.rt.block_on(async {
+            let load = load_audio_data_guarded_with_retry(
+                &f.db,
+                f.dir.path(),
+                &f.rec,
+                &f.cancel,
+                budget,
+                Duration::from_millis(10),
+                || {},
+            );
+            tokio::time::timeout(Duration::from_secs(3), load)
+                .await
+                .expect("load stalled")
+        });
+        assert!(start.elapsed() >= budget);
+        assert!(matches!(result, Err(AppError::Audio { message, .. })
+            if message == "Audio files are temporarily busy with maintenance — please try again in a moment."));
+    }
+
+    #[test]
+    fn capture_wait_cancellation_interrupts_long_poll() {
+        let f = Fixture::new();
+        let _mutation = f.mutation();
+        let result = f.load_after_busy(Duration::from_secs(15), || f.cancel.cancel());
+        assert!(matches!(result, Err(AppError::Cancelled)));
+    }
+
+    #[test]
+    fn capture_wait_rejects_recording_trashed_while_busy() {
+        let f = Fixture::new();
+        let mutation = f.mutation();
+        let result = f.load_after_busy(Duration::from_millis(10), || {
+            RecordingsRepo::soft_delete(&f.db.conn().unwrap(), &f.rec.id).unwrap();
+            drop(mutation);
+        });
+        assert!(
+            matches!(result, Err(AppError::Database { message, .. }) if message.contains("is deleted"))
+        );
     }
 }
 
@@ -4069,7 +4340,7 @@ mod cohere_persistence_tests {
 
         // Medium #10-6: WAV read holds ArtifactAccess::Capture.
         assert!(
-            body.contains("ArtifactAccess::Capture"),
+            body.contains("try_acquire_artifact_guard(&data_dir, ArtifactAccess::Capture)"),
             "transcribe_recording_inner must hold ArtifactAccess::Capture across artifact state + WAV read"
         );
     }

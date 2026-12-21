@@ -385,6 +385,8 @@ pub struct AppState {
     /// Root data directory (`~/{data}/rust-medical-assistant/`). Recordings,
     /// models, and config subdirectories live under here.
     pub data_dir: PathBuf,
+    /// Serializes boot file recovery with the periodic retention tick on blocking workers.
+    pub file_sweep_lock: Arc<std::sync::Mutex<()>>,
     /// Whether an audio recording is currently in progress. Checked-and-set
     /// atomically under the mutex to prevent concurrent recordings.
     pub recording_active: Arc<Mutex<bool>>,
@@ -1314,26 +1316,9 @@ impl AppState {
         let db = Database::open(&db_path, db_key)?;
         let db = Arc::new(db);
 
-        // Boot-time sweeps (stuck-Processing flip, crash-pending encryption,
-        // row-less plaintext WAVs from a mid-recording crash, row-less .enc
-        // sync artifacts, retry of purge-failed audio removals) and the daily
-        // retention/tombstone sweeper live in `sweeps.rs`, extracted from
-        // here so they are unit-testable against an in-memory DB.
+        // Finish fast DB maintenance before rendering and clear model temps
+        // before any download starts (no age guard). Setup schedules file recovery.
         crate::sweeps::fail_stuck_processing_sweep(&db);
-        crate::sweeps::encryption_pending_sweep(&db, &data_dir);
-        {
-            let conn = db.conn();
-            if let Ok(conn) = conn {
-                crate::sweeps::pending_file_removals_sweep(&conn, &data_dir);
-            }
-        }
-        if let Ok(dir) = crate::commands::resolve_recordings_dir(&db, &data_dir) {
-            crate::sweeps::orphaned_wav_sweep(&db, &dir, &data_dir);
-            crate::sweeps::orphaned_enc_sweep(&db, &dir, &data_dir);
-        }
-        crate::sweeps::translation_wav_sweep(&data_dir.join("translation"));
-        crate::sweeps::capture_tmp_sweep(&data_dir);
-        crate::sweeps::orphaned_transcripts_sweep(&db, &data_dir);
         crate::sweeps::user_dict_tombstone_sweep(&db);
         medical_stt_providers::models::sweep_orphaned_model_tmp_files(&data_dir);
 
@@ -1450,6 +1435,7 @@ impl AppState {
             _data_dir_ownership: ownership,
             keys: Arc::new(keys),
             data_dir,
+            file_sweep_lock: Arc::new(std::sync::Mutex::new(())),
             recording_active: Arc::new(Mutex::new(false)),
             pending_edit: Arc::new(Mutex::new(None)),
             edit_coordinator,
@@ -1489,6 +1475,32 @@ impl AppState {
 mod tests {
     use super::*;
     use medical_core::types::settings::AppConfig;
+
+    #[test]
+    fn initialize_leaves_file_sweeps_to_background_setup() {
+        // Calling initialize here would open the real data directory and keychain.
+        let init = include_str!("state.rs")
+            .split_once("pub fn initialize(")
+            .unwrap()
+            .1
+            .split_once("\n    }")
+            .unwrap()
+            .0;
+        let synchronous: Vec<_> = init
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("crate::sweeps::"))
+            .collect();
+        assert_eq!(
+            synchronous,
+            [
+                "crate::sweeps::fail_stuck_processing_sweep(&db);",
+                "crate::sweeps::user_dict_tombstone_sweep(&db);",
+            ]
+        );
+        assert!(init.contains("sweep_orphaned_model_tmp_files(&data_dir)"));
+        assert!(include_str!("lib.rs").contains("crate::sweeps::spawn_boot_file_sweeps("));
+    }
 
     // ── A/DB03 (DB-safety plan 2026-11-05): fresh-install fail-closed and
     // preserved startup paths, exercised through the real decision table

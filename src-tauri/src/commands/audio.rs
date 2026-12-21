@@ -737,7 +737,6 @@ pub(crate) fn verify_and_finalize_local(
         Ok(bytes) => bytes,
         Err(e) => {
             tracing::error!(
-                recording_id = %rec_id,
                 io_kind = crate::phi_safe_log::io_error_kind(&e),
                 "cannot read artifact for full AEAD verification"
             );
@@ -746,8 +745,8 @@ pub(crate) fn verify_and_finalize_local(
     };
     if let Err(e) = medical_security::file_crypto::decrypt_bytes(&ciphertext) {
         tracing::error!(
-            error = %e,
-            recording_id = %rec_id,
+            error_kind = crate::phi_safe_log::file_crypto_error_kind(&e),
+            io_kind = crate::phi_safe_log::file_crypto_io_kind(&e),
             "full AEAD verification failed; NOT finalizing and NOT clearing encryption_pending"
         );
         return false;
@@ -762,7 +761,11 @@ pub(crate) fn verify_and_finalize_local(
     ) {
         Ok(_) => true,
         Err(e) => {
-            tracing::warn!(error = %e, recording_id = %rec_id, "audio evidence finalize refused");
+            tracing::warn!(
+                error_kind = crate::phi_safe_log::db_error_kind(&e),
+                sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(&e),
+                "audio evidence finalize refused"
+            );
             false
         }
     }

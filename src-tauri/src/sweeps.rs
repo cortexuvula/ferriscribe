@@ -14,7 +14,9 @@ use medical_db::ContentSyncRepo;
 use medical_db::Database;
 use medical_db::audio_artifacts::{AudioArtifactsRepo, AudioLifecycle, VerifiedAeadEvidence};
 use medical_db::cleanup_intent::CleanupTarget;
-use medical_db::ownership::{ArtifactAccess, ArtifactLease, try_acquire_artifact_guard};
+use medical_db::ownership::{
+    ArtifactAccess, ArtifactGuardError, ArtifactLease, try_acquire_artifact_guard,
+};
 use medical_db::recordings::RecordingsRepo;
 use tracing::info;
 use uuid::Uuid;
@@ -32,17 +34,17 @@ use crate::phi_safe_log::{
 /// open DB write transaction while acquiring (Stage02 B1a lock order:
 /// guard first, then the short DB transaction).
 fn artifact_mutation_guard(data_dir: &Path) -> Option<ArtifactLease> {
-    match try_acquire_artifact_guard(data_dir, ArtifactAccess::Mutation) {
-        Ok(guard) => Some(guard),
-        Err(e) => {
-            tracing::info!(
-                error_kind = artifact_guard_error_kind(&e),
-                io_kind = artifact_guard_io_kind(&e),
-                "sweep: artifact guard busy/unavailable — deferring this artifact step"
-            );
-            None
-        }
-    }
+    try_mutation_guard(data_dir).ok()
+}
+
+fn try_mutation_guard(data_dir: &Path) -> Result<ArtifactLease, ArtifactGuardError> {
+    try_acquire_artifact_guard(data_dir, ArtifactAccess::Mutation).inspect_err(|e| {
+        tracing::info!(
+            error_kind = artifact_guard_error_kind(e),
+            io_kind = artifact_guard_io_kind(e),
+            "sweep: artifact guard busy/unavailable — deferring this artifact step"
+        );
+    })
 }
 
 /// Retention window for `user_dictionary` soft-delete tombstones (365 days).
@@ -124,7 +126,9 @@ pub fn fail_stuck_processing_sweep(db: &Database) {
 /// background encrypt task; the task clears the flag when done. If the app
 /// died in between, the WAV is still plaintext at rest — finish the
 /// encryption here so no PHI audio is left unencrypted.
-pub fn encryption_pending_sweep(db: &Database, data_dir: &Path) {
+/// Returns the number deferred specifically by a contended artifact lease.
+pub fn encryption_pending_sweep(db: &Database, data_dir: &Path) -> usize {
+    let mut busy = 0;
     if let Ok(conn) = db.conn() {
         let pending = match RecordingsRepo::list_encryption_pending(&conn) {
             Ok(p) => p,
@@ -138,18 +142,20 @@ pub fn encryption_pending_sweep(db: &Database, data_dir: &Path) {
             }
         };
         if pending.is_empty() {
-            return;
+            return 0;
         }
-        info!(
-            count = pending.len(),
-            "Encrypting pending recordings from previous session"
-        );
+        info!(count = pending.len(), "Encrypting pending recordings");
         for (id, path) in &pending {
             // Stage02 B1a: each artifact mutation (in-place encrypt or the
             // finalize publication) runs under the exclusive artifact
             // guard; Busy defers this file to the next sweep.
-            let Some(_guard) = artifact_mutation_guard(data_dir) else {
-                continue;
+            let _guard = match try_mutation_guard(data_dir) {
+                Ok(guard) => guard,
+                Err(ArtifactGuardError::Busy) => {
+                    busy += 1;
+                    continue;
+                }
+                Err(_) => continue, // Already classified by try_mutation_guard.
             };
             // Guard against the crash-after-encrypt-but-before-clear-flag
             // window: if the file is already encrypted on disk, do NOT
@@ -196,6 +202,7 @@ pub fn encryption_pending_sweep(db: &Database, data_dir: &Path) {
             }
         }
     }
+    busy
 }
 
 /// Stage02 B1a: FULL AEAD verification of one artifact's bytes, plus (when
@@ -708,6 +715,9 @@ pub fn retention_sweep_tick_with_hooks<R: tauri::Runtime>(
     app_handle: Option<&tauri::AppHandle<R>>,
     edit_coordinator: Option<&crate::edit_coordinator::EditCoordinator>,
 ) -> RetentionSweepOutcome {
+    // Neither crash recovery nor committed removals need retention policy
+    // authorization. Run recovery before checking out the tick's connection.
+    encryption_pending_sweep(db, data_dir);
     let mut tick_outcome = RetentionSweepOutcome::default();
     let Ok(conn) = db.conn() else {
         return tick_outcome;
@@ -1096,6 +1106,33 @@ pub fn pending_file_removals_sweep(conn: &medical_db::Connection, data_dir: &Pat
     }
 }
 
+/// Called under the mutation lease. Include tombstones, sync rows still
+/// missing a path, and aliases that resolve to the same file.
+fn enc_currently_owned(db: &Database, id: Uuid, path: &Path) -> medical_db::DbResult<bool> {
+    let conn = db.conn()?;
+    let canonical = path.canonicalize().ok();
+    let mut stmt = conn.prepare("SELECT id, audio_path FROM recordings")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if Uuid::parse_str(&row.get::<_, String>(0)?).ok() == Some(id) {
+            return Ok(true);
+        }
+        let Some(stored) = row.get::<_, Option<String>>(1)?.filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let owner = Path::new(&stored);
+        if owner == path
+            || owner.file_name() == path.file_name()
+            || canonical
+                .as_ref()
+                .is_some_and(|target| owner.canonicalize().as_ref().ok() == Some(target))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Delete `.enc` sync artifacts in the recordings dir that no row's
 /// `audio_path` references.
 ///
@@ -1116,6 +1153,15 @@ pub fn pending_file_removals_sweep(conn: &medical_db::Connection, data_dir: &Pat
 /// minutes ago (an in-flight fetch/upload legitimately writes the file
 /// before its row update lands). PHI-safe: logs carry counts only.
 pub fn orphaned_enc_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path) {
+    orphaned_enc_sweep_with_hook(db, recordings_dir, data_dir, || {});
+}
+
+fn orphaned_enc_sweep_with_hook(
+    db: &Database,
+    recordings_dir: &Path,
+    data_dir: &Path,
+    after_snapshot: impl FnOnce(),
+) {
     let dir = match std::fs::read_dir(recordings_dir) {
         Ok(d) => d,
         Err(_) => return, // dir doesn't exist yet — nothing to sweep
@@ -1168,6 +1214,7 @@ pub fn orphaned_enc_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path)
         }
     };
 
+    after_snapshot();
     let now = std::time::SystemTime::now();
     let mut removed = 0usize;
     for entry in dir.flatten() {
@@ -1177,14 +1224,13 @@ pub fn orphaned_enc_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path)
         }
         // Only our own sync artifacts — `{uuid}.enc`. A user-named `.enc`
         // file is never touched.
-        let stem_is_uuid = path
+        let Some(id) = path
             .file_stem()
             .and_then(|s| s.to_str())
             .and_then(|s| Uuid::parse_str(s).ok())
-            .is_some();
-        if !stem_is_uuid {
+        else {
             continue;
-        }
+        };
         let name = match path.file_name() {
             Some(n) => n.to_string_lossy().into_owned(),
             None => continue,
@@ -1202,13 +1248,29 @@ pub fn orphaned_enc_sweep(db: &Database, recordings_dir: &Path, data_dir: &Path)
         }
         // Ciphertext at rest — a plain unlink is sufficient. Stage02 B1a:
         // guard the unlink; Busy defers this orphan to the next sweep.
-        match artifact_mutation_guard(data_dir).map(|_guard| std::fs::remove_file(&path)) {
-            Some(Ok(())) => removed += 1,
-            Some(Err(e)) => tracing::warn!(
+        let Some(_guard) = artifact_mutation_guard(data_dir) else {
+            continue;
+        };
+        // Sync can adopt an aged file without touching its mtime. The initial
+        // snapshot is a filter, never authorization to unlink a candidate.
+        match enc_currently_owned(db, id, &path) {
+            Ok(true) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    error_kind = db_error_kind(&e),
+                    sqlite_extended_code = db_error_sqlite_code(&e),
+                    "orphan enc sweep: ownership recheck failed; preserving artifact"
+                );
+                continue;
+            }
+            Ok(false) => {}
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) => tracing::warn!(
                 io_kind = io_error_kind(&e),
                 "orphan enc sweep: delete failed"
             ),
-            None => tracing::info!("orphan enc sweep: artifact guard busy — deferred"),
         }
     }
     if removed > 0 {
@@ -1393,6 +1455,87 @@ pub fn spawn_backup_sidecar_refresh(data_dir: PathBuf) {
     });
 }
 
+/// Preserve recovery order: drain authorized removals before scanning for
+/// orphans, and leave deferred WAVs untouched by the orphan encryptor.
+/// Returns the busy count from encryption recovery for bounded retries.
+pub fn run_boot_file_sweeps(db: &Database, data_dir: &Path) -> usize {
+    let busy = encryption_pending_sweep(db, data_dir);
+    if let Ok(conn) = db.conn() {
+        pending_file_removals_sweep(&conn, data_dir);
+    }
+    if let Ok(dir) = crate::commands::resolve_recordings_dir(db, data_dir) {
+        orphaned_wav_sweep(db, &dir, data_dir);
+        orphaned_enc_sweep(db, &dir, data_dir);
+    }
+    translation_wav_sweep(&data_dir.join("translation"));
+    capture_tmp_sweep(data_dir);
+    orphaned_transcripts_sweep(db, data_dir);
+    busy
+}
+
+/// Take this lock only on blocking workers, before any DB or artifact guard.
+/// It protects scheduling, not data; a previous panic must not disable retries.
+fn with_file_sweep_lock<T>(lock: Option<&std::sync::Mutex<()>>, sweep: impl FnOnce() -> T) -> T {
+    let _guard = lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    sweep()
+}
+
+pub fn spawn_boot_file_sweeps(
+    db: Arc<Database>,
+    data_dir: PathBuf,
+    sweep_lock: Arc<std::sync::Mutex<()>>,
+) {
+    tauri::async_runtime::spawn(spawn_boot_file_sweeps_with_retry_delay(
+        db,
+        data_dir,
+        sweep_lock,
+        tokio::time::sleep,
+    ));
+}
+
+async fn spawn_boot_file_sweeps_with_retry_delay<F: std::future::Future<Output = ()>>(
+    db: Arc<Database>,
+    data_dir: PathBuf,
+    sweep_lock: Arc<std::sync::Mutex<()>>,
+    mut sleep: impl FnMut(Duration) -> F,
+) {
+    // Only the first pass scans directories. Retry contended encryption
+    // without occupying a blocking worker or keeping any guard during sleep.
+    for delay_secs in [0, 15, 30, 60] {
+        if delay_secs != 0 {
+            sleep(Duration::from_secs(delay_secs)).await;
+        }
+        let db = Arc::clone(&db);
+        let data_dir = data_dir.clone();
+        let lock = Arc::clone(&sweep_lock);
+        let result = tokio::task::spawn_blocking(move || {
+            with_file_sweep_lock(Some(&lock), || {
+                if delay_secs == 0 {
+                    info!("boot file sweeps started");
+                    let busy = run_boot_file_sweeps(&db, &data_dir);
+                    info!(busy, "boot file sweeps completed");
+                    busy
+                } else {
+                    encryption_pending_sweep(&db, &data_dir)
+                }
+            })
+        })
+        .await;
+        match result {
+            Ok(0) => return,
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    error_kind = join_error_kind(&e),
+                    "boot file sweep task failed"
+                );
+                return;
+            }
+        }
+    }
+    info!("boot encryption still busy; deferring to retention tick");
+}
+
 /// Spawn the periodic sweeper: first tick 5 minutes after boot, then daily.
 /// Machines that are powered off overnight (most clinician laptops) never
 /// accumulate 24h of uptime, so sleeping a full day BEFORE the first tick
@@ -1405,6 +1548,7 @@ pub fn spawn_retention_sweeper(
     edit_coordinator: Option<Arc<crate::edit_coordinator::EditCoordinator>>,
     pending_edit: Option<Arc<tokio::sync::Mutex<Option<crate::state::PendingEdit>>>>,
     http_client: Option<Arc<reqwest::Client>>,
+    file_sweep_lock: Option<Arc<std::sync::Mutex<()>>>,
 ) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(300)).await;
@@ -1416,13 +1560,16 @@ pub fn spawn_retention_sweeper(
             let tick_dir = data_dir.clone();
             let tick_app = app_handle.clone();
             let tick_co = edit_coordinator.clone();
+            let tick_lock = file_sweep_lock.clone();
             match tokio::task::spawn_blocking(move || {
-                retention_sweep_tick_with_hooks(
-                    &tick_db,
-                    &tick_dir,
-                    tick_app.as_ref(),
-                    tick_co.as_deref(),
-                )
+                with_file_sweep_lock(tick_lock.as_deref(), || {
+                    retention_sweep_tick_with_hooks(
+                        &tick_db,
+                        &tick_dir,
+                        tick_app.as_ref(),
+                        tick_co.as_deref(),
+                    )
+                })
             })
             .await
             {
@@ -1518,8 +1665,125 @@ mod tests {
     use super::*;
     use medical_core::types::recording::{ProcessingStatus, Recording};
     use medical_core::types::settings::AppConfig;
+    use medical_db::audio_artifacts::EvidenceCategory;
     use medical_db::settings::SettingsRepo;
     use uuid::Uuid;
+
+    #[test]
+    fn boot_file_sweeps_recover_and_clean_without_mutating_deferred_wav() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xA7; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let db = Database::open_in_memory().unwrap();
+        let recordings = crate::commands::resolve_recordings_dir(&db, root).unwrap();
+        let pending = write_aged_wav(&recordings, "pending.wav");
+        let orphan = write_aged_wav(&recordings, "orphan.wav");
+        let queued = write_aged_wav(&recordings, "queued.wav");
+        let deferred = write_aged_wav(&recordings, "deferred.wav");
+        let original = std::fs::read(&deferred).unwrap();
+        let purged_id = Uuid::new_v4();
+        let stale = [
+            recordings.join(format!("{}.enc", Uuid::new_v4())),
+            root.join("translation/utterance-stale.wav"),
+            root.join("capture-tmp/capture-stale.png"),
+            root.join(format!("orphaned_transcripts/{purged_id}.enc")),
+        ];
+        for path in &stale {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"synthetic").unwrap();
+            backdate(path);
+        }
+        let fresh = root.join("capture-tmp/capture-fresh.png");
+        std::fs::write(&fresh, b"fresh").unwrap();
+        {
+            let conn = db.conn().unwrap();
+            let rec = seed_days_old(&conn, 0, "pending.wav", pending.clone());
+            conn.execute(
+                "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+                [rec.id.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO purged_recordings (id, purged_at) VALUES (?1, ?2)",
+                [purged_id.to_string(), chrono::Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+            // An unbound legacy intent cannot authorize removal. It must still
+            // exclude these bytes from orphan encryption (#6-HIGH-2).
+            seed_legacy_queue(&conn, &[deferred.to_str().unwrap()]);
+            seed_qualified_file_intent(&conn, &queued);
+        }
+
+        run_boot_file_sweeps(&db, root);
+
+        let conn = db.conn().unwrap();
+        assert!(
+            RecordingsRepo::list_encryption_pending(&conn)
+                .unwrap()
+                .is_empty()
+        );
+        for path in [pending, orphan] {
+            let encrypted = std::fs::read(path).unwrap();
+            assert_eq!(
+                medical_security::file_crypto::decrypt_bytes(&encrypted).unwrap(),
+                original
+            );
+        }
+        assert!(!queued.try_exists().unwrap());
+        let remaining = ContentSyncRepo::get_pending_file_removals(&conn).unwrap();
+        assert_eq!(queue_paths(&remaining), [deferred.to_str().unwrap()]);
+        assert_eq!(std::fs::read(deferred).unwrap(), original);
+        for path in stale {
+            assert!(
+                !path.try_exists().unwrap(),
+                "stale fixture not removed: {path:?}"
+            );
+        }
+        assert!(fresh.is_file());
+    }
+
+    #[test]
+    fn file_sweep_lock_serializes_boot_and_retention_after_poison() {
+        use std::sync::{Mutex, TryLockError, mpsc};
+
+        let lock = Mutex::new(());
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("synthetic previous sweep failure");
+        });
+        assert!(poisoned.is_err() && lock.is_poisoned());
+        let db = Database::open_in_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (started, ready) = mpsc::channel();
+        let (contended, observed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let tick_lock = &lock;
+            let tick_db = &db;
+            let dir = tmp.path();
+            let tick = scope.spawn(move || {
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                // Prove contention before letting boot proceed, not by sleeping.
+                assert!(matches!(
+                    tick_lock.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                contended.send(()).unwrap();
+                with_file_sweep_lock(Some(tick_lock), || {
+                    assert!(matches!(
+                        tick_lock.try_lock(),
+                        Err(TryLockError::WouldBlock)
+                    ));
+                    retention_sweep_tick(tick_db, dir, None);
+                });
+            });
+            with_file_sweep_lock(Some(&lock), || {
+                started.send(()).unwrap();
+                observed.recv_timeout(Duration::from_secs(5)).unwrap();
+                run_boot_file_sweeps(&db, dir);
+            });
+            tick.join().unwrap();
+        });
+    }
 
     /// Insert a recording whose `created_at` is `days` days in the past.
     /// The connection must be scoped and dropped by the caller before any
@@ -1868,6 +2132,206 @@ mod tests {
             "stuck recording flipped to Failed, got {:?}",
             after.status
         );
+    }
+
+    fn publish_fixture_binding(
+        conn: &medical_db::Connection,
+        rec: &Recording,
+        category: EvidenceCategory,
+    ) -> String {
+        use medical_db::audio_artifacts::{AudioObligation, AudioPlacement};
+        let reservation = AudioArtifactsRepo::reserve(
+            conn,
+            &rec.id,
+            AudioObligation::Required,
+            AudioPlacement::RequiredHere,
+            category,
+            None,
+        )
+        .unwrap();
+        AudioArtifactsRepo::publish_binding(
+            conn,
+            &rec.id,
+            &rec.audio_path,
+            Some(rec.audio_path.metadata().unwrap().len()),
+            &reservation.generation,
+            category,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn orphaned_enc_sweep_preserves_sync_adoption_after_snapshot() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xA6; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let id = Uuid::new_v4();
+        let path = tmp.path().join(format!("{id}.enc"));
+        let bytes =
+            medical_security::file_crypto::encrypt_bytes_in_memory(b"synthetic audio").unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        backdate(&path);
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let mut adopted = None;
+        orphaned_enc_sweep_with_hook(&db, tmp.path(), tmp.path(), || {
+            let _mutation =
+                try_acquire_artifact_guard(tmp.path(), ArtifactAccess::Mutation).unwrap();
+            let conn = db.conn().unwrap();
+            let mut rec = Recording::new("sync.wav", path.clone());
+            rec.id = id;
+            RecordingsRepo::insert(&conn, &rec).unwrap();
+            let generation = publish_fixture_binding(&conn, &rec, EvidenceCategory::Download);
+            assert!(crate::commands::audio::verify_and_finalize_local(
+                &conn,
+                id,
+                &path,
+                &generation,
+                EvidenceCategory::Download,
+            ));
+            adopted = AudioArtifactsRepo::state(&conn, &id).unwrap();
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+        let conn = db.conn().unwrap();
+        let state = AudioArtifactsRepo::state(&conn, &id).unwrap().unwrap();
+        assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+        assert_eq!(Some(state), adopted);
+        assert_eq!(
+            RecordingsRepo::get_by_id(&conn, &id).unwrap().audio_path,
+            path
+        );
+    }
+
+    #[test]
+    fn orphaned_enc_sweep_preserves_file_on_recheck_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let path = tmp.path().join(format!("{}.enc", Uuid::new_v4()));
+        std::fs::write(&path, b"synthetic").unwrap();
+        backdate(&path);
+        orphaned_enc_sweep_with_hook(&db, tmp.path(), tmp.path(), || {
+            db.conn()
+                .unwrap()
+                .execute_batch("ALTER TABLE recordings RENAME TO unavailable")
+                .unwrap();
+        });
+        assert_eq!(std::fs::read(path).unwrap(), b"synthetic");
+    }
+
+    fn pending_capture(db: &Database, dir: &Path) -> (Recording, Vec<u8>) {
+        let recordings = crate::commands::resolve_recordings_dir(db, dir).unwrap();
+        let path = write_aged_wav(&recordings, "pending.wav");
+        let original = std::fs::read(&path).unwrap();
+        let conn = db.conn().unwrap();
+        let rec = seed_days_old(&conn, 0, "pending.wav", path);
+        conn.execute(
+            "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+            [rec.id.to_string()],
+        )
+        .unwrap();
+        publish_fixture_binding(&conn, &rec, EvidenceCategory::LocalCapture);
+        (rec, original)
+    }
+
+    fn assert_deferred(db: &Database, rec: &Recording, original: &[u8]) {
+        let conn = db.conn().unwrap();
+        assert_eq!(
+            RecordingsRepo::list_encryption_pending(&conn).unwrap(),
+            [(rec.id, rec.audio_path.clone())]
+        );
+        assert_eq!(
+            AudioArtifactsRepo::state(&conn, &rec.id)
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            AudioLifecycle::Pending
+        );
+        assert_eq!(std::fs::read(&rec.audio_path).unwrap(), original);
+    }
+
+    fn assert_recovered(db: &Database, rec: &Recording, original: &[u8]) {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(&rec.audio_path).unwrap();
+        assert_eq!(
+            medical_security::file_crypto::decrypt_bytes(&bytes).unwrap(),
+            original
+        );
+        let conn = db.conn().unwrap();
+        let state = AudioArtifactsRepo::state(&conn, &rec.id).unwrap().unwrap();
+        assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+        assert_eq!(state.ciphertext_len, Some(bytes.len() as u64));
+        assert_eq!(
+            state.ciphertext_sha256,
+            Some(hex::encode(Sha256::digest(&bytes)))
+        );
+        assert!(
+            RecordingsRepo::list_encryption_pending(&conn)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn boot_retry_encrypts_after_capture_release_without_holding_sweep_lock() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xAA; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (rec, original) = pending_capture(&db, tmp.path());
+        let mut capture =
+            Some(try_acquire_artifact_guard(tmp.path(), ArtifactAccess::Capture).unwrap());
+        let lock = Arc::new(std::sync::Mutex::new(()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(spawn_boot_file_sweeps_with_retry_delay(
+            Arc::clone(&db),
+            tmp.path().to_owned(),
+            Arc::clone(&lock),
+            |delay| {
+                // The injected timer is the exact boundary after the first worker joins.
+                assert_eq!(delay, Duration::from_secs(15));
+                assert!(lock.try_lock().is_ok());
+                assert_deferred(&db, &rec, &original);
+                drop(capture.take().unwrap());
+                tokio::time::sleep(Duration::from_millis(1))
+            },
+        ));
+        assert!(capture.is_none());
+        assert_recovered(&db, &rec, &original);
+    }
+
+    #[test]
+    fn retention_retries_busy_boot_encryption_before_policy_load() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xA5; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (rec, original) = pending_capture(&db, tmp.path());
+        let capture = try_acquire_artifact_guard(tmp.path(), ArtifactAccess::Capture).unwrap();
+        let mut delays = Vec::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(spawn_boot_file_sweeps_with_retry_delay(
+            Arc::clone(&db),
+            tmp.path().to_owned(),
+            Arc::default(),
+            |delay| {
+                delays.push(delay.as_secs());
+                assert!(delays.len() <= 3);
+                std::future::ready(())
+            },
+        ));
+        assert_eq!(delays, [15, 30, 60]);
+        assert_deferred(&db, &rec, &original);
+        drop(capture);
+        db.conn()
+            .unwrap()
+            .execute_batch("DROP TABLE settings")
+            .unwrap();
+        retention_sweep_tick(&db, tmp.path(), None);
+        assert_recovered(&db, &rec, &original);
     }
 
     #[test]

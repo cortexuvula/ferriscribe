@@ -974,6 +974,7 @@ mod preflight_tests {
             db,
             keys: Arc::new(keys),
             data_dir: std::path::PathBuf::from("/tmp/test-data"),
+            file_sweep_lock: Default::default(),
             recording_active: Arc::new(Mutex::new(false)),
             pending_edit: Arc::new(Mutex::new(None)),
             ai_providers: Arc::new(Mutex::new(registry)),
