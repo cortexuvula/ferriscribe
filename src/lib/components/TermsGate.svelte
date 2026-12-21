@@ -46,7 +46,13 @@
   }
 </script>
 
-<div class="tos-gate" role="dialog" aria-modal="true" aria-labelledby="tos-gate-title">
+<div
+  class="tos-gate"
+  data-theme="dark"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="tos-gate-title"
+>
   <div class="tos-panel">
     <h1 id="tos-gate-title">FerriScribe — Terms of Service</h1>
     <p class="tos-intro">
@@ -82,7 +88,14 @@
   .tos-gate {
     position: fixed;
     inset: 0;
-    background-color: var(--bg-secondary);
+    color-scheme: dark;
+    color: var(--text-primary);
+    background-color: var(--bg-primary);
+    background-image: radial-gradient(
+      ellipse at 50% 0%,
+      color-mix(in srgb, var(--accent) 8%, var(--bg-primary)),
+      var(--bg-primary) 70%
+    );
     display: flex;
     align-items: center;
     justify-content: center;
@@ -143,8 +156,12 @@
   }
   .tos-error {
     margin: 0;
+    padding: 8px 10px;
     font-size: 12px;
     color: var(--danger-text);
+    background-color: var(--danger-bg);
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+    border-radius: var(--radius-sm);
   }
   .tos-actions {
     display: flex;
@@ -176,7 +193,7 @@
     font-weight: 500;
     color: var(--text-primary);
     background-color: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
   }

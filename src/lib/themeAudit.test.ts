@@ -297,3 +297,94 @@ describe('static CSS custom-property audit across src/**/*.{svelte,css}', () => 
     ).toEqual([]);
   });
 });
+
+describe('onboarding & TermsGate dark-theme guardrails', () => {
+  const onboardingDir = path.join(ROOT, 'src/lib/components/onboarding');
+  const onboardingStepFiles = readdirSync(onboardingDir)
+    .filter((f) => f.endsWith('.svelte'))
+    .sort()
+    .map((f) => path.join(onboardingDir, f));
+
+  const onboardingSurfaceFiles = [
+    path.join(ROOT, 'src/lib/components/OnboardingWizard.svelte'),
+    path.join(ROOT, 'src/lib/components/TermsGate.svelte'),
+    ...onboardingStepFiles,
+  ];
+
+  it('scopes [data-theme="dark"] in app.css to containers (not :root-only) with color-scheme and text color', () => {
+    const darkBlock = extractThemeBlock(appCss, 'dark');
+    expect(appCss).not.toMatch(/:root\[data-theme=['"]dark['"]\]/);
+    expect(darkBlock).toMatch(/\bcolor-scheme:\s*dark\b/);
+    expect(darkBlock).toMatch(/\bcolor:\s*var\(--text-primary\)/);
+  });
+
+  it('pins data-theme="dark", color-scheme: dark, and color: var(--text-primary) on OnboardingWizard and TermsGate', () => {
+    for (const rel of [
+      'src/lib/components/OnboardingWizard.svelte',
+      'src/lib/components/TermsGate.svelte',
+    ]) {
+      const source = readFileSync(path.join(ROOT, rel), 'utf8');
+      expect(source, `${rel} must carry data-theme="dark"`).toMatch(/data-theme="dark"/);
+      const css = extractCssBodies(rel, source).map(stripCssComments).join('\n');
+      expect(css, `${rel} must declare color-scheme: dark`).toMatch(/\bcolor-scheme:\s*dark\b/);
+      expect(css, `${rel} must reset inherited text color`).toMatch(
+        /\bcolor:\s*var\(--text-primary\)/,
+      );
+    }
+  });
+
+  it('has zero hardcoded color literals across OnboardingWizard, TermsGate, and all onboarding steps', () => {
+    const literalColorRe =
+      /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\(|:\s*(?:white|black)\b/i;
+    const violations: string[] = [];
+
+    for (const file of onboardingSurfaceFiles) {
+      const source = readFileSync(file, 'utf8');
+      const css = extractCssBodies(file, source).map(stripCssComments).join('\n');
+      const rel = path.relative(ROOT, file);
+      for (const line of css.split('\n')) {
+        if (literalColorRe.test(line)) {
+          violations.push(`${rel}: ${line.trim()}`);
+        }
+      }
+    }
+
+    expect(
+      violations,
+      `Hardcoded colors found in onboarding styles:\n${violations.join('\n')}`,
+    ).toEqual([]);
+  });
+
+  it('uses WCAG-compliant --border-input (never low-contrast --border) on onboarding form controls', () => {
+    const dark = parseHexTokens(extractThemeBlock(appCss, 'dark'));
+
+    // Secondary buttons, inactive stepper dots, and form inputs must clear >= 3.0:1 (WCAG 1.4.11).
+    expect(contrast(dark['border-input'], dark['bg-card'])).toBeGreaterThanOrEqual(3.0);
+    expect(contrast(dark['border-input'], dark['bg-secondary'])).toBeGreaterThanOrEqual(3.0);
+    expect(contrast(dark['border-input'], dark['bg-input'])).toBeGreaterThanOrEqual(3.0);
+
+    // Selected option cards & active buttons on --accent-light must clear >= 4.5:1 (WCAG AA).
+    expect(contrast(dark['text-secondary'], dark['accent-light'])).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(dark['accent-hover'], dark['accent-light'])).toBeGreaterThanOrEqual(4.5);
+
+    // Verify no onboarding step overrides input/select border with var(--border).
+    const lowContrastControlBorders: string[] = [];
+    for (const file of onboardingStepFiles) {
+      const source = readFileSync(file, 'utf8');
+      const css = extractCssBodies(file, source).map(stripCssComments).join('\n');
+      const rel = path.relative(ROOT, file);
+      for (const m of css.matchAll(/(?:^|[},]\s*)((?:input|select)[^{]*)\{([^}]*)\}/gm)) {
+        const selector = m[1].trim();
+        const body = m[2];
+        if (/border(?:-color)?:\s*[^;]*var\(--border\)/.test(body)) {
+          lowContrastControlBorders.push(`${rel} (${selector})`);
+        }
+      }
+    }
+
+    expect(
+      lowContrastControlBorders,
+      `Onboarding form controls using low-contrast var(--border):\n${lowContrastControlBorders.join('\n')}`,
+    ).toEqual([]);
+  });
+});

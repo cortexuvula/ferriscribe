@@ -141,7 +141,11 @@
   }
   .error {
     color: var(--danger-text);
-    font-size: 13px;
+    background-color: var(--danger-bg);
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    font-size: 12px;
     margin: 10px 0 0;
   }
   .actions {
@@ -159,24 +163,32 @@
     flex-wrap: wrap;
   }
   .btn-primary {
+    padding: 8px 18px;
+    background-color: var(--accent-solid);
+    color: var(--text-inverse);
+    border: none;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    transition: background-color 0.15s ease;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background-color: var(--accent-solid-hover);
+  }
+  .btn-secondary {
     padding: 8px 16px;
-    background: var(--accent);
-    color: var(--bg-primary);
-    border: 1px solid var(--accent);
+    background-color: transparent;
+    color: var(--text-primary);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
     font-size: 13px;
     font-weight: 500;
   }
-  .btn-secondary {
-    padding: 8px 16px;
-    background: transparent;
-    color: var(--text-primary);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-    font-size: 13px;
-    font-weight: 500;
+  .btn-secondary:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: var(--accent);
   }
   button:disabled {
     opacity: 0.55;

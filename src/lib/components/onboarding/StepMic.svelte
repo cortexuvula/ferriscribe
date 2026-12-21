@@ -252,7 +252,7 @@
     font-weight: 600;
     color: var(--text-primary);
     background-color: var(--bg-card);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
   }
@@ -274,10 +274,12 @@
   .callout-danger {
     color: var(--danger-text);
     background-color: var(--danger-bg);
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
   }
   .callout-success {
     color: var(--success-text);
     background-color: var(--success-bg);
+    border: 1px solid color-mix(in srgb, var(--success) 40%, var(--border));
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -291,7 +293,7 @@
   .meter-track {
     width: 100%;
     height: 6px;
-    background-color: var(--bg-tertiary);
+    background-color: var(--bg-primary);
     border-radius: 3px;
     overflow: hidden;
   }
@@ -321,7 +323,7 @@
     font-weight: 500;
     color: var(--text-primary);
     background-color: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
   }

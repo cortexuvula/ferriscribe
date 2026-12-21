@@ -174,6 +174,7 @@
     font-size: 12px;
     color: var(--danger-text);
     background-color: var(--danger-bg);
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
     border-radius: var(--radius-sm);
   }
   .actions {
@@ -196,7 +197,7 @@
     font-weight: 500;
     color: var(--text-primary);
     background-color: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
   }

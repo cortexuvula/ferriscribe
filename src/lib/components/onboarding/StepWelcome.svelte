@@ -39,7 +39,7 @@
     { value: 'dark', label: 'Dark' },
   ];
 
-  const currentTheme = $derived<ThemePreference>(settings.state.theme ?? 'system');
+  const currentTheme = $derived<ThemePreference>(settings.state.theme ?? 'dark');
 
   async function selectTheme(next: ThemePreference) {
     if (next === currentTheme) return;
@@ -47,7 +47,7 @@
     try {
       await settings.updateField('theme', next);
     } catch {
-      theme.set(settings.state.theme ?? 'system');
+      theme.set(settings.state.theme ?? 'dark');
     }
   }
 
@@ -95,7 +95,7 @@
   </ul>
 
   <div class="theme-picker">
-    <span id="ob-theme-label" class="theme-label">Appearance</span>
+    <span id="ob-theme-label" class="theme-label">App appearance</span>
     <div class="theme-group" role="radiogroup" aria-labelledby="ob-theme-label">
       {#each THEME_OPTIONS as opt, idx (opt.value)}
         {@const selected = currentTheme === opt.value}
@@ -156,7 +156,7 @@
   }
   .points {
     list-style: none;
-    padding: 0;
+    padding: 12px 16px;
     margin: 2px 0;
     text-align: left;
     display: flex;
@@ -164,6 +164,9 @@
     gap: 8px;
     width: 100%;
     max-width: 460px;
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
   }
   .points li {
     font-size: 13px;
@@ -208,7 +211,7 @@
     background-color: var(--bg-hover);
   }
   .theme-btn.selected {
-    color: var(--accent);
+    color: var(--accent-hover);
     background-color: var(--accent-light);
     border-color: var(--accent);
     font-weight: 600;
@@ -235,12 +238,19 @@
     text-decoration: underline;
     padding: 4px 6px;
   }
+  .restore-link:hover:not(:disabled) {
+    color: var(--accent-hover);
+  }
   .restore-link:disabled {
     opacity: 0.55;
     cursor: not-allowed;
   }
   .restore-error {
-    color: var(--danger-text, #ef4444);
+    color: var(--danger-text);
+    background-color: var(--danger-bg);
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
     font-size: 12px;
     margin: 0;
   }

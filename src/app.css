@@ -4,6 +4,7 @@
 [data-theme='light'] {
   color-scheme: light;
   accent-color: var(--accent);
+  color: var(--text-primary);
 
   /* Backgrounds */
   --bg-primary:   #ffffff;
@@ -87,6 +88,7 @@
 [data-theme='dark'] {
   color-scheme: dark;
   accent-color: var(--accent);
+  color: var(--text-primary);
 
   /* Backgrounds */
   --bg-primary:   #1a1b1e;

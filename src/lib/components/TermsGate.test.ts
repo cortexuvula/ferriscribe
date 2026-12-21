@@ -59,6 +59,22 @@ describe('TermsGate component', () => {
     expect(dialog.textContent).not.toContain('⌘Q');
   });
 
+  it('always scopes data-theme="dark" on the gate even when the document is in light mode', () => {
+    const prevTheme = document.documentElement.dataset.theme;
+    document.documentElement.dataset.theme = 'light';
+    try {
+      render(TermsGate);
+      const dialog = screen.getByRole('dialog', { name: /Terms of Service/i });
+      expect(dialog.getAttribute('data-theme')).toBe('dark');
+    } finally {
+      if (prevTheme === undefined) {
+        delete document.documentElement.dataset.theme;
+      } else {
+        document.documentElement.dataset.theme = prevTheme;
+      }
+    }
+  });
+
   it('shows Saving… while persisting an ISO-8601 timestamp and disables duplicate clicks', async () => {
     let release!: () => void;
     mockSaveSettings.mockReturnValueOnce(
