@@ -72,10 +72,14 @@ vi.mock('./lib/stores/editParticipant', () => ({
 
 const mockPipelineInit = vi.fn(async () => {});
 const mockPipelineDestroy = vi.fn();
+const mockPipelineIsActive = vi.fn((_id: string) => false);
+const mockPipelineSetProgressStats = vi.fn();
 vi.mock('./lib/stores/pipeline.svelte', () => ({
   pipeline: {
     init: () => mockPipelineInit(),
     destroy: () => mockPipelineDestroy(),
+    isActive: (id: string) => mockPipelineIsActive(id),
+    setProgressStats: (...args: unknown[]) => mockPipelineSetProgressStats(...args),
   },
 }));
 
@@ -196,6 +200,7 @@ vi.mock('./lib/components/OnboardingWizard.svelte', () => ({
 
 import App from './App.svelte';
 import { settings } from './lib/stores/settings.svelte';
+import { generation } from './lib/stores/generation.svelte';
 import { rsvp } from './lib/stores/rsvp.svelte';
 import { letterWriter } from './lib/stores/letterWriter.svelte';
 
@@ -203,8 +208,10 @@ const baseConfig = JSON.parse(JSON.stringify(settings.state));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockPipelineIsActive.mockReturnValue(false);
   mockSpellState.ready = false;
   mockRecordingsState.selectedRecording = null;
+  generation.finish();
   rsvp.closeAll();
   letterWriter.handleClearAll();
   settings.loaded = false;
@@ -571,5 +578,79 @@ describe('App.svelte first-boot gating & privacy timing', () => {
       'letter',
     );
     expect(rsvp.state.reader.open).toBe(true);
+  });
+
+  it('routes generation-progress SOAP stats to active pipelines without cross-contaminating standalone generation', async () => {
+    const listeners = new Map<string, (event: { payload: unknown }) => void>();
+    mockListen.mockImplementation(async (event: string, cb: (event: { payload: unknown }) => void) => {
+      listeners.set(event, cb);
+      return () => {
+        listeners.delete(event);
+      };
+    });
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+    });
+    mockPipelineIsActive.mockImplementation((id: string) => id === 'rec-pipeline');
+
+    render(App);
+    await waitFor(() => expect(listeners.has('generation-progress')).toBe(true));
+    const emitProgress = listeners.get('generation-progress')!;
+
+    const pipelineStats = { tokens: 64, elapsed_ms: 2000, tokens_per_second: 32.0 };
+    const standaloneStats = { tokens: 99, elapsed_ms: 3000, tokens_per_second: 33.0 };
+
+    // Pipeline SOAP progress arrives while standalone generation is idle -> routed to pipeline only.
+    emitProgress({
+      payload: {
+        type: 'soap',
+        status: 'generating',
+        recording_id: 'rec-pipeline',
+        progress: pipelineStats,
+      },
+    });
+    expect(mockPipelineSetProgressStats).toHaveBeenCalledWith('rec-pipeline', pipelineStats);
+    expect(generation.state.progress).toBeNull();
+    expect(generation.state.progressStatus).toBeNull();
+
+    // Non-SOAP progress for the same recording must NOT touch pipeline SOAP stats.
+    mockPipelineSetProgressStats.mockClear();
+    emitProgress({
+      payload: {
+        type: 'referral',
+        status: 'generating',
+        recording_id: 'rec-pipeline',
+        progress: standaloneStats,
+      },
+    });
+    expect(mockPipelineSetProgressStats).not.toHaveBeenCalled();
+
+    // Standalone GenerateTab run for another recording stays strictly isolated to generation store.
+    generation.startGenerating('letter', 'rec-standalone');
+    emitProgress({
+      payload: {
+        type: 'letter',
+        status: 'generating',
+        recording_id: 'rec-standalone',
+        progress: standaloneStats,
+      },
+    });
+    expect(mockPipelineSetProgressStats).not.toHaveBeenCalled();
+    expect(generation.state.progressStatus).toBe('Letter: generating');
+    expect(generation.state.progress).toEqual(standaloneStats);
+
+    // Concurrent pipeline SOAP event clears/updates pipeline without clobbering standalone generation.
+    emitProgress({
+      payload: {
+        type: 'soap',
+        status: 'completed',
+        recording_id: 'rec-pipeline',
+      },
+    });
+    expect(mockPipelineSetProgressStats).toHaveBeenCalledWith('rec-pipeline', null);
+    expect(generation.state.progress).toEqual(standaloneStats);
+    expect(generation.state.progressStatus).toBe('Letter: generating');
   });
 });

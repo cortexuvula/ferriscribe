@@ -1,6 +1,5 @@
 <script lang="ts">
   import { pipeline, type PipelineStage } from '../../stores/pipeline.svelte';
-  import { generation } from '../../stores/generation.svelte';
   import { generationProgressText } from '../../utils/generationStats';
   import { formatTokensPerSecond } from '../../utils/format';
   import { resolveIcdCodes, billingCodesLabel } from '../../icd';
@@ -138,8 +137,8 @@
 
     <p class="pipeline-label">{stageLabel(pipeline.state.current.stage)}</p>
 
-    {#if pipeline.state.current.stage === 'generating_soap' && generation.state.progress}
-      <p class="pipeline-progress">{generationProgressText(generation.state.progress)}</p>
+    {#if pipeline.state.current.stage === 'generating_soap' && pipeline.state.current.progress}
+      <p class="pipeline-progress">{generationProgressText(pipeline.state.current.progress)}</p>
     {/if}
 
     <p class="pipeline-elapsed">

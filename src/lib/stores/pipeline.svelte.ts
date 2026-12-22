@@ -8,7 +8,7 @@ import { log } from '../api/logging';
 import { formatError, isTauriError } from '../types/errors';
 import { sanitizedErr } from '../utils/sanitizedErr';
 import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
-import type { PatientContext } from '../types';
+import type { GenerationProgressStats, PatientContext } from '../types';
 
 export type PipelineStage =
   | 'idle'
@@ -30,6 +30,9 @@ export interface PipelineEntry {
   error: string | null;
   /** User-facing warning (e.g. diarization skipped). Null when no warning. */
   warning: string | null;
+  /** Live streaming generation throughput while in `generating_soap`, else null.
+   *  Counts and durations only — never content. */
+  progress: GenerationProgressStats | null;
   /** Wall-clock ms at pipeline launch — for the elapsed-time counter. */
   startedAt: number;
   /** Wall-clock ms when the stage reached `completed` or `failed`. Null while in-flight. */
@@ -80,6 +83,23 @@ class PipelineStore {
     return isPipelineInFlight(this.state.active[recordingId]?.stage);
   }
 
+  /** Update live streaming generation stats for a recording whose pipeline is
+   *  currently in `generating_soap`. Events for unknown recordings or entries
+   *  outside `generating_soap` are ignored so unrelated or terminal pipelines
+   *  are never polluted. */
+  setProgressStats(recordingId: string, progress: GenerationProgressStats | null) {
+    const prior = this.state.active[recordingId];
+    if (!prior || prior.stage !== 'generating_soap') return;
+    if (prior.progress === null && progress === null) return;
+    const updated: PipelineEntry = { ...prior, progress };
+    const isCurrent = this.state.current?.recordingId === recordingId;
+    this.state = {
+      ...this.state,
+      current: isCurrent ? updated : this.state.current,
+      active: { ...this.state.active, [recordingId]: updated },
+    };
+  }
+
   private scheduleCleanup(recordingId: string, delayMs: number) {
     // Cancel any existing cleanup for this recording before scheduling a new one.
     const existing = this.pendingCleanups.get(recordingId);
@@ -127,12 +147,16 @@ class PipelineStore {
           stage === 'preservation_failed';
         const prior = this.state.active[recording_id];
         const isCurrent = this.state.current?.recordingId === recording_id;
+        const nextStage = stage as PipelineStage;
         const entry: PipelineEntry = {
           recordingId: recording_id,
-          stage: stage as PipelineStage,
+          stage: nextStage,
           error: error ?? null,
           // Carry forward any warning set by a prior event (e.g. diarization-warning).
           warning: prior?.warning ?? null,
+          // Keep live streaming stats only while in `generating_soap`; clear on
+          // any transition out of `generating_soap` or into a terminal stage.
+          progress: nextStage === 'generating_soap' ? (prior?.progress ?? null) : null,
           // Preserve the launch timestamp across stage transitions. If we
           // missed the launch (e.g. HMR reloaded the store mid-pipeline),
           // fall back to now — ETA will be slightly off but usable.
@@ -301,6 +325,7 @@ class PipelineStore {
       stage: 'transcribing',
       error: null,
       warning: null,
+      progress: null,
       startedAt,
       finishedAt: null,
     };
@@ -352,6 +377,7 @@ class PipelineStore {
         // Preserve a diarization warning carried on the prior entry (the
         // progress handler does the same).
         warning: prior?.warning ?? null,
+        progress: null,
         startedAt: prior?.startedAt ?? startedAt,
         finishedAt: Date.now(),
       };

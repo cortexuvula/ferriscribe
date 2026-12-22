@@ -383,18 +383,26 @@
           recording_id: string;
           progress?: GenerationProgressStats;
         }>('generation-progress', (event) => {
-          if (generation.state.generating === null) return;
-          if (event.payload.recording_id !== generation.state.generatingRecordingId) return;
-          const prettyType =
-            event.payload.type === 'peer_discussion'
-              ? 'Peer discussion'
-              : event.payload.type.charAt(0).toUpperCase() + event.payload.type.slice(1);
-          generation.setProgress(`${prettyType}: ${event.payload.status}`);
-          if (event.payload.status === 'generating' && event.payload.progress) {
-            generation.setProgressStats(event.payload.progress);
-          } else {
-            generation.setProgressStats(null);
+          const { type, status, recording_id, progress } = event.payload;
+          const liveStats = status === 'generating' && progress ? progress : null;
+
+          // Route SOAP streaming progress to an active pipeline run for this recording
+          // (pipeline.launch never sets generation.state.generating). Non-SOAP events
+          // and unrelated recordings are ignored so standalone GenerateTab runs cannot
+          // cross-contaminate pipeline state.
+          if (type === 'soap' && pipeline.isActive(recording_id)) {
+            pipeline.setProgressStats(recording_id, liveStats);
           }
+
+          // Keep standalone GenerateTab routing strictly filtered by generatingRecordingId.
+          if (generation.state.generating === null) return;
+          if (recording_id !== generation.state.generatingRecordingId) return;
+          const prettyType =
+            type === 'peer_discussion'
+              ? 'Peer discussion'
+              : type.charAt(0).toUpperCase() + type.slice(1);
+          generation.setProgress(`${prettyType}: ${status}`);
+          generation.setProgressStats(liveStats);
         }),
         (u) => {
           progressUnlisten = u;

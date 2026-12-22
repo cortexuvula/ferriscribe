@@ -1,0 +1,157 @@
+// @vitest-environment jsdom
+import { render, screen, cleanup, waitFor } from '@testing-library/svelte';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+
+let pipelineProgressHandler:
+  | ((event: { payload: { recording_id: string; stage: string; error?: string } }) => void)
+  | null = null;
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (eventName: string, handler: unknown) => {
+    if (eventName === 'pipeline-progress') {
+      pipelineProgressHandler = handler as NonNullable<typeof pipelineProgressHandler>;
+    }
+    const unlisten: UnlistenFn = vi.fn();
+    return unlisten;
+  }),
+}));
+
+vi.mock('../../api/pipeline', () => ({
+  processRecording: vi.fn(async () => ({})),
+  cancelPipeline: vi.fn(async () => true),
+}));
+
+vi.mock('../../api/logging', () => ({
+  log: {
+    info: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+    warn: vi.fn(),
+  },
+}));
+
+vi.mock('../../stores/recordings.svelte', () => ({
+  recordings: {
+    selectedRecording: null,
+    load: vi.fn(async () => {}),
+  },
+  selectRecording: vi.fn(async () => {}),
+}));
+
+vi.mock('../../stores/icd9.svelte', () => ({
+  icd9: {
+    codeSet: null,
+    descriptions: null,
+    validationCache: new Map(),
+    ensureValidated: vi.fn(async () => {}),
+  },
+}));
+
+vi.mock('../../stores/settings.svelte', () => ({
+  settings: {
+    state: {
+      icd_version: 'icd9',
+      soap_notification_sound: false,
+    },
+  },
+}));
+
+import PipelineStatus from './PipelineStatus.svelte';
+import { pipeline } from '../../stores/pipeline.svelte';
+import { generation } from '../../stores/generation.svelte';
+
+function makeProps() {
+  return {
+    soapNoteText: null,
+    metadata: null,
+    tokensPerSecond: null,
+    regenerating: false,
+    onCancel: vi.fn(),
+    onRetry: vi.fn(),
+    onRetrySave: vi.fn(),
+    onCopySoap: vi.fn(),
+    onSpeedRead: vi.fn(),
+    onRegenerate: vi.fn(),
+  };
+}
+
+describe('PipelineStatus.svelte live generation progress', () => {
+  beforeAll(async () => {
+    await pipeline.init();
+    if (!pipelineProgressHandler) {
+      throw new Error('pipeline-progress handler was not captured');
+    }
+  });
+
+  beforeEach(() => {
+    pipeline.reset();
+    generation.finish();
+  });
+
+  afterEach(cleanup);
+
+  it('renders live streaming token/sec stats from pipeline.state.current.progress during generating_soap', async () => {
+    pipeline.launch('rec-1');
+    render(PipelineStatus, { props: makeProps() });
+
+    expect(screen.getByText('Transcribing audio...')).toBeTruthy();
+    expect(document.querySelector('.pipeline-progress')).toBeNull();
+
+    // Transition to generating_soap: no stats yet -> progress line stays hidden.
+    pipelineProgressHandler!({
+      payload: { recording_id: 'rec-1', stage: 'generating_soap' },
+    });
+    await screen.findByText('Generating SOAP note...');
+    expect(document.querySelector('.pipeline-progress')).toBeNull();
+
+    // Live stats arrive on the pipeline store (while generation.state.progress stays null).
+    expect(generation.state.progress).toBeNull();
+    pipeline.setProgressStats('rec-1', {
+      tokens: 128,
+      elapsed_ms: 4000,
+      tokens_per_second: 32.0,
+    });
+
+    await waitFor(() => {
+      const el = document.querySelector('.pipeline-progress');
+      expect(el?.textContent).toBe('Generating… 128 tokens · 32.0 tok/s');
+    });
+
+    // Subsequent ticks update live in place.
+    pipeline.setProgressStats('rec-1', {
+      tokens: 310,
+      elapsed_ms: 7500,
+      tokens_per_second: 41.3,
+    });
+    await waitFor(() => {
+      const el = document.querySelector('.pipeline-progress');
+      expect(el?.textContent).toBe('Generating… 310 tokens · 41.3 tok/s');
+    });
+
+    // Completion clears and hides the live progress line.
+    pipelineProgressHandler!({
+      payload: { recording_id: 'rec-1', stage: 'completed' },
+    });
+    await screen.findByText('SOAP note ready');
+    expect(document.querySelector('.pipeline-progress')).toBeNull();
+  });
+
+  it('does not leak standalone generation.state.progress into PipelineStatus', async () => {
+    pipeline.launch('rec-pipeline');
+    pipelineProgressHandler!({
+      payload: { recording_id: 'rec-pipeline', stage: 'generating_soap' },
+    });
+    // Standalone GenerateTab generation running for another recording.
+    generation.startGenerating('referral', 'rec-other');
+    generation.setProgressStats({
+      tokens: 999,
+      elapsed_ms: 2000,
+      tokens_per_second: 88.8,
+    });
+
+    render(PipelineStatus, { props: makeProps() });
+    await screen.findByText('Generating SOAP note...');
+    expect(document.querySelector('.pipeline-progress')).toBeNull();
+  });
+});
