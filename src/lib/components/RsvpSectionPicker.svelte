@@ -1,12 +1,29 @@
 <script lang="ts">
   import { rsvp } from '../stores/rsvp.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { pushOverlay, isTopmostOverlay, trapTabWithin } from '../stores/overlay';
   import { SvelteSet } from 'svelte/reactivity';
   import { tokenize, type Section } from '../rsvp/engine';
 
   const selected = new SvelteSet<string>();
   let rememberChoice = $state(false);
   let initialised = false;
+  let backdropEl: HTMLDivElement | undefined = $state(undefined);
+  let dialogEl: HTMLDivElement | undefined = $state(undefined);
+  let restoreFocus: HTMLElement | null = null;
+
+  $effect(() => {
+    if (rsvp.state.picker.open && backdropEl) {
+      const unregister = pushOverlay(backdropEl);
+      restoreFocus = (document.activeElement as HTMLElement) ?? null;
+      dialogEl?.focus();
+      return () => {
+        unregister();
+        restoreFocus?.focus();
+        restoreFocus = null;
+      };
+    }
+  });
 
   $effect(() => {
     if (!rsvp.state.picker.open) {
@@ -58,15 +75,42 @@
   function cancel(): void {
     rsvp.closeAll();
   }
+
+  function handleKeydown(e: KeyboardEvent): void {
+    if (!rsvp.state.picker.open || !backdropEl) return;
+    if (e.key === 'Escape') {
+      if (!isTopmostOverlay(backdropEl)) return;
+      e.preventDefault();
+      cancel();
+      return;
+    }
+    trapTabWithin(backdropEl, e);
+  }
 </script>
 
+<svelte:window onkeydown={handleKeydown} />
+
 {#if rsvp.state.picker.open}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="backdrop" onclick={cancel} role="presentation">
-    <div class="dialog" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="backdrop"
+    bind:this={backdropEl}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) cancel();
+    }}
+    role="presentation"
+    tabindex="-1"
+  >
+    <div
+      class="dialog"
+      bind:this={dialogEl}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="rsvp-section-picker-title"
+      tabindex="-1"
+    >
       <div class="header">
-        <h2>Choose sections to read</h2>
-        <button class="btn-close" aria-label="Close" onclick={cancel}>&times;</button>
+        <h2 id="rsvp-section-picker-title">Choose sections to read</h2>
+        <button type="button" class="btn-close" aria-label="Close" onclick={cancel}>&times;</button>
       </div>
 
       <ul class="sections">
@@ -91,8 +135,8 @@
       </label>
 
       <div class="actions">
-        <button class="btn-cancel" onclick={cancel}>Cancel</button>
-        <button class="btn-start" onclick={start} disabled={selected.size === 0}>
+        <button type="button" class="btn-cancel" onclick={cancel}>Cancel</button>
+        <button type="button" class="btn-start" onclick={start} disabled={selected.size === 0}>
           Start reading
         </button>
       </div>

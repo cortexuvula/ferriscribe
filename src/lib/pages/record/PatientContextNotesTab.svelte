@@ -1,6 +1,7 @@
 <script lang="ts">
   import { upsertContextTemplate } from '../../api/contextTemplates';
   import { contextTemplates } from '../../stores/contextTemplates.svelte';
+  import { pushOverlay, isTopmostOverlay, trapTabWithin } from '../../stores/overlay';
   import { formatError } from '../../types/errors';
 
   type Props = {
@@ -13,6 +14,37 @@
   let saveModalName = $state('');
   let saveModalError = $state('');
   let saveModalOverwriteConfirm = $state(false);
+  let saveModalRoot: HTMLDivElement | undefined = $state(undefined);
+  let saveNameInput: HTMLInputElement | undefined = $state(undefined);
+  let restoreFocus: HTMLElement | null = null;
+
+  // Register on the shared overlay stack so RecordTab's Space-to-record
+  // shortcut stands down while the modal is open (preventing accidental
+  // recording start + patient-context wipe), trap Tab inside the dialog,
+  // and restore focus to the invoker on close.
+  $effect(() => {
+    if (saveModalOpen && saveModalRoot) {
+      const unregister = pushOverlay(saveModalRoot);
+      restoreFocus = (document.activeElement as HTMLElement) ?? null;
+      (saveNameInput ?? saveModalRoot).focus();
+      return () => {
+        unregister();
+        restoreFocus?.focus();
+        restoreFocus = null;
+      };
+    }
+  });
+
+  function handleModalKeydown(e: KeyboardEvent) {
+    if (!saveModalOpen || !saveModalRoot) return;
+    if (e.key === 'Escape') {
+      if (!isTopmostOverlay(saveModalRoot)) return;
+      e.preventDefault();
+      closeSaveModal();
+      return;
+    }
+    trapTabWithin(saveModalRoot, e);
+  }
 
   function applyTemplate(name: string) {
     if (!name) return;
@@ -62,6 +94,8 @@
   }
 </script>
 
+<svelte:window onkeydown={handleModalKeydown} />
+
 <div class="notes-tab">
   <div class="template-toolbar">
     <select
@@ -78,6 +112,7 @@
       {/each}
     </select>
     <button
+      type="button"
       class="btn-save-template"
       onclick={openSaveModal}
       disabled={contextText.trim() === ''}
@@ -96,31 +131,47 @@
 </div>
 
 {#if saveModalOpen}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="save-modal-overlay" onclick={closeSaveModal}>
-    <div class="save-modal" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="save-modal-overlay"
+    bind:this={saveModalRoot}
+    role="presentation"
+    tabindex="-1"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closeSaveModal();
+    }}
+  >
+    <div
+      class="save-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="save-template-modal-title"
+      tabindex="-1"
+    >
       <div class="save-modal-header">
-        <h3>Save as Template</h3>
-        <button class="btn-close" aria-label="Close" onclick={closeSaveModal}>&times;</button>
+        <h3 id="save-template-modal-title">Save as Template</h3>
+        <button type="button" class="btn-close" aria-label="Close" onclick={closeSaveModal}>&times;</button>
       </div>
       {#if saveModalError}
-        <div class="save-modal-error">{saveModalError}</div>
+        <div class="save-modal-error" role="alert">{saveModalError}</div>
       {/if}
       <label class="save-modal-field">
         <span>Name</span>
-        <!-- svelte-ignore a11y_autofocus -->
-        <input type="text" bind:value={saveModalName} placeholder="e.g. Follow-up visit" autofocus />
+        <input
+          type="text"
+          bind:this={saveNameInput}
+          bind:value={saveModalName}
+          placeholder="e.g. Follow-up visit"
+        />
       </label>
       <div class="save-modal-field">
         <span>Preview</span>
         <pre class="save-modal-preview">{contextText}</pre>
       </div>
       <div class="save-modal-actions">
-        <button class="btn-save" onclick={confirmSaveTemplate}>
+        <button type="button" class="btn-save" onclick={confirmSaveTemplate}>
           {saveModalOverwriteConfirm ? 'Overwrite' : 'Save'}
         </button>
-        <button class="btn-cancel" onclick={closeSaveModal}>Cancel</button>
+        <button type="button" class="btn-cancel" onclick={closeSaveModal}>Cancel</button>
       </div>
     </div>
   </div>

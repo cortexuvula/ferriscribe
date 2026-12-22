@@ -1,5 +1,6 @@
 <script lang="ts">
   import { endpointOfflineStore } from '../stores/endpointOffline.svelte';
+  import { pushOverlay, isTopmostOverlay, trapTabWithin } from '../stores/overlay';
   import type {
     EndpointOfflinePayload,
     OfflineReason,
@@ -11,13 +12,23 @@
   };
   const { onopenSettings }: Props = $props();
 
-  let dialogEl: HTMLDivElement | undefined = $state(undefined);
+  let root: HTMLDivElement | undefined = $state(undefined);
   let retryBtn: HTMLButtonElement | undefined = $state(undefined);
+  let restoreFocus: HTMLElement | null = null;
 
-  // When the dialog opens, focus the Retry button on the next microtask.
+  // Register on the shared overlay stack so global shortcuts (e.g. Record tab
+  // Space-to-record) stand down, Escape only dismisses the topmost overlay,
+  // focus starts on Retry, and focus returns to the invoker on close.
   $effect(() => {
-    if (endpointOfflineStore.state && retryBtn) {
-      setTimeout(() => retryBtn?.focus(), 0);
+    if (endpointOfflineStore.state && root) {
+      const unregister = pushOverlay(root);
+      restoreFocus = (document.activeElement as HTMLElement) ?? null;
+      (retryBtn ?? root).focus();
+      return () => {
+        unregister();
+        restoreFocus?.focus();
+        restoreFocus = null;
+      };
     }
   });
 
@@ -49,26 +60,14 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
+    if (!endpointOfflineStore.state || !root) return;
     if (e.key === 'Escape') {
+      if (!isTopmostOverlay(root)) return;
       e.preventDefault();
       onCancel();
       return;
     }
-    if (e.key === 'Tab' && dialogEl) {
-      const focusable = dialogEl.querySelectorAll<HTMLElement>(
-        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-      );
-      if (focusable.length === 0) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    }
+    trapTabWithin(root, e);
   }
 
   function onBackdrop(e: MouseEvent) {
@@ -78,29 +77,31 @@
   }
 </script>
 
+<svelte:window onkeydown={onKeydown} />
+
 {#if endpointOfflineStore.state}
   <div
+    bind:this={root}
     class="modal-backdrop"
     role="presentation"
+    tabindex="-1"
     onclick={onBackdrop}
   >
     <div
-      bind:this={dialogEl}
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="endpoint-offline-title"
       aria-describedby="endpoint-offline-body"
       class="modal"
       tabindex="-1"
-      onkeydown={onKeydown}
     >
       <h2 id="endpoint-offline-title">Office server isn't responding</h2>
       <div id="endpoint-offline-body">
         <p>{reasonSentence(endpointOfflineStore.state.payload)}</p>
         <p>Common causes:</p>
         <ul>
-          <li>The server app isn't running on your Mac</li>
-          <li>Your Mac is asleep or has lost network</li>
+          <li>The server app isn't running on the host computer</li>
+          <li>The host computer is asleep or has lost network connectivity</li>
           <li>The address in Settings has changed</li>
         </ul>
         <p><strong>Your recording is saved.</strong> You can process it once the server is back online.</p>
@@ -128,14 +129,17 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 100;
+    z-index: 3000;
+  }
+  .modal-backdrop:focus {
+    outline: none;
   }
   .modal {
     background: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     padding: 1.5rem;
-    min-width: 32rem;
+    width: min(32rem, calc(100vw - 32px));
     max-width: 700px;
     display: flex;
     flex-direction: column;
