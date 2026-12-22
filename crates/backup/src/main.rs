@@ -138,9 +138,9 @@ fn print_usage() {
                                             restore a snapshot (default: Skip — no
                                             keychain access; replacement and key
                                             install are independent choices)
-  drill --snapshot-dir DIR | --store-dir DIR | --url URL --token T ...
-                                            restore to a temp dir and verify; exits 1
-                                            loudly on any failure
+  drill (--snapshot-dir DIR | --store-dir DIR | --url URL --token T) [--data-dir DIR] ...
+                                            restore to a private scratch dir under data-dir
+                                            and verify; exits 1 loudly on any failure
   serve --root DIR --bind IP:PORT           run the append-only target agent (tokens via
                                             FERRISCRIBE_BACKUP_APPEND_TOKEN /
                                             FERRISCRIBE_BACKUP_ADMIN_TOKEN)
@@ -191,6 +191,7 @@ fn allowed_flags_for(cmd: &str) -> Option<&'static [&'static str]> {
         ]),
         "verify" => Some(&["snapshot-dir", "escrow-file", "key-hex", "check-code"]),
         "drill" => Some(&[
+            "data-dir",
             "snapshot-dir",
             "store-dir",
             "url",
@@ -667,9 +668,11 @@ async fn cmd_backup(flags: &Flags) -> CmdResult {
         );
     }
     // Qualified capture is only real once a source drill passes on it.
-    let outcome = drill::run_drill(
+    let drill_scratch = drill::DrillScratchRoot::prepare(&data_dir)?;
+    let outcome = drill::run_drill_with_scratch_root(
         &opts.dest_dir.join(&receipt.snapshot_id),
         &opts.wrapping_key,
+        drill_scratch.path(),
     );
     for check in &outcome.checks {
         println!("  ✓ {check}");
@@ -1167,32 +1170,32 @@ async fn cmd_restore(flags: &Flags) -> CmdResult {
 
 async fn cmd_drill(flags: &Flags) -> CmdResult {
     let wrapping = resolve_wrapping_key(flags)?;
+    let data_dir = flags
+        .get("data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    let drill_scratch = drill::DrillScratchRoot::prepare(&data_dir)?;
 
     let mut _staging_guard: Option<TempDirOnDrop> = None;
     let snapshot_dir = if let Some(dir) = flags.get("snapshot-dir") {
         PathBuf::from(dir)
     } else if let Some(store) = flags.get("store-dir") {
-        let staging = std::env::temp_dir().join(format!(
+        let staging = drill_scratch.path().join(format!(
             "ferriscribe-drill-store-{}",
             uuid::Uuid::new_v4().simple()
         ));
         _staging_guard = Some(TempDirOnDrop(staging.clone()));
-        std::fs::create_dir_all(&staging)?;
+        medical_security::secure_fs::ensure_private_dir(&staging)?;
         medical_backup::store::assemble_from_folder(Path::new(store), None, &staging, &wrapping)?
     } else if let Some(url) = flags.get("url") {
         // Drill the FULL path: pull the latest from the target, then drill.
         let token = flags.req_token()?;
-        let staging = std::env::temp_dir().join(format!(
+        let staging = drill_scratch.path().join(format!(
             "ferriscribe-drill-pull-{}",
             uuid::Uuid::new_v4().simple()
         ));
         _staging_guard = Some(TempDirOnDrop(staging.clone()));
-        std::fs::create_dir_all(&staging)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))?;
-        }
+        medical_security::secure_fs::ensure_private_dir(&staging)?;
         let local = BackupClient::new(url, token)
             .pull_snapshot(None, &staging, &wrapping)
             .await?;
@@ -1207,7 +1210,8 @@ async fn cmd_drill(flags: &Flags) -> CmdResult {
         ));
     };
 
-    let outcome = drill::run_drill(&snapshot_dir, &wrapping);
+    let outcome =
+        drill::run_drill_with_scratch_root(&snapshot_dir, &wrapping, drill_scratch.path());
     for check in &outcome.checks {
         println!("  ✓ {check}");
     }
@@ -1931,5 +1935,22 @@ mod tests {
         ])
         .expect("flags parse");
         assert!(resolve_wrapping_key(&bad_flags).is_err());
+    }
+
+    #[test]
+    fn drill_subcommand_accepts_data_dir_flag() {
+        let flags = Flags::parse_for_command(
+            "drill",
+            &[
+                "--snapshot-dir".into(),
+                "/tmp/snap".into(),
+                "--data-dir".into(),
+                "/tmp/private-data".into(),
+                "--key-hex".into(),
+                "aa".repeat(32),
+            ],
+        )
+        .expect("drill command must accept --data-dir");
+        assert_eq!(flags.get("data-dir"), Some("/tmp/private-data"));
     }
 }

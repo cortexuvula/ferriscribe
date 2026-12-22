@@ -4179,7 +4179,7 @@ mod tests {
     #[test]
     fn g3_actual_producers_defer_inside_real_capture_windows() {
         use medical_backup::coverage::BackupScope;
-        use medical_backup::drill::run_drill;
+        use medical_backup::drill::run_drill_with_scratch_root;
         use medical_backup::snapshot::{
             BuildOptions, CaptureObserver, StagingMode, build_snapshot, verify_snapshot,
         };
@@ -4487,7 +4487,9 @@ mod tests {
             assert!(summary.device_qualifies(), "DEVICE qualifies");
             let snap_dir = dest.path().join(&receipt.snapshot_id);
             verify_snapshot(&snap_dir, &wrapping_key).expect("snapshot verifies end-to-end");
-            let drill = run_drill(&snap_dir, &wrapping_key);
+            let drill_scratch = tmp.path().join("drill-scratch");
+            std::fs::create_dir_all(&drill_scratch).expect("drill scratch");
+            let drill = run_drill_with_scratch_root(&snap_dir, &wrapping_key, &drill_scratch);
             assert!(drill.passed, "drill failures: {:?}", drill.failures);
             assert_eq!(drill.counts.audio_authenticated, 2);
             assert_eq!(drill.counts.audio_expected, 2);
