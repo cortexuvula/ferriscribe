@@ -359,4 +359,51 @@ describe('Letter audience selection, deletion revalidation & cross-recording iso
     recordings.selectedRecording = recA;
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Model timeout on A'));
   });
+
+  it('cancels an in-flight generation via cancel_generation without showing an error alert or toast and preserves prior output', async () => {
+    let rejectGenerate!: (err: unknown) => void;
+    const toastErrorSpy = vi.spyOn(toasts, 'error');
+    const toastSuccessSpy = vi.spyOn(toasts, 'success');
+
+    saved = { ...fixture('rec-cancel'), soap_note: 'Prior saved SOAP note' };
+    recordings.selectedRecording = saved;
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'generate_soap') {
+        return new Promise((_res, rej) => (rejectGenerate = rej));
+      }
+      if (command === 'cancel_generation') return true;
+      if (command === 'get_recording') return saved;
+      if (command === 'get_generation_freshness') {
+        return {
+          soap: { status: 'unknown', reasons: [] },
+          referral: { status: 'unknown', reasons: [] },
+          letter: { status: 'unknown', reasons: [] },
+          peer_discussion: { status: 'unknown', reasons: [] },
+        };
+      }
+      return [];
+    });
+
+    render(GenerateTab);
+    await fireEvent.click(screen.getByRole('button', { name: 'Generate SOAP note' }));
+    const cancelBtn = await screen.findByRole('button', { name: 'Cancel SOAP note generation' });
+
+    await fireEvent.click(cancelBtn);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('cancel_generation', { recordingId: 'rec-cancel' }),
+    );
+
+    // Backend aborts the stream and rejects with structured AppError::Cancelled.
+    rejectGenerate({ kind: 'Cancelled', message: 'Operation cancelled' });
+
+    // UI returns cleanly to idle with NO error banner/toast and prior SOAP preserved.
+    await waitFor(() =>
+      expect((screen.getByRole('button', { name: 'Generate SOAP note' }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(toastErrorSpy).not.toHaveBeenCalled();
+    expect(toastSuccessSpy).not.toHaveBeenCalled();
+    expect(recordings.selectedRecording?.soap_note).toBe('Prior saved SOAP note');
+  });
 });

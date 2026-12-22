@@ -9,6 +9,7 @@ import {
   generateLetter,
   generateLetterFromDocument,
   cancelLetterWriter,
+  cancelGeneration,
   generateSynopsis,
   generatePeerDiscussion,
 } from './generation';
@@ -144,6 +145,13 @@ describe('generation api', () => {
     invokeMock.mockResolvedValueOnce(true);
     const cancelled = await cancelLetterWriter();
     expect(invokeMock).toHaveBeenCalledWith('cancel_letter_writer');
+    expect(cancelled).toBe(true);
+  });
+
+  it('cancelGeneration invokes cancel_generation with recordingId and returns boolean', async () => {
+    invokeMock.mockResolvedValueOnce(true);
+    const cancelled = await cancelGeneration('rec-1');
+    expect(invokeMock).toHaveBeenCalledWith('cancel_generation', { recordingId: 'rec-1' });
     expect(cancelled).toBe(true);
   });
 });

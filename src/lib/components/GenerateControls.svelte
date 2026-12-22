@@ -13,6 +13,7 @@
     generationState: {
       generating: GeneratingType;
       generatingRecordingId: string | null;
+      cancelling?: boolean;
       progressStatus: string | null;
       progress: GenerationProgressStats | null;
       error: string | null;
@@ -37,6 +38,7 @@
     onSpecialtyChange: (specialty: string) => void;
     onDiscussionReasonChange: (reason: string) => void;
     onGenerate: (type: 'soap' | 'referral' | 'letter' | 'peer_discussion') => void;
+    onCancel?: () => void;
     onCopy: (type: string) => void;
     onSpeedRead: (type: string) => void;
     onClearError: () => void;
@@ -63,6 +65,7 @@
     onSpecialtyChange,
     onDiscussionReasonChange,
     onGenerate,
+    onCancel,
     onCopy,
     onSpeedRead,
     onClearError,
@@ -103,8 +106,19 @@
     outputs[doc.type] || generatingForThis === doc.type ||
     (hasErrorForThis && generationState.lastFailedType === doc.type)));
 
+  const generatingDocument = $derived(
+    generatingForThis ? documents.find((doc) => doc.type === generatingForThis) ?? null : null,
+  );
+  const showOutputCancelBar = $derived(
+    !!generatingForThis &&
+      !!onCancel &&
+      generatingForThis !== 'soap' &&
+      selectedType !== generatingForThis,
+  );
+
   function liveProgressText(type: Exclude<GeneratingType, null>): string | null {
     if (generatingForThis !== type) return null;
+    if (generationState.cancelling) return 'Cancelling…';
     return generationState.progress
       ? generationProgressText(generationState.progress)
       : generationState.progressStatus;
@@ -153,9 +167,22 @@
   <div class="section-heading"><h3 id="create-heading">Create document</h3><span>Configure → Generate → Review</span></div>
   <div class="soap-primary">
     <div><h4>SOAP note</h4><p>Structured note for this consultation</p></div>
-    <button class="primary" onclick={() => onGenerate('soap')} disabled={generationState.generating !== null}>
-      {generatingForThis === 'soap' ? 'Generating SOAP note…' : 'Generate SOAP note'}
-    </button>
+    <div class="primary-actions">
+      <button class="primary" onclick={() => onGenerate('soap')} disabled={generationState.generating !== null}>
+        {generatingForThis === 'soap' ? 'Generating SOAP note…' : 'Generate SOAP note'}
+      </button>
+      {#if generatingForThis === 'soap' && onCancel}
+        <button
+          class="btn-cancel"
+          type="button"
+          onclick={onCancel}
+          disabled={!!generationState.cancelling}
+          aria-label={generationState.cancelling ? 'Cancelling SOAP note generation' : 'Cancel SOAP note generation'}
+        >
+          {generationState.cancelling ? 'Cancelling…' : 'Cancel'}
+        </button>
+      {/if}
+    </div>
   </div>
   <div class="document-choice" role="group" aria-label="Other document types">
     {#each documents.filter((doc) => doc.type !== 'soap') as doc (doc.type)}
@@ -191,15 +218,46 @@
           </label>
         </div>
       {/if}
-      <button class="primary" onclick={() => onGenerate(selectedType)} disabled={generationState.generating !== null}>
-        {generatingForThis === selectedType ? 'Generating…' : `Generate ${selectedDocument.title.toLowerCase()}`}
-      </button>
+      <div class="config-actions">
+        <button class="primary" onclick={() => onGenerate(selectedType)} disabled={generationState.generating !== null}>
+          {generatingForThis === selectedType ? 'Generating…' : `Generate ${selectedDocument.title.toLowerCase()}`}
+        </button>
+        {#if generatingForThis === selectedType && onCancel}
+          <button
+            class="btn-cancel"
+            type="button"
+            onclick={onCancel}
+            disabled={!!generationState.cancelling}
+            aria-label={generationState.cancelling
+              ? `Cancelling ${selectedDocument.title.toLowerCase()} generation`
+              : `Cancel ${selectedDocument.title.toLowerCase()} generation`}
+          >
+            {generationState.cancelling ? 'Cancelling…' : 'Cancel'}
+          </button>
+        {/if}
+      </div>
     </div>
   {/if}
 </section>
 
 <section class="output-section" aria-labelledby="output-heading">
   <div class="section-heading"><h3 id="output-heading">Recent output</h3><span>Review before use</span></div>
+  {#if showOutputCancelBar && generatingDocument}
+    <div class="active-generation-bar" role="status" aria-live="polite">
+      <span>{generationState.cancelling ? `Cancelling ${generatingDocument.title.toLowerCase()}…` : `Generating ${generatingDocument.title.toLowerCase()}…`}</span>
+      <button
+        class="btn-cancel"
+        type="button"
+        onclick={onCancel}
+        disabled={!!generationState.cancelling}
+        aria-label={generationState.cancelling
+          ? `Cancelling ${generatingDocument.title.toLowerCase()} generation`
+          : `Cancel ${generatingDocument.title.toLowerCase()} generation`}
+      >
+        {generationState.cancelling ? 'Cancelling…' : 'Cancel'}
+      </button>
+    </div>
+  {/if}
   {#if hasErrorForThis}
     <div class="error-banner" role="alert">
       <span>{generationState.error}</span>
@@ -250,10 +308,14 @@
   .primary { color: var(--text-inverse); background: var(--accent-solid); border-color: var(--accent-solid); font-weight: 600; }
   .primary:hover:not(:disabled) { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); }
   .soap-primary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px; background: var(--accent-light); border: 1px solid var(--accent); border-radius: var(--radius-md); }
+  .primary-actions, .config-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .config-actions { margin-top: 16px; }
+  .btn-cancel { color: var(--danger-text); background: var(--bg-card); border-color: var(--danger); font-weight: 500; }
+  .btn-cancel:hover:not(:disabled) { background: var(--danger-bg); border-color: var(--danger); }
+  .active-generation-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; margin-bottom: 12px; background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md); font-size: 13px; color: var(--text-secondary); }
   .document-choice { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
   .document-choice button[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-light); color: var(--text-primary); font-weight: 600; }
   .document-configuration { margin-top: 16px; padding: 16px; border-left: 2px solid var(--border); background: var(--bg-card); }
-  .document-configuration > button { margin-top: 16px; }
   .document-fields { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
   label { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--text-secondary); }
   input, select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 10px; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-input); border-radius: var(--radius-sm); }

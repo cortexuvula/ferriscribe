@@ -67,6 +67,134 @@ pub(crate) fn local_export_date(recording: &Recording) -> String {
         .to_string()
 }
 
+/// Extract a non-empty trimmed patient name from a recording, if present.
+pub fn patient_name(recording: &Recording) -> Option<&str> {
+    recording
+        .patient_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// One persisted billing code read from `recordings.metadata["icd_codes"]`.
+///
+/// Mirrors the backend's `ExtractedIcdCode` wire shape (`{ code, description, kind }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportIcdCode {
+    /// Bare ICD code (e.g. `"847.2"`, `"I10"`).
+    pub code: String,
+    /// Optional human-readable description.
+    pub description: Option<String>,
+    /// Normalized ICD revision (`"icd9"`, `"icd10"`, or `"icd11"`).
+    pub kind: String,
+}
+
+/// Extract validated, deduplicated billing codes from `recording.metadata["icd_codes"]`.
+///
+/// Malformed entries are ignored so corrupted metadata never breaks export.
+/// Legacy entries omitting `kind` default to `"icd9"` (BC MSP default).
+pub fn icd_codes(recording: &Recording) -> Vec<ExportIcdCode> {
+    let Some(arr) = recording
+        .metadata
+        .get("icd_codes")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<ExportIcdCode> = Vec::new();
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(code) = obj
+            .get("code")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let description = match obj.get("description") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Some(_) => continue,
+        };
+        let kind = match obj.get("kind") {
+            None | Some(serde_json::Value::Null) => "icd9".to_string(),
+            Some(serde_json::Value::String(k)) => match k.trim().to_ascii_lowercase().as_str() {
+                "icd9" => "icd9".to_string(),
+                "icd10" => "icd10".to_string(),
+                "icd11" => "icd11".to_string(),
+                _ => continue,
+            },
+            Some(_) => continue,
+        };
+
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|e| e.kind == kind && e.code.eq_ignore_ascii_case(code))
+        {
+            if existing.description.is_none() && description.is_some() {
+                existing.description = description;
+            }
+        } else {
+            out.push(ExportIcdCode {
+                code: code.to_string(),
+                description,
+                kind,
+            });
+        }
+    }
+    out
+}
+
+/// Section heading for a non-empty list of billing codes on SOAP exports.
+pub(crate) fn billing_codes_heading(codes: &[ExportIcdCode]) -> &'static str {
+    let Some(first) = codes.first() else {
+        return "Billing Codes (ICD-9)";
+    };
+    if codes.iter().all(|c| c.kind == first.kind) {
+        match first.kind.as_str() {
+            "icd10" => "Billing Codes (ICD-10)",
+            "icd11" => "Billing Codes (ICD-11)",
+            _ => "Billing Codes (ICD-9)",
+        }
+    } else {
+        "Billing Codes"
+    }
+}
+
+/// Whether a list of billing codes contains more than one ICD revision.
+pub(crate) fn has_mixed_icd_kinds(codes: &[ExportIcdCode]) -> bool {
+    let Some(first) = codes.first() else {
+        return false;
+    };
+    codes.iter().any(|c| c.kind != first.kind)
+}
+
+/// Format a single billing code bullet line for PDF/DOCX rendering.
+pub(crate) fn format_billing_code_line(code: &ExportIcdCode, mixed_kinds: bool) -> String {
+    let kind_label = match code.kind.as_str() {
+        "icd10" => "ICD-10",
+        "icd11" => "ICD-11",
+        _ => "ICD-9",
+    };
+    match (mixed_kinds, code.description.as_deref()) {
+        (true, Some(desc)) => format!("- {} ({}) — {}", code.code, kind_label, desc),
+        (true, None) => format!("- {} ({})", code.code, kind_label),
+        (false, Some(desc)) => format!("- {} — {}", code.code, desc),
+        (false, None) => format!("- {}", code.code),
+    }
+}
+
 /// Extract the stored synopsis from a recording's metadata.
 ///
 /// The synopsis is generated from the SOAP note and persisted as a plain

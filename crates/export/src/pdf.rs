@@ -13,7 +13,10 @@ use std::borrow::Cow;
 use medical_core::types::recording::Recording;
 use printpdf::*;
 
-use crate::{DocumentKind, ExportError, ExportResult, local_export_date};
+use crate::{
+    DocumentKind, ExportError, ExportIcdCode, ExportResult, billing_codes_heading,
+    format_billing_code_line, has_mixed_icd_kinds, icd_codes, local_export_date, patient_name,
+};
 
 // ── Exporter ─────────────────────────────────────────────────────────────────
 
@@ -46,7 +49,15 @@ impl PdfExporter {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ExportError::Pdf("Recording has no SOAP note".to_string()))?;
         let date = local_export_date(recording);
-        render_document_with_kind("SOAP Note", soap, &date, DocumentKind::Soap)
+        let codes = icd_codes(recording);
+        render_document_full(
+            "SOAP Note",
+            soap,
+            &date,
+            DocumentKind::Soap,
+            patient_name(recording),
+            &codes,
+        )
     }
 
     /// Exports the referral letter from a recording as a PDF document.
@@ -62,7 +73,14 @@ impl PdfExporter {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ExportError::Pdf("Recording has no referral letter".to_string()))?;
         let date = local_export_date(recording);
-        render_document_with_kind("Referral Letter", referral, &date, DocumentKind::Referral)
+        render_document_full(
+            "Referral Letter",
+            referral,
+            &date,
+            DocumentKind::Referral,
+            patient_name(recording),
+            &[],
+        )
     }
 
     /// Exports the general patient letter from a recording as a PDF document.
@@ -78,7 +96,14 @@ impl PdfExporter {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ExportError::Pdf("Recording has no letter".to_string()))?;
         let date = local_export_date(recording);
-        render_document_with_kind("Letter", letter, &date, DocumentKind::Letter)
+        render_document_full(
+            "Letter",
+            letter,
+            &date,
+            DocumentKind::Letter,
+            patient_name(recording),
+            &[],
+        )
     }
 
     /// Exports the synopsis from a recording's metadata as a PDF document.
@@ -94,7 +119,14 @@ impl PdfExporter {
         let synopsis = crate::synopsis_text(recording)
             .ok_or_else(|| ExportError::Pdf("Recording has no synopsis".to_string()))?;
         let date = local_export_date(recording);
-        render_document_with_kind("Synopsis", synopsis, &date, DocumentKind::Synopsis)
+        render_document_full(
+            "Synopsis",
+            synopsis,
+            &date,
+            DocumentKind::Synopsis,
+            patient_name(recording),
+            &[],
+        )
     }
 
     /// Exports the peer-to-peer discussion note as a PDF document.
@@ -110,11 +142,13 @@ impl PdfExporter {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ExportError::Pdf("Recording has no peer discussion note".to_string()))?;
         let date = local_export_date(recording);
-        render_document_with_kind(
+        render_document_full(
             "Peer Discussion",
             discussion,
             &date,
             DocumentKind::PeerDiscussion,
+            patient_name(recording),
+            &[],
         )
     }
 }
@@ -419,19 +453,66 @@ pub fn render_document_with_kind(
     date: &str,
     kind: DocumentKind,
 ) -> ExportResult<Vec<u8>> {
+    render_document_full(title, body, date, kind, None, &[])
+}
+
+fn render_document_full(
+    title: &str,
+    body: &str,
+    date: &str,
+    kind: DocumentKind,
+    patient: Option<&str>,
+    billing_codes: &[ExportIcdCode],
+) -> ExportResult<Vec<u8>> {
     if body.trim().is_empty() {
         return Err(ExportError::Pdf("Document body is empty".to_string()));
     }
 
     let (mapped_title, title_replaced) = sanitize_single_line(title);
     let (mapped_date, date_replaced) = sanitize_single_line(date);
-    let (body_lines, body_replaced) = layout_body_lines(body, kind);
+    let (patient_lines, patient_replaced) = match patient.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            let (mapped, rep) = sanitize_single_line(&format!("Patient: {name}"));
+            let wrapped = wrap_line(&mapped, chars_per_line(BODY_FONT_SIZE));
+            (wrapped, rep)
+        }
+        None => (Vec::new(), 0),
+    };
+    let (mut body_lines, body_replaced) = layout_body_lines(body, kind);
 
     if body_lines.iter().all(|l| l.text.trim().is_empty()) {
         return Err(ExportError::Pdf("Document body is empty".to_string()));
     }
 
-    let replaced = title_replaced + date_replaced + body_replaced;
+    let mut codes_replaced = 0usize;
+    if !billing_codes.is_empty() {
+        body_lines.push(BodyLine {
+            text: String::new(),
+            header: false,
+        });
+        let heading = billing_codes_heading(billing_codes);
+        let (mapped_heading, rep) = sanitize_single_line(heading);
+        codes_replaced += rep;
+        for text in wrap_line(&mapped_heading, chars_per_line(HEADER_FONT_SIZE)) {
+            body_lines.push(BodyLine { text, header: true });
+        }
+        let mixed = has_mixed_icd_kinds(billing_codes);
+        let code_budget = chars_per_line(BODY_FONT_SIZE);
+        for code in billing_codes {
+            let raw = format_billing_code_line(code, mixed);
+            let (mapped, rep) = sanitize_single_line(&raw);
+            codes_replaced += rep;
+            for text in wrap_line(&mapped, code_budget) {
+                body_lines.push(BodyLine {
+                    text,
+                    header: false,
+                });
+            }
+        }
+    }
+
+    let replaced =
+        title_replaced + date_replaced + patient_replaced + body_replaced + codes_replaced;
     if replaced > 0 {
         // Count only — never the text (PHI).
         tracing::warn!(
@@ -471,7 +552,22 @@ pub fn render_document_with_kind(
         Mm(y),
         &font,
     );
-    y -= LINE_HEIGHT * 2.0;
+
+    if patient_lines.is_empty() {
+        y -= LINE_HEIGHT * 2.0;
+    } else {
+        y -= LINE_HEIGHT;
+        for line in &patient_lines {
+            if y < MARGIN_BOTTOM {
+                let (new_page, new_layer) = doc.add_page(Mm(A4_WIDTH), Mm(A4_HEIGHT), "Main Layer");
+                current_layer = doc.get_page(new_page).get_layer(new_layer);
+                y = MARGIN_TOP;
+            }
+            current_layer.use_text(line.as_str(), BODY_FONT_SIZE, Mm(MARGIN_LEFT), Mm(y), &font);
+            y -= LINE_HEIGHT;
+        }
+        y -= LINE_HEIGHT;
+    }
 
     // Body — line by line (wrapped), one page overflow check per rendered
     // line so wrapped tails also paginate.
@@ -973,5 +1069,53 @@ mod tests {
         rec.soap_note = Some("S: 血压偏高\nA: 头痛\nP: 继续观察".to_string());
         let bytes = PdfExporter::export_soap(&rec).expect("export with replacements succeeds");
         assert!(bytes.starts_with(b"%PDF-"), "still a valid PDF");
+    }
+
+    #[test]
+    fn export_includes_patient_name_and_soap_billing_codes_in_pdf() {
+        let mut rec = recording_with_soap();
+        rec.patient_name = Some("Jane Doe".to_string());
+        rec.metadata = serde_json::json!({
+            "icd_codes": [
+                { "code": "784.0", "description": "Headache", "kind": "icd9" },
+                { "code": "307.81", "description": null, "kind": "icd9" }
+            ]
+        });
+
+        let pdf_bytes = PdfExporter::export_soap(&rec).expect("SOAP PDF OK");
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        if let Some(tj_lines) = extract_pdf_tj_lines(&pdf_bytes) {
+            let texts: Vec<&str> = tj_lines.iter().map(|(_, t)| t.as_str()).collect();
+            assert!(
+                texts.contains(&"Patient: Jane Doe"),
+                "patient name missing from PDF header: {texts:?}"
+            );
+            assert!(
+                texts.contains(&"Billing Codes (ICD-9)"),
+                "billing codes heading missing from SOAP PDF: {texts:?}"
+            );
+            assert!(
+                texts.contains(&"- 784.0 - Headache"),
+                "billing code with description missing: {texts:?}"
+            );
+            assert!(
+                texts.contains(&"- 307.81"),
+                "billing code without description missing: {texts:?}"
+            );
+            let heading_font = tj_lines
+                .iter()
+                .find(|(_, t)| t == "Billing Codes (ICD-9)")
+                .map(|(f, _)| f.as_str());
+            assert_eq!(heading_font, Some("/Helvetica-Bold 11 Tf"));
+        }
+
+        // Non-SOAP documents include patient_name header but NOT SOAP billing codes.
+        rec.letter = Some("Dear Jane,\nPlease follow up in two weeks.".to_string());
+        let letter_pdf = PdfExporter::export_letter(&rec).expect("letter PDF OK");
+        if let Some(tj_lines) = extract_pdf_tj_lines(&letter_pdf) {
+            let texts: Vec<&str> = tj_lines.iter().map(|(_, t)| t.as_str()).collect();
+            assert!(texts.contains(&"Patient: Jane Doe"));
+            assert!(!texts.iter().any(|t| t.contains("Billing Codes")));
+        }
     }
 }

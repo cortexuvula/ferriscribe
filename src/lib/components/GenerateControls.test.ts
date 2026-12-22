@@ -20,6 +20,7 @@ function props(): ComponentProps<typeof GenerateControls> {
     generationState: {
       generating: null,
       generatingRecordingId: null,
+      cancelling: false,
       progressStatus: null,
       progress: null,
       error: null,
@@ -29,7 +30,7 @@ function props(): ComponentProps<typeof GenerateControls> {
     copyStatus: {}, selectedAudienceId: BUILTIN_PATIENT_UUID, letterType: '',
     audiences: [{ id: BUILTIN_PATIENT_UUID, name: 'Patient', system_prompt: '', user_template: null, is_builtin: true, created_at: '', updated_at: '' }],
     physicianName: '', specialty: '', discussionReason: '',
-    onGenerate: vi.fn(), onCopy: vi.fn(), onSpeedRead: vi.fn(), onClearError: vi.fn(),
+    onGenerate: vi.fn(), onCancel: vi.fn(), onCopy: vi.fn(), onSpeedRead: vi.fn(), onClearError: vi.fn(),
     onAudienceChange: vi.fn(), onLetterTypeChange: vi.fn(), onPhysicianNameChange: vi.fn(),
     onSpecialtyChange: vi.fn(), onDiscussionReasonChange: vi.fn(),
   };
@@ -155,5 +156,43 @@ describe('Generation Configure → Operate composition', () => {
     expect(screen.getByLabelText('Specialty')).toBeTruthy();
     expect(screen.getByLabelText('Reason for Discussion')).toBeTruthy();
     expect(screen.queryByLabelText('Audience')).toBeNull();
+  });
+
+  it('shows Cancel button with accessible label while generating SOAP and disables while cancelling', async () => {
+    const p = props();
+    p.generationState.generating = 'soap';
+    p.generationState.generatingRecordingId = recording.id;
+    const { rerender } = render(GenerateControls, p);
+
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel SOAP note generation' }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(false);
+    expect(cancelBtn.textContent?.trim()).toBe('Cancel');
+
+    await fireEvent.click(cancelBtn);
+    expect(p.onCancel).toHaveBeenCalledOnce();
+
+    p.generationState = { ...p.generationState, cancelling: true };
+    await rerender(p);
+    const cancellingBtn = screen.getByRole('button', { name: 'Cancelling SOAP note generation' }) as HTMLButtonElement;
+    expect(cancellingBtn.disabled).toBe(true);
+    expect(cancellingBtn.textContent?.trim()).toBe('Cancelling…');
+  });
+
+  it('exposes Cancel button when regenerating a non-SOAP document even when SOAP is selected, and never leaks across recordings', async () => {
+    const p = props();
+    p.generationState.generating = 'referral';
+    p.generationState.generatingRecordingId = recording.id;
+    const { rerender } = render(GenerateControls, p);
+
+    // Default selectedType is 'soap', so the output cancel bar surfaces Cancel for referral.
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel referral letter generation' }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(false);
+    await fireEvent.click(cancelBtn);
+    expect(p.onCancel).toHaveBeenCalledOnce();
+
+    // Switching to another recording hides the Cancel button completely.
+    p.recording = { ...recording, id: 'other-patient' };
+    await rerender(p);
+    expect(screen.queryByRole('button', { name: /cancel/i })).toBeNull();
   });
 });

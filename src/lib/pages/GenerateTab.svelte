@@ -17,7 +17,7 @@
   import ContextPanel from '../components/ContextPanel.svelte';
   import { rsvp } from '../stores/rsvp.svelte';
   import type { DocKind } from '../stores/rsvp.svelte';
-  import { formatError } from '../types/errors';
+  import { formatError, isTauriError } from '../types/errors';
   import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
   import { letterAudiences } from '../stores/letterAudiences.svelte';
   import { toasts } from '../stores/toasts.svelte';
@@ -432,7 +432,22 @@
         generation.finish();
         return;
       }
+      if (isTauriError(e) && e.kind === 'Cancelled') {
+        // User-initiated cancellation: restore idle state quietly without an
+        // error banner or failure toast; previous generated output stays intact.
+        generation.finish();
+        return;
+      }
       generation.setError(formatError(e) || `Failed to generate ${type}`, recordingId);
+    }
+  }
+
+  async function handleCancel() {
+    const recordingId = generation.state.generatingRecordingId;
+    try {
+      await generation.cancel();
+    } catch (e) {
+      generation.setError(formatError(e) || 'Failed to cancel generation', recordingId);
     }
   }
 </script>
@@ -500,6 +515,7 @@
         {specialty}
         {discussionReason}
         onGenerate={handleGenerate}
+        onCancel={handleCancel}
         onCopy={handleCopy}
         onSpeedRead={handleSpeedRead}
         onClearError={() => generation.clearError()}

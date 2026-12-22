@@ -62,6 +62,7 @@ vi.mock('./editLedger.svelte', () => ({
   },
 }));
 
+import { get } from 'svelte/store';
 import { editParticipant } from './editParticipant';
 
 function fireRendezvous(field: string, inputFields: string[] = []) {
@@ -137,5 +138,22 @@ describe('editParticipant rendezvous responder', () => {
     fireRendezvous('soap_note');
     await new Promise((r) => setTimeout(r, 20));
     expect(ackMock).not.toHaveBeenCalled();
+  });
+
+  it('tracks failed flag cleanly and surfaces plain clinical messages without protocol jargon', async () => {
+    editParticipant.stop();
+    expect(get(editParticipant)).toEqual({ ready: false, failed: false, message: '' });
+
+    readyEditFrontier.mockRejectedValueOnce(new Error('boom'));
+    await editParticipant.start().catch(() => {});
+    const errState = get(editParticipant);
+    expect(errState.ready).toBe(false);
+    expect(errState.failed).toBe(true);
+    expect(errState.message).not.toMatch(/reconciled\/retired|predecessors|participation/i);
+    expect(errState.message).toContain('drafts are safe');
+
+    await editParticipant.start();
+    expect(get(editParticipant)).toEqual({ ready: true, failed: false, message: '' });
+    editParticipant.stop();
   });
 });

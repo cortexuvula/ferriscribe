@@ -857,6 +857,7 @@ pub fn run() {
             commands::translation::translation_speak,
             commands::pipeline::process_recording,
             commands::pipeline::cancel_pipeline,
+            commands::generation::cancel_generation,
             commands::generation::soap::generate_soap,
             commands::generation::referral::generate_referral,
             commands::generation::letter::generate_letter,

@@ -10,8 +10,6 @@ use medical_core::traits::AiProvider;
 use medical_core::types::{CompletionRequest, CompletionResponse, StreamChunk, UsageInfo};
 use tokio_util::sync::CancellationToken;
 
-use super::GenerationProgressStats;
-
 /// No data from the model for this long once streaming has started → stalled.
 /// Reasoning deltas (`delta.reasoning_content`, `delta.reasoning`, and
 /// stripped inlined `<think>…</think>` bytes) all reset this timer; the
@@ -35,141 +33,6 @@ const PROGRESS_THROTTLE: std::time::Duration = std::time::Duration::from_millis(
 /// arrives, it replaces the estimate with exact counts.
 const ESTIMATED_BYTES_PER_TOKEN: f64 = 4.0;
 
-/// Drive a streamed completion to completion. `on_progress` is invoked at
-/// most every 500ms with count-only stats, plus one terminal flush when the
-/// stream ends; call sites wire it to the `generation-progress` event.
-pub(super) async fn stream_to_completion(
-    provider: &Arc<dyn AiProvider>,
-    mut on_progress: impl FnMut(&GenerationProgressStats),
-    request: CompletionRequest,
-) -> AppResult<CompletionResponse> {
-    stream_with_timeouts(
-        provider,
-        &mut on_progress,
-        request,
-        STREAM_FIRST_CHUNK_TIMEOUT,
-        STREAM_IDLE_TIMEOUT,
-    )
-    .await
-}
-
-/// Testable core with injectable first-chunk and mid-stream idle budgets.
-/// The callback stays generic (not erased to `dyn FnMut`) so a `Send`
-/// closure at the call site keeps the whole future `Send` — Tauri command
-/// futures must be.
-async fn stream_with_timeouts(
-    provider: &Arc<dyn AiProvider>,
-    on_progress: &mut impl FnMut(&GenerationProgressStats),
-    request: CompletionRequest,
-    first_chunk_timeout: std::time::Duration,
-    idle: std::time::Duration,
-) -> AppResult<CompletionResponse> {
-    use futures_util::StreamExt;
-
-    let model = request.model.clone();
-    let mut stream = provider.complete_stream(request).await?;
-
-    let mut content = String::new();
-    let mut usage = UsageInfo::default();
-    // Live token estimate in fractional tokens (bytes ÷ ESTIMATED_BYTES_PER_TOKEN)
-    // until the terminal Usage chunk supplies exact counts.
-    let mut est_tokens: f64 = 0.0;
-    let mut exact_tokens: Option<u64> = None;
-    let mut first_chunk_at: Option<std::time::Instant> = None;
-    let mut last_emit: Option<std::time::Instant> = None;
-
-    loop {
-        let waiting_for_first = first_chunk_at.is_none();
-        let budget = if waiting_for_first {
-            first_chunk_timeout
-        } else {
-            idle
-        };
-        let chunk = match tokio::time::timeout(budget, stream.next()).await {
-            Err(_) => {
-                if waiting_for_first {
-                    return Err(AppError::ai_provider(format!(
-                        "model did not start responding within {}s (still loading or processing prompt)",
-                        budget.as_secs()
-                    )));
-                }
-                return Err(AppError::ai_provider(format!(
-                    "generation stalled — no data from the model for {}s",
-                    budget.as_secs()
-                )));
-            }
-            Ok(None) => break, // stream ended (with or without a Done chunk)
-            Ok(Some(result)) => result?,
-        };
-        let now = std::time::Instant::now();
-        if first_chunk_at.is_none() {
-            first_chunk_at = Some(now);
-        }
-        match chunk {
-            StreamChunk::Delta { text } => {
-                est_tokens += text.len() as f64 / ESTIMATED_BYTES_PER_TOKEN;
-                content.push_str(&text);
-            }
-            StreamChunk::ReasoningDelta { len } => {
-                // Length only by construction — the reasoning text stays
-                // inside the provider layer (AGENTS.md PHI rule).
-                est_tokens += len as f64 / ESTIMATED_BYTES_PER_TOKEN;
-            }
-            StreamChunk::Usage(u) => {
-                // The server's own completion count supersedes the byte
-                // estimate — it covers reasoning and content alike.
-                if u.completion_tokens > 0 {
-                    exact_tokens = Some(u.completion_tokens as u64);
-                }
-                usage = u;
-            }
-            StreamChunk::Done => break,
-            StreamChunk::ToolCallDelta { .. } => {}
-        }
-        let start = first_chunk_at.unwrap_or(now);
-        let elapsed = now.duration_since(start);
-        // Skip the very first chunk: elapsed is zero, so a rate would be
-        // meaningless (and enormous). The next chunk provides a real rate.
-        let due = !elapsed.is_zero()
-            && last_emit.is_none_or(|t| now.duration_since(t) >= PROGRESS_THROTTLE);
-        if due {
-            let tokens = reported_tokens(est_tokens, exact_tokens);
-            on_progress(&GenerationProgressStats {
-                tokens,
-                elapsed_ms: elapsed.as_millis() as u64,
-                tokens_per_second: tokens as f64 / elapsed.as_secs_f64().max(f64::EPSILON),
-            });
-            last_emit = Some(now);
-        }
-    }
-
-    // Terminal flush: the throttle may have suppressed the most recent
-    // deltas, so emit one final update with the complete counts — unless
-    // the whole stream was instantaneous (zero elapsed → meaningless rate).
-    if let Some(start) = first_chunk_at {
-        let now = std::time::Instant::now();
-        let elapsed = now.duration_since(start);
-        if !elapsed.is_zero() {
-            let tokens = reported_tokens(est_tokens, exact_tokens);
-            on_progress(&GenerationProgressStats {
-                tokens,
-                elapsed_ms: elapsed.as_millis() as u64,
-                tokens_per_second: tokens as f64 / elapsed.as_secs_f64(),
-            });
-        }
-    }
-
-    Ok(CompletionResponse {
-        // The provider layer already strips an inlined leading `<think>`
-        // block (see ai-providers openai_compat::think); this second strip
-        // keeps the driver correct for any provider that does not.
-        content: strip_leading_think_block(&content).to_string(),
-        model,
-        usage,
-        tool_calls: vec![],
-    })
-}
-
 /// Progress snapshot emitted by [`stream_to_completion_cancellable`].
 /// Counts and durations only — never content (AGENTS.md PHI rule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,8 +48,8 @@ pub(super) struct CancellableStreamProgress {
 }
 
 /// Drive a streamed completion with explicit cancellation support, enforcing
-/// the same 600s first-chunk / 120s mid-stream idle timeouts as
-/// [`stream_to_completion`].
+/// the 600s first-chunk / 120s mid-stream idle timeouts. `on_progress` is
+/// invoked on phase transitions and at most every 500ms with count-only stats.
 pub(super) async fn stream_to_completion_cancellable(
     provider: &Arc<dyn AiProvider>,
     cancel: &CancellationToken,
@@ -386,22 +249,26 @@ mod tests {
             ],
             false,
         );
+        let cancel = CancellationToken::new();
         let mut seen = Vec::new();
-        let resp = stream_to_completion(&p, |s| seen.push(*s), req())
-            .await
-            .expect("stream completes");
+        let (resp, final_progress) =
+            stream_to_completion_cancellable(&p, &cancel, |s| seen.push(s), req())
+                .await
+                .expect("stream completes");
         assert_eq!(resp.content, "**S:** headache");
         assert_eq!(resp.model, "llama3");
         assert_eq!(resp.usage.completion_tokens, 3);
         assert!(!seen.is_empty());
-        assert!(seen.last().unwrap().tokens >= 3);
+        assert!(final_progress.tokens_generated >= 3);
     }
 
     #[tokio::test]
     async fn idle_timeout_errors_when_stalled() {
         let p = provider(vec![Ok(StreamChunk::Delta { text: "x".into() })], true);
-        let err = stream_with_timeouts(
+        let cancel = CancellationToken::new();
+        let err = stream_with_timeouts_and_cancel(
             &p,
+            &cancel,
             &mut |_| {},
             req(),
             std::time::Duration::from_secs(5),
@@ -417,8 +284,10 @@ mod tests {
         // Stall before the VERY FIRST chunk: must use `first_chunk_timeout`,
         // not `idle`, and report a clear startup/prefill timeout message.
         let p = provider(vec![], true);
-        let err = stream_with_timeouts(
+        let cancel = CancellationToken::new();
+        let err = stream_with_timeouts_and_cancel(
             &p,
+            &cancel,
             &mut |_| {},
             req(),
             std::time::Duration::from_millis(80),
@@ -481,9 +350,11 @@ mod tests {
         let p: Arc<dyn AiProvider> = Arc::new(SlowFirstChunkProvider {
             initial_delay: std::time::Duration::from_millis(120),
         });
+        let cancel = CancellationToken::new();
         // First chunk takes 120ms (> 60ms idle budget), but < 500ms first-chunk budget.
-        let resp = stream_with_timeouts(
+        let (resp, _) = stream_with_timeouts_and_cancel(
             &p,
+            &cancel,
             &mut |_| {},
             req(),
             std::time::Duration::from_millis(500),
@@ -497,7 +368,8 @@ mod tests {
     #[tokio::test]
     async fn stream_error_propagates() {
         let p = provider(vec![Err("provider exploded".to_string())], false);
-        let err = stream_to_completion(&p, |_| {}, req())
+        let cancel = CancellationToken::new();
+        let err = stream_to_completion_cancellable(&p, &cancel, |_| {}, req())
             .await
             .expect_err("must fail");
         assert!(err.to_string().contains("provider exploded"));
@@ -514,30 +386,11 @@ mod tests {
             ],
             false,
         );
-        let resp = stream_to_completion(&p, |_| {}, req())
+        let cancel = CancellationToken::new();
+        let (resp, _) = stream_to_completion_cancellable(&p, &cancel, |_| {}, req())
             .await
             .expect("completes");
         assert_eq!(resp.content, "SOAP");
-    }
-
-    #[tokio::test]
-    async fn no_bogus_rate_on_instant_streams() {
-        // Regression: the very first chunk has zero elapsed time, which
-        // once produced a ~4.5e15 "tok/s" flash. Emitted stats must always
-        // carry a finite, sane rate.
-        let p = provider(
-            vec![
-                Ok(StreamChunk::Delta { text: "x".into() }),
-                Ok(StreamChunk::Done),
-            ],
-            false,
-        );
-        let mut seen = Vec::new();
-        let _ = stream_to_completion(&p, |s| seen.push(*s), req()).await;
-        assert!(
-            seen.iter()
-                .all(|s| s.tokens_per_second.is_finite() && s.tokens_per_second < 1e12)
-        );
     }
 
     #[tokio::test]
@@ -549,7 +402,8 @@ mod tests {
             ],
             false,
         );
-        let resp = stream_to_completion(&p, |_| {}, req())
+        let cancel = CancellationToken::new();
+        let (resp, _) = stream_to_completion_cancellable(&p, &cancel, |_| {}, req())
             .await
             .expect("completes");
         assert_eq!(resp.usage.completion_tokens, 0);
@@ -569,14 +423,15 @@ mod tests {
             ],
             false,
         );
-        let mut seen = Vec::new();
-        let _ = stream_to_completion(&p, |s| seen.push(*s), req()).await;
-        let last = seen.last().expect("terminal flush");
+        let cancel = CancellationToken::new();
+        let (_, final_progress) = stream_to_completion_cancellable(&p, &cancel, |_| {}, req())
+            .await
+            .expect("completes");
+        let total = final_progress.tokens_generated + final_progress.thinking_tokens;
         // 2 text events, but ~225 estimated tokens (never 2).
         assert!(
-            (200..=250).contains(&last.tokens),
-            "estimate should track text volume, got {}",
-            last.tokens
+            (200..=250).contains(&total),
+            "estimate should track text volume, got {total}"
         );
     }
 
@@ -597,13 +452,15 @@ mod tests {
             ],
             false,
         );
-        let mut seen = Vec::new();
-        let resp = stream_to_completion(&p, |s| seen.push(*s), req())
+        let cancel = CancellationToken::new();
+        let (resp, final_progress) = stream_to_completion_cancellable(&p, &cancel, |_| {}, req())
             .await
             .expect("completes");
         assert_eq!(resp.usage.decode_tokens_per_second, Some(84.0));
-        let last = seen.last().expect("terminal flush");
-        assert_eq!(last.tokens, 6800, "exact count replaces the estimate");
+        assert_eq!(
+            final_progress.tokens_generated, 6800,
+            "exact count replaces the estimate"
+        );
     }
 
     #[tokio::test]

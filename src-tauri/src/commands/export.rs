@@ -1,3 +1,5 @@
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
 use medical_core::error::{AppError, AppResult};
@@ -44,6 +46,71 @@ fn require_non_empty_content(content: Option<&str>, label: &str) -> AppResult<()
     }
 }
 
+fn practitioner_from_db(db: &Arc<medical_db::Database>) -> PractitionerInfo {
+    let specialty = db
+        .conn()
+        .ok()
+        .and_then(|conn| medical_db::settings::SettingsRepo::load_config(&conn).ok())
+        .and_then(|mut cfg| {
+            cfg.migrate();
+            cfg.specialty
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    PractitionerInfo {
+        specialty,
+        ..PractitionerInfo::default()
+    }
+}
+
+/// Atomically write rendered export bytes to a validated destination path:
+/// writes to a private sibling temp file (`create_new`, 0600 on Unix), fsyncs,
+/// then renames onto `dest` so a crash or failure never leaves a truncated PHI
+/// document on disk.
+pub(crate) fn write_export_bytes_atomically(dest: &Path, bytes: &[u8]) -> AppResult<()> {
+    if dest.is_dir() {
+        return Err(AppError::export(
+            "Export path points to a directory".to_string(),
+        ));
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| AppError::export("Export path has no parent directory".to_string()))?;
+    let tmp_path = parent.join(format!(".ferriscribe-export-{}.tmp", Uuid::new_v4()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AppError::export(format!(
+            "Failed to write export file: {e}"
+        )));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AppError::export(format!(
+            "Failed to finalize export file: {e}"
+        )));
+    }
+
+    Ok(())
+}
+
 pub(crate) fn export_pdf_for_recording(
     recording: &medical_core::types::recording::Recording,
     export_type: &str,
@@ -62,6 +129,19 @@ pub(crate) fn export_pdf_for_recording(
         "letter" => {
             require_non_empty_content(recording.letter.as_deref(), "letter")?;
             PdfExporter::export_letter(recording)
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        }
+        "synopsis" => {
+            require_non_empty_content(medical_export::synopsis_text(recording), "synopsis")?;
+            PdfExporter::export_synopsis(recording)
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        }
+        "peer_discussion" => {
+            require_non_empty_content(
+                recording.peer_discussion.as_deref(),
+                "peer discussion note",
+            )?;
+            PdfExporter::export_peer_discussion(recording)
                 .map_err(|e| AppError::export_with_source(e.to_string(), e))
         }
         other => Err(AppError::export(format!("Unknown export type: {other}"))),
@@ -88,8 +168,30 @@ pub(crate) fn export_docx_for_recording(
             DocxExporter::export_letter(recording)
                 .map_err(|e| AppError::export_with_source(e.to_string(), e))
         }
+        "synopsis" => {
+            require_non_empty_content(medical_export::synopsis_text(recording), "synopsis")?;
+            DocxExporter::export_synopsis(recording)
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        }
+        "peer_discussion" => {
+            require_non_empty_content(
+                recording.peer_discussion.as_deref(),
+                "peer discussion note",
+            )?;
+            DocxExporter::export_peer_discussion(recording)
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        }
         other => Err(AppError::export(format!("Unknown export type: {other}"))),
     }
+}
+
+pub(crate) fn export_fhir_for_recording(
+    recording: &medical_core::types::recording::Recording,
+    practitioner: PractitionerInfo,
+) -> AppResult<Vec<u8>> {
+    let patient = PatientInfo::from_recording(recording);
+    FhirExporter::export_bundle(recording, patient, practitioner)
+        .map_err(|e| AppError::export_with_source(e.to_string(), e))
 }
 
 #[tauri::command]
@@ -97,13 +199,41 @@ pub async fn export_pdf(
     state: tauri::State<'_, AppState>,
     recording_id: String,
     export_type: String,
+    file_path: Option<String>,
 ) -> AppResult<Vec<u8>> {
+    let validated_dest = match file_path.as_deref() {
+        Some(path) => Some(crate::commands::validate_user_path(path)?),
+        None => None,
+    };
+    let _export = validated_dest
+        .as_ref()
+        .map(|_| crate::commands::quit::track_file_export());
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
         let recording = load_recording_blocking(&db, &recording_id)?;
         let bytes = export_pdf_for_recording(&recording, &export_type)?;
-        record_export_audit(&db, &recording.id, &format!("pdf:{export_type}"));
-        Ok(bytes)
+        let byte_count = bytes.len();
+        let format_label = format!("pdf:{export_type}");
+        if let Some(dest) = validated_dest.as_deref() {
+            write_export_bytes_atomically(dest, &bytes)?;
+            tracing::info!(
+                recording_id = %recording.id,
+                format = %format_label,
+                bytes = byte_count,
+                "document export saved"
+            );
+            record_export_audit(&db, &recording.id, &format_label);
+            Ok(Vec::new())
+        } else {
+            tracing::info!(
+                recording_id = %recording.id,
+                format = %format_label,
+                bytes = byte_count,
+                "document export rendered"
+            );
+            record_export_audit(&db, &recording.id, &format_label);
+            Ok(bytes)
+        }
     })
     .await
     .map_err(|e| AppError::Other(format!("export task failed: {e}")))?
@@ -114,13 +244,41 @@ pub async fn export_docx(
     state: tauri::State<'_, AppState>,
     recording_id: String,
     export_type: String,
+    file_path: Option<String>,
 ) -> AppResult<Vec<u8>> {
+    let validated_dest = match file_path.as_deref() {
+        Some(path) => Some(crate::commands::validate_user_path(path)?),
+        None => None,
+    };
+    let _export = validated_dest
+        .as_ref()
+        .map(|_| crate::commands::quit::track_file_export());
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
         let recording = load_recording_blocking(&db, &recording_id)?;
         let bytes = export_docx_for_recording(&recording, &export_type)?;
-        record_export_audit(&db, &recording.id, &format!("docx:{export_type}"));
-        Ok(bytes)
+        let byte_count = bytes.len();
+        let format_label = format!("docx:{export_type}");
+        if let Some(dest) = validated_dest.as_deref() {
+            write_export_bytes_atomically(dest, &bytes)?;
+            tracing::info!(
+                recording_id = %recording.id,
+                format = %format_label,
+                bytes = byte_count,
+                "document export saved"
+            );
+            record_export_audit(&db, &recording.id, &format_label);
+            Ok(Vec::new())
+        } else {
+            tracing::info!(
+                recording_id = %recording.id,
+                format = %format_label,
+                bytes = byte_count,
+                "document export rendered"
+            );
+            record_export_audit(&db, &recording.id, &format_label);
+            Ok(bytes)
+        }
     })
     .await
     .map_err(|e| AppError::Other(format!("export task failed: {e}")))?
@@ -130,18 +288,41 @@ pub async fn export_docx(
 pub async fn export_fhir(
     state: tauri::State<'_, AppState>,
     recording_id: String,
+    file_path: Option<String>,
 ) -> AppResult<Vec<u8>> {
+    let validated_dest = match file_path.as_deref() {
+        Some(path) => Some(crate::commands::validate_user_path(path)?),
+        None => None,
+    };
+    let _export = validated_dest
+        .as_ref()
+        .map(|_| crate::commands::quit::track_file_export());
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
         let recording = load_recording_blocking(&db, &recording_id)?;
-        let bytes = FhirExporter::export_bundle(
-            &recording,
-            PatientInfo::default(),
-            PractitionerInfo::default(),
-        )
-        .map_err(|e| AppError::export_with_source(e.to_string(), e))?;
-        record_export_audit(&db, &recording.id, "fhir");
-        Ok(bytes)
+        let practitioner = practitioner_from_db(&db);
+        let bytes = export_fhir_for_recording(&recording, practitioner)?;
+        let byte_count = bytes.len();
+        if let Some(dest) = validated_dest.as_deref() {
+            write_export_bytes_atomically(dest, &bytes)?;
+            tracing::info!(
+                recording_id = %recording.id,
+                format = "fhir",
+                bytes = byte_count,
+                "document export saved"
+            );
+            record_export_audit(&db, &recording.id, "fhir");
+            Ok(Vec::new())
+        } else {
+            tracing::info!(
+                recording_id = %recording.id,
+                format = "fhir",
+                bytes = byte_count,
+                "document export rendered"
+            );
+            record_export_audit(&db, &recording.id, "fhir");
+            Ok(bytes)
+        }
     })
     .await
     .map_err(|e| AppError::Other(format!("export task failed: {e}")))?
@@ -508,8 +689,13 @@ mod tests {
             rec.soap_note = blank.map(str::to_string);
             rec.referral = blank.map(str::to_string);
             rec.letter = blank.map(str::to_string);
+            rec.peer_discussion = blank.map(str::to_string);
+            rec.metadata = match blank {
+                Some(s) => serde_json::json!({ "synopsis": s }),
+                None => serde_json::json!({}),
+            };
 
-            for export_type in ["soap", "referral", "letter"] {
+            for export_type in ["soap", "referral", "letter", "synopsis", "peer_discussion"] {
                 let pdf_err = export_pdf_for_recording(&rec, export_type)
                     .expect_err("empty/whitespace PDF export must fail");
                 assert!(matches!(pdf_err, AppError::Export { .. }));
@@ -520,13 +706,15 @@ mod tests {
             }
         }
 
-        // Valid bodies succeed for all three types.
+        // Valid bodies succeed for all five types.
         let mut rec = Recording::new("ok.wav".to_string(), PathBuf::from("/tmp/ok.wav"));
         rec.soap_note = Some("S: Headache\nO: Normal\nA: Tension\nP: Rest".to_string());
         rec.referral = Some("Dear Specialist,\nPlease assess this patient.".to_string());
         rec.letter = Some("Dear Patient,\nFollow up in two weeks.".to_string());
+        rec.peer_discussion = Some("Discussed differential with colleague.".to_string());
+        rec.metadata = serde_json::json!({ "synopsis": "Tension headache, conservative plan." });
 
-        for export_type in ["soap", "referral", "letter"] {
+        for export_type in ["soap", "referral", "letter", "synopsis", "peer_discussion"] {
             let pdf = export_pdf_for_recording(&rec, export_type).expect("PDF OK");
             assert!(pdf.starts_with(b"%PDF-"));
             let docx = export_docx_for_recording(&rec, export_type).expect("DOCX OK");
@@ -535,5 +723,60 @@ mod tests {
 
         assert!(export_pdf_for_recording(&rec, "unknown").is_err());
         assert!(export_docx_for_recording(&rec, "unknown").is_err());
+    }
+
+    #[test]
+    fn fhir_export_populates_patient_info_and_icd_conditions() {
+        let mut rec = Recording::new("visit.wav".to_string(), PathBuf::from("/tmp/visit.wav"));
+        rec.patient_name = Some("Jane Doe".to_string());
+        rec.soap_note = Some("S: Headache\nO: Normal\nA: Tension\nP: Rest".to_string());
+        rec.metadata = serde_json::json!({
+            "patient_context": {
+                "birth_date": "1985-06-15",
+                "sex": "F"
+            },
+            "icd_codes": [
+                { "code": "784.0", "description": "Headache", "kind": "icd9" }
+            ]
+        });
+
+        let bytes = export_fhir_for_recording(&rec, PractitionerInfo::default()).expect("FHIR OK");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        let entries = parsed["entry"].as_array().expect("entries array");
+
+        let patient = entries
+            .iter()
+            .find(|e| e["resource"]["resourceType"] == "Patient")
+            .expect("Patient entry");
+        assert_eq!(patient["resource"]["name"][0]["text"], "Jane Doe");
+        assert_eq!(patient["resource"]["birthDate"], "1985-06-15");
+        assert_eq!(patient["resource"]["gender"], "female");
+
+        let condition = entries
+            .iter()
+            .find(|e| e["resource"]["resourceType"] == "Condition")
+            .expect("Condition entry");
+        assert_eq!(condition["resource"]["code"]["coding"][0]["code"], "784.0");
+    }
+
+    #[test]
+    fn write_export_bytes_atomically_writes_replaces_and_rejects_directories() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest = tmp.path().join("note.pdf");
+        write_export_bytes_atomically(&dest, b"%PDF-1.4 initial").expect("initial write");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"%PDF-1.4 initial");
+
+        // Overwriting an existing target replaces cleanly and leaves no temp files.
+        write_export_bytes_atomically(&dest, b"%PDF-1.4 updated").expect("overwrite");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"%PDF-1.4 updated");
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files should remain");
+
+        // Targeting a directory fails cleanly.
+        assert!(write_export_bytes_atomically(tmp.path(), b"data").is_err());
     }
 }
