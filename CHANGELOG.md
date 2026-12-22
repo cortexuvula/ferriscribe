@@ -9,6 +9,44 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.96.0] — 2026-12-22 — Desktop document export, cancellable generation, hybrid OCR, Chart Review RAG, & security/architecture hardening
+
+Delivers three coordinated engineering sprints plus an adversarial bug-review
+hardening pass across security, clinical workflows, frontend UX, backend
+architecture, and CI gates:
+
+### Added
+- **Desktop PDF, DOCX & FHIR export UI (`crates/export/`, `commands/export.rs`, `ExportDocumentMenu.svelte`, `EditorTab.svelte`):**
+  Wired an Export menu (`Export PDF`, `Export DOCX`, and `Export FHIR` on SOAP) into `EditorTab` with OS save dialog, Rust-side atomic `0600` file writes (`file_path`), `synopsis`/`peer_discussion` export parity, `patient_name` headers and structured `metadata.icd_codes` billing-code sections on SOAP renders, FHIR R4 `Patient` (with ISO `birthDate` validation) + `Condition` / `Encounter.diagnosis` resources, unsaved-edit export gating, and pre-dialog prop snapshotting.
+- **End-to-end cancellation for all five recording document generators (`state.rs`, `commands/generation/`, `commands/pipeline.rs`, `commands/quit.rs`, `GenerateControls.svelte`, `GenerateTab.svelte`, `generation.svelte.ts`):**
+  Upgraded `AppState::generation_locks` to `HashMap<String, CancellationToken>`, added `cancel_generation`, switched all five generators (`soap`, `referral`, `letter`, `synopsis`, `peer_discussion`) onto cancellable streaming with atomic pre-publish fencing, distinct `"cancelled"` status handling across pipeline/mobile/UI, quit-time cancellation, and monotonic `runId` fencing in the frontend store.
+- **Pinned self-signed TLS foundation for Office Server (`crates/sharing/src/tls.rs`, `qr.rs`, `auth_proxy.rs`, `orchestrator.rs`, `sharing_vocab_api/mod.rs`, `commands/sharing/lifecycle.rs`):**
+  Added persistent `0700`/`0600` ECDSA P-256 TLS identities, synchronous-drop non-HOL-blocking `TlsListener` preserving `ConnectInfo<SocketAddr>` via `.tap_io`, constant-time SHA-256 DER-pinned `ServerCertVerifier`, backward-compatible QR `tf` fingerprint encoding/decoding, and `FERRISCRIBE_OFFICE_TLS=1` opt-in activation until client-side HTTPS pinning lands.
+- **Unified `OfficeApiClient` & shared SSE sync loop (`office_api_client.rs`, `commands/sse_sync.rs`, `*_remote.rs`):**
+  Consolidated the five drifted `*_remote.rs` clients onto a single `OfficeApiClient` (consistent `invalidate_base_url()` LAN↔Tailscale failover, shared `Policy::none()` SSE client, typed `RemoteError::AudioNotFound` replacing prose matching) and unified cancel-aware SSE reconnect loops across `conditions`, `user_dictionary`, and `content_sync`.
+
+### Security
+- **HTTP redirect blocking (`Policy::none()`) across all PHI- and bearer-carrying HTTP clients:**
+  Enforced `reqwest::redirect::Policy::none()` on `AppState::http_client`, `OpenAiCompatibleClient`, `auth_proxy`, `discovery`, `OfficeApiClient` SSE, and `EmbeddingGenerator` with 307/308 wiremock regression tests.
+- **Tailscale/loopback peer-IP gate on Office Server `:11437` PHI routes (`sharing_vocab_api/mod.rs`):**
+  Added fail-closed `require_tailscale_or_loopback_peer` (`127/8`, `::1`, `100.64/10`, `fd7a:115c:a1e0::/48`, `::ffff:*`) outer to bearer auth on `/v1/content/*`, `/v1/recordings/*`, `/v1/jobs/*`, and `/v1/recordings/{id}/generate/*` while keeping non-PHI routes reachable on LAN.
+- **Private `0700` backup restore drill staging (`crates/backup/src/{drill,job,main}.rs`, `commands/recovery.rs`):**
+  Moved all production restore drills and job re-pull staging out of shared `/tmp` into `data_dir/.drill-scratch` (`0700`), gated ambient-temp helpers behind `#[cfg(test)]`, added exclusive-probe sweeping with recursive activity timestamps, and closed unlock-before-delete / lock-inode races.
+- **Cached native binary integrity verification (`crates/processing/src/ocr/mod.rs`, `crates/sharing/src/whisper_supervisor.rs`):**
+  Enforced `0700` non-symlink cache directories, `0600` integrity receipts bound to compiled-in version + archive SHA-256, `verified_file` checks before every `libpdfium` `dlopen` and `whisper-server` spawn, staged download/verification prior to replacing cached binaries, and legacy-upgrade migration.
+
+### Fixed
+- **Hybrid PDF, multi-page fax TIFF, & reasoning-VLM OCR (`crates/processing/src/ocr/{mod,tiff_pages}.rs`):**
+  Added per-page native text extraction with per-page error isolation and `<50`-char density checks for selective pdfium OCR, bounded multi-page TIFF frame decoding (with 50-page cap, truncation notice, and corrupt trailing-IFD resilience), `REASONING_EFFORT_DISABLE` on OCR requests, offline sparse-page notices, and `spawn_blocking` offload for `libpdfium` verification/load.
+- **Chart Review RAG on Office Server & missing embeddings (`crates/rag/src/embeddings.rs`, `commands/chat_docs.rs`, `commands/chat.rs`):**
+  Resolved embeddings from the active/paired provider endpoint + bearer token, indexed SQLite FTS5 first inside `spawn_blocking` with graceful BM25-only fallback, prioritized current-turn question terms in BM25 fallback, and keyed `ChatDocIndex::matches` on `(host, model, has_bearer_token)` + `!bm25_only`.
+- **SOAP postprocessor fenced blocks & `* ` bullets (`crates/processing/src/soap_generator/postprocess.rs`, `markdown.rs`):**
+  Replaced destructive fenced-code stripping with an iterative line-oriented fence unwrapper (preserving clinical text inside single-line, nested, and unclosed fences) and constrained italic `*...*` stripping to single-line non-bullet spans.
+- **Record → SOAP live progress & backend Tokio offloading (`pipeline.svelte.ts`, `PipelineStatus.svelte`, `sharing_vocab_api/`, `state.rs`, `commands/{providers,sharing}/`):**
+  Restored live streaming SOAP throughput stats in `PipelineStatus`, removed 22 redundant synchronous `authorize()` calls on Tokio workers and hoisted `with_conn`, removed redundant `KeyStorage::open` in `init_stt_providers_with_keys`, offloaded Keychain/provider init to `spawn_blocking`, completed `PairingCache` adoption without negative-caching transient errors, and hardened `rollback_pair_mutation`.
+- **Frontend UX, accessibility & CI/test gates (`App.svelte`, `EndpointOfflineDialog.svelte`, `PatientContextNotesTab.svelte`, `RsvpSectionPicker.svelte`, `RecordingCard.svelte`, `vitest.config.ts`, `.github/workflows/`):**
+  Scoped `.selected-recording-banner` to recording-bound tabs, removed duplicate `StatusBadge` polling, fixed modal z-index / Space-to-record context wipe / focus-stealing / nested buttons / stale template overwrite, wired `medical-backup --tests` + `diagnostic_output_f2` + `a2993_author_proof` + `npm audit` into CI, dropped stale `quick-xml` audit ignores, aligned `release.yml` to Node 24, deleted `probe-keyring.yml`, ratcheted frontend coverage floors (global lines 25% → 78%), and added 16 unit tests across previously untested command modules.
+
 ## [0.95.1] — 2026-12-21 — Letter writing pipeline hardening (export, clinical safety, streaming, freshness & UI isolation)
 
 Fixes all P0/P1 bugs and coupled P2 edge cases uncovered in an end-to-end audit
