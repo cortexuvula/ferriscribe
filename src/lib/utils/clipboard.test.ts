@@ -67,17 +67,40 @@ describe('copyWithStatus', () => {
     expect(transitions).toEqual(['copying', 'copied']);
   });
 
-  it('resets to idle and invokes onError when writeText throws', async () => {
-    writeTextMock.mockRejectedValueOnce(new Error('clipboard denied'));
+  it('resets to idle, sanitizes console.error, and invokes onError when writeText throws', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      writeTextMock.mockRejectedValueOnce(new Error('clipboard denied for Jane Doe'));
+      const transitions: Status[] = [];
+      let captured: unknown = null;
+      const result = await copyWithStatus({
+        setStatus: (s) => transitions.push(s),
+        getText: () => 'hello',
+        onError: (e) => { captured = e; },
+      });
+      expect(result).toBe(false);
+      expect(transitions).toEqual(['copying', 'idle']);
+      expect((captured as Error).message).toBe('clipboard denied for Jane Doe');
+      expect(errSpy).toHaveBeenCalledWith('Failed to copy:', 'unexpected error');
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('cancels the pending reset timer when signal aborts', async () => {
+    const controller = new AbortController();
     const transitions: Status[] = [];
-    let captured: unknown = null;
     const result = await copyWithStatus({
       setStatus: (s) => transitions.push(s),
       getText: () => 'hello',
-      onError: (e) => { captured = e; },
+      signal: controller.signal,
     });
-    expect(result).toBe(false);
-    expect(transitions).toEqual(['copying', 'idle']);
-    expect((captured as Error).message).toBe('clipboard denied');
+    expect(result).toBe(true);
+    expect(transitions).toEqual(['copying', 'copied']);
+
+    controller.abort();
+    vi.advanceTimersByTime(5000);
+    // Aborting cleared the timer so no trailing 'idle' transition fired.
+    expect(transitions).toEqual(['copying', 'copied']);
   });
 });

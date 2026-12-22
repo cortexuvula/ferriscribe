@@ -11,24 +11,27 @@ describe('GenerationStore', () => {
     expect(generation.state.generating).toBeNull();
     expect(generation.state.generatingRecordingId).toBeNull();
     expect(generation.state.error).toBeNull();
+    expect(generation.state.errorRecordingId).toBeNull();
     expect(generation.state.progressStatus).toBeNull();
     expect(generation.state.lastFailedType).toBeNull();
   });
 
   it('startGenerating sets the generating type and clears error', () => {
-    generation.setError('previous error');
+    generation.setError('previous error', 'rec-old');
     generation.startGenerating('soap', 'rec-1');
     expect(generation.state.generating).toBe('soap');
     expect(generation.state.generatingRecordingId).toBe('rec-1');
     expect(generation.state.error).toBeNull();
+    expect(generation.state.errorRecordingId).toBeNull();
   });
 
-  it('setError captures lastFailedType before nulling generating', () => {
+  it('setError captures lastFailedType and errorRecordingId before nulling generating', () => {
     generation.startGenerating('referral', 'rec-1');
     generation.setError('something went wrong');
     expect(generation.state.generating).toBeNull();
     expect(generation.state.generatingRecordingId).toBeNull();
     expect(generation.state.error).toBe('something went wrong');
+    expect(generation.state.errorRecordingId).toBe('rec-1');
     expect(generation.state.lastFailedType).toBe('referral');
   });
 
@@ -39,14 +42,17 @@ describe('GenerationStore', () => {
     expect(generation.state.generating).toBeNull();
     expect(generation.state.generatingRecordingId).toBeNull();
     expect(generation.state.progressStatus).toBeNull();
+    expect(generation.state.error).toBeNull();
+    expect(generation.state.errorRecordingId).toBeNull();
     expect(generation.state.lastFailedType).toBeNull();
   });
 
-  it('clearError clears error and lastFailedType', () => {
+  it('clearError clears error, errorRecordingId, and lastFailedType', () => {
     generation.startGenerating('soap', 'rec-1');
     generation.setError('oops');
     generation.clearError();
     expect(generation.state.error).toBeNull();
+    expect(generation.state.errorRecordingId).toBeNull();
     expect(generation.state.lastFailedType).toBeNull();
   });
 

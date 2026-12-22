@@ -500,6 +500,11 @@ pub struct AppState {
     /// streams) and its cancellation token. Starting a new stream cancels
     /// the previous worker; `chat_cancel_stream` cancels the current one.
     pub chat_stream_cancel: Arc<tokio::sync::Mutex<Option<(String, CancellationToken)>>>,
+    /// Cancellation token for the active standalone Letter Writer generation
+    /// (`generate_letter_from_document`). Also serves as the backend concurrency
+    /// guard: `Some(token)` while a run is in flight (rejecting overlapping
+    /// calls), cleared on every exit path via an RAII drop guard.
+    pub letter_writer_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
     /// Cancellation token for the content sync SSE subscriber task.
     /// Replaced on each `subscribe_content_sync` call so re-subscribes
     /// don't leak eternal tasks.
@@ -1462,6 +1467,7 @@ impl AppState {
             http_client,
             content_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             chat_stream_cancel: Arc::new(tokio::sync::Mutex::new(None)),
+            letter_writer_cancel: Arc::new(std::sync::Mutex::new(None)),
             content_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             dict_sse_cancel: Arc::new(std::sync::Mutex::new(None)),

@@ -8,6 +8,8 @@ import type { ComponentProps } from 'svelte';
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => []) }));
 afterEach(cleanup);
 
+const BUILTIN_PATIENT_UUID = '00000000-0000-0000-0000-000000000001';
+
 const recording = {
   id: 'synthetic-recording', transcript: 'Synthetic transcript', soap_note: null,
   referral: null, letter: null, peer_discussion: null, metadata: null,
@@ -15,9 +17,17 @@ const recording = {
 function props(): ComponentProps<typeof GenerateControls> {
   return {
     recording,
-    generationState: { generating: null, progressStatus: null, progress: null, error: null, lastFailedType: null },
-    copyStatus: {}, selectedAudienceId: 'builtin-patient', letterType: '',
-    audiences: [{ id: 'builtin-patient', name: 'Patient', system_prompt: '', user_template: null, is_builtin: true, created_at: '', updated_at: '' }],
+    generationState: {
+      generating: null,
+      generatingRecordingId: null,
+      progressStatus: null,
+      progress: null,
+      error: null,
+      errorRecordingId: null,
+      lastFailedType: null,
+    },
+    copyStatus: {}, selectedAudienceId: BUILTIN_PATIENT_UUID, letterType: '',
+    audiences: [{ id: BUILTIN_PATIENT_UUID, name: 'Patient', system_prompt: '', user_template: null, is_builtin: true, created_at: '', updated_at: '' }],
     physicianName: '', specialty: '', discussionReason: '',
     onGenerate: vi.fn(), onCopy: vi.fn(), onSpeedRead: vi.fn(), onClearError: vi.fn(),
     onAudienceChange: vi.fn(), onLetterTypeChange: vi.fn(), onPhysicianNameChange: vi.fn(),
@@ -63,13 +73,14 @@ describe('Generation Configure → Operate composition', () => {
     expect(within(letter).queryByText('Stale')).toBeNull();
   });
 
-  it('shows failure even when a previous draft exists and retries the failed type', async () => {
+  it('shows failure even when a previous draft exists and retries the failed type for the matching recording', async () => {
     const p = props();
     p.recording = { ...recording, letter: 'Previous synthetic letter' };
     p.generationState.error = 'Synthetic provider failure';
+    p.generationState.errorRecordingId = recording.id;
     p.generationState.lastFailedType = 'letter';
     // Reproduce the real store contract: clearing an error clears its type.
-    p.onClearError = vi.fn(() => { p.generationState.lastFailedType = null; });
+    p.onClearError = vi.fn(() => { p.generationState.lastFailedType = null; p.generationState.errorRecordingId = null; });
     render(GenerateControls, p);
     expect(screen.getByRole('alert').textContent).toContain('Synthetic provider failure');
     expect(within(screen.getByRole('article', { name: 'Letter' })).getByText('Failed')).toBeTruthy();
@@ -77,15 +88,51 @@ describe('Generation Configure → Operate composition', () => {
     expect(p.onGenerate).toHaveBeenCalledWith('letter');
   });
 
-  it('keeps progress on the generating row and disables duplicate generation', () => {
+  it('keeps progress on the generating row for the matching recording and disables duplicate generation', () => {
     const p = props();
     p.generationState.generating = 'soap';
+    p.generationState.generatingRecordingId = recording.id;
     p.generationState.progress = { tokens: 412, elapsed_ms: 20000, tokens_per_second: 20.6 };
     render(GenerateControls, p);
     const row = screen.getByRole('article', { name: 'SOAP note' });
     expect(within(row).getByRole('status').textContent).toContain('412');
     expect((screen.getByRole('button', { name: 'Generating SOAP note…' }) as HTMLButtonElement).disabled).toBe(true);
     expect((within(row).getByRole('button', { name: 'Generating…' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('does NOT leak spinner, progress, error banner, or Failed badge onto a different recording', () => {
+    const p = props();
+    p.recording = { ...recording, id: 'patient-b', letter: 'Patient B letter' };
+    // Patient A is generating soap AND previously had a letter error — Patient B must see neither.
+    p.generationState.generating = 'soap';
+    p.generationState.generatingRecordingId = 'patient-a';
+    p.generationState.progress = { tokens: 250, elapsed_ms: 10000, tokens_per_second: 25 };
+    p.generationState.error = 'Patient A error';
+    p.generationState.errorRecordingId = 'patient-a';
+    p.generationState.lastFailedType = 'letter';
+
+    render(GenerateControls, p);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(/Patient A error/)).toBeNull();
+    expect(screen.queryByText(/250/)).toBeNull();
+    expect(screen.queryByRole('article', { name: 'SOAP note' })).toBeNull();
+    const letterRow = screen.getByRole('article', { name: 'Letter' });
+    expect(within(letterRow).queryByText('Failed')).toBeNull();
+    // Primary button says "Generate SOAP note" (not "Generating SOAP note…") for Patient B.
+    expect(screen.getByRole('button', { name: 'Generate SOAP note' })).toBeTruthy();
+  });
+
+  it('exposes Default (Custom / Specialty Prompt) option and clears selectedAudienceId to null', async () => {
+    const p = props();
+    render(GenerateControls, p);
+    await fireEvent.click(screen.getByRole('button', { name: 'Letter' }));
+    const select = screen.getByLabelText('Audience') as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => ({ value: o.value, text: o.textContent }))).toEqual([
+      { value: '', text: 'Default (Custom / Specialty Prompt)' },
+      { value: BUILTIN_PATIENT_UUID, text: 'Patient' },
+    ]);
+    await fireEvent.change(select, { target: { value: '' } });
+    expect(p.onAudienceChange).toHaveBeenCalledWith(null);
   });
 
   it('anchors SOAP, defers document fields until selected, and separates empty output', async () => {

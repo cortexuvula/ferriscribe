@@ -74,10 +74,13 @@ async fn generate_referral_inner(
     // C2: reserve a bounded retry-capacity slot BEFORE any inference. A
     // full pool refuses the new producer start cleanly here — never an
     // eviction of an unpersisted draft later.
-    let retry_reservation = state
+    let mut retry_reservation = state
         .edit_coordinator
         .reserve_retry_capacity()
         .map_err(AppError::Other)?;
+    // Pre-inference: counts toward MAX_RETRY_DRAFTS capacity without blocking
+    // coordinated Quit/Restart while LLM inference is still cancellable.
+    retry_reservation.mark_pre_inference();
 
     let (recording, settings, config) =
         load_recording_and_settings(&state.db, recording_id).await?;
@@ -88,11 +91,12 @@ async fn generate_referral_inner(
     let specialty_body = resolve_specialty_prompt(state, &config, PackDocType::Referral).await?;
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
+    // Referral generation only reads `soap_note` (never `transcript`).
     let referral_start = super::e2_publish::capture_start_snapshot_async(
         &state.db,
         recording.id,
         ContentField::Referral,
-        &[ContentField::Transcript, ContentField::SoapNote],
+        &[ContentField::SoapNote],
         &settings.ai_provider,
         &settings.model,
         "referral",
@@ -158,6 +162,7 @@ async fn generate_referral_inner(
     // C1/C2: coordinator-owned publish (rendezvous → shared admission →
     // CAS → retry-memory conversion); dropping this future never orphans
     // the output.
+    retry_reservation.enter_publication();
     let cas_outcome = super::helpers::run_producer_publish(
         state,
         app,

@@ -30,6 +30,7 @@ pub mod m023_content_identities;
 pub mod m024_recording_edit_receipts;
 pub mod m025_recording_generated_drafts;
 pub mod m026_user_dictionary_deleted_at_index;
+pub mod m027_harden_builtin_letter_audiences;
 
 use rusqlite::Connection;
 
@@ -183,6 +184,11 @@ pub fn all_migrations() -> &'static [Migration] {
             version: 26,
             name: "user_dictionary_deleted_at_index",
             up: m026_user_dictionary_deleted_at_index::up,
+        },
+        Migration {
+            version: 27,
+            name: "harden_builtin_letter_audiences",
+            up: m027_harden_builtin_letter_audiences::up,
         },
     ]
 }

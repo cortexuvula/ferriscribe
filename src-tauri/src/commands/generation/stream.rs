@@ -8,6 +8,7 @@ use medical_ai_providers::strip_leading_think_block;
 use medical_core::error::{AppError, AppResult};
 use medical_core::traits::AiProvider;
 use medical_core::types::{CompletionRequest, CompletionResponse, StreamChunk, UsageInfo};
+use tokio_util::sync::CancellationToken;
 
 use super::GenerationProgressStats;
 
@@ -167,6 +168,166 @@ async fn stream_with_timeouts(
         usage,
         tool_calls: vec![],
     })
+}
+
+/// Progress snapshot emitted by [`stream_to_completion_cancellable`].
+/// Counts and durations only — never content (AGENTS.md PHI rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CancellableStreamProgress {
+    /// `"thinking"` when the latest chunk was reasoning, else `"streaming"`.
+    pub phase: &'static str,
+    /// Estimated (or exact, once usage arrives) content/output tokens generated.
+    pub tokens_generated: u64,
+    /// Estimated thinking/reasoning tokens observed so far.
+    pub thinking_tokens: u64,
+    /// Milliseconds elapsed since the stream started.
+    pub elapsed_ms: u64,
+}
+
+/// Drive a streamed completion with explicit cancellation support, enforcing
+/// the same 600s first-chunk / 120s mid-stream idle timeouts as
+/// [`stream_to_completion`].
+pub(super) async fn stream_to_completion_cancellable(
+    provider: &Arc<dyn AiProvider>,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(CancellableStreamProgress),
+    request: CompletionRequest,
+) -> AppResult<(CompletionResponse, CancellableStreamProgress)> {
+    stream_with_timeouts_and_cancel(
+        provider,
+        cancel,
+        &mut on_progress,
+        request,
+        STREAM_FIRST_CHUNK_TIMEOUT,
+        STREAM_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+/// Testable cancellable streaming core with injectable first-chunk and
+/// mid-stream idle budgets.
+pub(super) async fn stream_with_timeouts_and_cancel(
+    provider: &Arc<dyn AiProvider>,
+    cancel: &CancellationToken,
+    on_progress: &mut impl FnMut(CancellableStreamProgress),
+    request: CompletionRequest,
+    first_chunk_timeout: std::time::Duration,
+    idle: std::time::Duration,
+) -> AppResult<(CompletionResponse, CancellableStreamProgress)> {
+    use futures_util::StreamExt;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+
+    let model = request.model.clone();
+    let started_at = std::time::Instant::now();
+    let mut stream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = provider.complete_stream(request) => res?,
+    };
+
+    let mut content = String::new();
+    let mut usage = UsageInfo::default();
+    let mut est_content_tokens: f64 = 0.0;
+    let mut est_thinking_tokens: f64 = 0.0;
+    let mut exact_tokens: Option<u64> = None;
+    let mut first_chunk_at: Option<std::time::Instant> = None;
+    let mut last_emit: Option<std::time::Instant> = None;
+    let mut current_phase: &'static str = "streaming";
+    let mut last_emitted_phase: Option<&'static str> = None;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let waiting_for_first = first_chunk_at.is_none();
+        let budget = if waiting_for_first {
+            first_chunk_timeout
+        } else {
+            idle
+        };
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            next = tokio::time::timeout(budget, stream.next()) => match next {
+                Err(_) => {
+                    if waiting_for_first {
+                        return Err(AppError::ai_provider(format!(
+                            "model did not start responding within {}s (still loading or processing prompt)",
+                            budget.as_secs()
+                        )));
+                    }
+                    return Err(AppError::ai_provider(format!(
+                        "generation stalled — no data from the model for {}s",
+                        budget.as_secs()
+                    )));
+                }
+                Ok(None) => break,
+                Ok(Some(result)) => result?,
+            },
+        };
+
+        let now = std::time::Instant::now();
+        if first_chunk_at.is_none() {
+            first_chunk_at = Some(now);
+        }
+        match chunk {
+            StreamChunk::Delta { text } => {
+                est_content_tokens += text.len() as f64 / ESTIMATED_BYTES_PER_TOKEN;
+                content.push_str(&text);
+                current_phase = "streaming";
+            }
+            StreamChunk::ReasoningDelta { len } => {
+                // Length only by construction — reasoning text stays inside
+                // the provider layer (AGENTS.md PHI rule).
+                est_thinking_tokens += len as f64 / ESTIMATED_BYTES_PER_TOKEN;
+                current_phase = "thinking";
+            }
+            StreamChunk::Usage(u) => {
+                if u.completion_tokens > 0 {
+                    exact_tokens = Some(u.completion_tokens as u64);
+                }
+                usage = u;
+            }
+            StreamChunk::Done => break,
+            StreamChunk::ToolCallDelta { .. } => {}
+        }
+
+        let phase_changed = last_emitted_phase != Some(current_phase);
+        let due =
+            phase_changed || last_emit.is_none_or(|t| now.duration_since(t) >= PROGRESS_THROTTLE);
+        if due {
+            let thinking_tokens = est_thinking_tokens.ceil() as u64;
+            let tokens_generated = reported_tokens(est_content_tokens, exact_tokens);
+            on_progress(CancellableStreamProgress {
+                phase: current_phase,
+                tokens_generated,
+                thinking_tokens,
+                elapsed_ms: now.duration_since(started_at).as_millis() as u64,
+            });
+            last_emit = Some(now);
+            last_emitted_phase = Some(current_phase);
+        }
+    }
+
+    let final_progress = CancellableStreamProgress {
+        phase: current_phase,
+        tokens_generated: reported_tokens(est_content_tokens, exact_tokens),
+        thinking_tokens: est_thinking_tokens.ceil() as u64,
+        elapsed_ms: started_at.elapsed().as_millis() as u64,
+    };
+
+    Ok((
+        CompletionResponse {
+            content: strip_leading_think_block(&content).to_string(),
+            model,
+            usage,
+            tool_calls: vec![],
+        },
+        final_progress,
+    ))
 }
 
 /// Token count for a progress report: the server-reported exact count once
@@ -443,5 +604,76 @@ mod tests {
         assert_eq!(resp.usage.decode_tokens_per_second, Some(84.0));
         let last = seen.last().expect("terminal flush");
         assert_eq!(last.tokens, 6800, "exact count replaces the estimate");
+    }
+
+    #[tokio::test]
+    async fn cancellable_stream_aborts_stalled_stream_promptly() {
+        let p = provider(
+            vec![Ok(StreamChunk::Delta {
+                text: "partial".into(),
+            })],
+            true,
+        );
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+
+        let start = std::time::Instant::now();
+        let err = stream_with_timeouts_and_cancel(
+            &p,
+            &cancel,
+            &mut |_| {},
+            req(),
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect_err("must cancel");
+        assert!(
+            matches!(err, AppError::Cancelled),
+            "expected AppError::Cancelled, got: {err:?}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "cancellation must abort promptly"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellable_stream_reports_thinking_and_streaming_phases() {
+        let p = provider(
+            vec![
+                Ok(StreamChunk::ReasoningDelta { len: 40 }),
+                Ok(StreamChunk::Delta {
+                    text: "Dear patient,".into(),
+                }),
+                Ok(StreamChunk::Done),
+            ],
+            false,
+        );
+        let cancel = CancellationToken::new();
+        let mut updates = Vec::new();
+        let (resp, final_stats) =
+            stream_to_completion_cancellable(&p, &cancel, |u| updates.push(u), req())
+                .await
+                .expect("stream completes");
+        assert_eq!(resp.content, "Dear patient,");
+        assert!(
+            updates
+                .iter()
+                .any(|u| u.phase == "thinking" && u.thinking_tokens > 0),
+            "must report thinking phase: {updates:?}"
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|u| u.phase == "streaming" && u.tokens_generated > 0),
+            "must report streaming phase: {updates:?}"
+        );
+        assert_eq!(final_stats.phase, "streaming");
+        assert!(final_stats.thinking_tokens >= 10);
     }
 }

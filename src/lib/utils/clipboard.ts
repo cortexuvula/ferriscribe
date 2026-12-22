@@ -1,4 +1,5 @@
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { sanitizedErr } from './sanitizedErr';
 
 /** Copy text to clipboard using Tauri's clipboard plugin. */
 export async function copyToClipboard(text: string): Promise<void> {
@@ -16,6 +17,8 @@ export interface CopyWithStatusOptions {
   copiedDurationMs?: number;
   /** Invoked when getText or writeText throws. Always called before status resets. */
   onError?: (err: unknown) => void;
+  /** Optional signal that cancels any pending 'copied' → 'idle' timer and suppresses stale status writes. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -30,21 +33,38 @@ export interface CopyWithStatusOptions {
  * if the producer returned empty or an error occurred.
  */
 export async function copyWithStatus(opts: CopyWithStatusOptions): Promise<boolean> {
-  const { setStatus, getText, copiedDurationMs = 2000, onError } = opts;
+  const { setStatus, getText, copiedDurationMs = 2000, onError, signal } = opts;
+  if (signal?.aborted) return false;
   setStatus('copying');
   try {
     const text = await getText();
+    if (signal?.aborted) return false;
     if (!text) {
       setStatus('idle');
       return false;
     }
     await copyToClipboard(text);
+    if (signal?.aborted) return false;
     setStatus('copied');
-    setTimeout(() => setStatus('idle'), copiedDurationMs);
+    const timer = setTimeout(() => {
+      if (!signal?.aborted) {
+        setStatus('idle');
+      }
+    }, copiedDurationMs);
+    if (signal) {
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+        },
+        { once: true },
+      );
+    }
     return true;
   } catch (e) {
+    if (signal?.aborted) return false;
     onError?.(e);
-    console.error('Failed to copy:', e);
+    console.error('Failed to copy:', sanitizedErr(e));
     setStatus('idle');
     return false;
   }

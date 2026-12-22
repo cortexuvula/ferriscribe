@@ -43,14 +43,15 @@ vi.mock('./lib/stores/updater.svelte', () => ({
 
 const mockStartBackgroundSync = vi.fn();
 const mockStopBackgroundSync = vi.fn();
+const mockRecordingsState = vi.hoisted(() => ({
+  selectedRecording: null as { id: string; filename: string; created_at: string; patient_name?: string | null; soap_note?: string | null; letter?: string | null } | null,
+  lastSyncedAt: null,
+  syncNow: vi.fn(),
+  handleRemoteUpdate: vi.fn(),
+  handleRetentionUpdated: vi.fn(),
+}));
 vi.mock('./lib/stores/recordings.svelte', () => ({
-  recordings: {
-    selectedRecording: null,
-    lastSyncedAt: null,
-    syncNow: vi.fn(),
-    handleRemoteUpdate: vi.fn(),
-    handleRetentionUpdated: vi.fn(),
-  },
+  recordings: mockRecordingsState,
   selectRecording: vi.fn(),
   startBackgroundSync: (...args: unknown[]) => mockStartBackgroundSync(...args),
   stopBackgroundSync: (...args: unknown[]) => mockStopBackgroundSync(...args),
@@ -154,7 +155,25 @@ function makeStub(testId: string, label = testId) {
   };
 }
 
-vi.mock('./lib/components/Sidebar.svelte', () => ({ default: makeStub('sidebar') }));
+const sidebarControl = vi.hoisted(() => ({
+  setActiveTab: null as ((tab: string) => void) | null,
+}));
+
+vi.mock('./lib/components/Sidebar.svelte', () => ({
+  default: function SidebarStub(anchor: Node, props: { activeTab?: string }) {
+    const el = document.createElement('div');
+    el.dataset.testid = 'sidebar';
+    el.textContent = 'sidebar';
+    sidebarControl.setActiveTab = (tab: string) => {
+      props.activeTab = tab;
+    };
+    anchor.parentNode?.insertBefore(el, anchor);
+    onDestroy(() => {
+      sidebarControl.setActiveTab = null;
+      el.remove();
+    });
+  },
+}));
 vi.mock('./lib/components/StatusBar.svelte', () => ({ default: makeStub('statusbar') }));
 vi.mock('./lib/components/UpdateBanner.svelte', () => ({ default: makeStub('update-banner') }));
 vi.mock('./lib/components/StatusBadge.svelte', () => ({ default: makeStub('status-badge') }));
@@ -177,12 +196,17 @@ vi.mock('./lib/components/OnboardingWizard.svelte', () => ({
 
 import App from './App.svelte';
 import { settings } from './lib/stores/settings.svelte';
+import { rsvp } from './lib/stores/rsvp.svelte';
+import { letterWriter } from './lib/stores/letterWriter.svelte';
 
 const baseConfig = JSON.parse(JSON.stringify(settings.state));
 
 beforeEach(() => {
   vi.clearAllMocks();
   mockSpellState.ready = false;
+  mockRecordingsState.selectedRecording = null;
+  rsvp.closeAll();
+  letterWriter.handleClearAll();
   settings.loaded = false;
   settings.loadError = false;
   mockInvoke.mockImplementation(async (cmd: string) => {
@@ -505,5 +529,47 @@ describe('App.svelte first-boot gating & privacy timing', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('P1 #16: Cmd/Ctrl+Shift+R on LetterWriterTab opens RSVP on letterWriter.output and never falls through to an unrelated SOAP note', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+    });
+    mockRecordingsState.selectedRecording = {
+      id: 'rec-unrelated',
+      filename: 'rec-unrelated.wav',
+      created_at: '2026-12-13T10:00:00.000Z',
+      patient_name: 'Unrelated Patient',
+      soap_note: 'UNRELATED PATIENT SOAP NOTE',
+      letter: null,
+    };
+
+    const openSoapSpy = vi.spyOn(rsvp, 'openSoap');
+    const openGenericSpy = vi.spyOn(rsvp, 'openGeneric');
+
+    render(App);
+    await screen.findByTestId('record-tab');
+    await waitFor(() => expect(sidebarControl.setActiveTab).not.toBeNull());
+
+    // Switch to Letter Writer tab with empty output -> shortcut must no-op (NOT open unrelated SOAP).
+    sidebarControl.setActiveTab!('letter_writer');
+    await screen.findByTestId('letter-tab');
+
+    await fireEvent.keyDown(window, { metaKey: true, shiftKey: true, key: 'R' });
+    expect(openSoapSpy).not.toHaveBeenCalled();
+    expect(openGenericSpy).not.toHaveBeenCalled();
+    expect(rsvp.state.reader.open).toBe(false);
+
+    // Populate letterWriter.output -> shortcut opens RSVP on letterWriter.output with kind 'letter'.
+    letterWriter.output = 'Dear Dr. Rivera, regarding the consultation.';
+    await fireEvent.keyDown(window, { metaKey: true, shiftKey: true, key: 'R' });
+    expect(openSoapSpy).not.toHaveBeenCalled();
+    expect(openGenericSpy).toHaveBeenCalledWith(
+      'Dear Dr. Rivera, regarding the consultation.',
+      'letter',
+    );
+    expect(rsvp.state.reader.open).toBe(true);
   });
 });

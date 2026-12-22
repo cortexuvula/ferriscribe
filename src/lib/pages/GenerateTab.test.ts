@@ -9,6 +9,9 @@ import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import GenerateTab from './GenerateTab.svelte';
 import { recordings } from '../stores/recordings.svelte';
 import { generation } from '../stores/generation.svelte';
+import { letterAudiences } from '../stores/letterAudiences.svelte';
+import { generatedDrafts } from '../stores/generatedDrafts.svelte';
+import { toasts } from '../stores/toasts.svelte';
 import { rsvp } from '../stores/rsvp.svelte';
 import { settings } from '../stores/settings.svelte';
 import type { Recording } from '../types';
@@ -227,5 +230,133 @@ describe('Freshness request-scoped invalidation (repo-auditor race cases)', () =
     for (const p of pending.slice(2)) p.resolve(report('fresh'));
     await waitFor(() => expect(within(row).getByText('Current')).toBeTruthy());
     expect(within(row).queryByText('Stale')).toBeNull();
+  });
+});
+
+describe('Letter audience selection, deletion revalidation & cross-recording isolation regressions', () => {
+  const BUILTIN_PATIENT_UUID = '00000000-0000-0000-0000-000000000001';
+  const CUSTOM_AUDIENCE_UUID = '22222222-2222-2222-2222-222222222222';
+
+  const patientAudience = {
+    id: BUILTIN_PATIENT_UUID,
+    name: 'Patient',
+    system_prompt: 'Patient prompt',
+    user_template: null,
+    is_builtin: true,
+    created_at: '',
+    updated_at: '',
+  };
+  const customAudience = {
+    id: CUSTOM_AUDIENCE_UUID,
+    name: 'Employer',
+    system_prompt: 'Employer prompt',
+    user_template: null,
+    is_builtin: false,
+    created_at: '',
+    updated_at: '',
+  };
+
+  it('defaults to built-in Patient by UUID, allows selecting Default (null), and resets deleted audience IDs', async () => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'list_letter_audiences') return [patientAudience, customAudience];
+      if (command === 'delete_letter_audience') return undefined;
+      if (command === 'get_recording') return saved;
+      if (command === 'get_generation_freshness') {
+        return {
+          soap: { status: 'unknown', reasons: [] },
+          referral: { status: 'unknown', reasons: [] },
+          letter: { status: 'unknown', reasons: [] },
+          peer_discussion: { status: 'unknown', reasons: [] },
+        };
+      }
+      if (command === 'generate_letter') return { outcome: 'applied', text: 'Letter body' };
+      return [];
+    });
+
+    render(GenerateTab);
+    await fireEvent.click(screen.getByRole('button', { name: 'Letter' }));
+    const select = screen.getByLabelText('Audience') as HTMLSelectElement;
+
+    // Auto-selects built-in Patient UUID (not stale 'builtin-patient').
+    await waitFor(() => expect(select.value).toBe(BUILTIN_PATIENT_UUID));
+
+    // User selects "Default (Custom / Specialty Prompt)" -> stays null, never snaps back to Patient.
+    await fireEvent.change(select, { target: { value: '' } });
+    await waitFor(() => expect(select.value).toBe(''));
+    await fireEvent.click(screen.getByRole('button', { name: 'Generate letter' }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        'generate_letter',
+        expect.objectContaining({ audienceId: null }),
+      ),
+    );
+
+    // User selects custom audience, then deletes it via store -> resets cleanly to '' (null).
+    await fireEvent.change(select, { target: { value: CUSTOM_AUDIENCE_UUID } });
+    expect(select.value).toBe(CUSTOM_AUDIENCE_UUID);
+
+    await letterAudiences.delete(CUSTOM_AUDIENCE_UUID);
+    await waitFor(() => expect(select.value).toBe(''));
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Generate letter' }));
+    await waitFor(() => {
+      const letterCalls = vi.mocked(invoke).mock.calls.filter(([c]) => c === 'generate_letter');
+      expect(letterCalls[letterCalls.length - 1]?.[1]).toMatchObject({ audienceId: null });
+    });
+  });
+
+  it('scopes generation spinner/error to Patient A and guards draft_retained reload when switched to Patient B', async () => {
+    let resolveGenerate!: (val: unknown) => void;
+    const loadDraftsSpy = vi.spyOn(generatedDrafts, 'load');
+    const toastErrorSpy = vi.spyOn(toasts, 'error');
+
+    const recA: Recording = { ...fixture('patient-a'), patient_name: 'Alice A' };
+    const recB: Recording = { ...fixture('patient-b'), patient_name: 'Bob B' };
+    recordings.selectedRecording = recA;
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'generate_soap') {
+        return new Promise((res) => (resolveGenerate = res));
+      }
+      if (command === 'get_recording') return recA;
+      if (command === 'get_generation_freshness') {
+        return {
+          soap: { status: 'unknown', reasons: [] },
+          referral: { status: 'unknown', reasons: [] },
+          letter: { status: 'unknown', reasons: [] },
+          peer_discussion: { status: 'unknown', reasons: [] },
+        };
+      }
+      return [];
+    });
+
+    render(GenerateTab);
+    await fireEvent.click(screen.getByRole('button', { name: 'Generate SOAP note' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Generating SOAP note…' })).toBeTruthy());
+
+    // Switch to Patient B mid-generation: Patient B must NOT show Patient A's spinner.
+    recordings.selectedRecording = recB;
+    await waitFor(() => expect(screen.getByText('for Bob B')).toBeTruthy());
+    expect(screen.queryByRole('button', { name: 'Generating SOAP note…' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Generate SOAP note' })).toBeTruthy();
+
+    loadDraftsSpy.mockClear();
+
+    // Patient A completes with draft_retained while viewing Patient B:
+    // must NOT reload Patient B's generatedDrafts, and toast must name Alice A.
+    resolveGenerate({ outcome: 'draft_retained', text: 'Draft A', draftId: 'draft-1' });
+    await waitFor(() =>
+      expect(toastErrorSpy).toHaveBeenCalledWith(expect.stringContaining('Alice A')),
+    );
+    expect(loadDraftsSpy).not.toHaveBeenCalled();
+
+    // Now test error isolation: error on Patient A must not show on Patient B.
+    generation.startGenerating('letter', 'patient-a');
+    generation.setError('Model timeout on A', 'patient-a');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Switching back to Patient A reveals Patient A's error banner.
+    recordings.selectedRecording = recA;
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Model timeout on A'));
   });
 });

@@ -986,6 +986,7 @@ mod tests {
             http_client: std::sync::Arc::new(reqwest::Client::new()),
             content_sync_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             chat_stream_cancel: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            letter_writer_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             content_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             dict_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),

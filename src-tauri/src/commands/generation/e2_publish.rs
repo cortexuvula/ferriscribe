@@ -472,21 +472,28 @@ pub fn publish_or_create_draft(
             .flatten();
 
         let obj = metadata.as_object_mut().expect("just made object");
+        let mut installed_patch_keys =
+            std::collections::HashSet::with_capacity(metadata_patch.len());
         for (k, v) in &metadata_patch {
             if k == "stt_provider" && stt_provider_col.is_some() {
                 continue;
             }
             install_patch_entry(obj, k, v.clone());
+            installed_patch_keys.insert(k.as_str());
         }
         // Bound-payload doc-type patch entries (object OR array-of-pairs
-        // serialization) install identically on clean publish (C5.1).
+        // serialization) install identically on clean publish (C5.1), skipping
+        // keys already installed from `metadata_patch` to avoid duplicate
+        // merges/clones when callers pass the same patch in both places.
         if let Some(bound) = bound_meta.as_object()
             && let Some(patch) = bound.get("metadata_patch")
         {
             match patch {
                 serde_json::Value::Object(map) => {
                     for (k, v) in map {
-                        if k == "stt_provider" && stt_provider_col.is_some() {
+                        if (k == "stt_provider" && stt_provider_col.is_some())
+                            || installed_patch_keys.contains(k.as_str())
+                        {
                             continue;
                         }
                         install_patch_entry(obj, k, v.clone());
@@ -498,7 +505,9 @@ pub fn publish_or_create_draft(
                             && kv.len() == 2
                             && let Some(k) = kv[0].as_str()
                         {
-                            if k == "stt_provider" && stt_provider_col.is_some() {
+                            if (k == "stt_provider" && stt_provider_col.is_some())
+                                || installed_patch_keys.contains(k)
+                            {
                                 continue;
                             }
                             install_patch_entry(obj, k, kv[1].clone());
@@ -508,14 +517,18 @@ pub fn publish_or_create_draft(
                 _ => {}
             }
         }
+        let mut removed_keys = std::collections::HashSet::with_capacity(metadata_remove.len());
         for k in &metadata_remove {
             obj.remove(k);
+            removed_keys.insert(k.as_str());
         }
         if let Some(bound) = bound_meta.as_object()
             && let Some(remove_keys) = bound.get("metadata_remove").and_then(|v| v.as_array())
         {
             for key in remove_keys {
-                if let Some(k) = key.as_str() {
+                if let Some(k) = key.as_str()
+                    && !removed_keys.contains(k)
+                {
                     obj.remove(k);
                 }
             }

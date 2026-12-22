@@ -1,10 +1,21 @@
 <script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
   import OcrDropZone from '../components/OcrDropZone.svelte';
   import { letterWriter } from '../stores/letterWriter.svelte';
 
   // View-layer option lists (constants, not state).
   const letterTypes = ['Referral', 'Cover', 'Thank-you', 'Response', 'Summary', 'Other'];
   const tones = ['Formal', 'Warm', 'Clinical', 'Concise'];
+
+  onMount(() => {
+    if (letterWriter.generating) {
+      void letterWriter.attachProgressListener();
+    }
+  });
+
+  onDestroy(() => {
+    letterWriter.detachProgressListener();
+  });
 </script>
 
 <div class="letter-writer-tab">
@@ -30,6 +41,7 @@
         ocrFiles={letterWriter.ocr.ocrFiles}
         ocrText={letterWriter.ocr.ocrTextDisplay}
         ocrLoading={letterWriter.ocr.ocrLoading}
+        disabled={letterWriter.generating}
         onOcrFilesSelected={letterWriter.ocr.handleOcrFilesSelected}
         onOcrTextChange={letterWriter.ocr.handleOcrTextChange}
         onRemoveOcrFile={letterWriter.ocr.handleRemoveOcrFile}
@@ -38,6 +50,7 @@
       <div class="paste-divider" role="separator">Or paste text</div>
       <textarea
         class="paste-textarea"
+        aria-label="Paste source text"
         placeholder="Paste copied text here — chart notes, an email, a previous letter…"
         rows="6"
         bind:value={letterWriter.pastedText}
@@ -99,15 +112,31 @@
       </label>
     </section>
 
-    <!-- Generate -->
+    <!-- Generate / Cancel + streaming progress -->
     <div class="lw-actions">
-      <button
-        class="btn-primary"
-        onclick={() => letterWriter.handleGenerate()}
-        disabled={!letterWriter.canGenerate}
-      >
-        {letterWriter.generating ? 'Generating…' : '✉ Generate letter'}
-      </button>
+      <div class="lw-action-buttons">
+        <button
+          class="btn-primary"
+          onclick={() => letterWriter.handleGenerate()}
+          disabled={!letterWriter.canGenerate}
+        >
+          {letterWriter.generating ? 'Generating…' : '✉ Generate letter'}
+        </button>
+        {#if letterWriter.generating}
+          <button
+            class="btn-secondary btn-cancel"
+            onclick={() => letterWriter.handleCancel()}
+            disabled={letterWriter.cancelling}
+          >
+            {letterWriter.cancelling ? 'Cancelling…' : 'Cancel'}
+          </button>
+        {/if}
+      </div>
+      {#if letterWriter.generating && letterWriter.progressText}
+        <p class="lw-progress" role="status" aria-live="polite">
+          {letterWriter.progressText}
+        </p>
+      {/if}
     </div>
 
     {#if letterWriter.error}
@@ -126,7 +155,7 @@
           <button
             class="btn-secondary btn-copy"
             onclick={() => letterWriter.handleCopy()}
-            disabled={letterWriter.copyStatus !== 'idle'}
+            disabled={letterWriter.copyStatus !== 'idle' || letterWriter.generating}
           >
             {letterWriter.copyStatus === 'copying'
               ? 'Copying…'
@@ -135,7 +164,13 @@
                 : 'Copy'}
           </button>
         </div>
-        <textarea class="output" bind:value={letterWriter.output} rows="16"></textarea>
+        <textarea
+          class="output"
+          aria-label="Generated letter"
+          bind:value={letterWriter.output}
+          disabled={letterWriter.generating}
+          rows="16"
+        ></textarea>
       </section>
     {/if}
   </div>
@@ -233,9 +268,9 @@
     width: 100%;
     font-size: 13px;
     padding: 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
-    background-color: var(--bg-primary);
+    background-color: var(--bg-input);
     color: var(--text-primary);
     font-family: inherit;
   }
@@ -255,8 +290,15 @@
   input:focus,
   select:focus,
   textarea:focus {
-    outline: none;
-    border-color: var(--accent);
+    border-color: var(--border-focus);
+  }
+
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  button:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
   }
 
   input:disabled,
@@ -268,8 +310,23 @@
 
   .lw-actions {
     display: flex;
-    justify-content: center;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
     margin: 8px 0 20px;
+  }
+
+  .lw-action-buttons {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+  }
+
+  .lw-progress {
+    font-size: 12px;
+    color: var(--text-secondary);
+    font-style: italic;
   }
 
   .btn-primary {
@@ -299,7 +356,7 @@
     font-weight: 500;
     color: var(--text-secondary);
     background-color: var(--bg-hover);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
     cursor: pointer;
     transition: background-color 0.15s ease;

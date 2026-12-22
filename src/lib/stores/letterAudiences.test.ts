@@ -35,11 +35,24 @@ describe('LetterAudiencesStore', () => {
     expect(letterAudiences.error).toBeNull();
   });
 
-  it('list sets error on failure', async () => {
-    mockList.mockRejectedValue(new Error('Network error'));
-    await letterAudiences.list();
-    expect(letterAudiences.error).toBe('Network error');
-    expect(letterAudiences.loading).toBe(false);
+  it('list sets error on failure and sanitizes console.error output', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      mockList.mockRejectedValue({ kind: 'Database', message: 'Encrypted store locked' });
+      await letterAudiences.list();
+      expect(letterAudiences.error).toBe('Encrypted store locked');
+      expect(letterAudiences.loading).toBe(false);
+      expect(errSpy).toHaveBeenCalledWith('Failed to load letter audiences:', 'unexpected error');
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('upsert formats structured TauriError messages on failure', async () => {
+    mockUpsert.mockRejectedValue({ kind: 'Database', message: 'Duplicate audience name' });
+    const bad = { id: 'a9', name: 'Patient', is_builtin: false, system_prompt: 'p', user_template: null, created_at: '', updated_at: '' };
+    await expect(letterAudiences.upsert(bad)).rejects.toEqual({ kind: 'Database', message: 'Duplicate audience name' });
+    expect(letterAudiences.error).toBe('Duplicate audience name');
   });
 
   it('upsert adds a new audience', async () => {

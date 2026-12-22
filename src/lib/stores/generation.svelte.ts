@@ -2,7 +2,7 @@ import type { GenerationProgressStats } from '../types';
 
 export type GeneratingType = 'soap' | 'referral' | 'letter' | 'peer_discussion' | null;
 
-interface GenerationState {
+export interface GenerationState {
   /** Which document type is currently being generated, or null if idle. */
   generating: GeneratingType;
   /** Recording the UI-started generation belongs to — progress events for
@@ -15,6 +15,9 @@ interface GenerationState {
   progress: GenerationProgressStats | null;
   /** Error message from the last generation attempt. */
   error: string | null;
+  /** Recording that the last error belongs to, so switching recordings
+   *  never displays or retries another patient's error. */
+  errorRecordingId: string | null;
   /** The type that was generating when the last error occurred, for retry. */
   lastFailedType: GeneratingType;
 }
@@ -26,6 +29,7 @@ class GenerationStore {
     progressStatus: null,
     progress: null,
     error: null,
+    errorRecordingId: null,
     lastFailedType: null,
   });
 
@@ -35,6 +39,8 @@ class GenerationStore {
       generating: type,
       generatingRecordingId: recordingId,
       error: null,
+      errorRecordingId: null,
+      lastFailedType: null,
       progressStatus: null,
       progress: null,
     };
@@ -51,9 +57,11 @@ class GenerationStore {
     this.state = { ...this.state, progress: p };
   }
 
-  setError(error: string) {
-    // Preserve the generating type as lastFailedType so the error banner
-    // can offer a "Retry" affordance for the specific document type.
+  setError(error: string, recordingId?: string | null) {
+    // Preserve the generating type and recording id so the error banner and
+    // Retry affordance stay strictly scoped to the recording that failed.
+    const targetRecordingId =
+      recordingId !== undefined ? recordingId : this.state.generatingRecordingId;
     this.state = {
       ...this.state,
       generating: null,
@@ -61,6 +69,7 @@ class GenerationStore {
       progressStatus: null,
       progress: null,
       error,
+      errorRecordingId: targetRecordingId,
       lastFailedType: this.state.generating,
     };
   }
@@ -72,12 +81,19 @@ class GenerationStore {
       generatingRecordingId: null,
       progressStatus: null,
       progress: null,
+      error: null,
+      errorRecordingId: null,
       lastFailedType: null,
     };
   }
 
   clearError() {
-    this.state = { ...this.state, error: null, lastFailedType: null };
+    this.state = {
+      ...this.state,
+      error: null,
+      errorRecordingId: null,
+      lastFailedType: null,
+    };
   }
 }
 

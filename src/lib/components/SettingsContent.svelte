@@ -18,6 +18,7 @@
 
   let activeSection = $state<SettingsSection>(settingsNav.state.lastSection);
   let prompts: Prompts | null = $state(null);
+  let letterAudiencesPane: LetterAudiences | null = $state(null);
   let transitionId = 0;
   let mounted = true;
   let pendingDiscard: Promise<boolean> | null = null;
@@ -28,8 +29,14 @@
   async function transition(next: SettingsSection | null): Promise<boolean> {
     const id = ++transitionId;
     if (next === activeSection) return true;
-    if (activeSection === 'prompts' && prompts) {
-      const confirmation = pendingDiscard ??= prompts.confirmDiscard();
+    const activeGuard =
+      activeSection === 'prompts' && prompts
+        ? () => prompts!.confirmDiscard()
+        : activeSection === 'letter-audiences' && letterAudiencesPane?.confirmDiscard
+          ? () => letterAudiencesPane!.confirmDiscard()
+          : null;
+    if (activeGuard) {
+      const confirmation = pendingDiscard ??= activeGuard();
       let ok: boolean;
       try {
         ok = await confirmation;
@@ -126,7 +133,7 @@
           <button class="settings-back" onclick={() => switchSection('advanced')}>← Advanced</button>
           <TrainingCorpus />
         {:else if activeSection === 'letter-audiences'}
-          <LetterAudiences />
+          <LetterAudiences bind:this={letterAudiencesPane} />
         {:else if activeSection === 'about'}
           <About />
         {/if}

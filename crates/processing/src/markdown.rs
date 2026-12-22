@@ -10,7 +10,7 @@
 //! | `[x](url)` links | stripped, text kept | left as-is |
 //! | `---` horizontal rules | removed | left as-is |
 //! | `[1]` citation markers | left as-is | removed |
-//! | fenced ` ``` ` code blocks | NOT handled (inline code only) | removed entirely |
+//! | fenced ` ``` ` code blocks | unwrapped (fence lines removed, content kept) | removed entirely |
 //! | `__bold__` | NOT handled (manual `_…_` scan skips it) | stripped |
 //! | 3+ blank lines | collapsed to 2 | left as-is |
 //! | leading/trailing whitespace | left as-is | trimmed |
@@ -65,14 +65,13 @@ mod tests {
             ),
             // ── Citations: as-is vs removed ──────────────────────────────
             ("chest pain [1][2]", "chest pain [1][2]", "chest pain"),
-            // ── Fenced code blocks: kept vs removed ──────────────────────
+            // ── Fenced code blocks: unwrapped vs removed ─────────────────
             (
                 "start\n```\ncode line\n```\nend",
-                // strip_markdown has no fence handling; its inline-code
-                // regex consumes one backtick from each fence (leaving
-                // "``" lines that the HR rule's {3,} then misses). Pinned
-                // as-is: changing this would alter the documents pipeline.
-                "start\n``\ncode line\n``\nend",
+                // strip_markdown unwraps fenced blocks (drops fence lines, keeps
+                // content) so LLMs that wrap a letter or table in ```text ... ```
+                // do not lose clinical text or leave stray `` lines behind.
+                "start\ncode line\nend",
                 "start\n\nend",
             ),
             // ── Bold underscores: untouched vs stripped ──────────────────

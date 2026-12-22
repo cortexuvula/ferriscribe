@@ -15,6 +15,7 @@
     ocrFiles: OcrFileStatus[];
     ocrText: string;
     ocrLoading: boolean;
+    disabled?: boolean;
     onOcrFilesSelected: (paths: string[]) => void;
     onOcrTextChange: (text: string) => void;
     onRemoveOcrFile: (id: string) => void;
@@ -24,6 +25,7 @@
     ocrFiles = [],
     ocrText = '',
     ocrLoading = false,
+    disabled = false,
     onOcrFilesSelected = () => {},
     onOcrTextChange = () => {},
     onRemoveOcrFile = () => {},
@@ -47,6 +49,7 @@
   }
 
   async function handleBrowse() {
+    if (disabled) return;
     const selected = await open({
       multiple: true,
       filters: [
@@ -56,10 +59,14 @@
         },
       ],
     });
-    if (!selected) return;
+    if (!selected || disabled) return;
     const paths = Array.isArray(selected) ? selected : [selected];
     onOcrFilesSelected(paths);
   }
+
+  $effect(() => {
+    if (disabled) isDragging = false;
+  });
 
   // Tauri v2 intercepts OS file drops at the window layer — HTML5 dragover/drop
   // events never receive real file paths. We use Tauri's native onDragDropEvent
@@ -71,6 +78,10 @@
     (async () => {
       const { getCurrentWebview } = await import('@tauri-apps/api/webview');
       unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+        if (disabled) {
+          isDragging = false;
+          return;
+        }
         if (event.payload.type === 'over' || event.payload.type === 'enter') {
           isDragging = true;
         } else if (event.payload.type === 'leave') {
@@ -99,11 +110,14 @@
 <div class="ocr-section">
   <div
     class="dropzone"
-    class:dragging={isDragging}
+    class:dragging={isDragging && !disabled}
+    class:disabled
     onclick={handleBrowse}
     role="button"
-    tabindex="0"
+    tabindex={disabled ? -1 : 0}
+    aria-disabled={disabled ? 'true' : undefined}
     onkeydown={(e) => {
+      if (disabled) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         handleBrowse();
@@ -130,6 +144,7 @@
           <button
             class="chip-remove"
             onclick={(e) => { e.stopPropagation(); onRemoveOcrFile(file.id); }}
+            {disabled}
             aria-label="Remove file"
           >×</button>
         </span>
@@ -146,9 +161,11 @@
       <summary>Preview extracted text (editable)</summary>
       <textarea
         class="ocr-preview"
+        aria-label="Extracted OCR text"
         placeholder="Extracted text will appear here…"
         value={ocrText}
         oninput={(e) => onOcrTextChange((e.currentTarget as HTMLTextAreaElement).value)}
+        {disabled}
         rows="6"
       ></textarea>
     </details>
@@ -179,10 +196,15 @@
     text-align: center;
   }
 
-  .dropzone:hover,
-  .dropzone.dragging {
+  .dropzone:not(.disabled):hover,
+  .dropzone:not(.disabled).dragging {
     border-color: var(--accent);
     background-color: var(--bg-hover);
+  }
+
+  .dropzone.disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
 
   .dropzone:focus-visible {
@@ -263,9 +285,9 @@
     width: 100%;
     font-size: 13px;
     padding: 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: var(--radius-sm);
-    background-color: var(--bg-primary);
+    background-color: var(--bg-input);
     color: var(--text-primary);
     resize: vertical;
     font-family: inherit;
