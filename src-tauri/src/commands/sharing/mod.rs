@@ -2755,53 +2755,12 @@ mod remote_ai_capabilities_tests {
     #[tokio::test]
     async fn remote_stt_capabilities_uses_pairing_cache_and_invalidates_on_unpair() {
         use medical_core::types::settings::SttMode;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct ClearOnDrop;
-        impl Drop for ClearOnDrop {
-            fn drop(&mut self) {
-                medical_security::keychain::clear_test_string_provider();
-                crate::state::invalidate_pairing_cache();
-            }
-        }
-
-        struct CountingProvider {
-            reads: Arc<AtomicUsize>,
-            value: std::sync::Mutex<Option<String>>,
-        }
-        impl medical_security::keychain::StringSecretProvider for CountingProvider {
-            fn get_string(
-                &self,
-                _account: &str,
-            ) -> medical_security::keychain::KeychainResult<Option<String>> {
-                self.reads.fetch_add(1, Ordering::SeqCst);
-                Ok(self.value.lock().unwrap().clone())
-            }
-            fn set_string(
-                &self,
-                _account: &str,
-                secret: &str,
-            ) -> medical_security::keychain::KeychainResult<()> {
-                *self.value.lock().unwrap() = Some(secret.to_string());
-                Ok(())
-            }
-            fn delete_string(
-                &self,
-                _account: &str,
-            ) -> medical_security::keychain::KeychainResult<()> {
-                *self.value.lock().unwrap() = None;
-                Ok(())
-            }
-        }
 
         let _serial = test_app_data_guard().await;
-        let reads = Arc::new(AtomicUsize::new(0));
-        medical_security::keychain::set_test_string_provider(CountingProvider {
-            reads: Arc::clone(&reads),
-            value: std::sync::Mutex::new(Some(BEARER.into())),
-        });
-        let _clear = ClearOnDrop;
+        let _strings = StringSecretMockGuard::with_secrets(std::collections::HashMap::from([(
+            medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.to_string(),
+            BEARER.to_string(),
+        )]));
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -2845,9 +2804,14 @@ mod remote_ai_capabilities_tests {
         assert!(first.uses_paired_server);
         assert!(second.uses_paired_server);
         assert_eq!(
-            reads.load(Ordering::SeqCst),
+            state.pairing_cache.paired_miss_count(),
             1,
-            "second remote_stt_capabilities call must hit AppState::pairing_cache"
+            "second remote_stt_capabilities call must hit AppState::pairing_cache for metadata"
+        );
+        assert_eq!(
+            state.pairing_cache.bearer_miss_count(),
+            1,
+            "second remote_stt_capabilities call must hit AppState::pairing_cache for bearer"
         );
         server.verify().await;
 
@@ -2857,6 +2821,11 @@ mod remote_ai_capabilities_tests {
         assert!(
             !after.uses_paired_server,
             "unpair must invalidate pairing_cache so stale pairing is not reused"
+        );
+        assert_eq!(
+            state.pairing_cache.paired_miss_count(),
+            2,
+            "unpair must invalidate pairing_cache and trigger a fresh metadata read"
         );
     }
 }

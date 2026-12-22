@@ -555,6 +555,10 @@ struct EpochSlot<T> {
 pub struct PairingCache {
     paired: std::sync::RwLock<Option<EpochSlot<crate::commands::sharing::PairedConnection>>>,
     bearer: std::sync::RwLock<Option<EpochSlot<medical_security::Zeroizing<String>>>>,
+    #[cfg(test)]
+    paired_misses: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    bearer_misses: std::sync::atomic::AtomicUsize,
 }
 
 impl PairingCache {
@@ -585,7 +589,21 @@ impl PairingCache {
             } else {
                 None
             }),
+            #[cfg(test)]
+            paired_misses: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            bearer_misses: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paired_miss_count(&self) -> usize {
+        self.paired_misses.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bearer_miss_count(&self) -> usize {
+        self.bearer_misses.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Immediately drop any cached pairing metadata and zeroize the cached
@@ -612,6 +630,9 @@ impl PairingCache {
         {
             return slot.value.clone();
         }
+        #[cfg(test)]
+        self.paired_misses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let loaded = load_paired_connection_offload().await;
         // Only publish if no invalidation raced with our blocking load.
         if PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == current_epoch
@@ -635,6 +656,9 @@ impl PairingCache {
         {
             return slot.value.as_ref().map(|z| z.as_str().to_string());
         }
+        #[cfg(test)]
+        self.bearer_misses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let loaded = load_sharing_bearer_offload().await;
         if PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == current_epoch
             && let Ok(mut guard) = self.bearer.write()
@@ -2364,55 +2388,17 @@ mod tests {
     /// reloads after `invalidate()` or `invalidate_pairing_cache()`.
     #[tokio::test]
     async fn pairing_cache_avoids_redundant_keychain_reads_and_invalidates_cleanly() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct ClearOnDrop;
-        impl Drop for ClearOnDrop {
-            fn drop(&mut self) {
-                medical_security::keychain::clear_test_string_provider();
-                invalidate_pairing_cache();
-            }
-        }
-
-        struct CountingStringProvider {
-            reads: Arc<AtomicUsize>,
-            value: Arc<std::sync::Mutex<Option<String>>>,
-        }
-        impl medical_security::keychain::StringSecretProvider for CountingStringProvider {
-            fn get_string(
-                &self,
-                _account: &str,
-            ) -> medical_security::keychain::KeychainResult<Option<String>> {
-                self.reads.fetch_add(1, Ordering::SeqCst);
-                Ok(self.value.lock().unwrap().clone())
-            }
-            fn set_string(
-                &self,
-                _account: &str,
-                secret: &str,
-            ) -> medical_security::keychain::KeychainResult<()> {
-                *self.value.lock().unwrap() = Some(secret.to_string());
-                Ok(())
-            }
-            fn delete_string(
-                &self,
-                _account: &str,
-            ) -> medical_security::keychain::KeychainResult<()> {
-                *self.value.lock().unwrap() = None;
-                Ok(())
-            }
-        }
+        use std::sync::atomic::Ordering;
 
         let _serial = crate::commands::sharing::test_app_data_guard().await;
-        let reads = Arc::new(AtomicUsize::new(0));
-        let value = Arc::new(std::sync::Mutex::new(Some("tok-initial".to_string())));
-        medical_security::keychain::set_test_string_provider(CountingStringProvider {
-            reads: Arc::clone(&reads),
-            value: Arc::clone(&value),
-        });
-        let _clear = ClearOnDrop;
+        let _strings = crate::testutil::StringSecretMockGuard::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.to_string(),
+                "tok-initial".to_string(),
+            )]),
+        );
 
-        // Pre-seeded cache serves initial values with 0 keychain reads.
+        // Pre-seeded cache serves initial values with 0 disk/keychain misses.
         let epoch = PAIRING_CACHE_EPOCH.load(Ordering::Acquire);
         let initial_conn = crate::commands::sharing::PairedConnection {
             lan: Some("127.0.0.1".into()),
@@ -2431,12 +2417,17 @@ mod tests {
             Some("tok-initial")
         );
         assert_eq!(
-            reads.load(Ordering::SeqCst),
+            preseeded.paired_miss_count(),
+            0,
+            "from_initial must avoid any paired-metadata disk read until invalidated"
+        );
+        assert_eq!(
+            preseeded.bearer_miss_count(),
             0,
             "from_initial must avoid any keychain read until invalidated"
         );
 
-        // Cold cache hits keychain once, then serves subsequent reads from RAM.
+        // Cold cache misses once, then serves subsequent reads from RAM.
         let cache = PairingCache::new();
         assert_eq!(
             cache.load_sharing_bearer().await.as_deref(),
@@ -2447,13 +2438,17 @@ mod tests {
             Some("tok-initial")
         );
         assert_eq!(
-            reads.load(Ordering::SeqCst),
+            cache.bearer_miss_count(),
             1,
             "second read must hit PairingCache"
         );
 
         // Rotate secret and invalidate via instance method -> reloads cleanly.
-        *value.lock().unwrap() = Some("tok-rotated".to_string());
+        medical_security::keychain::set_string_secret(
+            medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT,
+            "tok-rotated",
+        )
+        .unwrap();
         cache.invalidate();
         assert_eq!(
             cache.load_sharing_bearer().await.as_deref(),
@@ -2464,7 +2459,7 @@ mod tests {
             Some("tok-rotated")
         );
         assert_eq!(
-            reads.load(Ordering::SeqCst),
+            cache.bearer_miss_count(),
             2,
             "invalidate must trigger exactly one fresh read"
         );

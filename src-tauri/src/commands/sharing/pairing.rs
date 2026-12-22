@@ -4449,58 +4449,12 @@ mod command_tests {
 
     #[tokio::test]
     async fn pair_and_unpair_invalidate_and_populate_pairing_cache_without_redundant_reads() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct ClearOnDrop;
-        impl Drop for ClearOnDrop {
-            fn drop(&mut self) {
-                medical_security::keychain::clear_test_string_provider();
-                crate::state::invalidate_pairing_cache();
-            }
-        }
-
-        struct CountingProvider {
-            reads: Arc<AtomicUsize>,
-            value: std::sync::Mutex<Option<String>>,
-        }
-        impl medical_security::keychain::StringSecretProvider for CountingProvider {
-            fn get_string(
-                &self,
-                _account: &str,
-            ) -> medical_security::keychain::KeychainResult<Option<String>> {
-                self.reads.fetch_add(1, Ordering::SeqCst);
-                Ok(self.value.lock().unwrap().clone())
-            }
-            fn set_string(
-                &self,
-                _account: &str,
-                secret: &str,
-            ) -> medical_security::keychain::KeychainResult<()> {
-                *self.value.lock().unwrap() = Some(secret.to_string());
-                Ok(())
-            }
-            fn delete_string(
-                &self,
-                _account: &str,
-            ) -> medical_security::keychain::KeychainResult<()> {
-                *self.value.lock().unwrap() = None;
-                Ok(())
-            }
-        }
-
         let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
         if let Ok(path) = paired_connection_path() {
             let _ = std::fs::remove_file(path);
         }
         crate::state::invalidate_pairing_cache();
-
-        let reads = Arc::new(AtomicUsize::new(0));
-        medical_security::keychain::set_test_string_provider(CountingProvider {
-            reads: Arc::clone(&reads),
-            value: std::sync::Mutex::new(None),
-        });
-        let _clear = ClearOnDrop;
 
         let srv = MockServer::start().await;
         let srv_port = srv.address().port();
@@ -4536,13 +4490,23 @@ mod command_tests {
         .await
         .expect("pair should succeed");
 
-        let reads_after_pair = reads.load(Ordering::SeqCst);
+        let paired_misses_after_pair = state.pairing_cache.paired_miss_count();
+        let bearer_misses_after_pair = state.pairing_cache.bearer_miss_count();
         let conn = state
             .pairing_cache
             .load_paired_connection()
             .await
             .expect("cache must reflect new pairing after pair_with_server_inner");
         assert_eq!(conn.label, "Cache-Test-Room");
+        assert_eq!(
+            state.pairing_cache.load_paired_connection().await,
+            Some(conn)
+        );
+        assert_eq!(
+            state.pairing_cache.paired_miss_count(),
+            paired_misses_after_pair + 1,
+            "second paired-connection read after pair must hit AppState::pairing_cache"
+        );
         assert_eq!(
             state.pairing_cache.load_sharing_bearer().await.as_deref(),
             Some("fresh-pair-token")
@@ -4553,8 +4517,8 @@ mod command_tests {
             Some("fresh-pair-token")
         );
         assert_eq!(
-            reads.load(Ordering::SeqCst),
-            reads_after_pair + 1,
+            state.pairing_cache.bearer_miss_count(),
+            bearer_misses_after_pair + 1,
             "second bearer read after pair must hit AppState::pairing_cache"
         );
 
@@ -4566,6 +4530,16 @@ mod command_tests {
         assert!(
             state.pairing_cache.load_sharing_bearer().await.is_none(),
             "unpair must invalidate cached bearer token"
+        );
+        assert_eq!(
+            state.pairing_cache.paired_miss_count(),
+            paired_misses_after_pair + 2,
+            "unpair must invalidate paired metadata cache"
+        );
+        assert_eq!(
+            state.pairing_cache.bearer_miss_count(),
+            bearer_misses_after_pair + 2,
+            "unpair must invalidate bearer cache"
         );
     }
 }
