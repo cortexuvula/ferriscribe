@@ -1,25 +1,31 @@
 //! Document OCR pipeline: extract text from files (text, images, PDFs).
 //!
-//! Text files are read directly. Images are sent to a vision model. PDFs with
-//! an embedded text layer are extracted via `pdf-extract`; scanned (image-only)
-//! PDFs are rendered to page images by the bundled pdfium library and OCR'd
-//! page-by-page through the vision model. No external tools or installs are
-//! required — pdfium ships inside the app as a Tauri resource.
+//! Text files are read directly. Images are sent to a vision model (multi-page
+//! TIFF faxes are decoded frame-by-frame into PNGs). PDFs are inspected
+//! per-page via `pdf-extract`: text-rich digital pages keep their fast native
+//! text without loading pdfium, while sparse/scanned pages (e.g. blank scans,
+//! 1-line fax headers, or EHR watermarks) are rendered to page images by the
+//! bundled pdfium library and OCR'd through the vision model in page order. No
+//! external tools or installs are required — pdfium ships inside the app as a
+//! Tauri resource.
 //!
 //! **HIPAA note:** Extracted content is never logged — only filenames and
 //! page/character counts appear in tracing. Rendered page images live only in
 //! RAM (never written to disk).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub mod clean;
+mod tiff_pages;
 
 pub use clean::clean_ocr_text;
 
 use medical_core::traits::ai_provider::AiProvider;
 use medical_core::types::ai::{
-    CompletionRequest, ContentPart, ImageUrlData, Message, MessageContent, Role,
+    CompletionRequest, ContentPart, ImageUrlData, Message, MessageContent,
+    REASONING_EFFORT_DISABLE, Role,
 };
 use pdfium_render::prelude::{PdfRenderConfig, Pdfium};
 
@@ -197,7 +203,10 @@ fn build_image_ocr_request(image_data_url: &str, model: &str) -> CompletionReque
         temperature: Some(0.0),
         max_tokens: Some(OCR_MAX_TOKENS),
         system_prompt: Some(OCR_SYSTEM_PROMPT.to_string()),
-        reasoning_effort: None,
+        // OCR transcription needs no chain-of-thought preamble — opting out
+        // prevents reasoning VLMs from burning OCR_MAX_TOKENS or hitting the
+        // 120 s per-file timeout on thinking tokens.
+        reasoning_effort: Some(REASONING_EFFORT_DISABLE.to_string()),
     }
 }
 
@@ -259,9 +268,26 @@ const OCR_PER_FILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// (and thus token cost per page).
 const PDF_OCR_DPI: u32 = 150;
 
-/// Maximum number of pages to rasterize + OCR per scanned PDF. Bounds work and
-/// temp-disk usage for very large documents.
+/// Maximum number of pages to rasterize + OCR per scanned PDF or multi-page
+/// TIFF. Bounds work and RAM usage for very large documents.
 const MAX_PDF_OCR_PAGES: usize = 50;
+
+/// Minimum non-whitespace characters a PDF page's embedded text layer must
+/// contain to be treated as complete native digital text. Pages below this
+/// threshold (empty scans, 1-line fax headers, EHR watermarks, bare page
+/// numbers) are rasterized and OCR'd via pdfium.
+const MIN_NATIVE_PDF_PAGE_CHARS: usize = 50;
+
+/// Count non-whitespace characters in a page's extracted text.
+fn non_whitespace_char_count(text: &str) -> usize {
+    text.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// Whether a single PDF page's native extracted text is too sparse to trust
+/// as complete digital text (e.g. blank scan, 1-line fax header, EHR watermark).
+fn page_needs_ocr(native_text: &str) -> bool {
+    non_whitespace_char_count(native_text) < MIN_NATIVE_PDF_PAGE_CHARS
+}
 
 /// Message shown when a scanned PDF is detected but the pdfium renderer isn't
 /// available (it couldn't be downloaded or loaded). The library is fetched into
@@ -669,23 +695,26 @@ pub fn init_pdfium(lib_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Render up to [`MAX_PDF_OCR_PAGES`] pages of `pdf_path` to in-memory PNG
-/// bytes at [`PDF_OCR_DPI`], via the bundled pdfium. Returns
-/// `((page_number, png_bytes) in page order, total page count)` — the total
-/// lets the caller surface truncation instead of silently dropping pages
-/// past the cap. PHI never touches disk — rendered pages live only in RAM.
-/// Synchronous (CPU + FFI work); callers should run it on a
-/// `spawn_blocking` thread. Returns `Err(PDFIUM_UNAVAILABLE_MSG.to_string())`
-/// if pdfium wasn't initialized, or `Err(<reason>)` on load/render failure.
-/// The pages a scanned PDF rendered to PNG, plus the document's TOTAL page
-/// count (the total lets the caller surface truncation past
-/// [`MAX_PDF_OCR_PAGES`] instead of silently dropping pages).
+/// Render selected (or all, up to `max_pages`) pages of `pdf_path` to in-memory
+/// PNG bytes at [`PDF_OCR_DPI`], via the bundled pdfium.
+///
+/// When `target_pages` is `Some(pages)`, only those 1-based page numbers are
+/// loaded and rendered (skipping text-rich native pages in hybrid PDFs), capped
+/// at `max_pages`. When `None`, pages `1..=min(total_pages, max_pages)` are
+/// rendered. PHI never touches disk — rendered pages live only in RAM.
+/// Synchronous (CPU + FFI work); callers should run it on a `spawn_blocking`
+/// thread. Returns `Err(PDFIUM_UNAVAILABLE_MSG.to_string())` if pdfium wasn't
+/// initialized, or `Err(<reason>)` on load/render failure.
 struct RenderedPdfPages {
     pages: Vec<(usize, Vec<u8>)>,
     total_pages: usize,
 }
 
-fn render_pdf_pages(pdf_path: &Path) -> Result<RenderedPdfPages, String> {
+fn render_pdf_pages_selected(
+    pdf_path: &Path,
+    target_pages: Option<&[usize]>,
+    max_pages: usize,
+) -> Result<RenderedPdfPages, String> {
     use std::io::Cursor;
 
     let pdfium = PDFIUM
@@ -702,25 +731,358 @@ fn render_pdf_pages(pdf_path: &Path) -> Result<RenderedPdfPages, String> {
     let total_pages = document.pages().len() as usize;
     // PDF user-space units are 1/72 inch; scale to the target DPI.
     let scale = PDF_OCR_DPI as f32 / 72.0;
-    let mut pages: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (i, page) in document.pages().iter().enumerate() {
-        if i >= MAX_PDF_OCR_PAGES {
+    let page_numbers: Vec<usize> = match target_pages {
+        Some(requested) => requested
+            .iter()
+            .copied()
+            .filter(|&p| p >= 1 && p <= total_pages)
+            .take(max_pages)
+            .collect(),
+        None => (1..=total_pages.min(max_pages)).collect(),
+    };
+
+    let mut pages: Vec<(usize, Vec<u8>)> = Vec::with_capacity(page_numbers.len());
+    for page_num in page_numbers {
+        let Ok(page_idx) = i32::try_from(page_num - 1) else {
             break;
-        }
+        };
+        let page = document
+            .pages()
+            .get(page_idx)
+            .map_err(|e| format!("pdfium load page {page_num}: {e}"))?;
         // Render at a pixel width matching PDF_OCR_DPI for this page's width.
         let target_w = ((page.width().value * scale).round() as i32).max(1);
         let config = PdfRenderConfig::new().set_target_width(target_w);
         let img = page
             .render_with_config(&config)
-            .map_err(|e| format!("pdfium render page {}: {e}", i + 1))?
+            .map_err(|e| format!("pdfium render page {page_num}: {e}"))?
             .as_image()
-            .map_err(|e| format!("pdfium as_image page {}: {e}", i + 1))?;
+            .map_err(|e| format!("pdfium as_image page {page_num}: {e}"))?;
         let mut png = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-            .map_err(|e| format!("png encode page {}: {e}", i + 1))?;
-        pages.push((i + 1, png));
+            .map_err(|e| format!("png encode page {page_num}: {e}"))?;
+        pages.push((page_num, png));
     }
     Ok(RenderedPdfPages { pages, total_pages })
+}
+
+#[cfg(test)]
+fn render_pdf_pages(pdf_path: &Path) -> Result<RenderedPdfPages, String> {
+    render_pdf_pages_selected(pdf_path, None, MAX_PDF_OCR_PAGES)
+}
+
+/// Process a single PDF file using per-page text extraction + selective pdfium
+/// rasterization for sparse/scanned pages.
+///
+/// - Completely text-rich digital PDFs (every page >= [`MIN_NATIVE_PDF_PAGE_CHARS`]
+///   non-whitespace chars) return immediately without invoking `render_pages` or
+///   the vision provider.
+/// - Hybrid and fax-stamped PDFs keep fast native text for rich pages and OCR
+///   only sparse pages (capped at `max_ocr_pages`), preserving exact page order
+///   and appending a truncation notice if scanned pages exceed the cap.
+/// - Purely scanned PDFs (no native text on any page) OCR all pages up to
+///   `max_ocr_pages` and surface `PDFIUM_UNAVAILABLE_MSG` if pdfium cannot run.
+async fn process_pdf_file<F>(
+    path: &Path,
+    filename: String,
+    file_ext: &'static str,
+    ocr_model: &str,
+    provider: &Arc<dyn AiProvider>,
+    max_ocr_pages: usize,
+    render_pages: F,
+) -> OcrPageResult
+where
+    F: FnOnce(&Path, Option<&[usize]>, usize) -> Result<RenderedPdfPages, String> + Send + 'static,
+{
+    let path_buf = path.to_path_buf();
+    let extracted = tokio::task::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pdf_extract::extract_text_by_pages(&path_buf)
+        }))
+    })
+    .await;
+
+    let native_pages: Vec<String> = match extracted {
+        Ok(Ok(Ok(pages))) => pages.into_iter().map(|p| p.trim().to_string()).collect(),
+        Ok(Ok(Err(e))) => {
+            let err_str = e.to_string();
+            let msg = if err_str.to_lowercase().contains("password")
+                || err_str.to_lowercase().contains("encrypt")
+            {
+                "[This PDF is password-protected. Remove the password and retry.]".to_string()
+            } else {
+                format!("[PDF could not be parsed: {err_str}]")
+            };
+            tracing::warn!(file_ext = %file_ext, error = %err_str, "OCR: PDF extraction failed");
+            return OcrPageResult {
+                filename,
+                text: msg,
+                page_count: 0,
+            };
+        }
+        Ok(Err(_)) => {
+            tracing::warn!(file_ext = %file_ext, "OCR: PDF parser panicked (corrupt file)");
+            return OcrPageResult {
+                filename,
+                text: "[PDF appears to be corrupt or malformed.]".to_string(),
+                page_count: 0,
+            };
+        }
+        Err(e) => {
+            tracing::warn!(file_ext = %file_ext, error = %e, "OCR: PDF task failed");
+            return OcrPageResult {
+                filename,
+                text: format!("[PDF processing failed unexpectedly: {e}]"),
+                page_count: 0,
+            };
+        }
+    };
+
+    // Case 1: pdf-extract yielded 0 pages (e.g. empty/unextractable page tree) —
+    // fall back to full pdfium rasterization.
+    if native_pages.is_empty() {
+        tracing::info!(
+            file_ext = %file_ext,
+            "OCR: PDF yielded 0 native pages — trying pdfium rasterization"
+        );
+        let path_buf = path.to_path_buf();
+        let render_res =
+            tokio::task::spawn_blocking(move || render_pages(&path_buf, None, max_ocr_pages)).await;
+        return match render_res {
+            Ok(Ok(rendered)) => {
+                let RenderedPdfPages {
+                    pages: rendered_pages,
+                    total_pages,
+                } = rendered;
+                let page_count = rendered_pages.len();
+                if page_count == 0 {
+                    return OcrPageResult {
+                        filename,
+                        text: "[No text found in this PDF.]".to_string(),
+                        page_count: 0,
+                    };
+                }
+                let mut pages: Vec<String> = Vec::with_capacity(page_count + 1);
+                for (page_num, png_bytes) in rendered_pages {
+                    let page_text =
+                        match ocr_image_bytes(&png_bytes, "png", ocr_model, provider).await {
+                            Ok(t) if !t.is_empty() => t,
+                            Ok(_) => "[No text detected on this page.]".to_string(),
+                            Err(e) => {
+                                tracing::warn!(
+                                    file_ext = %file_ext,
+                                    page = page_num,
+                                    error_kind = ocr_error_category(&e),
+                                    "OCR: page failed"
+                                );
+                                format!("[Page OCR failed: {e}]")
+                            }
+                        };
+                    pages.push(format!("--- Page {page_num} ---\n{page_text}"));
+                }
+                if total_pages > page_count {
+                    pages.push(format!(
+                        "[Truncated: only the first {page_count} of {total_pages} pages were OCR'd.]"
+                    ));
+                }
+                let text = pages.join("\n\n");
+                tracing::info!(
+                    file_ext = %file_ext,
+                    pages = page_count,
+                    total_pages,
+                    chars = text.len(),
+                    "OCR: scanned PDF OCR'd via pdfium"
+                );
+                OcrPageResult {
+                    filename,
+                    text,
+                    page_count,
+                }
+            }
+            Ok(Err(msg)) => {
+                tracing::warn!(file_ext = %file_ext, reason = %msg, "OCR: pdfium rasterization failed");
+                OcrPageResult {
+                    filename,
+                    text: msg,
+                    page_count: 0,
+                }
+            }
+            Err(e) => {
+                tracing::warn!(file_ext = %file_ext, error = %e, "OCR: pdfium render task failed");
+                OcrPageResult {
+                    filename,
+                    text: format!("[PDF rendering task failed: {e}]"),
+                    page_count: 0,
+                }
+            }
+        };
+    }
+
+    let total_pages = native_pages.len();
+    let sparse_pages: Vec<usize> = native_pages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, text)| page_needs_ocr(text).then_some(idx + 1))
+        .collect();
+
+    // Case 2: Every page has rich native digital text — fast path, never loads
+    // pdfium or calls the vision model.
+    if sparse_pages.is_empty() {
+        let text = native_pages.join("\n\n");
+        tracing::info!(
+            file_ext = %file_ext,
+            pages = total_pages,
+            chars = text.len(),
+            "OCR: PDF native text extracted"
+        );
+        return OcrPageResult {
+            filename,
+            text,
+            page_count: total_pages,
+        };
+    }
+
+    // Case 3: Some or all pages are sparse (scanned, fax-stamped, watermarked).
+    let total_sparse = sparse_pages.len();
+    let pages_to_ocr: Vec<usize> = sparse_pages.iter().copied().take(max_ocr_pages).collect();
+    let truncated_sparse = total_sparse.saturating_sub(pages_to_ocr.len());
+
+    tracing::info!(
+        file_ext = %file_ext,
+        total_pages,
+        native_pages = total_pages - total_sparse,
+        ocr_pages = pages_to_ocr.len(),
+        "OCR: hybrid/scanned PDF — rasterizing sparse pages via pdfium"
+    );
+
+    let path_buf = path.to_path_buf();
+    let targets_for_render = pages_to_ocr.clone();
+    let render_res = tokio::task::spawn_blocking(move || {
+        render_pages(&path_buf, Some(&targets_for_render), max_ocr_pages)
+    })
+    .await;
+
+    match render_res {
+        Ok(Ok(rendered)) => {
+            let mut rendered_map: HashMap<usize, Vec<u8>> = rendered.pages.into_iter().collect();
+            let mut output_pages: Vec<String> = Vec::with_capacity(total_pages + 1);
+            let mut included_pages: usize = 0;
+            let mut ocr_done: usize = 0;
+
+            for (idx, native_text) in native_pages.iter().enumerate() {
+                let page_num = idx + 1;
+                if !page_needs_ocr(native_text) {
+                    output_pages.push(format!("--- Page {page_num} ---\n{native_text}"));
+                    included_pages += 1;
+                } else if let Some(png_bytes) = rendered_map.remove(&page_num) {
+                    let page_text =
+                        match ocr_image_bytes(&png_bytes, "png", ocr_model, provider).await {
+                            Ok(t) if !t.is_empty() => t,
+                            Ok(_) if !native_text.is_empty() => native_text.clone(),
+                            Ok(_) => "[No text detected on this page.]".to_string(),
+                            Err(e) => {
+                                tracing::warn!(
+                                    file_ext = %file_ext,
+                                    page = page_num,
+                                    error_kind = ocr_error_category(&e),
+                                    "OCR: page failed"
+                                );
+                                if !native_text.is_empty() {
+                                    format!("{native_text}\n[Page OCR failed: {e}]")
+                                } else {
+                                    format!("[Page OCR failed: {e}]")
+                                }
+                            }
+                        };
+                    output_pages.push(format!("--- Page {page_num} ---\n{page_text}"));
+                    included_pages += 1;
+                    ocr_done += 1;
+                }
+                // Sparse pages past `max_ocr_pages` are omitted here and
+                // surfaced via the truncation notice below.
+            }
+
+            if truncated_sparse > 0 {
+                if total_sparse == total_pages {
+                    output_pages.push(format!(
+                        "[Truncated: only the first {ocr_done} of {total_pages} pages were OCR'd.]"
+                    ));
+                } else {
+                    output_pages.push(format!(
+                        "[Truncated: only the first {ocr_done} of {total_sparse} scanned pages were OCR'd.]"
+                    ));
+                }
+            }
+
+            let text = output_pages.join("\n\n");
+            tracing::info!(
+                file_ext = %file_ext,
+                total_pages,
+                pages = included_pages,
+                ocr_pages = ocr_done,
+                chars = text.len(),
+                "OCR: hybrid/scanned PDF complete"
+            );
+            OcrPageResult {
+                filename,
+                text,
+                page_count: included_pages,
+            }
+        }
+        Ok(Err(msg)) => {
+            let any_native_text = native_pages.iter().any(|p| !p.is_empty());
+            if !any_native_text {
+                tracing::warn!(file_ext = %file_ext, reason = %msg, "OCR: pdfium rasterization failed");
+                return OcrPageResult {
+                    filename,
+                    text: msg,
+                    page_count: 0,
+                };
+            }
+
+            // Pdfium is unavailable (e.g. offline), but some/all pages have
+            // native text — preserve native text rather than losing the whole
+            // document, and flag completely blank scanned pages explicitly.
+            tracing::warn!(
+                file_ext = %file_ext,
+                total_pages,
+                sparse_pages = total_sparse,
+                reason = %msg,
+                "OCR: pdfium unavailable for sparse PDF pages; preserving native text"
+            );
+            if total_pages == 1 {
+                return OcrPageResult {
+                    filename,
+                    text: native_pages[0].clone(),
+                    page_count: 1,
+                };
+            }
+            let mut output_pages = Vec::with_capacity(total_pages);
+            let mut recovered_pages = 0usize;
+            for (idx, native_text) in native_pages.iter().enumerate() {
+                let page_num = idx + 1;
+                if native_text.is_empty() {
+                    output_pages.push(format!("--- Page {page_num} ---\n{msg}"));
+                } else {
+                    output_pages.push(format!("--- Page {page_num} ---\n{native_text}"));
+                    recovered_pages += 1;
+                }
+            }
+            OcrPageResult {
+                filename,
+                text: output_pages.join("\n\n"),
+                page_count: recovered_pages,
+            }
+        }
+        Err(e) => {
+            tracing::warn!(file_ext = %file_ext, error = %e, "OCR: pdfium render task failed");
+            OcrPageResult {
+                filename,
+                text: format!("[PDF rendering task failed: {e}]"),
+                page_count: 0,
+            }
+        }
+    }
 }
 
 /// Per-format labels for [`run_extractor_blocking`] so the office-document
@@ -963,135 +1325,18 @@ pub async fn extract_text(
                 }
             },
             OcrStrategy::Pdf => {
-                let path_buf = path.to_path_buf();
-                match tokio::task::spawn_blocking(move || {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        pdf_extract::extract_text(&path_buf)
-                    }))
-                })
-                .await
-                {
-                    Ok(Ok(Ok(text))) => {
-                        let text = text.trim().to_string();
-                        if text.is_empty() {
-                            // Scanned PDF (no text layer): render pages to PNG
-                            // via the bundled pdfium and OCR each through the
-                            // vision model.
-                            tracing::info!(file_ext = %file_ext, "OCR: PDF text empty — trying pdfium rasterization");
-                            let path_buf = path.to_path_buf();
-                            let render_res =
-                                tokio::task::spawn_blocking(move || render_pdf_pages(&path_buf))
-                                    .await;
-                            match render_res {
-                                Ok(Ok(rendered)) => {
-                                    let RenderedPdfPages {
-                                        pages: rendered_pages,
-                                        total_pages,
-                                    } = rendered;
-                                    let page_count = rendered_pages.len();
-                                    let mut pages: Vec<String> = Vec::with_capacity(page_count);
-                                    for (page_num, png_bytes) in rendered_pages {
-                                        let page_text = match ocr_image_bytes(
-                                            &png_bytes, "png", ocr_model, &provider,
-                                        )
-                                        .await
-                                        {
-                                            Ok(t) if !t.is_empty() => t,
-                                            Ok(_) => "[No text detected on this page.]".to_string(),
-                                            Err(e) => {
-                                                tracing::warn!(
-                                                    file_ext = %file_ext,
-                                                    page = page_num,
-                                                    error_kind = ocr_error_category(&e),
-                                                    "OCR: page failed"
-                                                );
-                                                format!("[Page OCR failed: {e}]")
-                                            }
-                                        };
-                                        pages.push(format!(
-                                            "--- Page {} ---\n{}",
-                                            page_num, page_text
-                                        ));
-                                    }
-                                    // Pages past the cap were never rendered —
-                                    // say so instead of silently dropping them.
-                                    if total_pages > page_count {
-                                        pages.push(format!(
-                                            "[Truncated: only the first {page_count} of \
-                                             {total_pages} pages were OCR'd.]"
-                                        ));
-                                    }
-                                    let text = pages.join("\n\n");
-                                    tracing::info!(file_ext = %file_ext, pages = page_count, chars = text.len(), "OCR: scanned PDF OCR'd via pdfium");
-                                    results.push(OcrPageResult {
-                                        filename,
-                                        text,
-                                        page_count,
-                                    });
-                                }
-                                Ok(Err(msg)) => {
-                                    tracing::warn!(file_ext = %file_ext, reason = %msg, "OCR: pdfium rasterization failed");
-                                    results.push(OcrPageResult {
-                                        filename,
-                                        text: msg,
-                                        page_count: 0,
-                                    });
-                                }
-                                Err(e) => {
-                                    tracing::warn!(file_ext = %file_ext, error = %e, "OCR: pdfium render task failed");
-                                    results.push(OcrPageResult {
-                                        filename,
-                                        text: format!("[PDF rendering task failed: {e}]"),
-                                        page_count: 0,
-                                    });
-                                }
-                            }
-                        } else {
-                            tracing::info!(file_ext = %file_ext, chars = text.len(), "OCR: PDF text extracted");
-                            results.push(OcrPageResult {
-                                filename,
-                                text,
-                                page_count: 1,
-                            });
-                        }
-                    }
-                    Ok(Ok(Err(e))) => {
-                        let err_str = e.to_string();
-                        let msg = if err_str.to_lowercase().contains("password")
-                            || err_str.to_lowercase().contains("encrypt")
-                        {
-                            "[This PDF is password-protected. Remove the password and retry.]"
-                                .to_string()
-                        } else {
-                            format!("[PDF could not be parsed: {err_str}]")
-                        };
-                        tracing::warn!(file_ext = %file_ext, error = %err_str, "OCR: PDF extraction failed");
-                        results.push(OcrPageResult {
-                            filename,
-                            text: msg,
-                            page_count: 0,
-                        });
-                        continue;
-                    }
-                    Ok(Err(_)) => {
-                        tracing::warn!(file_ext = %file_ext, "OCR: PDF parser panicked (corrupt file)");
-                        results.push(OcrPageResult {
-                            filename,
-                            text: "[PDF appears to be corrupt or malformed.]".to_string(),
-                            page_count: 0,
-                        });
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!(file_ext = %file_ext, error = %e, "OCR: PDF task failed");
-                        results.push(OcrPageResult {
-                            filename,
-                            text: format!("[PDF processing failed unexpectedly: {e}]"),
-                            page_count: 0,
-                        });
-                        continue;
-                    }
-                }
+                results.push(
+                    process_pdf_file(
+                        path,
+                        filename,
+                        file_ext,
+                        ocr_model,
+                        &provider,
+                        MAX_PDF_OCR_PAGES,
+                        render_pdf_pages_selected,
+                    )
+                    .await,
+                );
             }
             OcrStrategy::Docx => {
                 results.push(
@@ -1131,30 +1376,139 @@ pub async fn extract_text(
                     .and_then(|e| e.to_str())
                     .map(|e| e.to_lowercase())
                     .unwrap_or_else(|| "png".to_string());
-                let ext_for_url = if ext_str == "tiff" || ext_str == "tif" {
-                    "png"
-                } else {
-                    ext_str.as_str()
-                };
-                let ext_for_capture = ext_str.clone();
-                let image_data = match tokio::task::spawn_blocking(move || {
-                    let raw =
-                        std::fs::read(&path_buf).map_err(|e| OcrError::ReadError(e.to_string()))?;
-                    // Convert TIFF to PNG — vision models don't accept TIFF directly.
-                    if ext_for_capture == "tiff" || ext_for_capture == "tif" {
-                        let img =
-                            image::load_from_memory_with_format(&raw, image::ImageFormat::Tiff)
-                                .map_err(|e| OcrError::ReadError(format!("TIFF decode: {e}")))?;
-                        let mut png_bytes = Vec::new();
-                        img.write_to(
-                            &mut std::io::Cursor::new(&mut png_bytes),
-                            image::ImageFormat::Png,
-                        )
-                        .map_err(|e| OcrError::ReadError(format!("PNG encode: {e}")))?;
-                        Ok::<Vec<u8>, OcrError>(png_bytes)
+                let is_tiff = ext_str == "tiff" || ext_str == "tif";
+
+                if is_tiff {
+                    // Decode ALL TIFF frames (multi-page fax TIFFs) to PNGs,
+                    // capped at MAX_PDF_OCR_PAGES.
+                    let decoded = match tokio::task::spawn_blocking(move || {
+                        let raw = std::fs::read(&path_buf)
+                            .map_err(|e| OcrError::ReadError(e.to_string()))?;
+                        tiff_pages::decode_tiff_pages(&raw, MAX_PDF_OCR_PAGES)
+                    })
+                    .await
+                    {
+                        Ok(Ok(d)) => d,
+                        Ok(Err(e)) => {
+                            tracing::warn!(
+                                file_ext = %file_ext,
+                                error_kind = ocr_error_category(&e),
+                                "OCR: TIFF decode failed"
+                            );
+                            results.push(OcrPageResult {
+                                filename,
+                                text: format!("[Could not read image file: {e}]"),
+                                page_count: 0,
+                            });
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(file_ext = %file_ext, error = %e, "OCR: TIFF task failed");
+                            results.push(OcrPageResult {
+                                filename,
+                                text: format!("[Image processing failed unexpectedly: {e}]"),
+                                page_count: 0,
+                            });
+                            continue;
+                        }
+                    };
+
+                    let tiff_pages::DecodedTiffPages {
+                        pages: decoded_pages,
+                        total_pages,
+                    } = decoded;
+
+                    if total_pages == 1 && decoded_pages.len() == 1 {
+                        let (_, png_bytes) = &decoded_pages[0];
+                        tracing::info!(
+                            file_ext = %file_ext,
+                            bytes = png_bytes.len(),
+                            "OCR: sending single-frame TIFF to vision model"
+                        );
+                        match ocr_image_bytes(png_bytes, "png", ocr_model, &provider).await {
+                            Ok(text) => {
+                                let text = if text.is_empty() {
+                                    tracing::warn!(file_ext = %file_ext, "OCR: vision model returned empty text");
+                                    "[No text detected in this image. The model may not have recognized any text, or the image quality may be too low.]".to_string()
+                                } else {
+                                    text
+                                };
+                                results.push(OcrPageResult {
+                                    filename,
+                                    text,
+                                    page_count: 1,
+                                });
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    file_ext = %file_ext,
+                                    error_kind = ocr_error_category(&e),
+                                    "OCR: vision model error"
+                                );
+                                results.push(OcrPageResult {
+                                    filename,
+                                    text: format!(
+                                        "[Vision model error: {e}. Check that your OCR model is running.]"
+                                    ),
+                                    page_count: 0,
+                                });
+                            }
+                        }
                     } else {
-                        Ok(raw)
+                        let page_count = decoded_pages.len();
+                        tracing::info!(
+                            file_ext = %file_ext,
+                            pages = page_count,
+                            total_pages,
+                            "OCR: sending multi-page TIFF frames to vision model"
+                        );
+                        let mut pages: Vec<String> = Vec::with_capacity(page_count + 1);
+                        for (page_num, png_bytes) in decoded_pages {
+                            let page_text = match ocr_image_bytes(
+                                &png_bytes, "png", ocr_model, &provider,
+                            )
+                            .await
+                            {
+                                Ok(t) if !t.is_empty() => t,
+                                Ok(_) => "[No text detected on this page.]".to_string(),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        file_ext = %file_ext,
+                                        page = page_num,
+                                        error_kind = ocr_error_category(&e),
+                                        "OCR: TIFF page failed"
+                                    );
+                                    format!("[Page OCR failed: {e}]")
+                                }
+                            };
+                            pages.push(format!("--- Page {page_num} ---\n{page_text}"));
+                        }
+                        if total_pages > page_count {
+                            pages.push(format!(
+                                "[Truncated: only the first {page_count} of \
+                                 {total_pages} pages were OCR'd.]"
+                            ));
+                        }
+                        let text = pages.join("\n\n");
+                        tracing::info!(
+                            file_ext = %file_ext,
+                            pages = page_count,
+                            total_pages,
+                            chars = text.len(),
+                            "OCR: multi-page TIFF OCR'd"
+                        );
+                        results.push(OcrPageResult {
+                            filename,
+                            text,
+                            page_count,
+                        });
                     }
+                    continue;
+                }
+
+                let ext_for_url = ext_str.as_str();
+                let image_data = match tokio::task::spawn_blocking(move || {
+                    std::fs::read(&path_buf).map_err(|e| OcrError::ReadError(e.to_string()))
                 })
                 .await
                 {
@@ -1986,7 +2340,10 @@ mod tests {
 
         if has_corpus {
             let corpus_line = line_for("alternate-color-space.pdf");
-            assert_eq!(field(&corpus_line, "page_count"), "1", "{corpus_line}");
+            let pages: usize = field(&corpus_line, "page_count")
+                .parse()
+                .expect("parse corpus page_count");
+            assert!(pages >= 1, "{corpus_line}");
             let bytes: u64 = field(&corpus_line, "bytes")
                 .parse()
                 .expect("parse corpus bytes");
@@ -2180,5 +2537,551 @@ mod tests {
             b"\x89PNG\r\n\x1a\n",
             "first page should be a PNG"
         );
+    }
+
+    /// Reasoning VLMs must opt out of chain-of-thought preambles on OCR
+    /// requests so they don't burn OCR_MAX_TOKENS or hit the 120s timeout.
+    #[test]
+    fn build_image_ocr_request_disables_reasoning() {
+        let req = build_image_ocr_request("data:image/png;base64,iVBOR=", "qwen3-vl");
+        assert_eq!(
+            req.reasoning_effort.as_deref(),
+            Some(REASONING_EFFORT_DISABLE)
+        );
+        assert_eq!(req.reasoning_effort.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn page_needs_ocr_classifies_sparse_vs_rich_pages() {
+        assert!(page_needs_ocr(""), "empty scanned page needs OCR");
+        assert!(
+            page_needs_ocr("   \n\t  "),
+            "whitespace-only page needs OCR"
+        );
+        assert!(
+            page_needs_ocr("FAX FROM: VALLEY CLINIC  2026-01-15  PAGE 1/3"),
+            "1-line fax header (<50 non-ws chars) needs OCR"
+        );
+        assert!(
+            page_needs_ocr("CONFIDENTIAL - PRINTED FROM EHR"),
+            "EHR watermark needs OCR"
+        );
+        assert!(
+            page_needs_ocr(&"a".repeat(MIN_NATIVE_PDF_PAGE_CHARS - 1)),
+            "49 non-ws chars still triggers OCR"
+        );
+        assert!(
+            !page_needs_ocr(&"a".repeat(MIN_NATIVE_PDF_PAGE_CHARS)),
+            "50 non-ws chars is treated as native digital text"
+        );
+        assert!(
+            !page_needs_ocr(
+                "Patient presents for annual follow-up of hypertension. BP 124/78 mmHg. Continue lisinopril 10 mg daily."
+            ),
+            "rich clinical page skips OCR"
+        );
+    }
+
+    /// Mock vision provider that records every `CompletionRequest` and returns
+    /// sequential OCR text responses.
+    struct SequentialVisionProvider {
+        responses: Mutex<std::collections::VecDeque<String>>,
+        calls: Mutex<Vec<CompletionRequest>>,
+    }
+
+    impl SequentialVisionProvider {
+        fn new(responses: impl IntoIterator<Item = impl Into<String>>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into_iter().map(Into::into).collect()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+
+        fn calls(&self) -> Vec<CompletionRequest> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AiProvider for SequentialVisionProvider {
+        fn name(&self) -> &str {
+            "mock-vision"
+        }
+        async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+        async fn complete(&self, req: CompletionRequest) -> AppResult<CompletionResponse> {
+            self.calls.lock().unwrap().push(req);
+            let content = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "default ocr text".to_string());
+            Ok(CompletionResponse {
+                content,
+                model: "mock-vision".to_string(),
+                usage: medical_core::types::ai::UsageInfo::default(),
+                tool_calls: vec![],
+            })
+        }
+        async fn complete_stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>> {
+            Err(AppError::Other("unused".into()))
+        }
+        async fn complete_with_tools(
+            &self,
+            _req: CompletionRequest,
+            _tools: Vec<ToolDef>,
+        ) -> AppResult<ToolCompletionResponse> {
+            Err(AppError::Other("unused".into()))
+        }
+    }
+
+    /// Build a valid multi-page PDF with `lopdf` where each entry in
+    /// `page_texts` becomes one page (empty string => blank/scanned page with
+    /// no text operators).
+    fn write_multipage_text_pdf(path: &Path, page_texts: &[&str]) {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+
+        let mut kids = Vec::with_capacity(page_texts.len());
+        for text in page_texts {
+            let ops = if text.is_empty() {
+                vec![]
+            } else {
+                vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![72.into(), 720.into()]),
+                    Operation::new("Tj", vec![Object::string_literal(*text)]),
+                    Operation::new("ET", vec![]),
+                ]
+            };
+            let content = Content { operations: ops };
+            let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content_id,
+            });
+            kids.push(Object::Reference(page_id));
+        }
+
+        let pages = Dictionary::from_iter([
+            ("Type", Object::Name(b"Pages".to_vec())),
+            ("Kids", Object::Array(kids)),
+            ("Count", Object::Integer(page_texts.len() as i64)),
+            ("Resources", Object::Reference(resources_id)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            ),
+        ]);
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.compress();
+        doc.save(path).unwrap();
+    }
+
+    fn tiny_png_bytes() -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([255, 255, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode tiny png");
+        out
+    }
+
+    #[tokio::test]
+    async fn extract_text_multipage_tiff_ocrs_all_frames_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fax.tiff");
+        let raw = tiff_pages::tests::build_synthetic_multipage_rgb_tiff(3);
+        std::fs::write(&path, raw).unwrap();
+
+        let mock = Arc::new(SequentialVisionProvider::new([
+            "Fax page 1: Patient referral",
+            "Fax page 2: Lab panel results",
+            "Fax page 3: Medication list",
+        ]));
+        let provider: Arc<dyn AiProvider> = mock.clone();
+
+        let results = extract_text(&[path.to_string_lossy().into_owned()], "qwen3-vl", provider)
+            .await
+            .expect("extract 3-frame TIFF");
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].filename, "fax.tiff");
+        assert_eq!(results[0].page_count, 3);
+        assert_eq!(mock.call_count(), 3);
+        for req in mock.calls() {
+            assert_eq!(
+                req.reasoning_effort.as_deref(),
+                Some(REASONING_EFFORT_DISABLE)
+            );
+        }
+        let text = &results[0].text;
+        let p1 = text
+            .find("--- Page 1 ---\nFax page 1: Patient referral")
+            .expect("page 1");
+        let p2 = text
+            .find("--- Page 2 ---\nFax page 2: Lab panel results")
+            .expect("page 2");
+        let p3 = text
+            .find("--- Page 3 ---\nFax page 3: Medication list")
+            .expect("page 3");
+        assert!(p1 < p2 && p2 < p3, "frames must stay in page order");
+        assert!(
+            !text.contains("[Truncated:"),
+            "3-page TIFF must not be truncated"
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_text_multipage_tiff_enforces_page_cap_and_truncation_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long-fax.tif");
+        let total = MAX_PDF_OCR_PAGES + 2; // 52 frames
+        let raw = tiff_pages::tests::build_synthetic_multipage_rgb_tiff(total);
+        std::fs::write(&path, raw).unwrap();
+
+        let mock = Arc::new(SequentialVisionProvider::new(
+            (1..=total).map(|i| format!("Fax body {i}")),
+        ));
+        let provider: Arc<dyn AiProvider> = mock.clone();
+
+        let results = extract_text(&[path.to_string_lossy().into_owned()], "glm-ocr", provider)
+            .await
+            .expect("extract capped multi-page TIFF");
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].page_count, MAX_PDF_OCR_PAGES);
+        assert_eq!(mock.call_count(), MAX_PDF_OCR_PAGES);
+        assert!(
+            results[0].text.contains(&format!(
+                "[Truncated: only the first {MAX_PDF_OCR_PAGES} of {total} pages were OCR'd.]"
+            )),
+            "expected truncation notice, got: {}",
+            results[0].text
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_text_single_frame_tiff_preserves_single_image_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("single.tiff");
+        let raw = tiff_pages::tests::build_synthetic_multipage_rgb_tiff(1);
+        std::fs::write(&path, raw).unwrap();
+
+        let mock = Arc::new(SequentialVisionProvider::new(["Single scan text"]));
+        let provider: Arc<dyn AiProvider> = mock.clone();
+
+        let results = extract_text(&[path.to_string_lossy().into_owned()], "glm-ocr", provider)
+            .await
+            .expect("extract 1-frame TIFF");
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].page_count, 1);
+        assert_eq!(results[0].text, "Single scan text");
+        assert_eq!(mock.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn hybrid_pdf_native_text_rich_skips_pdfium_and_vision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("digital-consult.pdf");
+        write_multipage_text_pdf(
+            &path,
+            &[
+                "Cardiology consultation note: Patient presents with exertional dyspnea for three weeks. ECG shows normal sinus rhythm.",
+                "Assessment and plan: Order transthoracic echocardiogram and BNP. Continue metoprolol succinate 50 mg once daily.",
+            ],
+        );
+
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+        let result = process_pdf_file(
+            &path,
+            "digital-consult.pdf".to_string(),
+            "pdf",
+            "unused",
+            &provider,
+            MAX_PDF_OCR_PAGES,
+            |_, _, _| panic!("pdfium must not be invoked for text-rich native PDFs"),
+        )
+        .await;
+
+        assert_eq!(result.page_count, 2);
+        let p1 = result
+            .text
+            .find("Cardiology consultation note")
+            .expect("page 1");
+        let p2 = result.text.find("Assessment and plan").expect("page 2");
+        assert!(p1 < p2, "native pages must stay in order");
+    }
+
+    #[tokio::test]
+    async fn hybrid_pdf_fax_header_triggers_ocr() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("faxed-lab.pdf");
+        // Only a 1-line fax stamp in the PDF text layer (<50 non-ws chars).
+        write_multipage_text_pdf(&path, &["FAX FROM: VALLEY LABS  2026-01-15  P1/1"]);
+
+        let mock = Arc::new(SequentialVisionProvider::new([
+            "HbA1c: 7.4% (Ref <5.7%)\nCreatinine: 88 umol/L",
+        ]));
+        let provider: Arc<dyn AiProvider> = mock.clone();
+        let requested_pages = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let requested_clone = requested_pages.clone();
+
+        let result = process_pdf_file(
+            &path,
+            "faxed-lab.pdf".to_string(),
+            "pdf",
+            "glm-ocr",
+            &provider,
+            MAX_PDF_OCR_PAGES,
+            move |_, targets, _| {
+                let pages = targets
+                    .expect("should pass explicit sparse page list")
+                    .to_vec();
+                *requested_clone.lock().unwrap() = pages.clone();
+                Ok(RenderedPdfPages {
+                    pages: pages.into_iter().map(|p| (p, tiny_png_bytes())).collect(),
+                    total_pages: 1,
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(*requested_pages.lock().unwrap(), vec![1]);
+        assert_eq!(mock.call_count(), 1);
+        assert_eq!(result.page_count, 1);
+        assert!(result.text.contains("HbA1c: 7.4%"));
+        assert!(result.text.contains("Creatinine: 88 umol/L"));
+    }
+
+    #[tokio::test]
+    async fn hybrid_pdf_mixed_digital_and_scanned_combines_in_page_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hybrid-chart.pdf");
+        write_multipage_text_pdf(
+            &path,
+            &[
+                "Page one digital cover note: Referring physician requests urgent endocrine assessment for worsening glycemic control.",
+                "",                                  // Pure scanned page (no text ops)
+                "FAX STAMP: CLINIC 2026-02-01 P3/4", // Sparse fax header
+                "Page four digital medication reconciliation: Metformin 1000 mg BID, Empagliflozin 10 mg daily, Atorvastatin 20 mg QHS.",
+            ],
+        );
+
+        let mock = Arc::new(SequentialVisionProvider::new([
+            "Scanned ECG report: Sinus rhythm, rate 72 bpm.",
+            "Scanned lab table: Fasting glucose 9.2 mmol/L.",
+        ]));
+        let provider: Arc<dyn AiProvider> = mock.clone();
+        let requested_pages = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let requested_clone = requested_pages.clone();
+
+        let result = process_pdf_file(
+            &path,
+            "hybrid-chart.pdf".to_string(),
+            "pdf",
+            "glm-ocr",
+            &provider,
+            MAX_PDF_OCR_PAGES,
+            move |_, targets, _| {
+                let pages = targets.expect("should pass sparse page targets").to_vec();
+                *requested_clone.lock().unwrap() = pages.clone();
+                Ok(RenderedPdfPages {
+                    pages: pages.into_iter().map(|p| (p, tiny_png_bytes())).collect(),
+                    total_pages: 4,
+                })
+            },
+        )
+        .await;
+
+        // Only sparse pages 2 and 3 must be rasterized and sent to the vision model.
+        assert_eq!(*requested_pages.lock().unwrap(), vec![2, 3]);
+        assert_eq!(mock.call_count(), 2);
+        assert_eq!(result.page_count, 4);
+
+        let text = &result.text;
+        let idx1 = text
+            .find("--- Page 1 ---\nPage one digital cover note")
+            .expect("page 1 native");
+        let idx2 = text
+            .find("--- Page 2 ---\nScanned ECG report")
+            .expect("page 2 OCR");
+        let idx3 = text
+            .find("--- Page 3 ---\nScanned lab table")
+            .expect("page 3 OCR");
+        let idx4 = text
+            .find("--- Page 4 ---\nPage four digital medication reconciliation")
+            .expect("page 4 native");
+        assert!(
+            idx1 < idx2 && idx2 < idx3 && idx3 < idx4,
+            "mixed native + OCR pages must preserve page order: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_pdf_enforces_max_ocr_pages_and_truncation_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanned_path = dir.path().join("all-scanned.pdf");
+        write_multipage_text_pdf(&scanned_path, &["FAX 1/4", "FAX 2/4", "FAX 3/4", "FAX 4/4"]);
+
+        let mock = Arc::new(SequentialVisionProvider::new(["OCR p1", "OCR p2"]));
+        let provider: Arc<dyn AiProvider> = mock.clone();
+        let result = process_pdf_file(
+            &scanned_path,
+            "all-scanned.pdf".to_string(),
+            "pdf",
+            "glm-ocr",
+            &provider,
+            2,
+            |_, targets, cap| {
+                let pages: Vec<usize> = targets.unwrap().iter().copied().take(cap).collect();
+                assert_eq!(pages, vec![1, 2]);
+                Ok(RenderedPdfPages {
+                    pages: pages.into_iter().map(|p| (p, tiny_png_bytes())).collect(),
+                    total_pages: 4,
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(result.page_count, 2);
+        assert_eq!(mock.call_count(), 2);
+        assert!(
+            result
+                .text
+                .contains("[Truncated: only the first 2 of 4 pages were OCR'd.]"),
+            "got: {}",
+            result.text
+        );
+
+        // Now test a 5-page mixed PDF (2 native + 3 scanned) with max_ocr_pages = 2:
+        // both native pages must remain, only the first 2 scanned pages OCR'd.
+        let mixed_path = dir.path().join("mixed-capped.pdf");
+        write_multipage_text_pdf(
+            &mixed_path,
+            &[
+                "Native page one has plenty of digital clinical text to exceed the fifty character threshold easily.",
+                "FAX 2/5",
+                "FAX 3/5",
+                "FAX 4/5",
+                "Native page five also has plenty of digital clinical text to exceed the fifty character threshold.",
+            ],
+        );
+
+        let mock2 = Arc::new(SequentialVisionProvider::new(["OCR scan 2", "OCR scan 3"]));
+        let provider2: Arc<dyn AiProvider> = mock2.clone();
+        let result2 = process_pdf_file(
+            &mixed_path,
+            "mixed-capped.pdf".to_string(),
+            "pdf",
+            "glm-ocr",
+            &provider2,
+            2,
+            |_, targets, cap| {
+                let pages: Vec<usize> = targets.unwrap().iter().copied().take(cap).collect();
+                assert_eq!(pages, vec![2, 3]);
+                Ok(RenderedPdfPages {
+                    pages: pages.into_iter().map(|p| (p, tiny_png_bytes())).collect(),
+                    total_pages: 5,
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(result2.page_count, 4);
+        assert_eq!(mock2.call_count(), 2);
+        assert!(result2.text.contains("Native page one"));
+        assert!(result2.text.contains("OCR scan 2"));
+        assert!(result2.text.contains("OCR scan 3"));
+        assert!(result2.text.contains("Native page five"));
+        assert!(
+            result2
+                .text
+                .contains("[Truncated: only the first 2 of 3 scanned pages were OCR'd.]"),
+            "got: {}",
+            result2.text
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_pdf_when_pdfium_unavailable_preserves_native_and_flags_blank_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mixed_path = dir.path().join("mixed-offline.pdf");
+        write_multipage_text_pdf(
+            &mixed_path,
+            &[
+                "Native page one has rich digital text that should not be lost even when pdfium is unavailable.",
+                "",
+            ],
+        );
+
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+        let result = process_pdf_file(
+            &mixed_path,
+            "mixed-offline.pdf".to_string(),
+            "pdf",
+            "unused",
+            &provider,
+            MAX_PDF_OCR_PAGES,
+            |_, _, _| Err(PDFIUM_UNAVAILABLE_MSG.to_string()),
+        )
+        .await;
+
+        assert_eq!(result.page_count, 1);
+        assert!(
+            result
+                .text
+                .contains("Native page one has rich digital text")
+        );
+        assert!(result.text.contains(PDFIUM_UNAVAILABLE_MSG));
+
+        // Purely blank scanned PDF still returns PDFIUM_UNAVAILABLE_MSG with page_count = 0.
+        let blank_path = dir.path().join("blank-offline.pdf");
+        write_multipage_text_pdf(&blank_path, &[""]);
+        let blank_res = process_pdf_file(
+            &blank_path,
+            "blank-offline.pdf".to_string(),
+            "pdf",
+            "unused",
+            &provider,
+            MAX_PDF_OCR_PAGES,
+            |_, _, _| Err(PDFIUM_UNAVAILABLE_MSG.to_string()),
+        )
+        .await;
+        assert_eq!(blank_res.page_count, 0);
+        assert_eq!(blank_res.text, PDFIUM_UNAVAILABLE_MSG);
     }
 }

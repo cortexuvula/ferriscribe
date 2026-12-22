@@ -22,6 +22,9 @@ quick-xml = "0.42"
 # zip 9.x required: RUSTSEC-2026-0429/<9.0.0 (see docs/security/RUSTSEC-2026-0429-exception.md).
 calamine = "0.40"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "tiff"] }
+# Direct dep for multi-page TIFF frame iteration (`image`'s TiffDecoder only
+# exposes frame 0); reuses the exact 0.11.x version already brought in by `image`.
+tiff = "0.11"
 pdfium-render = "0.9"
 # pdfium runtime download (fetched into the app data dir on first scanned-PDF OCR,
 # mirroring how whisper models are downloaded):
