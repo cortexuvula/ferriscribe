@@ -2,8 +2,8 @@
 
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::PatientContext;
-use medical_db::LetterAudiencesRepo;
 use medical_db::content_identity::ContentField;
+use medical_db::{DbError, LetterAudiencesRepo};
 use medical_processing::document_generator::{self, LetterAudienceContext};
 use uuid::Uuid;
 
@@ -12,9 +12,10 @@ use crate::state::AppState;
 use super::super::specialty::resolve_specialty_prompt;
 use super::e2_publish::ProducerPublishOutcome;
 use super::helpers::{
-    acquire_generation_lock, context_metadata_patch, ensure_prompt_within_cap,
-    fold_structured_context, fresh_stats_patch, generate_from_soap, load_recording_and_settings,
-    run_generation_command, validate_patient_context,
+    acquire_generation_lock, context_metadata_patch, ensure_audience_prompt_within_cap,
+    ensure_prompt_within_cap, fold_structured_context, fresh_stats_patch, generate_from_soap,
+    load_recording_and_settings, normalize_letter_type, run_generation_command,
+    validate_patient_context,
 };
 
 use medical_processing::specialty::DocType as PackDocType;
@@ -43,9 +44,7 @@ pub async fn generate_letter(
         validate_patient_context(pc)?;
     }
 
-    let ltype = letter_type
-        .clone()
-        .unwrap_or_else(|| "follow-up".to_string());
+    let normalized_letter_type = normalize_letter_type(letter_type.as_deref())?;
     // F2 Rust fold: structured lists + freeform notes/OCR, one string.
     let folded = fold_structured_context(patient_context.as_ref(), context.as_deref());
 
@@ -53,9 +52,8 @@ pub async fn generate_letter(
         &state,
         Some(&app),
         &recording_id,
-        letter_type.as_deref(),
+        normalized_letter_type.as_deref(),
         audience_id,
-        ltype,
         context.as_deref(),
         patient_context.as_ref(),
         folded.clone(),
@@ -73,36 +71,50 @@ async fn generate_letter_inner(
     recording_id: &str,
     letter_type: Option<&str>,
     audience_id: Option<Uuid>,
-    ltype: String,
     raw_context: Option<&str>,
     patient_context: Option<&PatientContext>,
     folded: Option<String>,
 ) -> AppResult<super::GenerationOutcome> {
-    // Single DB load: settings + recording + config. The audience lookup
-    // runs after the load, matching the original inner-function ordering,
-    // and uses the same DB connection.
+    // Normalize & validate `letter_type` even for internal/test callers.
+    let normalized_letter_type = normalize_letter_type(letter_type)?;
+    let ltype = normalized_letter_type
+        .clone()
+        .unwrap_or_else(|| "follow-up".to_string());
+
     // C2: reserve a bounded retry-capacity slot BEFORE any inference. A
     // full pool refuses the new producer start cleanly here — never an
     // eviction of an unpersisted draft later.
-    let retry_reservation = state
+    let mut retry_reservation = state
         .edit_coordinator
         .reserve_retry_capacity()
         .map_err(AppError::Other)?;
+    // Pre-inference: counts toward MAX_RETRY_DRAFTS capacity without blocking
+    // coordinated Quit/Restart while LLM inference is still cancellable.
+    // Promoted to active publication via `enter_publication()` right before
+    // `run_producer_publish` below.
+    retry_reservation.mark_pre_inference();
 
     let (recording, settings, config) =
         load_recording_and_settings(&state.db, recording_id).await?;
 
-    // Same generation-time cap every custom prompt gets — covers configs
-    // that arrived via sync.
-    ensure_prompt_within_cap(settings.custom_letter_prompt.as_deref(), "letter")?;
-    let specialty_body = resolve_specialty_prompt(state, &config, PackDocType::Letter).await?;
+    // When an audience is explicitly selected, `build_letter_prompt` ignores
+    // both `custom_letter_prompt` and `specialty_body` — skip validating the
+    // unused custom prompt and skip the disk specialty lookup.
+    let specialty_body = if audience_id.is_none() {
+        ensure_prompt_within_cap(settings.custom_letter_prompt.as_deref(), "letter")?;
+        resolve_specialty_prompt(state, &config, PackDocType::Letter).await?
+    } else {
+        None
+    };
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
+    // Letter generation only reads `soap_note` (never `transcript`), so only
+    // bind `SoapNote` as its input dependency.
     let letter_start = super::e2_publish::capture_start_snapshot_async(
         &state.db,
         recording.id,
         ContentField::Letter,
-        &[ContentField::Transcript, ContentField::SoapNote],
+        &[ContentField::SoapNote],
         &settings.ai_provider,
         &settings.model,
         "letter",
@@ -121,10 +133,20 @@ async fn generate_letter_inner(
             let db = std::sync::Arc::clone(&state.db);
             let audience = tokio::task::spawn_blocking(move || -> AppResult<_> {
                 let conn = db.conn()?;
-                Ok(LetterAudiencesRepo::get_by_id(&conn, &id)?)
+                LetterAudiencesRepo::get_by_id(&conn, &id).map_err(|e| match e {
+                    DbError::NotFound(_) => AppError::InvalidInput(
+                        "Selected letter audience no longer exists. Choose another audience or Default."
+                            .to_string(),
+                    ),
+                    other => AppError::from(other),
+                })
             })
             .await
             .map_err(crate::commands::join_err)??;
+            // Enforce generation-time cap on audience prompts (covers rows
+            // that arrived via sync or direct DB writes).
+            ensure_audience_prompt_within_cap(Some(&audience.system_prompt), "system prompt")?;
+            ensure_audience_prompt_within_cap(audience.user_template.as_deref(), "user template")?;
             Some(LetterAudienceContext {
                 name: audience.name,
                 system_prompt: audience.system_prompt,
@@ -133,6 +155,16 @@ async fn generate_letter_inner(
         }
         None => None,
     };
+
+    // Retain the resolved audience fields for the post-inference freshness
+    // digest so `letter_input_digest` hashes the exact prompt sent to the LLM.
+    let audience_for_digest = audience_context.as_ref().map(|a| {
+        (
+            a.name.clone(),
+            a.system_prompt.clone(),
+            a.user_template.clone(),
+        )
+    });
 
     let lt = ltype;
     let aud = audience_context;
@@ -168,8 +200,24 @@ async fn generate_letter_inner(
     // C5: freshness digests ride the bound payload for the in-transaction
     // provenance write (Applied and later explicit draft apply).
     let source_digest = super::freshness::text_digest(captured.soap_note.as_deref());
-    let input_digest =
-        super::freshness::letter_input_digest(folded.as_deref(), letter_type, audience_id, &config);
+    let audience_digest = match (audience_id, audience_for_digest.as_ref()) {
+        (Some(id), Some((name, system_prompt, user_template))) => {
+            super::freshness::LetterAudienceDigestInput::Resolved {
+                id,
+                name,
+                system_prompt,
+                user_template: user_template.as_deref(),
+            }
+        }
+        (Some(id), None) => super::freshness::LetterAudienceDigestInput::Missing { id },
+        (None, _) => super::freshness::LetterAudienceDigestInput::None,
+    };
+    let input_digest = super::freshness::letter_input_digest(
+        folded.as_deref(),
+        normalized_letter_type.as_deref(),
+        &audience_digest,
+        &config,
+    );
     let output_digest = super::freshness::digest_str(text.trim());
     let bound_metadata_json = serde_json::to_string(&serde_json::json!({
         "metadata_patch": serde_json::to_value(&metadata_patch).unwrap_or(serde_json::json!([])),
@@ -180,8 +228,9 @@ async fn generate_letter_inner(
     .unwrap_or_else(|_| "{}".into());
 
     // C1/C2: coordinator-owned publish (rendezvous → shared admission →
-    // CAS → retry-memory conversion); dropping this future never orphans
-    // the output.
+    // CAS → retry-memory conversion); promote reservation to active
+    // publication BEFORE spawning so the exit barrier holds until settled.
+    retry_reservation.enter_publication();
     let cas_outcome = super::helpers::run_producer_publish(
         state,
         app,
@@ -229,17 +278,12 @@ pub(crate) async fn generate_letter_inner_for_test(
         inputs.patient_context.as_ref(),
         inputs.context.as_deref(),
     );
-    let ltype = inputs
-        .letter_type
-        .clone()
-        .unwrap_or_else(|| "follow-up".to_string());
     generate_letter_inner(
         state,
         None,
         recording_id,
         inputs.letter_type.as_deref(),
         inputs.audience_id,
-        ltype,
         inputs.context.as_deref(),
         inputs.patient_context.as_ref(),
         folded,
@@ -250,9 +294,30 @@ pub(crate) async fn generate_letter_inner_for_test(
 
 #[cfg(test)]
 mod preflight_tests {
-    use super::super::test_helpers::{assert_endpoint_offline, build_test_state_with_recording};
+    use super::super::test_helpers::{
+        MockCompletionProvider, assert_endpoint_offline, build_test_state_with_provider,
+        build_test_state_with_recording,
+    };
     use super::*;
     use medical_core::types::settings::AppConfig;
+    use std::sync::Arc;
+
+    fn base_config() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.ai_provider = "ollama".to_string();
+        config.ollama_host = "localhost".to_string();
+        config.ai_model = "llama3".to_string();
+        config
+    }
+
+    fn seed_soap_note(state: &AppState, recording_id: &str) {
+        let uuid = Uuid::parse_str(recording_id).expect("uuid");
+        let conn = state.db.conn().expect("conn");
+        let mut rec =
+            medical_db::recordings::RecordingsRepo::get_by_id(&conn, &uuid).expect("recording");
+        rec.soap_note = Some("S: Headache.\nA: Tension headache.\nP: Follow up.".to_string());
+        medical_db::recordings::RecordingsRepo::update(&conn, &rec).expect("update");
+    }
 
     #[tokio::test]
     async fn generate_letter_returns_endpoint_offline_when_ai_unreachable() {
@@ -275,12 +340,185 @@ mod preflight_tests {
             &recording_id,
             None,
             None,
-            "follow-up".to_string(),
             None,
             None,
             None,
         )
         .await;
         assert_endpoint_offline(result, "Ollama", start);
+    }
+
+    #[tokio::test]
+    async fn generate_letter_maps_missing_audience_to_invalid_input() {
+        let provider = Arc::new(MockCompletionProvider::new("ollama", "Dear patient,", 32));
+        let (state, recording_id) =
+            build_test_state_with_provider(base_config(), "transcript", provider).await;
+        seed_soap_note(&state, &recording_id);
+
+        let err = generate_letter_inner(
+            &state,
+            None,
+            &recording_id,
+            None,
+            Some(Uuid::new_v4()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("missing audience must return InvalidInput");
+        assert!(
+            matches!(err, AppError::InvalidInput(_)),
+            "expected InvalidInput, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_letter_skips_oversized_custom_prompt_when_audience_selected() {
+        let mut config = base_config();
+        // Oversized custom_letter_prompt would fail if checked, but must be
+        // ignored when an audience is selected.
+        config.custom_letter_prompt = Some("x".repeat(super::super::MAX_CONTEXT_CHARS + 10));
+        let provider = Arc::new(MockCompletionProvider::new(
+            "ollama",
+            "Dear patient, follow up.",
+            32,
+        ));
+        let (state, recording_id) =
+            build_test_state_with_provider(config, "transcript", provider).await;
+        seed_soap_note(&state, &recording_id);
+
+        let builtin_patient = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let outcome = generate_letter_inner(
+            &state,
+            None,
+            &recording_id,
+            Some("   "),
+            Some(builtin_patient),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("audience letter ignores oversized custom_letter_prompt");
+        assert!(outcome.is_applied());
+    }
+
+    #[tokio::test]
+    async fn generate_letter_rejects_oversized_letter_type() {
+        let provider = Arc::new(MockCompletionProvider::new("ollama", "Dear patient,", 32));
+        let (state, recording_id) =
+            build_test_state_with_provider(base_config(), "transcript", provider).await;
+        seed_soap_note(&state, &recording_id);
+
+        let too_long = "a".repeat(super::super::MAX_LETTER_TYPE_CHARS + 1);
+        let err = generate_letter_inner(
+            &state,
+            None,
+            &recording_id,
+            Some(&too_long),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("oversized letter_type must be rejected");
+        assert!(matches!(err, AppError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn generate_letter_pre_inference_reservation_does_not_block_quit() {
+        use async_trait::async_trait;
+        use futures_util::Stream;
+        use medical_core::types::{
+            CompletionRequest, CompletionResponse, ModelInfo, StreamChunk, ToolCompletionResponse,
+            ToolDef, UsageInfo,
+        };
+        use tokio::sync::Notify;
+
+        struct GateStreamProvider {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl medical_core::traits::AiProvider for GateStreamProvider {
+            fn name(&self) -> &str {
+                "ollama"
+            }
+            async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+                Ok(vec![])
+            }
+            async fn complete(&self, _req: CompletionRequest) -> AppResult<CompletionResponse> {
+                unreachable!()
+            }
+            async fn complete_stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>>
+            {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                let stream = async_stream::stream! {
+                    started.notify_one();
+                    release.notified().await;
+                    yield Ok(StreamChunk::Delta {
+                        text: "Dear patient, follow up in 2 weeks.".into(),
+                    });
+                    yield Ok(StreamChunk::Usage(UsageInfo {
+                        prompt_tokens: 10,
+                        completion_tokens: 8,
+                        total_tokens: 18,
+                        decode_tokens_per_second: None,
+                    }));
+                    yield Ok(StreamChunk::Done);
+                };
+                Ok(Box::new(Box::pin(stream)))
+            }
+            async fn complete_with_tools(
+                &self,
+                _req: CompletionRequest,
+                _tools: Vec<ToolDef>,
+            ) -> AppResult<ToolCompletionResponse> {
+                unreachable!()
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let provider = Arc::new(GateStreamProvider {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let (state, recording_id) =
+            build_test_state_with_provider(base_config(), "transcript", provider).await;
+        seed_soap_note(&state, &recording_id);
+
+        let state = Arc::new(state);
+        let state_task = Arc::clone(&state);
+        let rid_task = recording_id.clone();
+        let handle = tokio::spawn(async move {
+            generate_letter_inner(&state_task, None, &rid_task, None, None, None, None, None).await
+        });
+
+        // Wait until LLM inference is actually in flight.
+        started.notified().await;
+
+        // While in pre-inference, coordinated quit MUST see 0 blocking active
+        // publishes / retry drafts (never falsely refuse with RetryDraftsUnpersisted).
+        assert_eq!(
+            state.edit_coordinator.persist_all_retry_drafts().await,
+            0,
+            "pre-inference letter generation must not block coordinated quit"
+        );
+
+        // Release inference and confirm clean completion.
+        release.notify_one();
+        let outcome = handle
+            .await
+            .expect("join")
+            .expect("letter generation succeeds");
+        assert!(outcome.is_applied());
     }
 }

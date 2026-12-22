@@ -173,21 +173,77 @@ pub(super) fn referral_input_digest(
     digest_json(&input)
 }
 
+/// Effective settings for patient letters.
+///
+/// Pruned to fields that actually influence `build_letter_prompt`:
+/// - `icd_version` is excluded (letters do not generate billing codes).
+/// - When an audience is selected (`audience_id.is_some()`), `specialty` and
+///   `custom_prompt` are excluded because `build_letter_prompt` ignores both
+///   when an audience prompt is active.
+#[derive(Serialize)]
+struct LetterEffectiveSettings<'a> {
+    ai_model: &'a str,
+    temperature: f32,
+    specialty: Option<&'a str>,
+    custom_prompt: Option<&'a str>,
+}
+
+/// Resolved audience input for [`letter_input_digest`].
+///
+/// Binds the audience's actual content (`name`, `system_prompt`, `user_template`),
+/// not just its UUID, so editing an audience marks previously generated letters
+/// stale. A deleted/missing audience hashes a distinct `"missing"` sentinel so
+/// it can never collide with a previously resolved audience and falsely report
+/// `Fresh`.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(super) enum LetterAudienceDigestInput<'a> {
+    None,
+    Resolved {
+        id: Uuid,
+        name: &'a str,
+        system_prompt: &'a str,
+        user_template: Option<&'a str>,
+    },
+    Missing {
+        id: Uuid,
+    },
+}
+
 /// Effective-input digest for the patient letter.
 pub(super) fn letter_input_digest(
     context_folded: Option<&str>,
     letter_type: Option<&str>,
-    audience_id: Option<Uuid>,
+    audience: &LetterAudienceDigestInput<'_>,
     config: &AppConfig,
 ) -> String {
+    let has_audience = !matches!(audience, LetterAudienceDigestInput::None);
+    let normalized_letter_type = letter_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("follow-up");
+    let settings = LetterEffectiveSettings {
+        ai_model: &config.ai_model,
+        temperature: config.temperature,
+        specialty: if has_audience {
+            None
+        } else {
+            config.specialty.as_deref()
+        },
+        custom_prompt: if has_audience {
+            None
+        } else {
+            config.custom_letter_prompt.as_deref()
+        },
+    };
     let input = serde_json::json!({
-        "v": 1,
+        "v": 2,
         "context": context_folded,
         "doc": {
-            "letter_type": letter_type.unwrap_or("follow-up"),
-            "audience_id": audience_id,
+            "letter_type": normalized_letter_type,
+            "audience": audience,
         },
-        "settings": EffectiveSettings::simple(config, config.custom_letter_prompt.as_deref()),
+        "settings": settings,
     });
     digest_json(&input)
 }
@@ -370,10 +426,23 @@ fn compute_report(
     );
 
     // ── Letter (SOAP-derived) ───────────────────────────────────────────
+    let letter_audience_row = inputs
+        .audience_id
+        .and_then(|id| medical_db::LetterAudiencesRepo::get_by_id(conn, &id).ok());
+    let letter_audience = match (inputs.audience_id, letter_audience_row.as_ref()) {
+        (None, _) => LetterAudienceDigestInput::None,
+        (Some(id), Some(aud)) => LetterAudienceDigestInput::Resolved {
+            id,
+            name: &aud.name,
+            system_prompt: &aud.system_prompt,
+            user_template: aud.user_template.as_deref(),
+        },
+        (Some(id), None) => LetterAudienceDigestInput::Missing { id },
+    };
     let letter_now = letter_input_digest(
         folded.as_deref(),
         inputs.letter_type.as_deref(),
-        inputs.audience_id,
+        &letter_audience,
         config,
     );
     let letter_verdict = derived_verdict(
@@ -575,7 +644,7 @@ mod tests {
         )
         .unwrap();
 
-        let let_in = letter_input_digest(None, None, None, &cfg);
+        let let_in = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg);
         GenerationProvenanceRepo::upsert(
             &conn,
             &ProvenanceInsert {
@@ -629,5 +698,131 @@ mod tests {
         assert_eq!(after_blank.letter.status, FreshnessStatus::Stale);
         assert!(after_blank.letter.reasons.contains(&"source_changed"));
         assert_eq!(after_blank.peer_discussion.status, FreshnessStatus::Fresh);
+    }
+
+    #[test]
+    fn letter_freshness_tracks_audience_content_deletion_and_prunes_irrelevant_settings() {
+        let db = medical_db::Database::open_in_memory().expect("in-memory db");
+        let conn = db.conn().expect("conn");
+
+        let mut rec = Recording::new("Visit", "/tmp/visit.wav".into());
+        rec.transcript = Some("Patient reports knee pain.".into());
+        rec.soap_note = Some("S: Knee pain\nA: OA\nP: Physio".into());
+        rec.letter = Some("Dear Patient, follow up for knee OA.".into());
+        medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert recording");
+
+        let mut audience = medical_core::types::LetterAudience::new(
+            "Employer",
+            "Write a brief return-to-work letter.",
+            Some("Draft {letter_type} from:\n{soap_note}".into()),
+        );
+        medical_db::LetterAudiencesRepo::upsert(&conn, &audience).expect("insert audience");
+
+        let mut cfg = AppConfig::default();
+        cfg.icd_version = IcdVersion::Icd9;
+        cfg.specialty = Some("family-medicine".into());
+        cfg.custom_letter_prompt = Some("Custom default prompt".into());
+
+        let soap_digest = text_digest(rec.soap_note.as_deref()).unwrap();
+        let resolved = LetterAudienceDigestInput::Resolved {
+            id: audience.id,
+            name: &audience.name,
+            system_prompt: &audience.system_prompt,
+            user_template: audience.user_template.as_deref(),
+        };
+        let let_in = letter_input_digest(None, Some("   "), &resolved, &cfg);
+        GenerationProvenanceRepo::upsert(
+            &conn,
+            &ProvenanceInsert {
+                recording_id: rec.id,
+                doc_type: "letter",
+                ai_provider: "ollama".into(),
+                ai_model: "test-model".into(),
+                input_digest: let_in,
+                output_digest: text_digest(rec.letter.as_deref()).unwrap(),
+                source_digest: Some(soap_digest),
+            },
+        )
+        .unwrap();
+
+        let inputs = CurrentDocInputs {
+            audience_id: Some(audience.id),
+            letter_type: None, // whitespace-only write normalized identically to None
+            ..Default::default()
+        };
+
+        // Baseline: Fresh
+        assert_eq!(
+            compute_report(&conn, &rec, &cfg, &inputs).letter.status,
+            FreshnessStatus::Fresh
+        );
+
+        // Changing ICD version, specialty, and custom_letter_prompt while an
+        // audience is selected MUST keep letter Fresh (build_letter_prompt ignores them).
+        cfg.icd_version = IcdVersion::Icd10;
+        cfg.specialty = Some("cardiology".into());
+        cfg.custom_letter_prompt = Some("Different custom prompt".into());
+        assert_eq!(
+            compute_report(&conn, &rec, &cfg, &inputs).letter.status,
+            FreshnessStatus::Fresh,
+            "icd_version, specialty, and custom_letter_prompt must not stale an audience letter"
+        );
+
+        // Editing the audience's system_prompt must mark the letter Stale!
+        audience.system_prompt = "Updated return-to-work guidance.".into();
+        medical_db::LetterAudiencesRepo::upsert(&conn, &audience).expect("update audience");
+        let after_edit = compute_report(&conn, &rec, &cfg, &inputs);
+        assert_eq!(after_edit.letter.status, FreshnessStatus::Stale);
+        assert!(after_edit.letter.reasons.contains(&"inputs_changed"));
+
+        // Reverting the audience's system_prompt restores Fresh.
+        audience.system_prompt = "Write a brief return-to-work letter.".into();
+        medical_db::LetterAudiencesRepo::upsert(&conn, &audience).expect("revert audience");
+        assert_eq!(
+            compute_report(&conn, &rec, &cfg, &inputs).letter.status,
+            FreshnessStatus::Fresh
+        );
+
+        // Deleting the selected audience must hash the missing sentinel -> Stale!
+        medical_db::LetterAudiencesRepo::delete(&conn, &audience.id).expect("delete audience");
+        let after_delete = compute_report(&conn, &rec, &cfg, &inputs);
+        assert_eq!(
+            after_delete.letter.status,
+            FreshnessStatus::Stale,
+            "deleted audience must never falsely match Fresh"
+        );
+        assert!(after_delete.letter.reasons.contains(&"inputs_changed"));
+    }
+
+    #[test]
+    fn letter_without_audience_tracks_specialty_and_custom_prompt_but_not_icd_version() {
+        let mut cfg = AppConfig::default();
+        cfg.icd_version = IcdVersion::Icd9;
+        cfg.specialty = Some("family-medicine".into());
+        cfg.custom_letter_prompt = Some("Prompt A".into());
+
+        let base = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg);
+
+        // Changing ICD version does not change letter digest
+        cfg.icd_version = IcdVersion::Icd11;
+        let after_icd = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg);
+        assert_eq!(base, after_icd, "icd_version must not affect letter digest");
+
+        // Changing specialty DOES change letter digest when no audience is selected
+        cfg.specialty = Some("pediatrics".into());
+        let after_spec = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg);
+        assert_ne!(
+            base, after_spec,
+            "specialty must invalidate default (no-audience) letter"
+        );
+
+        // Changing custom_letter_prompt DOES change letter digest when no audience is selected
+        cfg.specialty = Some("family-medicine".into());
+        cfg.custom_letter_prompt = Some("Prompt B".into());
+        let after_custom = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg);
+        assert_ne!(
+            base, after_custom,
+            "custom_letter_prompt must invalidate default (no-audience) letter"
+        );
     }
 }

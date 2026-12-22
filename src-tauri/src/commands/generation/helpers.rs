@@ -18,8 +18,9 @@ use crate::state::AppState;
 
 use super::e2_publish::{ProducerPublishOutcome, ProducerStartSnapshot, publish_or_create_draft};
 use super::{
-    GenerationProgress, MAX_CONTEXT_CHARS, MAX_SOAP_NOTE_CHARS, MAX_TRANSCRIPT_CHARS,
-    PATIENT_CTX_MAX_ITEM_CHARS, PATIENT_CTX_MAX_ITEMS_PER_LIST, format_progress_error,
+    GenerationProgress, MAX_CONTEXT_CHARS, MAX_LETTER_TYPE_CHARS, MAX_SOAP_NOTE_CHARS,
+    MAX_TRANSCRIPT_CHARS, PATIENT_CTX_MAX_ITEM_CHARS, PATIENT_CTX_MAX_ITEMS_PER_LIST,
+    format_progress_error,
 };
 
 /// Loaded settings needed for generation.
@@ -130,8 +131,15 @@ pub(super) async fn run_producer_publish(
     bound_metadata_json: String,
     metadata_patch: Vec<(String, serde_json::Value)>,
     metadata_remove: Vec<String>,
-    reservation: RetryReservation,
+    mut reservation: RetryReservation,
 ) -> ProducerPublishOutcome {
+    // Defense in depth: ensure the reservation is promoted to active
+    // publication BEFORE spawning the detached publish task so coordinated
+    // Quit/Restart holds the exit barrier until this output is durably
+    // settled, even if a caller forgot to call `enter_publication()`.
+    // (`enter_publication` is idempotent if already promoted.)
+    reservation.enter_publication();
+
     let coordinator = state.edit_coordinator.clone();
     let db = Arc::clone(&state.db);
     let app_handle = app.cloned();
@@ -616,16 +624,53 @@ pub(super) fn ensure_nonempty_output(text: &str, doc_type_label: &str) -> AppRes
 /// caught before any provider call. `label` names the doc type in the error
 /// ("SOAP", "referral", …).
 pub(super) fn ensure_prompt_within_cap(custom: Option<&str>, label: &str) -> AppResult<()> {
-    if let Some(custom) = custom
-        && custom.len() > MAX_CONTEXT_CHARS
-    {
-        return Err(AppError::InvalidInput(format!(
-            "Custom {label} prompt too large: {} chars, limit is {MAX_CONTEXT_CHARS}. \
-             Shorten it in Settings → AI.",
-            custom.len(),
-        )));
+    if let Some(custom) = custom {
+        let len = custom.chars().count();
+        if len > MAX_CONTEXT_CHARS {
+            return Err(AppError::InvalidInput(format!(
+                "Custom {label} prompt too large: {len} chars, limit is {MAX_CONTEXT_CHARS}. \
+                 Shorten it in Settings → AI.",
+            )));
+        }
     }
     Ok(())
+}
+
+/// Reject an oversized letter audience prompt/template (character count cap,
+/// matching [`MAX_CONTEXT_CHARS`]). Shared between `upsert_letter_audience`
+/// (write time) and `generate_letter` (generation time, covering rows that
+/// arrived via sync or direct DB writes).
+pub(crate) fn ensure_audience_prompt_within_cap(
+    text: Option<&str>,
+    field_label: &str,
+) -> AppResult<()> {
+    if let Some(text) = text {
+        let len = text.chars().count();
+        if len > MAX_CONTEXT_CHARS {
+            return Err(AppError::InvalidInput(format!(
+                "Letter audience {field_label} too large: {len} chars, limit is {MAX_CONTEXT_CHARS}."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Trim and validate an optional `letter_type` string.
+///
+/// Whitespace-only values normalize to `None` (so callers fall back to their
+/// default such as `"follow-up"`). Values exceeding [`MAX_LETTER_TYPE_CHARS`]
+/// Unicode scalar values are rejected with [`AppError::InvalidInput`].
+pub(super) fn normalize_letter_type(raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let len = trimmed.chars().count();
+    if len > MAX_LETTER_TYPE_CHARS {
+        return Err(AppError::InvalidInput(format!(
+            "Letter type too long: {len} chars, limit is {MAX_LETTER_TYPE_CHARS}"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// Parse a template string into the `SoapTemplate` enum.

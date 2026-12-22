@@ -39,6 +39,10 @@ pub(crate) mod test_helpers;
 // kicking off its own generation flow.
 pub(super) use helpers::validate_patient_context;
 
+// Re-exposed for `commands::letter_audiences`, which shares the exact same
+// character-count cap on audience prompts as generation time.
+pub(crate) use helpers::ensure_audience_prompt_within_cap;
+
 // Re-exposed for `commands::ocr`, which needs to resolve the configured AI
 // provider before calling the OCR pipeline.
 
@@ -49,7 +53,10 @@ pub(super) use helpers::validate_patient_context;
 /// Maximum size of a user-supplied `context` string (roughly ~12k tokens).
 /// Prevents pasting multi-megabyte documents that would blow past provider
 /// token limits or cause excessive memory usage.
-pub(super) const MAX_CONTEXT_CHARS: usize = 50_000;
+pub(crate) const MAX_CONTEXT_CHARS: usize = 50_000;
+
+/// Maximum length of a `letter_type` field (e.g. "Follow-up & Return-to-Work").
+pub(super) const MAX_LETTER_TYPE_CHARS: usize = 120;
 
 /// Per-list item count cap on `PatientContext`. Generous against realistic
 /// clinical input; exists to reject pathological payloads.

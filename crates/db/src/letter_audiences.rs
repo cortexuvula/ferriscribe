@@ -54,29 +54,47 @@ impl LetterAudiencesRepo {
         })
     }
 
-    /// Insert or update an audience. Keyed on `id`.
+    /// Insert or update a custom audience. Keyed on `id`.
     ///
-    /// On conflict, updates name, system prompt, user template, and
-    /// `updated_at`. The `is_builtin` and `created_at` fields are preserved.
+    /// Built-in audiences (`is_builtin = 1`) cannot be created or overwritten
+    /// through this method: attempting to upsert with `audience.is_builtin == true`
+    /// or targeting an existing built-in row's ID returns [`DbError::Constraint`].
+    ///
+    /// On conflict with an existing custom audience, updates name, system prompt,
+    /// user template, and `updated_at`. The `is_builtin` (always `0`) and
+    /// `created_at` fields are preserved.
     pub fn upsert(conn: &Connection, audience: &LetterAudience) -> DbResult<()> {
-        conn.execute(
+        if audience.is_builtin {
+            return Err(DbError::Constraint(format!(
+                "cannot create or modify built-in letter audience {}",
+                audience.id
+            )));
+        }
+
+        let rows = conn.execute(
             "INSERT INTO letter_audiences (id, name, system_prompt, user_template, is_builtin, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET
                  name = excluded.name,
                  system_prompt = excluded.system_prompt,
                  user_template = excluded.user_template,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at
+             WHERE letter_audiences.is_builtin = 0",
             rusqlite::params![
                 audience.id.to_string(),
                 audience.name,
                 audience.system_prompt,
                 audience.user_template,
-                audience.is_builtin as i32,
                 audience.created_at.to_rfc3339(),
                 audience.updated_at.to_rfc3339(),
             ],
         )?;
+        if rows == 0 {
+            return Err(DbError::Constraint(format!(
+                "cannot modify built-in letter audience {}",
+                audience.id
+            )));
+        }
         Ok(())
     }
 
@@ -251,5 +269,68 @@ mod tests {
         assert_eq!(fetched.name, "Updated");
         assert_eq!(fetched.system_prompt, "Updated prompt");
         assert_eq!(fetched.user_template, Some("Template".to_string()));
+    }
+
+    #[test]
+    fn upsert_rejects_inserting_new_builtin_row() {
+        let conn = fresh_conn();
+        let fake_builtin =
+            LetterAudience::builtin(Uuid::new_v4(), "Fake Builtin", "Should never persist", None);
+
+        let err = LetterAudiencesRepo::upsert(&conn, &fake_builtin)
+            .expect_err("must reject inserting is_builtin=true row");
+        assert!(
+            matches!(err, DbError::Constraint(_)),
+            "expected Constraint error, got: {err:?}"
+        );
+        assert!(
+            matches!(
+                LetterAudiencesRepo::get_by_id(&conn, &fake_builtin.id),
+                Err(DbError::NotFound(_))
+            ),
+            "rejected row must not be inserted"
+        );
+    }
+
+    #[test]
+    fn upsert_rejects_overwriting_existing_builtin_row() {
+        let conn = fresh_conn();
+        let builtin_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let before = LetterAudiencesRepo::get_by_id(&conn, &builtin_id).expect("builtin exists");
+
+        // Attempt overwrite with is_builtin = false (bypassing flag check)
+        let mut spoofed = LetterAudience::new("Hijacked", "Malicious prompt", None);
+        spoofed.id = builtin_id;
+
+        let err = LetterAudiencesRepo::upsert(&conn, &spoofed)
+            .expect_err("must reject overwriting existing built-in row");
+        assert!(
+            matches!(err, DbError::Constraint(_)),
+            "expected Constraint error, got: {err:?}"
+        );
+
+        // Built-in row must remain completely unchanged
+        let after = LetterAudiencesRepo::get_by_id(&conn, &builtin_id).expect("builtin intact");
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.system_prompt, before.system_prompt);
+        assert!(after.is_builtin);
+    }
+
+    #[test]
+    fn upsert_preserves_created_at_on_update() {
+        let conn = fresh_conn();
+        let mut audience = LetterAudience::new("Initial", "Initial prompt", None);
+        let original_created_at = audience.created_at;
+        LetterAudiencesRepo::upsert(&conn, &audience).unwrap();
+
+        audience.name = "Renamed".to_string();
+        audience.created_at = original_created_at + chrono::Duration::hours(2);
+        audience.updated_at = original_created_at + chrono::Duration::hours(2);
+        LetterAudiencesRepo::upsert(&conn, &audience).unwrap();
+
+        let fetched = LetterAudiencesRepo::get_by_id(&conn, &audience.id).unwrap();
+        assert_eq!(fetched.name, "Renamed");
+        assert_eq!(fetched.created_at, original_created_at);
+        assert!(!fetched.is_builtin);
     }
 }
