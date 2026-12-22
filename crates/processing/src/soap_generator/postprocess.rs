@@ -3,7 +3,8 @@
 //!
 //! Two-stage cleanup:
 //!
-//! 1. **`clean_text`** — strips code blocks, inline code, markdown headings
+//! 1. **`clean_text`** — unwraps fenced code blocks (dropping fence delimiter
+//!    lines while keeping inner text), strips inline code, markdown headings
 //!    (`##`), bold/italic markers (`**`, `*`, `__`, `_`), and citation markers
 //!    (`[1]`, `[2]`).
 //! 2. **`format_soap_paragraphs`** — ensures each SOAP section header
@@ -17,13 +18,16 @@ use regex::Regex;
 use serde::Serialize;
 use std::sync::LazyLock;
 
-static CODE_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)```.+?```").unwrap());
+static CODE_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ms)^[ \t]*```[^\n]*\r?\n(.*?)\r?\n?[ \t]*```[ \t\r]*$").unwrap()
+});
 static INLINE_CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`(.+?)`").unwrap());
 static MARKDOWN_HEADING_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*#+\s*").unwrap());
 static BOLD_STAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*\*(.*?)\*\*").unwrap());
 static BOLD_UNDER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"__(.*?)__").unwrap());
-static ITALIC_STAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*([^*]+?)\*").unwrap());
+static ITALIC_STAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*").unwrap());
 static ITALIC_UNDER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b_([^_]+?)_\b").unwrap());
 static CITATION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\[\d+\])+").unwrap());
 
@@ -75,7 +79,7 @@ const SECTION_HEADERS: &[&str] = &[
 /// `pub(crate)` so the anti-drift contract suite in [`crate::markdown`]
 /// can pin its behavior alongside `document_generator::strip_markdown`.
 pub(crate) fn clean_text(text: &str) -> String {
-    let mut result = CODE_BLOCK_RE.replace_all(text, "").into_owned();
+    let mut result = CODE_BLOCK_RE.replace_all(text, "$1").into_owned();
     result = INLINE_CODE_RE.replace_all(&result, "$1").into_owned();
     result = MARKDOWN_HEADING_RE.replace_all(&result, "").into_owned();
     result = BOLD_STAR_RE.replace_all(&result, "$1").into_owned();
@@ -143,7 +147,7 @@ fn format_soap_paragraphs(text: &str) -> String {
 /// Full post-processing pipeline: clean markdown, extract ICD codes, format
 /// paragraphs.
 ///
-/// Applies `clean_text` (strip code blocks, bold/italic markers, citation
+/// Applies `clean_text` (unwrap fenced code blocks, strip bold/italic markers, citation
 /// markers, markdown headings), then [`extract_icd_codes`], then
 /// `format_soap_paragraphs` (ensure blank lines before section headers,
 /// split mid-line headers, split concatenated bullets).
@@ -844,5 +848,116 @@ Assessment:
             "malformed ICD-10/11 tokens must not be extracted: {codes:?}"
         );
         assert_eq!(clean, note);
+    }
+
+    #[test]
+    fn postprocess_unwraps_whole_soap_note_in_fenced_text_block() {
+        let raw = "\
+```text
+ICD-9 Code: 847.2 — Sprain of lumbar
+
+Subjective:
+- Lower back pain for 3 days after lifting.
+
+Objective:
+- Paraspinal tenderness, no neurological deficits.
+
+Assessment:
+- Acute lumbar strain.
+
+Plan:
+- Rest, ice, and ibuprofen 400 mg PRN.
+```";
+        let (note, codes) = postprocess_soap(raw);
+        assert!(
+            !note.contains("```"),
+            "fence lines must be stripped: {note}"
+        );
+        assert!(
+            !note.contains("``"),
+            "no stray backticks may remain: {note}"
+        );
+        assert!(
+            note.starts_with("Subjective:"),
+            "note body preserved: {note}"
+        );
+        assert!(note.contains("Lower back pain for 3 days after lifting."));
+        assert!(note.contains("\n\nObjective:"));
+        assert!(note.contains("\n\nAssessment:"));
+        assert!(note.contains("\n\nPlan:"));
+        assert!(note.contains("Rest, ice, and ibuprofen 400 mg PRN."));
+        assert_eq!(codes.len(), 1);
+        assert_eq!(codes[0].code, "847.2");
+        assert_eq!(codes[0].description.as_deref(), Some("Sprain of lumbar"));
+    }
+
+    #[test]
+    fn postprocess_unwraps_fenced_clinical_section_preserving_content() {
+        let raw = "\
+Subjective:
+- Persistent dry cough for 1 week.
+
+Objective:
+- Lungs clear bilaterally.
+
+```
+Plan:
+- Honey and warm fluids for cough relief.
+- Return if fever or dyspnea develops.
+```";
+        let (note, codes) = postprocess_soap(raw);
+        assert!(
+            !note.contains("```"),
+            "fence lines must be stripped: {note}"
+        );
+        assert!(
+            !note.contains("``"),
+            "no stray backticks may remain: {note}"
+        );
+        assert!(note.contains("Subjective:\n- Persistent dry cough for 1 week."));
+        assert!(note.contains("\n\nPlan:\n- Honey and warm fluids for cough relief."));
+        assert!(note.contains("- Return if fever or dyspnea develops."));
+        assert!(codes.is_empty());
+    }
+
+    #[test]
+    fn postprocess_preserves_consecutive_star_bullets_in_assessment_and_plan() {
+        let raw = "\
+Assessment:
+* Essential hypertension, well controlled
+* Type 2 diabetes mellitus, stable
+
+Plan:
+* Continue **Lisinopril** 10 mg daily
+* Continue *Metformin* 500 mg *with meals*
+* Repeat HbA1c in 3 months";
+        let (note, codes) = postprocess_soap(raw);
+        let expected = "\
+Assessment:
+* Essential hypertension, well controlled
+* Type 2 diabetes mellitus, stable
+
+Plan:
+* Continue Lisinopril 10 mg daily
+* Continue Metformin 500 mg with meals
+* Repeat HbA1c in 3 months";
+        assert_eq!(note, expected);
+        assert!(codes.is_empty());
+    }
+
+    #[test]
+    fn clean_text_strips_inline_star_emphasis_without_mangling_bullets_or_multiline() {
+        assert_eq!(
+            clean_text("Patient reports *mild* to *moderate* pain with *A* grade relief."),
+            "Patient reports mild to moderate pain with A grade relief."
+        );
+        assert_eq!(
+            clean_text("* First item\n* Second item\n* Third *emphasized* item"),
+            "* First item\n* Second item\n* Third emphasized item"
+        );
+        assert_eq!(
+            clean_text("Dose: 2 * 3 = 6 mg\nNext: 4 * 5 = 20 mg"),
+            "Dose: 2 * 3 = 6 mg\nNext: 4 * 5 = 20 mg"
+        );
     }
 }
