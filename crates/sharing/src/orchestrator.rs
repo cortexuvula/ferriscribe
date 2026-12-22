@@ -3629,12 +3629,15 @@ mod lifecycle_tests {
         let busy = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
         let busy_proxy = busy.local_addr().unwrap().port();
 
+        let Some(bin_dir) = verified_fake_whisper_dir() else {
+            return;
+        };
         let dir = tempdir().unwrap();
         let mut ports = TestPorts::default();
         // Free ephemeral loopback port: whisper_supervisor::start() performs a
         // fail-closed bind check on 127.0.0.1:port (which collides with a
-        // non-listening 0.0.0.0 socket on Linux), while the missing model path
-        // keeps whisper-server unready.
+        // non-listening 0.0.0.0 socket on Linux), while the `"never"` model
+        // sentinel keeps the fake whisper-server unready.
         let whisper_internal = {
             let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
@@ -3656,8 +3659,8 @@ mod lifecycle_tests {
             token_store_key: [0u8; 32],
             cohere_server_binary: None,
             cohere_runtime_verifier: None,
-            binary_dir: PathBuf::from("/tmp"),
-            whisper_model_path: dir.path().join("missing-model.bin"),
+            binary_dir: bin_dir.path().to_path_buf(),
+            whisper_model_path: PathBuf::from("never"),
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
             defaults: ServerDefaults::default(),
@@ -3703,33 +3706,19 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn start_gates_unready_upstream_out_of_advertisement() {
         // The assertions below are about the readiness GATE, not the whisper
-        // supervisor. But start_with_gate treats a whisper spawn failure as
-        // fatal (Err before the gate runs), and CI runners have no cached
-        // whisper-server binary in binary_dir (/tmp) — start() then returns
-        // WhisperSupervisor('io: No such file or directory (os error 2)') and
-        // this test panics for a reason unrelated to what it asserts. Skip
-        // gracefully when the binary is absent (name mirrors
-        // WhisperSupervisor::binary_name_for_platform).
-        let binary_name = if cfg!(target_os = "windows") {
-            "whisper-server.exe"
-        } else {
-            "whisper-server"
-        };
-        let binary_path = PathBuf::from("/tmp").join(binary_name);
-        if !binary_path.exists() {
-            eprintln!(
-                "skipping: whisper binary not cached at {} — gate test needs \
-                 a spawnable whisper-server (absent on CI runners)",
-                binary_path.display()
-            );
+        // supervisor. Use a private temp dir with a stamped stand-in binary
+        // (`"never"` model sentinel keeps whisper-server unready without
+        // binding `whisper_internal`).
+        let Some(bin_dir) = verified_fake_whisper_dir() else {
             return;
-        }
+        };
         let mut ports = TestPorts::default();
         let whisper_proxy = ports.listener_port();
         let pairing = ports.listener_port();
         // Free ephemeral loopback port so whisper_supervisor::start()'s
-        // fail-closed bind check passes on Linux while the missing model keeps
-        // whisper unready → proxy must NOT be bound and must be omitted from /info.
+        // fail-closed bind check passes on Linux while the `"never"` model
+        // sentinel keeps whisper unready → proxy must NOT be bound and must be
+        // omitted from /info.
         let whisper_internal = {
             let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
@@ -3753,8 +3742,8 @@ mod lifecycle_tests {
             token_store_key: [0u8; 32],
             cohere_server_binary: None,
             cohere_runtime_verifier: None,
-            binary_dir: PathBuf::from("/tmp"),
-            whisper_model_path: dir.path().join("missing-model.bin"),
+            binary_dir: bin_dir.path().to_path_buf(),
+            whisper_model_path: PathBuf::from("never"),
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
             defaults: ServerDefaults::default(),
@@ -3924,6 +3913,20 @@ mod lifecycle_tests {
         let _ = svc.stop().await;
     }
 
+    /// Cross-platform helper returning a private temp dir containing a
+    /// verified, stamped stand-in `whisper-server` binary (or `None` when no
+    /// C compiler / Unix target is available).
+    fn verified_fake_whisper_dir() -> Option<tempfile::TempDir> {
+        #[cfg(unix)]
+        {
+            fake_engine_binaries().map(|(dir, _)| dir)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     /// Compile `source` into `output` with the system C compiler. `false`
     /// when no compiler is available, so native tests skip instead of failing.
     #[cfg(unix)]
@@ -3974,11 +3977,7 @@ mod lifecycle_tests {
             return None;
         }
         std::fs::copy(&whisper, dir.path().join("transcribe-server")).ok()?;
-        std::fs::write(
-            dir.path().join(".whisper-manifest-version"),
-            manifest["version"].as_str()?,
-        )
-        .ok()?;
+        WhisperSupervisor::stamp_cached_binary_for_test(dir.path()).ok()?;
         Some((dir, whisper))
     }
 
@@ -4399,11 +4398,8 @@ mod lifecycle_tests {
                 &exiting.join("exit.c"),
                 &exiting.join("whisper-server"),
             ));
-            std::fs::copy(
-                dir.path().join(".whisper-manifest-version"),
-                exiting.join(".whisper-manifest-version"),
-            )
-            .expect("manifest lock");
+            WhisperSupervisor::stamp_cached_binary_for_test(&exiting)
+                .expect("stamp exiting binary receipt");
 
             let _serial = serialized().await;
             let reserved = ReservedPort::new();

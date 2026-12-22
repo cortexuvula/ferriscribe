@@ -807,13 +807,8 @@ int main(int argc, char **argv) {
         );
         let cohere = dir.path().join("transcribe-server");
         std::fs::copy(&whisper, &cohere).unwrap();
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../crates/sharing/whisper-manifest.json"
-        ))
-        .unwrap();
-        std::fs::write(
-            dir.path().join(".whisper-manifest-version"),
-            manifest["version"].as_str().unwrap(),
+        medical_sharing::whisper_supervisor::WhisperSupervisor::stamp_cached_binary_for_test(
+            dir.path(),
         )
         .unwrap();
         let bytes = std::fs::read(&cohere).unwrap();
@@ -1195,12 +1190,12 @@ int main(int argc, char **argv) {
             "a binary not recorded against the current manifest would make the \
              lazy start replace or download it — on a client's request"
         );
-        let marker = dir.path().join("bin").join(".whisper-manifest-version");
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../crates/sharing/whisper-manifest.json"
-        ))
+        let bin_dir = dir.path().join("bin");
+        let marker = bin_dir.join(".whisper-manifest-version");
+        medical_sharing::whisper_supervisor::WhisperSupervisor::stamp_cached_binary_for_test(
+            &bin_dir,
+        )
         .unwrap();
-        std::fs::write(&marker, manifest["version"].as_str().unwrap()).unwrap();
         assert_eq!(
             super::detect_secondary_engine(dir.path(), &settings).await,
             Some(SecondaryEngine::Whisper {
@@ -1720,13 +1715,8 @@ int main(int argc, char **argv) {
         );
         let cohere = dir.path().join("transcribe-server");
         std::fs::copy(&whisper, &cohere).unwrap();
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../crates/sharing/whisper-manifest.json"
-        ))
-        .unwrap();
-        std::fs::write(
-            dir.path().join(".whisper-manifest-version"),
-            manifest["version"].as_str().unwrap(),
+        medical_sharing::whisper_supervisor::WhisperSupervisor::stamp_cached_binary_for_test(
+            dir.path(),
         )
         .unwrap();
         let bytes = std::fs::read(&cohere).unwrap();
