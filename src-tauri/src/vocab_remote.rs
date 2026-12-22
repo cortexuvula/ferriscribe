@@ -5,22 +5,30 @@
 //! Tauri commands route through here instead of the local SQLite repo so
 //! the server stays the canonical source of truth.
 
+use std::sync::Arc;
+
 use medical_core::error::{AppError, AppResult};
-use medical_core::types::RemoteEndpoint;
 use medical_core::types::vocabulary::VocabularyEntry;
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::commands::sharing::PairedConnection;
+use crate::office_api_client::{DEFAULT_API_TIMEOUT, OfficeApiClient, ServiceErrorProfile};
+
+const VOCAB_PROFILE: ServiceErrorProfile = ServiceErrorProfile {
+    api_label: "vocab API",
+    not_found_message: "Office server does not support vocabulary sync (update it to v0.10.31 or later).",
+    conflict_message: Some(
+        "A vocabulary entry with that find text already exists on the office server.",
+    ),
+};
 
 /// HTTP client for the office server's `/v1/vocabulary` CRUD API.
 ///
 /// Created via [`VocabRemote::from`] when a paired connection is present.
 /// All methods send bearer-authenticated requests and return `AppResult`.
 pub struct VocabRemote<'a> {
-    pub conn: &'a PairedConnection,
-    pub bearer: String,
-    pub client: std::sync::Arc<reqwest::Client>,
+    api: OfficeApiClient<'a>,
 }
 
 impl<'a> VocabRemote<'a> {
@@ -31,43 +39,10 @@ impl<'a> VocabRemote<'a> {
     pub fn from(
         conn: &'a PairedConnection,
         bearer: Option<String>,
-        client: std::sync::Arc<reqwest::Client>,
+        client: Arc<reqwest::Client>,
     ) -> Option<Self> {
-        let bearer = bearer?;
-        // No vocab_port → office server is older than the vocab-sync feature.
-        conn.ports.vocab?;
-        Some(Self {
-            conn,
-            bearer,
-            client,
-        })
-    }
-
-    fn endpoint(&self) -> AppResult<RemoteEndpoint> {
-        let port = self
-            .conn
-            .ports
-            .vocab
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
-        Ok(RemoteEndpoint {
-            lan: self.conn.lan.clone(),
-            tailscale: self.conn.tailscale.clone(),
-            port,
-            bearer: None,
-        })
-    }
-
-    async fn base_url(&self) -> AppResult<String> {
-        self.endpoint()?
-            .resolve_base_url()
-            .await
-            .map_err(|e| AppError::Other(format!("paired server unreachable: {:?}", e.reason)))
-    }
-
-    fn invalidate_base_url(&self) {
-        if let Ok(ep) = self.endpoint() {
-            ep.invalidate_cached_url();
-        }
+        let api = OfficeApiClient::lan_or_tailscale(conn, bearer, client, VOCAB_PROFILE)?;
+        Some(Self { api })
     }
 
     /// List vocabulary entries from the office server, optionally filtered by
@@ -94,75 +69,36 @@ impl<'a> VocabRemote<'a> {
         category: Option<&str>,
         enabled_only: bool,
     ) -> AppResult<Vec<VocabularyEntry>> {
-        let base = self.base_url().await?;
-        let mut url = format!("{base}/v1/vocabulary");
+        let mut path = String::from("/v1/vocabulary");
         let mut has_query = false;
         if let Some(c) = category {
-            url.push_str(&format!("?category={}", urlencoding::encode(c)));
+            path.push_str(&format!("?category={}", urlencoding::encode(c)));
             has_query = true;
         }
         if enabled_only {
-            url.push(if has_query { '&' } else { '?' });
-            url.push_str("enabled=1");
+            path.push(if has_query { '&' } else { '?' });
+            path.push_str("enabled=1");
         }
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .send()
+        self.api
+            .get_json(&path, DEFAULT_API_TIMEOUT, "vocab list")
             .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("vocab list: {e}"))
-            })?;
-        check_status(&resp).await?;
-        resp.json::<Vec<VocabularyEntry>>()
-            .await
-            .map_err(|e| AppError::Other(format!("vocab list parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Get vocabulary counts as `(total, enabled)`.
     pub async fn count(&self) -> AppResult<(u32, u32)> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/vocabulary/count");
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .send()
+        self.api
+            .get_json("/v1/vocabulary/count", DEFAULT_API_TIMEOUT, "vocab count")
             .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("vocab count: {e}"))
-            })?;
-        check_status(&resp).await?;
-        resp.json::<(u32, u32)>()
-            .await
-            .map_err(|e| AppError::Other(format!("vocab count parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Insert a new vocabulary entry on the office server.
     pub async fn insert(&self, body: &UpsertBody) -> AppResult<VocabularyEntry> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/vocabulary");
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(body)
-            .send()
+        self.api
+            .post_json("/v1/vocabulary", body, DEFAULT_API_TIMEOUT, "vocab insert")
             .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("vocab insert: {e}"))
-            })?;
-        check_status(&resp).await?;
-        resp.json::<VocabularyEntry>()
-            .await
-            .map_err(|e| AppError::Other(format!("vocab insert parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Insert or update a vocabulary entry by `find_text` on the office server.
@@ -173,47 +109,39 @@ impl<'a> VocabRemote<'a> {
     /// existing entry and updates it via `PUT /v1/vocabulary/{id}` so paired
     /// imports never abort mid-batch on duplicates.
     pub async fn upsert(&self, body: &UpsertBody) -> AppResult<VocabularyEntry> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/vocabulary/upsert");
         let resp = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("vocab upsert: {e}"))
-            })?;
+            .api
+            .send_json(
+                reqwest::Method::POST,
+                "/v1/vocabulary/upsert",
+                body,
+                DEFAULT_API_TIMEOUT,
+                "vocab upsert",
+            )
+            .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return self.upsert_fallback_insert_or_update(&base, body).await;
+            return self.upsert_fallback_insert_or_update(body).await;
         }
-        check_status(&resp).await?;
-        resp.json::<VocabularyEntry>()
+        self.api.check_status(resp.status(), None)?;
+        OfficeApiClient::decode_json(resp, "vocab upsert")
             .await
-            .map_err(|e| AppError::Other(format!("vocab upsert parse: {e}")))
+            .map_err(AppError::from)
     }
 
     async fn upsert_fallback_insert_or_update(
         &self,
-        base: &str,
         body: &UpsertBody,
     ) -> AppResult<VocabularyEntry> {
-        let url = format!("{base}/v1/vocabulary");
         let resp = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("vocab insert: {e}"))
-            })?;
+            .api
+            .send_json(
+                reqwest::Method::POST,
+                "/v1/vocabulary",
+                body,
+                DEFAULT_API_TIMEOUT,
+                "vocab insert",
+            )
+            .await?;
         if resp.status() == reqwest::StatusCode::CONFLICT {
             let existing = self
                 .list(None)
@@ -228,72 +156,36 @@ impl<'a> VocabRemote<'a> {
                 })?;
             return self.update(existing.id, body).await;
         }
-        check_status(&resp).await?;
-        resp.json::<VocabularyEntry>()
+        self.api.check_status(resp.status(), None)?;
+        OfficeApiClient::decode_json(resp, "vocab insert")
             .await
-            .map_err(|e| AppError::Other(format!("vocab insert parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Replace an existing vocabulary entry by UUID.
     pub async fn update(&self, id: Uuid, body: &UpsertBody) -> AppResult<VocabularyEntry> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/vocabulary/{id}");
-        let resp = self
-            .client
-            .put(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(body)
-            .send()
+        let path = format!("/v1/vocabulary/{id}");
+        self.api
+            .put_json(&path, body, DEFAULT_API_TIMEOUT, "vocab update")
             .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("vocab update: {e}"))
-            })?;
-        check_status(&resp).await?;
-        resp.json::<VocabularyEntry>()
-            .await
-            .map_err(|e| AppError::Other(format!("vocab update parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Delete a single vocabulary entry by UUID.
     pub async fn delete(&self, id: Uuid) -> AppResult<()> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/vocabulary/{id}");
-        let resp = self
-            .client
-            .delete(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .send()
+        let path = format!("/v1/vocabulary/{id}");
+        self.api
+            .delete_empty(&path, DEFAULT_API_TIMEOUT, "vocab delete")
             .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("vocab delete: {e}"))
-            })?;
-        check_status(&resp).await?;
-        Ok(())
+            .map_err(AppError::from)
     }
 
     /// Delete all vocabulary entries on the office server.
     pub async fn delete_all(&self) -> AppResult<u32> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/vocabulary");
-        let resp = self
-            .client
-            .delete(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .send()
+        self.api
+            .delete_json("/v1/vocabulary", DEFAULT_API_TIMEOUT, "vocab delete_all")
             .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("vocab delete_all: {e}"))
-            })?;
-        check_status(&resp).await?;
-        resp.json::<u32>()
-            .await
-            .map_err(|e| AppError::Other(format!("vocab delete_all parse: {e}")))
+            .map_err(AppError::from)
     }
 }
 
@@ -309,34 +201,6 @@ pub struct UpsertBody {
     pub priority: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-}
-
-async fn check_status(resp: &reqwest::Response) -> AppResult<()> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(AppError::Other(
-            "Office server does not support vocabulary sync (update it to v0.10.31 or later)."
-                .to_string(),
-        ));
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(AppError::Other(
-            "Office server rejected the bearer token. Try unpair → re-pair from this client."
-                .to_string(),
-        ));
-    }
-    if status == reqwest::StatusCode::CONFLICT {
-        // The server maps unique-index violations (duplicate find_text on
-        // insert/update) to 409.
-        return Err(AppError::Other(
-            "A vocabulary entry with that find text already exists on the office server."
-                .to_string(),
-        ));
-    }
-    Err(AppError::Other(format!("vocab API: HTTP {status}")))
 }
 
 #[cfg(test)]
@@ -403,12 +267,8 @@ mod tests {
             },
             label: "office".into(),
         };
-        let remote = VocabRemote::from(
-            &conn,
-            Some("tok".into()),
-            std::sync::Arc::new(reqwest::Client::new()),
-        )
-        .expect("remote");
+        let remote = VocabRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))
+            .expect("remote");
         let body = UpsertBody {
             find_text: "htn".into(),
             replacement: "essential hypertension".into(),
@@ -479,12 +339,8 @@ mod tests {
             },
             label: "office".into(),
         };
-        let remote = VocabRemote::from(
-            &conn,
-            Some("tok".into()),
-            std::sync::Arc::new(reqwest::Client::new()),
-        )
-        .expect("remote");
+        let remote = VocabRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))
+            .expect("remote");
 
         let list = remote.list_enabled().await.expect("list_enabled");
         assert_eq!(list.len(), 1);

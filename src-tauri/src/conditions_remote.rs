@@ -6,38 +6,28 @@
 //! through here instead of the local repo so the server stays the
 //! canonical source of truth.
 
-use std::collections::VecDeque;
-use std::time::Duration;
+use std::sync::Arc;
 
-use futures_util::StreamExt;
 use medical_core::error::{AppError, AppResult};
-use medical_core::types::RemoteEndpoint;
 use medical_core::types::condition_chip::ConditionChip;
 
 use crate::commands::sharing::PairedConnection;
+use crate::office_api_client::{
+    DEFAULT_API_TIMEOUT, OfficeApiClient, ServiceErrorProfile, SseEventStream,
+};
 
-/// Build a dedicated `reqwest::Client` for a long-lived SSE stream (no total
-/// timeout; liveness via server keep-alive + caller reconnect loop). Redirects
-/// are disabled (`Policy::none()`) so a spoofed endpoint cannot redirect the
-/// bearer-authenticated SSE request off-network. See
-/// [`ConditionsRemote::subscribe_events`] for the rationale.
-fn sse_client() -> AppResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_keepalive(Duration::from_secs(30))
-        .build()
-        .map_err(|e| AppError::Other(format!("SSE client build: {e}")))
-}
+const CONDITIONS_PROFILE: ServiceErrorProfile = ServiceErrorProfile {
+    api_label: "conditions API",
+    not_found_message: "Office server does not support condition-chip sync (update it to a later release).",
+    conflict_message: Some("A condition chip conflict occurred on the office server."),
+};
 
 /// HTTP client for the office server's `/v1/condition-chips` API.
 ///
 /// Created via [`ConditionsRemote::from`] when a paired connection is present.
 /// All methods send bearer-authenticated requests and return `AppResult`.
 pub struct ConditionsRemote<'a> {
-    pub conn: &'a PairedConnection,
-    pub bearer: String,
-    pub client: std::sync::Arc<reqwest::Client>,
+    api: OfficeApiClient<'a>,
 }
 
 impl<'a> ConditionsRemote<'a> {
@@ -48,53 +38,22 @@ impl<'a> ConditionsRemote<'a> {
     pub fn from(
         conn: &'a PairedConnection,
         bearer: Option<String>,
-        client: std::sync::Arc<reqwest::Client>,
+        client: Arc<reqwest::Client>,
     ) -> Option<Self> {
-        let bearer = bearer?;
-        // Condition chips ride on the same port as the vocab API. Absence
-        // means the office server predates the chip-sync release; treat
-        // that as "chip sync unavailable" and fall back to local.
-        conn.ports.vocab?;
-        Some(Self {
-            conn,
-            bearer,
-            client,
-        })
-    }
-
-    async fn base_url(&self) -> AppResult<String> {
-        let port = self
-            .conn
-            .ports
-            .vocab
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
-        let ep = RemoteEndpoint {
-            lan: self.conn.lan.clone(),
-            tailscale: self.conn.tailscale.clone(),
-            port,
-            bearer: None,
-        };
-        ep.resolve_base_url()
-            .await
-            .map_err(|e| AppError::Other(format!("paired server unreachable: {:?}", e.reason)))
+        let api = OfficeApiClient::lan_or_tailscale(conn, bearer, client, CONDITIONS_PROFILE)?;
+        Some(Self { api })
     }
 
     /// List all active condition chips from the office server.
     pub async fn list(&self) -> AppResult<Vec<ConditionChip>> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/condition-chips");
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .send()
+        self.api
+            .get_json(
+                "/v1/condition-chips",
+                DEFAULT_API_TIMEOUT,
+                "conditions list",
+            )
             .await
-            .map_err(|e| AppError::Other(format!("conditions list: {e}")))?;
-        check_status(&resp).await?;
-        resp.json::<Vec<ConditionChip>>()
-            .await
-            .map_err(|e| AppError::Other(format!("conditions list parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Push local chips and receive the server-merged list back.
@@ -102,127 +61,34 @@ impl<'a> ConditionsRemote<'a> {
     /// The server applies per-item last-write-wins merge against its own
     /// rows and returns the full resulting list.
     pub async fn sync(&self, local_chips: Vec<ConditionChip>) -> AppResult<Vec<ConditionChip>> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/condition-chips/sync");
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(&local_chips)
-            .send()
+        self.api
+            .post_json(
+                "/v1/condition-chips/sync",
+                &local_chips,
+                DEFAULT_API_TIMEOUT,
+                "conditions sync",
+            )
             .await
-            .map_err(|e| AppError::Other(format!("conditions sync: {e}")))?;
-        check_status(&resp).await?;
-        resp.json::<Vec<ConditionChip>>()
-            .await
-            .map_err(|e| AppError::Other(format!("conditions sync parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Subscribe to SSE change notifications from the office server.
     ///
     /// Returns a stream that yields `()` for each `data: changed` event pushed
-    /// by the server's `/v1/condition-chips/events` endpoint. The stream stays
-    /// open until the connection drops or the server closes it; callers should
-    /// wrap it in a reconnect loop with backoff.
-    ///
-    /// **No total timeout is set on the SSE request.** reqwest's `.timeout()`
-    /// is a hard total deadline from request start (it does NOT reset on
-    /// stream chunks). Capping at 300s — as before — forced a reconnect every
-    /// 5 min. Liveness is maintained by the server's keep-alive comments +
-    /// the caller's reconnect loop. A dedicated client is built here because
-    /// the shared client carries a 30s total timeout that would cap the
-    /// stream.
-    ///
-    /// The `data: connected` initial event is filtered out (only `changed`
-    /// events surface to the caller).
-    pub async fn subscribe_events(&self) -> AppResult<impl futures_util::Stream<Item = ()>> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/condition-chips/events");
-        let resp = sse_client()?
-            .get(&url)
-            .bearer_auth(&self.bearer)
-            .send()
+    /// by the server's `/v1/condition-chips/events` endpoint. Uses the shared
+    /// redirect-hardened SSE client (`Policy::none()`, no total timeout).
+    pub async fn subscribe_events(&self) -> AppResult<SseEventStream> {
+        self.api
+            .subscribe_changed_events("/v1/condition-chips/events", "SSE connect")
             .await
-            .map_err(|e| AppError::Other(format!("SSE connect: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(AppError::Other(format!(
-                "SSE connect failed: {}",
-                resp.status()
-            )));
-        }
-        Ok(sse_changed_stream(Box::pin(resp.bytes_stream())))
+            .map_err(AppError::from)
     }
-}
-
-/// Buffer raw SSE byte chunks, normalize `\r\n` to `\n`, and split on `\n\n`
-/// so TCP reads that bisect `data: changed` never drop notifications.
-fn sse_changed_stream<S, B, E>(bytes_stream: S) -> impl futures_util::Stream<Item = ()>
-where
-    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
-    B: AsRef<[u8]>,
-{
-    futures_util::stream::unfold(
-        (bytes_stream, String::new(), VecDeque::<()>::new()),
-        |(mut stream, mut buf, mut pending)| async move {
-            loop {
-                if let Some(()) = pending.pop_front() {
-                    return Some(((), (stream, buf, pending)));
-                }
-                match stream.next().await {
-                    Some(Ok(bytes)) => {
-                        buf.push_str(&String::from_utf8_lossy(bytes.as_ref()));
-                        if buf.contains("\r\n") {
-                            buf = buf.replace("\r\n", "\n");
-                        }
-                        while let Some(pos) = buf.find("\n\n") {
-                            let event: String = buf.drain(..pos + 2).collect();
-                            for line in event.lines() {
-                                if line.starts_with("data: changed") {
-                                    pending.push_back(());
-                                    break;
-                                }
-                            }
-                        }
-                        if buf.len() > 64 * 1024 {
-                            buf.clear();
-                        }
-                    }
-                    Some(Err(_)) | None => return None,
-                }
-            }
-        },
-    )
-}
-
-async fn check_status(resp: &reqwest::Response) -> AppResult<()> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(AppError::Other(
-            "Office server does not support condition-chip sync (update it to a later release)."
-                .to_string(),
-        ));
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(AppError::Other(
-            "Office server rejected the bearer token. Try unpair → re-pair from this client."
-                .to_string(),
-        ));
-    }
-    if status == reqwest::StatusCode::CONFLICT {
-        return Err(AppError::Other(
-            "A condition chip conflict occurred on the office server.".to_string(),
-        ));
-    }
-    Err(AppError::Other(format!("conditions API: HTTP {status}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -235,9 +101,10 @@ mod tests {
             Ok(b"ged\r\n\r\n"),
             Ok(b": keep-alive\n\ndata: changed\n\ndata: changed\n\n"),
         ];
-        let events: Vec<()> = sse_changed_stream(futures_util::stream::iter(chunks))
-            .collect()
-            .await;
+        let events: Vec<()> =
+            crate::office_api_client::sse_changed_stream(futures_util::stream::iter(chunks))
+                .collect()
+                .await;
         assert_eq!(
             events.len(),
             3,
@@ -268,12 +135,9 @@ mod tests {
             },
             label: "office".into(),
         };
-        let remote = ConditionsRemote::from(
-            &conn,
-            Some("tok".into()),
-            std::sync::Arc::new(reqwest::Client::new()),
-        )
-        .expect("remote");
+        let remote =
+            ConditionsRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))
+                .expect("remote");
         let list = remote
             .list()
             .await
@@ -358,5 +222,88 @@ mod tests {
             origin.verify().await;
             redirect_target.verify().await;
         }
+    }
+
+    /// Regression test: after caching a LAN base URL, a transport error (LAN
+    /// disappears) must invalidate the cached URL so the next call fails over
+    /// to Tailscale immediately instead of pinning the dead LAN address for
+    /// the 45s cache TTL.
+    #[tokio::test]
+    async fn conditions_remote_invalidates_cached_lan_url_on_transport_error_and_fails_over() {
+        let (port, lan_listener, ts_listener) =
+            crate::office_api_client::tests::bind_dual_loopback_listeners();
+
+        let lan_chip = ConditionChip {
+            id: "11111111-1111-1111-1111-111111111111".into(),
+            text: "from-lan".into(),
+            sort_order: 0,
+            updated_at: "2026-08-17T00:00:00.000Z".into(),
+            deleted_at: None,
+            use_count: 1,
+        };
+        let ts_chip = ConditionChip {
+            id: "22222222-2222-2222-2222-222222222222".into(),
+            text: "from-tailscale".into(),
+            sort_order: 0,
+            updated_at: "2026-08-17T00:00:00.000Z".into(),
+            deleted_at: None,
+            use_count: 1,
+        };
+
+        let lan_server = MockServer::builder().listener(lan_listener).start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/condition-chips"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![&lan_chip]))
+            .mount(&lan_server)
+            .await;
+
+        let ts_server = MockServer::builder().listener(ts_listener).start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/condition-chips"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![&ts_chip]))
+            .mount(&ts_server)
+            .await;
+
+        let conn = PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: Some("::1".into()),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 11435,
+                whisper: 8081,
+                pairing: 11436,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port),
+            },
+            label: "office".into(),
+        };
+        let remote =
+            ConditionsRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))
+                .expect("remote");
+
+        // 1. Initial call hits LAN and caches http://127.0.0.1:{port} for 45s.
+        let initial = remote.list().await.expect("initial LAN list");
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].text, "from-lan");
+
+        // 2. Drop the LAN server so the cached LAN URL becomes unreachable.
+        drop(lan_server);
+        crate::office_api_client::tests::wait_until_v4_closed(port).await;
+
+        // 3. First call after drop hits the cached dead LAN URL, fails with a
+        //    transport error, and MUST invalidate the cached base URL.
+        assert!(
+            remote.list().await.is_err(),
+            "call against dropped cached LAN URL must fail"
+        );
+
+        // 4. Next call re-probes (LAN dead -> Tailscale ::1 alive) and succeeds
+        //    immediately without waiting for the 45s cache TTL.
+        let failover = remote
+            .list()
+            .await
+            .expect("must fail over to Tailscale after cache invalidation");
+        assert_eq!(failover.len(), 1);
+        assert_eq!(failover[0].text, "from-tailscale");
     }
 }

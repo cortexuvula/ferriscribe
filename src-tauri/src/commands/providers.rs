@@ -153,21 +153,28 @@ async fn capture_provider_snapshot_locked(
     _mutation: &tokio::sync::MutexGuard<'static, ()>,
 ) -> AppResult<ProviderSnapshot> {
     let config = crate::commands::load_app_config(&state.db, "provider").await?;
-    let paired = state::load_paired_connection_offload().await;
+    let paired = state.pairing_cache.load_paired_connection().await;
     let bearer = if paired.is_some() {
-        state::load_sharing_bearer_offload().await
+        state.pairing_cache.load_sharing_bearer().await
     } else {
         None
     };
-    let endpoints = paired
-        .as_ref()
-        .map(|p| crate::commands::sharing::owned_paired_endpoints(p, bearer, &config, &state.keys))
-        .unwrap_or(crate::commands::sharing::PairedEndpoints {
+    let endpoints = if let Some(p) = paired {
+        crate::commands::sharing::owned_paired_endpoints_offload(
+            p,
+            bearer,
+            config.clone(),
+            Arc::clone(&state.keys),
+        )
+        .await?
+    } else {
+        crate::commands::sharing::PairedEndpoints {
             ollama: None,
             lmstudio: None,
             omlx: None,
             whisper: None,
-        });
+        }
+    };
     let generation = state
         .stt_generation
         .load(std::sync::atomic::Ordering::SeqCst);
@@ -223,6 +230,27 @@ pub(crate) async fn publish_ai_locked(
 }
 
 pub(crate) async fn publish_stt_snapshot(state: &AppState, snapshot: ProviderSnapshot) -> bool {
+    if snapshot.generation
+        != state
+            .stt_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return false;
+    }
+    // Build STT handles on the blocking pool WITHOUT holding
+    // `cohere_settings_lock`, then re-check the generation under the lock
+    // before publishing so concurrent saves/unpairs still win atomically.
+    let data_dir = state.data_dir.clone();
+    let config = snapshot.config;
+    let keys = Arc::clone(&state.keys);
+    let whisper_ep = snapshot.endpoints.whisper;
+    let Ok(handles) = tokio::task::spawn_blocking(move || {
+        state::init_stt_providers_with_keys(&data_dir, &config, Some(keys.as_ref()), whisper_ep)
+    })
+    .await
+    else {
+        return false;
+    };
     let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     if snapshot.generation
         != state
@@ -231,11 +259,6 @@ pub(crate) async fn publish_stt_snapshot(state: &AppState, snapshot: ProviderSna
     {
         return false;
     }
-    let handles = state::init_stt_providers_with_config(
-        &state.data_dir,
-        &snapshot.config,
-        snapshot.endpoints.whisper,
-    );
     publish_stt_locked(state, handles, &mutation).await;
     true
 }
@@ -260,37 +283,89 @@ async fn reinit_from_snapshot(
     state: &AppState,
     snapshot: ProviderSnapshot,
 ) -> AppResult<Vec<String>> {
+    let orig_stt_gen = snapshot.generation;
+    let orig_ai_gen = snapshot.ai_generation;
+
+    let (want_ai, want_stt, fresh_opt) = {
+        let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+        let want_stt = orig_stt_gen
+            == state
+                .stt_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+        let want_ai = orig_ai_gen
+            == state
+                .ai_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+        if !want_ai && !want_stt {
+            (false, false, None)
+        } else {
+            // A full reinit must apply the latest saved AI configuration even
+            // when an STT-only request superseded it. This read does not
+            // supersede STT work.
+            let fresh = capture_provider_snapshot_locked(state, &mutation).await?;
+            (want_ai, want_stt, Some(fresh))
+        }
+    };
+
+    let Some(fresh) = fresh_opt else {
+        let available = state.ai_providers.lock().await.list_available();
+        info!(providers = ?available, "Providers reinitialized");
+        return Ok(available);
+    };
+
+    // Build provider registries on the blocking pool WITHOUT holding
+    // `cohere_settings_lock` so KeyStorage reads never stall Tokio workers or
+    // block concurrent settings/pairing lock acquisitions.
+    let data_dir = state.data_dir.clone();
+    let keys = Arc::clone(&state.keys);
+    let config = fresh.config;
+    let eps = fresh.endpoints;
+    let (ai_handles, stt_handles) = tokio::task::spawn_blocking(move || {
+        let ai_handles = if want_ai {
+            let mut handles = state::init_ai_providers(
+                &config,
+                Some(keys.as_ref()),
+                eps.ollama,
+                eps.lmstudio,
+                eps.omlx,
+            );
+            // Restore the user's active provider preference from saved settings
+            // so reinit doesn't silently switch to a random provider.
+            handles.registry.set_active(&config.ai_provider);
+            Some(handles)
+        } else {
+            None
+        };
+        let stt_handles = if want_stt {
+            Some(state::init_stt_providers_with_keys(
+                &data_dir,
+                &config,
+                Some(keys.as_ref()),
+                eps.whisper,
+            ))
+        } else {
+            None
+        };
+        (ai_handles, stt_handles)
+    })
+    .await
+    .map_err(crate::commands::join_err)?;
+
     let mutation = medical_stt_providers::models::cohere_settings_lock().await;
-    let publish_stt = snapshot.generation
-        == state
-            .stt_generation
-            .load(std::sync::atomic::Ordering::SeqCst);
-    let publish_ai = snapshot.ai_generation
-        == state
-            .ai_generation
-            .load(std::sync::atomic::Ordering::SeqCst);
-    // A full reinit must apply the latest saved AI configuration even when an
-    // STT-only request superseded it. This read does not supersede STT work.
-    let snapshot = capture_provider_snapshot_locked(state, &mutation).await?;
-    let config = snapshot.config;
-    let eps = snapshot.endpoints;
+    let publish_ai = want_ai
+        && orig_ai_gen
+            == state
+                .ai_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+    let publish_stt = want_stt
+        && orig_stt_gen
+            == state
+                .stt_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
 
-    let available = if publish_ai {
-        // Rebuild AI providers with current config (includes host/port/keys).
-        let mut ai_handles = state::init_ai_providers(
-            &config,
-            Some(&state.keys),
-            eps.ollama,
-            eps.lmstudio,
-            eps.omlx,
-        );
-
-        // Restore the user's active provider preference from saved settings
-        // so reinit doesn't silently switch to a random provider.
-        ai_handles.registry.set_active(&config.ai_provider);
-
-        let available = ai_handles.registry.list_available();
-        publish_ai_locked(state, ai_handles, &mutation).await;
+    let available = if publish_ai && let Some(handles) = ai_handles {
+        let available = handles.registry.list_available();
+        publish_ai_locked(state, handles, &mutation).await;
         available
     } else {
         state.ai_providers.lock().await.list_available()
@@ -299,10 +374,8 @@ async fn reinit_from_snapshot(
     // A stale full snapshot must not undo a newer download rebuild, unpair
     // (including fail-closed cleanup), or model switch. Only publish its STT
     // portion when its original revision is still current.
-    if publish_stt {
-        let stt_handles =
-            state::init_stt_providers_with_config(&state.data_dir, &config, eps.whisper);
-        publish_stt_locked(state, stt_handles, &mutation).await;
+    if publish_stt && let Some(handles) = stt_handles {
+        publish_stt_locked(state, handles, &mutation).await;
     }
 
     info!(providers = ?available, "Providers reinitialized");
@@ -690,9 +763,10 @@ pub(crate) async fn preflight_for_command(
         medical_core::preflight::CommandKind::Transcribe => "stt_remote_api_key".to_string(),
         _ => format!("{}_api_key", config.ai_provider),
     };
-    let bearer = state
-        .keys
-        .get_key(&slot)
+    let keys = Arc::clone(&state.keys);
+    let bearer = tokio::task::spawn_blocking(move || keys.get_key(&slot))
+        .await
+        .map_err(crate::commands::join_err)?
         .map_err(|_| AppError::Config("Cannot read preflight credential".into()))?;
     medical_core::preflight::preflight_with_bearer(kind, config, bearer.as_deref()).await
 }
@@ -948,6 +1022,7 @@ pub(crate) mod tests {
     impl Drop for PairedFixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            crate::state::invalidate_pairing_cache();
         }
     }
 
@@ -973,6 +1048,7 @@ pub(crate) mod tests {
             .unwrap()
             .join("sharing-paired.json");
         std::fs::write(&path, serde_json::to_vec(&paired).unwrap()).unwrap();
+        crate::state::invalidate_pairing_cache();
         PairedFixture(path)
     }
 
@@ -1679,6 +1755,68 @@ pub(crate) mod tests {
                 state.ollama_provider.read().await.as_ref().unwrap()
             ),
             "stale reinit snapshot must not publish AI providers after ai_generation advanced"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_provider_snapshot_uses_pairing_cache_and_invalidates_on_unpair() {
+        use crate::commands::{generation::test_helpers::build_test_state_with_recording, sharing};
+        use medical_core::types::settings::{AppConfig, SttMode};
+
+        let _serial = sharing::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.to_string(),
+                "cached-bearer".to_string(),
+            )]),
+        );
+
+        let _paired = pair_whisper_to("127.0.0.1", 18082);
+        let data = tempfile::tempdir().unwrap();
+        let (mut state, _) = build_test_state_with_recording(
+            AppConfig {
+                stt_mode: SttMode::Remote,
+                stt_remote_host: "127.0.0.1".into(),
+                stt_remote_port: 18082,
+                ..Default::default()
+            },
+            "synthetic",
+        )
+        .await;
+        state.data_dir = data.path().to_owned();
+
+        let snap1 = super::capture_provider_snapshot(&state).await.unwrap();
+        let snap2 = super::capture_provider_snapshot(&state).await.unwrap();
+        assert_eq!(
+            snap1.endpoints.whisper.as_ref().unwrap().bearer.as_deref(),
+            Some("cached-bearer")
+        );
+        assert_eq!(
+            snap2.endpoints.whisper.as_ref().unwrap().bearer.as_deref(),
+            Some("cached-bearer")
+        );
+        assert_eq!(
+            state.pairing_cache.paired_miss_count(),
+            1,
+            "second capture_provider_snapshot must hit AppState::pairing_cache for metadata"
+        );
+        assert_eq!(
+            state.pairing_cache.bearer_miss_count(),
+            1,
+            "second capture_provider_snapshot must hit AppState::pairing_cache for bearer"
+        );
+
+        // Unpair must invalidate pairing_cache so subsequent snapshots see unpaired state.
+        sharing::pairing::unpair_inner(&state).await.unwrap();
+        let snap_after = super::capture_provider_snapshot(&state).await.unwrap();
+        assert!(
+            snap_after.endpoints.whisper.is_none(),
+            "post-unpair snapshot must not see stale cached pairing endpoints"
+        );
+        assert_eq!(
+            state.pairing_cache.paired_miss_count(),
+            2,
+            "unpair must invalidate pairing_cache and trigger a fresh metadata read"
         );
     }
 }

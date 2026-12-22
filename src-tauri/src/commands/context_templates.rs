@@ -14,10 +14,14 @@ use crate::templates_remote::TemplatesRemote;
 /// Returns `Some((conn, bearer))` when this client is paired with an office
 /// server that exposes the templates API. Context-templates commands route
 /// through HTTP in that case; otherwise they operate on local SettingsRepo.
-async fn paired_templates_target() -> Option<(crate::commands::sharing::PairedConnection, String)> {
-    let conn = state::load_paired_connection_offload().await?;
+/// Reads pairing metadata and bearer through `pairing_cache` to avoid
+/// redundant disk reads and keychain IPC on repeated calls.
+async fn paired_templates_target(
+    pairing_cache: &Arc<state::PairingCache>,
+) -> Option<(crate::commands::sharing::PairedConnection, String)> {
+    let conn = pairing_cache.load_paired_connection().await?;
     conn.ports.vocab?;
-    let bearer = state::load_sharing_bearer_offload().await?;
+    let bearer = pairing_cache.load_sharing_bearer().await?;
     Some((conn, bearer))
 }
 
@@ -183,7 +187,7 @@ where
 pub async fn list_context_templates(
     state: tauri::State<'_, AppState>,
 ) -> AppResult<Vec<ContextTemplate>> {
-    if let Some((conn, bearer)) = paired_templates_target().await {
+    if let Some((conn, bearer)) = paired_templates_target(&state.pairing_cache).await {
         let remote = TemplatesRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired templates target unavailable".into()))?;
         return remote.list().await;
@@ -212,7 +216,7 @@ pub async fn upsert_context_template(
             "Template body cannot be empty".to_string(),
         ));
     }
-    if let Some((conn, bearer)) = paired_templates_target().await {
+    if let Some((conn, bearer)) = paired_templates_target(&state.pairing_cache).await {
         let remote = TemplatesRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired templates target unavailable".into()))?;
         let entry = remote.upsert(&name, &body).await?;
@@ -249,7 +253,7 @@ pub async fn rename_context_template(
             "Template name cannot be empty".to_string(),
         ));
     }
-    if let Some((conn, bearer)) = paired_templates_target().await {
+    if let Some((conn, bearer)) = paired_templates_target(&state.pairing_cache).await {
         let remote = TemplatesRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired templates target unavailable".into()))?;
         let entry = remote.rename(&old_name, &new_name).await?;
@@ -275,7 +279,7 @@ pub async fn delete_context_template(
     state: tauri::State<'_, AppState>,
     name: String,
 ) -> AppResult<()> {
-    if let Some((conn, bearer)) = paired_templates_target().await {
+    if let Some((conn, bearer)) = paired_templates_target(&state.pairing_cache).await {
         let remote = TemplatesRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired templates target unavailable".into()))?;
         remote.delete(&name).await?;
@@ -299,7 +303,7 @@ pub async fn import_context_templates_json(
     let file_path = crate::commands::validate_user_path(&file_path)?;
     let content = tokio::fs::read_to_string(&file_path).await?;
     let imported = parse_import_json(&content)?;
-    if let Some((conn, bearer)) = paired_templates_target().await {
+    if let Some((conn, bearer)) = paired_templates_target(&state.pairing_cache).await {
         let remote = TemplatesRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired templates target unavailable".into()))?;
         let mut count = 0u32;
@@ -331,7 +335,7 @@ pub async fn export_context_templates_json(
 ) -> AppResult<u32> {
     let file_path = crate::commands::validate_user_path(&file_path)?;
     let templates: Vec<ContextTemplate> =
-        if let Some((conn, bearer)) = paired_templates_target().await {
+        if let Some((conn, bearer)) = paired_templates_target(&state.pairing_cache).await {
             let remote = TemplatesRemote::from(&conn, Some(bearer), state.http_client.clone())
                 .ok_or_else(|| AppError::Other("paired templates target unavailable".into()))?;
             remote.list().await?
@@ -590,5 +594,55 @@ mod tests {
         assert!(json.contains("custom_context_templates"));
         let reparsed = parse_import_json(&json).unwrap();
         assert_eq!(reparsed.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn paired_templates_target_short_circuits_unpaired_without_keychain_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStringProvider {
+            reads: Arc<AtomicUsize>,
+        }
+        impl medical_security::keychain::StringSecretProvider for CountingStringProvider {
+            fn get_string(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<Option<String>> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(Some("tok".into()))
+            }
+            fn set_string(
+                &self,
+                _account: &str,
+                _secret: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+            fn delete_string(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+        }
+
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                medical_security::keychain::clear_test_string_provider();
+            }
+        }
+
+        let _app_data_guard = crate::commands::sharing::test_app_data_guard().await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        medical_security::keychain::set_test_string_provider(CountingStringProvider {
+            reads: Arc::clone(&reads),
+        });
+        let _clear = ClearOnDrop;
+
+        let cache = Arc::new(state::PairingCache::new());
+        // No pairing file in isolated test app-data dir -> returns None without keychain read.
+        assert!(paired_templates_target(&cache).await.is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
 }

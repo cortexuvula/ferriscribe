@@ -490,10 +490,10 @@ fn pdfium_target() -> (&'static str, &'static str, &'static str) {
 }
 
 /// Pinned SHA-256 digests of the `bblanchon/pdfium-binaries` release assets
-/// for [`PDFIUM_BIN_VERSION`]. The pdfium library is dlopen'd — a compromised
-/// mirror or MITM on this download would execute arbitrary code — so the
-/// digest is mandatory, exactly like the whisper-server binary in
-/// `medical-sharing`. Regenerate when bumping `PDFIUM_BIN_VERSION`:
+/// (`.tgz` archives) for [`PDFIUM_BIN_VERSION`]. The pdfium library is dlopen'd
+/// — a compromised mirror or MITM on this download would execute arbitrary code
+/// — so the archive digest is mandatory, exactly like the whisper-server binary
+/// in `medical-sharing`. Regenerate when bumping `PDFIUM_BIN_VERSION`:
 /// `curl -sL <release-url>/<asset>.tgz | shasum -a 256`.
 const PDFIUM_SHA256: &[(&str, &str)] = &[
     (
@@ -514,13 +514,394 @@ const PDFIUM_SHA256: &[(&str, &str)] = &[
     ),
 ];
 
-/// The pinned digest for `asset`, if this build's platform asset has one.
+/// Optional compiled-in SHA-256 digests of the extracted (final on-disk)
+/// pdfium library for [`PDFIUM_BIN_VERSION`].
+///
+/// Compiled-in vs recorded-at-extraction provenance:
+/// - **Compiled-in**: [`PDFIUM_SHA256`] pins the `.tgz` release archive digest
+///   for every supported target and is enforced by `download_bytes` before
+///   extraction. Where a target's extracted binary bytes are deterministic
+///   across hosts, its library SHA-256 may additionally be pinned here.
+/// - **Recorded-at-extraction**: on macOS, `ad_hoc_sign` re-signs
+///   `libpdfium.dylib` in place (`codesign --force --options runtime --sign -`)
+///   so the on-disk Mach-O bytes differ from the raw tarball member. Right
+///   after verified extraction (and optional ad-hoc signing), we compute the
+///   final library's `(size, sha256)` and atomically write a `0600`
+///   `.integrity.json` receipt bound to `PDFIUM_BIN_VERSION` and the
+///   compiled-in archive SHA-256. Every load re-verifies non-symlink status,
+///   exact byte size, and full SHA-256 via `medical_core::net::verified_file`
+///   before `dlopen`. (The strategic fix for same-UID tampering on macOS is
+///   bundling a notarized `libpdfium` and removing `disable-library-validation`.)
+const PDFIUM_LIB_SHA256: &[(&str, &str)] = &[];
+
+const PDFIUM_VERSION_FILE: &str = ".version";
+const PDFIUM_INTEGRITY_FILE: &str = ".integrity.json";
+const MAX_PDFIUM_RECEIPT_BYTES: u64 = 16 * 1024;
+/// Upper bound on an extracted pdfium shared library (guards against gzip/tar bombs).
+const MAX_PDFIUM_LIB_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PdfiumIntegrityReceipt {
+    version: String,
+    asset: String,
+    archive_sha256: String,
+    lib_name: String,
+    size: u64,
+    sha256: String,
+}
+
+/// The pinned archive digest for `asset`, if this build's platform asset has one.
 /// `ensure_pdfium_available` refuses to download without it.
 fn pdfium_sha256(asset: &str) -> Option<&'static str> {
     PDFIUM_SHA256
         .iter()
         .find(|(name, _)| *name == asset)
         .map(|(_, hash)| *hash)
+}
+
+/// Optional compiled-in extracted-library digest for `asset`.
+fn pdfium_lib_sha256(asset: &str) -> Option<&'static str> {
+    PDFIUM_LIB_SHA256
+        .iter()
+        .find(|(name, _)| *name == asset)
+        .map(|(_, hash)| *hash)
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Ensure `dir` exists as a real (non-symlink) directory with `0700`
+/// permissions on Unix. Refuses symlinked or non-directory targets.
+fn ensure_private_pdfium_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlinked pdfium cache directory",
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "expected pdfium cache directory, found non-directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        Err(e) => return Err(e),
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlinked or non-directory pdfium cache",
+            ));
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+
+    Ok(())
+}
+
+/// Read a small regular (non-symlink) file bounded to `max_bytes`.
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink or non-regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "metadata file exceeds size bound",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing non-regular file",
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let mut limited = file.take(max_bytes + 1);
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "metadata file exceeded size bound while reading",
+        ));
+    }
+    Ok(buf)
+}
+
+/// Atomically write a private (`0600` on Unix) file inside `dir`, refusing
+/// symlinks at `dir` or at the destination file.
+fn write_private_file_atomic(dir: &Path, file_name: &str, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir_meta = std::fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlinked or non-directory parent",
+        ));
+    }
+
+    let dest = dir.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to replace symlink or non-regular file",
+        ));
+    }
+
+    let tmp_path = dir.join(format!(".tmp-{}", uuid::Uuid::new_v4().simple()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(content)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination became symlink before rename",
+        ));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, &dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Remove a staging directory on drop unless already cleaned up.
+struct RemoveDirOnDrop(std::path::PathBuf);
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Verify a cached pdfium directory before reuse or `dlopen`:
+/// - `pdfium_dir` must be a real (non-symlink) directory.
+/// - `.version` must be a regular non-symlink file matching [`PDFIUM_BIN_VERSION`].
+/// - `.integrity.json` must be a regular non-symlink file bound to
+///   [`PDFIUM_BIN_VERSION`] and the compiled-in [`PDFIUM_SHA256`] archive digest
+///   (and [`PDFIUM_LIB_SHA256`] when populated).
+/// - The platform library must be a regular non-symlink file passing full
+///   size + SHA-256 verification via [`medical_core::net::verified_file`].
+fn verify_pdfium_dir(pdfium_dir: &Path) -> Result<std::path::PathBuf, String> {
+    let dir_meta = std::fs::symlink_metadata(pdfium_dir)
+        .map_err(|e| format!("pdfium cache dir unavailable: {e}"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("refusing symlinked or non-directory pdfium cache".into());
+    }
+
+    let (asset, _member, lib_name) = pdfium_target();
+    let expected_archive_sha256 = pdfium_sha256(asset).ok_or_else(|| {
+        format!("no pinned archive SHA-256 for pdfium asset {asset} at {PDFIUM_BIN_VERSION}")
+    })?;
+
+    let version_bytes = read_regular_file_bounded(&pdfium_dir.join(PDFIUM_VERSION_FILE), 256)
+        .map_err(|e| format!("pdfium version stamp invalid: {e}"))?;
+    let version = std::str::from_utf8(&version_bytes)
+        .map_err(|_| "pdfium version stamp is not UTF-8".to_string())?;
+    if version.trim() != PDFIUM_BIN_VERSION {
+        return Err("pdfium version stamp mismatch".into());
+    }
+
+    let receipt_bytes = read_regular_file_bounded(
+        &pdfium_dir.join(PDFIUM_INTEGRITY_FILE),
+        MAX_PDFIUM_RECEIPT_BYTES,
+    )
+    .map_err(|e| format!("pdfium integrity receipt missing or invalid: {e}"))?;
+    let receipt: PdfiumIntegrityReceipt = serde_json::from_slice(&receipt_bytes)
+        .map_err(|e| format!("pdfium integrity receipt malformed: {e}"))?;
+
+    if receipt.version != PDFIUM_BIN_VERSION
+        || receipt.asset != asset
+        || receipt.archive_sha256 != expected_archive_sha256
+        || receipt.lib_name != lib_name
+        || receipt.size == 0
+        || !is_valid_sha256_hex(&receipt.sha256)
+    {
+        return Err("pdfium integrity receipt failed metadata validation".into());
+    }
+    if let Some(pinned_lib_sha) = pdfium_lib_sha256(asset)
+        && receipt.sha256 != pinned_lib_sha
+    {
+        return Err("pdfium integrity receipt does not match compiled library SHA-256".into());
+    }
+
+    let lib_path = pdfium_dir.join(lib_name);
+    let lib_meta = std::fs::symlink_metadata(&lib_path)
+        .map_err(|e| format!("pdfium library unavailable: {e}"))?;
+    if lib_meta.file_type().is_symlink() || !lib_meta.file_type().is_file() {
+        return Err("refusing symlinked or non-regular pdfium library".into());
+    }
+    if !medical_core::net::verified_file(&lib_path, receipt.size, &receipt.sha256) {
+        return Err("pdfium library failed SHA-256 integrity verification".into());
+    }
+
+    Ok(lib_path)
+}
+
+/// Extract `member` from verified in-memory `.tgz` bytes into a private
+/// staging subdir, optionally ad-hoc sign on macOS, atomically install into
+/// `pdfium_dir`, and record the verified `.integrity.json` + `.version` stamps.
+fn install_pdfium_from_tgz_bytes(
+    pdfium_dir: &Path,
+    tgz_bytes: &[u8],
+    asset: &str,
+    member: &str,
+    lib_name: &str,
+    archive_sha256: &str,
+    run_codesign: bool,
+) -> Result<std::path::PathBuf, String> {
+    ensure_private_pdfium_dir(pdfium_dir).map_err(|e| format!("create pdfium dir: {e}"))?;
+
+    let staging_dir = pdfium_dir.join(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&staging_dir)
+                .map_err(|e| format!("create pdfium staging dir: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&staging_dir)
+                .map_err(|e| format!("create pdfium staging dir: {e}"))?;
+        }
+    }
+    let _staging_guard = RemoveDirOnDrop(staging_dir.clone());
+
+    let staged_lib = staging_dir.join(lib_name);
+    extract_member_from_bytes(tgz_bytes, member, &staged_lib)
+        .map_err(|e| format!("extract {member}: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged_lib, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod pdfium lib: {e}"))?;
+    }
+
+    // macOS: ad-hoc sign with Hardened Runtime so the dylib loads under the
+    // notarized app's Hardened Runtime. No Developer ID needed — the dylib is
+    // NOT part of the app bundle (it's in the writable data dir), so it is
+    // outside notarization scope; ad-hoc signing suffices for loading. The
+    // app's disable-library-validation entitlement permits loading a dylib
+    // not signed with its Team ID. Note: no `--timestamp` — secure timestamps
+    // contact Apple's server and add nothing to an ad-hoc signature.
+    #[cfg(target_os = "macos")]
+    if run_codesign {
+        ad_hoc_sign(&staged_lib)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged_lib, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("re-chmod signed pdfium lib: {e}"))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = run_codesign;
+
+    let staged_meta = std::fs::symlink_metadata(&staged_lib)
+        .map_err(|e| format!("stat staged pdfium lib: {e}"))?;
+    if !staged_meta.file_type().is_file() || staged_meta.len() == 0 {
+        return Err("extracted pdfium library is empty or non-regular".into());
+    }
+    let size = staged_meta.len();
+    let sha256 = medical_core::net::file_sha256(&staged_lib)
+        .map_err(|e| format!("hash staged pdfium lib: {e}"))?;
+
+    if let Some(pinned_lib_sha) = pdfium_lib_sha256(asset)
+        && sha256 != pinned_lib_sha
+    {
+        return Err("extracted pdfium library SHA-256 does not match compiled pin".into());
+    }
+
+    let lib_path = pdfium_dir.join(lib_name);
+    let version_path = pdfium_dir.join(PDFIUM_VERSION_FILE);
+    let receipt_path = pdfium_dir.join(PDFIUM_INTEGRITY_FILE);
+
+    // Clear any stale, tampered, or symlinked cache files before publishing
+    // (remove_file unlinks symlinks without following them).
+    let _ = std::fs::remove_file(&version_path);
+    let _ = std::fs::remove_file(&receipt_path);
+    let _ = std::fs::remove_file(&lib_path);
+
+    std::fs::rename(&staged_lib, &lib_path).map_err(|e| format!("install pdfium lib: {e}"))?;
+
+    let receipt = PdfiumIntegrityReceipt {
+        version: PDFIUM_BIN_VERSION.to_string(),
+        asset: asset.to_string(),
+        archive_sha256: archive_sha256.to_string(),
+        lib_name: lib_name.to_string(),
+        size,
+        sha256,
+    };
+    let receipt_bytes = serde_json::to_vec(&receipt)
+        .map_err(|e| format!("serialize pdfium integrity receipt: {e}"))?;
+    write_private_file_atomic(pdfium_dir, PDFIUM_INTEGRITY_FILE, &receipt_bytes)
+        .map_err(|e| format!("write pdfium integrity receipt: {e}"))?;
+    write_private_file_atomic(
+        pdfium_dir,
+        PDFIUM_VERSION_FILE,
+        PDFIUM_BIN_VERSION.as_bytes(),
+    )
+    .map_err(|e| format!("stamp version: {e}"))?;
+
+    verify_pdfium_dir(pdfium_dir)?;
+    Ok(pdfium_dir.to_path_buf())
 }
 
 /// Serializes the pdfium download/extract/bind path. Without it, two
@@ -530,28 +911,37 @@ fn pdfium_sha256(asset: &str) -> Option<&'static str> {
 /// producing a torn archive or a library bound mid-rewrite.
 static PDFIUM_ENSURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Ensure the pdfium library is present in `{data_dir}/pdfium/`, downloading +
-/// extracting it (and ad-hoc signing on macOS) if missing or stale. Returns the
-/// directory containing the lib. Idempotent: a no-op if the pinned version is
-/// already on disk. The download is a one-time ~7 MB anonymous GET to GitHub
-/// (consistent with the app's existing model-download traffic); the lib is then
-/// cached and used locally forever.
+/// Ensure the pdfium library is present and integrity-verified in
+/// `{data_dir}/pdfium/` (`0700` on Unix), downloading + extracting it (and
+/// ad-hoc signing on macOS) if missing, stale, or tampered. Returns the
+/// directory containing the verified lib. Fails closed immediately if the
+/// cache directory itself is a symlink.
 pub async fn ensure_pdfium_available(data_dir: &Path) -> Result<std::path::PathBuf, String> {
-    // Fast path before taking the lock ( uncontended once cached ).
+    let pdfium_dir = data_dir.join("pdfium");
+    if let Ok(meta) = std::fs::symlink_metadata(&pdfium_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err("refusing symlinked or non-directory pdfium cache".into());
+    }
+
+    // Fast path before taking the lock (uncontended once cached and verified).
     if let Some(dir) = cached_pdfium_dir(data_dir) {
+        ensure_private_pdfium_dir(&dir).map_err(|e| format!("tighten pdfium dir: {e}"))?;
         return Ok(dir);
     }
     let _guard = PDFIUM_ENSURE_LOCK.lock().await;
     // Re-check after acquiring: another task may have completed the download
     // while we waited.
     if let Some(dir) = cached_pdfium_dir(data_dir) {
+        ensure_private_pdfium_dir(&dir).map_err(|e| format!("tighten pdfium dir: {e}"))?;
         return Ok(dir);
     }
 
-    let pdfium_dir = data_dir.join("pdfium");
+    // Create/verify the private 0700 cache dir before hitting the network so
+    // a symlinked cache dir fails closed without downloading anything.
+    ensure_private_pdfium_dir(&pdfium_dir).map_err(|e| format!("create pdfium dir: {e}"))?;
+
     let (asset, member, lib_name) = pdfium_target();
-    let lib_path = pdfium_dir.join(lib_name);
-    let version_path = pdfium_dir.join(".version");
 
     // The library is dlopen'd, so an unverified download means arbitrary code
     // execution from a compromised mirror — refuse to fetch without the
@@ -567,31 +957,12 @@ pub async fn ensure_pdfium_available(data_dir: &Path) -> Result<std::path::PathB
         .await
         .map_err(|e| format!("download pdfium: {e}"))?;
 
-    // Extract just the library member into place, then (on macOS) ad-hoc
-    // sign. Archive decompression and codesign are synchronous CPU/disk/subprocess
-    // work — keep them off the tokio worker. The `.version` stamp is written
-    // last: a torn state simply looks uncached and re-downloads next call.
+    // Extract just the library member into a private staging subdir, then
+    // (on macOS) ad-hoc sign, hash, and publish atomically. Archive
+    // decompression, codesign, and SHA-256 hashing are synchronous CPU/disk
+    // work — keep them off the tokio worker.
     let bin_path = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
-        std::fs::create_dir_all(&pdfium_dir).map_err(|e| format!("create pdfium dir: {e}"))?;
-        let tgz_path = pdfium_dir.join("pdfium.tgz");
-        std::fs::write(&tgz_path, &bytes).map_err(|e| format!("write archive: {e}"))?;
-        extract_member(&tgz_path, member, &lib_path)
-            .map_err(|e| format!("extract {member}: {e}"))?;
-        let _ = std::fs::remove_file(&tgz_path); // cleanup archive (lib extracted)
-
-        // macOS: ad-hoc sign with Hardened Runtime so the dylib loads under the
-        // notarized app's Hardened Runtime. No Developer ID needed — the dylib is
-        // NOT part of the app bundle (it's in the writable data dir), so it is
-        // outside notarization scope; ad-hoc signing suffices for loading. The
-        // app's disable-library-validation entitlement permits loading a dylib
-        // not signed with its Team ID. Note: no `--timestamp` — secure timestamps
-        // contact Apple's server and add nothing to an ad-hoc signature.
-        #[cfg(target_os = "macos")]
-        ad_hoc_sign(&lib_path)?;
-
-        std::fs::write(&version_path, PDFIUM_BIN_VERSION)
-            .map_err(|e| format!("stamp version: {e}"))?;
-        Ok(pdfium_dir)
+        install_pdfium_from_tgz_bytes(&pdfium_dir, &bytes, asset, member, lib_name, expected, true)
     })
     .await
     .map_err(|e| format!("pdfium extract task failed: {e}"))??;
@@ -599,47 +970,67 @@ pub async fn ensure_pdfium_available(data_dir: &Path) -> Result<std::path::PathB
     Ok(bin_path)
 }
 
-/// The pdfium dir, if the lib is present with the pinned version stamped.
+/// The pdfium dir, if the cache directory, stamps, and library all pass
+/// non-symlink + SHA-256 integrity verification for [`PDFIUM_BIN_VERSION`].
 fn cached_pdfium_dir(data_dir: &Path) -> Option<std::path::PathBuf> {
     let pdfium_dir = data_dir.join("pdfium");
-    let (_asset, _member, lib_name) = pdfium_target();
-    let cached = pdfium_dir.join(lib_name).exists()
-        && std::fs::read_to_string(pdfium_dir.join(".version"))
-            .ok()
-            .is_some_and(|s| s.trim() == PDFIUM_BIN_VERSION);
-    cached.then_some(pdfium_dir)
+    verify_pdfium_dir(&pdfium_dir).ok().map(|_| pdfium_dir)
 }
 
-/// Idempotently ensure pdfium is downloaded (if needed) and bound. Safe to call
-/// repeatedly; a no-op once bound. Callers (the OCR command) should invoke this
-/// before [`extract_text`] when the batch contains PDFs.
+/// Idempotently ensure pdfium is downloaded (if needed), verified, and bound.
+/// Safe to call repeatedly; a no-op once bound. Callers (the OCR command)
+/// should invoke this before [`extract_text`] when the batch contains PDFs.
 pub async fn ensure_pdfium_initialized(data_dir: &Path) -> Result<(), String> {
     if PDFIUM.get().is_some() {
         return Ok(());
     }
     let lib_dir = ensure_pdfium_available(data_dir).await?;
     if let Err(e) = init_pdfium(&lib_dir) {
-        // A cached lib that fails to bind would otherwise fail forever (the
-        // version stamp short-circuits re-download). Clear the stamp so the
-        // next call re-fetches a fresh copy.
-        let _ = std::fs::remove_file(lib_dir.join(".version"));
+        // A cached lib that fails to verify or bind would otherwise fail
+        // forever. Clear the stamps so the next call re-fetches a fresh copy.
+        let _ = std::fs::remove_file(lib_dir.join(PDFIUM_VERSION_FILE));
+        let _ = std::fs::remove_file(lib_dir.join(PDFIUM_INTEGRITY_FILE));
         Err(e)
     } else {
         Ok(())
     }
 }
 
-/// Extract a single `member` from a .tggz archive to `dest`.
-fn extract_member(tgz: &Path, member: &str, dest: &Path) -> std::io::Result<()> {
+/// Extract a single `member` from in-memory `.tgz` bytes to a new file `dest`.
+fn extract_member_from_bytes(tgz_bytes: &[u8], member: &str, dest: &Path) -> std::io::Result<()> {
     use flate2::read::GzDecoder;
-    let file = std::fs::File::open(tgz)?;
-    let gz = GzDecoder::new(file);
+    use std::io::Read;
+
+    let gz = GzDecoder::new(std::io::Cursor::new(tgz_bytes));
     let mut archive = tar::Archive::new(gz);
     for entry in archive.entries()? {
-        let mut entry = entry?;
+        let entry = entry?;
         if entry.path()?.to_str() == Some(member) {
-            let mut dest_file = std::fs::File::create(dest)?;
-            std::io::copy(&mut entry, &mut dest_file)?;
+            if !entry.header().entry_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("archive member {member} is not a regular file"),
+                ));
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o700);
+            }
+            let mut dest_file = opts.open(dest)?;
+            let mut limited = entry.take(MAX_PDFIUM_LIB_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut dest_file)?;
+            if copied > MAX_PDFIUM_LIB_BYTES {
+                drop(dest_file);
+                let _ = std::fs::remove_file(dest);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("archive member {member} exceeds extraction size cap"),
+                ));
+            }
+            dest_file.sync_all()?;
             return Ok(());
         }
     }
@@ -681,14 +1072,19 @@ fn ad_hoc_sign(lib: &Path) -> Result<(), String> {
 /// single `spawn_blocking` closure, so the lock is held briefly and serially.
 static PDFIUM: OnceLock<Mutex<Pdfium>> = OnceLock::new();
 
-/// Bind pdfium from a directory containing the platform library. Idempotent.
+/// Bind pdfium from a directory containing the verified platform library.
+/// Idempotent. Enforces non-symlink + SHA-256 verification before `dlopen`.
 /// Usually called by [`ensure_pdfium_initialized`]; exposed for tests that want
 /// to bind against a pre-placed lib.
 pub fn init_pdfium(lib_dir: &Path) -> Result<(), String> {
     if PDFIUM.get().is_some() {
         return Ok(());
     }
+    let verified_lib_path = verify_pdfium_dir(lib_dir)?;
     let lib_path = Pdfium::pdfium_platform_library_name_at_path(lib_dir);
+    if lib_path != verified_lib_path {
+        return Err("pdfium library path mismatch against verified binary".into());
+    }
     let bindings = Pdfium::bind_to_library(lib_path)
         .map_err(|e| format!("pdfium bind_to_library({:?}): {e}", lib_dir))?;
     let _ = PDFIUM.set(Mutex::new(Pdfium::new(bindings)));
@@ -1586,6 +1982,189 @@ mod tests {
             pdfium_sha256(asset).is_some(),
             "no pinned SHA-256 for this platform's pdfium asset {asset} at {PDFIUM_BIN_VERSION} \
              — a version bump must regenerate PDFIUM_SHA256"
+        );
+    }
+
+    fn build_synthetic_pdfium_tgz(member: &str, body: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        let mut header = tar::Header::new_gnu();
+        header.set_path(member).expect("set_path");
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append(&header, body).expect("append");
+        let gz = tar.into_inner().expect("into_inner");
+        gz.finish().expect("finish")
+    }
+
+    fn install_synthetic_pdfium(data_dir: &Path, body: &[u8]) -> std::path::PathBuf {
+        let (asset, member, lib_name) = pdfium_target();
+        let archive_sha = pdfium_sha256(asset).expect("pinned archive sha256");
+        let tgz = build_synthetic_pdfium_tgz(member, body);
+        install_pdfium_from_tgz_bytes(
+            &data_dir.join("pdfium"),
+            &tgz,
+            asset,
+            member,
+            lib_name,
+            archive_sha,
+            false,
+        )
+        .expect("install synthetic pdfium")
+    }
+
+    #[test]
+    fn pdfium_cache_valid_binary_passes_verification_and_enforces_0700_dir() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let pdfium_dir = install_synthetic_pdfium(data_dir.path(), b"synthetic-pdfium-bytes");
+        let (_, _, lib_name) = pdfium_target();
+
+        assert_eq!(cached_pdfium_dir(data_dir.path()), Some(pdfium_dir.clone()));
+        assert_eq!(
+            verify_pdfium_dir(&pdfium_dir).expect("valid cache verifies"),
+            pdfium_dir.join(lib_name)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::symlink_metadata(&pdfium_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "pdfium cache dir must be 0700");
+
+            let receipt_mode = std::fs::symlink_metadata(pdfium_dir.join(PDFIUM_INTEGRITY_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(receipt_mode, 0o600, "integrity receipt must be 0600");
+
+            // A pre-existing looser 0755 dir must be tightened to 0700.
+            std::fs::set_permissions(&pdfium_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ensure_private_pdfium_dir(&pdfium_dir).unwrap();
+            let tightened = std::fs::symlink_metadata(&pdfium_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(tightened, 0o700, "existing pdfium dir must tighten to 0700");
+        }
+    }
+
+    #[test]
+    fn pdfium_cache_rejects_one_byte_tampered_binary_before_dlopen() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let pdfium_dir = install_synthetic_pdfium(data_dir.path(), b"authentic-pdfium-library");
+        let (_, _, lib_name) = pdfium_target();
+        let lib_path = pdfium_dir.join(lib_name);
+
+        // Flip 1 byte while preserving exact file size.
+        let mut bytes = std::fs::read(&lib_path).unwrap();
+        bytes[0] ^= 0x01;
+        std::fs::write(&lib_path, &bytes).unwrap();
+
+        assert_eq!(
+            cached_pdfium_dir(data_dir.path()),
+            None,
+            "1-byte tampered library must not pass cached_pdfium_dir"
+        );
+        let err = verify_pdfium_dir(&pdfium_dir).expect_err("tampered binary must fail");
+        assert!(
+            err.contains("SHA-256"),
+            "expected SHA-256 verification error, got: {err}"
+        );
+        let init_err = init_pdfium(&pdfium_dir).expect_err("init_pdfium must reject before dlopen");
+        assert!(
+            init_err.contains("SHA-256"),
+            "init_pdfium must fail on SHA-256 before dlopen, got: {init_err}"
+        );
+    }
+
+    #[test]
+    fn pdfium_cache_rejects_missing_or_mismatched_integrity_receipt() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let pdfium_dir = install_synthetic_pdfium(data_dir.path(), b"authentic-pdfium-library");
+        let receipt_path = pdfium_dir.join(PDFIUM_INTEGRITY_FILE);
+
+        // Tamper receipt archive_sha256 (compiled-in archive pin mismatch).
+        let mut receipt: PdfiumIntegrityReceipt =
+            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        receipt.archive_sha256 = "0".repeat(64);
+        std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert_eq!(cached_pdfium_dir(data_dir.path()), None);
+        assert!(verify_pdfium_dir(&pdfium_dir).is_err());
+
+        // Legacy cache with only `.version` + binary and no `.integrity.json` must fail closed.
+        std::fs::remove_file(&receipt_path).unwrap();
+        assert_eq!(cached_pdfium_dir(data_dir.path()), None);
+        assert!(verify_pdfium_dir(&pdfium_dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pdfium_cache_rejects_symlinked_binary_and_symlinked_cache_dir() {
+        use std::os::unix::fs::symlink;
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let pdfium_dir = install_synthetic_pdfium(data_dir.path(), b"authentic-pdfium-library");
+        let (_, _, lib_name) = pdfium_target();
+        let lib_path = pdfium_dir.join(lib_name);
+
+        // Move the real library aside and replace it with a symlink to the
+        // exact same bytes (matching size & SHA-256). Must still be rejected.
+        let decoy = data_dir.path().join("real-copy.bin");
+        std::fs::rename(&lib_path, &decoy).unwrap();
+        symlink(&decoy, &lib_path).unwrap();
+
+        assert_eq!(
+            cached_pdfium_dir(data_dir.path()),
+            None,
+            "symlinked library must be rejected"
+        );
+        let err = verify_pdfium_dir(&pdfium_dir).expect_err("symlinked lib must fail");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        let init_err = init_pdfium(&pdfium_dir).expect_err("init_pdfium must reject symlinked lib");
+        assert!(init_err.contains("symlink"), "unexpected error: {init_err}");
+
+        // Restore real file, then verify symlinked `.integrity.json` is rejected.
+        std::fs::remove_file(&lib_path).unwrap();
+        std::fs::rename(&decoy, &lib_path).unwrap();
+        assert!(verify_pdfium_dir(&pdfium_dir).is_ok());
+
+        let receipt_path = pdfium_dir.join(PDFIUM_INTEGRITY_FILE);
+        let receipt_decoy = data_dir.path().join("receipt-copy.json");
+        std::fs::rename(&receipt_path, &receipt_decoy).unwrap();
+        symlink(&receipt_decoy, &receipt_path).unwrap();
+        assert_eq!(cached_pdfium_dir(data_dir.path()), None);
+        assert!(verify_pdfium_dir(&pdfium_dir).is_err());
+
+        // Restore receipt, then replace the `pdfium/` cache directory itself
+        // with a symlink to a valid directory. Must fail closed everywhere
+        // (including `ensure_pdfium_available` without hitting the network).
+        std::fs::remove_file(&receipt_path).unwrap();
+        std::fs::rename(&receipt_decoy, &receipt_path).unwrap();
+        assert!(verify_pdfium_dir(&pdfium_dir).is_ok());
+
+        let real_target_dir = data_dir.path().join("real-pdfium-dir");
+        std::fs::rename(&pdfium_dir, &real_target_dir).unwrap();
+        symlink(&real_target_dir, &pdfium_dir).unwrap();
+
+        assert_eq!(cached_pdfium_dir(data_dir.path()), None);
+        assert!(verify_pdfium_dir(&pdfium_dir).is_err());
+        assert!(ensure_private_pdfium_dir(&pdfium_dir).is_err());
+        let avail_err = ensure_pdfium_available(data_dir.path())
+            .await
+            .expect_err("symlinked cache dir must fail closed");
+        assert!(
+            avail_err.contains("symlink"),
+            "expected symlink error, got: {avail_err}"
         );
     }
 

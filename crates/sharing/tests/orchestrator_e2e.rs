@@ -212,6 +212,7 @@ async fn enroll_response_carries_the_servers_default_ai() {
             version: "9.9.9".into(),
             ports: Default::default(),
             tailscale: None,
+            tls_fingerprint: None,
         })),
         Arc::new(tokio::sync::RwLock::new(ServerDefaults {
             default_ai_provider: Some("omlx".into()),
@@ -294,6 +295,7 @@ async fn public_info_snapshot_carries_no_engine_information() {
                 vocab: Some(11437),
             },
             tailscale: None,
+            tls_fingerprint: None,
         })),
         Arc::new(tokio::sync::RwLock::new(ServerDefaults::default())),
     );
@@ -500,6 +502,7 @@ async fn ai_capabilities_e2e_auth_discovery_classification_and_live_defaults() {
             version: "9.9.9".into(),
             ports: Default::default(),
             tailscale: None,
+            tls_fingerprint: None,
         })),
         defaults.clone(),
         ai_caps,
@@ -681,6 +684,7 @@ async fn ai_capabilities_e2e_rate_limits_failed_auth_but_allows_valid_bearer() {
             version: "9.9.9".into(),
             ports: Default::default(),
             tailscale: None,
+            tls_fingerprint: None,
         })),
         Arc::new(tokio::sync::RwLock::new(ServerDefaults::default())),
     );

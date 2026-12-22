@@ -152,16 +152,32 @@ pub(crate) struct VocabApiHandle {
 
 /// Spawn the vocab/templates/dictionary HTTP API server on `0.0.0.0:{port}`.
 ///
-/// Returns the server task and its event-forwarder detach handle. The
-/// server runs until the task is aborted (which happens when sharing is
-/// stopped — along with `detach`). Bearer tokens are validated against the
-/// same `TokenStore` the auth proxy uses.
+/// Kept as a backward-compatible plaintext wrapper over [`spawn_with_tls`] for
+/// existing example/test harnesses (e.g. `a2993_dispatch_cases.rs.inc`). Live
+/// Office Server starts call [`spawn_with_tls`] with the server's TLS acceptor.
+#[allow(dead_code)]
 pub async fn spawn(
     db: Arc<Database>,
     tokens: Arc<TokenStore>,
     port: u16,
     data_dir: PathBuf,
     app_handle: AppHandle,
+) -> Result<VocabApiHandle, medical_core::error::AppError> {
+    spawn_with_tls(db, tokens, port, data_dir, app_handle, None).await
+}
+
+/// Like [`spawn`], with an optional [`medical_sharing::tls::TlsAcceptor`].
+///
+/// When `tls` is `Some`, the vocab/sync/mobile API terminates TLS on
+/// `0.0.0.0:{port}` using [`medical_sharing::tls::TlsListener`]; when `None`,
+/// it serves plaintext HTTP (preserving backward-compatible test/harness calls).
+pub async fn spawn_with_tls(
+    db: Arc<Database>,
+    tokens: Arc<TokenStore>,
+    port: u16,
+    data_dir: PathBuf,
+    app_handle: AppHandle,
+    tls: Option<medical_sharing::tls::TlsAcceptor>,
 ) -> Result<VocabApiHandle, medical_core::error::AppError> {
     let (chips_changed_tx, _) = tokio::sync::broadcast::channel::<()>(16);
     let (dict_changed_tx, _) = tokio::sync::broadcast::channel::<()>(16);
@@ -213,6 +229,8 @@ pub async fn spawn(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("vocab_api bind {addr}: {e}"))?;
+    let tls_enabled = tls.is_some();
+    let server = spawn_router_on_listener(listener, app, tls)?;
     // Bridge the desktop's pipeline/generation progress events into the
     // job registry so /v1/jobs reflects BOTH desktop- and HTTP-triggered
     // work under one vocabulary. Attached only AFTER the port is secured:
@@ -223,9 +241,40 @@ pub async fn spawn(
     let forwarders = mobile::attach_event_forwarders(&app_handle, &jobs);
     let detach: Box<dyn FnOnce() + Send + Sync> =
         Box::new(move || mobile::detach_event_forwarders(&app_handle, forwarders));
-    info!(port, "vocab API listening");
-    Ok(VocabApiHandle {
-        server: tokio::spawn(async move {
+    info!(port, tls = tls_enabled, "vocab API listening");
+    Ok(VocabApiHandle { server, detach })
+}
+
+/// Spawn `axum::serve` over `listener`, optionally terminating TLS when `tls`
+/// is `Some`. Isolated to the accept loop so HTTP and HTTPS share the exact
+/// same router and middleware stack, including `ConnectInfo<SocketAddr>` for
+/// the PHI peer-IP middleware.
+fn spawn_router_on_listener(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    tls: Option<medical_sharing::tls::TlsAcceptor>,
+) -> Result<tokio::task::JoinHandle<()>, medical_core::error::AppError> {
+    match tls {
+        Some(acceptor) => {
+            use axum::serve::ListenerExt as _;
+            let tls_listener = medical_sharing::tls::TlsListener::new(listener, acceptor)
+                .map_err(|e| format!("vocab_api tls listener: {e}"))?
+                // Axum's blanket `Connected<IncomingStream<TapIo<L, F>>> for L::Addr`
+                // enables `into_make_service_with_connect_info::<SocketAddr>()` on
+                // custom `Listener` types without hitting orphan-rule limits.
+                .tap_io(|_| {});
+            Ok(tokio::spawn(async move {
+                if let Err(e) = axum::serve(
+                    tls_listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                {
+                    warn!("vocab_api TLS serve exited: {e}");
+                }
+            }))
+        }
+        None => Ok(tokio::spawn(async move {
             if let Err(e) = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -234,9 +283,8 @@ pub async fn spawn(
             {
                 warn!("vocab_api serve exited: {e}");
             }
-        }),
-        detach,
-    })
+        })),
+    }
 }
 
 #[cfg(feature = "synthetic-native")]
@@ -635,4 +683,180 @@ fn consume_fail_budget<R: tauri::Runtime>(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn vocab_api_serves_real_https_and_rejects_mismatched_fingerprint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
+        let tokens = Arc::new(
+            TokenStore::open(dir.path().join("tokens.db"), &[7u8; 32]).expect("token store"),
+        );
+        let issued = tokens.issue("tls-vocab-client").expect("issue token");
+        let mock_app = tauri::test::mock_app();
+        let state = ApiState {
+            edit_coordinator: Arc::new(crate::edit_coordinator::EditCoordinator::new(Arc::clone(
+                &db,
+            ))),
+            db,
+            tokens,
+            chips_changed_tx: tokio::sync::broadcast::channel(16).0,
+            dict_changed_tx: tokio::sync::broadcast::channel(16).0,
+            content_changed_tx: tokio::sync::broadcast::channel(32).0,
+            data_dir: dir.path().to_path_buf(),
+            app_handle: mock_app.handle().clone(),
+            merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+            dict_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+            fail_limiter: Arc::new(medical_security::rate_limiter::AuthAdmissionGuard::new(5)),
+            jobs: Arc::new(mobile::JobRegistry::new()),
+        };
+        let app = build_router(state);
+
+        let server_id =
+            medical_sharing::tls::TlsIdentity::generate_ephemeral().expect("server tls");
+        let wrong_id = medical_sharing::tls::TlsIdentity::generate_ephemeral().expect("wrong tls");
+        let acceptor = medical_sharing::tls::build_tls_acceptor(&server_id).expect("acceptor");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let handle = spawn_router_on_listener(listener, app, Some(acceptor))
+            .expect("spawn TLS vocab router");
+
+        let url = format!("https://{addr}/v1/vocabulary/count");
+
+        // Matching pinned client with valid bearer reaches the route over HTTPS.
+        let good_client = medical_sharing::tls::build_pinned_reqwest_client(
+            server_id.fingerprint(),
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .expect("good client");
+        let resp = good_client
+            .get(&url)
+            .bearer_auth(&issued.token)
+            .send()
+            .await
+            .expect("HTTPS GET /v1/vocabulary/count must succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Missing bearer over HTTPS is still rejected with 401.
+        let unauth = good_client
+            .get(&url)
+            .send()
+            .await
+            .expect("unauthenticated HTTPS request");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Mismatched TLS fingerprint is rejected at handshake time.
+        let bad_client = medical_sharing::tls::build_pinned_reqwest_client(
+            wrong_id.fingerprint(),
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .expect("bad client");
+        assert!(
+            bad_client
+                .get(&url)
+                .bearer_auth(&issued.token)
+                .send()
+                .await
+                .is_err(),
+            "mismatched TLS fingerprint must be rejected on vocab API"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// Regression test: PHI routes require `ConnectInfo<SocketAddr>` in
+    /// `require_tailscale_or_loopback_peer`. Over `TlsListener`, Axum 0.8
+    /// requires `.tap_io(|_| {})` + `into_make_service_with_connect_info::<SocketAddr>()`
+    /// so loopback/Tailscale peers are not rejected with 403 Forbidden.
+    #[tokio::test]
+    async fn vocab_api_phi_routes_receive_connect_info_over_tls_and_plaintext() {
+        for use_tls in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
+            let tokens = Arc::new(
+                TokenStore::open(dir.path().join("tokens.db"), &[9u8; 32]).expect("token store"),
+            );
+            let issued = tokens.issue("tls-phi-client").expect("issue token");
+            let mock_app = tauri::test::mock_app();
+            let state = ApiState {
+                edit_coordinator: Arc::new(crate::edit_coordinator::EditCoordinator::new(
+                    Arc::clone(&db),
+                )),
+                db,
+                tokens,
+                chips_changed_tx: tokio::sync::broadcast::channel(16).0,
+                dict_changed_tx: tokio::sync::broadcast::channel(16).0,
+                content_changed_tx: tokio::sync::broadcast::channel(32).0,
+                data_dir: dir.path().to_path_buf(),
+                app_handle: mock_app.handle().clone(),
+                merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+                dict_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+                fail_limiter: Arc::new(medical_security::rate_limiter::AuthAdmissionGuard::new(5)),
+                jobs: Arc::new(mobile::JobRegistry::new()),
+            };
+            let app = build_router(state);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("local_addr");
+
+            let (scheme, client, handle) = if use_tls {
+                let server_id =
+                    medical_sharing::tls::TlsIdentity::generate_ephemeral().expect("server tls");
+                let acceptor =
+                    medical_sharing::tls::build_tls_acceptor(&server_id).expect("acceptor");
+                let handle = spawn_router_on_listener(listener, app, Some(acceptor))
+                    .expect("spawn TLS vocab router");
+                let client = medical_sharing::tls::build_pinned_reqwest_client(
+                    server_id.fingerprint(),
+                    Some(std::time::Duration::from_secs(5)),
+                )
+                .expect("pinned client");
+                ("https", client, handle)
+            } else {
+                let handle = spawn_router_on_listener(listener, app, None)
+                    .expect("spawn plaintext vocab router");
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build()
+                    .expect("plaintext client");
+                ("http", client, handle)
+            };
+
+            for route in ["/v1/content/sync/meta", "/v1/recordings"] {
+                let url = format!("{scheme}://{addr}{route}");
+                let resp = client
+                    .get(&url)
+                    .bearer_auth(&issued.token)
+                    .send()
+                    .await
+                    .unwrap_or_else(|e| panic!("GET {url} failed: {e}"));
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::OK,
+                    "loopback PHI route {route} (tls={use_tls}) must pass ConnectInfo peer gate, not 403"
+                );
+            }
+
+            // Missing bearer on loopback PHI route must fail with 401 (after passing peer gate), not 403.
+            let unauth = client
+                .get(format!("{scheme}://{addr}/v1/content/sync/meta"))
+                .send()
+                .await
+                .expect("unauthenticated PHI request");
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
 }

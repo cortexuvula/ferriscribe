@@ -556,11 +556,55 @@ struct EpochSlot<T> {
 pub struct PairingCache {
     paired: std::sync::RwLock<Option<EpochSlot<crate::commands::sharing::PairedConnection>>>,
     bearer: std::sync::RwLock<Option<EpochSlot<medical_security::Zeroizing<String>>>>,
+    #[cfg(test)]
+    paired_misses: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    bearer_misses: std::sync::atomic::AtomicUsize,
 }
 
 impl PairingCache {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Pre-seed the cache from values loaded at startup under `epoch` (read
+    /// before the backing disk/keychain reads started), avoiding a redundant
+    /// disk + OS Keychain hit on the first post-boot async command.
+    pub fn from_initial(
+        epoch: u64,
+        paired: Option<crate::commands::sharing::PairedConnection>,
+        bearer: Option<String>,
+    ) -> Self {
+        let is_paired = paired.is_some();
+        Self {
+            paired: std::sync::RwLock::new(Some(EpochSlot {
+                epoch,
+                value: paired,
+            })),
+            bearer: std::sync::RwLock::new(if is_paired {
+                Some(EpochSlot {
+                    epoch,
+                    value: bearer.map(medical_security::Zeroizing::new),
+                })
+            } else {
+                None
+            }),
+            #[cfg(test)]
+            paired_misses: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            bearer_misses: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paired_miss_count(&self) -> usize {
+        self.paired_misses.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bearer_miss_count(&self) -> usize {
+        self.bearer_misses.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Immediately drop any cached pairing metadata and zeroize the cached
@@ -587,6 +631,9 @@ impl PairingCache {
         {
             return slot.value.clone();
         }
+        #[cfg(test)]
+        self.paired_misses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let loaded = load_paired_connection_offload().await;
         // Only publish if no invalidation raced with our blocking load.
         if PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == current_epoch
@@ -610,6 +657,9 @@ impl PairingCache {
         {
             return slot.value.as_ref().map(|z| z.as_str().to_string());
         }
+        #[cfg(test)]
+        self.bearer_misses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let loaded = load_sharing_bearer_offload().await;
         if PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == current_epoch
             && let Ok(mut guard) = self.bearer.write()
@@ -917,9 +967,16 @@ pub fn remote_engine_preference(
     paired_whisper.and(config.stt_remote_engine)
 }
 
-pub fn init_stt_providers_with_config(
+/// Create the STT provider based on the user's chosen mode, reusing an
+/// already-open [`KeyStorage`] when supplied instead of re-opening the
+/// keystore from disk.
+///
+/// `whisper_ep` overrides the remote STT server address with a `RemoteEndpoint`
+/// for LAN/Tailscale resolution. Pass `None` for local-only or static-address mode.
+pub fn init_stt_providers_with_keys(
     data_dir: &std::path::Path,
     config: &medical_core::types::settings::AppConfig,
+    keys: Option<&KeyStorage>,
     whisper_ep: Option<RemoteEndpoint>,
 ) -> SttProviderHandles {
     let seg_path = stt_models::pyannote_model_path(data_dir, "segmentation-3.0.onnx");
@@ -964,17 +1021,14 @@ pub fn init_stt_providers_with_config(
             }
         }
         medical_core::types::settings::SttMode::Remote => {
-            // Load the remote API key from the keychain if present. A miss is
-            // non-fatal — the provider just omits the Authorization header.
-            // Mirror AppState::initialize's KeyStorage path: data_dir/config.
-            let api_key = medical_security::key_storage::KeyStorage::open(&data_dir.join("config"))
-                .ok()
-                .and_then(|ks| ks.get_key("stt_remote_api_key").ok().flatten());
             // Bearer from the whisper endpoint (if set) overrides the keychain api_key.
+            // Lazy lookup on the supplied `KeyStorage` avoids touching the keystore
+            // when the paired endpoint already supplies a bearer, and never opens a
+            // fresh `KeyStorage` on disk.
             let bearer = whisper_ep
                 .as_ref()
                 .and_then(|ep| ep.bearer.clone())
-                .or(api_key);
+                .or_else(|| keys.and_then(|ks| ks.get_key("stt_remote_api_key").ok().flatten()));
 
             let paired = whisper_ep.as_ref().map(|ep| {
                 format!(
@@ -1025,6 +1079,18 @@ pub fn init_stt_providers_with_config(
             }
         }
     }
+}
+
+/// Convenience wrapper around [`init_stt_providers_with_keys`] with `keys = None`
+/// (never opens a new [`KeyStorage`]). Production paths with an open
+/// `AppState::keys` should call [`init_stt_providers_with_keys`] directly.
+#[allow(dead_code)]
+pub fn init_stt_providers_with_config(
+    data_dir: &std::path::Path,
+    config: &medical_core::types::settings::AppConfig,
+    whisper_ep: Option<RemoteEndpoint>,
+) -> SttProviderHandles {
+    init_stt_providers_with_keys(data_dir, config, None, whisper_ep)
 }
 
 /// The canonical FerriScribe data directory.
@@ -1354,6 +1420,7 @@ impl AppState {
         // If this machine previously paired with an office server, load the
         // saved endpoint metadata and bearer token so providers can resolve
         // LAN / Tailscale addresses dynamically.
+        let initial_pairing_epoch = PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         let paired = load_paired_connection();
         let bearer = if paired.is_some() {
             load_sharing_bearer()
@@ -1362,7 +1429,7 @@ impl AppState {
         };
 
         let eps = if let Some(ref p) = paired {
-            crate::commands::sharing::owned_paired_endpoints(p, bearer, &config_ref, &keys)
+            crate::commands::sharing::owned_paired_endpoints(p, bearer.clone(), &config_ref, &keys)
         } else {
             crate::commands::sharing::PairedEndpoints {
                 ollama: None,
@@ -1371,12 +1438,18 @@ impl AppState {
                 whisper: None,
             }
         };
+        let pairing_cache = Arc::new(PairingCache::from_initial(
+            initial_pairing_epoch,
+            paired,
+            bearer,
+        ));
 
         // Initialize provider registries from saved API keys + config
         let mut ai_handles =
             init_ai_providers(&config_ref, Some(&keys), eps.ollama, eps.lmstudio, eps.omlx);
 
-        let stt_handles = init_stt_providers_with_config(&data_dir, &config_ref, eps.whisper);
+        let stt_handles =
+            init_stt_providers_with_keys(&data_dir, &config_ref, Some(&keys), eps.whisper);
 
         // Set the active AI provider from saved settings
         if let Some(ref cfg) = config
@@ -1480,7 +1553,7 @@ impl AppState {
             content_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             dict_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
-            pairing_cache: Arc::new(PairingCache::new()),
+            pairing_cache,
             live_diarization: Arc::new(crate::live_diarization::LiveDiarizationManager::new()),
         })
     }
@@ -2259,5 +2332,187 @@ mod tests {
             origin.verify().await;
             redirect_target.verify().await;
         }
+    }
+
+    /// `init_stt_providers_with_keys` must read `stt_remote_api_key` from the
+    /// supplied `KeyStorage` without ever calling `KeyStorage::open` on
+    /// `data_dir/config` (and paired `whisper_ep.bearer` still takes precedence).
+    #[tokio::test]
+    async fn init_stt_providers_with_keys_uses_supplied_keys_without_opening_key_storage() {
+        use medical_core::types::settings::{AppConfig, SttMode};
+        use medical_core::types::stt::{AudioData, SttConfig};
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("authorization", "Bearer supplied-stt-secret"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "ok", "segments": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let data_dir = tempfile::tempdir().expect("data_dir");
+        let keys_dir = tempfile::tempdir().expect("keys_dir");
+        let keys = KeyStorage::open(keys_dir.path()).expect("open supplied keystore");
+        keys.store_key("stt_remote_api_key", "supplied-stt-secret")
+            .expect("store stt key");
+
+        let cfg = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: server.address().port(),
+            ..Default::default()
+        };
+
+        let handles = init_stt_providers_with_keys(data_dir.path(), &cfg, Some(&keys), None);
+        assert!(
+            !data_dir.path().join("config").exists(),
+            "init_stt_providers_with_keys must never open a new KeyStorage under data_dir/config"
+        );
+        let provider = handles.provider.expect("remote provider built");
+        provider
+            .transcribe(
+                AudioData {
+                    samples: vec![0.0; 16_000],
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("transcribe with supplied keystore bearer");
+        server.verify().await;
+
+        // Paired endpoint bearer takes precedence over the supplied keystore.
+        let paired_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("authorization", "Bearer paired-stt-secret"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "ok", "segments": []})),
+            )
+            .expect(1)
+            .mount(&paired_server)
+            .await;
+        let paired_ep = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: paired_server.address().port(),
+            bearer: Some("paired-stt-secret".into()),
+        };
+        let paired_handles =
+            init_stt_providers_with_keys(data_dir.path(), &cfg, Some(&keys), Some(paired_ep));
+        paired_handles
+            .provider
+            .expect("paired remote provider built")
+            .transcribe(
+                AudioData {
+                    samples: vec![0.0; 16_000],
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("transcribe with paired bearer");
+        paired_server.verify().await;
+
+        // The keys=None wrapper must also never create data_dir/config.
+        let _ = init_stt_providers_with_config(data_dir.path(), &cfg, None);
+        assert!(
+            !data_dir.path().join("config").exists(),
+            "init_stt_providers_with_config must never open a new KeyStorage under data_dir/config"
+        );
+    }
+
+    /// `PairingCache` serves repeated reads from memory without redundant OS
+    /// Keychain IPC, supports startup pre-seeding via `from_initial`, and
+    /// reloads after `invalidate()` or `invalidate_pairing_cache()`.
+    #[tokio::test]
+    async fn pairing_cache_avoids_redundant_keychain_reads_and_invalidates_cleanly() {
+        use std::sync::atomic::Ordering;
+
+        let _serial = crate::commands::sharing::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.to_string(),
+                "tok-initial".to_string(),
+            )]),
+        );
+
+        // Pre-seeded cache serves initial values with 0 disk/keychain misses.
+        let epoch = PAIRING_CACHE_EPOCH.load(Ordering::Acquire);
+        let initial_conn = crate::commands::sharing::PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            ports: medical_sharing::qr::PairPorts::default(),
+            label: "boot-server".into(),
+        };
+        let preseeded = PairingCache::from_initial(
+            epoch,
+            Some(initial_conn.clone()),
+            Some("tok-initial".into()),
+        );
+        assert_eq!(preseeded.load_paired_connection().await, Some(initial_conn));
+        assert_eq!(
+            preseeded.load_sharing_bearer().await.as_deref(),
+            Some("tok-initial")
+        );
+        assert_eq!(
+            preseeded.paired_miss_count(),
+            0,
+            "from_initial must avoid any paired-metadata disk read until invalidated"
+        );
+        assert_eq!(
+            preseeded.bearer_miss_count(),
+            0,
+            "from_initial must avoid any keychain read until invalidated"
+        );
+
+        // Cold cache misses once, then serves subsequent reads from RAM.
+        let cache = PairingCache::new();
+        assert_eq!(
+            cache.load_sharing_bearer().await.as_deref(),
+            Some("tok-initial")
+        );
+        assert_eq!(
+            cache.load_sharing_bearer().await.as_deref(),
+            Some("tok-initial")
+        );
+        assert_eq!(
+            cache.bearer_miss_count(),
+            1,
+            "second read must hit PairingCache"
+        );
+
+        // Rotate secret and invalidate via instance method -> reloads cleanly.
+        medical_security::keychain::set_string_secret(
+            medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT,
+            "tok-rotated",
+        )
+        .unwrap();
+        cache.invalidate();
+        assert_eq!(
+            cache.load_sharing_bearer().await.as_deref(),
+            Some("tok-rotated")
+        );
+        assert_eq!(
+            cache.load_sharing_bearer().await.as_deref(),
+            Some("tok-rotated")
+        );
+        assert_eq!(
+            cache.bearer_miss_count(),
+            2,
+            "invalidate must trigger exactly one fresh read"
+        );
     }
 }

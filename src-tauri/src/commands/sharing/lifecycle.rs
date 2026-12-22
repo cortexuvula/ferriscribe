@@ -94,12 +94,13 @@ async fn start_sharing_locked(
         // lets the vocab API emit Tauri events to this server's own frontend
         // when a remote client pushes recordings (so the Recordings view
         // refreshes).
-        let vocab_handle = match crate::sharing_vocab_api::spawn(
+        let vocab_handle = match crate::sharing_vocab_api::spawn_with_tls(
             std::sync::Arc::clone(&state.db),
             service.token_store(),
             service.config().vocab_port,
             state.data_dir.clone(),
             app_handle.clone(),
+            service.tls_acceptor(),
         )
         .await
         {
@@ -617,7 +618,24 @@ async fn build_sharing_config(
         defaults: advertised_defaults(settings),
         secondary_engine,
         secondary_internal_port: 8082,
+        tls_dir: resolve_office_tls_dir(&app_data, std::env::var(OFFICE_TLS_ENV).ok().as_deref()),
     })
+}
+
+/// Opt-in environment variable enabling pinned self-signed TLS on live Office
+/// Server listeners (`1` / `true`). Defaults to disabled (`None`) until
+/// client-side HTTPS/pinning is wired across all desktop/mobile clients so
+/// existing plaintext clients keep connecting without disruption.
+const OFFICE_TLS_ENV: &str = "FERRISCRIBE_OFFICE_TLS";
+
+fn resolve_office_tls_dir(
+    app_data: &std::path::Path,
+    env_val: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let enabled = env_val
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    enabled.then(|| app_data.join("tls"))
 }
 
 /// The engine the host has installed BESIDES its own, when both are set up.
@@ -805,13 +823,8 @@ int main(int argc, char **argv) {
         );
         let cohere = dir.path().join("transcribe-server");
         std::fs::copy(&whisper, &cohere).unwrap();
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../crates/sharing/whisper-manifest.json"
-        ))
-        .unwrap();
-        std::fs::write(
-            dir.path().join(".whisper-manifest-version"),
-            manifest["version"].as_str().unwrap(),
+        medical_sharing::whisper_supervisor::WhisperSupervisor::stamp_cached_binary_for_test(
+            dir.path(),
         )
         .unwrap();
         let bytes = std::fs::read(&cohere).unwrap();
@@ -1193,12 +1206,12 @@ int main(int argc, char **argv) {
             "a binary not recorded against the current manifest would make the \
              lazy start replace or download it — on a client's request"
         );
-        let marker = dir.path().join("bin").join(".whisper-manifest-version");
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../crates/sharing/whisper-manifest.json"
-        ))
+        let bin_dir = dir.path().join("bin");
+        let marker = bin_dir.join(".whisper-manifest-version");
+        medical_sharing::whisper_supervisor::WhisperSupervisor::stamp_cached_binary_for_test(
+            &bin_dir,
+        )
         .unwrap();
-        std::fs::write(&marker, manifest["version"].as_str().unwrap()).unwrap();
         assert_eq!(
             super::detect_secondary_engine(dir.path(), &settings).await,
             Some(SecondaryEngine::Whisper {
@@ -1718,13 +1731,8 @@ int main(int argc, char **argv) {
         );
         let cohere = dir.path().join("transcribe-server");
         std::fs::copy(&whisper, &cohere).unwrap();
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../crates/sharing/whisper-manifest.json"
-        ))
-        .unwrap();
-        std::fs::write(
-            dir.path().join(".whisper-manifest-version"),
-            manifest["version"].as_str().unwrap(),
+        medical_sharing::whisper_supervisor::WhisperSupervisor::stamp_cached_binary_for_test(
+            dir.path(),
         )
         .unwrap();
         let bytes = std::fs::read(&cohere).unwrap();
@@ -1972,5 +1980,85 @@ int main(int argc, char **argv) {
         let defaults = super::advertised_defaults(&cfg);
         assert_eq!(defaults.default_ocr_model, None);
         assert_eq!(defaults.default_translation_model, None);
+    }
+
+    #[test]
+    fn build_sharing_config_gates_office_tls_opt_in_and_wires_vocab_api_acceptor() {
+        let base = std::path::Path::new("/tmp/ferriscribe-test-data");
+        assert_eq!(super::resolve_office_tls_dir(base, None), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("")), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("0")), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("false")), None);
+        assert_eq!(
+            super::resolve_office_tls_dir(base, Some("1")),
+            Some(base.join("tls"))
+        );
+        assert_eq!(
+            super::resolve_office_tls_dir(base, Some("TRUE")),
+            Some(base.join("tls"))
+        );
+
+        let code: String = include_str!("lifecycle.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let build = code
+            .split("async fn build_sharing_config(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("build_sharing_config must exist");
+        assert!(
+            build.contains("resolve_office_tls_dir(&app_data")
+                && build.contains("OFFICE_TLS_ENV")
+                && !build.contains("tls_dir: Some("),
+            "live Office Server TLS must stay behind the FERRISCRIBE_OFFICE_TLS opt-in gate until clients speak HTTPS"
+        );
+        let start = code
+            .split("async fn start_sharing_locked(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("start_sharing_locked must exist");
+        assert!(
+            start.contains("spawn_with_tls(") && start.contains("service.tls_acceptor()"),
+            "vocab API must inherit the Office Server's TLS acceptor"
+        );
+    }
+
+    #[tokio::test]
+    async fn sharing_service_with_tls_dir_exposes_persistent_identity_and_acceptor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tls_dir = dir.path().join("tls");
+        let cfg = medical_sharing::SharingConfig {
+            friendly_name: "Lifecycle TLS Server".into(),
+            token_store_path: dir.path().join("tokens.db"),
+            token_store_key: [7u8; 32],
+            tls_dir: Some(tls_dir.clone()),
+            ..Default::default()
+        };
+        let svc = medical_sharing::SharingService::new(cfg.clone()).expect("init TLS service");
+        let fp = svc
+            .tls_fingerprint()
+            .expect("fingerprint must be present")
+            .to_string();
+        assert!(fp.starts_with(medical_sharing::tls::FINGERPRINT_PREFIX));
+        assert!(svc.tls_acceptor().is_some());
+
+        // Second start against the same data dir reloads the identical fingerprint.
+        let svc2 = medical_sharing::SharingService::new(cfg).expect("reload TLS service");
+        assert_eq!(svc2.tls_fingerprint(), Some(fp.as_str()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = std::fs::metadata(tls_dir.join(medical_sharing::tls::KEY_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600);
+        }
     }
 }
