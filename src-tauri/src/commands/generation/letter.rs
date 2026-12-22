@@ -5,6 +5,7 @@ use medical_core::types::PatientContext;
 use medical_db::content_identity::ContentField;
 use medical_db::{DbError, LetterAudiencesRepo};
 use medical_processing::document_generator::{self, LetterAudienceContext};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -38,7 +39,7 @@ pub async fn generate_letter(
     patient_context: Option<PatientContext>,
 ) -> AppResult<super::GenerationOutcome> {
     // One generation per recording at a time (see acquire_generation_lock).
-    let _generation_lock = acquire_generation_lock(&state, &recording_id)?;
+    let (_generation_lock, cancel_token) = acquire_generation_lock(&state, &recording_id)?;
 
     if let Some(ref pc) = patient_context {
         validate_patient_context(pc)?;
@@ -57,6 +58,7 @@ pub async fn generate_letter(
         context.as_deref(),
         patient_context.as_ref(),
         folded.clone(),
+        &cancel_token,
     );
     run_generation_command(&app, &recording_id, "letter", folded.as_deref(), inner).await
 }
@@ -65,7 +67,7 @@ pub async fn generate_letter(
 /// (tests pass `None` — progress events are skipped; everything else,
 /// including the provenance write, runs identically).
 #[allow(clippy::too_many_arguments)]
-async fn generate_letter_inner(
+pub(crate) async fn generate_letter_inner(
     state: &AppState,
     app: Option<&tauri::AppHandle>,
     recording_id: &str,
@@ -74,7 +76,12 @@ async fn generate_letter_inner(
     raw_context: Option<&str>,
     patient_context: Option<&PatientContext>,
     folded: Option<String>,
+    cancel: &CancellationToken,
 ) -> AppResult<super::GenerationOutcome> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+
     // Normalize & validate `letter_type` even for internal/test callers.
     let normalized_letter_type = normalize_letter_type(letter_type)?;
     let ltype = normalized_letter_type
@@ -94,15 +101,22 @@ async fn generate_letter_inner(
     // `run_producer_publish` below.
     retry_reservation.mark_pre_inference();
 
-    let (recording, settings, config) =
-        load_recording_and_settings(&state.db, recording_id).await?;
+    let (recording, settings, config) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = load_recording_and_settings(&state.db, recording_id) => res?,
+    };
 
     // When an audience is explicitly selected, `build_letter_prompt` ignores
     // both `custom_letter_prompt` and `specialty_body` — skip validating the
     // unused custom prompt and skip the disk specialty lookup.
     let specialty_body = if audience_id.is_none() {
         ensure_prompt_within_cap(settings.custom_letter_prompt.as_deref(), "letter")?;
-        resolve_specialty_prompt(state, &config, PackDocType::Letter).await?
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            res = resolve_specialty_prompt(state, &config, PackDocType::Letter) => res?,
+        }
     } else {
         None
     };
@@ -110,16 +124,19 @@ async fn generate_letter_inner(
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     // Letter generation only reads `soap_note` (never `transcript`), so only
     // bind `SoapNote` as its input dependency.
-    let letter_start = super::e2_publish::capture_start_snapshot_async(
-        &state.db,
-        recording.id,
-        ContentField::Letter,
-        &[ContentField::SoapNote],
-        &settings.ai_provider,
-        &settings.model,
-        "letter",
-    )
-    .await?;
+    let letter_start = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = super::e2_publish::capture_start_snapshot_async(
+            &state.db,
+            recording.id,
+            ContentField::Letter,
+            &[ContentField::SoapNote],
+            &settings.ai_provider,
+            &settings.model,
+            "letter",
+        ) => res?,
+    };
 
     // C1: prompts/stats read the COHERENT captured snapshot — never the
     // earlier load.
@@ -131,18 +148,20 @@ async fn generate_letter_inner(
     let audience_context: Option<LetterAudienceContext> = match audience_id {
         Some(id) => {
             let db = std::sync::Arc::clone(&state.db);
-            let audience = tokio::task::spawn_blocking(move || -> AppResult<_> {
-                let conn = db.conn()?;
-                LetterAudiencesRepo::get_by_id(&conn, &id).map_err(|e| match e {
-                    DbError::NotFound(_) => AppError::InvalidInput(
-                        "Selected letter audience no longer exists. Choose another audience or Default."
-                            .to_string(),
-                    ),
-                    other => AppError::from(other),
-                })
-            })
-            .await
-            .map_err(crate::commands::join_err)??;
+            let audience = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                res = tokio::task::spawn_blocking(move || -> AppResult<_> {
+                    let conn = db.conn()?;
+                    LetterAudiencesRepo::get_by_id(&conn, &id).map_err(|e| match e {
+                        DbError::NotFound(_) => AppError::InvalidInput(
+                            "Selected letter audience no longer exists. Choose another audience or Default."
+                                .to_string(),
+                        ),
+                        other => AppError::from(other),
+                    })
+                }) => res.map_err(crate::commands::join_err)??,
+            };
             // Enforce generation-time cap on audience prompts (covers rows
             // that arrived via sync or direct DB writes).
             ensure_audience_prompt_within_cap(Some(&audience.system_prompt), "system prompt")?;
@@ -178,6 +197,7 @@ async fn generate_letter_inner(
         medical_core::preflight::CommandKind::GenerateLetter,
         "letter",
         "letter",
+        cancel,
         move |soap_note, settings| {
             document_generator::build_letter_prompt(
                 soap_note,
@@ -193,6 +213,10 @@ async fn generate_letter_inner(
         },
     )
     .await?;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
 
     // ── Stage17 E2: CAS publish-or-create-draft ────────────────────
     let mut metadata_patch = fresh_stats_patch(&captured, "letter");
@@ -287,6 +311,7 @@ pub(crate) async fn generate_letter_inner_for_test(
         inputs.context.as_deref(),
         inputs.patient_context.as_ref(),
         folded,
+        &CancellationToken::new(),
     )
     .await
     .map(|outcome| outcome.text)
@@ -343,6 +368,7 @@ mod preflight_tests {
             None,
             None,
             None,
+            &CancellationToken::new(),
         )
         .await;
         assert_endpoint_offline(result, "Ollama", start);
@@ -364,6 +390,7 @@ mod preflight_tests {
             None,
             None,
             None,
+            &CancellationToken::new(),
         )
         .await
         .expect_err("missing audience must return InvalidInput");
@@ -398,6 +425,7 @@ mod preflight_tests {
             None,
             None,
             None,
+            &CancellationToken::new(),
         )
         .await
         .expect("audience letter ignores oversized custom_letter_prompt");
@@ -421,6 +449,7 @@ mod preflight_tests {
             None,
             None,
             None,
+            &CancellationToken::new(),
         )
         .await
         .expect_err("oversized letter_type must be rejected");
@@ -499,7 +528,18 @@ mod preflight_tests {
         let state_task = Arc::clone(&state);
         let rid_task = recording_id.clone();
         let handle = tokio::spawn(async move {
-            generate_letter_inner(&state_task, None, &rid_task, None, None, None, None, None).await
+            generate_letter_inner(
+                &state_task,
+                None,
+                &rid_task,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &CancellationToken::new(),
+            )
+            .await
         });
 
         // Wait until LLM inference is actually in flight.

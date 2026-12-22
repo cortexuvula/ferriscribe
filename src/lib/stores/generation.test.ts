@@ -1,8 +1,17 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+
+vi.mock('../api/generation', () => ({
+  cancelGeneration: vi.fn(),
+}));
+
+import { cancelGeneration } from '../api/generation';
 import { generation } from './generation.svelte';
+
+const cancelGenerationMock = vi.mocked(cancelGeneration);
 
 describe('GenerationStore', () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     generation.clearError();
     generation.finish();
   });
@@ -10,6 +19,7 @@ describe('GenerationStore', () => {
   it('starts in idle state', () => {
     expect(generation.state.generating).toBeNull();
     expect(generation.state.generatingRecordingId).toBeNull();
+    expect(generation.state.cancelling).toBe(false);
     expect(generation.state.error).toBeNull();
     expect(generation.state.errorRecordingId).toBeNull();
     expect(generation.state.progressStatus).toBeNull();
@@ -21,6 +31,7 @@ describe('GenerationStore', () => {
     generation.startGenerating('soap', 'rec-1');
     expect(generation.state.generating).toBe('soap');
     expect(generation.state.generatingRecordingId).toBe('rec-1');
+    expect(generation.state.cancelling).toBe(false);
     expect(generation.state.error).toBeNull();
     expect(generation.state.errorRecordingId).toBeNull();
   });
@@ -30,6 +41,7 @@ describe('GenerationStore', () => {
     generation.setError('something went wrong');
     expect(generation.state.generating).toBeNull();
     expect(generation.state.generatingRecordingId).toBeNull();
+    expect(generation.state.cancelling).toBe(false);
     expect(generation.state.error).toBe('something went wrong');
     expect(generation.state.errorRecordingId).toBe('rec-1');
     expect(generation.state.lastFailedType).toBe('referral');
@@ -41,6 +53,7 @@ describe('GenerationStore', () => {
     generation.finish();
     expect(generation.state.generating).toBeNull();
     expect(generation.state.generatingRecordingId).toBeNull();
+    expect(generation.state.cancelling).toBe(false);
     expect(generation.state.progressStatus).toBeNull();
     expect(generation.state.error).toBeNull();
     expect(generation.state.errorRecordingId).toBeNull();
@@ -67,5 +80,63 @@ describe('GenerationStore', () => {
     generation.finish();
     generation.startGenerating('letter', 'rec-2');
     expect(generation.state.generatingRecordingId).toBe('rec-2');
+  });
+
+  it('cancel() returns false without invoking backend when idle', async () => {
+    const result = await generation.cancel();
+    expect(result).toBe(false);
+    expect(cancelGenerationMock).not.toHaveBeenCalled();
+  });
+
+  it('cancel() invokes cancelGeneration, sets cancelling, ignores late progress, and prevents double cancel', async () => {
+    let resolveCancel!: (v: boolean) => void;
+    cancelGenerationMock.mockReturnValueOnce(new Promise((r) => (resolveCancel = r)));
+
+    generation.startGenerating('soap', 'rec-1');
+    generation.setProgressStats({ tokens: 42, elapsed_ms: 2000, tokens_per_second: 21 });
+
+    const pending = generation.cancel();
+    expect(generation.state.cancelling).toBe(true);
+    expect(generation.state.progressStatus).toBe('Cancelling…');
+    expect(generation.state.progress).toBeNull();
+
+    // Late progress events while cancelling must not overwrite the cancelling status.
+    generation.setProgress('Soap: generating');
+    generation.setProgressStats({ tokens: 50, elapsed_ms: 2500, tokens_per_second: 20 });
+    expect(generation.state.progressStatus).toBe('Cancelling…');
+    expect(generation.state.progress).toBeNull();
+
+    // Second cancel call while already cancelling is a no-op.
+    expect(await generation.cancel()).toBe(false);
+    expect(cancelGenerationMock).toHaveBeenCalledTimes(1);
+
+    resolveCancel(true);
+    expect(await pending).toBe(true);
+    expect(cancelGenerationMock).toHaveBeenCalledWith('rec-1');
+    expect(generation.state.error).toBeNull();
+    // Stays in cancelling state until the in-flight invoke rejects and calls finish().
+    expect(generation.state.cancelling).toBe(true);
+    generation.finish();
+    expect(generation.state.generating).toBeNull();
+    expect(generation.state.cancelling).toBe(false);
+  });
+
+  it('cancel() finishes cleanly when backend reports no active generation', async () => {
+    cancelGenerationMock.mockResolvedValueOnce(false);
+    generation.startGenerating('referral', 'rec-2');
+    const result = await generation.cancel();
+    expect(result).toBe(false);
+    expect(generation.state.generating).toBeNull();
+    expect(generation.state.generatingRecordingId).toBeNull();
+    expect(generation.state.cancelling).toBe(false);
+    expect(generation.state.error).toBeNull();
+  });
+
+  it('cancel() resets cancelling flag if IPC throws', async () => {
+    cancelGenerationMock.mockRejectedValueOnce(new Error('IPC error'));
+    generation.startGenerating('soap', 'rec-3');
+    await expect(generation.cancel()).rejects.toThrow('IPC error');
+    expect(generation.state.cancelling).toBe(false);
+    expect(generation.state.generating).toBe('soap');
   });
 });

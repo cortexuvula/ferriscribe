@@ -103,6 +103,12 @@ export async function cancelLetterWriter(): Promise<boolean> {
   return invoke<boolean>('cancel_letter_writer');
 }
 
+/** Cancel an in-flight recording document generation (SOAP, referral, letter, synopsis, or peer discussion).
+ *  Returns true if a running generation for `recordingId` was cancelled, or false if none was active. */
+export async function cancelGeneration(recordingId: string): Promise<boolean> {
+  return invoke<boolean>('cancel_generation', { recordingId });
+}
+
 export async function generateSynopsis(
   recordingId: string
 ): Promise<GenerationOutcome> {
