@@ -73,9 +73,27 @@ pub(super) fn decode_tiff_pages(
         if !decoder.more_images() || total_pages >= MAX_COUNTED_IFDS {
             break;
         }
-        decoder
-            .next_image()
-            .map_err(|e| OcrError::ReadError(format!("TIFF frame {}: {e}", page_num + 1)))?;
+        if let Err(e) = decoder.next_image() {
+            if pages.len() >= max_pages {
+                // Already decoded `max_pages` frames; a corrupt trailing IFD
+                // past the cap must not discard the valid pages already read.
+                tracing::warn!(
+                    decoded_pages = pages.len(),
+                    counted_pages = total_pages,
+                    failed_frame = page_num + 1,
+                    "OCR: corrupt trailing TIFF IFD past page cap; keeping decoded pages"
+                );
+                // `more_images()` was true, so at least one additional frame
+                // existed past `total_pages`; record it so callers still emit
+                // the truncation notice when `total_pages == max_pages`.
+                total_pages += 1;
+                break;
+            }
+            return Err(OcrError::ReadError(format!(
+                "TIFF frame {}: {e}",
+                page_num + 1
+            )));
+        }
     }
 
     Ok(DecodedTiffPages { pages, total_pages })
@@ -270,25 +288,9 @@ fn decoding_result_to_rgb_or_rgba(
                 .ok_or_else(|| frame_err("invalid converted CMYK16 RGB buffer"))?;
             Ok(DynamicImage::ImageRgb8(img))
         }
-        (TiffColorType::Palette(8), DecodingResult::U8(buf)) => {
+        (TiffColorType::Palette(bits @ (1 | 2 | 4 | 8)), DecodingResult::U8(buf)) => {
             let cmap = palette.ok_or_else(|| frame_err("missing ColorMap tag"))?;
-            if cmap.len() % 3 != 0 || cmap.is_empty() {
-                return Err(frame_err("invalid ColorMap tag length"));
-            }
-            let n = cmap.len() / 3;
-            if buf.len() < pixel_count {
-                return Err(frame_err("truncated palette index buffer"));
-            }
-            let mut rgb = Vec::with_capacity(pixel_count * 3);
-            for &idx in buf.iter().take(pixel_count) {
-                let i = (idx as usize).min(n - 1);
-                rgb.push((cmap[i] >> 8) as u8);
-                rgb.push((cmap[n + i] >> 8) as u8);
-                rgb.push((cmap[2 * n + i] >> 8) as u8);
-            }
-            let img = RgbImage::from_raw(width, height, rgb)
-                .ok_or_else(|| frame_err("invalid palette RGB buffer"))?;
-            Ok(DynamicImage::ImageRgb8(img))
+            decode_palette_frame(bits, width, height, &buf, cmap, page_num)
         }
         (other, _) => Err(OcrError::ReadError(format!(
             "TIFF frame {page_num}: unsupported color type {other:?}"
@@ -296,9 +298,50 @@ fn decoding_result_to_rgb_or_rgba(
     }
 }
 
-/// Expand packed 1-, 2-, or 4-bit grayscale scanlines (MSB first, byte-aligned
-/// per row) into 8-bit grayscale pixels (`0..=255`).
-fn expand_sub_byte_gray(bit_depth: u8, width: u32, height: u32, buf: &[u8]) -> Option<Vec<u8>> {
+/// Convert 1-, 2-, 4-, or 8-bit palette-indexed TIFF pixel data + `ColorMap`
+/// tag into an 8-bit RGB [`DynamicImage`].
+fn decode_palette_frame(
+    bits: u8,
+    width: u32,
+    height: u32,
+    buf: &[u8],
+    cmap: &[u16],
+    page_num: usize,
+) -> Result<DynamicImage, OcrError> {
+    let frame_err = |msg: &str| OcrError::ReadError(format!("TIFF frame {page_num}: {msg}"));
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| frame_err("dimensions overflow"))?;
+    if !cmap.len().is_multiple_of(3) || cmap.is_empty() {
+        return Err(frame_err("invalid ColorMap tag length"));
+    }
+    let n = cmap.len() / 3;
+    let expanded_indices;
+    let indices: &[u8] = if bits == 8 {
+        if buf.len() < pixel_count {
+            return Err(frame_err("truncated palette index buffer"));
+        }
+        &buf[..pixel_count]
+    } else {
+        expanded_indices = expand_sub_byte_indices(bits, width, height, buf)
+            .ok_or_else(|| frame_err("truncated sub-byte palette index data"))?;
+        &expanded_indices
+    };
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    for &idx in indices.iter().take(pixel_count) {
+        let i = (idx as usize).min(n - 1);
+        rgb.push((cmap[i] >> 8) as u8);
+        rgb.push((cmap[n + i] >> 8) as u8);
+        rgb.push((cmap[2 * n + i] >> 8) as u8);
+    }
+    let img = RgbImage::from_raw(width, height, rgb)
+        .ok_or_else(|| frame_err("invalid palette RGB buffer"))?;
+    Ok(DynamicImage::ImageRgb8(img))
+}
+
+/// Expand packed 1-, 2-, or 4-bit sample scanlines (MSB first, byte-aligned
+/// per row) into raw unscaled per-pixel values (`0..(1 << bit_depth)`).
+fn expand_sub_byte_indices(bit_depth: u8, width: u32, height: u32, buf: &[u8]) -> Option<Vec<u8>> {
     let pixels_per_byte = 8 / usize::from(bit_depth);
     let row_bytes = (width as usize).div_ceil(pixels_per_byte);
     let expected_bytes = row_bytes.checked_mul(height as usize)?;
@@ -307,7 +350,6 @@ fn expand_sub_byte_gray(bit_depth: u8, width: u32, height: u32, buf: &[u8]) -> O
     }
 
     let mask = (1u8 << bit_depth) - 1;
-    let scale = 255 / mask;
     let mut out = Vec::with_capacity((width as usize).checked_mul(height as usize)?);
 
     for row in buf.chunks_exact(row_bytes).take(height as usize) {
@@ -319,10 +361,22 @@ fn expand_sub_byte_gray(bit_depth: u8, width: u32, height: u32, buf: &[u8]) -> O
                 }
                 let shift = 8 - bit_depth * (slot as u8 + 1);
                 let val = (byte >> shift) & mask;
-                out.push(val * scale);
+                out.push(val);
                 emitted += 1;
             }
         }
+    }
+    Some(out)
+}
+
+/// Expand packed 1-, 2-, or 4-bit grayscale scanlines (MSB first, byte-aligned
+/// per row) into 8-bit grayscale pixels (`0..=255`).
+fn expand_sub_byte_gray(bit_depth: u8, width: u32, height: u32, buf: &[u8]) -> Option<Vec<u8>> {
+    let mask = (1u8 << bit_depth) - 1;
+    let scale = 255 / mask;
+    let mut out = expand_sub_byte_indices(bit_depth, width, height, buf)?;
+    for px in &mut out {
+        *px *= scale;
     }
     Some(out)
 }
@@ -479,5 +533,50 @@ pub(super) mod tests {
         assert_eq!(expanded.len(), 20);
         assert_eq!(&expanded[..10], &[255, 0, 255, 0, 255, 0, 255, 0, 255, 255]);
         assert_eq!(&expanded[10..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 255]);
+    }
+
+    /// Regression (#87.10): a corrupt trailing IFD past `max_pages` must NOT
+    /// abort and discard the `max_pages` already-decoded frames.
+    #[test]
+    fn corrupt_trailing_ifd_past_max_pages_keeps_decoded_pages() {
+        let mut raw = build_synthetic_multipage_rgb_tiff(4);
+        // Corrupt the tail of the TIFF where IFD 4 lives (frames 1 and 2 +
+        // their IFDs precede frame 3/4 in TiffEncoder's sequential output).
+        // Truncating the final bytes leaves frame 1 & 2 intact while causing
+        // `next_image()` to fail when traversing trailing IFDs past cap 2.
+        let keep_len = raw.len() * 3 / 4;
+        raw.truncate(keep_len);
+
+        let decoded = decode_tiff_pages(&raw, 2)
+            .expect("corrupt trailing IFD past max_pages must keep decoded frames");
+        assert_eq!(decoded.pages.len(), 2, "must retain both decoded frames");
+        assert!(
+            decoded.total_pages > 2,
+            "must report total_pages > max_pages so truncation notice is preserved (got {})",
+            decoded.total_pages
+        );
+        for (idx, (page_num, png_bytes)) in decoded.pages.iter().enumerate() {
+            assert_eq!(*page_num, idx + 1);
+            assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        }
+    }
+
+    #[test]
+    fn sub_byte_palette_4bit_decodes_to_rgb8() {
+        // 4 pixels wide x 1 high, 4-bit palette indices: [0, 1, 2, 3]
+        let buf = vec![0x01, 0x23];
+        // ColorMap: 4 entries x 3 channels (R[0..4], G[0..4], B[0..4]) as 16-bit values.
+        let cmap: Vec<u16> = vec![
+            0xFF00, 0x0000, 0x0000, 0x8000, // R
+            0x0000, 0xFF00, 0x0000, 0x8000, // G
+            0x0000, 0x0000, 0xFF00, 0x8000, // B
+        ];
+        let img = decode_palette_frame(4, 4, 1, &buf, &cmap, 1)
+            .expect("4-bit palette TIFF should decode")
+            .to_rgb8();
+        assert_eq!(img.get_pixel(0, 0).0, [0xFF, 0x00, 0x00]);
+        assert_eq!(img.get_pixel(1, 0).0, [0x00, 0xFF, 0x00]);
+        assert_eq!(img.get_pixel(2, 0).0, [0x00, 0x00, 0xFF]);
+        assert_eq!(img.get_pixel(3, 0).0, [0x80, 0x80, 0x80]);
     }
 }

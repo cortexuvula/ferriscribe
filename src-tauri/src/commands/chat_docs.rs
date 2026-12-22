@@ -370,19 +370,18 @@ fn is_bm25_stopword(word: &str) -> bool {
 
 /// Extract bounded distinctive query tokens for per-term BM25 fallback when an
 /// implicit-AND natural-language FTS5 query matches no single chunk.
+///
+/// Prioritizes the trailing latest user question lines (non-`[user]` /
+/// `[assistant]` lines) FIRST so Turn 2+ questions are never dropped when
+/// prior-turn context would otherwise exhaust `MAX_TERMS`, then backfills any
+/// remaining budget from prior-turn `[user]` / `[assistant]` anchor lines.
 fn extract_bm25_fallback_terms(query: &str) -> Vec<String> {
     const MAX_TERMS: usize = 16;
     let mut seen = HashSet::new();
     let mut terms = Vec::new();
 
-    for line in query.lines() {
-        let cleaned_line = line
-            .trim()
-            .strip_prefix("[user]")
-            .or_else(|| line.trim().strip_prefix("[assistant]"))
-            .unwrap_or(line);
-
-        for raw in cleaned_line.split(|c: char| !c.is_alphanumeric() && c != '-') {
+    let mut push_tokens = |text: &str| {
+        for raw in text.split(|c: char| !c.is_alphanumeric() && c != '-') {
             let trimmed = raw.trim_matches('-');
             if trimmed.len() < 2 {
                 continue;
@@ -394,9 +393,40 @@ fn extract_bm25_fallback_terms(query: &str) -> Vec<String> {
             if seen.insert(lower.clone()) {
                 terms.push(lower);
                 if terms.len() >= MAX_TERMS {
-                    return terms;
+                    return true;
                 }
             }
+        }
+        false
+    };
+
+    let mut prior_lines: Vec<&str> = Vec::new();
+    let mut current_lines: Vec<&str> = Vec::new();
+    for line in query.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("[user]")
+            .or_else(|| trimmed.strip_prefix("[assistant]"))
+        {
+            prior_lines.push(rest);
+        } else {
+            current_lines.push(trimmed);
+        }
+    }
+
+    // Pass 1: latest user question lines first.
+    for line in current_lines {
+        if push_tokens(line) {
+            return terms;
+        }
+    }
+
+    // Pass 2: backfill remaining budget from prior-turn context (newest-first
+    // so the most recent assistant answer's entity anchors come before older
+    // turns).
+    for line in prior_lines.into_iter().rev() {
+        if push_tokens(line) {
+            return terms;
         }
     }
 
@@ -579,9 +609,24 @@ impl ChatDocIndex {
         self.0.bm25_only
     }
 
-    /// Same document set as when built?
-    pub(crate) fn matches(&self, documents: &[ChatDocumentInput]) -> bool {
-        self.0.key == doc_set_key(documents)
+    /// Whether this cached index can be reused for `documents` under the
+    /// current effective `embeddings` endpoint (`host`, `model`, auth presence).
+    ///
+    /// Returns `false` (triggering a rebuild) when:
+    /// - the document set changed,
+    /// - the effective embedding `(host, model)` or bearer-token presence changed, or
+    /// - the cached index previously degraded to `bm25_only`, so pulling the
+    ///   embedding model or updating settings recovers to hybrid retrieval.
+    pub(crate) fn matches(
+        &self,
+        documents: &[ChatDocumentInput],
+        embeddings: &EmbeddingGenerator,
+    ) -> bool {
+        !self.0.bm25_only
+            && self.0.key == doc_set_key(documents)
+            && self.0.embeddings.host() == embeddings.host()
+            && self.0.embeddings.model() == embeddings.model()
+            && self.0.embeddings.has_bearer_token() == embeddings.has_bearer_token()
     }
 
     fn map_hits(&self, hits: Vec<RagResult>) -> Vec<(String, String)> {
@@ -699,21 +744,29 @@ where
         return Ok(None);
     }
 
-    // 1. Short lock: check for a matching cached index and clone its Arc handle.
-    let cached = {
-        let slot = cache.lock().await;
-        slot.as_ref().filter(|i| i.matches(documents)).cloned()
+    // 1. Resolve the effective embedding target FIRST (without holding `cache`,
+    //    racing cancellation) so cache matching checks the live `(host, model)`
+    //    and auth configuration against the cached index.
+    let embeddings = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(None),
+        res = make_embeddings() => res?,
     };
 
-    // 2. On cache miss, resolve + build WITHOUT holding `cache`, racing cancellation.
+    // 2. Short lock: check for a matching cached index and clone its Arc handle.
+    let cached = {
+        let slot = cache.lock().await;
+        slot.as_ref()
+            .filter(|i| i.matches(documents, &embeddings))
+            .cloned()
+    };
+
+    // 3. On cache miss (new docs, changed embedding host/model/auth, or
+    //    retrying a previously degraded `bm25_only` index), build WITHOUT
+    //    holding `cache`, racing cancellation.
     let index = match cached {
         Some(existing) => existing,
         None => {
-            let embeddings = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(None),
-                res = make_embeddings() => res?,
-            };
             let built = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok(None),
@@ -728,7 +781,7 @@ where
         }
     };
 
-    // 3. Retrieve WITHOUT holding `cache`, racing cancellation.
+    // 4. Retrieve WITHOUT holding `cache`, racing cancellation.
     let retrieval = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(None),
@@ -781,7 +834,14 @@ pub(crate) fn compose_retrieval_query(messages: &[super::chat::ChatMessageInput]
         if text.is_empty() {
             continue;
         }
-        let snippet: String = text.chars().take(cap).collect();
+        // Flatten internal newlines so prior-turn snippets stay strictly on
+        // their `[user]` / `[assistant]` prefixed line (never mistaken for the
+        // trailing latest user question by `extract_bm25_fallback_terms`).
+        let snippet: String = text
+            .chars()
+            .take(cap)
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
         parts.push(format!("[{label}] {snippet}"));
     }
     parts.reverse();
@@ -1489,6 +1549,295 @@ mod tests {
         assert!(
             cache.lock().await.is_none(),
             "cancelled build must not install a partial/stale index"
+        );
+    }
+
+    /// Regression (#87.2): on Turn 2+, `compose_retrieval_query` prepends the
+    /// prior `[user]` / `[assistant]` turn before the latest question.
+    /// `extract_bm25_fallback_terms` MUST extract the latest user question's
+    /// terms FIRST so a long prior turn never consumes `MAX_TERMS = 16` and
+    /// drops the clinician's current question, while still backfilling prior
+    /// anchors for short follow-ups.
+    #[tokio::test]
+    async fn bm25_fallback_prioritizes_latest_question_on_turn_2_and_backfills_referents() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let messages = vec![
+            msg(
+                "user",
+                "Summarize the cardiology workup including echocardiogram stress test holter monitor lipid panel blood pressure",
+            ),
+            msg(
+                "assistant",
+                "Cardiology summary:\nEjection fraction 45 percent, mild mitral regurgitation, normal sinus rhythm, elevated cholesterol, hyperlipidemia, hypertension managed with metoprolol, atorvastatin, and lisinopril.",
+            ),
+            msg("user", "What is current TSH and levothyroxine dose?"),
+        ];
+        let query = compose_retrieval_query(&messages);
+        let terms = extract_bm25_fallback_terms(&query);
+        assert!(terms.len() <= 16, "respects MAX_TERMS: {terms:?}");
+        assert!(
+            terms.contains(&"tsh".to_string()) && terms.contains(&"levothyroxine".to_string()),
+            "latest Turn 2 clinical keywords must survive: {terms:?}"
+        );
+        // Latest-question terms must appear BEFORE prior-turn backfill terms.
+        let tsh_pos = terms.iter().position(|t| t == "tsh").unwrap();
+        let levo_pos = terms.iter().position(|t| t == "levothyroxine").unwrap();
+        assert!(
+            tsh_pos < 4 && levo_pos < 4,
+            "current question terms must lead: {terms:?}"
+        );
+
+        // Short follow-up still backfills anchor terms from the prior turn.
+        let followup_messages = vec![
+            msg("user", "What was his latest creatinine?"),
+            msg(
+                "assistant",
+                "The most recent creatinine (2024-03-12) was 112 umol/L.",
+            ),
+            msg("user", "and the trend before that?"),
+        ];
+        let followup_q = compose_retrieval_query(&followup_messages);
+        let followup_terms = extract_bm25_fallback_terms(&followup_q);
+        assert!(
+            followup_terms.contains(&"trend".to_string())
+                && followup_terms.contains(&"creatinine".to_string()),
+            "anaphoric follow-up must keep its own words AND backfill prior anchors: {followup_terms:?}"
+        );
+
+        // End-to-end BM25-only retrieval on Turn 2 topic switch actually returns
+        // the thyroid chunk instead of cardiology chunks.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let emb = EmbeddingGenerator::new_openai_compatible(Some(&server.uri()), None)
+            .expect("generator");
+        let filler = "routine clinic visit follow up notes ".repeat(90);
+        let index = ChatDocIndex::build(
+            &[
+                doc(
+                    "cardiology.pdf",
+                    &format!(
+                        "{filler}echocardiogram ejection fraction 45 percent metoprolol atorvastatin lisinopril"
+                    ),
+                ),
+                doc(
+                    "endocrine.pdf",
+                    &format!("{filler}thyroid panel TSH 6.8 mIU/L increase levothyroxine dose to 75 mcg daily"),
+                ),
+            ],
+            emb,
+        )
+        .await
+        .expect("bm25 build");
+        assert!(index.is_bm25_only());
+
+        let retrieval = index.retrieve(&query).await.expect("turn 2 retrieve");
+        assert!(
+            retrieval
+                .excerpts
+                .iter()
+                .any(|(name, text)| name == "endocrine.pdf" && text.contains("levothyroxine")),
+            "Turn 2 BM25 retrieval must retrieve endocrine.pdf: {:?}",
+            retrieval.excerpts
+        );
+    }
+
+    /// Regression (#87.8): `ChatDocIndex::matches` and `retrieve_excerpts_cancellable`
+    /// must invalidate when `(host, model)` or bearer presence changes, AND must
+    /// retry/rebuild a previously `bm25_only` index so pulling the model or
+    /// switching embedding settings recovers to full hybrid retrieval.
+    #[tokio::test]
+    async fn cache_invalidates_on_embedding_settings_change_and_recovers_from_bm25_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let failing_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("model not found"))
+            .mount(&failing_server)
+            .await;
+
+        let healthy_server_a = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .and(body_partial_json(
+                serde_json::json!({ "model": "nomic-embed-text" }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "embedding": [1.0, 0.0] }]
+            })))
+            .mount(&healthy_server_a)
+            .await;
+
+        let healthy_server_b = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .and(body_partial_json(serde_json::json!({ "model": "bge-m3" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "embedding": [0.0, 1.0] }]
+            })))
+            .mount(&healthy_server_b)
+            .await;
+
+        let cache = tokio::sync::Mutex::new(None::<ChatDocIndex>);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let docs = vec![doc(
+            "labs.pdf",
+            "Endocrine labs: TSH 6.8 mIU/L, levothyroxine 75 mcg daily",
+        )];
+
+        // 1. Turn 1 against failing endpoint degrades to bm25_only.
+        let fail_uri = failing_server.uri();
+        let r1 = retrieve_excerpts_cancellable(
+            &cache,
+            &docs,
+            "levothyroxine",
+            move || async move {
+                EmbeddingGenerator::new_openai_compatible(Some(&fail_uri), Some("nomic-embed-text"))
+            },
+            &cancel,
+        )
+        .await
+        .expect("turn 1 ok")
+        .expect("turn 1 not cancelled");
+        assert!(r1.bm25_only, "turn 1 must degrade to bm25_only");
+
+        // 2. Turn 2 after switching to healthy_server_a rebuilds and recovers!
+        let uri_a = healthy_server_a.uri();
+        let r2 = retrieve_excerpts_cancellable(
+            &cache,
+            &docs,
+            "levothyroxine",
+            move || async move {
+                EmbeddingGenerator::new_openai_compatible(Some(&uri_a), Some("nomic-embed-text"))
+            },
+            &cancel,
+        )
+        .await
+        .expect("turn 2 ok")
+        .expect("turn 2 not cancelled");
+        assert!(
+            !r2.bm25_only,
+            "switching to working endpoint must rebuild and recover from bm25_only"
+        );
+
+        // 3. Turn 3 with same docs + same (host, model) hits the cache (only 1
+        //    query embed call, no chunk re-embed).
+        let before_reqs = healthy_server_a
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .len();
+        let uri_a2 = healthy_server_a.uri();
+        let r3 = retrieve_excerpts_cancellable(
+            &cache,
+            &docs,
+            "TSH",
+            move || async move {
+                EmbeddingGenerator::new_openai_compatible(Some(&uri_a2), Some("nomic-embed-text"))
+            },
+            &cancel,
+        )
+        .await
+        .expect("turn 3 ok")
+        .expect("turn 3 not cancelled");
+        assert!(!r3.bm25_only);
+        let after_reqs = healthy_server_a
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .len();
+        assert_eq!(
+            after_reqs - before_reqs,
+            1,
+            "matching cache hit should issue only the query embedding, not re-embed chunks"
+        );
+
+        // 4. Turn 4 changing embedding model (and/or host) invalidates cache
+        //    and rebuilds against healthy_server_b with `bge-m3`.
+        let uri_b = healthy_server_b.uri();
+        let r4 = retrieve_excerpts_cancellable(
+            &cache,
+            &docs,
+            "TSH",
+            move || async move {
+                EmbeddingGenerator::new_openai_compatible(Some(&uri_b), Some("bge-m3"))
+            },
+            &cancel,
+        )
+        .await
+        .expect("turn 4 ok")
+        .expect("turn 4 not cancelled");
+        assert!(!r4.bm25_only);
+        assert!(
+            healthy_server_b
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .len()
+                >= 2,
+            "model/host change must invalidate cache and embed chunks + query on new endpoint"
+        );
+
+        // 5. Same (host, model) recovery after transient bm25_only (e.g. user
+        //    ran `ollama pull nomic-embed-text` without changing settings).
+        let dynamic_server = MockServer::start().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_resp = Arc::clone(&attempts);
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(move |_req: &wiremock::Request| {
+                if attempts_resp.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(404).set_body_string("model not pulled yet")
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "data": [{ "embedding": [0.5, 0.5] }]
+                    }))
+                }
+            })
+            .mount(&dynamic_server)
+            .await;
+
+        let dyn_cache = tokio::sync::Mutex::new(None::<ChatDocIndex>);
+        let dyn_uri1 = dynamic_server.uri();
+        let first = retrieve_excerpts_cancellable(
+            &dyn_cache,
+            &docs,
+            "TSH",
+            move || async move {
+                EmbeddingGenerator::new_openai_compatible(Some(&dyn_uri1), Some("nomic-embed-text"))
+            },
+            &cancel,
+        )
+        .await
+        .expect("first ok")
+        .expect("first some");
+        assert!(first.bm25_only);
+
+        let dyn_uri2 = dynamic_server.uri();
+        let second = retrieve_excerpts_cancellable(
+            &dyn_cache,
+            &docs,
+            "TSH",
+            move || async move {
+                EmbeddingGenerator::new_openai_compatible(Some(&dyn_uri2), Some("nomic-embed-text"))
+            },
+            &cancel,
+        )
+        .await
+        .expect("second ok")
+        .expect("second some");
+        assert!(
+            !second.bm25_only,
+            "previously bm25_only cache must retry and recover once model becomes available"
         );
     }
 }

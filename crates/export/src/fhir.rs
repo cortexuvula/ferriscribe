@@ -84,6 +84,45 @@ fn non_empty_metadata_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -
     None
 }
 
+/// Validate a FHIR R4 `date` string (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`).
+///
+/// Rejects non-ISO formats (e.g. `"04/19/1982"`, `"April 19, 1982"`), year
+/// `0000`, missing zero-padding, timestamps, and impossible calendar dates
+/// (e.g. `"1982-02-30"`). Returns the trimmed valid date string, or `None`.
+fn normalize_fhir_birth_date(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let parse_digits = |slice: &[u8]| -> Option<u32> {
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
+    };
+
+    match bytes.len() {
+        4 => {
+            let year = parse_digits(bytes)?;
+            (year >= 1).then(|| s.to_string())
+        }
+        7 if bytes[4] == b'-' => {
+            let year = parse_digits(&bytes[0..4])?;
+            let month = parse_digits(&bytes[5..7])?;
+            (year >= 1 && (1..=12).contains(&month)).then(|| s.to_string())
+        }
+        10 if bytes[4] == b'-' && bytes[7] == b'-' => {
+            let year = parse_digits(&bytes[0..4])?;
+            let month = parse_digits(&bytes[5..7])?;
+            let day = parse_digits(&bytes[8..10])?;
+            if year < 1 {
+                return None;
+            }
+            let year_i32 = i32::try_from(year).ok()?;
+            chrono::NaiveDate::from_ymd_opt(year_i32, month, day).map(|_| s.to_string())
+        }
+        _ => None,
+    }
+}
+
 fn normalize_fhir_gender(raw: &str) -> Option<String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "m" | "male" | "man" => Some("male".to_string()),
@@ -114,7 +153,8 @@ impl PatientInfo {
         let name = recording_patient_name(recording)
             .map(str::to_string)
             .or_else(|| lookup(&["patient_name", "name"]));
-        let birth_date = lookup(&["birth_date", "birthDate", "dob", "date_of_birth"]);
+        let birth_date = lookup(&["birth_date", "birthDate", "dob", "date_of_birth"])
+            .and_then(|raw| normalize_fhir_birth_date(&raw));
         let gender = lookup(&["gender", "sex"]).and_then(|raw| normalize_fhir_gender(&raw));
         let identifier = lookup(&["identifier", "mrn", "phn"]);
 
@@ -206,8 +246,7 @@ impl FhirExporter {
         if let Some(bd) = patient
             .birth_date
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(normalize_fhir_birth_date)
         {
             patient_resource["birthDate"] = json!(bd);
         }
@@ -655,5 +694,88 @@ mod tests {
             .as_array()
             .expect("Encounter.diagnosis populated");
         assert_eq!(diagnoses.len(), 3);
+    }
+
+    /// Regression (#87.15): FHIR R4 `Patient.birthDate` must conform to ISO
+    /// `YYYY(-MM(-DD)?)?` — non-ISO dates like `"04/19/1982"` or impossible
+    /// calendar dates must be omitted.
+    #[test]
+    fn birth_date_validates_iso_fhir_format_and_omits_invalid() {
+        for valid in ["1982", "1982-04", "1982-04-19", "  2000-02-29  "] {
+            assert_eq!(
+                normalize_fhir_birth_date(valid).as_deref(),
+                Some(valid.trim()),
+                "expected valid FHIR date: {valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "04/19/1982",
+            "1982/04/19",
+            "April 19, 1982",
+            "1982-4-9",
+            "1982-13-01",
+            "1982-02-30",
+            "0000-01-01",
+            "1982-04-19T00:00:00Z",
+        ] {
+            assert_eq!(
+                normalize_fhir_birth_date(invalid),
+                None,
+                "expected invalid FHIR date to be rejected: {invalid:?}"
+            );
+        }
+
+        // `from_recording` drops non-ISO metadata DOB.
+        let mut rec = make_recording();
+        rec.metadata = json!({
+            "patient_context": {
+                "dob": "04/19/1982",
+                "sex": "M"
+            }
+        });
+        let info = PatientInfo::from_recording(&rec);
+        assert_eq!(info.birth_date, None);
+        assert_eq!(info.gender.as_deref(), Some("male"));
+
+        // Direct `export_bundle` also omits an invalid `PatientInfo.birth_date`.
+        let bytes = FhirExporter::export_bundle(
+            &rec,
+            PatientInfo {
+                birth_date: Some("04/19/1982".to_string()),
+                ..Default::default()
+            },
+            PractitionerInfo::default(),
+        )
+        .expect("export ok");
+        let bundle: FhirBundle = serde_json::from_slice(&bytes).expect("valid bundle");
+        let patient_res = bundle
+            .entry
+            .iter()
+            .find(|e| e.resource["resourceType"] == "Patient")
+            .expect("Patient resource");
+        assert!(
+            patient_res.resource.get("birthDate").is_none(),
+            "invalid birthDate must be omitted: {}",
+            patient_res.resource
+        );
+
+        // Partial ISO precision (`YYYY-MM`) is accepted and emitted.
+        let bytes_ym = FhirExporter::export_bundle(
+            &rec,
+            PatientInfo {
+                birth_date: Some("1982-04".to_string()),
+                ..Default::default()
+            },
+            PractitionerInfo::default(),
+        )
+        .expect("export ok");
+        let bundle_ym: FhirBundle = serde_json::from_slice(&bytes_ym).expect("valid bundle");
+        let patient_ym = bundle_ym
+            .entry
+            .iter()
+            .find(|e| e.resource["resourceType"] == "Patient")
+            .expect("Patient resource");
+        assert_eq!(patient_ym.resource["birthDate"], "1982-04");
     }
 }

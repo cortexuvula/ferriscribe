@@ -113,4 +113,24 @@ mod tests {
         assert_eq!(strip_markdown("take _with_ food"), "take with food");
         assert_eq!(clean_text("take _with_ food"), "take with food");
     }
+
+    /// Pins `clean_text`'s line-oriented fence unwrapper (#86.5) across
+    /// 4-backtick nested fences, single-line fences, mid-line backticks, and
+    /// unclosed `max_tokens`-truncated fences.
+    #[test]
+    fn clean_text_fenced_code_edge_cases() {
+        assert_eq!(
+            clean_text("````markdown\nline1\n```text\ninner\n```\nline2\n````"),
+            "line1\ninner\nline2"
+        );
+        assert_eq!(clean_text("```single line```"), "single line");
+        assert_eq!(
+            clean_text("```text\nSubjective:\n- truncated before close"),
+            "Subjective:\n- truncated before close"
+        );
+        assert_eq!(
+            clean_text("```\nends with ```\nkept\n```"),
+            "ends with ```\nkept"
+        );
+    }
 }

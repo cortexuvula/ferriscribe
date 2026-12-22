@@ -911,12 +911,14 @@ fn install_pdfium_from_tgz_bytes(
 /// producing a torn archive or a library bound mid-rewrite.
 static PDFIUM_ENSURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Ensure the pdfium library is present and integrity-verified in
-/// `{data_dir}/pdfium/` (`0700` on Unix), downloading + extracting it (and
-/// ad-hoc signing on macOS) if missing, stale, or tampered. Returns the
-/// directory containing the verified lib. Fails closed immediately if the
-/// cache directory itself is a symlink.
-pub async fn ensure_pdfium_available(data_dir: &Path) -> Result<std::path::PathBuf, String> {
+/// Verify a cached pdfium directory on a blocking thread, refusing symlinks
+/// and tightening directory permissions to `0700` on Unix. Returns
+/// `Ok(Some((pdfium_dir, verified_lib_path)))` on cache hit, `Ok(None)` on
+/// miss, or `Err` if the cache path is a symlink / non-directory.
+fn check_cached_pdfium_verified_blocking(
+    data_dir: &Path,
+    prepare_dir_on_miss: bool,
+) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>, String> {
     let pdfium_dir = data_dir.join("pdfium");
     if let Ok(meta) = std::fs::symlink_metadata(&pdfium_dir)
         && (meta.file_type().is_symlink() || !meta.is_dir())
@@ -924,22 +926,51 @@ pub async fn ensure_pdfium_available(data_dir: &Path) -> Result<std::path::PathB
         return Err("refusing symlinked or non-directory pdfium cache".into());
     }
 
-    // Fast path before taking the lock (uncontended once cached and verified).
-    if let Some(dir) = cached_pdfium_dir(data_dir) {
-        ensure_private_pdfium_dir(&dir).map_err(|e| format!("tighten pdfium dir: {e}"))?;
-        return Ok(dir);
-    }
-    let _guard = PDFIUM_ENSURE_LOCK.lock().await;
-    // Re-check after acquiring: another task may have completed the download
-    // while we waited.
-    if let Some(dir) = cached_pdfium_dir(data_dir) {
-        ensure_private_pdfium_dir(&dir).map_err(|e| format!("tighten pdfium dir: {e}"))?;
-        return Ok(dir);
+    if let Ok(verified_lib_path) = verify_pdfium_dir(&pdfium_dir) {
+        ensure_private_pdfium_dir(&pdfium_dir).map_err(|e| format!("tighten pdfium dir: {e}"))?;
+        return Ok(Some((pdfium_dir, verified_lib_path)));
     }
 
-    // Create/verify the private 0700 cache dir before hitting the network so
-    // a symlinked cache dir fails closed without downloading anything.
-    ensure_private_pdfium_dir(&pdfium_dir).map_err(|e| format!("create pdfium dir: {e}"))?;
+    if prepare_dir_on_miss {
+        // Create/verify the private 0700 cache dir before hitting the network so
+        // a symlinked cache dir fails closed without downloading anything.
+        ensure_private_pdfium_dir(&pdfium_dir).map_err(|e| format!("create pdfium dir: {e}"))?;
+    }
+    Ok(None)
+}
+
+/// Internal helper shared by [`ensure_pdfium_available`] and
+/// [`ensure_pdfium_initialized`]. Runs all cache-verification filesystem work
+/// (including the ~25 MB SHA-256 check) on `tokio::task::spawn_blocking` and
+/// returns `(pdfium_dir, verified_lib_path)` so [`ensure_pdfium_initialized`]
+/// does not hash the library a second time before `dlopen` (#85.8).
+async fn ensure_pdfium_available_verified(
+    data_dir: &Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    // Fast path before taking the lock (uncontended once cached and verified).
+    let data_dir_fast = data_dir.to_path_buf();
+    if let Some(hit) = tokio::task::spawn_blocking(move || {
+        check_cached_pdfium_verified_blocking(&data_dir_fast, false)
+    })
+    .await
+    .map_err(|e| format!("pdfium cache check task failed: {e}"))??
+    {
+        return Ok(hit);
+    }
+
+    let _guard = PDFIUM_ENSURE_LOCK.lock().await;
+    // Re-check after acquiring: another task may have completed the download
+    // while we waited, and ensure the private 0700 cache dir exists before
+    // touching the network.
+    let data_dir_locked = data_dir.to_path_buf();
+    if let Some(hit) = tokio::task::spawn_blocking(move || {
+        check_cached_pdfium_verified_blocking(&data_dir_locked, true)
+    })
+    .await
+    .map_err(|e| format!("pdfium cache check task failed: {e}"))??
+    {
+        return Ok(hit);
+    }
 
     let (asset, member, lib_name) = pdfium_target();
 
@@ -961,17 +992,41 @@ pub async fn ensure_pdfium_available(data_dir: &Path) -> Result<std::path::PathB
     // (on macOS) ad-hoc sign, hash, and publish atomically. Archive
     // decompression, codesign, and SHA-256 hashing are synchronous CPU/disk
     // work — keep them off the tokio worker.
-    let bin_path = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
-        install_pdfium_from_tgz_bytes(&pdfium_dir, &bytes, asset, member, lib_name, expected, true)
-    })
+    let pdfium_dir = data_dir.join("pdfium");
+    let (bin_dir, verified_lib_path) = tokio::task::spawn_blocking(
+        move || -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+            let dir = install_pdfium_from_tgz_bytes(
+                &pdfium_dir,
+                &bytes,
+                asset,
+                member,
+                lib_name,
+                expected,
+                true,
+            )?;
+            let lib_path = dir.join(lib_name);
+            Ok((dir, lib_path))
+        },
+    )
     .await
     .map_err(|e| format!("pdfium extract task failed: {e}"))??;
-    tracing::info!(path = %bin_path.display(), "pdfium ready");
-    Ok(bin_path)
+    tracing::info!(path = %bin_dir.display(), "pdfium ready");
+    Ok((bin_dir, verified_lib_path))
+}
+
+/// Ensure the pdfium library is present and integrity-verified in
+/// `{data_dir}/pdfium/` (`0700` on Unix), downloading + extracting it (and
+/// ad-hoc signing on macOS) if missing, stale, or tampered. Returns the
+/// directory containing the verified lib. Fails closed immediately if the
+/// cache directory itself is a symlink.
+pub async fn ensure_pdfium_available(data_dir: &Path) -> Result<std::path::PathBuf, String> {
+    let (dir, _) = ensure_pdfium_available_verified(data_dir).await?;
+    Ok(dir)
 }
 
 /// The pdfium dir, if the cache directory, stamps, and library all pass
 /// non-symlink + SHA-256 integrity verification for [`PDFIUM_BIN_VERSION`].
+#[cfg(test)]
 fn cached_pdfium_dir(data_dir: &Path) -> Option<std::path::PathBuf> {
     let pdfium_dir = data_dir.join("pdfium");
     verify_pdfium_dir(&pdfium_dir).ok().map(|_| pdfium_dir)
@@ -984,16 +1039,20 @@ pub async fn ensure_pdfium_initialized(data_dir: &Path) -> Result<(), String> {
     if PDFIUM.get().is_some() {
         return Ok(());
     }
-    let lib_dir = ensure_pdfium_available(data_dir).await?;
-    if let Err(e) = init_pdfium(&lib_dir) {
-        // A cached lib that fails to verify or bind would otherwise fail
-        // forever. Clear the stamps so the next call re-fetches a fresh copy.
-        let _ = std::fs::remove_file(lib_dir.join(PDFIUM_VERSION_FILE));
-        let _ = std::fs::remove_file(lib_dir.join(PDFIUM_INTEGRITY_FILE));
-        Err(e)
-    } else {
-        Ok(())
-    }
+    let (lib_dir, verified_lib_path) = ensure_pdfium_available_verified(data_dir).await?;
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = bind_verified_pdfium(&lib_dir, &verified_lib_path) {
+            // A cached lib that fails to bind would otherwise fail forever.
+            // Clear the stamps so the next call re-fetches a fresh copy.
+            let _ = std::fs::remove_file(lib_dir.join(PDFIUM_VERSION_FILE));
+            let _ = std::fs::remove_file(lib_dir.join(PDFIUM_INTEGRITY_FILE));
+            Err(e)
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| format!("pdfium init task failed: {e}"))?
 }
 
 /// Extract a single `member` from in-memory `.tgz` bytes to a new file `dest`.
@@ -1050,13 +1109,16 @@ fn ad_hoc_sign(lib: &Path) -> Result<(), String> {
     let _ = std::process::Command::new("xattr")
         .args(["-cr"])
         .arg(lib)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
     let status = std::process::Command::new("codesign")
         .args(["--force", "--options", "runtime", "--sign", "-"])
         .arg(lib)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .status()
         .map_err(|e| format!("run codesign: {e}"))?;
     if !status.success() {
@@ -1072,6 +1134,21 @@ fn ad_hoc_sign(lib: &Path) -> Result<(), String> {
 /// single `spawn_blocking` closure, so the lock is held briefly and serially.
 static PDFIUM: OnceLock<Mutex<Pdfium>> = OnceLock::new();
 
+/// Bind pdfium after [`verify_pdfium_dir`] has already succeeded for `lib_dir`.
+fn bind_verified_pdfium(lib_dir: &Path, verified_lib_path: &Path) -> Result<(), String> {
+    if PDFIUM.get().is_some() {
+        return Ok(());
+    }
+    let lib_path = Pdfium::pdfium_platform_library_name_at_path(lib_dir);
+    if lib_path != verified_lib_path {
+        return Err("pdfium library path mismatch against verified binary".into());
+    }
+    let bindings = Pdfium::bind_to_library(lib_path)
+        .map_err(|e| format!("pdfium bind_to_library({:?}): {e}", lib_dir))?;
+    let _ = PDFIUM.set(Mutex::new(Pdfium::new(bindings)));
+    Ok(())
+}
+
 /// Bind pdfium from a directory containing the verified platform library.
 /// Idempotent. Enforces non-symlink + SHA-256 verification before `dlopen`.
 /// Usually called by [`ensure_pdfium_initialized`]; exposed for tests that want
@@ -1081,14 +1158,7 @@ pub fn init_pdfium(lib_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     let verified_lib_path = verify_pdfium_dir(lib_dir)?;
-    let lib_path = Pdfium::pdfium_platform_library_name_at_path(lib_dir);
-    if lib_path != verified_lib_path {
-        return Err("pdfium library path mismatch against verified binary".into());
-    }
-    let bindings = Pdfium::bind_to_library(lib_path)
-        .map_err(|e| format!("pdfium bind_to_library({:?}): {e}", lib_dir))?;
-    let _ = PDFIUM.set(Mutex::new(Pdfium::new(bindings)));
-    Ok(())
+    bind_verified_pdfium(lib_dir, &verified_lib_path)
 }
 
 /// Render selected (or all, up to `max_pages`) pages of `pdf_path` to in-memory
@@ -1167,6 +1237,58 @@ fn render_pdf_pages(pdf_path: &Path) -> Result<RenderedPdfPages, String> {
     render_pdf_pages_selected(pdf_path, None, MAX_PDF_OCR_PAGES)
 }
 
+/// Extract native text per page across the PDF's real page count (#87.3).
+///
+/// Unlike `pdf_extract::extract_text_by_pages` (which stops silently at the
+/// first page `k` that hits a font/CMap/stream error, dropping pages `k..=N`),
+/// this loads the document once via `pdf_extract::Document::load`, obtains the
+/// true page count from `doc.get_pages().len()`, and extracts every page
+/// `1..=N` individually with per-page error and panic isolation. Any page that
+/// fails native extraction yields `""` so it is classified as sparse and routed
+/// to pdfium OCR instead of silently dropped.
+fn extract_native_pdf_pages(
+    path: &Path,
+    file_ext: &'static str,
+) -> Result<Vec<String>, pdf_extract::OutputError> {
+    let mut doc = pdf_extract::Document::load(path)?;
+    if doc.is_encrypted() {
+        doc.decrypt("")?;
+    }
+
+    let real_total_pages = doc.get_pages().len();
+    if real_total_pages == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut pages = Vec::with_capacity(real_total_pages);
+    let mut failed_pages = 0usize;
+    for page_num in 1..=(real_total_pages as u32) {
+        let mut page_text = String::new();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut output = pdf_extract::PlainTextOutput::new(&mut page_text);
+            pdf_extract::output_doc_page(&doc, &mut output, page_num)
+        }));
+        match outcome {
+            Ok(Ok(())) => pages.push(page_text.trim().to_string()),
+            Ok(Err(_)) | Err(_) => {
+                failed_pages += 1;
+                pages.push(String::new());
+            }
+        }
+    }
+
+    if failed_pages > 0 {
+        tracing::warn!(
+            file_ext = %file_ext,
+            total_pages = real_total_pages,
+            failed_pages,
+            "OCR: native PDF text extraction failed on some pages; routing them to pdfium OCR"
+        );
+    }
+
+    Ok(pages)
+}
+
 /// Process a single PDF file using per-page text extraction + selective pdfium
 /// rasterization for sparse/scanned pages.
 ///
@@ -1193,13 +1315,13 @@ where
     let path_buf = path.to_path_buf();
     let extracted = tokio::task::spawn_blocking(move || {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pdf_extract::extract_text_by_pages(&path_buf)
+            extract_native_pdf_pages(&path_buf, file_ext)
         }))
     })
     .await;
 
     let native_pages: Vec<String> = match extracted {
-        Ok(Ok(Ok(pages))) => pages.into_iter().map(|p| p.trim().to_string()).collect(),
+        Ok(Ok(Ok(pages))) => pages,
         Ok(Ok(Err(e))) => {
             let err_str = e.to_string();
             let msg = if err_str.to_lowercase().contains("password")
@@ -1338,9 +1460,11 @@ where
         };
     }
 
-    // Case 3: Some or all pages are sparse (scanned, fax-stamped, watermarked).
+    // Case 3: Some or all pages are sparse (scanned, fax-stamped, watermarked,
+    // or failed native text extraction).
     let total_sparse = sparse_pages.len();
     let pages_to_ocr: Vec<usize> = sparse_pages.iter().copied().take(max_ocr_pages).collect();
+    let requested_set: std::collections::HashSet<usize> = pages_to_ocr.iter().copied().collect();
     let truncated_sparse = total_sparse.saturating_sub(pages_to_ocr.len());
 
     tracing::info!(
@@ -1360,8 +1484,10 @@ where
 
     match render_res {
         Ok(Ok(rendered)) => {
+            let rendered_total_pages = rendered.total_pages;
             let mut rendered_map: HashMap<usize, Vec<u8>> = rendered.pages.into_iter().collect();
-            let mut output_pages: Vec<String> = Vec::with_capacity(total_pages + 1);
+            let effective_total_pages = total_pages.max(rendered_total_pages);
+            let mut output_pages: Vec<String> = Vec::with_capacity(effective_total_pages + 1);
             let mut included_pages: usize = 0;
             let mut ocr_done: usize = 0;
 
@@ -1393,19 +1519,72 @@ where
                     output_pages.push(format!("--- Page {page_num} ---\n{page_text}"));
                     included_pages += 1;
                     ocr_done += 1;
+                } else if requested_set.contains(&page_num) {
+                    // #87.9: requested non-truncated page absent from pdfium
+                    // output — emit a page-level fallback notice instead of
+                    // silently dropping the page, preserving any native text.
+                    tracing::warn!(
+                        file_ext = %file_ext,
+                        page = page_num,
+                        rendered_total_pages,
+                        "OCR: requested PDF page was not rendered by pdfium"
+                    );
+                    let notice = "[Page could not be rendered for OCR.]";
+                    let page_text = if !native_text.is_empty() {
+                        format!("{native_text}\n{notice}")
+                    } else {
+                        notice.to_string()
+                    };
+                    output_pages.push(format!("--- Page {page_num} ---\n{page_text}"));
+                    included_pages += 1;
                 }
                 // Sparse pages past `max_ocr_pages` are omitted here and
                 // surfaced via the truncation notice below.
             }
 
-            if truncated_sparse > 0 {
-                if total_sparse == total_pages {
+            // #87.3 defense-in-depth: if pdfium reported more pages than the
+            // native parser discovered, OCR any trailing rendered pages and
+            // account for remaining unrendered trailing pages in the truncation
+            // notice rather than silently dropping them.
+            let mut unrendered_extra = 0usize;
+            if rendered_total_pages > total_pages {
+                for page_num in (total_pages + 1)..=rendered_total_pages {
+                    if let Some(png_bytes) = rendered_map.remove(&page_num) {
+                        let page_text =
+                            match ocr_image_bytes(&png_bytes, "png", ocr_model, provider).await {
+                                Ok(t) if !t.is_empty() => t,
+                                Ok(_) => "[No text detected on this page.]".to_string(),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        file_ext = %file_ext,
+                                        page = page_num,
+                                        error_kind = ocr_error_category(&e),
+                                        "OCR: page failed"
+                                    );
+                                    format!("[Page OCR failed: {e}]")
+                                }
+                            };
+                        output_pages.push(format!("--- Page {page_num} ---\n{page_text}"));
+                        included_pages += 1;
+                        ocr_done += 1;
+                    } else {
+                        unrendered_extra += 1;
+                    }
+                }
+            }
+
+            let effective_total_sparse =
+                total_sparse + rendered_total_pages.saturating_sub(total_pages);
+            let effective_truncated_sparse = truncated_sparse + unrendered_extra;
+
+            if effective_truncated_sparse > 0 {
+                if effective_total_sparse == effective_total_pages {
                     output_pages.push(format!(
-                        "[Truncated: only the first {ocr_done} of {total_pages} pages were OCR'd.]"
+                        "[Truncated: only the first {ocr_done} of {effective_total_pages} pages were OCR'd.]"
                     ));
                 } else {
                     output_pages.push(format!(
-                        "[Truncated: only the first {ocr_done} of {total_sparse} scanned pages were OCR'd.]"
+                        "[Truncated: only the first {ocr_done} of {effective_total_sparse} scanned pages were OCR'd.]"
                     ));
                 }
             }
@@ -1413,7 +1592,7 @@ where
             let text = output_pages.join("\n\n");
             tracing::info!(
                 file_ext = %file_ext,
-                total_pages,
+                total_pages = effective_total_pages,
                 pages = included_pages,
                 ocr_pages = ocr_done,
                 chars = text.len(),
@@ -1438,7 +1617,9 @@ where
 
             // Pdfium is unavailable (e.g. offline), but some/all pages have
             // native text — preserve native text rather than losing the whole
-            // document, and flag completely blank scanned pages explicitly.
+            // document, and flag EVERY sparse page (`page_needs_ocr == true`,
+            // including fax-stamped/watermarked pages with short headers) with
+            // `{msg}` so scanned content is never silently dropped (#87.4).
             tracing::warn!(
                 file_ext = %file_ext,
                 total_pages,
@@ -1449,7 +1630,7 @@ where
             if total_pages == 1 {
                 return OcrPageResult {
                     filename,
-                    text: native_pages[0].clone(),
+                    text: format!("{}\n{msg}", native_pages[0]),
                     page_count: 1,
                 };
             }
@@ -1457,10 +1638,13 @@ where
             let mut recovered_pages = 0usize;
             for (idx, native_text) in native_pages.iter().enumerate() {
                 let page_num = idx + 1;
-                if native_text.is_empty() {
+                if !page_needs_ocr(native_text) {
+                    output_pages.push(format!("--- Page {page_num} ---\n{native_text}"));
+                    recovered_pages += 1;
+                } else if native_text.is_empty() {
                     output_pages.push(format!("--- Page {page_num} ---\n{msg}"));
                 } else {
-                    output_pages.push(format!("--- Page {page_num} ---\n{native_text}"));
+                    output_pages.push(format!("--- Page {page_num} ---\n{native_text}\n{msg}"));
                     recovered_pages += 1;
                 }
             }
@@ -3662,5 +3846,331 @@ mod tests {
         .await;
         assert_eq!(blank_res.page_count, 0);
         assert_eq!(blank_res.text, PDFIUM_UNAVAILABLE_MSG);
+    }
+
+    /// Regression (#87.3): when page `k` fails native extraction (where
+    /// `pdf_extract::extract_text_by_pages` stops early and drops pages `k..=N`),
+    /// `process_pdf_file` must still detect the real page count, keep native text
+    /// on extractable pages, and route unextractable pages through pdfium OCR
+    /// (respecting `max_ocr_pages` + truncation notice).
+    #[tokio::test]
+    async fn hybrid_pdf_routes_unextractable_page_to_pdfium_instead_of_dropping_trailing_pages() {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("early-stop.pdf");
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let media_box = Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(612),
+            Object::Integer(792),
+        ]);
+
+        // Page 1: rich native digital text with its own MediaBox.
+        let p1_content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![72.into(), 720.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Page one digital consult note with sufficient clinical text to pass the native threshold.",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let p1_stream = doc.add_object(Stream::new(dictionary! {}, p1_content.encode().unwrap()));
+        let p1_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => media_box.clone(),
+            "Resources" => resources_id,
+            "Contents" => p1_stream,
+        });
+
+        // Page 2: missing MediaBox (no inherited MediaBox on Pages node either)
+        // so `pdf_extract::output_doc_page` fails/panics on page 2 — exactly the
+        // early-stop trigger where `pdf_extract::extract_text_by_pages` used to
+        // stop at page 1 and silently drop pages 2 and 3.
+        let p2_stream = doc.add_object(Stream::new(dictionary! {}, vec![]));
+        let p2_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => p2_stream,
+        });
+
+        // Page 3: also missing MediaBox (trailing unextractable page).
+        let p3_stream = doc.add_object(Stream::new(dictionary! {}, vec![]));
+        let p3_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => p3_stream,
+        });
+
+        let pages = Dictionary::from_iter([
+            ("Type", Object::Name(b"Pages".to_vec())),
+            (
+                "Kids",
+                Object::Array(vec![
+                    Object::Reference(p1_id),
+                    Object::Reference(p2_id),
+                    Object::Reference(p3_id),
+                ]),
+            ),
+            ("Count", Object::Integer(3)),
+        ]);
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&path).unwrap();
+
+        // Full OCR of both unextractable trailing pages 2 and 3.
+        let mock = Arc::new(SequentialVisionProvider::new([
+            "OCR recovered page 2 labs",
+            "OCR recovered page 3 meds",
+        ]));
+        let provider: Arc<dyn AiProvider> = mock.clone();
+        let requested = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let requested_clone = requested.clone();
+
+        let result = process_pdf_file(
+            &path,
+            "early-stop.pdf".to_string(),
+            "pdf",
+            "glm-ocr",
+            &provider,
+            MAX_PDF_OCR_PAGES,
+            move |_, targets, _| {
+                let pages = targets.expect("targets").to_vec();
+                *requested_clone.lock().unwrap() = pages.clone();
+                Ok(RenderedPdfPages {
+                    pages: pages.into_iter().map(|p| (p, tiny_png_bytes())).collect(),
+                    total_pages: 3,
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(*requested.lock().unwrap(), vec![2, 3]);
+        assert_eq!(mock.call_count(), 2);
+        assert_eq!(result.page_count, 3);
+        assert!(result.text.contains("Page one digital consult note"));
+        assert!(
+            result
+                .text
+                .contains("--- Page 2 ---\nOCR recovered page 2 labs")
+        );
+        assert!(
+            result
+                .text
+                .contains("--- Page 3 ---\nOCR recovered page 3 meds")
+        );
+
+        // With `max_ocr_pages = 1`, page 2 is OCR'd and page 3 triggers truncation notice.
+        let mock_cap = Arc::new(SequentialVisionProvider::new(["OCR recovered page 2 labs"]));
+        let provider_cap: Arc<dyn AiProvider> = mock_cap.clone();
+        let capped = process_pdf_file(
+            &path,
+            "early-stop.pdf".to_string(),
+            "pdf",
+            "glm-ocr",
+            &provider_cap,
+            1,
+            |_, targets, cap| {
+                let pages: Vec<usize> = targets.unwrap().iter().copied().take(cap).collect();
+                assert_eq!(pages, vec![2]);
+                Ok(RenderedPdfPages {
+                    pages: pages.into_iter().map(|p| (p, tiny_png_bytes())).collect(),
+                    total_pages: 3,
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(capped.page_count, 2);
+        assert!(capped.text.contains("Page one digital consult note"));
+        assert!(capped.text.contains("OCR recovered page 2 labs"));
+        assert!(
+            capped
+                .text
+                .contains("[Truncated: only the first 1 of 2 scanned pages were OCR'd.]"),
+            "expected truncation notice, got: {}",
+            capped.text
+        );
+    }
+
+    /// Regression (#87.4): when pdfium is unavailable on fax-stamped PDFs where
+    /// `page_needs_ocr(native_text)` is true (even though `!native_text.is_empty()`),
+    /// both 1-page and multi-page PDFs must append `PDFIUM_UNAVAILABLE_MSG` for
+    /// every sparse page instead of silently returning only fax headers.
+    #[tokio::test]
+    async fn fax_stamped_pdf_when_pdfium_unavailable_flags_every_sparse_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider: Arc<dyn AiProvider> = Arc::new(NullProvider);
+
+        // 1-page fax-stamped PDF
+        let one_page = dir.path().join("fax-1p.pdf");
+        write_multipage_text_pdf(&one_page, &["FAX FROM LAB P.1"]);
+        let res1 = process_pdf_file(
+            &one_page,
+            "fax-1p.pdf".to_string(),
+            "pdf",
+            "unused",
+            &provider,
+            MAX_PDF_OCR_PAGES,
+            |_, _, _| Err(PDFIUM_UNAVAILABLE_MSG.to_string()),
+        )
+        .await;
+        assert_eq!(res1.page_count, 1);
+        assert!(res1.text.contains("FAX FROM LAB P.1"), "got: {}", res1.text);
+        assert!(
+            res1.text.contains(PDFIUM_UNAVAILABLE_MSG),
+            "1-page fax-stamped PDF must surface pdfium unavailable notice: {}",
+            res1.text
+        );
+
+        // Multi-page PDF with 1 rich page + 2 fax-stamped pages
+        let multi = dir.path().join("fax-3p.pdf");
+        write_multipage_text_pdf(
+            &multi,
+            &[
+                "Rich digital referral summary with full clinical history exceeding fifty non-whitespace characters.",
+                "FAX FROM LAB P.2",
+                "FAX FROM LAB P.3",
+            ],
+        );
+        let res3 = process_pdf_file(
+            &multi,
+            "fax-3p.pdf".to_string(),
+            "pdf",
+            "unused",
+            &provider,
+            MAX_PDF_OCR_PAGES,
+            |_, _, _| Err(PDFIUM_UNAVAILABLE_MSG.to_string()),
+        )
+        .await;
+        assert_eq!(res3.page_count, 3);
+        assert!(res3.text.contains("Rich digital referral summary"));
+        assert!(
+            res3.text.contains(&format!(
+                "--- Page 2 ---\nFAX FROM LAB P.2\n{PDFIUM_UNAVAILABLE_MSG}"
+            )),
+            "page 2 fax stamp must preserve header + append notice: {}",
+            res3.text
+        );
+        assert!(
+            res3.text.contains(&format!(
+                "--- Page 3 ---\nFAX FROM LAB P.3\n{PDFIUM_UNAVAILABLE_MSG}"
+            )),
+            "page 3 fax stamp must preserve header + append notice: {}",
+            res3.text
+        );
+        // Rich page 1 must NOT carry the pdfium error notice.
+        let p1_block = res3
+            .text
+            .split("--- Page 2 ---")
+            .next()
+            .expect("page 1 block");
+        assert!(
+            !p1_block.contains(PDFIUM_UNAVAILABLE_MSG),
+            "rich native page 1 must not be flagged: {p1_block}"
+        );
+    }
+
+    /// Regression (#87.9): when a requested non-truncated page is absent from
+    /// pdfium's `rendered_map` (e.g. pdfium returned fewer pages than
+    /// `native_pages.len()`), `process_pdf_file` must emit a page-level fallback
+    /// notice preserving any `native_text` instead of silently dropping the page.
+    #[tokio::test]
+    async fn missing_rendered_page_emits_fallback_notice_preserving_native_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short-render.pdf");
+        write_multipage_text_pdf(
+            &path,
+            &[
+                "Rich native cover page with more than fifty non-whitespace characters of clinical text.",
+                "FAX STAMP P.2",
+                "",
+            ],
+        );
+
+        let mock = Arc::new(SequentialVisionProvider::new(["OCR page 2 body"]));
+        let provider: Arc<dyn AiProvider> = mock.clone();
+        let result = process_pdf_file(
+            &path,
+            "short-render.pdf".to_string(),
+            "pdf",
+            "glm-ocr",
+            &provider,
+            MAX_PDF_OCR_PAGES,
+            // Simulate pdfium returning only page 2 out of requested [2, 3]
+            // (and also omit page 2 in a second check below).
+            |_, targets, _| {
+                assert_eq!(targets, Some(&[2, 3][..]));
+                Ok(RenderedPdfPages {
+                    pages: vec![(2, tiny_png_bytes())],
+                    total_pages: 2,
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(result.page_count, 3);
+        assert!(result.text.contains("Rich native cover page"));
+        assert!(result.text.contains("--- Page 2 ---\nOCR page 2 body"));
+        assert!(
+            result
+                .text
+                .contains("--- Page 3 ---\n[Page could not be rendered for OCR.]"),
+            "missing blank page 3 must emit fallback notice: {}",
+            result.text
+        );
+
+        // When the missing page has short native text (fax stamp), preserve it!
+        let mock2 = Arc::new(SequentialVisionProvider::new(Vec::<String>::new()));
+        let provider2: Arc<dyn AiProvider> = mock2.clone();
+        let result2 = process_pdf_file(
+            &path,
+            "short-render.pdf".to_string(),
+            "pdf",
+            "glm-ocr",
+            &provider2,
+            MAX_PDF_OCR_PAGES,
+            |_, _, _| {
+                Ok(RenderedPdfPages {
+                    pages: vec![],
+                    total_pages: 1,
+                })
+            },
+        )
+        .await;
+
+        assert_eq!(result2.page_count, 3);
+        assert!(
+            result2
+                .text
+                .contains("--- Page 2 ---\nFAX STAMP P.2\n[Page could not be rendered for OCR.]"),
+            "missing fax-stamped page 2 must preserve native text + emit notice: {}",
+            result2.text
+        );
     }
 }
