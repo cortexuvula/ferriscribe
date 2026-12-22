@@ -200,4 +200,38 @@ describe('PipelineStatus.svelte live generation progress', () => {
       clearIntervalSpy.mockRestore();
     }
   });
+
+  it('renders "Processing cancelled", stops the elapsed timer, hides Cancel/error text, and offers Retry on cancelled stage', async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    try {
+      const props = makeProps();
+      pipeline.launch('rec-cancelled-ui');
+      render(PipelineStatus, { props });
+
+      pipelineProgressHandler!({
+        payload: { recording_id: 'rec-cancelled-ui', stage: 'generating_soap' },
+      });
+      await screen.findByText('Generating SOAP note...');
+
+      const timerHandle = setIntervalSpy.mock.results[
+        setIntervalSpy.mock.calls.findIndex(([, delay]) => delay === 1000)
+      ]?.value;
+
+      pipelineProgressHandler!({
+        payload: { recording_id: 'rec-cancelled-ui', stage: 'cancelled' },
+      });
+
+      await screen.findByText('Processing cancelled');
+      expect(clearIntervalSpy).toHaveBeenCalledWith(timerHandle);
+      expect(document.querySelector('.pipeline-elapsed')?.textContent).toContain('Stopped after');
+      expect(document.querySelector('.pipeline-progress')).toBeNull();
+      expect(document.querySelector('.error-text')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    } finally {
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
+  });
 });

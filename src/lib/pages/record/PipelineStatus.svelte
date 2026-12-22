@@ -70,6 +70,7 @@
       case 'transcribing': return 'Transcribing audio...';
       case 'generating_soap': return 'Generating SOAP note...';
       case 'completed': return 'SOAP note ready';
+      case 'cancelled': return 'Processing cancelled';
       case 'failed': return 'Pipeline failed';
       case 'draft_retained': return 'SOAP not applied — saved as a review draft';
       case 'preservation_failed': return 'SOAP could not be saved';
@@ -193,6 +194,12 @@
           <IcdCodeList codes={icdCodes} label={billingCodesLabel(settings.state.icd_version, icdCodes)} />
         </div>
       {/if}
+    {/if}
+
+    {#if pipeline.state.current.stage === 'cancelled'}
+      <div class="post-actions">
+        <button class="btn-secondary" onclick={onRetry}>Retry</button>
+      </div>
     {/if}
 
     {#if pipeline.state.current.stage === 'failed'}

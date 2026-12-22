@@ -15,6 +15,7 @@ export type PipelineStage =
   | 'transcribing'
   | 'generating_soap'
   | 'completed'
+  | 'cancelled'
   | 'failed'
   /** Stage17 E2 (W1): truthful non-applied terminals — never a success. */
   | 'draft_retained'
@@ -117,6 +118,7 @@ class PipelineStore {
       if (
         !existingEntry ||
         existingEntry.stage === 'completed' ||
+        existingEntry.stage === 'cancelled' ||
         existingEntry.stage === 'failed' ||
         existingEntry.stage === 'draft_retained' ||
         existingEntry.stage === 'preservation_failed'
@@ -142,6 +144,7 @@ class PipelineStore {
         // too — the pipeline stops there and never claims completion.
         const isTerminal =
           stage === 'completed' ||
+          stage === 'cancelled' ||
           stage === 'failed' ||
           stage === 'draft_retained' ||
           stage === 'preservation_failed';
@@ -180,6 +183,8 @@ class PipelineStore {
         if (isTerminal) {
           if (stage === 'failed') {
             log.error('Pipeline failed', { recording_id, error: sanitizedErr(error ?? '') });
+          } else if (stage === 'cancelled') {
+            log.info('Pipeline cancelled', { recording_id });
           } else if (stage === 'completed') {
             log.info('Pipeline completed', { recording_id });
             // The pipeline's final stage is SOAP generation — this is the
@@ -362,6 +367,31 @@ class PipelineStore {
             Object.entries(this.state.active).filter(([k]) => k !== recordingId),
           ),
         };
+        return;
+      }
+      if (isTauriError(err) && err.kind === 'Cancelled') {
+        // User-initiated cancellation: transition cleanly to terminal
+        // `cancelled` without overwriting to `failed` or logging an error.
+        this.activeRunIds.delete(recordingId);
+        log.info('Pipeline cancelled', { recordingId });
+        const cancelledEntry: PipelineEntry = {
+          recordingId,
+          stage: 'cancelled',
+          error: null,
+          warning: prior?.warning ?? null,
+          progress: null,
+          startedAt: prior?.startedAt ?? startedAt,
+          finishedAt: prior?.finishedAt ?? Date.now(),
+        };
+        this.state = {
+          ...this.state,
+          current:
+            this.state.current?.recordingId === recordingId
+              ? cancelledEntry
+              : this.state.current,
+          active: { ...this.state.active, [recordingId]: cancelledEntry },
+        };
+        this.scheduleCleanup(recordingId, 30000);
         return;
       }
       const message = formatError(err);
