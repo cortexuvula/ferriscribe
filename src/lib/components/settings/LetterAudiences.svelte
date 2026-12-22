@@ -4,43 +4,77 @@
   import type { LetterAudience } from '../../types/letterAudience';
   import Callout from './Callout.svelte';
   import { confirmDialog } from '../../stores/confirm.svelte';
+  import { formatError } from '../../types/errors';
 
   type EditingAudience = {
     id: string;
     name: string;
     system_prompt: string;
     user_template: string;
-  } | null;
+  };
 
-  let editing = $state<EditingAudience>(null);
+  let editing = $state<EditingAudience | null>(null);
+  let initialEditing = $state<EditingAudience | null>(null);
   let error = $state<string | null>(null);
   let saving = $state(false);
+
+  const isDirty = $derived.by(() => {
+    if (!editing || !initialEditing) return false;
+    return (
+      editing.name !== initialEditing.name ||
+      editing.system_prompt !== initialEditing.system_prompt ||
+      editing.user_template !== initialEditing.user_template
+    );
+  });
+
+  /**
+   * Guard for leaving Settings → Letter Audiences with unsaved edits.
+   * Shared with SettingsContent.transition / SettingsDialog close path.
+   */
+  export async function confirmDiscard(): Promise<boolean> {
+    if (isDirty && !saving) {
+      return confirmDialog({
+        title: 'Discard audience changes?',
+        message: 'You have unsaved changes to this letter audience. Discard them?',
+        confirmLabel: 'Discard',
+        danger: true,
+      });
+    }
+    return true;
+  }
 
   onMount(() => {
     letterAudiences.list();
   });
 
   function startAdd() {
-    editing = {
+    const draft: EditingAudience = {
       id: '',
       name: '',
       system_prompt: '',
       user_template: '',
     };
+    editing = { ...draft };
+    initialEditing = { ...draft };
+    error = null;
   }
 
   function startEdit(audience: LetterAudience) {
     if (audience.is_builtin) return;
-    editing = {
+    const draft: EditingAudience = {
       id: audience.id,
       name: audience.name,
       system_prompt: audience.system_prompt,
       user_template: audience.user_template ?? '',
     };
+    editing = { ...draft };
+    initialEditing = { ...draft };
+    error = null;
   }
 
   function cancelEdit() {
     editing = null;
+    initialEditing = null;
     error = null;
   }
 
@@ -68,8 +102,9 @@
       };
       await letterAudiences.upsert(audience);
       editing = null;
+      initialEditing = null;
     } catch (e) {
-      error = e instanceof Error ? e.message : 'Failed to save audience';
+      error = formatError(e) || 'Failed to save audience';
     } finally {
       saving = false;
     }
@@ -77,6 +112,7 @@
 
   async function handleDelete(audience: LetterAudience) {
     if (audience.is_builtin) return;
+    if (editing && editing.id === audience.id) return;
     const ok = await confirmDialog({
       title: 'Delete audience?',
       message: `Delete "${audience.name}"? This cannot be undone.`,
@@ -84,10 +120,15 @@
       danger: true,
     });
     if (!ok) return;
+    error = null;
     try {
       await letterAudiences.delete(audience.id);
+      if (editing && editing.id === audience.id) {
+        editing = null;
+        initialEditing = null;
+      }
     } catch (e) {
-      error = e instanceof Error ? e.message : 'Failed to delete audience';
+      error = formatError(e) || 'Failed to delete audience';
     }
   }
 
@@ -148,15 +189,20 @@
             id="audience-user-template"
             bind:value={editing.user_template}
             rows="6"
-            placeholder="Optional user-facing template wrapping the generated letter..."
+            placeholder="Optional custom LLM user prompt template sent with the SOAP note (leave blank for default)..."
           ></textarea>
         </div>
 
         <details class="la-placeholders">
-          <summary>Available placeholders</summary>
+          <summary>Available placeholders (LLM user prompt)</summary>
+          <p class="la-placeholders-help">
+            If provided, User Template replaces the user prompt sent to the LLM.
+            Placeholder tokens are substituted at generation time:
+          </p>
           <ul>
             <li><code>{'{'}letter_type}</code> — Type of letter being generated (e.g. results, instructions, follow-up)</li>
             <li><code>{'{'}soap_note}</code> — The full SOAP note text from the consultation</li>
+            <li><code>{'{'}time_date}</code> — Current date and time of generation</li>
           </ul>
         </details>
 
@@ -175,8 +221,8 @@
       </div>
     {/if}
 
-    {#if error && !editing}
-      <Callout kind="danger">{error}</Callout>
+    {#if !editing && (error || letterAudiences.error)}
+      <Callout kind="danger">{error || letterAudiences.error}</Callout>
     {/if}
 
     <div class="la-list">
@@ -193,7 +239,12 @@
               <button class="btn btn-sm" onclick={() => startEdit(audience)}>
                 Edit
               </button>
-              <button class="btn btn-sm btn-danger" onclick={() => handleDelete(audience)}>
+              <button
+                class="btn btn-sm btn-danger"
+                onclick={() => handleDelete(audience)}
+                disabled={editing?.id === audience.id}
+                title={editing?.id === audience.id ? 'Finish editing before deleting' : undefined}
+              >
                 Delete
               </button>
             {/if}
@@ -285,14 +336,22 @@
     border-radius: var(--radius-sm);
     cursor: pointer;
     transition: background-color 0.15s ease;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     background: var(--bg-tertiary);
     color: var(--text-primary);
   }
 
-  .btn:hover {
+  .btn:hover:not(:disabled) {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .btn:focus-visible,
+  input[type='text']:focus-visible,
+  textarea:focus-visible,
+  .la-placeholders summary:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
   }
 
   .btn-sm {
@@ -306,11 +365,12 @@
     border-color: transparent;
   }
 
-  .btn-primary:hover {
+  .btn-primary:hover:not(:disabled) {
     background-color: var(--accent-solid-hover);
     color: var(--text-inverse);
   }
 
+  .btn:disabled,
   .btn-primary:disabled {
     opacity: 0.5;
     cursor: not-allowed;
@@ -322,7 +382,7 @@
     background: transparent;
   }
 
-  .btn-danger:hover {
+  .btn-danger:hover:not(:disabled) {
     background: var(--danger-bg);
     color: var(--danger-text);
   }
@@ -376,7 +436,7 @@
     padding: 0.5rem 0.75rem;
     background: var(--bg-input);
     color: var(--text-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-input);
     border-radius: 6px;
     resize: vertical;
   }
@@ -405,6 +465,12 @@
     cursor: pointer;
     font-weight: 500;
     font-size: 13px;
+  }
+
+  .la-placeholders-help {
+    margin: 0.5rem 0 0;
+    font-size: 12px;
+    color: var(--text-secondary);
   }
 
   .la-placeholders ul {

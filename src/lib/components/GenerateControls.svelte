@@ -12,9 +12,11 @@
     recording: Recording | null;
     generationState: {
       generating: GeneratingType;
+      generatingRecordingId: string | null;
       progressStatus: string | null;
       progress: GenerationProgressStats | null;
       error: string | null;
+      errorRecordingId: string | null;
       lastFailedType: GeneratingType;
     };
     /** Presentation-only backend verdicts. Missing evidence is never current.
@@ -83,12 +85,26 @@
     letter: generatedLetter ?? recording?.letter,
     peer_discussion: generatedPeerDiscussion ?? recording?.peer_discussion,
   });
+  const recId = $derived(recording?.id ?? null);
+  // Scope active generation spinner/progress and error/retry strictly to the
+  // currently displayed recording so switching patients never leaks state.
+  const generatingForThis = $derived<GeneratingType>(
+    recId !== null && generationState.generatingRecordingId === recId
+      ? generationState.generating
+      : null,
+  );
+  const hasErrorForThis = $derived(
+    !!generationState.error &&
+      recId !== null &&
+      generationState.errorRecordingId === recId,
+  );
+
   const visibleDocuments = $derived(documents.filter((doc) =>
-    outputs[doc.type] || generationState.generating === doc.type ||
-    (generationState.error && generationState.lastFailedType === doc.type)));
+    outputs[doc.type] || generatingForThis === doc.type ||
+    (hasErrorForThis && generationState.lastFailedType === doc.type)));
 
   function liveProgressText(type: Exclude<GeneratingType, null>): string | null {
-    if (generationState.generating !== type) return null;
+    if (generatingForThis !== type) return null;
     return generationState.progress
       ? generationProgressText(generationState.progress)
       : generationState.progressStatus;
@@ -115,13 +131,16 @@
     );
   });
 
+  let lastRecordingId: string | null = null;
   $effect(() => {
-    const id = recording?.id;
-    void id;
+    const id = recording?.id ?? null;
+    if (id === lastRecordingId) return;
+    lastRecordingId = id;
     selectedType = 'soap';
   });
 
   function retry() {
+    if (!hasErrorForThis) return;
     // Capture before clearError mutates the reactive store.
     const type = generationState.lastFailedType;
     if (!type) return;
@@ -135,7 +154,7 @@
   <div class="soap-primary">
     <div><h4>SOAP note</h4><p>Structured note for this consultation</p></div>
     <button class="primary" onclick={() => onGenerate('soap')} disabled={generationState.generating !== null}>
-      {generationState.generating === 'soap' ? 'Generating SOAP note…' : 'Generate SOAP note'}
+      {generatingForThis === 'soap' ? 'Generating SOAP note…' : 'Generate SOAP note'}
     </button>
   </div>
   <div class="document-choice" role="group" aria-label="Other document types">
@@ -151,6 +170,7 @@
         <div class="document-fields">
           <label for="letter-audience">Audience
             <select id="letter-audience" value={selectedAudienceId ?? ''} onchange={(e) => onAudienceChange(e.currentTarget.value || null)}>
+              <option value="">Default (Custom / Specialty Prompt)</option>
               {#each audiences as audience (audience.id)}<option value={audience.id}>{audience.name}</option>{/each}
             </select>
           </label>
@@ -172,7 +192,7 @@
         </div>
       {/if}
       <button class="primary" onclick={() => onGenerate(selectedType)} disabled={generationState.generating !== null}>
-        {generationState.generating === selectedType ? 'Generating…' : `Generate ${selectedDocument.title.toLowerCase()}`}
+        {generatingForThis === selectedType ? 'Generating…' : `Generate ${selectedDocument.title.toLowerCase()}`}
       </button>
     </div>
   {/if}
@@ -180,7 +200,7 @@
 
 <section class="output-section" aria-labelledby="output-heading">
   <div class="section-heading"><h3 id="output-heading">Recent output</h3><span>Review before use</span></div>
-  {#if generationState.error}
+  {#if hasErrorForThis}
     <div class="error-banner" role="alert">
       <span>{generationState.error}</span>
       <div class="error-actions">
@@ -197,7 +217,7 @@
         <GenerateItem
           title={doc.title}
           description={doc.description}
-          generating={generationState.generating === doc.type}
+          generating={generatingForThis === doc.type}
           anyGenerating={generationState.generating !== null}
           done={!!outputs[doc.type]}
           copyStatus={copyStatus[doc.type]}
@@ -206,7 +226,7 @@
           generatedText={outputs[doc.type]}
           freshness={freshness[doc.type] ?? 'unknown'}
           progressText={liveProgressText(doc.type)}
-          failed={!!generationState.error && generationState.lastFailedType === doc.type}
+          failed={hasErrorForThis && generationState.lastFailedType === doc.type}
           onGenerate={() => onGenerate(doc.type)}
           onCopy={() => onCopy(doc.type)}
           onSpeedRead={() => onSpeedRead(doc.type)}
@@ -236,7 +256,7 @@
   .document-configuration > button { margin-top: 16px; }
   .document-fields { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
   label { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--text-secondary); }
-  input, select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 10px; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  input, select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 10px; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-input); border-radius: var(--radius-sm); }
   select { padding-right: 28px; }
   .output-list { display: flex; flex-direction: column; gap: 12px; }
   .empty-output { padding: 20px 0; }

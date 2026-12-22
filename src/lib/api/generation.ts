@@ -1,5 +1,14 @@
+import { invoke } from '@tauri-apps/api/core';
 import { invokeWithOfflineHandling } from './invokeWithOfflineHandling';
 import type { PatientContext } from '../types';
+
+/** Progress payload emitted on the `letter-writer-progress` Tauri event. */
+export interface LetterWriterProgressPayload {
+  phase: 'streaming' | 'thinking' | 'completed' | 'cancelled' | 'error';
+  tokensGenerated?: number;
+  thinkingTokens?: number;
+  elapsedMs?: number;
+}
 
 /**
  * Stage17 E2 typed producer outcome (W1): `"applied"` only when the output
@@ -87,6 +96,11 @@ export async function generateLetterFromDocument(
     reLine: opts.reLine ?? null,
     userInstructions: opts.userInstructions ?? null,
   });
+}
+
+/** Cancel an in-flight standalone Letter Writer generation. Returns true if a running request was cancelled. */
+export async function cancelLetterWriter(): Promise<boolean> {
+  return invoke<boolean>('cancel_letter_writer');
 }
 
 export async function generateSynopsis(

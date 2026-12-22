@@ -17,6 +17,7 @@
   import { toasts } from '../../stores/toasts.svelte';
   import { confirmDialog } from '../../stores/confirm.svelte';
   import { formatError } from '../../types/errors';
+  import { sanitizedErr } from '../../utils/sanitizedErr';
   import type { IcdMode } from '../../icd';
 
   type PromptInfo = {
@@ -92,7 +93,7 @@
       packs = await listSpecialtyPacks();
       packsLoadError = null;
     } catch (e) {
-      console.error('Failed to list specialty packs:', e);
+      console.error('Failed to list specialty packs:', sanitizedErr(e));
       packsLoadError = formatError(e);
     }
   }
@@ -145,7 +146,7 @@
     try {
       await settings.updateField('specialty', value === '' ? null : value);
     } catch (e) {
-      console.error('Failed to save specialty:', e);
+      console.error('Failed to save specialty:', sanitizedErr(e));
       toasts.error(`Could not save the specialty: ${formatError(e)}`);
     }
   }
@@ -157,7 +158,7 @@
     try {
       await settings.updateField('icd_version', value);
     } catch (e) {
-      console.error('Failed to save ICD coding system:', e);
+      console.error('Failed to save ICD coding system:', sanitizedErr(e));
       toasts.error(`Could not save the ICD coding system: ${formatError(e)}`);
     }
   }
@@ -223,7 +224,7 @@
       promptEditorText = defaultText;
     } catch (e) {
       if (gen !== promptLoadGen) return;
-      console.error('Failed to load prompt editor:', e);
+      console.error('Failed to load prompt editor:', sanitizedErr(e));
       promptEditorText = '';
       promptIsCustom = false;
       // A pack can list fine yet fail to resolve for display (e.g. a user
@@ -290,7 +291,7 @@
         promptStatusTimer = null;
       }, 1500);
     } catch (e) {
-      console.error('Failed to save custom prompt:', e);
+      console.error('Failed to save custom prompt:', sanitizedErr(e));
       if (gen === promptLoadGen) promptSaveStatus = 'error';
       toasts.error(`Could not save the prompt: ${formatError(e)}`);
     }
@@ -314,7 +315,7 @@
     try {
       await settings.updateField(info.configField, null);
     } catch (e) {
-      console.error('Failed to reset custom prompt:', e);
+      console.error('Failed to reset custom prompt:', sanitizedErr(e));
       if (gen === promptLoadGen) promptSaveStatus = 'error';
       toasts.error(`Could not reset the prompt: ${formatError(e)}`);
       return;
@@ -498,6 +499,13 @@
             substitute at generation time, and the trailing safety rules are
             locked and always appended). Edit and save to create a custom
             prompt that overrides the pack.
+          </p>
+        {/if}
+        {#if activePromptKey === 'letter'}
+          <p class="specialty-note">
+            Note: Selecting a Letter Audience on the Generate tab overrides both
+            custom and specialty letter prompts. Choose “Default (Custom /
+            Specialty Prompt)” in the Audience picker to use this prompt.
           </p>
         {/if}
 

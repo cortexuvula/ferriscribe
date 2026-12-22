@@ -36,11 +36,30 @@
   let previewCurrentText = $state('');
   let previewError = $state<string | null>(null);
   let previewOpen = $state(false);
-  let busyDraftId = $state<string | null>(null);
+  let busyDraftCounts = $state<Record<string, number>>({});
   let previewTriggerEl: HTMLButtonElement | null = null;
   let previewTriggerJobId: string | null = null;
   /** Monotonic preview-request epoch: only the LATEST click may open the drawer. */
   let previewRequestEpoch = 0;
+
+  function isDraftBusy(jobId: string): boolean {
+    return (busyDraftCounts[jobId] ?? 0) > 0;
+  }
+
+  function markDraftBusy(jobId: string): void {
+    busyDraftCounts = { ...busyDraftCounts, [jobId]: (busyDraftCounts[jobId] ?? 0) + 1 };
+  }
+
+  function unmarkDraftBusy(jobId: string): void {
+    const next = (busyDraftCounts[jobId] ?? 1) - 1;
+    if (next <= 0) {
+      const copy = { ...busyDraftCounts };
+      delete copy[jobId];
+      busyDraftCounts = copy;
+    } else {
+      busyDraftCounts = { ...busyDraftCounts, [jobId]: next };
+    }
+  }
 
   const DEVICE_LOCAL_NOTICE =
     'Conflict drafts are stored encrypted on this device (and included in encrypted backups), never synced automatically to other devices.';
@@ -91,7 +110,7 @@
     closePreview();
     previewTriggerEl = resolvedTrigger;
     previewTriggerJobId = d.jobId;
-    busyDraftId = d.jobId;
+    markDraftBusy(d.jobId);
     const epoch = ++previewRequestEpoch;
     previewError = null;
     try {
@@ -137,7 +156,7 @@
         }
       });
     } finally {
-      busyDraftId = null;
+      unmarkDraftBusy(d.jobId);
     }
   }
 
@@ -177,30 +196,30 @@
   }
 
   async function onApply(d: DraftSummary) {
-    busyDraftId = d.jobId;
+    markDraftBusy(d.jobId);
     try {
       const result = await generatedDrafts.apply(d);
       if (result) closePreview();
     } finally {
-      busyDraftId = null;
+      unmarkDraftBusy(d.jobId);
     }
   }
 
   async function onDismiss(d: DraftSummary) {
-    busyDraftId = d.jobId;
+    markDraftBusy(d.jobId);
     try {
       await generatedDrafts.dismiss(d);
     } finally {
-      busyDraftId = null;
+      unmarkDraftBusy(d.jobId);
     }
   }
 
   async function onRetrySave(d: DraftSummary) {
-    busyDraftId = d.jobId;
+    markDraftBusy(d.jobId);
     try {
       await generatedDrafts.retrySave(d);
     } finally {
-      busyDraftId = null;
+      unmarkDraftBusy(d.jobId);
     }
   }
 </script>
@@ -244,7 +263,7 @@
                 class="btn secondary"
                 data-preview-job={d.jobId}
                 onclick={(e) => openPreview(d, e.currentTarget)}
-                disabled={busyDraftId === d.jobId}
+                disabled={isDraftBusy(d.jobId)}
                 aria-label={`Preview kept ${fieldLabel(d.field)} draft`}
               >
                 Preview
@@ -253,7 +272,7 @@
                 type="button"
                 class="btn primary"
                 onclick={() => onApply(d)}
-                disabled={busyDraftId === d.jobId || !previewOpen || inspection?.draftId !== d.draftId}
+                disabled={isDraftBusy(d.jobId) || !previewOpen || inspection?.draftId !== d.draftId}
                 aria-label={`Apply kept ${fieldLabel(d.field)} draft`}
               >
                 Apply Draft
@@ -262,7 +281,7 @@
                 type="button"
                 class="btn secondary"
                 onclick={() => onDismiss(d)}
-                disabled={busyDraftId === d.jobId}
+                disabled={isDraftBusy(d.jobId)}
                 aria-label={`Dismiss kept ${fieldLabel(d.field)} draft`}
               >
                 Dismiss Draft
@@ -272,7 +291,7 @@
                 type="button"
                 class="btn primary"
                 onclick={() => onRetrySave(d)}
-                disabled={busyDraftId === d.jobId}
+                disabled={isDraftBusy(d.jobId)}
                 aria-label={`Retry saving the unsaved ${fieldLabel(d.field)} draft`}
               >
                 Retry Save Draft

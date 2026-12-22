@@ -7,6 +7,8 @@ import {
   generateSoap,
   generateReferral,
   generateLetter,
+  generateLetterFromDocument,
+  cancelLetterWriter,
   generateSynopsis,
   generatePeerDiscussion,
 } from './generation';
@@ -124,5 +126,24 @@ describe('generation api', () => {
   it('generateSynopsis passes only recordingId', async () => {
     await generateSynopsis('rec-1');
     expect(invokeMock).toHaveBeenCalledWith('generate_synopsis', { recordingId: 'rec-1' });
+  });
+
+  it('generateLetterFromDocument null-coalesces optional fields', async () => {
+    await generateLetterFromDocument('source doc');
+    expect(invokeMock).toHaveBeenCalledWith('generate_letter_from_document', {
+      documentText: 'source doc',
+      recipient: null,
+      letterType: null,
+      tone: null,
+      reLine: null,
+      userInstructions: null,
+    });
+  });
+
+  it('cancelLetterWriter invokes cancel_letter_writer and returns boolean', async () => {
+    invokeMock.mockResolvedValueOnce(true);
+    const cancelled = await cancelLetterWriter();
+    expect(invokeMock).toHaveBeenCalledWith('cancel_letter_writer');
+    expect(cancelled).toBe(true);
   });
 });

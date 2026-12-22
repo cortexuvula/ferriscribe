@@ -189,6 +189,16 @@ describe('Prompts editor prompt source', () => {
     expect(mockGetPackPrompt).not.toHaveBeenCalledWith('synopsis');
   });
 
+  it('notes on the Letter prompt card that Letter Audiences override custom and specialty letter prompts', async () => {
+    render(Prompts);
+    await waitFor(() => expect(textarea().value).toBe('DEFAULT PROMPT (soap)'));
+    expect(screen.queryByText(/Letter Audience on the Generate tab overrides/i)).toBeNull();
+
+    await fireEvent.change(screen.getByLabelText('Document type'), { target: { value: 'letter' } });
+    await waitFor(() => expect(textarea().value).toBe('DEFAULT PROMPT (letter)'));
+    expect(screen.getByText(/Letter Audience on the Generate tab overrides/i)).toBeTruthy();
+  });
+
   it('still shows the custom prompt when one is saved (custom beats the pack)', async () => {
     mockState.specialty = 'psychiatry';
     mockState.custom_soap_prompt = 'MY CUSTOM SOAP PROMPT';

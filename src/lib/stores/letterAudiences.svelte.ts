@@ -4,6 +4,8 @@ import {
   upsertLetterAudience as apiUpsert,
   deleteLetterAudience as apiDelete,
 } from '../api/letterAudiences';
+import { formatError } from '../types/errors';
+import { sanitizedErr } from '../utils/sanitizedErr';
 
 function createLetterAudiencesStore() {
   let audiences = $state<LetterAudience[]>([]);
@@ -16,14 +18,15 @@ function createLetterAudiencesStore() {
     try {
       audiences = await listLetterAudiences();
     } catch (e) {
-      error = e instanceof Error ? e.message : 'Failed to load audiences';
-      console.error('Failed to load letter audiences:', e);
+      error = formatError(e) || 'Failed to load audiences';
+      console.error('Failed to load letter audiences:', sanitizedErr(e));
     } finally {
       loading = false;
     }
   }
 
   async function upsert(audience: LetterAudience) {
+    error = null;
     try {
       const updated = await apiUpsert(audience);
       const index = audiences.findIndex((a) => a.id === updated.id);
@@ -37,18 +40,19 @@ function createLetterAudiencesStore() {
       }
       return updated;
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Failed to save audience';
+      const msg = formatError(e) || 'Failed to save audience';
       error = msg;
       throw e;
     }
   }
 
   async function remove(id: string) {
+    error = null;
     try {
       await apiDelete(id);
       audiences = audiences.filter((a) => a.id !== id);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Failed to delete audience';
+      const msg = formatError(e) || 'Failed to delete audience';
       error = msg;
       throw e;
     }

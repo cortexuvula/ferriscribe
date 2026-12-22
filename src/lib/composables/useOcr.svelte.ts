@@ -1,6 +1,7 @@
 import { ocrDocuments } from '../api/ocr';
 import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
 import type { OcrFileStatus } from '../components/OcrDropZone.svelte';
+import { sanitizedErr } from '../utils/sanitizedErr';
 
 /**
  * Shared OCR state and handlers for the Record and Generate tabs.
@@ -106,7 +107,7 @@ export function useOcr() {
         idSet.has(f.id) ? { ...f, status: 'error' as const } : f,
       );
       if (!(e instanceof OfflineCancelled)) {
-        console.error('OCR failed:', e);
+        console.error('OCR failed:', sanitizedErr(e));
       }
     } finally {
       // Only touch loading state if this batch was not invalidated by clearOcr().

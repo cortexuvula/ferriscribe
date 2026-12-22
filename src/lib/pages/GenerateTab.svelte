@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { recordings, selectRecording } from '../stores/recordings.svelte';
   import {
     generateSoap,
@@ -34,7 +34,10 @@
 
   const { onNavigateRecordings = () => {} }: Props = $props();
 
+  const BUILTIN_PATIENT_AUDIENCE_ID = '00000000-0000-0000-0000-000000000001';
+
   let selectedAudienceId = $state<string | null>(null);
+  let audienceInitialized = false;
   let letterType = $state('');
   let physicianName = $state('');
   let specialty = $state('');
@@ -48,14 +51,40 @@
     letterAudiences.list();
   });
 
+  // Default to the built-in Patient audience on initial load (only once, so
+  // explicitly choosing "Default (Custom / Specialty Prompt)" stays null), and
+  // revalidate whenever the audience list changes so a deleted audience ID is
+  // cleanly cleared instead of sent stale to the backend.
   $effect(() => {
-    if (!selectedAudienceId && letterAudiences.audiences.length > 0) {
-      const patient = letterAudiences.audiences.find((a) => a.id === 'builtin-patient');
-      if (patient) selectedAudienceId = patient.id;
+    const audiences = letterAudiences.audiences;
+    if (letterAudiences.loading) return;
+    if (!audienceInitialized && audiences.length > 0) {
+      audienceInitialized = true;
+      if (!selectedAudienceId) {
+        const patient = audiences.find(
+          (a) => a.id === BUILTIN_PATIENT_AUDIENCE_ID || (a.is_builtin && a.name === 'Patient'),
+        );
+        if (patient) selectedAudienceId = patient.id;
+      }
+    }
+    if (selectedAudienceId !== null && !audiences.some((a) => a.id === selectedAudienceId)) {
+      selectedAudienceId = null;
     }
   });
 
   let copyStatus = $state<Record<string, 'idle' | 'copying' | 'copied'>>({});
+  const copyAborts: Record<string, AbortController> = {};
+
+  function cancelAllCopyTimers() {
+    for (const key of Object.keys(copyAborts)) {
+      copyAborts[key].abort();
+      delete copyAborts[key];
+    }
+  }
+
+  onDestroy(() => {
+    cancelAllCopyTimers();
+  });
   let contextText = $state('');
   let medicationsText = $state('');
   let allergiesText = $state('');
@@ -88,6 +117,7 @@
     specialty = '';
     discussionReason = '';
     letterType = '';
+    cancelAllCopyTimers();
     copyStatus = {};
     // Clear OCR state on recording switch — OCR text from a previous patient
     // must never leak into the next patient's generation context.
@@ -127,9 +157,13 @@
     if (!recordings.selectedRecording) return;
     const text = textForType(type);
     if (!text) return;
+    copyAborts[type]?.abort();
+    const controller = new AbortController();
+    copyAborts[type] = controller;
     await copyWithStatus({
       setStatus: (s) => (copyStatus = { ...copyStatus, [type]: s }),
       getText: () => text,
+      signal: controller.signal,
     });
   }
 
@@ -305,6 +339,8 @@
   async function handleGenerate(type: 'soap' | 'referral' | 'letter' | 'peer_discussion') {
     if (!recordings.selectedRecording) return;
     const recordingId = recordings.selectedRecording.id;
+    const recordingDisplayName =
+      recordings.selectedRecording.patient_name || recordings.selectedRecording.filename;
     generation.startGenerating(type, recordingId);
     // F1/F2: the freeform context carries ONLY notes + OCR. Structured
     // fields travel via patient_context on every type; Rust folds them
@@ -318,6 +354,7 @@
     if (ctx && ctx.length > MAX_CONTEXT_CHARS) {
       generation.setError(
         `Supporting context is ${ctx.length.toLocaleString()} characters (max ${MAX_CONTEXT_CHARS.toLocaleString()}). Please trim the OCR preview or notes.`,
+        recordingId,
       );
       return;
     }
@@ -341,38 +378,52 @@
         return;
       }
       generation.finish();
-      // Invalidate in-flight freshness responses: they were computed
-      // against the pre-generation row and must not be applied.
-      freshnessReq++;
-      freshnessRevision++;
+      const stillCurrent = recordings.selectedRecording?.id === recordingId;
+      // Invalidate in-flight freshness responses only when still viewing this
+      // recording — a completed background run must not flicker another
+      // recording's freshness badge.
+      if (stillCurrent) {
+        freshnessReq++;
+        freshnessRevision++;
+      }
       const label = type === 'soap' ? 'SOAP note' : type === 'referral' ? 'Referral letter' : type === 'letter' ? 'Letter' : 'Peer discussion note';
+      const switchSuffix = stillCurrent ? '' : ` for ${recordingDisplayName}`;
       if (outcome.outcome === 'applied') {
         // Only re-select when the user hasn't moved on mid-generation —
         // an unconditional selectRecording would hijack the view back to a
         // recording they deliberately switched away from (the pipeline store
         // guards the same way).
-        const stillCurrent = recordings.selectedRecording?.id === recordingId;
         await Promise.all([
           ...(stillCurrent ? [selectRecording(recordingId)] : []),
           recordings.load(),
         ]);
-        toasts.success(`${label} generated`);
+        toasts.success(`${label} generated${switchSuffix}`);
         if (type === 'soap' && settings.state.soap_notification_sound) {
           playSoapCompleteChime();
         }
       } else if (outcome.outcome === 'draft_retained') {
         // Clinician edits were kept; the output is an encrypted draft.
-        await Promise.all([recordings.load(), generatedDrafts.load()]);
+        // Never reload another recording's drafts under this conflict toast.
+        await Promise.all([
+          recordings.load(),
+          ...(stillCurrent ? [generatedDrafts.load()] : []),
+        ]);
         toasts.error(
-          `${label} not applied — your edits were kept. The generated ${label} is saved as a local encrypted draft for review.`,
+          stillCurrent
+            ? `${label} not applied — your edits were kept. The generated ${label} is saved as a local encrypted draft for review.`
+            : `${label} not applied${switchSuffix} — your edits were kept. Switch back to that recording to review the local encrypted draft.`,
         );
       } else {
         // Preservation failure: the output is held in session retry
         // memory; the banner offers Retry Save Draft, and the app refuses
         // to quit until it is resolved.
-        await generatedDrafts.load();
+        if (stillCurrent) {
+          await generatedDrafts.load();
+        }
         toasts.error(
-          `${label} could not be saved to the encrypted store — use Retry Save Draft in the drafts banner before closing the app.`,
+          stillCurrent
+            ? `${label} could not be saved to the encrypted store — use Retry Save Draft in the drafts banner before closing the app.`
+            : `${label} could not be saved to the encrypted store${switchSuffix} — switch back to that recording and use Retry Save Draft before closing the app.`,
         );
       }
     } catch (e) {
@@ -381,7 +432,7 @@
         generation.finish();
         return;
       }
-      generation.setError(formatError(e) || `Failed to generate ${type}`);
+      generation.setError(formatError(e) || `Failed to generate ${type}`, recordingId);
     }
   }
 </script>
@@ -452,7 +503,10 @@
         onCopy={handleCopy}
         onSpeedRead={handleSpeedRead}
         onClearError={() => generation.clearError()}
-        onAudienceChange={(id) => (selectedAudienceId = id)}
+        onAudienceChange={(id) => {
+          audienceInitialized = true;
+          selectedAudienceId = id;
+        }}
         onLetterTypeChange={(type) => (letterType = type)}
         onPhysicianNameChange={(name) => (physicianName = name)}
         onSpecialtyChange={(s) => (specialty = s)}

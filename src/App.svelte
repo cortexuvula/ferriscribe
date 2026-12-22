@@ -46,6 +46,7 @@
   import RsvpReader from './lib/components/RsvpReader.svelte';
   import RsvpSectionPicker from './lib/components/RsvpSectionPicker.svelte';
   import { rsvp } from './lib/stores/rsvp.svelte';
+  import { letterWriter } from './lib/stores/letterWriter.svelte';
   import { getSpellchecker } from './lib/components/rich_editor/spellcheck/spellchecker';
   import { requestSpellcheckRescan } from './lib/components/rich_editor/spellcheck/spellcheck_extension';
   import { subscribeContentSync } from './lib/api/contentSync';
@@ -314,6 +315,14 @@
       e.preventDefault();
       // Already open — don't stack another reader/picker on top.
       if (rsvp.state.reader.open || rsvp.state.picker.open) return;
+      // Standalone Letter Writer tab: speed-read its output (or no-op if empty)
+      // — never fall through to an unrelated selected recording's SOAP note.
+      if (activeTab === 'letter_writer') {
+        if (letterWriter.output.trim()) {
+          rsvp.openGeneric(letterWriter.output, 'letter');
+        }
+        return;
+      }
       const rec = recordings.selectedRecording;
       if (!rec) return;
       // Respect the active tab so editor users speed-read the doc they see.
