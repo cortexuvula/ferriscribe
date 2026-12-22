@@ -12,6 +12,7 @@ use crate::RagError;
 ///
 /// FTS5 rank values are negative (more negative = better match).
 /// We normalize to a positive score: `score = 1.0 / (1.0 + rank.abs())`.
+#[derive(Clone)]
 pub struct Bm25Search {
     db: Arc<Database>,
 }
