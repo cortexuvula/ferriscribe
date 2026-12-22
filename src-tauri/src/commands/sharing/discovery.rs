@@ -52,37 +52,41 @@ pub async fn discover_via_tailscale(timeout_ms: u64) -> AppResult<Vec<Discovered
                 return None;
             }
             let info: InfoSnapshotWire = resp.json().await.ok()?;
-            // Prefer the server-reported MagicDNS name (stable, resolvable)
-            // over the peer-dial address (may be a raw 100.x IP). Fall back
-            // to peer.dial when the server is an older version that doesn't
-            // report its own Tailscale name.
-            let ts_addr = info.tailscale.clone().unwrap_or_else(|| peer.dial.clone());
-            Some(DiscoveredServer {
-                instance_name: format!("{}._ferriscribe._tcp.local.", info.host),
-                host: peer.host,
-                // Tailscale-discovered peers are reached via the tailnet
-                // overlay, not LAN multicast. Keep `addresses` empty and
-                // populate `tailscale_addresses` so the frontend can route
-                // this into the RemoteEndpoint.tailscale slot.
-                addresses: Vec::new(),
-                tailscale_addresses: vec![ts_addr],
-                ports: medical_sharing::mdns::ServerPorts {
-                    ollama: info.ports.ollama,
-                    whisper: info.ports.whisper,
-                    lmstudio: info.ports.lmstudio,
-                    omlx: info.ports.omlx,
-                    pairing: info.ports.pairing,
-                    vocab: info.ports.vocab,
-                },
-                version: info.version,
-            })
+            Some(discovered_server_from_info(peer, info))
         }
     });
     let results: Vec<Option<DiscoveredServer>> = futures_util::future::join_all(probes).await;
     Ok(results.into_iter().flatten().collect())
 }
 
-#[derive(Debug, Clone)]
+fn discovered_server_from_info(peer: TailscalePeer, info: InfoSnapshotWire) -> DiscoveredServer {
+    // Prefer the server-reported MagicDNS name (stable, resolvable)
+    // over the peer-dial address (may be a raw 100.x IP). Fall back
+    // to peer.dial when the server is an older version that doesn't
+    // report its own Tailscale name.
+    let ts_addr = info.tailscale.unwrap_or(peer.dial);
+    DiscoveredServer {
+        instance_name: format!("{}._ferriscribe._tcp.local.", info.host),
+        host: peer.host,
+        // Tailscale-discovered peers are reached via the tailnet
+        // overlay, not LAN multicast. Keep `addresses` empty and
+        // populate `tailscale_addresses` so the frontend can route
+        // this into the RemoteEndpoint.tailscale slot.
+        addresses: Vec::new(),
+        tailscale_addresses: vec![ts_addr],
+        ports: medical_sharing::mdns::ServerPorts {
+            ollama: info.ports.ollama,
+            whisper: info.ports.whisper,
+            lmstudio: info.ports.lmstudio,
+            omlx: info.ports.omlx,
+            pairing: info.ports.pairing,
+            vocab: info.ports.vocab,
+        },
+        version: info.version,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TailscalePeer {
     /// MagicDNS hostname or first Tailscale IP — whichever is more useful for
     /// dialing. Stored as `lan-style` host without scheme/port.
@@ -95,7 +99,11 @@ async fn tailscale_peers() -> Option<Vec<TailscalePeer>> {
     // Reuse the library helper so the macOS GUI-App PATH fallback
     // (/opt/homebrew/bin etc.) applies here too.
     let stdout = medical_sharing::tailscale::run_tailscale_status_json().await?;
-    let v: serde_json::Value = serde_json::from_slice(&stdout).ok()?;
+    parse_tailscale_status_peers(&stdout)
+}
+
+fn parse_tailscale_status_peers(stdout: &[u8]) -> Option<Vec<TailscalePeer>> {
+    let v: serde_json::Value = serde_json::from_slice(stdout).ok()?;
     let peer_obj = v.get("Peer")?.as_object()?;
     let mut peers = Vec::new();
     for (_, p) in peer_obj {
@@ -151,4 +159,148 @@ struct WirePorts {
     pairing: Option<u16>,
     #[serde(default)]
     vocab: Option<u16>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tailscale_status_filters_offline_and_prefers_stripped_dns() {
+        let json = serde_json::json!({
+            "Peer": {
+                "node-online-dns": {
+                    "Online": true,
+                    "HostName": "office-mac",
+                    "DNSName": "office-mac.tail1234.ts.net.",
+                    "TailscaleIPs": ["100.64.0.10", "fd7a:115c:a1e0::1"]
+                },
+                "node-online-ip-only": {
+                    "Online": true,
+                    "TailscaleIPs": ["fd7a:115c:a1e0::2"]
+                },
+                "node-offline": {
+                    "Online": false,
+                    "HostName": "offline-box",
+                    "DNSName": "offline-box.tail1234.ts.net.",
+                    "TailscaleIPs": ["100.64.0.99"]
+                },
+                "node-missing-online": {
+                    "HostName": "unauth-box",
+                    "DNSName": "unauth-box.tail1234.ts.net."
+                }
+            }
+        });
+
+        let mut peers = parse_tailscale_status_peers(json.to_string().as_bytes()).unwrap();
+        peers.sort_by(|a, b| a.host.cmp(&b.host));
+
+        assert_eq!(
+            peers,
+            vec![
+                TailscalePeer {
+                    dial: "fd7a:115c:a1e0::2".into(),
+                    host: "(unknown)".into(),
+                },
+                TailscalePeer {
+                    dial: "office-mac.tail1234.ts.net".into(),
+                    host: "office-mac".into(),
+                },
+            ]
+        );
+
+        // Probe URL formatting must bracket IPv6 literals cleanly.
+        assert_eq!(
+            format!(
+                "{}/info",
+                medical_core::types::http_url(&peers[0].dial, 11436)
+            ),
+            "http://[fd7a:115c:a1e0::2]:11436/info"
+        );
+        assert_eq!(
+            format!(
+                "{}/info",
+                medical_core::types::http_url(&peers[1].dial, 11436)
+            ),
+            "http://office-mac.tail1234.ts.net:11436/info"
+        );
+    }
+
+    #[test]
+    fn parse_tailscale_status_handles_invalid_or_empty_payloads() {
+        assert!(parse_tailscale_status_peers(b"not json").is_none());
+        assert!(parse_tailscale_status_peers(br#"{"Self":{}}"#).is_none());
+        assert!(parse_tailscale_status_peers(br#"{"Peer":[]}"#).is_none());
+        assert_eq!(
+            parse_tailscale_status_peers(br#"{"Peer":{}}"#).unwrap(),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn info_snapshot_deserialization_and_discovered_server_mapping() {
+        let full: InfoSnapshotWire = serde_json::from_str(
+            r#"{
+                "host": "clinic-hub",
+                "version": "0.95.1",
+                "tailscale": "clinic-hub.tail1234.ts.net",
+                "ports": {
+                    "ollama": 11435,
+                    "whisper": 8081,
+                    "lmstudio": 1235,
+                    "omlx": 8001,
+                    "pairing": 11436,
+                    "vocab": 11437
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let peer = TailscalePeer {
+            dial: "100.64.0.10".into(),
+            host: "clinic-hub".into(),
+        };
+        let discovered = discovered_server_from_info(peer.clone(), full);
+        assert_eq!(
+            discovered.instance_name,
+            "clinic-hub._ferriscribe._tcp.local."
+        );
+        assert_eq!(discovered.host, "clinic-hub");
+        assert!(
+            discovered.addresses.is_empty(),
+            "Tailscale-discovered peers must never populate LAN addresses"
+        );
+        assert_eq!(
+            discovered.tailscale_addresses,
+            vec!["clinic-hub.tail1234.ts.net".to_string()]
+        );
+        assert_eq!(discovered.ports.ollama, Some(11435));
+        assert_eq!(discovered.ports.whisper, Some(8081));
+        assert_eq!(discovered.ports.lmstudio, Some(1235));
+        assert_eq!(discovered.ports.omlx, Some(8001));
+        assert_eq!(discovered.ports.pairing, Some(11436));
+        assert_eq!(discovered.ports.vocab, Some(11437));
+        assert_eq!(discovered.version, "0.95.1");
+
+        // Older server omitting `tailscale` and optional ports falls back to peer.dial.
+        let legacy: InfoSnapshotWire = serde_json::from_str(
+            r#"{
+                "host": "legacy-hub",
+                "version": "0.80.0",
+                "ports": { "ollama": 11435, "pairing": 11436 }
+            }"#,
+        )
+        .unwrap();
+        let fallback = discovered_server_from_info(peer, legacy);
+        assert!(fallback.addresses.is_empty());
+        assert_eq!(
+            fallback.tailscale_addresses,
+            vec!["100.64.0.10".to_string()]
+        );
+        assert_eq!(fallback.ports.vocab, None);
+        assert_eq!(fallback.ports.lmstudio, None);
+
+        // Missing required fields must fail deserialization.
+        assert!(serde_json::from_str::<InfoSnapshotWire>(r#"{"ports":{}}"#).is_err());
+    }
 }

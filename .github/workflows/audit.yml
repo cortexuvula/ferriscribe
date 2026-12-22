@@ -24,6 +24,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: '24'
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
       - uses: taiki-e/install-action@17dfa9a7aa66ae804b5cbd9f505a33815221f967 # cargo-audit
         with:
@@ -36,8 +39,10 @@ jobs:
         # here) — see docs/security/RUSTSEC-2026-0429-exception.md.
         # scripts/audit-0429-guard.mjs fail-closes the advisory-ID-wide
         # RUSTSEC-2026-0429 ignore to exactly that residual and fails after
-        # its 2026-12-02 review date. RUSTSEC-2026-0545/0546/0547/0548 (added
+        # its 2027-03-02 review date. RUSTSEC-2026-0545/0546/0547/0548 (added
         # 2026-11-29) are four more advisories on the same zip 8.6.0 copy and
         # sit under the same guard and review date. Do not add ignores here
         # that ci.yml does not carry.
-        run: node scripts/audit-0429-guard.mjs && cargo audit --ignore RUSTSEC-2026-0187 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429 --ignore RUSTSEC-2026-0545 --ignore RUSTSEC-2026-0546 --ignore RUSTSEC-2026-0547 --ignore RUSTSEC-2026-0548
+        run: node scripts/audit-0429-guard.mjs && cargo audit --ignore RUSTSEC-2026-0187 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429 --ignore RUSTSEC-2026-0545 --ignore RUSTSEC-2026-0546 --ignore RUSTSEC-2026-0547 --ignore RUSTSEC-2026-0548
+      - name: npm production audit
+        run: npm audit --omit=dev --audit-level=high
