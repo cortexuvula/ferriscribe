@@ -1257,6 +1257,23 @@ pub(crate) fn resolve_db_key(
     Ok(db_key)
 }
 
+/// Build the shared `reqwest::Client` used by paired office-server remotes
+/// (`ContentRemote`, `VocabRemote`, `UserDictRemote`, `ConditionsRemote`,
+/// `TemplatesRemote`) and pairing handshakes.
+///
+/// Redirects are explicitly disabled (`Policy::none()`) so a spoofed or
+/// compromised local endpoint returning 307/308 cannot replay PHI bodies or
+/// bearer tokens to an off-network URL.
+pub(crate) fn build_shared_http_client() -> Result<reqwest::Client, InitError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(4)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| InitError::Other(format!("Failed to build shared HTTP client: {e}").into()))
+}
+
 impl AppState {
     /// Test-only: a throwaway data-directory lease for `AppState` struct
     /// literals in test helpers (A/DB07 made the ownership field
@@ -1299,16 +1316,7 @@ impl AppState {
         let data_dir = canonical_data_dir();
         std::fs::create_dir_all(&data_dir)?;
 
-        let http_client = Arc::new(
-            reqwest::Client::builder()
-                .pool_max_idle_per_host(4)
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .map_err(|e| {
-                    InitError::Other(format!("Failed to build shared HTTP client: {e}").into())
-                })?,
-        );
+        let http_client = Arc::new(build_shared_http_client()?);
 
         let db_path = data_dir.join("medical.db");
 
@@ -2208,5 +2216,47 @@ mod tests {
             load_paired_connection().is_none(),
             "absent file must read as unpaired"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_http_client_refuses_307_and_308_redirects() {
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let client = build_shared_http_client().expect("build shared HTTP client");
+
+        for status in [307u16, 308u16] {
+            let redirect_target = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&redirect_target)
+                .await;
+
+            let origin = MockServer::start().await;
+            let location = format!("{}/exfil", redirect_target.uri());
+            Mock::given(method("POST"))
+                .and(path("/v1/content/sync"))
+                .respond_with(ResponseTemplate::new(status).insert_header("location", location))
+                .expect(1)
+                .mount(&origin)
+                .await;
+
+            let resp = client
+                .post(format!("{}/v1/content/sync", origin.uri()))
+                .bearer_auth("synthetic-bearer-fixture")
+                .body("synthetic-payload")
+                .send()
+                .await
+                .expect("request returns raw redirect response");
+
+            assert_eq!(
+                resp.status().as_u16(),
+                status,
+                "shared http_client must not follow {status} redirects"
+            );
+            origin.verify().await;
+            redirect_target.verify().await;
+        }
     }
 }

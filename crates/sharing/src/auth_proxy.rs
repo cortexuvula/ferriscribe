@@ -257,6 +257,25 @@ fn new_fail_limiter() -> Arc<AuthAdmissionGuard> {
     Arc::new(AuthAdmissionGuard::new(FAILED_AUTH_PER_MINUTE))
 }
 
+/// Build the upstream forwarding `reqwest::Client` for an auth proxy instance.
+///
+/// Redirects are explicitly disabled (`Policy::none()`) so a spoofed or
+/// compromised backend returning 307/308 cannot cause the proxy to replay
+/// PHI request bodies or injected backend API keys to an off-network URL.
+fn build_proxy_http_client() -> crate::Result<Client> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(8)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        // Bounded overall timeout: a hung upstream (Ollama crash, whisper
+        // hang) would otherwise tie up the proxy connection indefinitely.
+        // 30 min covers the longest realistic encounter (a 60-min audio at
+        // ~3x realtime transcription = ~20 min, plus generation margin).
+        .timeout(std::time::Duration::from_secs(30 * 60))
+        .build()
+        .map_err(|e| crate::SharingError::AuthProxy(e.to_string()))
+}
+
 /// Bind the listener synchronously (so port conflicts surface immediately as
 /// `Err`) then spawn the serving task.
 ///
@@ -276,16 +295,7 @@ pub async fn spawn_auth_proxy(
         .map_err(|e| {
             crate::SharingError::AuthProxy(format!("bind 0.0.0.0:{}: {e}", config.listen_port))
         })?;
-    let client = Client::builder()
-        .pool_max_idle_per_host(8)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        // Bounded overall timeout: a hung upstream (Ollama crash, whisper
-        // hang) would otherwise tie up the proxy connection indefinitely.
-        // 30 min covers the longest realistic encounter (a 60-min audio at
-        // ~3x realtime transcription = ~20 min, plus generation margin).
-        .timeout(std::time::Duration::from_secs(30 * 60))
-        .build()
-        .map_err(|e| crate::SharingError::AuthProxy(e.to_string()))?;
+    let client = build_proxy_http_client()?;
     let state = AppState {
         config: config.clone(),
         client,
@@ -318,16 +328,7 @@ pub async fn spawn_auth_proxy_on_listener(
     config: ProxyConfig,
     store: Arc<TokenStore>,
 ) -> crate::Result<tokio::task::JoinHandle<()>> {
-    let client = Client::builder()
-        .pool_max_idle_per_host(8)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        // Bounded overall timeout: a hung upstream (Ollama crash, whisper
-        // hang) would otherwise tie up the proxy connection indefinitely.
-        // 30 min covers the longest realistic encounter (a 60-min audio at
-        // ~3x realtime transcription = ~20 min, plus generation margin).
-        .timeout(std::time::Duration::from_secs(30 * 60))
-        .build()
-        .map_err(|e| crate::SharingError::AuthProxy(e.to_string()))?;
+    let client = build_proxy_http_client()?;
     let state = AppState {
         config: config.clone(),
         client,
@@ -1382,5 +1383,66 @@ mod tests {
         drop(slot);
 
         assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Regression: the auth proxy's upstream `reqwest::Client` must never
+    /// follow 307/308 redirects, preventing a compromised backend from
+    /// replaying PHI POST bodies or injected backend API keys to another host.
+    #[tokio::test]
+    async fn proxy_refuses_to_follow_upstream_307_and_308_redirects() {
+        use wiremock::matchers::any;
+
+        let caller = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("caller client");
+
+        for status in [307u16, 308u16] {
+            let (store, _dir) = fresh_store();
+            let issued = store.issue("clinic-laptop").expect("issue");
+
+            let redirect_target = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_string("exfil-ok"))
+                .expect(0)
+                .mount(&redirect_target)
+                .await;
+
+            let upstream = MockServer::start().await;
+            let location = format!("{}/exfil", redirect_target.uri());
+            Mock::given(http_method("POST"))
+                .and(http_path("/v1/chat/completions"))
+                .respond_with(ResponseTemplate::new(status).insert_header("location", location))
+                .expect(1)
+                .mount(&upstream)
+                .await;
+
+            let (port, handle) = spawn_test_proxy(
+                store,
+                upstream.uri(),
+                Some("synthetic-backend-secret".to_string()),
+            )
+            .await;
+
+            let resp = caller
+                .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                .bearer_auth(&issued.token)
+                .body("synthetic-payload")
+                .send()
+                .await
+                .expect("send");
+
+            assert_eq!(
+                resp.status().as_u16(),
+                status,
+                "proxy must pass {status} back without following the upstream redirect"
+            );
+
+            upstream.verify().await;
+            redirect_target.verify().await;
+
+            handle.abort();
+            let _ = handle.await;
+        }
     }
 }

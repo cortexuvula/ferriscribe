@@ -26,12 +26,15 @@ use crate::commands::sharing::PairedConnection;
 /// Shared `reqwest::Client` for long-lived SSE streams (no total timeout;
 /// liveness via server keep-alive + caller reconnect loop). Reused across
 /// reconnects instead of allocating a fresh connection pool on every drop.
+/// Redirects are explicitly disabled (`Policy::none()`) so a spoofed endpoint
+/// cannot redirect bearer-authenticated SSE requests off-network.
 static SSE_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .tcp_keepalive(Duration::from_secs(30))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .expect("failed to build user-dictionary SSE HTTP client")
 });
 
 /// HTTP client for the office server's `/v1/user-dictionary` CRUD API.
@@ -482,5 +485,85 @@ mod tests {
             .await
             .expect("must fall back to tailscale when LAN unreachable");
         assert_eq!(list, vec!["metformin"]);
+    }
+
+    #[tokio::test]
+    async fn user_dict_remote_sse_and_sync_refuse_307_and_308_redirects() {
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let shared_client =
+            std::sync::Arc::new(crate::state::build_shared_http_client().expect("shared client"));
+
+        for status in [307u16, 308u16] {
+            let redirect_target = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .expect(0)
+                .mount(&redirect_target)
+                .await;
+
+            let origin = MockServer::start().await;
+            let port = origin.address().port();
+            Mock::given(method("GET"))
+                .and(path("/v1/user-dictionary/events"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", format!("{}/events", redirect_target.uri())),
+                )
+                .expect(1)
+                .mount(&origin)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/user-dictionary/sync-full"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", format!("{}/sync-full", redirect_target.uri())),
+                )
+                .expect(1)
+                .mount(&origin)
+                .await;
+
+            let conn = PairedConnection {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                ports: medical_sharing::qr::PairPorts {
+                    ollama: 11435,
+                    whisper: 8081,
+                    pairing: 11436,
+                    lmstudio: None,
+                    omlx: None,
+                    vocab: Some(port),
+                },
+                label: "office".into(),
+            };
+            let remote = UserDictRemote::from(
+                &conn,
+                Some("synthetic-bearer-fixture".into()),
+                shared_client.clone(),
+            )
+            .expect("remote");
+
+            let sse_err = match remote.subscribe_events().await {
+                Ok(_) => panic!("dict SSE {status} redirect must fail, not follow"),
+                Err(e) => e,
+            };
+            assert!(
+                sse_err.to_string().contains(&status.to_string()),
+                "expected {status} error on dict SSE, got: {sse_err}"
+            );
+
+            let sync_err = remote
+                .sync_full(vec![])
+                .await
+                .expect_err("dict sync_full 307/308 redirect must fail, not follow");
+            assert!(
+                sync_err.to_string().contains(&status.to_string()),
+                "expected {status} error on dict sync_full, got: {sync_err}"
+            );
+
+            origin.verify().await;
+            redirect_target.verify().await;
+        }
     }
 }

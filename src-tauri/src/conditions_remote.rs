@@ -17,14 +17,17 @@ use medical_core::types::condition_chip::ConditionChip;
 use crate::commands::sharing::PairedConnection;
 
 /// Build a dedicated `reqwest::Client` for a long-lived SSE stream (no total
-/// timeout; liveness via server keep-alive + caller reconnect loop). See
+/// timeout; liveness via server keep-alive + caller reconnect loop). Redirects
+/// are disabled (`Policy::none()`) so a spoofed endpoint cannot redirect the
+/// bearer-authenticated SSE request off-network. See
 /// [`ConditionsRemote::subscribe_events`] for the rationale.
-fn sse_client() -> reqwest::Client {
+fn sse_client() -> AppResult<reqwest::Client> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .tcp_keepalive(Duration::from_secs(30))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(|e| AppError::Other(format!("SSE client build: {e}")))
 }
 
 /// HTTP client for the office server's `/v1/condition-chips` API.
@@ -136,7 +139,7 @@ impl<'a> ConditionsRemote<'a> {
     pub async fn subscribe_events(&self) -> AppResult<impl futures_util::Stream<Item = ()>> {
         let base = self.base_url().await?;
         let url = format!("{base}/v1/condition-chips/events");
-        let resp = sse_client()
+        let resp = sse_client()?
             .get(&url)
             .bearer_auth(&self.bearer)
             .send()
@@ -276,5 +279,84 @@ mod tests {
             .await
             .expect("must fall back to tailscale when LAN unreachable");
         assert!(list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn conditions_remote_sse_and_sync_refuse_307_and_308_redirects() {
+        use wiremock::matchers::any;
+
+        let shared_client =
+            std::sync::Arc::new(crate::state::build_shared_http_client().expect("shared client"));
+
+        for status in [307u16, 308u16] {
+            let redirect_target = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .expect(0)
+                .mount(&redirect_target)
+                .await;
+
+            let origin = MockServer::start().await;
+            let port = origin.address().port();
+            Mock::given(method("GET"))
+                .and(path("/v1/condition-chips/events"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", format!("{}/events", redirect_target.uri())),
+                )
+                .expect(1)
+                .mount(&origin)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/condition-chips/sync"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", format!("{}/sync", redirect_target.uri())),
+                )
+                .expect(1)
+                .mount(&origin)
+                .await;
+
+            let conn = PairedConnection {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                ports: medical_sharing::qr::PairPorts {
+                    ollama: 11435,
+                    whisper: 8081,
+                    pairing: 11436,
+                    lmstudio: None,
+                    omlx: None,
+                    vocab: Some(port),
+                },
+                label: "office".into(),
+            };
+            let remote = ConditionsRemote::from(
+                &conn,
+                Some("synthetic-bearer-fixture".into()),
+                shared_client.clone(),
+            )
+            .expect("remote");
+
+            let sse_err = match remote.subscribe_events().await {
+                Ok(_) => panic!("SSE {status} redirect must fail, not follow"),
+                Err(e) => e,
+            };
+            assert!(
+                sse_err.to_string().contains(&status.to_string()),
+                "expected {status} error on SSE, got: {sse_err}"
+            );
+
+            let sync_err = remote
+                .sync(vec![])
+                .await
+                .expect_err("sync 307/308 redirect must fail, not follow");
+            assert!(
+                sync_err.to_string().contains(&status.to_string()),
+                "expected {status} error on sync, got: {sync_err}"
+            );
+
+            origin.verify().await;
+            redirect_target.verify().await;
+        }
     }
 }
