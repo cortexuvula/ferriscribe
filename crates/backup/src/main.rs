@@ -1168,46 +1168,95 @@ async fn cmd_restore(flags: &Flags) -> CmdResult {
     Ok(())
 }
 
-async fn cmd_drill(flags: &Flags) -> CmdResult {
-    let wrapping = resolve_wrapping_key(flags)?;
-    let data_dir = flags
-        .get("data-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_data_dir);
-    let drill_scratch = drill::DrillScratchRoot::prepare(&data_dir)?;
+#[derive(Debug, PartialEq, Eq)]
+enum DrillSource {
+    SnapshotDir(PathBuf),
+    StoreDir(PathBuf),
+    RemoteUrl { url: String, token: String },
+}
 
-    let mut _staging_guard: Option<TempDirOnDrop> = None;
-    let snapshot_dir = if let Some(dir) = flags.get("snapshot-dir") {
-        PathBuf::from(dir)
-    } else if let Some(store) = flags.get("store-dir") {
-        let staging = drill_scratch.path().join(format!(
-            "ferriscribe-drill-store-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        _staging_guard = Some(TempDirOnDrop(staging.clone()));
-        medical_security::secure_fs::ensure_private_dir(&staging)?;
-        medical_backup::store::assemble_from_folder(Path::new(store), None, &staging, &wrapping)?
-    } else if let Some(url) = flags.get("url") {
-        // Drill the FULL path: pull the latest from the target, then drill.
+/// Validate `drill` CLI flags before touching the filesystem (`DrillScratchRoot::prepare`).
+/// Rejects empty `--data-dir ""` (which would otherwise resolve to `./.drill-scratch`)
+/// and missing/empty source flags up front.
+fn parse_drill_args(flags: &Flags) -> Result<(PathBuf, DrillSource), medical_backup::BackupError> {
+    let data_dir = match flags.values.get("data-dir") {
+        Some(raw) if raw.trim().is_empty() => {
+            return Err(medical_backup::BackupError::Escrow(
+                "--data-dir must not be empty".into(),
+            ));
+        }
+        Some(raw) => PathBuf::from(raw),
+        None => default_data_dir(),
+    };
+
+    let source = if let Some(dir) = flags.values.get("snapshot-dir") {
+        if dir.trim().is_empty() {
+            return Err(medical_backup::BackupError::Escrow(
+                "--snapshot-dir must not be empty".into(),
+            ));
+        }
+        DrillSource::SnapshotDir(PathBuf::from(dir))
+    } else if let Some(store) = flags.values.get("store-dir") {
+        if store.trim().is_empty() {
+            return Err(medical_backup::BackupError::Escrow(
+                "--store-dir must not be empty".into(),
+            ));
+        }
+        DrillSource::StoreDir(PathBuf::from(store))
+    } else if let Some(url) = flags.values.get("url") {
+        if url.trim().is_empty() {
+            return Err(medical_backup::BackupError::Escrow(
+                "--url must not be empty".into(),
+            ));
+        }
         let token = flags.req_token()?;
-        let staging = drill_scratch.path().join(format!(
-            "ferriscribe-drill-pull-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        _staging_guard = Some(TempDirOnDrop(staging.clone()));
-        medical_security::secure_fs::ensure_private_dir(&staging)?;
-        let local = BackupClient::new(url, token)
-            .pull_snapshot(None, &staging, &wrapping)
-            .await?;
-        println!(
-            "pulled latest from target for drilling: {}",
-            local.display()
-        );
-        local
+        DrillSource::RemoteUrl {
+            url: url.to_string(),
+            token,
+        }
     } else {
         return Err(medical_backup::BackupError::Escrow(
             "drill needs --snapshot-dir, --store-dir, or --url/--token".into(),
         ));
+    };
+
+    Ok((data_dir, source))
+}
+
+async fn cmd_drill(flags: &Flags) -> CmdResult {
+    let (data_dir, source) = parse_drill_args(flags)?;
+    let wrapping = resolve_wrapping_key(flags)?;
+    let drill_scratch = drill::DrillScratchRoot::prepare(&data_dir)?;
+
+    let mut _staging_guard: Option<TempDirOnDrop> = None;
+    let snapshot_dir = match source {
+        DrillSource::SnapshotDir(dir) => dir,
+        DrillSource::StoreDir(store) => {
+            let staging = drill_scratch.path().join(format!(
+                "ferriscribe-drill-store-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            _staging_guard = Some(TempDirOnDrop(staging.clone()));
+            medical_security::secure_fs::ensure_private_dir(&staging)?;
+            medical_backup::store::assemble_from_folder(&store, None, &staging, &wrapping)?
+        }
+        DrillSource::RemoteUrl { url, token } => {
+            // Drill the FULL path: pull the latest from the target, then drill.
+            let staging = drill_scratch.path().join(format!(
+                "ferriscribe-drill-pull-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            _staging_guard = Some(TempDirOnDrop(staging.clone()));
+            medical_security::secure_fs::ensure_private_dir(&staging)?;
+            let local = BackupClient::new(&url, token)
+                .pull_snapshot(None, &staging, &wrapping)
+                .await?;
+            println!(
+                "pulled latest from target for drilling: {}",
+                local.display()
+            );
+            local
+        }
     };
 
     let outcome =
@@ -1952,5 +2001,103 @@ mod tests {
         )
         .expect("drill command must accept --data-dir");
         assert_eq!(flags.get("data-dir"), Some("/tmp/private-data"));
+        let (data_dir, source) = parse_drill_args(&flags).expect("valid drill args");
+        assert_eq!(data_dir, PathBuf::from("/tmp/private-data"));
+        assert_eq!(source, DrillSource::SnapshotDir(PathBuf::from("/tmp/snap")));
+    }
+
+    #[tokio::test]
+    async fn cmd_drill_validates_flags_and_rejects_empty_data_dir_before_preparing_scratch() {
+        // 1a. Empty `--data-dir ""` is rejected at CLI flag-parse time.
+        let empty_parse = Flags::parse_for_command(
+            "drill",
+            &[
+                "--snapshot-dir".into(),
+                "/tmp/snap".into(),
+                "--data-dir".into(),
+                "".into(),
+                "--key-hex".into(),
+                "aa".repeat(32),
+            ],
+        );
+        assert!(
+            empty_parse.is_err(),
+            "empty --data-dir must be rejected by CLI parser"
+        );
+
+        // 1b. Whitespace-only `--data-dir "   "` is rejected by `cmd_drill`
+        //     before touching the filesystem.
+        let ws_flags = Flags::parse_for_command(
+            "drill",
+            &[
+                "--snapshot-dir".into(),
+                "/tmp/snap".into(),
+                "--data-dir".into(),
+                "   ".into(),
+                "--key-hex".into(),
+                "aa".repeat(32),
+            ],
+        )
+        .expect("whitespace flags parse");
+        let err = cmd_drill(&ws_flags)
+            .await
+            .expect_err("whitespace --data-dir must be rejected");
+        assert!(
+            err.to_string().contains("--data-dir"),
+            "expected --data-dir error, got: {err}"
+        );
+
+        // 1c. Direct empty `--data-dir ""` in `Flags` is also rejected by `parse_drill_args`.
+        let mut raw_empty = Flags {
+            values: std::collections::HashMap::new(),
+            positional: Vec::new(),
+        };
+        raw_empty.values.insert("data-dir".into(), String::new());
+        raw_empty
+            .values
+            .insert("snapshot-dir".into(), "/tmp/snap".into());
+        let err = parse_drill_args(&raw_empty)
+            .expect_err("empty --data-dir must be rejected by parse_drill_args");
+        assert!(
+            err.to_string().contains("--data-dir"),
+            "expected --data-dir error, got: {err}"
+        );
+
+        // 2. Missing source flag must fail BEFORE creating <data-dir>/.drill-scratch.
+        let data = tempfile::tempdir().unwrap();
+        let missing_src = Flags::parse_for_command(
+            "drill",
+            &[
+                "--data-dir".into(),
+                data.path().display().to_string(),
+                "--key-hex".into(),
+                "aa".repeat(32),
+            ],
+        )
+        .expect("flags parse");
+        assert!(cmd_drill(&missing_src).await.is_err());
+        assert!(
+            !data.path().join(drill::DRILL_SCRATCH_DIR_NAME).exists(),
+            "invalid drill flags must not create .drill-scratch"
+        );
+
+        // 3. --url without --token must fail BEFORE creating <data-dir>/.drill-scratch.
+        let missing_token = Flags::parse_for_command(
+            "drill",
+            &[
+                "--url".into(),
+                "http://127.0.0.1:8741".into(),
+                "--data-dir".into(),
+                data.path().display().to_string(),
+                "--key-hex".into(),
+                "aa".repeat(32),
+            ],
+        )
+        .expect("flags parse");
+        assert!(cmd_drill(&missing_token).await.is_err());
+        assert!(
+            !data.path().join(drill::DRILL_SCRATCH_DIR_NAME).exists(),
+            "--url without --token must not create .drill-scratch"
+        );
     }
 }

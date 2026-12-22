@@ -195,6 +195,11 @@ pub(crate) async fn generate_synopsis_inner_cancellable(
     }))
     .unwrap_or_else(|_| "{}".into());
 
+    // Atomically honor a late cancellation and disarm further cancel requests
+    // before entering durable publication so `cancel_generation` can never
+    // return `Ok(true)` while the document is being committed.
+    super::helpers::commit_generation_to_publish(state, recording_id, cancel)?;
+
     // C1/C2: coordinator-owned publish (rendezvous → shared admission →
     // CAS → retry-memory conversion); dropping this future never orphans
     // the output.

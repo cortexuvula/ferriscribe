@@ -242,10 +242,22 @@ pub(crate) fn cancel_generation_inner(state: &AppState, recording_id: &str) -> A
     }
 }
 
-/// Format an error for a `generation-progress` "failed" event. Falls back to a
-/// kind-tagged placeholder when `unwrap_app_error_message_ref` returns an empty
-/// or whitespace-only string, so the frontend never sees just `"failed: "`.
+/// `generation-progress` status (and mobile/pipeline stage) for a user-initiated
+/// cancellation (`AppError::Cancelled`). Distinct from `job_stages::FAILED` so
+/// neither the mobile job registry nor `pipeline.rs` treats cancellation as an
+/// unexpected failure.
+pub(crate) const STATUS_CANCELLED: &str = "cancelled";
+
+/// Format an error for a `generation-progress` terminal event.
+///
+/// `AppError::Cancelled` emits the distinct `"cancelled"` status instead of
+/// `"failed: Cancelled"`. Other errors emit `"failed: <message>"`, falling back
+/// to a kind-tagged placeholder when `unwrap_app_error_message_ref` returns an
+/// empty or whitespace-only string so the frontend never sees just `"failed: "`.
 pub(super) fn format_progress_error(err: &AppError) -> String {
+    if matches!(err, AppError::Cancelled) {
+        return STATUS_CANCELLED.to_string();
+    }
     let msg = crate::commands::unwrap_app_error_message_ref(err);
     let trimmed = msg.trim();
     if trimmed.is_empty() {
@@ -608,6 +620,323 @@ mod cancellation_tests {
             assert!(
                 !retry_outcome.text.contains("PARTIAL_UNPERSISTED_TEXT"),
                 "{doc_type}: retry output must not contain cancelled partial text"
+            );
+        }
+    }
+
+    #[test]
+    fn format_progress_error_emits_distinct_cancelled_status() {
+        assert_eq!(
+            super::format_progress_error(&AppError::Cancelled),
+            super::STATUS_CANCELLED
+        );
+        let failed = super::format_progress_error(&AppError::ai_provider("timeout"));
+        assert!(
+            failed.starts_with("failed: "),
+            "non-cancel error must keep failed prefix, got: {failed}"
+        );
+    }
+
+    /// Provider that emits a valid single-chunk completion and optionally
+    /// cancels a token immediately after yielding `Done` (to deterministically
+    /// hit the post-stream, pre-publish cancellation window).
+    struct InstantCompleteProvider {
+        output: String,
+        cancel_after_done: Option<tokio_util::sync::CancellationToken>,
+    }
+
+    #[async_trait]
+    impl medical_core::traits::AiProvider for InstantCompleteProvider {
+        fn name(&self) -> &str {
+            "ollama"
+        }
+
+        async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+
+        async fn complete(&self, _req: CompletionRequest) -> AppResult<CompletionResponse> {
+            unreachable!("streaming path only")
+        }
+
+        async fn complete_stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>> {
+            let output = self.output.clone();
+            let cancel_after_done = self.cancel_after_done.clone();
+            struct CancelOnDrop(Option<tokio_util::sync::CancellationToken>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    if let Some(tok) = self.0.take() {
+                        tok.cancel();
+                    }
+                }
+            }
+            let stream = async_stream::stream! {
+                let _cancel_on_drop = CancelOnDrop(cancel_after_done);
+                yield Ok(StreamChunk::Delta { text: output });
+                yield Ok(StreamChunk::Usage(UsageInfo {
+                    prompt_tokens: 10,
+                    completion_tokens: 15,
+                    total_tokens: 25,
+                    decode_tokens_per_second: None,
+                }));
+                yield Ok(StreamChunk::Done);
+            };
+            Ok(Box::new(Box::pin(stream)))
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _req: CompletionRequest,
+            _tools: Vec<ToolDef>,
+        ) -> AppResult<ToolCompletionResponse> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_to_publish_disarms_cancel_and_honors_late_pre_publish_cancel_for_all_five_generators()
+     {
+        for doc_type in ["soap", "referral", "letter", "synopsis", "peer_discussion"] {
+            let body = match doc_type {
+                "soap" => "S: Headache.\nA: Tension headache.\nP: Rest.",
+                "referral" => "Dear Cardiology, please evaluate.",
+                "letter" => "Dear patient, follow up in two weeks.",
+                "synopsis" => "Brief clinical synopsis.",
+                "peer_discussion" => "Discussed management with colleague.",
+                _ => unreachable!(),
+            };
+
+            // 1. Once a generator enters `run_producer_publish`, `cancel_generation`
+            //    MUST return `Ok(false)` (disarmed) while overlapping locks remain
+            //    rejected until publication finishes and the guard drops.
+            let provider = Arc::new(InstantCompleteProvider {
+                output: body.to_string(),
+                cancel_after_done: None,
+            });
+            let (state, recording_id) = build_test_state_with_provider(
+                loopback_config(),
+                "Patient reports synthetic headache.",
+                provider,
+            )
+            .await;
+            if matches!(doc_type, "referral" | "letter" | "synopsis") {
+                seed_soap_note(&state, &recording_id);
+            }
+            let state = Arc::new(state);
+            let (entered, release, _complete) = state.edit_coordinator.pause_next_publication();
+
+            let task_state = Arc::clone(&state);
+            let task_rid = recording_id.clone();
+            let publish_run = tokio::spawn(async move {
+                let (_lock, cancel_token) = acquire_generation_lock(&task_state, &task_rid)?;
+                match doc_type {
+                    "soap" => {
+                        soap::generate_soap_inner_cancellable(
+                            &task_state,
+                            None,
+                            &task_rid,
+                            None,
+                            None,
+                            None,
+                            &cancel_token,
+                        )
+                        .await
+                    }
+                    "referral" => {
+                        referral::generate_referral_inner(
+                            &task_state,
+                            None,
+                            &task_rid,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &cancel_token,
+                        )
+                        .await
+                    }
+                    "letter" => {
+                        letter::generate_letter_inner(
+                            &task_state,
+                            None,
+                            &task_rid,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &cancel_token,
+                        )
+                        .await
+                    }
+                    "synopsis" => {
+                        synopsis::generate_synopsis_inner_cancellable(
+                            &task_state,
+                            None,
+                            &task_rid,
+                            &cancel_token,
+                        )
+                        .await
+                    }
+                    "peer_discussion" => {
+                        peer_discussion::generate_peer_discussion_inner(
+                            &task_state,
+                            None,
+                            &task_rid,
+                            "Dr. Smith",
+                            "Cardiology",
+                            "Follow-up discussion",
+                            None,
+                            None,
+                            None,
+                            &cancel_token,
+                        )
+                        .await
+                    }
+                    _ => unreachable!(),
+                }
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+                .await
+                .unwrap_or_else(|_| panic!("{doc_type}: did not reach run_producer_publish"))
+                .expect("entered channel");
+
+            assert!(
+                !cancel_generation_inner(&state, &recording_id).expect("cancel during publish"),
+                "{doc_type}: cancel_generation must return Ok(false) once committed to publish"
+            );
+            assert!(
+                acquire_generation_lock(&state, &recording_id).is_err(),
+                "{doc_type}: overlapping generation must still be rejected during publish"
+            );
+
+            let _ = release.send(());
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), publish_run)
+                .await
+                .unwrap_or_else(|_| panic!("{doc_type}: publish did not finish"))
+                .expect("join")
+                .expect("publish succeeds");
+            assert!(
+                outcome.is_applied(),
+                "{doc_type}: committed publish must complete cleanly"
+            );
+            assert!(
+                !state
+                    .generation_locks
+                    .lock()
+                    .unwrap()
+                    .contains_key(&recording_id),
+                "{doc_type}: lock must be released after publish"
+            );
+
+            // 2. Late cancel arriving right after streaming completes (before
+            //    `commit_generation_to_publish` / `enter_publication`) MUST abort
+            //    with `AppError::Cancelled` and persist nothing.
+            let late_cancel_token = tokio_util::sync::CancellationToken::new();
+            let late_provider = Arc::new(InstantCompleteProvider {
+                output: body.to_string(),
+                cancel_after_done: Some(late_cancel_token.clone()),
+            });
+            let (state2, rid2) = build_test_state_with_provider(
+                loopback_config(),
+                "Patient reports synthetic headache.",
+                late_provider,
+            )
+            .await;
+            if matches!(doc_type, "referral" | "letter" | "synopsis") {
+                seed_soap_note(&state2, &rid2);
+            }
+            let late_res = match doc_type {
+                "soap" => {
+                    soap::generate_soap_inner_cancellable(
+                        &state2,
+                        None,
+                        &rid2,
+                        None,
+                        None,
+                        None,
+                        &late_cancel_token,
+                    )
+                    .await
+                }
+                "referral" => {
+                    referral::generate_referral_inner(
+                        &state2,
+                        None,
+                        &rid2,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &late_cancel_token,
+                    )
+                    .await
+                }
+                "letter" => {
+                    letter::generate_letter_inner(
+                        &state2,
+                        None,
+                        &rid2,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &late_cancel_token,
+                    )
+                    .await
+                }
+                "synopsis" => {
+                    synopsis::generate_synopsis_inner_cancellable(
+                        &state2,
+                        None,
+                        &rid2,
+                        &late_cancel_token,
+                    )
+                    .await
+                }
+                "peer_discussion" => {
+                    peer_discussion::generate_peer_discussion_inner(
+                        &state2,
+                        None,
+                        &rid2,
+                        "Dr. Smith",
+                        "Cardiology",
+                        "Follow-up discussion",
+                        None,
+                        None,
+                        None,
+                        &late_cancel_token,
+                    )
+                    .await
+                }
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(late_res, Err(AppError::Cancelled)),
+                "{doc_type}: late pre-publish cancel must return AppError::Cancelled, got: {late_res:?}"
+            );
+            let uuid2 = Uuid::parse_str(&rid2).expect("uuid");
+            let conn = state2.db.conn().expect("conn");
+            let rec = medical_db::recordings::RecordingsRepo::get_by_id(&conn, &uuid2)
+                .expect("recording");
+            let persisted = match doc_type {
+                "soap" => rec.soap_note.as_deref(),
+                "referral" => rec.referral.as_deref(),
+                "letter" => rec.letter.as_deref(),
+                "synopsis" => rec.metadata.get("synopsis").and_then(|v| v.as_str()),
+                "peer_discussion" => rec.peer_discussion.as_deref(),
+                _ => unreachable!(),
+            };
+            assert!(
+                persisted.is_none(),
+                "{doc_type}: late pre-publish cancel must not persist output, found: {persisted:?}"
             );
         }
     }

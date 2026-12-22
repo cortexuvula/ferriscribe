@@ -83,13 +83,58 @@ fn open_private_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
+/// Return `true` if `err` from opening `.staging.lock` is a transient race with
+/// concurrent stale-directory removal (e.g. app-boot `cleanup_stale_staging_dirs`).
+fn is_retryable_lock_open_err(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        err.kind() == std::io::ErrorKind::NotFound
+    }
+}
+
+/// Verify that `lock_file` still refers to the live `lock_path` inside `root`
+/// rather than an unlinked or replaced orphan inode left by a concurrent
+/// `cleanup_stale_staging_dirs` removal.
+fn lock_file_matches_path(lock_file: &std::fs::File, lock_path: &Path, root: &Path) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    let Ok(path_meta) = std::fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    if path_meta.file_type().is_symlink() || !path_meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(fd_meta) = lock_file.metadata() else {
+            return false;
+        };
+        fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = lock_file;
+        true
+    }
+}
+
 /// Private `0700` scratch root (`<data_dir>/.drill-scratch`) held across a
 /// backup job or CLI drill.
 ///
 /// Acquires a shared OS flock on `<root>/.staging.lock` so app-boot stale
 /// staging cleanup skips `.drill-scratch` while a live drill is active, while
 /// crash-abandoned leftovers are swept both on app boot and by
-/// [`sweep_stale_drill_scratch`] on subsequent runs.
+/// [`sweep_stale_drill_scratch`] when no concurrent `DrillScratchRoot` holder
+/// is active.
 pub struct DrillScratchRoot {
     root: PathBuf,
     _lock: std::fs::File,
@@ -97,30 +142,58 @@ pub struct DrillScratchRoot {
 
 impl DrillScratchRoot {
     /// Ensure `<data_dir>/.drill-scratch` exists as a private `0700` non-symlink
-    /// directory, acquire a shared liveness lock on `.staging.lock`, and sweep
-    /// any stale unlocked child scratch directories left by prior crashes.
+    /// directory, acquire a shared liveness lock on `.staging.lock`, and (only
+    /// when an exclusive probe confirms no concurrent `DrillScratchRoot` holder
+    /// exists) sweep any stale unlocked child scratch directories left by prior
+    /// crashes.
     pub fn prepare(data_dir: &Path) -> BackupResult<Self> {
         let root = data_dir.join(DRILL_SCRATCH_DIR_NAME);
         let mut last_err = None;
-        for _ in 0..2 {
+        for _ in 0..8 {
             secure_fs::ensure_private_dir(&root)?;
             let lock_path = root.join(STAGING_LOCK_FILE);
             let lock_file = match open_private_lock_file(&lock_path) {
                 Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if is_retryable_lock_open_err(&e) => {
                     // Concurrent boot cleanup may have removed an aged empty
-                    // `.drill-scratch` between ensure_private_dir and open; retry once.
+                    // `.drill-scratch` between ensure_private_dir and open; retry.
                     last_err = Some(e);
                     continue;
                 }
                 Err(e) => return Err(e.into()),
             };
-            fs2::FileExt::lock_shared(&lock_file)?;
-            if root.is_dir() {
-                let swept = sweep_stale_drill_scratch(&root, STALE_DRILL_SCRATCH_MAX_AGE);
-                if swept > 0 {
-                    tracing::info!(count = swept, "swept stale drill scratch directories");
+
+            // Probe for exclusive ownership before sweeping: running
+            // `sweep_stale_drill_scratch` under a shared lock could delete a
+            // concurrent backup/drill's live unlocked staging subdir during a
+            // >10-minute pull or reassembly. Only sweep when no other
+            // `DrillScratchRoot` holder exists, then transition to `lock_shared`
+            // and verify the open fd still matches the live `.staging.lock` inode.
+            match fs2::FileExt::try_lock_exclusive(&lock_file) {
+                Ok(()) => {
+                    if !lock_file_matches_path(&lock_file, &lock_path, &root) {
+                        let _ = fs2::FileExt::unlock(&lock_file);
+                        drop(lock_file);
+                        continue;
+                    }
+                    let swept = sweep_stale_drill_scratch(&root, STALE_DRILL_SCRATCH_MAX_AGE);
+                    if swept > 0 {
+                        tracing::info!(count = swept, "swept stale drill scratch directories");
+                    }
+                    // On Windows, `LockFileEx` cannot downgrade an exclusive
+                    // lock in place on the same handle without unlocking first.
+                    #[cfg(windows)]
+                    {
+                        let _ = fs2::FileExt::unlock(&lock_file);
+                    }
+                    fs2::FileExt::lock_shared(&lock_file)?;
                 }
+                Err(_) => {
+                    fs2::FileExt::lock_shared(&lock_file)?;
+                }
+            }
+
+            if lock_file_matches_path(&lock_file, &lock_path, &root) {
                 return Ok(Self {
                     root,
                     _lock: lock_file,
@@ -219,15 +292,24 @@ pub fn sweep_stale_drill_scratch(scratch_root: &Path, max_age: Duration) -> usiz
 
 fn newest_entry_mtime(dir: &Path, dir_meta: &std::fs::Metadata) -> Option<SystemTime> {
     let mut newest = dir_meta.modified().ok();
-    if let Ok(children) = std::fs::read_dir(dir) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(children) = std::fs::read_dir(&current) else {
+            continue;
+        };
         for child in children.flatten() {
-            if let Ok(child_meta) = std::fs::symlink_metadata(child.path())
-                && let Ok(mtime) = child_meta.modified()
-            {
+            let child_path = child.path();
+            let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if let Ok(mtime) = child_meta.modified() {
                 newest = Some(match newest {
                     Some(prev) if prev >= mtime => prev,
                     _ => mtime,
                 });
+            }
+            if !child_meta.file_type().is_symlink() && child_meta.is_dir() {
+                stack.push(child_path);
             }
         }
     }
@@ -1051,6 +1133,123 @@ mod tests {
             outcome.failures.iter().any(|f| f.contains("symlink")),
             "expected symlink refusal failure, got: {:?}",
             outcome.failures
+        );
+    }
+
+    #[test]
+    fn concurrent_prepare_preserves_live_unlocked_staging_dirs_until_sole_holder() {
+        let data = tempfile::tempdir().unwrap();
+        let first = DrillScratchRoot::prepare(data.path()).expect("first prepare");
+
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        let old_times = std::fs::FileTimes::new().set_modified(old_time);
+
+        // Simulate long (>10 min) unlocked staging subdirs created by `job.rs`
+        // and `cmd_drill` (`--store-dir` / `--url`) while `first` is active.
+        let job_staging = first.path().join("ferriscribe-job-staging-live-1");
+        let store_staging = first.path().join("ferriscribe-drill-store-live-2");
+        let pull_staging = first.path().join("ferriscribe-drill-pull-live-3");
+        for dir in [&job_staging, &store_staging, &pull_staging] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_times(dir, old_times).unwrap();
+        }
+
+        // A concurrent DrillScratchRoot::prepare MUST NOT sweep while `first`
+        // holds the shared `.staging.lock`.
+        let second = DrillScratchRoot::prepare(data.path()).expect("concurrent prepare");
+        for dir in [&job_staging, &store_staging, &pull_staging] {
+            assert!(
+                dir.exists(),
+                "concurrent prepare must not delete live staging dir {}",
+                dir.display()
+            );
+        }
+
+        // Once both holders drop (e.g. after a crash leaving those dirs behind),
+        // the next sole DrillScratchRoot::prepare acquires the exclusive probe
+        // and sweeps all three aged leftovers.
+        drop(second);
+        drop(first);
+        let _third = DrillScratchRoot::prepare(data.path()).expect("sole prepare sweeps");
+        for dir in [&job_staging, &store_staging, &pull_staging] {
+            assert!(
+                !dir.exists(),
+                "sole prepare must sweep abandoned staging dir {}",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn newest_entry_mtime_recurses_into_deep_nested_staging_writes() {
+        let data = tempfile::tempdir().unwrap();
+        let scratch_root = data.path().join(DRILL_SCRATCH_DIR_NAME);
+        secure_fs::ensure_private_dir(&scratch_root).unwrap();
+
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        let old_times = std::fs::FileTimes::new().set_modified(old_time);
+
+        // Depth 0 -> 1 -> 2 -> 3 (`<staging>/.tmp-assemble-1/payload/blob.bin`).
+        let staging = scratch_root.join("ferriscribe-drill-pull-deep");
+        let assemble = staging.join(".tmp-assemble-1");
+        let payload = assemble.join("payload");
+        std::fs::create_dir_all(&payload).unwrap();
+        let blob = payload.join("blob.bin");
+        std::fs::write(&blob, b"fresh-deep-write").unwrap();
+
+        // Age depth 0, 1, 2 while keeping depth-3 `blob.bin` fresh.
+        std::fs::set_times(&payload, old_times).unwrap();
+        std::fs::set_times(&assemble, old_times).unwrap();
+        std::fs::set_times(&staging, old_times).unwrap();
+
+        assert_eq!(
+            sweep_stale_drill_scratch(&scratch_root, STALE_DRILL_SCRATCH_MAX_AGE),
+            0,
+            "fresh depth-3 write must protect staging dir from sweep"
+        );
+        assert!(staging.exists());
+
+        // Age depth-3 file too -> now genuinely stale and swept.
+        std::fs::set_times(&blob, old_times).unwrap();
+        std::fs::set_times(&payload, old_times).unwrap();
+        std::fs::set_times(&assemble, old_times).unwrap();
+        std::fs::set_times(&staging, old_times).unwrap();
+        assert_eq!(
+            sweep_stale_drill_scratch(&scratch_root, STALE_DRILL_SCRATCH_MAX_AGE),
+            1,
+            "fully aged nested staging dir must be swept"
+        );
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lock_file_matches_path_detects_unlinked_or_replaced_inode() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join(DRILL_SCRATCH_DIR_NAME);
+        secure_fs::ensure_private_dir(&root).unwrap();
+        let lock_path = root.join(STAGING_LOCK_FILE);
+
+        let old_fd = open_private_lock_file(&lock_path).unwrap();
+        assert!(lock_file_matches_path(&old_fd, &lock_path, &root));
+
+        // Simulate concurrent boot cleanup deleting `.drill-scratch` and another
+        // process recreating it with a fresh `.staging.lock` inode.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            !lock_file_matches_path(&old_fd, &lock_path, &root),
+            "unlinked root/lock must fail inode match"
+        );
+
+        secure_fs::ensure_private_dir(&root).unwrap();
+        let new_fd = open_private_lock_file(&lock_path).unwrap();
+        assert!(
+            !lock_file_matches_path(&old_fd, &lock_path, &root),
+            "orphan fd must not match replaced .staging.lock inode"
+        );
+        assert!(
+            lock_file_matches_path(&new_fd, &lock_path, &root),
+            "fresh fd must match live .staging.lock inode"
         );
     }
 }

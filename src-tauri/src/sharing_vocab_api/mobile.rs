@@ -235,7 +235,7 @@ pub(super) struct JobSnapshot {
 /// (except by a NEW job for the same recording), so its registry entry is
 /// safe to evict once stale.
 fn stage_is_terminal(stage: &str) -> bool {
-    crate::job_stages::is_terminal(stage)
+    crate::job_stages::is_terminal(stage) || stage == crate::commands::generation::STATUS_CANCELLED
 }
 
 /// Evict terminal snapshots older than `max_age`. RFC 3339 stamps compare
@@ -378,18 +378,21 @@ impl JobRegistry {
 /// Translate a `generation-progress` status into a job stage.
 ///
 /// `started` maps to `generating_{doc_type}` (matching the pipeline's
-/// `generating_soap` vocabulary); `completed` passes through; `failed: …`
-/// (from `format_progress_error`) becomes stage `failed` with the message
-/// detached. Any other status (live streaming stats) is ignored.
+/// `generating_soap` vocabulary); `completed`, `cancelled`, `draft_retained`,
+/// and `preservation_failed` pass through; `failed: …` (from
+/// `format_progress_error`) becomes stage `failed` with the message detached.
+/// Any other status (live streaming stats) is ignored.
 fn map_generation_event(
     wire: &crate::commands::generation::GenerationProgress,
 ) -> Option<(String, Option<String>)> {
+    use crate::commands::generation::STATUS_CANCELLED;
     use crate::job_stages as stage;
     match wire.status.as_str() {
         stage::STATUS_STARTED => Some((stage::generating(&wire.doc_type), None)),
         stage::COMPLETED => Some((stage::COMPLETED.to_string(), None)),
         stage::DRAFT_RETAINED => Some((stage::DRAFT_RETAINED.to_string(), None)),
         stage::PRESERVATION_FAILED => Some((stage::PRESERVATION_FAILED.to_string(), None)),
+        STATUS_CANCELLED => Some((STATUS_CANCELLED.to_string(), None)),
         s if s.starts_with(stage::FAILED) => {
             let prefix = format!("{}:", stage::FAILED);
             let msg = s.strip_prefix(&prefix).unwrap_or(s).trim();
@@ -1310,6 +1313,12 @@ async fn generate_handler(
                 };
                 jobs.mark_if_current(&rid, seq, stage, None)
             }
+            Err(medical_core::error::AppError::Cancelled) => jobs.mark_if_current(
+                &rid,
+                seq,
+                crate::commands::generation::STATUS_CANCELLED,
+                None,
+            ),
             Err(e) => {
                 jobs.mark_if_current(&rid, seq, crate::job_stages::FAILED, Some(e.to_string()))
             }
@@ -1318,4 +1327,48 @@ async fn generate_handler(
 
     info!(recording_id = %recording_id, doc_type = doc.as_str(), "mobile: generation queued");
     Ok(StatusCode::ACCEPTED)
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    #[test]
+    fn map_generation_event_maps_cancelled_distinct_from_failed() {
+        let wire = crate::commands::generation::GenerationProgress {
+            doc_type: "soap".into(),
+            status: crate::commands::generation::STATUS_CANCELLED.into(),
+            recording_id: "rec-1".into(),
+            progress: None,
+        };
+        assert_eq!(
+            map_generation_event(&wire),
+            Some(("cancelled".to_string(), None)),
+            "cancelled generation-progress must map to stage 'cancelled', not 'failed'"
+        );
+        assert!(
+            stage_is_terminal(crate::commands::generation::STATUS_CANCELLED),
+            "'cancelled' must be terminal so JobRegistry prunes stale cancelled jobs"
+        );
+
+        let mut jobs = HashMap::new();
+        let stale_ts = (Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+        jobs.insert(
+            "rec-1".to_string(),
+            (
+                1,
+                JobSnapshot {
+                    recording_id: "rec-1".to_string(),
+                    stage: crate::commands::generation::STATUS_CANCELLED.to_string(),
+                    error: None,
+                    updated_at: stale_ts,
+                },
+            ),
+        );
+        assert_eq!(
+            prune_terminal(&mut jobs, chrono::Duration::hours(24)),
+            1,
+            "stale cancelled job must be evicted by prune_terminal"
+        );
+    }
 }

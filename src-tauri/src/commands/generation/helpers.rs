@@ -438,6 +438,38 @@ pub(super) fn acquire_generation_lock(
     ))
 }
 
+/// Atomically check cancellation and disarm future `cancel_generation` calls
+/// immediately before entering durable publication (`enter_publication()` +
+/// `run_producer_publish`).
+///
+/// Serialized under `state.generation_locks` against `cancel_generation_inner`:
+/// - If `cancel` was already cancelled, returns `Err(AppError::Cancelled)` so
+///   the generator aborts before publishing.
+/// - Otherwise, swaps the map's token for a pre-cancelled sentinel token while
+///   keeping the key present until `GenerationLockGuard` drops. Concurrent
+///   generations for the same recording remain blocked, while any late
+///   `cancel_generation` call during `run_producer_publish` returns `Ok(false)`
+///   instead of falsely claiming cancellation while the document commits.
+pub(super) fn commit_generation_to_publish(
+    state: &AppState,
+    recording_id: &str,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    let mut guard = state
+        .generation_locks
+        .lock()
+        .map_err(|e| AppError::MutexPoisoned(format!("generation_locks: {e}")))?;
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    if guard.contains_key(recording_id) {
+        let disarmed = CancellationToken::new();
+        disarmed.cancel();
+        guard.insert(recording_id.to_string(), disarmed);
+    }
+    Ok(())
+}
+
 /// Shared inner logic for document types generated from a SOAP note (referral,
 /// letter, synopsis). Handles: preflight, resolve provider, validate SOAP note,
 /// build completion request, stream the completion from the provider (emitting
@@ -1027,6 +1059,38 @@ mod tests {
             .expect("lock released on drop, re-acquire works");
         assert!(!reacquired_token.is_cancelled());
         drop(reacquired);
+    }
+
+    #[tokio::test]
+    async fn commit_generation_to_publish_atomically_checks_cancel_and_disarms_lock() {
+        let (state, recording_id) = super::super::test_helpers::build_test_state_with_recording(
+            AppConfig::default(),
+            "transcript",
+        )
+        .await;
+
+        // Already-cancelled token fails commit cleanly.
+        let (guard1, tok1) = acquire_generation_lock(&state, &recording_id).expect("acquire 1");
+        assert!(super::super::cancel_generation_inner(&state, &recording_id).unwrap());
+        assert!(matches!(
+            commit_generation_to_publish(&state, &recording_id, &tok1),
+            Err(AppError::Cancelled)
+        ));
+        drop(guard1);
+
+        // Clean commit disarms subsequent cancel calls while keeping the lock held.
+        let (guard2, tok2) = acquire_generation_lock(&state, &recording_id).expect("acquire 2");
+        commit_generation_to_publish(&state, &recording_id, &tok2).expect("commit succeeds");
+        assert!(
+            !super::super::cancel_generation_inner(&state, &recording_id).unwrap(),
+            "cancel after commit must return Ok(false)"
+        );
+        assert!(
+            acquire_generation_lock(&state, &recording_id).is_err(),
+            "overlapping lock must remain rejected until guard drops"
+        );
+        drop(guard2);
+        assert!(acquire_generation_lock(&state, &recording_id).is_ok());
     }
 
     #[test]

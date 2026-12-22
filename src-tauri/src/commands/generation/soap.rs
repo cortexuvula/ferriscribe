@@ -436,11 +436,10 @@ async fn generate_soap_after_started(
     }))
     .unwrap_or_else(|_| "{}".into());
 
-    // Honor a late cancellation before entering durable publication so no
-    // unwanted output is persisted after the user clicked Cancel.
-    if cancel.is_cancelled() {
-        return Err(AppError::Cancelled);
-    }
+    // Atomically honor a late cancellation and disarm further cancel requests
+    // before entering durable publication so `cancel_generation` can never
+    // return `Ok(true)` while the document is being committed.
+    super::helpers::commit_generation_to_publish(state, recording_id, cancel)?;
 
     // C1/C2: coordinator-owned publish task (rendezvous → admission →
     // CAS → retry-memory conversion). Promote the reservation to active
