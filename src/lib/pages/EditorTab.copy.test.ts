@@ -30,6 +30,9 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 
 vi.mock('../api/export', () => ({
   exportAudio: vi.fn().mockResolvedValue(undefined),
+  exportPdf: vi.fn().mockResolvedValue([]),
+  exportDocx: vi.fn().mockResolvedValue([]),
+  exportFhir: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('../api/contentSync', () => ({

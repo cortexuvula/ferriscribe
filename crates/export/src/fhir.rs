@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{ExportError, ExportResult};
+use crate::{ExportError, ExportResult, icd_codes, patient_name as recording_patient_name};
 
 // ── Data structures ──────────────────────────────────────────────────────────
 
@@ -68,6 +68,63 @@ pub struct PatientInfo {
     pub gender: Option<String>,
     /// External patient identifier (e.g. MRN).
     pub identifier: Option<String>,
+}
+
+fn non_empty_metadata_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for &key in keys {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn normalize_fhir_gender(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "m" | "male" | "man" => Some("male".to_string()),
+        "f" | "female" | "woman" => Some("female".to_string()),
+        "other" | "non-binary" | "nonbinary" | "x" => Some("other".to_string()),
+        "unknown" | "u" | "unspecified" => Some("unknown".to_string()),
+        _ => None,
+    }
+}
+
+impl PatientInfo {
+    /// Populate [`PatientInfo`] from a recording's `patient_name` and any
+    /// demographic fields stored under `metadata.patient_context` (with
+    /// fallback to top-level `metadata` keys).
+    #[must_use]
+    pub fn from_recording(recording: &Recording) -> Self {
+        let meta_obj = recording.metadata.as_object();
+        let ctx_obj = meta_obj
+            .and_then(|m| m.get("patient_context"))
+            .and_then(|v| v.as_object());
+
+        let lookup = |keys: &[&str]| -> Option<String> {
+            ctx_obj
+                .and_then(|c| non_empty_metadata_str(c, keys))
+                .or_else(|| meta_obj.and_then(|m| non_empty_metadata_str(m, keys)))
+        };
+
+        let name = recording_patient_name(recording)
+            .map(str::to_string)
+            .or_else(|| lookup(&["patient_name", "name"]));
+        let birth_date = lookup(&["birth_date", "birthDate", "dob", "date_of_birth"]);
+        let gender = lookup(&["gender", "sex"]).and_then(|raw| normalize_fhir_gender(&raw));
+        let identifier = lookup(&["identifier", "mrn", "phn"]);
+
+        Self {
+            name,
+            birth_date,
+            gender,
+            identifier,
+        }
+    }
 }
 
 /// Optional practitioner metadata merged into the `Practitioner` resource.
@@ -133,8 +190,11 @@ impl FhirExporter {
         // ── Patient ──────────────────────────────────────────────────────────
         let patient_name = patient
             .name
-            .clone()
-            .or_else(|| recording.patient_name.clone())
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| recording_patient_name(recording).map(str::to_string))
             .unwrap_or_else(|| "Unknown".to_string());
 
         let mut patient_resource = json!({
@@ -143,13 +203,28 @@ impl FhirExporter {
             "name": [{ "text": patient_name }]
         });
 
-        if let Some(bd) = &patient.birth_date {
+        if let Some(bd) = patient
+            .birth_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             patient_resource["birthDate"] = json!(bd);
         }
-        if let Some(g) = &patient.gender {
+        if let Some(g) = patient
+            .gender
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             patient_resource["gender"] = json!(g);
         }
-        if let Some(ident) = &patient.identifier {
+        if let Some(ident) = patient
+            .identifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             patient_resource["identifier"] = json!([{ "value": ident }]);
         }
 
@@ -160,7 +235,10 @@ impl FhirExporter {
         // ── Practitioner ─────────────────────────────────────────────────────
         let prac_name = practitioner
             .name
-            .clone()
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .unwrap_or_else(|| "Unknown".to_string());
         let mut prac_resource = json!({
             "resourceType": "Practitioner",
@@ -168,10 +246,20 @@ impl FhirExporter {
             "name": [{ "text": prac_name }]
         });
 
-        if let Some(ident) = &practitioner.identifier {
+        if let Some(ident) = practitioner
+            .identifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             prac_resource["identifier"] = json!([{ "value": ident }]);
         }
-        if let Some(spec) = &practitioner.specialty {
+        if let Some(spec) = practitioner
+            .specialty
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             prac_resource["qualification"] = json!([{
                 "code": { "text": spec }
             }]);
@@ -181,8 +269,59 @@ impl FhirExporter {
             resource: prac_resource,
         });
 
+        // ── Billing / Diagnosis Conditions (from metadata.icd_codes) ─────────
+        let codes = icd_codes(recording);
+        let mut condition_entries: Vec<BundleEntry> = Vec::with_capacity(codes.len());
+        let mut encounter_diagnoses: Vec<Value> = Vec::with_capacity(codes.len());
+        let recorded_at = recording.created_at.to_rfc3339();
+        for code in &codes {
+            let condition_id = Uuid::new_v4().to_string();
+            let system = match code.kind.as_str() {
+                "icd10" => "http://hl7.org/fhir/sid/icd-10-cm",
+                "icd11" => "http://id.who.int/icd/release/11/mms",
+                _ => "http://hl7.org/fhir/sid/icd-9-cm",
+            };
+            let mut coding = json!({
+                "system": system,
+                "code": code.code,
+            });
+            if let Some(desc) = &code.description {
+                coding["display"] = json!(desc);
+            }
+            let mut cond_code = json!({ "coding": [coding] });
+            if let Some(desc) = &code.description {
+                cond_code["text"] = json!(desc);
+            }
+            condition_entries.push(BundleEntry {
+                resource: json!({
+                    "resourceType": "Condition",
+                    "id": condition_id,
+                    "clinicalStatus": {
+                        "coding": [{
+                            "system": "http://terminology.hl7.org/CodeSystem/condition-clinical",
+                            "code": "active"
+                        }]
+                    },
+                    "category": [{
+                        "coding": [{
+                            "system": "http://terminology.hl7.org/CodeSystem/condition-category",
+                            "code": "encounter-diagnosis",
+                            "display": "Encounter Diagnosis"
+                        }]
+                    }],
+                    "code": cond_code,
+                    "subject": { "reference": format!("Patient/{patient_id}") },
+                    "encounter": { "reference": format!("Encounter/{encounter_id}") },
+                    "recordedDate": recorded_at,
+                }),
+            });
+            encounter_diagnoses.push(json!({
+                "condition": { "reference": format!("Condition/{condition_id}") }
+            }));
+        }
+
         // ── Encounter ────────────────────────────────────────────────────────
-        let encounter_resource = json!({
+        let mut encounter_resource = json!({
             "resourceType": "Encounter",
             "id": encounter_id,
             "status": "finished",
@@ -195,32 +334,44 @@ impl FhirExporter {
             "participant": [{
                 "individual": { "reference": format!("Practitioner/{}", practitioner_id) }
             }],
-            "period": { "start": recording.created_at.to_rfc3339() }
+            "period": { "start": recorded_at }
         });
+        if !encounter_diagnoses.is_empty() {
+            encounter_resource["diagnosis"] = Value::Array(encounter_diagnoses);
+        }
         entries.push(BundleEntry {
             resource: encounter_resource,
         });
+        entries.extend(condition_entries);
 
         // ── SOAP DocumentReference (LOINC 11506-3) ───────────────────────────
-        if let Some(soap) = &recording.soap_note {
+        if let Some(soap) = recording
+            .soap_note
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             let doc_ref = Self::build_document_reference(
                 &patient_id,
                 "Progress note",
                 "11506-3",
                 soap,
-                &recording.created_at.to_rfc3339(),
+                &recorded_at,
             );
             entries.push(BundleEntry { resource: doc_ref });
         }
 
         // ── Transcript DocumentReference (LOINC 11488-4) ────────────────────
-        if let Some(transcript) = &recording.transcript {
+        if let Some(transcript) = recording
+            .transcript
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             let doc_ref = Self::build_document_reference(
                 &patient_id,
                 "Consultation note",
                 "11488-4",
                 transcript,
-                &recording.created_at.to_rfc3339(),
+                &recorded_at,
             );
             entries.push(BundleEntry { resource: doc_ref });
         }
@@ -402,5 +553,107 @@ mod tests {
                 && e.resource["type"]["coding"][0]["code"] == "11488-4"
         });
         assert!(transcript_doc_ref, "Transcript doc ref should be present");
+    }
+
+    #[test]
+    fn patient_info_from_recording_extracts_demographics_and_normalizes_sex() {
+        let mut rec = make_recording();
+        rec.patient_name = Some("  Jane Doe  ".to_string());
+        rec.metadata = json!({
+            "patient_context": {
+                "dob": "1982-04-19",
+                "sex": "F",
+                "mrn": "MRN-42"
+            }
+        });
+
+        let info = PatientInfo::from_recording(&rec);
+        assert_eq!(info.name.as_deref(), Some("Jane Doe"));
+        assert_eq!(info.birth_date.as_deref(), Some("1982-04-19"));
+        assert_eq!(info.gender.as_deref(), Some("female"));
+        assert_eq!(info.identifier.as_deref(), Some("MRN-42"));
+
+        // Falls back to metadata.patient_context.patient_name when recording.patient_name is absent.
+        rec.patient_name = None;
+        rec.metadata = json!({
+            "patient_context": {
+                "patient_name": "John Smith",
+                "birth_date": "1975-11-02",
+                "gender": "male"
+            }
+        });
+        let info2 = PatientInfo::from_recording(&rec);
+        assert_eq!(info2.name.as_deref(), Some("John Smith"));
+        assert_eq!(info2.birth_date.as_deref(), Some("1975-11-02"));
+        assert_eq!(info2.gender.as_deref(), Some("male"));
+    }
+
+    #[test]
+    fn export_bundle_includes_conditions_for_metadata_icd_codes_and_patient_demographics() {
+        let mut rec = make_recording();
+        rec.metadata = json!({
+            "patient_context": {
+                "birth_date": "1982-04-19",
+                "sex": "Female"
+            },
+            "icd_codes": [
+                { "code": "784.0", "description": "Headache", "kind": "icd9" },
+                { "code": "I10", "description": "Essential hypertension", "kind": "icd10" },
+                { "code": "BA00", "kind": "icd11" }
+            ]
+        });
+
+        let patient = PatientInfo::from_recording(&rec);
+        let bytes = FhirExporter::export_bundle(
+            &rec,
+            patient,
+            PractitionerInfo {
+                specialty: Some("family-medicine".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("FHIR export OK");
+        let bundle: FhirBundle = serde_json::from_slice(&bytes).expect("valid FHIR bundle");
+
+        let patient_res = bundle
+            .entry
+            .iter()
+            .find(|e| e.resource["resourceType"] == "Patient")
+            .expect("Patient resource");
+        assert_eq!(patient_res.resource["name"][0]["text"], "Jane Doe");
+        assert_eq!(patient_res.resource["birthDate"], "1982-04-19");
+        assert_eq!(patient_res.resource["gender"], "female");
+
+        let conditions: Vec<&Value> = bundle
+            .entry
+            .iter()
+            .filter(|e| e.resource["resourceType"] == "Condition")
+            .map(|e| &e.resource)
+            .collect();
+        assert_eq!(conditions.len(), 3);
+        assert_eq!(
+            conditions[0]["code"]["coding"][0]["system"],
+            "http://hl7.org/fhir/sid/icd-9-cm"
+        );
+        assert_eq!(conditions[0]["code"]["coding"][0]["code"], "784.0");
+        assert_eq!(conditions[0]["code"]["coding"][0]["display"], "Headache");
+        assert_eq!(
+            conditions[1]["code"]["coding"][0]["system"],
+            "http://hl7.org/fhir/sid/icd-10-cm"
+        );
+        assert_eq!(
+            conditions[2]["code"]["coding"][0]["system"],
+            "http://id.who.int/icd/release/11/mms"
+        );
+
+        let encounter_res = bundle
+            .entry
+            .iter()
+            .find(|e| e.resource["resourceType"] == "Encounter")
+            .expect("Encounter resource");
+        let diagnoses = encounter_res.resource["diagnosis"]
+            .as_array()
+            .expect("Encounter.diagnosis populated");
+        assert_eq!(diagnoses.len(), 3);
     }
 }
