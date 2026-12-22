@@ -1733,7 +1733,11 @@ mod tests {
             Some("PACK LETTER"),
             None,
         );
-        assert_eq!(audience_prompt, "AUDIENCE SYSTEM PROMPT");
+        assert!(audience_prompt.starts_with("AUDIENCE SYSTEM PROMPT"));
+        assert!(!audience_prompt.contains("CUSTOM LETTER"));
+        assert!(!audience_prompt.contains("PACK LETTER"));
+        assert!(!audience_prompt.contains(SAFETY_BLOCK));
+        assert!(audience_prompt.contains(crate::document_generator::LETTER_SAFETY_BLOCK));
     }
 
     #[test]
