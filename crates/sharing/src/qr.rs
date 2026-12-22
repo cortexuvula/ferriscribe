@@ -63,11 +63,49 @@ pub struct PairPorts {
     pub vocab: Option<u16>,
 }
 
-/// Encode a [`PairPayload`] into a `ferriscribe://pair?...` URL string.
+/// Decoded QR payload together with the optional pinned TLS certificate
+/// fingerprint (`tf` query parameter).
+///
+/// Kept as a wrapper around [`PairPayload`] so existing struct-literal
+/// constructors of [`PairPayload`] remain source-compatible while callers
+/// adopting TLS can encode/decode the `tf` pin cleanly.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecodedPairPayload {
+    #[serde(flatten)]
+    pub payload: PairPayload,
+    /// Optional pinned TLS certificate fingerprint (`sha256:<64-lowercase-hex>`),
+    /// carried in QR query parameter `tf`. `None` for legacy QR codes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
+}
+
+/// Errors returned when decoding a `ferriscribe://pair?...` QR URL.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum QrDecodeError {
+    #[error("invalid QR URL scheme (expected ferriscribe://pair?...)")]
+    InvalidScheme,
+    #[error("missing required QR parameter: {0}")]
+    MissingParam(&'static str),
+    #[error("invalid QR parameter '{name}': {reason}")]
+    InvalidParam { name: &'static str, reason: String },
+}
+
+/// Encode a [`PairPayload`] into a `ferriscribe://pair?...` URL string
+/// without a TLS fingerprint (legacy / plaintext shape).
 ///
 /// Keys are emitted in sorted order (via `BTreeMap`) for deterministic
 /// output. Values are percent-encoded.
 pub fn encode(p: &PairPayload) -> String {
+    encode_with_tls(p, None)
+}
+
+/// Encode a [`PairPayload`] and optional pinned TLS certificate fingerprint
+/// (`tf` query parameter) into a `ferriscribe://pair?...` URL string.
+///
+/// Keys are emitted in sorted order (via `BTreeMap`) for deterministic
+/// output. Values are percent-encoded. When `tls_fingerprint` is `None` or
+/// empty, `tf` is omitted.
+pub fn encode_with_tls(p: &PairPayload, tls_fingerprint: Option<&str>) -> String {
     let mut q: BTreeMap<&'static str, String> = BTreeMap::new();
     q.insert("host", p.host.clone());
     if let Some(l) = &p.lan {
@@ -88,12 +126,112 @@ pub fn encode(p: &PairPayload) -> String {
     if let Some(v) = p.ports.vocab {
         q.insert("vp", v.to_string());
     }
+    if let Some(fp) = tls_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+        q.insert("tf", fp.to_string());
+    }
     q.insert("code", p.code.clone());
     let qs: Vec<String> = q
         .into_iter()
         .map(|(k, v)| format!("{k}={}", urlencoding::encode(&v)))
         .collect();
     format!("ferriscribe://pair?{}", qs.join("&"))
+}
+
+/// Decode a `ferriscribe://pair?...` QR URL into a [`DecodedPairPayload`],
+/// preserving the optional `tf` TLS certificate fingerprint (or `None` for
+/// legacy QR codes).
+pub fn decode_with_tls(url: &str) -> Result<DecodedPairPayload, QrDecodeError> {
+    let query = url
+        .strip_prefix("ferriscribe://pair?")
+        .ok_or(QrDecodeError::InvalidScheme)?;
+
+    let mut params: BTreeMap<String, String> = BTreeMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = pair
+            .split_once('=')
+            .ok_or_else(|| QrDecodeError::InvalidParam {
+                name: "query",
+                reason: "malformed key=value segment".into(),
+            })?;
+        let key = urlencoding::decode(raw_k)
+            .map_err(|e| QrDecodeError::InvalidParam {
+                name: "query",
+                reason: e.to_string(),
+            })?
+            .into_owned();
+        let val = urlencoding::decode(raw_v)
+            .map_err(|e| QrDecodeError::InvalidParam {
+                name: "query",
+                reason: e.to_string(),
+            })?
+            .into_owned();
+        params.insert(key, val);
+    }
+
+    let req_str = |name: &'static str| -> Result<String, QrDecodeError> {
+        params
+            .get(name)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .ok_or(QrDecodeError::MissingParam(name))
+    };
+    let req_port = |name: &'static str| -> Result<u16, QrDecodeError> {
+        let raw = req_str(name)?;
+        raw.parse::<u16>().map_err(|e| QrDecodeError::InvalidParam {
+            name,
+            reason: e.to_string(),
+        })
+    };
+    let opt_port = |name: &'static str| -> Result<Option<u16>, QrDecodeError> {
+        match params.get(name).filter(|s| !s.is_empty()) {
+            Some(raw) => raw
+                .parse::<u16>()
+                .map(Some)
+                .map_err(|e| QrDecodeError::InvalidParam {
+                    name,
+                    reason: e.to_string(),
+                }),
+            None => Ok(None),
+        }
+    };
+
+    let tls_fingerprint = match params.get("tf").filter(|s| !s.is_empty()) {
+        Some(raw) => Some(crate::tls::normalize_fingerprint(raw).map_err(|e| {
+            QrDecodeError::InvalidParam {
+                name: "tf",
+                reason: e.to_string(),
+            }
+        })?),
+        None => None,
+    };
+
+    let payload = PairPayload {
+        host: req_str("host")?,
+        lan: params.get("lan").filter(|s| !s.is_empty()).cloned(),
+        tailscale: params.get("ts").filter(|s| !s.is_empty()).cloned(),
+        ports: PairPorts {
+            ollama: req_port("op")?,
+            whisper: req_port("wp")?,
+            pairing: req_port("pp")?,
+            lmstudio: opt_port("lp")?,
+            omlx: opt_port("mp")?,
+            vocab: opt_port("vp")?,
+        },
+        code: req_str("code")?,
+    };
+
+    Ok(DecodedPairPayload {
+        payload,
+        tls_fingerprint,
+    })
+}
+
+/// Backward-compatible QR decoder that returns [`PairPayload`] (ignoring `tf`).
+pub fn decode(url: &str) -> Result<PairPayload, QrDecodeError> {
+    decode_with_tls(url).map(|decoded| decoded.payload)
 }
 
 #[cfg(test)]
@@ -144,6 +282,39 @@ mod tests {
         assert!(!url.contains("lp="));
         assert!(!url.contains("mp="));
         assert!(!url.contains("vp="));
+        assert!(!url.contains("tf="));
         assert!(url.contains("op=11435"));
+    }
+
+    #[test]
+    fn round_trips_tls_fingerprint_and_decodes_legacy_qr_without_tf() {
+        let p = sample();
+        let fp = format!("sha256:{}", "a1b2c3d4".repeat(8));
+
+        // TLS-pinned QR round-trips cleanly.
+        let url_with_tls = encode_with_tls(&p, Some(&fp));
+        assert!(url_with_tls.contains("tf=sha256%3A"));
+        let decoded = decode_with_tls(&url_with_tls).expect("decode TLS QR");
+        assert_eq!(decoded.payload, p);
+        assert_eq!(decoded.tls_fingerprint.as_deref(), Some(fp.as_str()));
+        assert_eq!(decode(&url_with_tls).expect("compat decode"), p);
+
+        // Legacy QR without `tf` decodes with `tls_fingerprint == None`.
+        let legacy_url = encode(&p);
+        assert!(!legacy_url.contains("tf="));
+        let legacy_decoded = decode_with_tls(&legacy_url).expect("decode legacy QR");
+        assert_eq!(legacy_decoded.payload, p);
+        assert_eq!(legacy_decoded.tls_fingerprint, None);
+
+        // Uppercase `tf` normalizes to lowercase; malformed `tf` is rejected.
+        let upper_url = encode_with_tls(&p, Some(&fp.to_ascii_uppercase()));
+        let norm = decode_with_tls(&upper_url).expect("normalize uppercase tf");
+        assert_eq!(norm.tls_fingerprint.as_deref(), Some(fp.as_str()));
+
+        let bad_url = encode_with_tls(&p, Some("sha256:not-a-valid-hex-digest"));
+        assert!(matches!(
+            decode_with_tls(&bad_url),
+            Err(QrDecodeError::InvalidParam { name: "tf", .. })
+        ));
     }
 }

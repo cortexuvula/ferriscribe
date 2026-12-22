@@ -94,12 +94,13 @@ async fn start_sharing_locked(
         // lets the vocab API emit Tauri events to this server's own frontend
         // when a remote client pushes recordings (so the Recordings view
         // refreshes).
-        let vocab_handle = match crate::sharing_vocab_api::spawn(
+        let vocab_handle = match crate::sharing_vocab_api::spawn_with_tls(
             std::sync::Arc::clone(&state.db),
             service.token_store(),
             service.config().vocab_port,
             state.data_dir.clone(),
             app_handle.clone(),
+            service.tls_acceptor(),
         )
         .await
         {
@@ -617,6 +618,7 @@ async fn build_sharing_config(
         defaults: advertised_defaults(settings),
         secondary_engine,
         secondary_internal_port: 8082,
+        tls_dir: Some(app_data.join("tls")),
     })
 }
 
@@ -1972,5 +1974,69 @@ int main(int argc, char **argv) {
         let defaults = super::advertised_defaults(&cfg);
         assert_eq!(defaults.default_ocr_model, None);
         assert_eq!(defaults.default_translation_model, None);
+    }
+
+    #[test]
+    fn build_sharing_config_wires_office_tls_dir_and_vocab_api_acceptor() {
+        let code: String = include_str!("lifecycle.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let build = code
+            .split("async fn build_sharing_config(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("build_sharing_config must exist");
+        assert!(
+            build.contains("tls_dir: Some(app_data.join(\"tls\"))"),
+            "live Office Server starts must persist pinned TLS identity under data_dir/tls"
+        );
+        let start = code
+            .split("async fn start_sharing_locked(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("start_sharing_locked must exist");
+        assert!(
+            start.contains("spawn_with_tls(") && start.contains("service.tls_acceptor()"),
+            "vocab API must inherit the Office Server's TLS acceptor"
+        );
+    }
+
+    #[tokio::test]
+    async fn sharing_service_with_tls_dir_exposes_persistent_identity_and_acceptor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tls_dir = dir.path().join("tls");
+        let cfg = medical_sharing::SharingConfig {
+            friendly_name: "Lifecycle TLS Server".into(),
+            token_store_path: dir.path().join("tokens.db"),
+            token_store_key: [7u8; 32],
+            tls_dir: Some(tls_dir.clone()),
+            ..Default::default()
+        };
+        let svc = medical_sharing::SharingService::new(cfg.clone()).expect("init TLS service");
+        let fp = svc
+            .tls_fingerprint()
+            .expect("fingerprint must be present")
+            .to_string();
+        assert!(fp.starts_with(medical_sharing::tls::FINGERPRINT_PREFIX));
+        assert!(svc.tls_acceptor().is_some());
+
+        // Second start against the same data dir reloads the identical fingerprint.
+        let svc2 = medical_sharing::SharingService::new(cfg).expect("reload TLS service");
+        assert_eq!(svc2.tls_fingerprint(), Some(fp.as_str()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = std::fs::metadata(tls_dir.join(medical_sharing::tls::KEY_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600);
+        }
     }
 }

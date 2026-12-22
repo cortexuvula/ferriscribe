@@ -30,6 +30,9 @@ zip = "9"
 flate2 = "1"
 tar = "0.4"
 futures-util = { workspace = true }
+rcgen = "0.14"
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
