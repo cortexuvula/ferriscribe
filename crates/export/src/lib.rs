@@ -26,6 +26,47 @@ pub mod pdf;
 use medical_core::types::recording::Recording;
 use thiserror::Error;
 
+/// Identifies the clinical document type being rendered so formatters can
+/// apply document-specific styling (for example, bolding `S:`/`O:`/`A:`/`P:`
+/// section headings only on SOAP notes — never on letters or referrals where
+/// `P:` may be a phone number or `A:` an address).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentKind {
+    /// Structured SOAP clinical note (`S:`, `O:`, `A:`, `P:` headings).
+    Soap,
+    /// Specialist referral letter.
+    Referral,
+    /// Patient or third-party letter.
+    Letter,
+    /// Brief clinical synopsis.
+    Synopsis,
+    /// Peer-to-peer discussion note.
+    PeerDiscussion,
+    /// Unclassified plain-text document (no SOAP header styling).
+    Generic,
+}
+
+impl DocumentKind {
+    /// Whether `S:`, `O:`, `A:`, and `P:` line prefixes should receive SOAP
+    /// section header styling.
+    #[must_use]
+    pub const fn apply_soap_headers(self) -> bool {
+        matches!(self, Self::Soap)
+    }
+}
+
+/// Format a recording's creation timestamp as a local calendar date (`YYYY-MM-DD`).
+///
+/// Converting `created_at` (UTC) to [`chrono::Local`] ensures evening clinics
+/// show the same calendar date in the export header as in the letter body.
+pub(crate) fn local_export_date(recording: &Recording) -> String {
+    recording
+        .created_at
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
 /// Extract the stored synopsis from a recording's metadata.
 ///
 /// The synopsis is generated from the SOAP note and persisted as a plain
@@ -37,7 +78,7 @@ pub fn synopsis_text(recording: &Recording) -> Option<&str> {
         .metadata
         .get("synopsis")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// Errors that can occur during document export.

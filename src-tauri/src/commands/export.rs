@@ -37,6 +37,61 @@ fn record_export_audit(db: &Arc<medical_db::Database>, recording_id: &Uuid, form
     }
 }
 
+fn require_non_empty_content(content: Option<&str>, label: &str) -> AppResult<()> {
+    match content {
+        Some(text) if !text.trim().is_empty() => Ok(()),
+        _ => Err(AppError::export(format!("Recording has no {label}"))),
+    }
+}
+
+pub(crate) fn export_pdf_for_recording(
+    recording: &medical_core::types::recording::Recording,
+    export_type: &str,
+) -> AppResult<Vec<u8>> {
+    match export_type {
+        "soap" => {
+            require_non_empty_content(recording.soap_note.as_deref(), "SOAP note")?;
+            PdfExporter::export_soap(recording)
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        }
+        "referral" => {
+            require_non_empty_content(recording.referral.as_deref(), "referral letter")?;
+            PdfExporter::export_referral(recording)
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        }
+        "letter" => {
+            require_non_empty_content(recording.letter.as_deref(), "letter")?;
+            PdfExporter::export_letter(recording)
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        }
+        other => Err(AppError::export(format!("Unknown export type: {other}"))),
+    }
+}
+
+pub(crate) fn export_docx_for_recording(
+    recording: &medical_core::types::recording::Recording,
+    export_type: &str,
+) -> AppResult<Vec<u8>> {
+    match export_type {
+        "soap" => {
+            require_non_empty_content(recording.soap_note.as_deref(), "SOAP note")?;
+            DocxExporter::export_soap(recording)
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        }
+        "referral" => {
+            require_non_empty_content(recording.referral.as_deref(), "referral letter")?;
+            DocxExporter::export_referral(recording)
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        }
+        "letter" => {
+            require_non_empty_content(recording.letter.as_deref(), "letter")?;
+            DocxExporter::export_letter(recording)
+                .map_err(|e| AppError::export_with_source(e.to_string(), e))
+        }
+        other => Err(AppError::export(format!("Unknown export type: {other}"))),
+    }
+}
+
 #[tauri::command]
 pub async fn export_pdf(
     state: tauri::State<'_, AppState>,
@@ -46,15 +101,7 @@ pub async fn export_pdf(
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
         let recording = load_recording_blocking(&db, &recording_id)?;
-        let bytes = match export_type.as_str() {
-            "soap" => PdfExporter::export_soap(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
-            "referral" => PdfExporter::export_referral(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
-            "letter" => PdfExporter::export_letter(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
-            other => return Err(AppError::export(format!("Unknown export type: {other}"))),
-        };
+        let bytes = export_pdf_for_recording(&recording, &export_type)?;
         record_export_audit(&db, &recording.id, &format!("pdf:{export_type}"));
         Ok(bytes)
     })
@@ -71,15 +118,7 @@ pub async fn export_docx(
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
         let recording = load_recording_blocking(&db, &recording_id)?;
-        let bytes = match export_type.as_str() {
-            "soap" => DocxExporter::export_soap(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
-            "referral" => DocxExporter::export_referral(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
-            "letter" => DocxExporter::export_letter(&recording)
-                .map_err(|e| AppError::export_with_source(e.to_string(), e))?,
-            other => return Err(AppError::export(format!("Unknown export type: {other}"))),
-        };
+        let bytes = export_docx_for_recording(&recording, &export_type)?;
         record_export_audit(&db, &recording.id, &format!("docx:{export_type}"));
         Ok(bytes)
     })
@@ -460,5 +499,41 @@ mod tests {
             !out_trunc.exists(),
             "must not create output WAV on decode error"
         );
+    }
+
+    #[test]
+    fn document_export_commands_reject_empty_and_whitespace_only_bodies() {
+        for blank in [None, Some(""), Some("   \n\t  ")] {
+            let mut rec = Recording::new("blank.wav".to_string(), PathBuf::from("/tmp/blank.wav"));
+            rec.soap_note = blank.map(str::to_string);
+            rec.referral = blank.map(str::to_string);
+            rec.letter = blank.map(str::to_string);
+
+            for export_type in ["soap", "referral", "letter"] {
+                let pdf_err = export_pdf_for_recording(&rec, export_type)
+                    .expect_err("empty/whitespace PDF export must fail");
+                assert!(matches!(pdf_err, AppError::Export { .. }));
+
+                let docx_err = export_docx_for_recording(&rec, export_type)
+                    .expect_err("empty/whitespace DOCX export must fail");
+                assert!(matches!(docx_err, AppError::Export { .. }));
+            }
+        }
+
+        // Valid bodies succeed for all three types.
+        let mut rec = Recording::new("ok.wav".to_string(), PathBuf::from("/tmp/ok.wav"));
+        rec.soap_note = Some("S: Headache\nO: Normal\nA: Tension\nP: Rest".to_string());
+        rec.referral = Some("Dear Specialist,\nPlease assess this patient.".to_string());
+        rec.letter = Some("Dear Patient,\nFollow up in two weeks.".to_string());
+
+        for export_type in ["soap", "referral", "letter"] {
+            let pdf = export_pdf_for_recording(&rec, export_type).expect("PDF OK");
+            assert!(pdf.starts_with(b"%PDF-"));
+            let docx = export_docx_for_recording(&rec, export_type).expect("DOCX OK");
+            assert!(docx.starts_with(&[0x50, 0x4B]));
+        }
+
+        assert!(export_pdf_for_recording(&rec, "unknown").is_err());
+        assert!(export_docx_for_recording(&rec, "unknown").is_err());
     }
 }
