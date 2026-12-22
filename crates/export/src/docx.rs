@@ -12,7 +12,10 @@ use std::io::Cursor;
 use docx_rs::*;
 use medical_core::types::recording::Recording;
 
-use crate::{DocumentKind, ExportError, ExportResult, local_export_date};
+use crate::{
+    DocumentKind, ExportError, ExportIcdCode, ExportResult, billing_codes_heading,
+    format_billing_code_line, has_mixed_icd_kinds, icd_codes, local_export_date, patient_name,
+};
 
 // ── Exporter ─────────────────────────────────────────────────────────────────
 
@@ -44,7 +47,15 @@ impl DocxExporter {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ExportError::Docx("Recording has no SOAP note".to_string()))?;
         let date = local_export_date(recording);
-        render_document_with_kind("SOAP Note", soap, &date, DocumentKind::Soap)
+        let codes = icd_codes(recording);
+        render_document_full(
+            "SOAP Note",
+            soap,
+            &date,
+            DocumentKind::Soap,
+            patient_name(recording),
+            &codes,
+        )
     }
 
     /// Exports the referral letter from a recording as a DOCX document.
@@ -60,7 +71,14 @@ impl DocxExporter {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ExportError::Docx("Recording has no referral letter".to_string()))?;
         let date = local_export_date(recording);
-        render_document_with_kind("Referral Letter", referral, &date, DocumentKind::Referral)
+        render_document_full(
+            "Referral Letter",
+            referral,
+            &date,
+            DocumentKind::Referral,
+            patient_name(recording),
+            &[],
+        )
     }
 
     /// Exports the general patient letter from a recording as a DOCX document.
@@ -76,7 +94,14 @@ impl DocxExporter {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ExportError::Docx("Recording has no letter".to_string()))?;
         let date = local_export_date(recording);
-        render_document_with_kind("Letter", letter, &date, DocumentKind::Letter)
+        render_document_full(
+            "Letter",
+            letter,
+            &date,
+            DocumentKind::Letter,
+            patient_name(recording),
+            &[],
+        )
     }
 
     /// Exports the synopsis from a recording's metadata as a DOCX document.
@@ -92,7 +117,14 @@ impl DocxExporter {
         let synopsis = crate::synopsis_text(recording)
             .ok_or_else(|| ExportError::Docx("Recording has no synopsis".to_string()))?;
         let date = local_export_date(recording);
-        render_document_with_kind("Synopsis", synopsis, &date, DocumentKind::Synopsis)
+        render_document_full(
+            "Synopsis",
+            synopsis,
+            &date,
+            DocumentKind::Synopsis,
+            patient_name(recording),
+            &[],
+        )
     }
 
     /// Exports the peer-to-peer discussion note as a DOCX document.
@@ -110,11 +142,13 @@ impl DocxExporter {
                 ExportError::Docx("Recording has no peer discussion note".to_string())
             })?;
         let date = local_export_date(recording);
-        render_document_with_kind(
+        render_document_full(
             "Peer Discussion",
             discussion,
             &date,
             DocumentKind::PeerDiscussion,
+            patient_name(recording),
+            &[],
         )
     }
 }
@@ -202,12 +236,27 @@ pub fn render_document_with_kind(
     date: &str,
     kind: DocumentKind,
 ) -> ExportResult<Vec<u8>> {
+    render_document_full(title, body, date, kind, None, &[])
+}
+
+fn render_document_full(
+    title: &str,
+    body: &str,
+    date: &str,
+    kind: DocumentKind,
+    patient: Option<&str>,
+    billing_codes: &[ExportIcdCode],
+) -> ExportResult<Vec<u8>> {
     let clean_body = sanitize_xml_text(body);
     if clean_body.trim().is_empty() {
         return Err(ExportError::Docx("Document body is empty".to_string()));
     }
     let clean_title = sanitize_xml_single_line(title);
     let clean_date = sanitize_xml_single_line(date);
+    let clean_patient = patient
+        .map(sanitize_xml_single_line)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let apply_soap_headers = kind.apply_soap_headers();
 
     let mut docx = Docx::new();
@@ -226,6 +275,15 @@ pub fn render_document_with_kind(
             .align(AlignmentType::Right),
     );
 
+    // ── Patient header (optional) ────────────────────────────────────────────
+    if let Some(patient_name) = clean_patient {
+        docx = docx.add_paragraph(
+            Paragraph::new()
+                .add_run(Run::new().add_text("Patient: ").bold().size(22))
+                .add_run(Run::new().add_text(patient_name).size(22)),
+        );
+    }
+
     // ── Body ─────────────────────────────────────────────────────────────────
     for line in clean_body.lines() {
         let is_header = apply_soap_headers && SOAP_HEADERS.iter().any(|&h| line.starts_with(h));
@@ -235,6 +293,19 @@ pub fn render_document_with_kind(
             Paragraph::new().add_run(Run::new().add_text(line).size(22))
         };
         docx = docx.add_paragraph(para);
+    }
+
+    // ── Billing Codes (SOAP only, when persisted in metadata.icd_codes) ──────
+    if !billing_codes.is_empty() {
+        let heading = billing_codes_heading(billing_codes);
+        let mixed = has_mixed_icd_kinds(billing_codes);
+        docx = docx.add_paragraph(Paragraph::new());
+        docx = docx
+            .add_paragraph(Paragraph::new().add_run(Run::new().add_text(heading).bold().size(24)));
+        for code in billing_codes {
+            let line = sanitize_xml_single_line(&format_billing_code_line(code, mixed));
+            docx = docx.add_paragraph(Paragraph::new().add_run(Run::new().add_text(line).size(22)));
+        }
     }
 
     // ── Pack to bytes ────────────────────────────────────────────────────────
@@ -460,5 +531,61 @@ mod tests {
         let bytes = DocxExporter::export_letter(&rec).expect("DOCX export OK");
         let paras = inspect_docx_paragraphs(&bytes);
         assert_eq!(paras[1].0, expected_local);
+    }
+
+    #[test]
+    fn docx_includes_patient_name_and_soap_billing_codes() {
+        let mut rec = recording_with_soap();
+        rec.patient_name = Some("Jane Doe".to_string());
+        rec.metadata = serde_json::json!({
+            "icd_codes": [
+                { "code": "784.0", "description": "Headache", "kind": "icd9" },
+                { "code": "784.0", "description": "Duplicate ignored", "kind": "icd9" },
+                { "code": "307.81", "kind": "icd9" }
+            ]
+        });
+
+        let bytes = DocxExporter::export_soap(&rec).expect("SOAP DOCX OK");
+        let paras = inspect_docx_paragraphs(&bytes);
+        assert_eq!(paras[0].0, "SOAP Note");
+        assert_eq!(paras[2].0, "Patient: Jane Doe");
+
+        let heading_idx = paras
+            .iter()
+            .position(|(t, _, _)| t == "Billing Codes (ICD-9)")
+            .expect("billing codes heading must appear in SOAP DOCX");
+        assert!(paras[heading_idx].1, "billing codes heading must be bold");
+        assert_eq!(paras[heading_idx].2, Some(Sz::new(24)));
+        assert_eq!(paras[heading_idx + 1].0, "- 784.0 — Headache");
+        assert_eq!(paras[heading_idx + 2].0, "- 307.81");
+        assert_eq!(paras.len(), heading_idx + 3);
+
+        // Non-SOAP export includes patient header but omits SOAP billing codes.
+        rec.referral = Some("Dear Colleague,\nPlease assess this patient.".to_string());
+        let ref_bytes = DocxExporter::export_referral(&rec).expect("referral DOCX OK");
+        let ref_paras = inspect_docx_paragraphs(&ref_bytes);
+        assert_eq!(ref_paras[2].0, "Patient: Jane Doe");
+        assert!(
+            !ref_paras
+                .iter()
+                .any(|(t, _, _)| t.contains("Billing Codes"))
+        );
+    }
+
+    #[test]
+    fn docx_billing_codes_handles_mixed_icd_revisions() {
+        let mut rec = recording_with_soap();
+        rec.metadata = serde_json::json!({
+            "icd_codes": [
+                { "code": "401.9", "description": "Hypertension", "kind": "icd9" },
+                { "code": "I10", "description": "Essential hypertension", "kind": "icd10" }
+            ]
+        });
+        let bytes = DocxExporter::export_soap(&rec).expect("SOAP DOCX OK");
+        let paras = inspect_docx_paragraphs(&bytes);
+        let texts: Vec<&str> = paras.iter().map(|(t, _, _)| t.as_str()).collect();
+        assert!(texts.contains(&"Billing Codes"));
+        assert!(texts.contains(&"- 401.9 (ICD-9) — Hypertension"));
+        assert!(texts.contains(&"- I10 (ICD-10) — Essential hypertension"));
     }
 }

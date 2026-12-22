@@ -4,26 +4,24 @@
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::is_specialized_model;
 use medical_sharing::orchestrator::ServerDefaults;
-use medical_sharing::qr::{PairPayload, PairPorts, encode};
+use medical_sharing::qr::{PairPayload, PairPorts, encode_with_tls};
 use tauri::State;
 
 use crate::state::AppState;
 
 use super::{ClientDto, PairedConnection, paired_connection_path};
 
-#[tauri::command]
-pub async fn pairing_qr(state: State<'_, AppState>) -> AppResult<String> {
-    let svc = state.sharing.read().await;
-    let svc = svc
-        .as_ref()
-        .ok_or_else(|| AppError::Other("sharing not running".into()))?;
-    let code = svc.pairing_state().issue_code().await;
+fn format_pairing_qr(
+    svc: &medical_sharing::SharingService,
+    lan: Option<String>,
+    tailscale: Option<String>,
+    code: String,
+) -> String {
     let cfg = svc.config();
-    let lan = local_lan_address();
     let payload = PairPayload {
         host: cfg.friendly_name.clone(),
         lan,
-        tailscale: tailscale_address().await,
+        tailscale,
         ports: PairPorts {
             ollama: cfg.ollama_proxy_port,
             whisper: cfg.whisper_proxy_port,
@@ -34,7 +32,19 @@ pub async fn pairing_qr(state: State<'_, AppState>) -> AppResult<String> {
         },
         code,
     };
-    Ok(encode(&payload))
+    encode_with_tls(&payload, svc.tls_fingerprint())
+}
+
+#[tauri::command]
+pub async fn pairing_qr(state: State<'_, AppState>) -> AppResult<String> {
+    let svc = state.sharing.read().await;
+    let svc = svc
+        .as_ref()
+        .ok_or_else(|| AppError::Other("sharing not running".into()))?;
+    let code = svc.pairing_state().issue_code().await;
+    let lan = local_lan_address();
+    let tailscale = tailscale_address().await;
+    Ok(format_pairing_qr(svc, lan, tailscale, code))
 }
 
 #[tauri::command]
@@ -213,19 +223,26 @@ pub(super) async fn pair_with_server_inner(
     // roll back `sharing-paired.json`, keychain slots, `stt_mode`, and live
     // AI/STT providers without leaving orphaned pairing credentials or live
     // endpoints pointing at the failed server.
-    let prior_conn = crate::state::load_paired_connection_offload().await;
-    let prior_bearer = crate::state::load_sharing_bearer_offload().await;
+    let prior_conn = state.pairing_cache.load_paired_connection().await;
+    let prior_bearer = state.pairing_cache.load_sharing_bearer().await;
     let prior_cfg = crate::commands::load_app_config(&state.db, "pairing")
         .await
         .ok()
         .unwrap_or(initial_cfg);
-    let prior_service_keys: [(&'static str, Option<String>); 4] = [
-        "stt_remote_api_key",
-        "ollama_api_key",
-        "lmstudio_api_key",
-        "omlx_api_key",
-    ]
-    .map(|slot| (slot, state.keys.get_key(slot).ok().flatten()));
+    let prior_service_keys: [(&'static str, Result<Option<String>, String>); 4] = {
+        let keys = std::sync::Arc::clone(&state.keys);
+        tokio::task::spawn_blocking(move || {
+            [
+                "stt_remote_api_key",
+                "ollama_api_key",
+                "lmstudio_api_key",
+                "omlx_api_key",
+            ]
+            .map(|slot| (slot, keys.get_key(slot).map_err(|e| e.to_string())))
+        })
+        .await
+        .map_err(crate::commands::join_err)?
+    };
 
     state
         .stt_generation
@@ -233,17 +250,37 @@ pub(super) async fn pair_with_server_inner(
     state
         .ai_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    // ── Phase 2: persist credentials + connection metadata ──
-    store_sharing_bearer(&token)?;
+    // ── Phase 2: persist credentials + connection metadata (offloaded) ──
     let conn = PairedConnection {
         lan,
         tailscale,
         ports: ports.clone(),
         label,
     };
-    if let Err(err) = persist_connection_metadata(&conn) {
-        rollback_phase2(prior_conn.as_ref(), prior_bearer.as_deref());
-        return Err(err);
+    {
+        let worker_mutation = std::sync::Arc::clone(&mutation);
+        let token_for_worker = token.clone();
+        let conn_for_worker = conn.clone();
+        let prior_conn_for_worker = prior_conn.clone();
+        let prior_bearer_for_worker = prior_bearer.clone();
+        let pairing_cache = std::sync::Arc::clone(&state.pairing_cache);
+        let phase2_result = tokio::task::spawn_blocking(move || -> AppResult<()> {
+            let _mutation = worker_mutation;
+            store_sharing_bearer(&token_for_worker)?;
+            if let Err(err) = persist_connection_metadata(&conn_for_worker) {
+                rollback_phase2(
+                    prior_conn_for_worker.as_ref(),
+                    prior_bearer_for_worker.as_deref(),
+                );
+                pairing_cache.invalidate();
+                return Err(err);
+            }
+            pairing_cache.invalidate();
+            Ok(())
+        })
+        .await
+        .map_err(crate::commands::join_err)?;
+        phase2_result?;
     }
 
     // ── Phase 3: re-point the live AI providers through the office proxies ──
@@ -257,6 +294,7 @@ pub(super) async fn pair_with_server_inner(
                 prior_bearer.as_deref(),
                 &prior_cfg,
                 &prior_service_keys,
+                false,
                 false,
             )
             .await;
@@ -274,6 +312,7 @@ pub(super) async fn pair_with_server_inner(
             &prior_cfg,
             &prior_service_keys,
             true,
+            false,
         )
         .await;
         return Err(err);
@@ -323,6 +362,7 @@ pub(super) async fn pair_with_server_inner(
             &prior_cfg,
             &prior_service_keys,
             true,
+            true,
         )
         .await;
         return Err(err);
@@ -331,41 +371,64 @@ pub(super) async fn pair_with_server_inner(
 }
 
 /// Full rollback for Phase 3/4/6 failures: restores Phase 2 credentials,
-/// per-service keychain slots, `stt_mode`/`stt_remote_engine` in AppConfig
-/// (when Phase 4 ran), and re-initializes the live AI and STT providers so the
-/// running app never stays pointed at the failed server or token.
+/// per-service keychain slots (ONLY when Phase 6 began mutating them and ONLY
+/// for slots whose pre-pair snapshot read cleanly), `stt_mode`/`stt_remote_engine`
+/// in AppConfig (when Phase 4 ran), and re-initializes the live AI and STT
+/// providers respecting per-service ownership (`owned_paired_endpoints`) so
+/// custom provider overrides are never clobbered.
+#[allow(clippy::too_many_arguments)]
 async fn rollback_pair_mutation(
     state: &AppState,
     mutation: &std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>,
     prior_conn: Option<&PairedConnection>,
     prior_bearer: Option<&str>,
     prior_cfg: &medical_core::types::settings::AppConfig,
-    prior_service_keys: &[(&'static str, Option<String>); 4],
+    prior_service_keys: &[(&'static str, Result<Option<String>, String>); 4],
     revert_stt: bool,
+    revert_service_keys: bool,
 ) {
-    rollback_phase2(prior_conn, prior_bearer);
+    let db = std::sync::Arc::clone(&state.db);
+    let keys = std::sync::Arc::clone(&state.keys);
+    let pairing_cache = std::sync::Arc::clone(&state.pairing_cache);
+    let data_dir = state.data_dir.clone();
+    let worker_mutation = std::sync::Arc::clone(mutation);
+    let prior_conn_owned = prior_conn.cloned();
+    let prior_bearer_owned = prior_bearer.map(str::to_string);
+    let prior_cfg_owned = prior_cfg.clone();
+    let prior_keys_owned = prior_service_keys.clone();
 
-    for (slot, prev_val) in prior_service_keys {
-        match prev_val {
-            Some(v) => {
-                if let Err(e) = state.keys.store_key(slot, v) {
-                    tracing::warn!(slot, error = %e, "pair rollback: failed to restore prior service key");
+    let handles = tokio::task::spawn_blocking(move || {
+        let _mutation = worker_mutation;
+        rollback_phase2(prior_conn_owned.as_ref(), prior_bearer_owned.as_deref());
+        pairing_cache.invalidate();
+
+        if revert_service_keys {
+            for (slot, prev_res) in &prior_keys_owned {
+                match prev_res {
+                    Ok(Some(v)) => {
+                        if let Err(e) = keys.store_key(slot, v) {
+                            tracing::warn!(slot, error = %e, "pair rollback: failed to restore prior service key");
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = keys.remove_key(slot);
+                    }
+                    Err(_) => {
+                        // Never delete or overwrite a key slot whose prior
+                        // value could not be read cleanly before pairing.
+                        tracing::warn!(
+                            slot,
+                            "pair rollback: skipping service key restore because prior snapshot failed"
+                        );
+                    }
                 }
             }
-            None => {
-                let _ = state.keys.remove_key(slot);
-            }
         }
-    }
 
-    let restored_cfg = if revert_stt {
-        let db = std::sync::Arc::clone(&state.db);
-        let prev_mode = prior_cfg.stt_mode;
-        let prev_engine = prior_cfg.stt_remote_engine;
-        let worker_mutation = std::sync::Arc::clone(mutation);
-        match tokio::task::spawn_blocking(
-            move || -> AppResult<medical_core::types::settings::AppConfig> {
-                let _mutation = worker_mutation;
+        let restored_cfg = if revert_stt {
+            let prev_mode = prior_cfg_owned.stt_mode;
+            let prev_engine = prior_cfg_owned.stt_remote_engine;
+            let db_res = (|| -> AppResult<medical_core::types::settings::AppConfig> {
                 let conn = db.conn().map_err(|e| AppError::Other(e.to_string()))?;
                 let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
                     .map_err(|e| AppError::Other(e.to_string()))?;
@@ -377,47 +440,63 @@ async fn rollback_pair_mutation(
                         .map_err(|e| AppError::Other(e.to_string()))?;
                 }
                 Ok(cfg)
-            },
-        )
-        .await
-        {
-            Ok(Ok(cfg)) => cfg,
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "pair rollback: failed to restore prior stt_mode");
-                prior_cfg.clone()
+            })();
+            match db_res {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    tracing::warn!(error = %e, "pair rollback: failed to restore prior stt_mode");
+                    prior_cfg_owned
+                }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "pair rollback: stt_mode restore task failed");
-                prior_cfg.clone()
+        } else {
+            prior_cfg_owned
+        };
+
+        let prior_eps = prior_conn_owned.map(|c| {
+            super::owned_paired_endpoints(
+                &c,
+                prior_bearer_owned.clone(),
+                &restored_cfg,
+                keys.as_ref(),
+            )
+        });
+        let (ollama_ep, lmstudio_ep, omlx_ep, whisper_ep) = match prior_eps {
+            Some(eps) => (eps.ollama, eps.lmstudio, eps.omlx, eps.whisper),
+            None => (None, None, None, None),
+        };
+        let mut ai_handles = crate::state::init_ai_providers(
+            &restored_cfg,
+            Some(keys.as_ref()),
+            ollama_ep,
+            lmstudio_ep,
+            omlx_ep,
+        );
+        ai_handles.registry.set_active(&restored_cfg.ai_provider);
+
+        let stt_handles = if revert_stt {
+            Some(crate::state::init_stt_providers_with_keys(
+                &data_dir,
+                &restored_cfg,
+                Some(keys.as_ref()),
+                whisper_ep,
+            ))
+        } else {
+            None
+        };
+        (ai_handles, stt_handles)
+    })
+    .await;
+
+    match handles {
+        Ok((ai_handles, stt_handles)) => {
+            crate::commands::providers::publish_ai_locked(state, ai_handles, mutation).await;
+            if let Some(stt_handles) = stt_handles {
+                crate::commands::providers::publish_stt_locked(state, stt_handles, mutation).await;
             }
         }
-    } else {
-        prior_cfg.clone()
-    };
-
-    let prior_eps =
-        prior_conn.map(|c| super::paired_endpoints(c, prior_bearer.map(str::to_string)));
-    let (ollama_ep, lmstudio_ep, omlx_ep, whisper_ep) = match prior_eps {
-        Some(eps) => (eps.ollama, eps.lmstudio, eps.omlx, eps.whisper),
-        None => (None, None, None, None),
-    };
-    let mut ai_handles = crate::state::init_ai_providers(
-        &restored_cfg,
-        Some(&state.keys),
-        ollama_ep,
-        lmstudio_ep,
-        omlx_ep,
-    );
-    ai_handles.registry.set_active(&restored_cfg.ai_provider);
-    crate::commands::providers::publish_ai_locked(state, ai_handles, mutation).await;
-
-    if revert_stt {
-        let stt_handles = crate::state::init_stt_providers_with_config(
-            &state.data_dir,
-            &restored_cfg,
-            whisper_ep,
-        );
-        crate::commands::providers::publish_stt_locked(state, stt_handles, mutation).await;
+        Err(e) => {
+            tracing::warn!(error = %e, "pair rollback: blocking worker task failed");
+        }
     }
 }
 
@@ -634,8 +713,10 @@ async fn switch_stt_to_remote_locked(
     use medical_core::types::settings::SttMode;
     let worker_mutation = std::sync::Arc::clone(mutation);
     let db = std::sync::Arc::clone(&state.db);
-    let cfg = tokio::task::spawn_blocking(
-        move || -> AppResult<medical_core::types::settings::AppConfig> {
+    let keys = std::sync::Arc::clone(&state.keys);
+    let data_dir = state.data_dir.clone();
+    let stt_handles =
+        tokio::task::spawn_blocking(move || -> AppResult<crate::state::SttProviderHandles> {
             let _mutation = worker_mutation;
             let conn = db.conn().map_err(|e| AppError::Other(e.to_string()))?;
             let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
@@ -667,14 +748,16 @@ async fn switch_stt_to_remote_locked(
                 }
                 tx.commit().map_err(|e| AppError::Other(e.to_string()))?;
             }
-            Ok(cfg)
-        },
-    )
-    .await
-    .map_err(crate::commands::join_err)??;
+            Ok(crate::state::init_stt_providers_with_keys(
+                &data_dir,
+                &cfg,
+                Some(keys.as_ref()),
+                whisper_ep,
+            ))
+        })
+        .await
+        .map_err(crate::commands::join_err)??;
 
-    let stt_handles =
-        crate::state::init_stt_providers_with_config(&state.data_dir, &cfg, whisper_ep);
     crate::commands::providers::publish_stt_locked(state, stt_handles, mutation).await;
     Ok(())
 }
@@ -812,21 +895,11 @@ async fn persist_pair_settings(
     // ensures a remote-paired client doesn't get the server's unreachable
     // LAN IP written into Settings (which would poison pre-flight checks
     // and health polling that read AppConfig host fields directly).
-    for slot in &[
-        "stt_remote_api_key",
-        "ollama_api_key",
-        "lmstudio_api_key",
-        "omlx_api_key",
-    ] {
-        state
-            .keys
-            .store_key(slot, token)
-            .map_err(|e| AppError::Other(format!("autofill: store {slot}: {e}")))?;
-    }
-
-    // Wrapped in spawn_blocking so the SQLite read-modify-write never
-    // blocks the async runtime worker.
+    // Wrapped in spawn_blocking so both the per-service KeyStorage writes and
+    // the SQLite read-modify-write never block the async runtime worker.
     let db = std::sync::Arc::clone(&state.db);
+    let keys = std::sync::Arc::clone(&state.keys);
+    let token_for_keys = token.to_string();
     let host_for_db = winning_host.to_string();
     let ports_for_db = ports.clone();
     let provider_for_db = chosen_provider.map(str::to_string);
@@ -835,6 +908,15 @@ async fn persist_pair_settings(
     let worker_mutation = std::sync::Arc::clone(mutation);
     tokio::task::spawn_blocking(move || -> AppResult<()> {
         let _mutation = worker_mutation;
+        for slot in &[
+            "stt_remote_api_key",
+            "ollama_api_key",
+            "lmstudio_api_key",
+            "omlx_api_key",
+        ] {
+            keys.store_key(slot, &token_for_keys)
+                .map_err(|e| AppError::Other(format!("autofill: store {slot}: {e}")))?;
+        }
         let conn = db.conn().map_err(|e| AppError::Other(e.to_string()))?;
         let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
             .map_err(|e| AppError::Other(e.to_string()))?;
@@ -1069,14 +1151,8 @@ fn switch_candidates(
 
 /// Returns the saved paired-connection metadata, or `None` if not paired.
 #[tauri::command]
-pub async fn paired_endpoint() -> AppResult<Option<PairedConnection>> {
-    let path = paired_connection_path()?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let json = std::fs::read_to_string(&path)?;
-    let conn: PairedConnection = serde_json::from_str(&json)?;
-    Ok(Some(conn))
+pub async fn paired_endpoint(state: State<'_, AppState>) -> AppResult<Option<PairedConnection>> {
+    Ok(state.pairing_cache.load_paired_connection().await)
 }
 
 /// Poll the paired server's authenticated live ports. A transient outage or an
@@ -1219,10 +1295,10 @@ async fn refresh_paired_ports_impl(
         if state.sharing.read().await.is_some() {
             return Ok(false);
         }
-        let Some(original) = crate::state::load_paired_connection_offload().await else {
+        let Some(original) = state.pairing_cache.load_paired_connection().await else {
             return Ok(false);
         };
-        let Some(token) = crate::state::load_sharing_bearer_offload().await else {
+        let Some(token) = state.pairing_cache.load_sharing_bearer().await else {
             return Ok(false);
         };
         let config = crate::commands::load_app_config(&state.db, "refresh paired ports").await?;
@@ -1285,9 +1361,9 @@ async fn refresh_paired_ports_impl(
     if state.sharing.read().await.is_some() {
         return Ok(false);
     }
-    let current = crate::state::load_paired_connection_offload().await;
+    let current = state.pairing_cache.load_paired_connection().await;
     if current.as_ref() != Some(&original)
-        || crate::state::load_sharing_bearer_offload().await.as_deref() != Some(token.as_str())
+        || state.pairing_cache.load_sharing_bearer().await.as_deref() != Some(token.as_str())
     {
         return Ok(false);
     }
@@ -1442,8 +1518,12 @@ async fn refresh_paired_ports_impl(
             None
         };
         let stt = if changed.stt {
-            let prepared =
-                crate::state::init_stt_providers_with_config(&data_dir, &config, eps.whisper);
+            let prepared = crate::state::init_stt_providers_with_keys(
+                &data_dir,
+                &config,
+                Some(keys.as_ref()),
+                eps.whisper,
+            );
             if prepared.remote.is_none() {
                 return Err(AppError::Config(
                     "Paired STT binding preparation failed".into(),
@@ -1557,6 +1637,7 @@ async fn refresh_paired_ports_impl(
     })
     .await
     .map_err(crate::commands::join_err)??;
+    state.pairing_cache.invalidate();
     if let Some(prepared) = ai.as_mut() {
         let mut registry = state.ai_providers.lock().await;
         let mut ollama = state.ollama_provider.write().await;
@@ -1627,45 +1708,54 @@ pub(crate) async fn unpair_inner(state: &AppState) -> AppResult<()> {
         *lmstudio = None;
         *omlx = None;
     }
-    // Remove the sharing-bearer keychain entry. Error semantics are
-    // unchanged from the previous implementation: every keychain error
-    // (including NoEntry) is ignored — unpair stays best-effort and
-    // idempotent at this step. Routed through the string-secret provider
-    // seam so a test can never mutate the real OS keychain: without an
-    // installed mock the sentinel PANICS before any OS call (a panic is
-    // not an Err, so ignoring errors does not weaken the isolation).
-    let _ = medical_security::keychain::delete_string_secret(
-        medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT,
-    );
-
-    // Remove the metadata file (ignore not-found).
-    let path = paired_connection_path()?;
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-    }
-    // Immediately scrub any cached pairing metadata and zeroize the cached
-    // bearer token in RAM.
-    state.pairing_cache.invalidate();
-
-    // ── Phase 3: clear per-service keychain slots and reset AppConfig ──
-    {
+    // Offload keychain delete, metadata file removal, per-service KeyStorage
+    // cleanup, AppConfig reset, and replacement provider construction onto the
+    // blocking pool under the held mutation guard so no Tokio async worker
+    // blocks on OS Keychain or disk I/O.
+    let (stt_handles, ai_handles) = {
         use super::settings_helpers::reset_paired_settings;
 
-        for slot in &[
-            "stt_remote_api_key",
-            "ollama_api_key",
-            "lmstudio_api_key",
-            "omlx_api_key",
-        ] {
-            // Idempotent — ignore "not found" errors per the existing pattern.
-            let _ = state.keys.remove_key(slot);
-        }
-
         let db = std::sync::Arc::clone(&state.db);
+        let keys = std::sync::Arc::clone(&state.keys);
+        let pairing_cache = std::sync::Arc::clone(&state.pairing_cache);
+        let data_dir = state.data_dir.clone();
         let worker_mutation = std::sync::Arc::clone(&mutation);
-        let config = tokio::task::spawn_blocking(
-            move || -> AppResult<medical_core::types::settings::AppConfig> {
+
+        tokio::task::spawn_blocking(
+            move || -> AppResult<(crate::state::SttProviderHandles, crate::state::AiProviderHandles)> {
                 let _mutation = worker_mutation;
+                // Remove the sharing-bearer keychain entry. Error semantics are
+                // unchanged from the previous implementation: every keychain error
+                // (including NoEntry) is ignored — unpair stays best-effort and
+                // idempotent at this step. Routed through the string-secret provider
+                // seam so a test can never mutate the real OS keychain: without an
+                // installed mock the sentinel PANICS before any OS call (a panic is
+                // not an Err, so ignoring errors does not weaken the isolation).
+                let _ = medical_security::keychain::delete_string_secret(
+                    medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT,
+                );
+                // Immediately scrub any cached pairing metadata and zeroize the
+                // cached bearer token in RAM — even if removing the file fails.
+                pairing_cache.invalidate();
+
+                // Remove the metadata file (ignore not-found).
+                let path = paired_connection_path()?;
+                if path.exists() {
+                    std::fs::remove_file(&path)?;
+                }
+                pairing_cache.invalidate();
+
+                // ── Phase 3: clear per-service keychain slots and reset AppConfig ──
+                for slot in &[
+                    "stt_remote_api_key",
+                    "ollama_api_key",
+                    "lmstudio_api_key",
+                    "omlx_api_key",
+                ] {
+                    // Idempotent — ignore "not found" errors per the existing pattern.
+                    let _ = keys.remove_key(slot);
+                }
+
                 let conn = db.conn().map_err(|e| AppError::Other(e.to_string()))?;
                 let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn)
                     .map_err(|e| AppError::Other(e.to_string()))?;
@@ -1676,24 +1766,28 @@ pub(crate) async fn unpair_inner(state: &AppState) -> AppResult<()> {
                 cfg.stt_remote_engine = None;
                 medical_db::settings::SettingsRepo::save_config(&conn, &cfg)
                     .map_err(|e| AppError::Other(e.to_string()))?;
-                Ok(cfg)
+
+                // Build replacement handles after resetting persisted settings. No
+                // paired endpoint or bearer may survive unpair on either STT or AI.
+                let stt_handles = crate::state::init_stt_providers_with_keys(
+                    &data_dir,
+                    &cfg,
+                    Some(keys.as_ref()),
+                    None,
+                );
+                let mut ai_handles =
+                    crate::state::init_ai_providers(&cfg, Some(keys.as_ref()), None, None, None);
+                ai_handles.registry.set_active(&cfg.ai_provider);
+                Ok((stt_handles, ai_handles))
             },
         )
         .await
-        .map_err(crate::commands::join_err)??;
+        .map_err(crate::commands::join_err)??
+    };
 
-        // Replace all live handles after resetting persisted settings. No paired
-        // endpoint or bearer may survive unpair on either STT or AI providers.
-        let handles = crate::state::init_stt_providers_with_config(&state.data_dir, &config, None);
-        crate::commands::providers::publish_stt_locked(state, handles, &mutation).await;
-
-        let mut ai_handles =
-            crate::state::init_ai_providers(&config, Some(&state.keys), None, None, None);
-        ai_handles.registry.set_active(&config.ai_provider);
-        crate::commands::providers::publish_ai_locked(state, ai_handles, &mutation).await;
-
-        tracing::info!("unpair: cleared per-service api_keys and reset AppConfig");
-    }
+    crate::commands::providers::publish_stt_locked(state, stt_handles, &mutation).await;
+    crate::commands::providers::publish_ai_locked(state, ai_handles, &mutation).await;
+    tracing::info!("unpair: cleared per-service api_keys and reset AppConfig");
 
     Ok(())
 }
@@ -1819,7 +1913,7 @@ pub async fn backfill_tailscale() -> AppResult<()> {
     // Serialize with pairing/unpair mutations, re-verify the paired connection
     // was not unpaired or replaced during the network probe, and persist
     // atomically with 0600 permissions via `persist_connection_metadata`.
-    let _mutation = medical_stt_providers::models::cohere_settings_lock().await;
+    let mutation = std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
     let current = crate::state::load_paired_connection_offload().await;
     if current.as_ref() != Some(&conn) {
         tracing::info!(
@@ -1830,7 +1924,13 @@ pub async fn backfill_tailscale() -> AppResult<()> {
 
     let mut updated = conn.clone();
     updated.tailscale = Some(ts_name.clone());
-    persist_connection_metadata(&updated)?;
+    let worker_mutation = std::sync::Arc::clone(&mutation);
+    tokio::task::spawn_blocking(move || {
+        let _mutation = worker_mutation;
+        persist_connection_metadata(&updated)
+    })
+    .await
+    .map_err(crate::commands::join_err)??;
     tracing::info!(
         tailscale = %ts_name,
         "backfill: successfully saved Tailscale address to paired connection"
@@ -4378,5 +4478,340 @@ mod command_tests {
         if let Ok(path) = paired_connection_path() {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[tokio::test]
+    async fn pair_and_unpair_invalidate_and_populate_pairing_cache_without_redundant_reads() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+        crate::state::invalidate_pairing_cache();
+
+        let srv = MockServer::start().await;
+        let srv_port = srv.address().port();
+        Mock::given(method("POST"))
+            .and(path("/pair/enroll"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "token": "fresh-pair-token" })),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": [{"id": "qwen3-8b"}] })),
+            )
+            .mount(&srv)
+            .await;
+
+        let state = client_state(srv_port, "omlx", "qwen3-8b").await;
+        // Prime cache with unpaired state first.
+        assert!(state.pairing_cache.load_paired_connection().await.is_none());
+
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Cache-Test-Room".into(),
+        )
+        .await
+        .expect("pair should succeed");
+
+        let paired_misses_after_pair = state.pairing_cache.paired_miss_count();
+        let bearer_misses_after_pair = state.pairing_cache.bearer_miss_count();
+        let conn = state
+            .pairing_cache
+            .load_paired_connection()
+            .await
+            .expect("cache must reflect new pairing after pair_with_server_inner");
+        assert_eq!(conn.label, "Cache-Test-Room");
+        assert_eq!(
+            state.pairing_cache.load_paired_connection().await,
+            Some(conn)
+        );
+        assert_eq!(
+            state.pairing_cache.paired_miss_count(),
+            paired_misses_after_pair + 1,
+            "second paired-connection read after pair must hit AppState::pairing_cache"
+        );
+        assert_eq!(
+            state.pairing_cache.load_sharing_bearer().await.as_deref(),
+            Some("fresh-pair-token")
+        );
+        // Repeated reads hit cache without additional OS Keychain reads.
+        assert_eq!(
+            state.pairing_cache.load_sharing_bearer().await.as_deref(),
+            Some("fresh-pair-token")
+        );
+        assert_eq!(
+            state.pairing_cache.bearer_miss_count(),
+            bearer_misses_after_pair + 1,
+            "second bearer read after pair must hit AppState::pairing_cache"
+        );
+
+        unpair_inner(&state).await.expect("unpair should succeed");
+        assert!(
+            state.pairing_cache.load_paired_connection().await.is_none(),
+            "unpair must invalidate cached PairedConnection"
+        );
+        assert!(
+            state.pairing_cache.load_sharing_bearer().await.is_none(),
+            "unpair must invalidate cached bearer token"
+        );
+        assert_eq!(
+            state.pairing_cache.paired_miss_count(),
+            paired_misses_after_pair + 2,
+            "unpair must invalidate paired metadata cache"
+        );
+        assert_eq!(
+            state.pairing_cache.bearer_miss_count(),
+            bearer_misses_after_pair + 2,
+            "unpair must invalidate bearer cache"
+        );
+    }
+
+    /// Regression test (#85.4): `rollback_pair_mutation` must:
+    /// 1. Not touch per-service keys when `revert_service_keys == false` (Phase 3/4).
+    /// 2. Skip any slot whose pre-pair snapshot was `Err(_)` (never delete user API keys).
+    /// 3. Resolve `prior_eps` via `owned_paired_endpoints` so custom provider
+    ///    overrides (e.g., custom Ollama host/port/key) are preserved instead of
+    ///    being forcibly re-routed onto the prior paired server's proxies.
+    #[tokio::test]
+    async fn rollback_pair_mutation_preserves_unreadable_keys_and_custom_provider_overrides() {
+        use medical_core::traits::AiProvider;
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+
+        // Mock "Server A" (prior paired server) vs "Custom Ollama" (user override).
+        let server_a = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer server-a-token",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": [{"id": "server-a-omlx"}] })),
+            )
+            .mount(&server_a)
+            .await;
+
+        let custom_ollama = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer custom-ollama-secret",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": [{"id": "custom-llama"}] })),
+            )
+            .expect(1)
+            .mount(&custom_ollama)
+            .await;
+
+        let mut prior_cfg = medical_core::types::settings::AppConfig::default();
+        prior_cfg.ai_provider = "omlx".into();
+        prior_cfg.ai_model = "server-a-omlx".into();
+        // oMLX is owned by Server A; Ollama is a custom user override.
+        prior_cfg.omlx_host = "127.0.0.1".into();
+        prior_cfg.omlx_port = server_a.address().port();
+        prior_cfg.ollama_host = "127.0.0.1".into();
+        prior_cfg.ollama_port = custom_ollama.address().port();
+
+        let (state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                prior_cfg.clone(),
+                "synthetic",
+            )
+            .await;
+        state
+            .keys
+            .store_key("ollama_api_key", "custom-ollama-secret")
+            .unwrap();
+        state
+            .keys
+            .store_key("omlx_api_key", "server-a-token")
+            .unwrap();
+        state
+            .keys
+            .store_key("lmstudio_api_key", "mutated-phase6-key")
+            .unwrap();
+
+        let prior_conn = PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            ports: PairPorts {
+                ollama: server_a.address().port(),
+                whisper: 8081,
+                pairing: server_a.address().port(),
+                lmstudio: None,
+                omlx: Some(server_a.address().port()),
+                vocab: None,
+            },
+            label: "Server-A".into(),
+        };
+
+        let mutation =
+            std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+
+        // Case 1: Phase 3/4 rollback (`revert_service_keys = false`) must NOT
+        // remove existing keys even if their snapshot had `Ok(None)` or `Err(_)`.
+        let phase3_snapshot: [(&'static str, Result<Option<String>, String>); 4] = [
+            ("stt_remote_api_key", Ok(None)),
+            ("ollama_api_key", Ok(None)),
+            ("lmstudio_api_key", Ok(None)),
+            ("omlx_api_key", Ok(None)),
+        ];
+        rollback_pair_mutation(
+            &state,
+            &mutation,
+            Some(&prior_conn),
+            Some("server-a-token"),
+            &prior_cfg,
+            &phase3_snapshot,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(
+            state.keys.get_key("ollama_api_key").unwrap().as_deref(),
+            Some("custom-ollama-secret"),
+            "Phase 3/4 rollback must not mutate per-service keys"
+        );
+        assert_eq!(
+            state.keys.get_key("lmstudio_api_key").unwrap().as_deref(),
+            Some("mutated-phase6-key")
+        );
+
+        // Case 2: Phase 6 rollback (`revert_service_keys = true`):
+        // - `ollama_api_key` snapshot was `Err` -> MUST be left untouched!
+        // - `lmstudio_api_key` snapshot was `Ok(None)` -> removed cleanly.
+        // - `omlx_api_key` snapshot was `Ok(Some("server-a-token"))` -> restored.
+        let phase6_snapshot: [(&'static str, Result<Option<String>, String>); 4] = [
+            ("stt_remote_api_key", Ok(None)),
+            (
+                "ollama_api_key",
+                Err("transient keychain read error".into()),
+            ),
+            ("lmstudio_api_key", Ok(None)),
+            ("omlx_api_key", Ok(Some("server-a-token".into()))),
+        ];
+        rollback_pair_mutation(
+            &state,
+            &mutation,
+            Some(&prior_conn),
+            Some("server-a-token"),
+            &prior_cfg,
+            &phase6_snapshot,
+            false,
+            true,
+        )
+        .await;
+
+        assert_eq!(
+            state.keys.get_key("ollama_api_key").unwrap().as_deref(),
+            Some("custom-ollama-secret"),
+            "Err(_) snapshot must never delete an existing user API key"
+        );
+        assert_eq!(
+            state.keys.get_key("lmstudio_api_key").unwrap(),
+            None,
+            "Ok(None) snapshot on Phase 6 rollback removes newly-written key"
+        );
+        assert_eq!(
+            state.keys.get_key("omlx_api_key").unwrap().as_deref(),
+            Some("server-a-token")
+        );
+
+        // Live Ollama provider must still hit the user's custom Ollama server
+        // with `custom-ollama-secret` (NOT Server A's proxy!).
+        let ollama = state
+            .ollama_provider
+            .read()
+            .await
+            .clone()
+            .expect("ollama provider");
+        let models = ollama
+            .available_models()
+            .await
+            .expect("custom ollama must still be reachable after rollback");
+        assert_eq!(models[0].id, "custom-llama");
+        custom_ollama.verify().await;
+
+        // Live oMLX provider (owned by Server A) must still route to Server A.
+        let omlx = state
+            .omlx_provider
+            .read()
+            .await
+            .clone()
+            .expect("omlx provider");
+        let omlx_models = omlx
+            .available_models()
+            .await
+            .expect("paired omlx must still route to Server A");
+        assert_eq!(omlx_models[0].id, "server-a-omlx");
+
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Regression test (#85.6): `pairing_qr` must emit `tf=` when the Office
+    /// Server has TLS enabled, and omit `tf=` in plaintext mode.
+    #[test]
+    fn format_pairing_qr_emits_tls_fingerprint_when_service_has_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let tls_svc = medical_sharing::SharingService::new(medical_sharing::SharingConfig {
+            friendly_name: "TLS Clinic Server".into(),
+            token_store_path: dir.path().join("tls-tokens.db"),
+            token_store_key: [3u8; 32],
+            tls_dir: Some(dir.path().join("tls")),
+            ..Default::default()
+        })
+        .expect("init TLS service");
+        let expected_fp = tls_svc
+            .tls_fingerprint()
+            .expect("TLS service has fingerprint")
+            .to_string();
+
+        let qr_tls =
+            format_pairing_qr(&tls_svc, Some("192.168.1.50".into()), None, "654321".into());
+        let decoded = medical_sharing::qr::decode_with_tls(&qr_tls).expect("decode TLS QR");
+        assert_eq!(
+            decoded.tls_fingerprint.as_deref(),
+            Some(expected_fp.as_str())
+        );
+        assert_eq!(decoded.payload.host, "TLS Clinic Server");
+        assert_eq!(decoded.payload.code, "654321");
+
+        let plain_svc = medical_sharing::SharingService::new(medical_sharing::SharingConfig {
+            friendly_name: "Plain Clinic Server".into(),
+            token_store_path: dir.path().join("plain-tokens.db"),
+            token_store_key: [4u8; 32],
+            tls_dir: None,
+            ..Default::default()
+        })
+        .expect("init plain service");
+        let qr_plain = format_pairing_qr(
+            &plain_svc,
+            Some("192.168.1.50".into()),
+            None,
+            "111222".into(),
+        );
+        let decoded_plain =
+            medical_sharing::qr::decode_with_tls(&qr_plain).expect("decode plain QR");
+        assert_eq!(decoded_plain.tls_fingerprint, None);
     }
 }

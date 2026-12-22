@@ -359,4 +359,143 @@ describe('Letter audience selection, deletion revalidation & cross-recording iso
     recordings.selectedRecording = recA;
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Model timeout on A'));
   });
+
+  it('cancels an in-flight generation via cancel_generation without showing an error alert or toast and preserves prior output', async () => {
+    let rejectGenerate!: (err: unknown) => void;
+    const toastErrorSpy = vi.spyOn(toasts, 'error');
+    const toastSuccessSpy = vi.spyOn(toasts, 'success');
+
+    saved = { ...fixture('rec-cancel'), soap_note: 'Prior saved SOAP note' };
+    recordings.selectedRecording = saved;
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'generate_soap') {
+        return new Promise((_res, rej) => (rejectGenerate = rej));
+      }
+      if (command === 'cancel_generation') return true;
+      if (command === 'get_recording') return saved;
+      if (command === 'get_generation_freshness') {
+        return {
+          soap: { status: 'unknown', reasons: [] },
+          referral: { status: 'unknown', reasons: [] },
+          letter: { status: 'unknown', reasons: [] },
+          peer_discussion: { status: 'unknown', reasons: [] },
+        };
+      }
+      return [];
+    });
+
+    render(GenerateTab);
+    await fireEvent.click(screen.getByRole('button', { name: 'Generate SOAP note' }));
+    const cancelBtn = await screen.findByRole('button', { name: 'Cancel SOAP note generation' });
+
+    await fireEvent.click(cancelBtn);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('cancel_generation', { recordingId: 'rec-cancel' }),
+    );
+
+    // Backend aborts the stream and rejects with structured AppError::Cancelled.
+    rejectGenerate({ kind: 'Cancelled', message: 'Operation cancelled' });
+
+    // UI returns cleanly to idle with NO error banner/toast and prior SOAP preserved.
+    await waitFor(() =>
+      expect((screen.getByRole('button', { name: 'Generate SOAP note' }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(toastErrorSpy).not.toHaveBeenCalled();
+    expect(toastSuccessSpy).not.toHaveBeenCalled();
+    expect(recordings.selectedRecording?.soap_note).toBe('Prior saved SOAP note');
+  });
+
+  it('#87.6: handleCancel IPC rejection shows an error toast without clearing active generating state', async () => {
+    let resolveGenerate!: (val: unknown) => void;
+    const toastErrorSpy = vi.spyOn(toasts, 'error');
+
+    saved = fixture('rec-cancel-err');
+    recordings.selectedRecording = saved;
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'generate_soap') {
+        return new Promise((res) => (resolveGenerate = res));
+      }
+      if (command === 'cancel_generation') {
+        throw new Error('Cancel IPC failed');
+      }
+      if (command === 'get_recording') return saved;
+      if (command === 'get_generation_freshness') {
+        return {
+          soap: { status: 'unknown', reasons: [] },
+          referral: { status: 'unknown', reasons: [] },
+          letter: { status: 'unknown', reasons: [] },
+          peer_discussion: { status: 'unknown', reasons: [] },
+        };
+      }
+      return [];
+    });
+
+    render(GenerateTab);
+    await fireEvent.click(screen.getByRole('button', { name: 'Generate SOAP note' }));
+    const cancelBtn = await screen.findByRole('button', { name: 'Cancel SOAP note generation' });
+
+    await fireEvent.click(cancelBtn);
+    await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledWith('Cancel IPC failed'));
+
+    // Generation is STILL running on the backend — store must keep `generating` active
+    // and must NOT show a generation-failed error banner.
+    expect(generation.state.generating).toBe('soap');
+    expect(generation.state.generatingRecordingId).toBe('rec-cancel-err');
+    expect(generation.state.cancelling).toBe(false);
+    expect(generation.state.error).toBeNull();
+
+    // Cleanly finish the in-flight run so no promise leaks.
+    resolveGenerate({ outcome: 'applied', text: 'Done SOAP' });
+    await waitFor(() => expect(generation.state.generating).toBeNull());
+  });
+
+  it('#87.6: superseded generation completing late cannot wipe a subsequent recording live generation state', async () => {
+    let rejectRun1!: (err: unknown) => void;
+    let resolveRun2!: (val: unknown) => void;
+    const recA = fixture('rec-race-a');
+    const recB = fixture('rec-race-b');
+    recordings.selectedRecording = recA;
+
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'generate_soap') {
+        const rid = (args as { recordingId: string }).recordingId;
+        if (rid === 'rec-race-a') {
+          return new Promise((_res, rej) => (rejectRun1 = rej));
+        }
+        return new Promise((res) => (resolveRun2 = res));
+      }
+      if (command === 'get_recording') return recordings.selectedRecording;
+      if (command === 'get_generation_freshness') {
+        return {
+          soap: { status: 'unknown', reasons: [] },
+          referral: { status: 'unknown', reasons: [] },
+          letter: { status: 'unknown', reasons: [] },
+          peer_discussion: { status: 'unknown', reasons: [] },
+        };
+      }
+      return [];
+    });
+
+    render(GenerateTab);
+    await fireEvent.click(screen.getByRole('button', { name: 'Generate SOAP note' }));
+    await waitFor(() => expect(generation.state.generatingRecordingId).toBe('rec-race-a'));
+
+    // Switch to Rec B and start Run #2 (e.g. if a new run supersedes Run #1).
+    recordings.selectedRecording = recB;
+    const run2Id = generation.startGenerating('letter', 'rec-race-b');
+    expect(generation.state.generating).toBe('letter');
+
+    // Run #1 rejects late — must NOT wipe Run #2's active generating state or set error.
+    rejectRun1(new Error('Late Rec A timeout'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(generation.state.generating).toBe('letter');
+    expect(generation.state.generatingRecordingId).toBe('rec-race-b');
+    expect(generation.state.error).toBeNull();
+
+    generation.finish(run2Id);
+    void resolveRun2;
+  });
 });

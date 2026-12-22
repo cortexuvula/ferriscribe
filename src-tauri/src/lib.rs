@@ -53,6 +53,7 @@ mod edit_coordinator;
 mod edit_coordinator_e1b_tests;
 mod job_stages;
 pub(crate) mod live_diarization;
+pub(crate) mod office_api_client;
 pub(crate) mod phi_safe_log;
 mod screen_capture;
 mod sharing_vocab_api;
@@ -857,6 +858,7 @@ pub fn run() {
             commands::translation::translation_speak,
             commands::pipeline::process_recording,
             commands::pipeline::cancel_pipeline,
+            commands::generation::cancel_generation,
             commands::generation::soap::generate_soap,
             commands::generation::referral::generate_referral,
             commands::generation::letter::generate_letter,

@@ -459,16 +459,6 @@ fn run_backup_job_impl<F: FnMut(&JobEvent)>(
         }
     };
 
-    // The re-pull staging dir lives for the whole run and is REMOVED at
-    // the end, pass or fail — the forensics copy is the one in out_dir,
-    // so this throwaway copy must not leak into shared temp forever.
-    let staging = std::env::temp_dir().join(format!(
-        "ferriscribe-job-staging-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    #[cfg(all(unix, feature = "synthetic-native"))]
-    let staging = crate::synthetic_native::target_drill_staging(staging);
-
     // Durable pending-candidate facts from THIS run, hoisted out of the
     // run closure so a post-upload failure still records the accepted
     // upload honestly (Stage07 B2b2).
@@ -478,14 +468,33 @@ fn run_backup_job_impl<F: FnMut(&JobEvent)>(
     // data (two distinct facts, never one green label).
     let mut attempt_awaiting = false;
 
-    let mut run = |events: &mut EventSink<'_, F>,
-                   staging: &Path|
-     -> Result<BackupRunStatus, JobFail> {
+    let mut run = |events: &mut EventSink<'_, F>| -> Result<BackupRunStatus, JobFail> {
         let out_dir = explicit_out_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(|| cfg.data_dir.join("backups"));
         std::fs::create_dir_all(&out_dir)
             .map_err(|e| JobFail::early(format!("staging dir: {e}")))?;
+
+        // Private 0700 drill/re-pull scratch root under data_dir (never
+        // shared /tmp / %TEMP%). Holds a shared `.staging.lock` and sweeps
+        // crash-abandoned leftovers inside `.drill-scratch`.
+        let drill_scratch = drill::DrillScratchRoot::prepare(&cfg.data_dir)
+            .map_err(|e| JobFail::early(format!("drill scratch dir: {e}")))?;
+        let staging = drill_scratch.path().join(format!(
+            "ferriscribe-job-staging-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        #[cfg(all(unix, feature = "synthetic-native"))]
+        let staging = crate::synthetic_native::target_drill_staging(staging);
+        struct StagingCleanup(PathBuf);
+        impl Drop for StagingCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        // Declared after `drill_scratch` so `staging` is removed before the
+        // shared `.staging.lock` is released on exit (pass or fail).
+        let _staging_cleanup = StagingCleanup(staging.clone());
 
         // 0a. Stage07 B2b2: the TEMPORARY Agent BEFORE-upload hold is
         // REPLACED by the real source contract. An agent target is only
@@ -653,7 +662,8 @@ fn run_backup_job_impl<F: FnMut(&JobEvent)>(
         events.push(step(
             "drilling the source's private staged copy (exhaustive v4)",
         ));
-        let source_drill = drill::run_drill(&local_dir, &wrapping_key);
+        let source_drill =
+            drill::run_drill_with_scratch_root(&local_dir, &wrapping_key, drill_scratch.path());
         for check in &source_drill.checks {
             events.push(ok(check));
         }
@@ -1046,16 +1056,18 @@ fn run_backup_job_impl<F: FnMut(&JobEvent)>(
                     events.push(step(
                         "drilling the target copy (re-assembled + exhaustive v4)",
                     ));
-                    std::fs::create_dir_all(staging).map_err(|e| JobFail {
-                        msg: format!("drill staging: {e}"),
-                        snapshot_id: Some(built.clone()),
-                        pushed_to: pushed_to.clone(),
-                        destination_missing: false,
+                    medical_security::secure_fs::ensure_private_dir(&staging).map_err(|e| {
+                        JobFail {
+                            msg: format!("drill staging: {e}"),
+                            snapshot_id: Some(built.clone()),
+                            pushed_to: pushed_to.clone(),
+                            destination_missing: false,
+                        }
                     })?;
                     let assembled = crate::store::assemble_from_folder(
                         path,
                         Some(&built),
-                        staging,
+                        &staging,
                         &wrapping_key,
                     )
                     .map_err(|e| JobFail {
@@ -1073,7 +1085,11 @@ fn run_backup_job_impl<F: FnMut(&JobEvent)>(
                             destination_missing: false,
                         }
                     })?;
-                    let target_drill = drill::run_drill(&assembled, &wrapping_key);
+                    let target_drill = drill::run_drill_with_scratch_root(
+                        &assembled,
+                        &wrapping_key,
+                        drill_scratch.path(),
+                    );
                     for check in &target_drill.checks {
                         events.push(ok(check));
                     }
@@ -1181,7 +1197,11 @@ fn run_backup_job_impl<F: FnMut(&JobEvent)>(
                     // staged copy) immediately before promotion.
                     events.set_phase(JobPhase::Verifying);
                     events.push(step("drilling the stored local point (exhaustive v4)"));
-                    let stored_drill = drill::run_drill(&committed, &wrapping_key);
+                    let stored_drill = drill::run_drill_with_scratch_root(
+                        &committed,
+                        &wrapping_key,
+                        drill_scratch.path(),
+                    );
                     for check in &stored_drill.checks {
                         events.push(ok(check));
                     }
@@ -1275,7 +1295,7 @@ fn run_backup_job_impl<F: FnMut(&JobEvent)>(
         })
     };
 
-    let mut status = match run(&mut events, &staging) {
+    let mut status = match run(&mut events) {
         Ok(s) => s,
         Err(f) => {
             events.push(fail(&f.msg));
@@ -1361,11 +1381,6 @@ fn run_backup_job_impl<F: FnMut(&JobEvent)>(
         }
         .to_string(),
     );
-
-    // Staging cleanup happens pass OR fail (for target runs the durable,
-    // restorable copy lives on the TARGET — the local Stream-staged dir
-    // holds only the manifest + small always-new blobs by design).
-    let _ = std::fs::remove_dir_all(&staging);
 
     // Status is written even on failure — a red pane beats a stale pane.
     // If the write itself fails, say so loudly instead of vanishing: the
@@ -5170,5 +5185,89 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-commit-"))
             .collect();
         assert!(leftovers.is_empty(), "no .tmp-commit-* leftovers");
+    }
+
+    #[test]
+    fn backup_job_uses_private_drill_scratch_under_data_dir_and_sweeps_stale_leftovers() {
+        let data = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let db_key = [0x81u8; 32];
+        let wrapping = [0x82u8; 32];
+        let (db_path, recordings) = fixture_db(data.path(), db_key);
+
+        // Pre-seed a crash-abandoned drill scratch dir inside data_dir/.drill-scratch.
+        let scratch_root = data.path().join(drill::DRILL_SCRATCH_DIR_NAME);
+        medical_security::secure_fs::ensure_private_dir(&scratch_root).unwrap();
+        let stale_leftover = scratch_root.join("ferriscribe-drill-crashed-prior-run");
+        std::fs::create_dir_all(&stale_leftover).unwrap();
+        let stale_db = stale_leftover.join("medical.db");
+        std::fs::write(&stale_db, b"stale-phi-placeholder").unwrap();
+        let old_times = std::fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600));
+        std::fs::set_times(&stale_db, old_times).unwrap();
+        std::fs::set_times(&stale_leftover, old_times).unwrap();
+
+        let cfg = JobConfig {
+            data_dir: data.path().to_path_buf(),
+            db_path,
+            recordings_dir: recordings,
+            keystore_path: None,
+            target: Some(BackupTarget::Folder {
+                path: store.path().to_path_buf(),
+            }),
+            keep_local: 14,
+            staging_root: None,
+            source_expectation: None,
+            transport_loopback_test: false,
+        };
+        let lease =
+            medical_db::ownership::try_acquire_shared(data.path()).expect("test source lease");
+        let outcome = run_backup_job(&cfg, db_key, wrapping, &lease);
+        assert!(outcome.success(), "events: {:?}", outcome.events);
+
+        // `.drill-scratch` exists under data_dir with 0700 perms, stale leftover
+        // was swept, and no per-run drill/staging dirs remain.
+        assert!(
+            scratch_root.is_dir(),
+            ".drill-scratch must exist under data_dir"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&scratch_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, ".drill-scratch must be owner-only 0700");
+        }
+        assert!(
+            !stale_leftover.exists(),
+            "stale drill scratch leftover inside data_dir/.drill-scratch must be swept"
+        );
+        let leftover_subdirs: Vec<_> = std::fs::read_dir(&scratch_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("ferriscribe-drill-") || n.starts_with("ferriscribe-job-staging-")
+            })
+            .collect();
+        assert!(
+            leftover_subdirs.is_empty(),
+            "completed job must leave no drill/staging subdirs in .drill-scratch: {leftover_subdirs:?}"
+        );
+
+        let snap_id = outcome.status.snapshot_id.as_deref().unwrap();
+        let temp_prefix = format!("ferriscribe-drill-{snap_id}-");
+        let temp_leaks: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&temp_prefix))
+            .collect();
+        assert!(
+            temp_leaks.is_empty(),
+            "backup job must never stage restore drills in std::env::temp_dir(): {temp_leaks:?}"
+        );
     }
 }

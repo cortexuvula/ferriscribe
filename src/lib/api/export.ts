@@ -1,21 +1,36 @@
 import { invoke } from '@tauri-apps/api/core';
 
+export type DocumentExportType =
+  | 'soap'
+  | 'referral'
+  | 'letter'
+  | 'synopsis'
+  | 'peer_discussion';
+
 export async function exportPdf(
   recordingId: string,
-  exportType: 'soap' | 'referral' | 'letter'
+  exportType: DocumentExportType,
+  filePath?: string,
 ): Promise<number[]> {
-  return invoke('export_pdf', { recordingId, exportType });
+  const args: Record<string, unknown> = { recordingId, exportType };
+  if (filePath !== undefined) args.filePath = filePath;
+  return invoke('export_pdf', args);
 }
 
 export async function exportDocx(
   recordingId: string,
-  exportType: 'soap' | 'referral' | 'letter'
+  exportType: DocumentExportType,
+  filePath?: string,
 ): Promise<number[]> {
-  return invoke('export_docx', { recordingId, exportType });
+  const args: Record<string, unknown> = { recordingId, exportType };
+  if (filePath !== undefined) args.filePath = filePath;
+  return invoke('export_docx', args);
 }
 
-export async function exportFhir(recordingId: string): Promise<number[]> {
-  return invoke('export_fhir', { recordingId });
+export async function exportFhir(recordingId: string, filePath?: string): Promise<number[]> {
+  const args: Record<string, unknown> = { recordingId };
+  if (filePath !== undefined) args.filePath = filePath;
+  return invoke('export_fhir', args);
 }
 
 /** Export the recording's audio as a standard 16-bit PCM WAV file. */

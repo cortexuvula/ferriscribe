@@ -3,6 +3,7 @@
 use medical_core::error::{AppError, AppResult};
 use medical_db::content_identity::ContentField;
 use medical_processing::document_generator;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::state::AppState;
@@ -28,7 +29,7 @@ pub async fn generate_synopsis(
     recording_id: String,
 ) -> AppResult<super::GenerationOutcome> {
     // One generation per recording at a time (see acquire_generation_lock).
-    let _generation_lock = acquire_generation_lock(&state, &recording_id)?;
+    let (_generation_lock, cancel_token) = acquire_generation_lock(&state, &recording_id)?;
 
     // Same started/completed/failed lifecycle every other generator emits —
     // previously only the live "generating" stats events went out, so a
@@ -38,16 +39,30 @@ pub async fn generate_synopsis(
         &recording_id,
         "synopsis",
         None,
-        generate_synopsis_inner(&state, Some(&app), &recording_id),
+        generate_synopsis_inner_cancellable(&state, Some(&app), &recording_id, &cancel_token),
     )
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn generate_synopsis_inner(
     state: &AppState,
     app: Option<&tauri::AppHandle>,
     recording_id: &str,
 ) -> AppResult<super::GenerationOutcome> {
+    generate_synopsis_inner_cancellable(state, app, recording_id, &CancellationToken::new()).await
+}
+
+pub(crate) async fn generate_synopsis_inner_cancellable(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
+    recording_id: &str,
+    cancel: &CancellationToken,
+) -> AppResult<super::GenerationOutcome> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+
     // C2: reserve a bounded retry-capacity slot BEFORE any inference. A
     // full pool refuses the new producer start cleanly here — never an
     // eviction of an unpersisted draft later.
@@ -59,37 +74,49 @@ pub(crate) async fn generate_synopsis_inner(
     // coordinated Quit/Restart while LLM inference is still cancellable.
     retry_reservation.mark_pre_inference();
 
-    let (recording, settings, config) =
-        load_recording_and_settings(&state.db, recording_id).await?;
+    let (recording, settings, config) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = load_recording_and_settings(&state.db, recording_id) => res?,
+    };
 
     // Same generation-time cap every custom prompt gets — covers configs
     // that arrived via sync.
     ensure_prompt_within_cap(settings.custom_synopsis_prompt.as_deref(), "synopsis")?;
 
     // Capture frozen dispatch FIRST and preflight that exact bound target.
-    let dispatch =
-        crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider).await?;
-    crate::commands::providers::preflight_ai_dispatch(
-        state,
-        medical_core::preflight::CommandKind::GenerateSynopsis,
-        &config,
-        &dispatch,
-    )
-    .await?;
+    let dispatch = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider) => res?,
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::providers::preflight_ai_dispatch(
+            state,
+            medical_core::preflight::CommandKind::GenerateSynopsis,
+            &config,
+            &dispatch,
+        ) => res?,
+    };
     let provider = dispatch.provider;
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     let model_name = settings.model.clone();
-    let synopsis_start = super::e2_publish::capture_start_snapshot_async(
-        &state.db,
-        recording.id,
-        ContentField::Synopsis,
-        &[ContentField::SoapNote],
-        &settings.ai_provider,
-        &model_name,
-        "synopsis",
-    )
-    .await?;
+    let synopsis_start = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = super::e2_publish::capture_start_snapshot_async(
+            &state.db,
+            recording.id,
+            ContentField::Synopsis,
+            &[ContentField::SoapNote],
+            &settings.ai_provider,
+            &model_name,
+            "synopsis",
+        ) => res?,
+    };
 
     // C1: prompts/stats read the COHERENT captured snapshot — never the
     // earlier load.
@@ -97,12 +124,16 @@ pub(crate) async fn generate_synopsis_inner(
 
     let soap_note = require_soap_note(&synopsis_start.recording_snapshot)?;
 
+    let specialty_body = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = resolve_specialty_prompt(state, &config, PackDocType::Synopsis) => res?,
+    };
+
     let (system_prompt, user_prompt) = document_generator::build_synopsis_prompt(
         soap_note,
         settings.custom_synopsis_prompt.as_deref(),
-        resolve_specialty_prompt(state, &config, PackDocType::Synopsis)
-            .await?
-            .as_deref(),
+        specialty_body.as_deref(),
         None,
     );
 
@@ -121,7 +152,11 @@ pub(crate) async fn generate_synopsis_inner(
     );
 
     let (response, generation_elapsed) =
-        stream_with_events(&provider, app, "synopsis", recording_id, request).await?;
+        stream_with_events(&provider, app, "synopsis", recording_id, request, cancel).await?;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
 
     // Same plain-text safety net referral/letter get — the stored synopsis
     // (metadata) and the UI render plain text.
@@ -159,6 +194,11 @@ pub(crate) async fn generate_synopsis_inner(
         "source_digest": soap_digest,
     }))
     .unwrap_or_else(|_| "{}".into());
+
+    // Atomically honor a late cancellation and disarm further cancel requests
+    // before entering durable publication so `cancel_generation` can never
+    // return `Ok(true)` while the document is being committed.
+    super::helpers::commit_generation_to_publish(state, recording_id, cancel)?;
 
     // C1/C2: coordinator-owned publish (rendezvous → shared admission →
     // CAS → retry-memory conversion); dropping this future never orphans

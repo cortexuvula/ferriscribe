@@ -6,7 +6,7 @@ import { editLedger } from './editLedger.svelte';
 
 /** App-owned, document-lifetime participant. Never retires retained editor work. */
 class EditParticipant {
-  private state = writable({ ready: false, message: '' });
+  private state = writable({ ready: false, failed: false, message: '' });
   subscribe = this.state.subscribe;
   private ready = false;
   private serial = 0;
@@ -24,21 +24,21 @@ class EditParticipant {
         if (serial !== this.serial) return;
         try {
           editLedger.freeze(event.payload.attempt);
-          this.state.set({ ready: this.ready, message: 'Closing: editing is read-only until the backend resumes this attempt.' });
+          this.state.set({ ready: this.ready, failed: false, message: 'Closing app: editing is temporarily paused.' });
           void editLedger.acknowledgeFrozen(event.payload.attempt).catch(() => {
             if (serial === this.serial && editLedger.frozenAttemptId() === event.payload.attempt) {
-              this.state.set({ ready: this.ready, message: 'Close refused: unsaved or uncertain edits are retained. Wait for backend resume, save or refresh/reconcile and retry, then close again.' });
+              this.state.set({ ready: this.ready, failed: false, message: 'Close refused: you have unsaved edits. Your changes are kept — save or review them, then try closing again.' });
             }
           });
         } catch {
-          this.state.set({ ready: this.ready, message: 'Close could not reconcile the current attempt. Editing remains read-only; wait for backend resume.' });
+          this.state.set({ ready: this.ready, failed: false, message: 'Could not finish closing right now. Editing is temporarily paused until the app is ready again.' });
         }
       });
       if (serial !== this.serial) { freeze(); return; }
       this.listeners.push(freeze);
       const resume = await listen<{ attempt: string }>(EDIT_FRONTIER_RESUME_EVENT, (event) => {
         if (serial === this.serial && editLedger.resume(event.payload.attempt)) {
-          this.state.set({ ready: this.ready, message: 'Close cancelled. Retained edits can now be saved/reconciled; retry close afterwards.' });
+          this.state.set({ ready: this.ready, failed: false, message: 'Close cancelled. You can now save your edits and try closing again.' });
         }
       });
       if (serial !== this.serial) { resume(); return; }
@@ -113,12 +113,20 @@ class EditParticipant {
       await readyEditFrontier(session.sessionId);
       if (serial !== this.serial) return;
       this.ready = true;
-      this.state.set({ ready: true, message: editLedger.isFrozen() ? 'Closing: editing is read-only.' : '' });
+      this.state.set({
+        ready: true,
+        failed: false,
+        message: editLedger.isFrozen() ? 'Closing app: editing is temporarily paused.' : '',
+      });
     } catch {
       if (serial !== this.serial) return;
       this.ready = false;
-      this.state.set({ ready: false, message: 'Editor participation unavailable. Retry initialization; reload predecessors must be explicitly reconciled/retired before readiness. Retained drafts are not discarded.' });
-      throw new Error('Editor participation unavailable');
+      this.state.set({
+        ready: false,
+        failed: true,
+        message: 'Document editing could not be initialized. Your drafts are safe — click Retry to reconnect the editor.',
+      });
+      throw new Error('Document editing could not be initialized');
     }
   }
   stop(): void {
@@ -126,7 +134,7 @@ class EditParticipant {
     this.ready = false;
     this.sessionId = null;
     this.listeners.splice(0).forEach((unlisten) => unlisten());
-    this.state.set({ ready: false, message: '' });
+    this.state.set({ ready: false, failed: false, message: '' });
   }
 }
 export const editParticipant = new EditParticipant();

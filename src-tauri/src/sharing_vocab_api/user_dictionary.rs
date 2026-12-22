@@ -15,8 +15,6 @@
 //! See [`dict_sync_handler`], [`dict_sync_full_handler`], and
 //! [`dict_events_handler`].
 
-use std::sync::Arc;
-
 use axum::Json;
 use axum::extract::Path;
 use axum::extract::State as AxumState;
@@ -27,7 +25,7 @@ use serde::Deserialize;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
-use super::ApiState;
+use super::{ApiState, with_conn};
 
 #[derive(Deserialize)]
 pub(super) struct DictAddBody {
@@ -38,23 +36,17 @@ pub(super) async fn dict_list_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
     // Bearer authentication is already enforced by `require_bearer_auth` middleware.
-    let db = Arc::clone(&state.db);
-    let words = tokio::task::spawn_blocking(
-        move || -> Result<Vec<String>, medical_core::error::AppError> {
-            let conn = db.conn()?;
-            medical_db::user_dictionary::UserDictionaryRepo::list(&conn)
-                .map_err(medical_core::error::AppError::from)
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!(
-            error_kind = crate::phi_safe_log::app_error_kind(&e),
-            "dict_api list failed"
-        );
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let words = with_conn(&state, move |_, conn| {
+        medical_db::user_dictionary::UserDictionaryRepo::list(&conn).map_err(|e| {
+            let app_err = medical_core::error::AppError::from(e);
+            warn!(
+                error_kind = crate::phi_safe_log::app_error_kind(&app_err),
+                "dict_api list failed"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await?;
     debug!(count = words.len(), "dict_api: list");
     Ok(Json(words))
 }
@@ -63,25 +55,20 @@ pub(super) async fn dict_add_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
     Json(body): Json<DictAddBody>,
 ) -> Result<Json<bool>, StatusCode> {
-    let db = Arc::clone(&state.db);
     let word = body.word;
     let word_len = word.len();
     let now_iso = now_iso();
-    let added =
-        tokio::task::spawn_blocking(move || -> Result<bool, medical_core::error::AppError> {
-            let conn = db.conn()?;
-            medical_db::user_dictionary::UserDictionaryRepo::add(&conn, &word, &now_iso)
-                .map_err(medical_core::error::AppError::from)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|e| {
+    let added = with_conn(&state, move |_, conn| {
+        medical_db::user_dictionary::UserDictionaryRepo::add(&conn, &word, &now_iso).map_err(|e| {
+            let app_err = medical_core::error::AppError::from(e);
             warn!(
-                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                error_kind = crate::phi_safe_log::app_error_kind(&app_err),
                 "dict_api add failed"
             );
             StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+        })
+    })
+    .await?;
     info!(word_len, added, "dict_api: add");
     // Only notify SSE subscribers when a word was actually inserted/resurrected.
     if added {
@@ -94,24 +81,21 @@ pub(super) async fn dict_remove_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
     Path(word): Path<String>,
 ) -> Result<Json<bool>, StatusCode> {
-    let db = Arc::clone(&state.db);
     let word_len = word.len();
     let now_iso = now_iso();
-    let removed =
-        tokio::task::spawn_blocking(move || -> Result<bool, medical_core::error::AppError> {
-            let conn = db.conn()?;
-            medical_db::user_dictionary::UserDictionaryRepo::remove(&conn, &word, &now_iso)
-                .map_err(medical_core::error::AppError::from)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|e| {
-            warn!(
-                error_kind = crate::phi_safe_log::app_error_kind(&e),
-                "dict_api remove failed"
-            );
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let removed = with_conn(&state, move |_, conn| {
+        medical_db::user_dictionary::UserDictionaryRepo::remove(&conn, &word, &now_iso).map_err(
+            |e| {
+                let app_err = medical_core::error::AppError::from(e);
+                warn!(
+                    error_kind = crate::phi_safe_log::app_error_kind(&app_err),
+                    "dict_api remove failed"
+                );
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
+        )
+    })
+    .await?;
     info!(word_len, removed, "dict_api: remove");
     // Only notify SSE subscribers when an active word was actually tombstoned.
     if removed {
@@ -134,7 +118,6 @@ pub(super) async fn dict_sync_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
     Json(incoming): Json<Vec<medical_core::types::user_dict_entry::UserDictEntry>>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
-    let db = Arc::clone(&state.db);
     let incoming_count = incoming.len();
 
     // Dedicated dictionary merge lock so clinical content-sync pushes never
@@ -143,26 +126,22 @@ pub(super) async fn dict_sync_handler<R: tauri::Runtime>(
 
     let cutoff_iso = crate::sweeps::user_dict_tombstone_cutoff_iso();
 
-    let (merged, changed) = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<String>, bool), medical_core::error::AppError> {
-            let conn = db.conn()?;
-            medical_db::user_dictionary::UserDictionaryRepo::merge_incoming_and_prune_active(
-                &conn,
-                &incoming,
-                &cutoff_iso,
-            )
-            .map_err(medical_core::error::AppError::from)
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!(
-            error_kind = crate::phi_safe_log::app_error_kind(&e),
-            "dict_api sync failed"
-        );
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let (merged, changed) = with_conn(&state, move |_, conn| {
+        medical_db::user_dictionary::UserDictionaryRepo::merge_incoming_and_prune_active(
+            &conn,
+            &incoming,
+            &cutoff_iso,
+        )
+        .map_err(|e| {
+            let app_err = medical_core::error::AppError::from(e);
+            warn!(
+                error_kind = crate::phi_safe_log::app_error_kind(&app_err),
+                "dict_api sync failed"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await?;
 
     // Release the merge lock before the SSE fan-out so a slow broadcast
     // never blocks the next concurrent dictionary merge.
@@ -204,7 +183,6 @@ pub(super) async fn dict_sync_full_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
     Json(incoming): Json<Vec<medical_core::types::user_dict_entry::UserDictEntry>>,
 ) -> Result<Json<Vec<medical_core::types::user_dict_entry::UserDictEntry>>, StatusCode> {
-    let db = Arc::clone(&state.db);
     let incoming_count = incoming.len();
 
     // Dedicated dictionary merge lock so clinical content-sync pushes never
@@ -213,26 +191,22 @@ pub(super) async fn dict_sync_full_handler<R: tauri::Runtime>(
 
     let cutoff_iso = crate::sweeps::user_dict_tombstone_cutoff_iso();
 
-    let (merged, changed) = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<medical_core::types::user_dict_entry::UserDictEntry>, bool), medical_core::error::AppError> {
-            let conn = db.conn()?;
-            medical_db::user_dictionary::UserDictionaryRepo::merge_incoming_and_prune_full(
-                &conn,
-                &incoming,
-                &cutoff_iso,
-            )
-            .map_err(medical_core::error::AppError::from)
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!(
-            error_kind = crate::phi_safe_log::app_error_kind(&e),
-            "dict_api sync-full failed"
-        );
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let (merged, changed) = with_conn(&state, move |_, conn| {
+        medical_db::user_dictionary::UserDictionaryRepo::merge_incoming_and_prune_full(
+            &conn,
+            &incoming,
+            &cutoff_iso,
+        )
+        .map_err(|e| {
+            let app_err = medical_core::error::AppError::from(e);
+            warn!(
+                error_kind = crate::phi_safe_log::app_error_kind(&app_err),
+                "dict_api sync-full failed"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await?;
 
     // Release the merge lock before the SSE fan-out.
     drop(merge_guard);

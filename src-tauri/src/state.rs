@@ -446,13 +446,14 @@ pub struct AppState {
     /// poll points to bail out.
     pub pipeline_cancels: Arc<std::sync::Mutex<HashMap<String, CancellationToken>>>,
     /// Recording ids with a generation command currently in flight (SOAP,
-    /// referral, letter, synopsis, peer discussion). Insert-only under the
-    /// mutex — a second generation for the same recording is rejected with
-    /// a clear error instead of racing the first (interleaved progress
-    /// events, last-writer-wins persist, cross-finalized training captures).
-    /// The RAII guard in `commands::generation::helpers` removes the key on
-    /// every exit path.
-    pub generation_locks: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// referral, letter, synopsis, peer discussion) mapped to their live
+    /// cancellation tokens. Insert-only under the mutex — a second generation
+    /// for the same recording is rejected with a clear error instead of racing
+    /// the first (interleaved progress events, last-writer-wins persist,
+    /// cross-finalized training captures). `cancel_generation` calls `.cancel()`
+    /// on the token to abort an in-flight run, and the RAII guard in
+    /// `commands::generation::helpers` removes the key on every exit path.
+    pub generation_locks: Arc<std::sync::Mutex<HashMap<String, CancellationToken>>>,
     /// Lazy-initialized sharing service. `None` until `start_sharing` is called.
     pub sharing: Arc<RwLock<Option<Arc<medical_sharing::SharingService>>>>,
     /// Serializes sharing start/stop across their whole bodies. The
@@ -555,11 +556,62 @@ struct EpochSlot<T> {
 pub struct PairingCache {
     paired: std::sync::RwLock<Option<EpochSlot<crate::commands::sharing::PairedConnection>>>,
     bearer: std::sync::RwLock<Option<EpochSlot<medical_security::Zeroizing<String>>>>,
+    #[cfg(test)]
+    paired_misses: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    bearer_misses: std::sync::atomic::AtomicUsize,
 }
 
 impl PairingCache {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Pre-seed the cache from values loaded at startup under `epoch` (read
+    /// before the backing disk/keychain reads started), avoiding a redundant
+    /// disk + OS Keychain hit on the first post-boot async command.
+    #[allow(dead_code)]
+    pub fn from_initial(
+        epoch: u64,
+        paired: Option<crate::commands::sharing::PairedConnection>,
+        bearer: Option<String>,
+    ) -> Self {
+        let is_paired = paired.is_some();
+        Self::from_initial_checked::<(), ()>(epoch, Ok(paired), is_paired.then_some(Ok(bearer)))
+    }
+
+    /// Checked variant of [`Self::from_initial`] that never caches transient
+    /// disk or OS Keychain read errors (`Err(_)` leaves the slot unpopulated so
+    /// subsequent calls retry automatically once unlocked/available).
+    pub(crate) fn from_initial_checked<E1, E2>(
+        epoch: u64,
+        paired: Result<Option<crate::commands::sharing::PairedConnection>, E1>,
+        bearer: Option<Result<Option<String>, E2>>,
+    ) -> Self {
+        Self {
+            paired: std::sync::RwLock::new(paired.ok().map(|value| EpochSlot { epoch, value })),
+            bearer: std::sync::RwLock::new(bearer.and_then(|res| {
+                res.ok().map(|value| EpochSlot {
+                    epoch,
+                    value: value.map(medical_security::Zeroizing::new),
+                })
+            })),
+            #[cfg(test)]
+            paired_misses: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            bearer_misses: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paired_miss_count(&self) -> usize {
+        self.paired_misses.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bearer_miss_count(&self) -> usize {
+        self.bearer_misses.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Immediately drop any cached pairing metadata and zeroize the cached
@@ -576,6 +628,10 @@ impl PairingCache {
 
     /// Return the cached [`PairedConnection`], loading from disk via
     /// `spawn_blocking` only on a cache miss or after invalidation.
+    ///
+    /// Genuinely absent metadata (`Ok(None)`) is cached; transient I/O or
+    /// `spawn_blocking` errors (`Err(_)`) are NEVER cached so the next call
+    /// retries automatically once the filesystem recovers.
     pub async fn load_paired_connection(
         &self,
     ) -> Option<crate::commands::sharing::PairedConnection> {
@@ -586,7 +642,19 @@ impl PairingCache {
         {
             return slot.value.clone();
         }
-        let loaded = load_paired_connection_offload().await;
+        #[cfg(test)]
+        self.paired_misses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let loaded = match load_paired_connection_offload_checked().await {
+            Ok(val) => val,
+            Err(reason) => {
+                tracing::warn!(
+                    reason = %reason,
+                    "PairingCache: transient error reading paired connection; not caching negative result"
+                );
+                return None;
+            }
+        };
         // Only publish if no invalidation raced with our blocking load.
         if PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == current_epoch
             && let Ok(mut guard) = self.paired.write()
@@ -601,6 +669,10 @@ impl PairingCache {
 
     /// Return the cached sharing bearer token, reading the OS keychain via
     /// `spawn_blocking` only on a cache miss or after invalidation.
+    ///
+    /// Genuinely absent entries (`Ok(None)`) are cached; transient OS Keychain
+    /// lock/access errors or `spawn_blocking` failures (`Err(_)`) are NEVER
+    /// cached so the next call succeeds automatically once the keychain unlocks.
     pub async fn load_sharing_bearer(&self) -> Option<String> {
         let current_epoch = PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         if let Ok(guard) = self.bearer.read()
@@ -609,7 +681,19 @@ impl PairingCache {
         {
             return slot.value.as_ref().map(|z| z.as_str().to_string());
         }
-        let loaded = load_sharing_bearer_offload().await;
+        #[cfg(test)]
+        self.bearer_misses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let loaded = match load_sharing_bearer_offload_checked().await {
+            Ok(val) => val,
+            Err(reason) => {
+                tracing::warn!(
+                    reason = %reason,
+                    "PairingCache: transient error reading sharing bearer; not caching negative result"
+                );
+                return None;
+            }
+        };
         if PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == current_epoch
             && let Ok(mut guard) = self.bearer.write()
         {
@@ -628,38 +712,51 @@ impl PairingCache {
 // Paired-endpoint helpers — read the on-disk pairing metadata and keychain
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Load the persisted `PairedConnection` from disk (non-secret endpoint metadata).
-/// Returns `None` if this machine has never paired with an office server or the
-/// file can't be read.
-pub fn load_paired_connection() -> Option<crate::commands::sharing::PairedConnection> {
+/// Checked variant of [`load_paired_connection`] distinguishing genuinely
+/// absent/unpaired metadata (`Ok(None)`) from transient filesystem I/O errors
+/// (`Err(_)`).
+fn load_paired_connection_checked()
+-> Result<Option<crate::commands::sharing::PairedConnection>, String> {
     // Test seam: under `cfg(test)` the sharing module's per-process
     // tempdir replaces the real app-data dir (the same seam
     // `commands::sharing::app_data_dir` uses), so tests never read the
     // developer's real pairing metadata. Production path is unchanged.
     #[cfg(test)]
     if let Some(dir) = crate::commands::sharing::test_app_data_dir() {
-        return read_paired_connection_file(&dir.join("sharing-paired.json"));
+        return read_paired_connection_file_checked(&dir.join("sharing-paired.json"))
+            .map_err(|e| format!("io:{:?}", e.kind()));
     }
-    let path = dirs::data_dir()?
+    let Some(data_dir) = dirs::data_dir() else {
+        return Ok(None);
+    };
+    let path = data_dir
         .join("rust-medical-assistant")
         .join("sharing-paired.json");
-    read_paired_connection_file(&path)
+    read_paired_connection_file_checked(&path).map_err(|e| format!("io:{:?}", e.kind()))
 }
 
-/// Body of [`load_paired_connection`] against an explicit path, so the
+/// Load the persisted `PairedConnection` from disk (non-secret endpoint metadata).
+/// Returns `None` if this machine has never paired with an office server or the
+/// file can't be read.
+pub fn load_paired_connection() -> Option<crate::commands::sharing::PairedConnection> {
+    load_paired_connection_checked().ok().flatten()
+}
+
+/// Body of [`load_paired_connection_checked`] against an explicit path, so the
 /// test seam and the production path share one implementation.
-fn read_paired_connection_file(
+fn read_paired_connection_file_checked(
     path: &std::path::Path,
-) -> Option<crate::commands::sharing::PairedConnection> {
-    if !path.exists() {
-        return None;
-    }
-    let json = std::fs::read_to_string(path).ok()?;
+) -> std::io::Result<Option<crate::commands::sharing::PairedConnection>> {
+    let json = match std::fs::read_to_string(path) {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     match serde_json::from_str(&json) {
-        Ok(conn) => Some(conn),
+        Ok(conn) => Ok(Some(conn)),
         Err(e) => {
             tracing::warn!(error = %e, "Failed to parse paired-connection JSON; treating as not paired");
-            None
+            Ok(None)
         }
     }
 }
@@ -684,9 +781,11 @@ pub fn load_server_config() -> Option<crate::commands::sharing::ServerConfig> {
     }
 }
 
-/// Load the bearer token stored in the OS keychain after pairing.
-/// Returns `None` if not paired or the keychain entry is absent.
-pub fn load_sharing_bearer() -> Option<String> {
+/// Checked variant of [`load_sharing_bearer`] distinguishing genuinely absent
+/// keychain entries (`Ok(None)`) from transient keychain lock/access errors
+/// (`Err(_)`).
+fn load_sharing_bearer_checked() -> Result<Option<String>, medical_security::keychain::KeychainError>
+{
     // Routed through the security crate's provider seam (same routing as
     // the DB key): tests install a string-secret mock, and a test-harness
     // process with no provider fails fast via the sentinel instead of
@@ -694,8 +793,12 @@ pub fn load_sharing_bearer() -> Option<String> {
     medical_security::keychain::get_string_secret(
         medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT,
     )
-    .ok()
-    .flatten()
+}
+
+/// Load the bearer token stored in the OS keychain after pairing.
+/// Returns `None` if not paired or the keychain entry is absent.
+pub fn load_sharing_bearer() -> Option<String> {
+    load_sharing_bearer_checked().ok().flatten()
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -710,10 +813,24 @@ pub fn load_sharing_bearer() -> Option<String> {
 // worker. Sync fns remain for genuinely blocking contexts
 // (spawn_blocking closures, e.g. content_sync_target_parts).
 
+async fn load_paired_connection_offload_checked()
+-> Result<Option<crate::commands::sharing::PairedConnection>, String> {
+    tokio::task::spawn_blocking(load_paired_connection_checked)
+        .await
+        .map_err(|_| "spawn_blocking_failed".to_string())?
+}
+
+async fn load_sharing_bearer_offload_checked() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(load_sharing_bearer_checked)
+        .await
+        .map_err(|_| "spawn_blocking_failed".to_string())?
+        .map_err(|_| "keychain_access_error".to_string())
+}
+
 /// [`load_paired_connection`] on a blocking worker (file read).
 pub async fn load_paired_connection_offload() -> Option<crate::commands::sharing::PairedConnection>
 {
-    tokio::task::spawn_blocking(load_paired_connection)
+    load_paired_connection_offload_checked()
         .await
         .ok()
         .flatten()
@@ -721,10 +838,7 @@ pub async fn load_paired_connection_offload() -> Option<crate::commands::sharing
 
 /// [`load_sharing_bearer`] on a blocking worker (keychain read).
 pub async fn load_sharing_bearer_offload() -> Option<String> {
-    tokio::task::spawn_blocking(load_sharing_bearer)
-        .await
-        .ok()
-        .flatten()
+    load_sharing_bearer_offload_checked().await.ok().flatten()
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -916,9 +1030,16 @@ pub fn remote_engine_preference(
     paired_whisper.and(config.stt_remote_engine)
 }
 
-pub fn init_stt_providers_with_config(
+/// Create the STT provider based on the user's chosen mode, reusing an
+/// already-open [`KeyStorage`] when supplied instead of re-opening the
+/// keystore from disk.
+///
+/// `whisper_ep` overrides the remote STT server address with a `RemoteEndpoint`
+/// for LAN/Tailscale resolution. Pass `None` for local-only or static-address mode.
+pub fn init_stt_providers_with_keys(
     data_dir: &std::path::Path,
     config: &medical_core::types::settings::AppConfig,
+    keys: Option<&KeyStorage>,
     whisper_ep: Option<RemoteEndpoint>,
 ) -> SttProviderHandles {
     let seg_path = stt_models::pyannote_model_path(data_dir, "segmentation-3.0.onnx");
@@ -963,17 +1084,14 @@ pub fn init_stt_providers_with_config(
             }
         }
         medical_core::types::settings::SttMode::Remote => {
-            // Load the remote API key from the keychain if present. A miss is
-            // non-fatal — the provider just omits the Authorization header.
-            // Mirror AppState::initialize's KeyStorage path: data_dir/config.
-            let api_key = medical_security::key_storage::KeyStorage::open(&data_dir.join("config"))
-                .ok()
-                .and_then(|ks| ks.get_key("stt_remote_api_key").ok().flatten());
             // Bearer from the whisper endpoint (if set) overrides the keychain api_key.
+            // Lazy lookup on the supplied `KeyStorage` avoids touching the keystore
+            // when the paired endpoint already supplies a bearer, and never opens a
+            // fresh `KeyStorage` on disk.
             let bearer = whisper_ep
                 .as_ref()
                 .and_then(|ep| ep.bearer.clone())
-                .or(api_key);
+                .or_else(|| keys.and_then(|ks| ks.get_key("stt_remote_api_key").ok().flatten()));
 
             let paired = whisper_ep.as_ref().map(|ep| {
                 format!(
@@ -1024,6 +1142,18 @@ pub fn init_stt_providers_with_config(
             }
         }
     }
+}
+
+/// Convenience wrapper around [`init_stt_providers_with_keys`] with `keys = None`
+/// (never opens a new [`KeyStorage`]). Production paths with an open
+/// `AppState::keys` should call [`init_stt_providers_with_keys`] directly.
+#[allow(dead_code)]
+pub fn init_stt_providers_with_config(
+    data_dir: &std::path::Path,
+    config: &medical_core::types::settings::AppConfig,
+    whisper_ep: Option<RemoteEndpoint>,
+) -> SttProviderHandles {
+    init_stt_providers_with_keys(data_dir, config, None, whisper_ep)
 }
 
 /// The canonical FerriScribe data directory.
@@ -1257,6 +1387,23 @@ pub(crate) fn resolve_db_key(
     Ok(db_key)
 }
 
+/// Build the shared `reqwest::Client` used by paired office-server remotes
+/// (`ContentRemote`, `VocabRemote`, `UserDictRemote`, `ConditionsRemote`,
+/// `TemplatesRemote`) and pairing handshakes.
+///
+/// Redirects are explicitly disabled (`Policy::none()`) so a spoofed or
+/// compromised local endpoint returning 307/308 cannot replay PHI bodies or
+/// bearer tokens to an off-network URL.
+pub(crate) fn build_shared_http_client() -> Result<reqwest::Client, InitError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(4)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| InitError::Other(format!("Failed to build shared HTTP client: {e}").into()))
+}
+
 impl AppState {
     /// Test-only: a throwaway data-directory lease for `AppState` struct
     /// literals in test helpers (A/DB07 made the ownership field
@@ -1299,16 +1446,7 @@ impl AppState {
         let data_dir = canonical_data_dir();
         std::fs::create_dir_all(&data_dir)?;
 
-        let http_client = Arc::new(
-            reqwest::Client::builder()
-                .pool_max_idle_per_host(4)
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .map_err(|e| {
-                    InitError::Other(format!("Failed to build shared HTTP client: {e}").into())
-                })?,
-        );
+        let http_client = Arc::new(build_shared_http_client()?);
 
         let db_path = data_dir.join("medical.db");
 
@@ -1345,12 +1483,17 @@ impl AppState {
         // If this machine previously paired with an office server, load the
         // saved endpoint metadata and bearer token so providers can resolve
         // LAN / Tailscale addresses dynamically.
-        let paired = load_paired_connection();
-        let bearer = if paired.is_some() {
-            load_sharing_bearer()
+        let initial_pairing_epoch = PAIRING_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let paired_res = load_paired_connection_checked();
+        let paired = paired_res.as_ref().ok().and_then(|o| o.clone());
+        let bearer_res = if paired.is_some() {
+            Some(load_sharing_bearer_checked())
         } else {
             None
         };
+        let bearer = bearer_res
+            .as_ref()
+            .and_then(|r| r.as_ref().ok().and_then(|o| o.clone()));
 
         let eps = if let Some(ref p) = paired {
             crate::commands::sharing::owned_paired_endpoints(p, bearer, &config_ref, &keys)
@@ -1362,12 +1505,18 @@ impl AppState {
                 whisper: None,
             }
         };
+        let pairing_cache = Arc::new(PairingCache::from_initial_checked(
+            initial_pairing_epoch,
+            paired_res,
+            bearer_res,
+        ));
 
         // Initialize provider registries from saved API keys + config
         let mut ai_handles =
             init_ai_providers(&config_ref, Some(&keys), eps.ollama, eps.lmstudio, eps.omlx);
 
-        let stt_handles = init_stt_providers_with_config(&data_dir, &config_ref, eps.whisper);
+        let stt_handles =
+            init_stt_providers_with_keys(&data_dir, &config_ref, Some(&keys), eps.whisper);
 
         // Set the active AI provider from saved settings
         if let Some(ref cfg) = config
@@ -1455,7 +1604,7 @@ impl AppState {
             translation: Arc::new(Mutex::new(TranslationState::default())),
             tts: Arc::new(std::sync::Mutex::new(None)),
             pipeline_cancels: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            generation_locks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            generation_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sharing: Arc::new(RwLock::new(None)),
             sharing_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             vocab_api: RwLock::new(None),
@@ -1471,7 +1620,7 @@ impl AppState {
             content_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             dict_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
-            pairing_cache: Arc::new(PairingCache::new()),
+            pairing_cache,
             live_diarization: Arc::new(crate::live_diarization::LiveDiarizationManager::new()),
         })
     }
@@ -2207,6 +2356,367 @@ mod tests {
         assert!(
             load_paired_connection().is_none(),
             "absent file must read as unpaired"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_http_client_refuses_307_and_308_redirects() {
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let client = build_shared_http_client().expect("build shared HTTP client");
+
+        for status in [307u16, 308u16] {
+            let redirect_target = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&redirect_target)
+                .await;
+
+            let origin = MockServer::start().await;
+            let location = format!("{}/exfil", redirect_target.uri());
+            Mock::given(method("POST"))
+                .and(path("/v1/content/sync"))
+                .respond_with(ResponseTemplate::new(status).insert_header("location", location))
+                .expect(1)
+                .mount(&origin)
+                .await;
+
+            let resp = client
+                .post(format!("{}/v1/content/sync", origin.uri()))
+                .bearer_auth("synthetic-bearer-fixture")
+                .body("synthetic-payload")
+                .send()
+                .await
+                .expect("request returns raw redirect response");
+
+            assert_eq!(
+                resp.status().as_u16(),
+                status,
+                "shared http_client must not follow {status} redirects"
+            );
+            origin.verify().await;
+            redirect_target.verify().await;
+        }
+    }
+
+    /// `init_stt_providers_with_keys` must read `stt_remote_api_key` from the
+    /// supplied `KeyStorage` without ever calling `KeyStorage::open` on
+    /// `data_dir/config` (and paired `whisper_ep.bearer` still takes precedence).
+    #[tokio::test]
+    async fn init_stt_providers_with_keys_uses_supplied_keys_without_opening_key_storage() {
+        use medical_core::types::settings::{AppConfig, SttMode};
+        use medical_core::types::stt::{AudioData, SttConfig};
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("authorization", "Bearer supplied-stt-secret"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "ok", "segments": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let data_dir = tempfile::tempdir().expect("data_dir");
+        let keys_dir = tempfile::tempdir().expect("keys_dir");
+        let keys = KeyStorage::open(keys_dir.path()).expect("open supplied keystore");
+        keys.store_key("stt_remote_api_key", "supplied-stt-secret")
+            .expect("store stt key");
+
+        let cfg = AppConfig {
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "127.0.0.1".into(),
+            stt_remote_port: server.address().port(),
+            ..Default::default()
+        };
+
+        let handles = init_stt_providers_with_keys(data_dir.path(), &cfg, Some(&keys), None);
+        assert!(
+            !data_dir.path().join("config").exists(),
+            "init_stt_providers_with_keys must never open a new KeyStorage under data_dir/config"
+        );
+        let provider = handles.provider.expect("remote provider built");
+        provider
+            .transcribe(
+                AudioData {
+                    samples: vec![0.0; 16_000],
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("transcribe with supplied keystore bearer");
+        server.verify().await;
+
+        // Paired endpoint bearer takes precedence over the supplied keystore.
+        let paired_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("authorization", "Bearer paired-stt-secret"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "ok", "segments": []})),
+            )
+            .expect(1)
+            .mount(&paired_server)
+            .await;
+        let paired_ep = RemoteEndpoint {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            port: paired_server.address().port(),
+            bearer: Some("paired-stt-secret".into()),
+        };
+        let paired_handles =
+            init_stt_providers_with_keys(data_dir.path(), &cfg, Some(&keys), Some(paired_ep));
+        paired_handles
+            .provider
+            .expect("paired remote provider built")
+            .transcribe(
+                AudioData {
+                    samples: vec![0.0; 16_000],
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("transcribe with paired bearer");
+        paired_server.verify().await;
+
+        // The keys=None wrapper must also never create data_dir/config.
+        let _ = init_stt_providers_with_config(data_dir.path(), &cfg, None);
+        assert!(
+            !data_dir.path().join("config").exists(),
+            "init_stt_providers_with_config must never open a new KeyStorage under data_dir/config"
+        );
+    }
+
+    /// `PairingCache` serves repeated reads from memory without redundant OS
+    /// Keychain IPC, supports startup pre-seeding via `from_initial`, and
+    /// reloads after `invalidate()` or `invalidate_pairing_cache()`.
+    #[tokio::test]
+    async fn pairing_cache_avoids_redundant_keychain_reads_and_invalidates_cleanly() {
+        use std::sync::atomic::Ordering;
+
+        let _serial = crate::commands::sharing::test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.to_string(),
+                "tok-initial".to_string(),
+            )]),
+        );
+
+        // Pre-seeded cache serves initial values with 0 disk/keychain misses.
+        let epoch = PAIRING_CACHE_EPOCH.load(Ordering::Acquire);
+        let initial_conn = crate::commands::sharing::PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            ports: medical_sharing::qr::PairPorts::default(),
+            label: "boot-server".into(),
+        };
+        let preseeded = PairingCache::from_initial(
+            epoch,
+            Some(initial_conn.clone()),
+            Some("tok-initial".into()),
+        );
+        assert_eq!(preseeded.load_paired_connection().await, Some(initial_conn));
+        assert_eq!(
+            preseeded.load_sharing_bearer().await.as_deref(),
+            Some("tok-initial")
+        );
+        assert_eq!(
+            preseeded.paired_miss_count(),
+            0,
+            "from_initial must avoid any paired-metadata disk read until invalidated"
+        );
+        assert_eq!(
+            preseeded.bearer_miss_count(),
+            0,
+            "from_initial must avoid any keychain read until invalidated"
+        );
+
+        // Cold cache misses once, then serves subsequent reads from RAM.
+        let cache = PairingCache::new();
+        assert_eq!(
+            cache.load_sharing_bearer().await.as_deref(),
+            Some("tok-initial")
+        );
+        assert_eq!(
+            cache.load_sharing_bearer().await.as_deref(),
+            Some("tok-initial")
+        );
+        assert_eq!(
+            cache.bearer_miss_count(),
+            1,
+            "second read must hit PairingCache"
+        );
+
+        // Rotate secret and invalidate via instance method -> reloads cleanly.
+        medical_security::keychain::set_string_secret(
+            medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT,
+            "tok-rotated",
+        )
+        .unwrap();
+        cache.invalidate();
+        assert_eq!(
+            cache.load_sharing_bearer().await.as_deref(),
+            Some("tok-rotated")
+        );
+        assert_eq!(
+            cache.load_sharing_bearer().await.as_deref(),
+            Some("tok-rotated")
+        );
+        assert_eq!(
+            cache.bearer_miss_count(),
+            2,
+            "invalidate must trigger exactly one fresh read"
+        );
+    }
+
+    /// Regression test (#85.1): transient OS Keychain lock/access errors and
+    /// transient `sharing-paired.json` I/O errors must NEVER be permanently
+    /// negative-cached, while genuinely absent (`Ok(None)`) and present
+    /// (`Ok(Some(_))`) results ARE cached.
+    #[tokio::test]
+    async fn pairing_cache_never_caches_transient_errors_but_caches_absent_and_present() {
+        use medical_security::keychain::{KeychainError, KeychainResult, StringSecretProvider};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlakyStringProvider {
+            locked: Arc<AtomicBool>,
+            value: Arc<std::sync::Mutex<Option<String>>>,
+        }
+
+        impl StringSecretProvider for FlakyStringProvider {
+            fn get_string(&self, _account: &str) -> KeychainResult<Option<String>> {
+                if self.locked.load(Ordering::SeqCst) {
+                    return Err(KeychainError::Access("keychain locked".into()));
+                }
+                Ok(self.value.lock().unwrap().clone())
+            }
+            fn set_string(&self, _account: &str, secret: &str) -> KeychainResult<()> {
+                *self.value.lock().unwrap() = Some(secret.to_string());
+                Ok(())
+            }
+            fn delete_string(&self, _account: &str) -> KeychainResult<()> {
+                *self.value.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+
+        struct ClearStringProviderOnDrop;
+        impl Drop for ClearStringProviderOnDrop {
+            fn drop(&mut self) {
+                medical_security::keychain::clear_test_string_provider();
+            }
+        }
+
+        let _serial = crate::commands::sharing::test_app_data_guard().await;
+        let dir = crate::commands::sharing::test_app_data_dir().expect("seam dir");
+        let paired_path = dir.join("sharing-paired.json");
+        let _ = std::fs::remove_file(&paired_path);
+        let _ = std::fs::remove_dir_all(&paired_path);
+
+        let locked = Arc::new(AtomicBool::new(true));
+        let value = Arc::new(std::sync::Mutex::new(Some("tok-after-unlock".to_string())));
+        medical_security::keychain::set_test_string_provider(FlakyStringProvider {
+            locked: Arc::clone(&locked),
+            value: Arc::clone(&value),
+        });
+        let _clear = ClearStringProviderOnDrop;
+
+        let cache = PairingCache::new();
+
+        // 1. Transient keychain lock error must NOT be cached.
+        assert_eq!(cache.load_sharing_bearer().await, None);
+        assert_eq!(cache.bearer_miss_count(), 1);
+        assert_eq!(cache.load_sharing_bearer().await, None);
+        assert_eq!(
+            cache.bearer_miss_count(),
+            2,
+            "transient KeychainError must not populate negative cache"
+        );
+
+        // 2. Once keychain unlocks, next call succeeds automatically without
+        // requiring invalidate/unpair/restart, and caches the Ok(Some(_)) value.
+        locked.store(false, Ordering::SeqCst);
+        assert_eq!(
+            cache.load_sharing_bearer().await.as_deref(),
+            Some("tok-after-unlock")
+        );
+        assert_eq!(cache.bearer_miss_count(), 3);
+        assert_eq!(
+            cache.load_sharing_bearer().await.as_deref(),
+            Some("tok-after-unlock")
+        );
+        assert_eq!(
+            cache.bearer_miss_count(),
+            3,
+            "Ok(Some(_)) bearer must be cached"
+        );
+
+        // 3. Genuinely absent Ok(None) IS cached until invalidated.
+        *value.lock().unwrap() = None;
+        cache.invalidate();
+        assert_eq!(cache.load_sharing_bearer().await, None);
+        assert_eq!(cache.bearer_miss_count(), 4);
+        assert_eq!(cache.load_sharing_bearer().await, None);
+        assert_eq!(
+            cache.bearer_miss_count(),
+            4,
+            "genuinely absent Ok(None) bearer must be cached"
+        );
+
+        // 4. Transient I/O error reading sharing-paired.json (directory at file
+        // path causes EISDIR instead of NotFound) must NOT be cached.
+        std::fs::create_dir(&paired_path).expect("create dir at paired path");
+        assert_eq!(cache.load_paired_connection().await, None);
+        assert_eq!(cache.paired_miss_count(), 1);
+        assert_eq!(cache.load_paired_connection().await, None);
+        assert_eq!(
+            cache.paired_miss_count(),
+            2,
+            "transient I/O error must not populate negative cache for paired metadata"
+        );
+
+        // 5. Once readable, next call succeeds without invalidation and caches Ok(Some(_)).
+        std::fs::remove_dir(&paired_path).expect("remove dir");
+        let conn = crate::commands::sharing::PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            ports: medical_sharing::qr::PairPorts::default(),
+            label: "recovered-server".into(),
+        };
+        std::fs::write(&paired_path, serde_json::to_string(&conn).unwrap()).unwrap();
+        assert_eq!(cache.load_paired_connection().await, Some(conn.clone()));
+        assert_eq!(cache.paired_miss_count(), 3);
+        assert_eq!(cache.load_paired_connection().await, Some(conn));
+        assert_eq!(
+            cache.paired_miss_count(),
+            3,
+            "Ok(Some(_)) paired metadata must be cached"
+        );
+
+        // 6. Genuinely absent NotFound -> Ok(None) IS cached after invalidation.
+        std::fs::remove_file(&paired_path).unwrap();
+        cache.invalidate();
+        assert_eq!(cache.load_paired_connection().await, None);
+        assert_eq!(cache.paired_miss_count(), 4);
+        assert_eq!(cache.load_paired_connection().await, None);
+        assert_eq!(
+            cache.paired_miss_count(),
+            4,
+            "genuinely absent Ok(None) paired metadata must be cached"
         );
     }
 }

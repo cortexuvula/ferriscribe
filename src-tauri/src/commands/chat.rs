@@ -392,6 +392,7 @@ pub async fn chat_stream(
             &dispatch,
         ) => res?,
     };
+    let bound_provider = dispatch.bound.clone();
     let provider = dispatch.provider;
 
     // Retrieval query for chart-review mode — composed BEFORE `messages`
@@ -419,11 +420,11 @@ pub async fn chat_stream(
         }
         let base = resolve_system_prompt(system_prompt).expect("resolver always returns Some");
         let docs = documents.as_deref().expect("non-empty checked above");
-        let Some(excerpts) = chat_docs::retrieve_excerpts_cancellable(
+        let Some(retrieval) = chat_docs::retrieve_excerpts_cancellable(
             &state.chat_doc_index,
             docs,
             &retrieval_query,
-            || chat_docs::embeddings_for_config(&cfg),
+            || chat_docs::embeddings_for_dispatch(&state, &cfg, bound_provider.as_ref()),
             &cancel,
         )
         .await?
@@ -431,8 +432,18 @@ pub async fn chat_stream(
             finish_cancelled_chat_stream(&app, &state, &stream_id).await;
             return Ok(());
         };
+        if retrieval.bm25_only {
+            debug!(
+                stream_id = %stream_id,
+                excerpt_count = retrieval.excerpts.len(),
+                "chat_stream: chart review using BM25/FTS5-only excerpts"
+            );
+        }
         let mut prompt = base;
-        prompt.push_str(&chat_docs::build_excerpt_section(&excerpts));
+        prompt.push_str(&chat_docs::build_excerpt_section_with_mode(
+            &retrieval.excerpts,
+            retrieval.bm25_only,
+        ));
         prompt
     } else {
         compose_system_prompt(system_prompt, documents.as_deref())?
@@ -990,7 +1001,7 @@ mod preflight_tests {
             translation: Arc::new(Mutex::new(crate::state::TranslationState::default())),
             tts: Arc::new(std::sync::Mutex::new(None)),
             pipeline_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            generation_locks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            generation_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             sharing: Arc::new(RwLock::new(None)),
             sharing_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             vocab_api: RwLock::new(None),

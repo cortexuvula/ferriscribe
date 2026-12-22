@@ -19,10 +19,12 @@ use crate::SharingError;
 use crate::ai_capabilities::{AiCapabilities, AiCapabilitiesService, AiUpstreamEndpoints};
 use crate::auth_proxy::{
     InFlight, ProxyConfig, SttCapabilities, SttEngineCapability, SttRoute, SttRouteError,
-    SttRouter, bind_proxy_listener, spawn_auth_proxy, spawn_auth_proxy_on_listener,
+    SttRouter, bind_proxy_listener, spawn_auth_proxy_on_listener_with_tls,
+    spawn_auth_proxy_with_tls,
 };
 use crate::mdns::{MdnsAdvertiser, ServerPorts};
 use crate::pairing::PairingState;
+use crate::tls::{TlsAcceptor, TlsIdentity, TlsListener, build_tls_acceptor};
 use crate::token_store::TokenStore;
 use crate::upstream::{UpstreamKind, UpstreamTarget, probe_ready, probe_with_backoff};
 use crate::whisper_supervisor::WhisperSupervisor;
@@ -586,6 +588,12 @@ pub struct SharingConfig {
     /// 8082). Never exposed to the LAN — clients reach it through the
     /// whisper auth proxy on `whisper_proxy_port`.
     pub secondary_internal_port: u16,
+    /// Optional private (`0700`) directory where the Office Server persists
+    /// its self-signed TLS certificate and `0600` private key. When `Some`,
+    /// the pairing service and all auth proxies serve HTTPS and advertise
+    /// the certificate's `sha256:<hex>` fingerprint. When `None` (default),
+    /// listeners stay plaintext HTTP for backward-compatible unit fixtures.
+    pub tls_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for SharingConfig {
@@ -610,6 +618,7 @@ impl std::fmt::Debug for SharingConfig {
             .field("defaults", &self.defaults)
             .field("secondary_engine", &self.secondary_engine)
             .field("secondary_internal_port", &self.secondary_internal_port)
+            .field("tls_dir", &self.tls_dir)
             .finish()
     }
 }
@@ -649,6 +658,7 @@ impl Default for SharingConfig {
             defaults: ServerDefaults::default(),
             secondary_engine: None,
             secondary_internal_port: 8082,
+            tls_dir: None,
         }
     }
 }
@@ -755,6 +765,11 @@ pub struct SharingService {
     /// `SharingStatus::pairing_ok` — previously a plain mirror of `running`
     /// that reported a dead pairing server as healthy.
     pairing_alive: Arc<std::sync::atomic::AtomicBool>,
+    /// Persisted self-signed TLS identity when `SharingConfig::tls_dir` is set.
+    tls_identity: Option<TlsIdentity>,
+    /// Shared TLS acceptor passed to the pairing service, auth proxies, and
+    /// vocab API when TLS is enabled.
+    tls_acceptor: Option<TlsAcceptor>,
     // Unit fixtures retain the original sockets; clones go to the real servers.
     #[cfg(test)]
     test_listeners: HashMap<u16, std::net::TcpListener>,
@@ -838,11 +853,18 @@ impl SharingService {
     }
 
     async fn spawn_proxy(&self, config: ProxyConfig) -> crate::Result<tokio::task::JoinHandle<()>> {
+        let tls = self.tls_acceptor.clone();
         #[cfg(test)]
         if let Some(listener) = self.test_listener(config.listen_port)? {
-            return spawn_auth_proxy_on_listener(listener, config, self.store.clone()).await;
+            return spawn_auth_proxy_on_listener_with_tls(
+                listener,
+                config,
+                self.store.clone(),
+                tls,
+            )
+            .await;
         }
-        spawn_auth_proxy(config, self.store.clone()).await
+        spawn_auth_proxy_with_tls(config, self.store.clone(), tls).await
     }
 
     /// Create a new sharing service from the given config.
@@ -912,6 +934,19 @@ impl SharingService {
                 last_probe_at: None,
             },
         );
+        let (tls_identity, tls_acceptor) = match config.tls_dir.as_deref() {
+            Some(dir) => {
+                let identity = TlsIdentity::load_or_generate(dir)?;
+                let acceptor = build_tls_acceptor(&identity)?;
+                tracing::info!(
+                    fingerprint = %identity.fingerprint(),
+                    "sharing: pinned TLS enabled for Office Server"
+                );
+                (Some(identity), Some(acceptor))
+            }
+            None => (None, None),
+        };
+        let tls_fingerprint = tls_identity.as_ref().map(|id| id.fingerprint().to_string());
         let info = InfoSnapshot {
             host: config.friendly_name.clone(),
             version: config.version.clone(),
@@ -926,6 +961,7 @@ impl SharingService {
             },
             // Discovered once on the first rebuild_info_snapshot pass.
             tailscale: None,
+            tls_fingerprint,
         };
         let (readiness_tx, _rx) = tokio::sync::watch::channel(readiness.clone());
         let readiness = Arc::new(tokio::sync::RwLock::new(readiness));
@@ -956,9 +992,29 @@ impl SharingService {
             ai_capabilities,
             readiness_tx,
             pairing_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tls_identity,
+            tls_acceptor,
             #[cfg(test)]
             test_listeners: HashMap::new(),
         })
+    }
+
+    /// Borrow the Office Server's pinned TLS certificate fingerprint
+    /// (`"sha256:<64-lowercase-hex>"`), or `None` when TLS is disabled.
+    pub fn tls_fingerprint(&self) -> Option<&str> {
+        self.tls_identity.as_ref().map(TlsIdentity::fingerprint)
+    }
+
+    /// Clone the Office Server's [`TlsAcceptor`] for sharing with sibling
+    /// listeners (such as the vocab/sync API), or `None` when TLS is disabled.
+    pub fn tls_acceptor(&self) -> Option<TlsAcceptor> {
+        self.tls_acceptor.clone()
+    }
+
+    /// Borrow the loaded/generated [`TlsIdentity`], or `None` when TLS is
+    /// disabled.
+    pub fn tls_identity(&self) -> Option<&TlsIdentity> {
+        self.tls_identity.as_ref()
     }
 
     /// Clone the [`PairingState`] handle (for issuing/validating codes from
@@ -1231,6 +1287,7 @@ impl SharingService {
             self.defaults.clone(),
             self.ai_capabilities.clone(),
             pairing_alive,
+            self.tls_acceptor.clone(),
         )
         .await
         {
@@ -1284,7 +1341,13 @@ impl SharingService {
                 Some(cfg) => cfg,
                 None => continue,
             };
-            let h = spawn_auth_proxy_on_listener(listener, proxy_cfg, self.store.clone()).await?;
+            let h = spawn_auth_proxy_on_listener_with_tls(
+                listener,
+                proxy_cfg,
+                self.store.clone(),
+                self.tls_acceptor.clone(),
+            )
+            .await?;
             handles.push(h);
             bound.push(outcome.kind);
         }
@@ -1770,6 +1833,11 @@ pub struct InfoSnapshot {
     /// older clients whose wire type lacks the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<String>,
+    /// Pinned TLS certificate fingerprint (`sha256:<64-lowercase-hex>`) when
+    /// the Office Server serves HTTPS. Omitted when running without TLS so
+    /// older clients and plaintext fixtures remain backward-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
 }
 
 /// Build the pairing HTTP service's router: `/pair/enroll`, the loopback-only
@@ -2126,6 +2194,7 @@ async fn spawn_pairing_service(
     defaults: Arc<tokio::sync::RwLock<ServerDefaults>>,
     ai_capabilities: Arc<AiCapabilitiesService>,
     alive: Arc<std::sync::atomic::AtomicBool>,
+    tls: Option<TlsAcceptor>,
 ) -> crate::Result<tokio::task::JoinHandle<()>> {
     use std::net::SocketAddr;
 
@@ -2142,18 +2211,40 @@ async fn spawn_pairing_service(
             .map_err(|e| crate::SharingError::Pairing(format!("bind 0.0.0.0:{port}: {e}")))?,
     };
 
-    Ok(tokio::spawn(async move {
-        alive.store(true, std::sync::atomic::Ordering::Relaxed);
-        let serve = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await;
-        // Serve loop ended (crash or task abort) — surface that honestly.
-        let _ = serve;
-        alive.store(false, std::sync::atomic::Ordering::Relaxed);
-        tracing::warn!("pairing HTTP server exited; pairing_ok will report false");
-    }))
+    match tls {
+        Some(acceptor) => {
+            use axum::serve::ListenerExt as _;
+            let tls_listener = TlsListener::new(listener, acceptor)
+                .map_err(|e| crate::SharingError::Pairing(format!("tls listener: {e}")))?
+                // Axum's blanket `Connected<IncomingStream<TapIo<L, F>>> for L::Addr`
+                // enables `into_make_service_with_connect_info::<SocketAddr>()` on
+                // custom `Listener` types without hitting orphan-rule limits.
+                .tap_io(|_| {});
+            Ok(tokio::spawn(async move {
+                alive.store(true, std::sync::atomic::Ordering::Relaxed);
+                let serve = axum::serve(
+                    tls_listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await;
+                let _ = serve;
+                alive.store(false, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!("pairing TLS server exited; pairing_ok will report false");
+            }))
+        }
+        None => Ok(tokio::spawn(async move {
+            alive.store(true, std::sync::atomic::Ordering::Relaxed);
+            let serve = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+            // Serve loop ended (crash or task abort) — surface that honestly.
+            let _ = serve;
+            alive.store(false, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!("pairing HTTP server exited; pairing_ok will report false");
+        })),
+    }
 }
 
 #[cfg(test)]
@@ -2192,6 +2283,7 @@ mod pairing_router_tests {
                 vocab: Some(11437),
             },
             tailscale: None,
+            tls_fingerprint: None,
         }
     }
 
@@ -3047,6 +3139,7 @@ mod lifecycle_tests {
             defaults: ServerDefaults::default(),
             secondary_engine: None,
             secondary_internal_port: 8082,
+            tls_dir: None,
         }
     }
 
@@ -3536,12 +3629,15 @@ mod lifecycle_tests {
         let busy = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
         let busy_proxy = busy.local_addr().unwrap().port();
 
+        let Some(bin_dir) = verified_fake_whisper_dir() else {
+            return;
+        };
         let dir = tempdir().unwrap();
         let mut ports = TestPorts::default();
         // Free ephemeral loopback port: whisper_supervisor::start() performs a
         // fail-closed bind check on 127.0.0.1:port (which collides with a
-        // non-listening 0.0.0.0 socket on Linux), while the missing model path
-        // keeps whisper-server unready.
+        // non-listening 0.0.0.0 socket on Linux), while the `"never"` model
+        // sentinel keeps the fake whisper-server unready.
         let whisper_internal = {
             let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
@@ -3563,13 +3659,14 @@ mod lifecycle_tests {
             token_store_key: [0u8; 32],
             cohere_server_binary: None,
             cohere_runtime_verifier: None,
-            binary_dir: PathBuf::from("/tmp"),
-            whisper_model_path: dir.path().join("missing-model.bin"),
+            binary_dir: bin_dir.path().to_path_buf(),
+            whisper_model_path: PathBuf::from("never"),
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
             defaults: ServerDefaults::default(),
             secondary_engine: None,
             secondary_internal_port: 8082,
+            tls_dir: None,
         };
         let mut svc = SharingService::new(c).unwrap();
         ports.install(&mut svc);
@@ -3609,33 +3706,19 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn start_gates_unready_upstream_out_of_advertisement() {
         // The assertions below are about the readiness GATE, not the whisper
-        // supervisor. But start_with_gate treats a whisper spawn failure as
-        // fatal (Err before the gate runs), and CI runners have no cached
-        // whisper-server binary in binary_dir (/tmp) — start() then returns
-        // WhisperSupervisor('io: No such file or directory (os error 2)') and
-        // this test panics for a reason unrelated to what it asserts. Skip
-        // gracefully when the binary is absent (name mirrors
-        // WhisperSupervisor::binary_name_for_platform).
-        let binary_name = if cfg!(target_os = "windows") {
-            "whisper-server.exe"
-        } else {
-            "whisper-server"
-        };
-        let binary_path = PathBuf::from("/tmp").join(binary_name);
-        if !binary_path.exists() {
-            eprintln!(
-                "skipping: whisper binary not cached at {} — gate test needs \
-                 a spawnable whisper-server (absent on CI runners)",
-                binary_path.display()
-            );
+        // supervisor. Use a private temp dir with a stamped stand-in binary
+        // (`"never"` model sentinel keeps whisper-server unready without
+        // binding `whisper_internal`).
+        let Some(bin_dir) = verified_fake_whisper_dir() else {
             return;
-        }
+        };
         let mut ports = TestPorts::default();
         let whisper_proxy = ports.listener_port();
         let pairing = ports.listener_port();
         // Free ephemeral loopback port so whisper_supervisor::start()'s
-        // fail-closed bind check passes on Linux while the missing model keeps
-        // whisper unready → proxy must NOT be bound and must be omitted from /info.
+        // fail-closed bind check passes on Linux while the `"never"` model
+        // sentinel keeps whisper unready → proxy must NOT be bound and must be
+        // omitted from /info.
         let whisper_internal = {
             let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
@@ -3659,13 +3742,14 @@ mod lifecycle_tests {
             token_store_key: [0u8; 32],
             cohere_server_binary: None,
             cohere_runtime_verifier: None,
-            binary_dir: PathBuf::from("/tmp"),
-            whisper_model_path: dir.path().join("missing-model.bin"),
+            binary_dir: bin_dir.path().to_path_buf(),
+            whisper_model_path: PathBuf::from("never"),
             whisper_internal_api_key: "k".into(),
             version: "9.9.9".into(),
             defaults: ServerDefaults::default(),
             secondary_engine: None,
             secondary_internal_port: 8082,
+            tls_dir: None,
         };
         let mut svc = SharingService::new(c).unwrap();
         ports.install(&mut svc);
@@ -3766,6 +3850,7 @@ mod lifecycle_tests {
             defaults: ServerDefaults::default(),
             secondary_engine: None,
             secondary_internal_port: 8082,
+            tls_dir: None,
         };
         let mut svc = SharingService::new(c).unwrap();
         ports.install(&mut svc);
@@ -3828,6 +3913,20 @@ mod lifecycle_tests {
         let _ = svc.stop().await;
     }
 
+    /// Cross-platform helper returning a private temp dir containing a
+    /// verified, stamped stand-in `whisper-server` binary (or `None` when no
+    /// C compiler / Unix target is available).
+    fn verified_fake_whisper_dir() -> Option<tempfile::TempDir> {
+        #[cfg(unix)]
+        {
+            fake_engine_binaries().map(|(dir, _)| dir)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     /// Compile `source` into `output` with the system C compiler. `false`
     /// when no compiler is available, so native tests skip instead of failing.
     #[cfg(unix)]
@@ -3878,11 +3977,7 @@ mod lifecycle_tests {
             return None;
         }
         std::fs::copy(&whisper, dir.path().join("transcribe-server")).ok()?;
-        std::fs::write(
-            dir.path().join(".whisper-manifest-version"),
-            manifest["version"].as_str()?,
-        )
-        .ok()?;
+        WhisperSupervisor::stamp_cached_binary_for_test(dir.path()).ok()?;
         Some((dir, whisper))
     }
 
@@ -4303,11 +4398,8 @@ mod lifecycle_tests {
                 &exiting.join("exit.c"),
                 &exiting.join("whisper-server"),
             ));
-            std::fs::copy(
-                dir.path().join(".whisper-manifest-version"),
-                exiting.join(".whisper-manifest-version"),
-            )
-            .expect("manifest lock");
+            WhisperSupervisor::stamp_cached_binary_for_test(&exiting)
+                .expect("stamp exiting binary receipt");
 
             let _serial = serialized().await;
             let reserved = ReservedPort::new();
@@ -5021,5 +5113,107 @@ mod lifecycle_tests {
         async fn a_requester_leaving_just_before_the_engine_is_marked_ready_is_still_reaped() {
             requester_leaving_at(StartPause::BeforeMarkedReady).await;
         }
+    }
+
+    #[tokio::test]
+    async fn sharing_service_with_tls_dir_serves_pairing_over_pinned_https() {
+        let dir = tempdir().unwrap();
+        let tls_dir = dir.path().join("tls");
+        let cfg = SharingConfig {
+            friendly_name: "TLS Clinic Server".into(),
+            token_store_path: dir.path().join("tokens.db"),
+            token_store_key: [7u8; 32],
+            tls_dir: Some(tls_dir.clone()),
+            ..Default::default()
+        };
+
+        let svc = SharingService::new(cfg.clone()).expect("init TLS sharing service");
+        let fp = svc
+            .tls_fingerprint()
+            .expect("TLS fingerprint must be present")
+            .to_string();
+        assert!(fp.starts_with(crate::tls::FINGERPRINT_PREFIX));
+        let acceptor = svc.tls_acceptor().expect("TLS acceptor must be present");
+
+        // Reloading a second SharingService against the same tls_dir keeps the exact fingerprint.
+        let svc2 = SharingService::new(cfg).expect("reload TLS sharing service");
+        assert_eq!(svc2.tls_fingerprint(), Some(fp.as_str()));
+
+        // Serve the live pairing router over TLS on an ephemeral port and
+        // verify /info, /pair/enroll, and loopback-gated /pair/clients all work
+        // with a pinned client while a mismatched fingerprint is rejected.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = spawn_pairing_service(
+            port,
+            Ok(Some(listener)),
+            svc.pairing_state(),
+            svc.token_store(),
+            svc.info.clone(),
+            svc.defaults.clone(),
+            svc.ai_capabilities.clone(),
+            alive,
+            Some(acceptor),
+        )
+        .await
+        .expect("spawn TLS pairing service");
+
+        let pinned =
+            crate::tls::build_pinned_reqwest_client(&fp, Some(std::time::Duration::from_secs(5)))
+                .expect("pinned client");
+        let info_resp: serde_json::Value = pinned
+            .get(format!("https://127.0.0.1:{port}/info"))
+            .send()
+            .await
+            .expect("GET /info over TLS")
+            .json()
+            .await
+            .expect("parse /info JSON");
+        assert_eq!(info_resp["host"], "TLS Clinic Server");
+        assert_eq!(info_resp["tls_fingerprint"], fp);
+
+        // Enroll over HTTPS, then verify loopback-gated /pair/clients preserves ConnectInfo.
+        let code = svc.pairing_state().issue_code().await;
+        let enroll_resp: serde_json::Value = pinned
+            .post(format!("https://127.0.0.1:{port}/pair/enroll"))
+            .json(&serde_json::json!({ "code": code, "label": "tls-laptop" }))
+            .send()
+            .await
+            .expect("POST /pair/enroll over TLS")
+            .json()
+            .await
+            .expect("parse enroll JSON");
+        assert!(enroll_resp["token"].as_str().is_some_and(|t| !t.is_empty()));
+
+        let clients: serde_json::Value = pinned
+            .get(format!("https://127.0.0.1:{port}/pair/clients"))
+            .send()
+            .await
+            .expect("GET /pair/clients over TLS loopback")
+            .json()
+            .await
+            .expect("parse clients JSON");
+        assert_eq!(clients.as_array().map(Vec::len), Some(1));
+        assert_eq!(clients[0]["label"], "tls-laptop");
+
+        // Mismatched pin must fail the TLS handshake.
+        let wrong_id = TlsIdentity::generate_ephemeral().unwrap();
+        let wrong_client = crate::tls::build_pinned_reqwest_client(
+            wrong_id.fingerprint(),
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(
+            wrong_client
+                .get(format!("https://127.0.0.1:{port}/info"))
+                .send()
+                .await
+                .is_err(),
+            "mismatched fingerprint must be rejected on pairing port"
+        );
+
+        handle.abort();
+        let _ = handle.await;
     }
 }

@@ -166,6 +166,19 @@ pub(crate) fn owned_paired_endpoints(
     endpoints
 }
 
+/// Async wrapper that offloads [`owned_paired_endpoints`] (and its
+/// `KeyStorage::get_key` reads) onto Tokio's blocking pool.
+pub(crate) async fn owned_paired_endpoints_offload(
+    paired: PairedConnection,
+    bearer: Option<String>,
+    config: AppConfig,
+    keys: std::sync::Arc<medical_security::key_storage::KeyStorage>,
+) -> AppResult<PairedEndpoints> {
+    tokio::task::spawn_blocking(move || owned_paired_endpoints(&paired, bearer, &config, &keys))
+        .await
+        .map_err(crate::commands::join_err)
+}
+
 /// Result of `get_remote_stt_capabilities`: the engines a paired client's
 /// office server can transcribe with, for Settings → Audio → Remote.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,16 +212,23 @@ pub async fn get_remote_stt_capabilities(
 /// Testable core of [`get_remote_stt_capabilities`]: takes `&AppState`.
 pub(crate) async fn remote_stt_capabilities(state: &AppState) -> AppResult<RemoteSttCapabilities> {
     let config = crate::commands::load_app_config(&state.db, "remote STT capabilities").await?;
-    let paired = crate::state::load_paired_connection_offload().await;
+    let paired = state.pairing_cache.load_paired_connection().await;
     let bearer = if paired.is_some() {
-        crate::state::load_sharing_bearer_offload().await
+        state.pairing_cache.load_sharing_bearer().await
     } else {
         None
     };
     let Some(paired) = paired else {
         return Ok(RemoteSttCapabilities::default());
     };
-    let Some(endpoint) = owned_paired_endpoints(&paired, bearer, &config, &state.keys).whisper
+    let Some(endpoint) = owned_paired_endpoints_offload(
+        paired,
+        bearer,
+        config.clone(),
+        std::sync::Arc::clone(&state.keys),
+    )
+    .await?
+    .whisper
     else {
         return Ok(RemoteSttCapabilities::default());
     };
@@ -452,11 +472,44 @@ fn provider_paired_port(ports: &PairPorts, provider: AiProviderId) -> Option<u16
     }
 }
 
+/// Per-provider API key snapshot read once on a blocking worker so async
+/// capability-inspection paths never perform `KeyStorage` I/O on Tokio
+/// workers. Secrets are zeroized on drop and never logged.
+struct ProviderKeySnapshot {
+    slots: [(
+        AiProviderId,
+        Option<Option<medical_security::Zeroizing<String>>>,
+    ); 3],
+}
+
+impl ProviderKeySnapshot {
+    fn load(keys: &medical_security::key_storage::KeyStorage) -> Self {
+        Self {
+            slots: AiProviderId::ALL.map(|id| {
+                (
+                    id,
+                    keys.get_key(id.api_key_slot())
+                        .ok()
+                        .map(|opt| opt.map(medical_security::Zeroizing::new)),
+                )
+            }),
+        }
+    }
+
+    fn matches_bearer(&self, provider: AiProviderId, bearer: Option<&str>) -> bool {
+        match self.slots.iter().find(|(id, _)| *id == provider) {
+            Some((_, Some(Some(key)))) => bearer == Some(key.as_str()),
+            Some((_, Some(None))) => true,
+            _ => false,
+        }
+    }
+}
+
 fn is_adoptable_from_pairing(
     paired: &PairedConnection,
     bearer: Option<&str>,
     config: &AppConfig,
-    keys: &medical_security::key_storage::KeyStorage,
+    keys: &ProviderKeySnapshot,
     provider: AiProviderId,
     proxy_port: Option<u16>,
     owned_by_pairing: bool,
@@ -476,11 +529,7 @@ fn is_adoptable_from_pairing(
     if !untouched_or_paired {
         return false;
     }
-    match keys.get_key(provider.api_key_slot()) {
-        Ok(Some(key)) => bearer == Some(key.as_str()),
-        Ok(None) => true,
-        Err(_) => false,
-    }
+    keys.matches_bearer(provider, bearer)
 }
 
 fn ownership_flags(
@@ -488,7 +537,7 @@ fn ownership_flags(
     bearer: Option<&str>,
     eps: &PairedEndpoints,
     config: &AppConfig,
-    keys: &medical_security::key_storage::KeyStorage,
+    keys: &ProviderKeySnapshot,
     provider: AiProviderId,
     proxy_port: Option<u16>,
 ) -> (bool, bool) {
@@ -514,16 +563,28 @@ pub async fn get_remote_ai_capabilities(
 /// Testable core of [`get_remote_ai_capabilities`]: takes `&AppState`.
 pub(crate) async fn remote_ai_capabilities(state: &AppState) -> AppResult<RemoteAiCapabilities> {
     let config = crate::commands::load_app_config(&state.db, "remote AI capabilities").await?;
-    let paired = crate::state::load_paired_connection_offload().await;
+    let paired = state.pairing_cache.load_paired_connection().await;
     let bearer = if paired.is_some() {
-        crate::state::load_sharing_bearer_offload().await
+        state.pairing_cache.load_sharing_bearer().await
     } else {
         None
     };
     let Some(paired) = paired else {
         return Ok(RemoteAiCapabilities::default());
     };
-    let eps = owned_paired_endpoints(&paired, bearer.clone(), &config, &state.keys);
+    let (eps, key_snapshot) = {
+        let paired_c = paired.clone();
+        let bearer_c = bearer.clone();
+        let config_c = config.clone();
+        let keys_c = std::sync::Arc::clone(&state.keys);
+        tokio::task::spawn_blocking(move || {
+            let eps = owned_paired_endpoints(&paired_c, bearer_c, &config_c, &keys_c);
+            let key_snapshot = ProviderKeySnapshot::load(&keys_c);
+            (eps, key_snapshot)
+        })
+        .await
+        .map_err(crate::commands::join_err)?
+    };
     // Strict SC-7 rule: if the active AI provider is custom-overridden, make
     // ZERO network calls and return truthful per-provider ownership flags.
     if eps.for_provider(&config.ai_provider).is_none() {
@@ -536,7 +597,7 @@ pub(crate) async fn remote_ai_capabilities(state: &AppState) -> AppResult<Remote
                     bearer.as_deref(),
                     &eps,
                     &config,
-                    &state.keys,
+                    &key_snapshot,
                     id,
                     proxy_port,
                 );
@@ -567,7 +628,7 @@ pub(crate) async fn remote_ai_capabilities(state: &AppState) -> AppResult<Remote
         });
     }
 
-    fetch_remote_ai_capabilities(&paired, bearer.as_deref(), &eps, &config, &state.keys).await
+    fetch_remote_ai_capabilities(&paired, bearer.as_deref(), &eps, &config, &key_snapshot).await
 }
 
 fn build_no_redirect_ai_client() -> AppResult<reqwest::Client> {
@@ -646,7 +707,7 @@ async fn fetch_remote_ai_capabilities(
     bearer: Option<&str>,
     eps: &PairedEndpoints,
     config: &AppConfig,
-    keys: &medical_security::key_storage::KeyStorage,
+    keys: &ProviderKeySnapshot,
 ) -> AppResult<RemoteAiCapabilities> {
     let (base, winning_host) = resolve_control_base(
         paired,
@@ -855,7 +916,7 @@ async fn legacy_ai_capabilities(
     bearer: Option<&str>,
     eps: &PairedEndpoints,
     config: &AppConfig,
-    keys: &medical_security::key_storage::KeyStorage,
+    keys: &ProviderKeySnapshot,
 ) -> AppResult<RemoteAiCapabilities> {
     let mut ports_req = client.get(format!("{base}/ports"));
     if let Some(token) = bearer {
@@ -1120,12 +1181,16 @@ pub(crate) async fn use_paired_ai_provider_inner(
                     .into(),
             ));
         }
-        let original = crate::state::load_paired_connection_offload()
+        let original = state
+            .pairing_cache
+            .load_paired_connection()
             .await
             .ok_or_else(|| {
                 AppError::Config("This machine is not paired with an office server.".into())
             })?;
-        let token = crate::state::load_sharing_bearer_offload()
+        let token = state
+            .pairing_cache
+            .load_sharing_bearer()
             .await
             .filter(|t| !t.is_empty())
             .ok_or_else(|| AppError::ai_provider(AI_REPAIR_ERROR))?;
@@ -1215,8 +1280,8 @@ pub(crate) async fn use_paired_ai_provider_inner(
                 .into(),
         ));
     }
-    let current_paired = crate::state::load_paired_connection_offload().await;
-    let current_token = crate::state::load_sharing_bearer_offload().await;
+    let current_paired = state.pairing_cache.load_paired_connection().await;
+    let current_token = state.pairing_cache.load_sharing_bearer().await;
     if current_paired.as_ref() != Some(&original)
         || current_token.as_deref() != Some(token.as_str())
     {
@@ -1322,6 +1387,10 @@ pub(crate) async fn use_paired_ai_provider_inner(
     .await
     .map_err(crate::commands::join_err)??;
 
+    if next_paired != original {
+        state.pairing_cache.invalidate();
+    }
+
     crate::commands::providers::publish_ai_locked(state, ai_handles, &mutation).await;
 
     tracing::info!(
@@ -1401,6 +1470,7 @@ pub(crate) fn test_unpair() {
     if path.exists() {
         std::fs::remove_file(path).expect("remove pairing");
     }
+    crate::state::invalidate_pairing_cache();
 }
 
 /// The app's sharing persistence directory. Single source of truth —
@@ -2679,6 +2749,83 @@ mod remote_ai_capabilities_tests {
         assert!(
             OptionalStringPatch::from_json_field(&invalid, "use_paired_ai_provider", "ocrModel")
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_stt_capabilities_uses_pairing_cache_and_invalidates_on_unpair() {
+        use medical_core::types::settings::SttMode;
+
+        let _serial = test_app_data_guard().await;
+        let _strings = StringSecretMockGuard::with_secrets(std::collections::HashMap::from([(
+            medical_security::keychain::KEYCHAIN_SHARING_BEARER_ACCOUNT.to_string(),
+            BEARER.to_string(),
+        )]));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/stt/capabilities"))
+            .and(header("authorization", format!("Bearer {BEARER}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "active_engine": "whisper",
+                "engines": []
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let port = server.address().port();
+        let data = tempfile::tempdir().unwrap();
+        let (mut state, _) = build_test_state_with_recording(
+            AppConfig {
+                stt_mode: SttMode::Remote,
+                stt_remote_host: "127.0.0.1".into(),
+                stt_remote_port: port,
+                ..Default::default()
+            },
+            "synthetic",
+        )
+        .await;
+        state.data_dir = data.path().to_owned();
+        pairing::persist_connection_metadata(&PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            ports: PairPorts {
+                whisper: port,
+                ..Default::default()
+            },
+            label: "office".into(),
+        })
+        .unwrap();
+        state.keys.store_key("stt_remote_api_key", BEARER).unwrap();
+
+        let first = remote_stt_capabilities(&state).await.unwrap();
+        let second = remote_stt_capabilities(&state).await.unwrap();
+        assert!(first.uses_paired_server);
+        assert!(second.uses_paired_server);
+        assert_eq!(
+            state.pairing_cache.paired_miss_count(),
+            1,
+            "second remote_stt_capabilities call must hit AppState::pairing_cache for metadata"
+        );
+        assert_eq!(
+            state.pairing_cache.bearer_miss_count(),
+            1,
+            "second remote_stt_capabilities call must hit AppState::pairing_cache for bearer"
+        );
+        server.verify().await;
+
+        // Unpair invalidates cache: subsequent capability check makes zero network calls.
+        pairing::unpair_inner(&state).await.unwrap();
+        let after = remote_stt_capabilities(&state).await.unwrap();
+        assert!(
+            !after.uses_paired_server,
+            "unpair must invalidate pairing_cache so stale pairing is not reused"
+        );
+        assert_eq!(
+            state.pairing_cache.paired_miss_count(),
+            2,
+            "unpair must invalidate pairing_cache and trigger a fresh metadata read"
         );
     }
 }

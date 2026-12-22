@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 /**
- * RecordingCard — component-level render tests for the tokens-per-second
- * meta-row display. The card has no backend/store dependencies, so no
- * module mocks are needed — only direct prop rendering.
+ * RecordingCard — component-level render tests for tokens-per-second display,
+ * re-process button, sibling action isolation, and WCAG 4.1.2 (no nested
+ * interactive elements).
  */
-import { describe, it, expect, afterEach } from 'vitest';
-import { render, screen, cleanup } from '@testing-library/svelte';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { render, screen, fireEvent, cleanup } from '@testing-library/svelte';
 import RecordingCard from './RecordingCard.svelte';
 import type { RecordingSummary } from '../types';
 
@@ -62,5 +62,56 @@ describe('RecordingCard — re-process button (#12-3, #12-5)', () => {
     }) as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
     expect(btn.title).toContain('Re-processing');
+  });
+});
+
+describe('RecordingCard — WCAG 4.1.2 sibling interactive controls', () => {
+  it('renders no nested buttons or role="button" elements when retry and delete are present', () => {
+    const { container } = render(RecordingCard, {
+      recording: makeSummary({ patient_name: 'Jane Doe' }),
+      selected: true,
+      onClick: vi.fn(),
+      onRetry: vi.fn(),
+      onDelete: vi.fn(),
+    });
+
+    const interactiveSelector = 'button, [role="button"], a[href], input, select, textarea';
+    const allInteractive = Array.from(container.querySelectorAll(interactiveSelector));
+    expect(allInteractive.length).toBe(3);
+
+    for (const el of allInteractive) {
+      expect(el.querySelector(interactiveSelector)).toBeNull();
+    }
+
+    const selectBtn = screen.getByRole('button', { name: /Recording: Jane Doe/i });
+    expect(selectBtn.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('invokes select, retry, and delete independently without cross-firing', async () => {
+    const onClick = vi.fn();
+    const onRetry = vi.fn();
+    const onDelete = vi.fn();
+
+    render(RecordingCard, {
+      recording: makeSummary({ patient_name: 'Jane Doe' }),
+      onClick,
+      onRetry,
+      onDelete,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Recording: Jane Doe/i }));
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(onDelete).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByRole('button', { name: /Re-process/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(onDelete).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByRole('button', { name: /Delete Jane Doe/i }));
+    expect(onDelete).toHaveBeenCalledTimes(1);
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 });

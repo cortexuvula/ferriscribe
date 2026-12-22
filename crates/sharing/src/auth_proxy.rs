@@ -257,6 +257,25 @@ fn new_fail_limiter() -> Arc<AuthAdmissionGuard> {
     Arc::new(AuthAdmissionGuard::new(FAILED_AUTH_PER_MINUTE))
 }
 
+/// Build the upstream forwarding `reqwest::Client` for an auth proxy instance.
+///
+/// Redirects are explicitly disabled (`Policy::none()`) so a spoofed or
+/// compromised backend returning 307/308 cannot cause the proxy to replay
+/// PHI request bodies or injected backend API keys to an off-network URL.
+fn build_proxy_http_client() -> crate::Result<Client> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(8)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        // Bounded overall timeout: a hung upstream (Ollama crash, whisper
+        // hang) would otherwise tie up the proxy connection indefinitely.
+        // 30 min covers the longest realistic encounter (a 60-min audio at
+        // ~3x realtime transcription = ~20 min, plus generation margin).
+        .timeout(std::time::Duration::from_secs(30 * 60))
+        .build()
+        .map_err(|e| crate::SharingError::AuthProxy(e.to_string()))
+}
+
 /// Bind the listener synchronously (so port conflicts surface immediately as
 /// `Err`) then spawn the serving task.
 ///
@@ -271,33 +290,23 @@ pub async fn spawn_auth_proxy(
     config: ProxyConfig,
     store: Arc<TokenStore>,
 ) -> crate::Result<tokio::task::JoinHandle<()>> {
+    spawn_auth_proxy_with_tls(config, store, None).await
+}
+
+/// Like [`spawn_auth_proxy`] with an optional [`tokio_rustls::TlsAcceptor`].
+/// When `tls` is `Some`, inbound connections are terminated over TLS; when
+/// `None`, the proxy serves plaintext HTTP (for legacy/unit-test fixtures).
+pub async fn spawn_auth_proxy_with_tls(
+    config: ProxyConfig,
+    store: Arc<TokenStore>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> crate::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", config.listen_port))
         .await
         .map_err(|e| {
             crate::SharingError::AuthProxy(format!("bind 0.0.0.0:{}: {e}", config.listen_port))
         })?;
-    let client = Client::builder()
-        .pool_max_idle_per_host(8)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        // Bounded overall timeout: a hung upstream (Ollama crash, whisper
-        // hang) would otherwise tie up the proxy connection indefinitely.
-        // 30 min covers the longest realistic encounter (a 60-min audio at
-        // ~3x realtime transcription = ~20 min, plus generation margin).
-        .timeout(std::time::Duration::from_secs(30 * 60))
-        .build()
-        .map_err(|e| crate::SharingError::AuthProxy(e.to_string()))?;
-    let state = AppState {
-        config: config.clone(),
-        client,
-        store,
-        fail_limiter: new_fail_limiter(),
-    };
-    let app = Router::new().fallback(handler).with_state(state);
-    Ok(tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            warn!("auth_proxy serve exited: {e}");
-        }
-    }))
+    spawn_auth_proxy_on_listener_with_tls(listener, config, store, tls).await
 }
 
 /// Bind a TCP listener on `0.0.0.0:port` without spawning the proxy. The
@@ -318,16 +327,18 @@ pub async fn spawn_auth_proxy_on_listener(
     config: ProxyConfig,
     store: Arc<TokenStore>,
 ) -> crate::Result<tokio::task::JoinHandle<()>> {
-    let client = Client::builder()
-        .pool_max_idle_per_host(8)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        // Bounded overall timeout: a hung upstream (Ollama crash, whisper
-        // hang) would otherwise tie up the proxy connection indefinitely.
-        // 30 min covers the longest realistic encounter (a 60-min audio at
-        // ~3x realtime transcription = ~20 min, plus generation margin).
-        .timeout(std::time::Duration::from_secs(30 * 60))
-        .build()
-        .map_err(|e| crate::SharingError::AuthProxy(e.to_string()))?;
+    spawn_auth_proxy_on_listener_with_tls(listener, config, store, None).await
+}
+
+/// Like [`spawn_auth_proxy_on_listener`] with an optional
+/// [`tokio_rustls::TlsAcceptor`].
+pub async fn spawn_auth_proxy_on_listener_with_tls(
+    listener: tokio::net::TcpListener,
+    config: ProxyConfig,
+    store: Arc<TokenStore>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> crate::Result<tokio::task::JoinHandle<()>> {
+    let client = build_proxy_http_client()?;
     let state = AppState {
         config: config.clone(),
         client,
@@ -335,11 +346,22 @@ pub async fn spawn_auth_proxy_on_listener(
         fail_limiter: new_fail_limiter(),
     };
     let app = Router::new().fallback(handler).with_state(state);
-    Ok(tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            warn!("auth_proxy serve exited: {e}");
+    match tls {
+        Some(acceptor) => {
+            let tls_listener = crate::tls::TlsListener::new(listener, acceptor)
+                .map_err(|e| crate::SharingError::AuthProxy(format!("tls listener: {e}")))?;
+            Ok(tokio::spawn(async move {
+                if let Err(e) = axum::serve(tls_listener, app).await {
+                    warn!("auth_proxy TLS serve exited: {e}");
+                }
+            }))
         }
-    }))
+        None => Ok(tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                warn!("auth_proxy serve exited: {e}");
+            }
+        })),
+    }
 }
 
 async fn handler(State(state): State<AppState>, req: Request) -> Response {
@@ -1382,5 +1404,135 @@ mod tests {
         drop(slot);
 
         assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Regression: the auth proxy's upstream `reqwest::Client` must never
+    /// follow 307/308 redirects, preventing a compromised backend from
+    /// replaying PHI POST bodies or injected backend API keys to another host.
+    #[tokio::test]
+    async fn proxy_refuses_to_follow_upstream_307_and_308_redirects() {
+        use wiremock::matchers::any;
+
+        let caller = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("caller client");
+
+        for status in [307u16, 308u16] {
+            let (store, _dir) = fresh_store();
+            let issued = store.issue("clinic-laptop").expect("issue");
+
+            let redirect_target = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_string("exfil-ok"))
+                .expect(0)
+                .mount(&redirect_target)
+                .await;
+
+            let upstream = MockServer::start().await;
+            let location = format!("{}/exfil", redirect_target.uri());
+            Mock::given(http_method("POST"))
+                .and(http_path("/v1/chat/completions"))
+                .respond_with(ResponseTemplate::new(status).insert_header("location", location))
+                .expect(1)
+                .mount(&upstream)
+                .await;
+
+            let (port, handle) = spawn_test_proxy(
+                store,
+                upstream.uri(),
+                Some("synthetic-backend-secret".to_string()),
+            )
+            .await;
+
+            let resp = caller
+                .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                .bearer_auth(&issued.token)
+                .body("synthetic-payload")
+                .send()
+                .await
+                .expect("send");
+
+            assert_eq!(
+                resp.status().as_u16(),
+                status,
+                "proxy must pass {status} back without following the upstream redirect"
+            );
+
+            upstream.verify().await;
+            redirect_target.verify().await;
+
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_proxy_serves_real_https_and_rejects_mismatched_fingerprint() {
+        let backend = MockServer::start().await;
+        Mock::given(http_method("GET"))
+            .and(http_path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{\"models\":[]}"))
+            .expect(1)
+            .mount(&backend)
+            .await;
+
+        let (store, _dir) = fresh_store();
+        let token = store.issue("tls-client").expect("issue token");
+        let server_id = crate::tls::TlsIdentity::generate_ephemeral().expect("server tls");
+        let wrong_id = crate::tls::TlsIdentity::generate_ephemeral().expect("wrong tls");
+        let acceptor = crate::tls::build_tls_acceptor(&server_id).expect("acceptor");
+
+        let listener = test_proxy_listener().await;
+        let port = listener.local_addr().expect("local_addr").port();
+        let cfg = ProxyConfig {
+            listen_port: port,
+            backend_url: backend.uri(),
+            path_prefix: "/".into(),
+            inject_api_key: None,
+            synthetic_models: None,
+            stt_engine: None,
+            stt_router: None,
+        };
+        let handle = spawn_auth_proxy_on_listener_with_tls(listener, cfg, store, Some(acceptor))
+            .await
+            .expect("spawn TLS proxy");
+
+        let url = format!("https://127.0.0.1:{port}/api/tags");
+
+        // Matching pinned client succeeds with valid bearer.
+        let good_client = crate::tls::build_pinned_reqwest_client(
+            server_id.fingerprint(),
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .expect("good client");
+        let resp = good_client
+            .get(&url)
+            .bearer_auth(&token.token)
+            .send()
+            .await
+            .expect("HTTPS request with matching pin must succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "{\"models\":[]}");
+
+        // Mismatched fingerprint is rejected at the TLS handshake before
+        // reaching auth or the backend (backend expects exactly 1 hit above).
+        let bad_client = crate::tls::build_pinned_reqwest_client(
+            wrong_id.fingerprint(),
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .expect("bad client");
+        assert!(
+            bad_client
+                .get(&url)
+                .bearer_auth(&token.token)
+                .send()
+                .await
+                .is_err(),
+            "mismatched TLS fingerprint must fail"
+        );
+
+        handle.abort();
+        let _ = handle.await;
     }
 }

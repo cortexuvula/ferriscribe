@@ -13,6 +13,7 @@ use crate::mmr::cosine_similarity;
 ///
 /// Stores document chunk embeddings and performs brute-force cosine similarity
 /// search over all stored embeddings.
+#[derive(Clone)]
 pub struct VectorStore {
     db: Arc<Database>,
 }
@@ -50,6 +51,48 @@ impl VectorStore {
         )
         .map_err(|e| RagError::Database(e.to_string()))?;
 
+        Ok(())
+    }
+
+    /// Persist a batch of document chunks in a single SQLite transaction.
+    ///
+    /// Preserves rowids on conflict (`ON CONFLICT(id) DO UPDATE`), so callers
+    /// can populate text + FTS5 first (`embedding: vec![]`) and later upsert
+    /// embeddings for the same chunk IDs without losing FTS5 consistency.
+    pub fn store_chunks(&self, chunks: &[DocumentChunk]) -> Result<(), RagError> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let conn = self
+            .db
+            .conn()
+            .map_err(|e| RagError::Database(e.to_string()))?;
+        let tx = medical_db::unchecked_transaction_immediate(&conn)
+            .map_err(|e| RagError::Database(e.to_string()))?;
+
+        for chunk in chunks {
+            let metadata_json = serde_json::to_string(&chunk.metadata)
+                .map_err(|e| RagError::Database(format!("failed to serialize metadata: {e}")))?;
+
+            let embedding_ref: Option<&[f32]> = if chunk.embedding.is_empty() {
+                None
+            } else {
+                Some(&chunk.embedding)
+            };
+
+            VectorsRepo::insert_chunk(
+                &tx,
+                &chunk.id.to_string(),
+                &chunk.document_id.to_string(),
+                &chunk.content,
+                embedding_ref,
+                chunk.chunk_index as i64,
+                &metadata_json,
+            )
+            .map_err(|e| RagError::Database(e.to_string()))?;
+        }
+
+        tx.commit().map_err(|e| RagError::Database(e.to_string()))?;
         Ok(())
     }
 
@@ -283,5 +326,39 @@ mod tests {
         let query = vec![1.0, 0.0, 0.0];
         let results = store.search(&query, 10, 0.0).expect("search");
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn store_chunks_supports_fts_first_then_embedding_upsert() {
+        let db = make_db();
+        let store = VectorStore::new(Arc::clone(&db));
+        let bm25 = crate::bm25::Bm25Search::new(Arc::clone(&db));
+
+        // Phase 1: insert text-only chunks (no embeddings) to populate FTS5 first.
+        let mut c1 = make_chunk(10, 500, "patient creatinine 112", vec![], 0);
+        let mut c2 = make_chunk(11, 500, "patient hemoglobin 140", vec![], 1);
+        store
+            .store_chunks(&[c1.clone(), c2.clone()])
+            .expect("phase 1");
+
+        // FTS5 is immediately searchable while vector search has no embeddings yet.
+        assert_eq!(bm25.search("creatinine", 5).expect("bm25").len(), 1);
+        assert!(store.search(&[1.0, 0.0], 5, 0.0).expect("vec").is_empty());
+
+        // Phase 2: upsert embeddings onto the same chunk IDs.
+        c1.embedding = vec![1.0, 0.0];
+        c2.embedding = vec![0.0, 1.0];
+        store.store_chunks(&[c1, c2]).expect("phase 2");
+
+        // Both vector and FTS5 searches work with no duplicate rows.
+        let vec_hits = store.search(&[1.0, 0.0], 5, 0.5).expect("vec after upsert");
+        assert_eq!(vec_hits.len(), 1);
+        assert_eq!(vec_hits[0].chunk_id, Uuid::from_u128(10));
+        assert_eq!(
+            bm25.search("creatinine", 5)
+                .expect("bm25 after upsert")
+                .len(),
+            1
+        );
     }
 }

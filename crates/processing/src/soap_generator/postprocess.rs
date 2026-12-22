@@ -3,7 +3,8 @@
 //!
 //! Two-stage cleanup:
 //!
-//! 1. **`clean_text`** — strips code blocks, inline code, markdown headings
+//! 1. **`clean_text`** — unwraps fenced code blocks (dropping fence delimiter
+//!    lines while keeping inner text), strips inline code, markdown headings
 //!    (`##`), bold/italic markers (`**`, `*`, `__`, `_`), and citation markers
 //!    (`[1]`, `[2]`).
 //! 2. **`format_soap_paragraphs`** — ensures each SOAP section header
@@ -17,13 +18,13 @@ use regex::Regex;
 use serde::Serialize;
 use std::sync::LazyLock;
 
-static CODE_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)```.+?```").unwrap());
-static INLINE_CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`(.+?)`").unwrap());
+static INLINE_CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
 static MARKDOWN_HEADING_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*#+\s*").unwrap());
 static BOLD_STAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*\*(.*?)\*\*").unwrap());
 static BOLD_UNDER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"__(.*?)__").unwrap());
-static ITALIC_STAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*([^*]+?)\*").unwrap());
+static ITALIC_STAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*").unwrap());
 static ITALIC_UNDER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b_([^_]+?)_\b").unwrap());
 static CITATION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\[\d+\])+").unwrap());
 
@@ -70,12 +71,95 @@ const SECTION_HEADERS: &[&str] = &[
     "clinical synopsis",
 ];
 
+/// Line-oriented fenced code block unwrapper (#86.5).
+///
+/// Drops opening and closing backtick fence delimiter lines (length `N >= 3`)
+/// while preserving all inner clinical content. Handles:
+/// - Mid-line `` ``` `` inside a fenced block (closing fences must match
+///   `^[ \t]*`{N,}[ \t\r]*$`, never mid-line backticks)
+/// - Nested / 4+-backtick outer fences (unwraps iteratively so an outer
+///   ```` ````markdown ```` block closes only on `>= 4` backticks, and any
+///   inner ```` ``` ```` block is then cleanly unwrapped on the next pass)
+/// - Single-line fences (```` ```code``` ````)
+/// - `max_tokens`-truncated unclosed fences (unwraps through EOF)
+fn unwrap_fenced_code_blocks(text: &str) -> String {
+    fn unwrap_once(input: &str) -> (String, bool) {
+        let mut out: Vec<&str> = Vec::new();
+        let mut open_fence: Option<usize> = None;
+        let mut changed = false;
+
+        for raw_line in input.split('\n') {
+            let line_no_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let trimmed_start = line_no_cr.trim_start_matches([' ', '\t']);
+            let leading_ticks = trimmed_start.bytes().take_while(|&b| b == b'`').count();
+
+            if let Some(fence_len) = open_fence {
+                if leading_ticks >= fence_len
+                    && trimmed_start[leading_ticks..]
+                        .bytes()
+                        .all(|b| b == b' ' || b == b'\t')
+                {
+                    open_fence = None;
+                    continue;
+                }
+                out.push(raw_line);
+            } else if leading_ticks >= 3 {
+                let after_open = &trimmed_start[leading_ticks..];
+                let after_open_trimmed = after_open.trim_end_matches([' ', '\t']);
+                let trailing_ticks = after_open_trimmed
+                    .bytes()
+                    .rev()
+                    .take_while(|&b| b == b'`')
+                    .count();
+
+                // Single-line fence: `^[ \t]*`{N}[^`]*`{N}[ \t\r]*$`
+                if trailing_ticks == leading_ticks && after_open_trimmed.len() >= leading_ticks {
+                    let inner = &after_open_trimmed[..after_open_trimmed.len() - leading_ticks];
+                    if !inner.contains('`') {
+                        changed = true;
+                        if !inner.is_empty() {
+                            out.push(inner);
+                        }
+                        continue;
+                    }
+                }
+
+                // Multi-line fence opener: info string after opening backticks
+                // cannot contain backticks (CommonMark §4.5).
+                if !after_open.contains('`') {
+                    open_fence = Some(leading_ticks);
+                    changed = true;
+                    continue;
+                }
+
+                out.push(raw_line);
+            } else {
+                out.push(raw_line);
+            }
+        }
+
+        if !changed {
+            return (input.to_string(), false);
+        }
+        (out.join("\n"), true)
+    }
+
+    let mut current = text.to_string();
+    loop {
+        let (next, changed) = unwrap_once(&current);
+        current = next;
+        if !changed {
+            return current;
+        }
+    }
+}
+
 /// Remove markdown formatting and citation markers from AI output.
 ///
 /// `pub(crate)` so the anti-drift contract suite in [`crate::markdown`]
 /// can pin its behavior alongside `document_generator::strip_markdown`.
 pub(crate) fn clean_text(text: &str) -> String {
-    let mut result = CODE_BLOCK_RE.replace_all(text, "").into_owned();
+    let mut result = unwrap_fenced_code_blocks(text);
     result = INLINE_CODE_RE.replace_all(&result, "$1").into_owned();
     result = MARKDOWN_HEADING_RE.replace_all(&result, "").into_owned();
     result = BOLD_STAR_RE.replace_all(&result, "$1").into_owned();
@@ -143,7 +227,7 @@ fn format_soap_paragraphs(text: &str) -> String {
 /// Full post-processing pipeline: clean markdown, extract ICD codes, format
 /// paragraphs.
 ///
-/// Applies `clean_text` (strip code blocks, bold/italic markers, citation
+/// Applies `clean_text` (unwrap fenced code blocks, strip bold/italic markers, citation
 /// markers, markdown headings), then [`extract_icd_codes`], then
 /// `format_soap_paragraphs` (ensure blank lines before section headers,
 /// split mid-line headers, split concatenated bullets).
@@ -844,5 +928,218 @@ Assessment:
             "malformed ICD-10/11 tokens must not be extracted: {codes:?}"
         );
         assert_eq!(clean, note);
+    }
+
+    #[test]
+    fn postprocess_unwraps_whole_soap_note_in_fenced_text_block() {
+        let raw = "\
+```text
+ICD-9 Code: 847.2 — Sprain of lumbar
+
+Subjective:
+- Lower back pain for 3 days after lifting.
+
+Objective:
+- Paraspinal tenderness, no neurological deficits.
+
+Assessment:
+- Acute lumbar strain.
+
+Plan:
+- Rest, ice, and ibuprofen 400 mg PRN.
+```";
+        let (note, codes) = postprocess_soap(raw);
+        assert!(
+            !note.contains("```"),
+            "fence lines must be stripped: {note}"
+        );
+        assert!(
+            !note.contains("``"),
+            "no stray backticks may remain: {note}"
+        );
+        assert!(
+            note.starts_with("Subjective:"),
+            "note body preserved: {note}"
+        );
+        assert!(note.contains("Lower back pain for 3 days after lifting."));
+        assert!(note.contains("\n\nObjective:"));
+        assert!(note.contains("\n\nAssessment:"));
+        assert!(note.contains("\n\nPlan:"));
+        assert!(note.contains("Rest, ice, and ibuprofen 400 mg PRN."));
+        assert_eq!(codes.len(), 1);
+        assert_eq!(codes[0].code, "847.2");
+        assert_eq!(codes[0].description.as_deref(), Some("Sprain of lumbar"));
+    }
+
+    #[test]
+    fn postprocess_unwraps_fenced_clinical_section_preserving_content() {
+        let raw = "\
+Subjective:
+- Persistent dry cough for 1 week.
+
+Objective:
+- Lungs clear bilaterally.
+
+```
+Plan:
+- Honey and warm fluids for cough relief.
+- Return if fever or dyspnea develops.
+```";
+        let (note, codes) = postprocess_soap(raw);
+        assert!(
+            !note.contains("```"),
+            "fence lines must be stripped: {note}"
+        );
+        assert!(
+            !note.contains("``"),
+            "no stray backticks may remain: {note}"
+        );
+        assert!(note.contains("Subjective:\n- Persistent dry cough for 1 week."));
+        assert!(note.contains("\n\nPlan:\n- Honey and warm fluids for cough relief."));
+        assert!(note.contains("- Return if fever or dyspnea develops."));
+        assert!(codes.is_empty());
+    }
+
+    #[test]
+    fn postprocess_preserves_consecutive_star_bullets_in_assessment_and_plan() {
+        let raw = "\
+Assessment:
+* Essential hypertension, well controlled
+* Type 2 diabetes mellitus, stable
+
+Plan:
+* Continue **Lisinopril** 10 mg daily
+* Continue *Metformin* 500 mg *with meals*
+* Repeat HbA1c in 3 months";
+        let (note, codes) = postprocess_soap(raw);
+        let expected = "\
+Assessment:
+* Essential hypertension, well controlled
+* Type 2 diabetes mellitus, stable
+
+Plan:
+* Continue Lisinopril 10 mg daily
+* Continue Metformin 500 mg with meals
+* Repeat HbA1c in 3 months";
+        assert_eq!(note, expected);
+        assert!(codes.is_empty());
+    }
+
+    #[test]
+    fn clean_text_strips_inline_star_emphasis_without_mangling_bullets_or_multiline() {
+        assert_eq!(
+            clean_text("Patient reports *mild* to *moderate* pain with *A* grade relief."),
+            "Patient reports mild to moderate pain with A grade relief."
+        );
+        assert_eq!(
+            clean_text("* First item\n* Second item\n* Third *emphasized* item"),
+            "* First item\n* Second item\n* Third emphasized item"
+        );
+        assert_eq!(
+            clean_text("Dose: 2 * 3 = 6 mg\nNext: 4 * 5 = 20 mg"),
+            "Dose: 2 * 3 = 6 mg\nNext: 4 * 5 = 20 mg"
+        );
+    }
+
+    /// Regression (#86.5a): a line inside a fenced SOAP note ending with mid-line
+    /// `` ``` `` must NOT terminate the fence early or leave an orphaned closing
+    /// fence rewritten into a stray backtick.
+    #[test]
+    fn clean_text_does_not_close_fence_on_midline_triple_backticks() {
+        let raw = "\
+```text
+Subjective:
+- Patient diary noted literal ```
+Plan:
+- Follow up in 2 weeks.
+```";
+        let cleaned = clean_text(raw);
+        assert!(
+            cleaned.contains("Subjective:\n- Patient diary noted literal ```"),
+            "mid-line backticks preserved without early close: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("Plan:\n- Follow up in 2 weeks."),
+            "trailing section preserved: {cleaned}"
+        );
+        assert!(
+            !cleaned.ends_with('`'),
+            "real closing fence must be stripped, not orphaned: {cleaned}"
+        );
+    }
+
+    /// Regression (#86.5b): a 4-backtick outer fence wrapping a 3-backtick block
+    /// must close on the matching 4-backtick line and unwrap the inner block
+    /// without leaving stray `` `text `` or `` `` `` artifacts.
+    #[test]
+    fn clean_text_unwraps_four_backtick_outer_fence_with_nested_three_backtick_block() {
+        let raw = "\
+````markdown
+Subjective:
+- Persistent knee pain.
+
+```text
+X-ray: Mild medial compartment narrowing.
+```
+
+Plan:
+- Physiotherapy referral.
+````";
+        let cleaned = clean_text(raw);
+        assert!(
+            !cleaned.contains('`'),
+            "no stray backticks may remain: {cleaned}"
+        );
+        assert!(
+            !cleaned.contains("markdown") && !cleaned.contains("text"),
+            "fence info strings must be stripped: {cleaned}"
+        );
+        assert!(cleaned.contains("Subjective:\n- Persistent knee pain."));
+        assert!(cleaned.contains("X-ray: Mild medial compartment narrowing."));
+        assert!(cleaned.contains("Plan:\n- Physiotherapy referral."));
+    }
+
+    /// Regression (#86.5c): single-line fenced blocks (```` ```code``` ````) must
+    /// unwrap cleanly without leaving stray backticks.
+    #[test]
+    fn clean_text_unwraps_single_line_fenced_blocks() {
+        assert_eq!(
+            clean_text("```Subjective: Mild headache```"),
+            "Subjective: Mild headache"
+        );
+        assert_eq!(
+            clean_text("````Plan: Ibuprofen 400 mg````"),
+            "Plan: Ibuprofen 400 mg"
+        );
+        // Tightened INLINE_CODE_RE must not span across newlines.
+        assert_eq!(
+            clean_text("Note with unclosed `tick\nNext line with `other"),
+            "Note with unclosed `tick\nNext line with `other"
+        );
+    }
+
+    /// Regression (#86.5d): a `max_tokens`-truncated unclosed fenced block must
+    /// strip the opening fence line and preserve all clinical text through EOF.
+    #[test]
+    fn clean_text_unwraps_max_tokens_truncated_unclosed_fence() {
+        let raw = "\
+```text
+Subjective:
+- Chest tightness on exertion.
+
+Objective:
+- BP 138/84, HR 76";
+        let (note, codes) = postprocess_soap(raw);
+        assert!(
+            !note.contains('`'),
+            "unclosed opening fence must not leave stray backticks: {note}"
+        );
+        assert!(
+            !note.starts_with("text"),
+            "fence info string must be stripped: {note}"
+        );
+        assert!(note.starts_with("Subjective:\n- Chest tightness on exertion."));
+        assert!(note.contains("\n\nObjective:\n- BP 138/84, HR 76"));
+        assert!(codes.is_empty());
     }
 }

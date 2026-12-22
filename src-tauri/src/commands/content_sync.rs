@@ -22,9 +22,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures_util::StreamExt;
 use tauri::Emitter;
 use tracing::instrument;
 
@@ -42,6 +40,8 @@ use medical_db::ownership::{
 use medical_db::recordings::RecordingsRepo;
 
 use crate::commands::sharing::PairedConnection;
+use crate::commands::sse_sync::{SseSubscriberConfig, start_sse_subscriber};
+use crate::office_api_client::RemoteError;
 use crate::phi_safe_log::{app_error_kind, app_error_sqlite_code, join_error_kind};
 use crate::state::{self, AppState};
 
@@ -232,17 +232,56 @@ fn batch_cursor_boundary(batch: &[SyncRecording]) -> Option<(String, String)> {
 ///    (Tailscale-only transport — content sync never falls back to LAN.)
 /// 3. A bearer token is present.
 ///
-/// `pub(crate)` so other command files (e.g. a future recording-edit command
-/// that wants to push on save) can reuse the same gating.
+/// Uses `state.pairing_cache` to avoid per-call disk reads and OS Keychain IPC.
+/// `pub(crate)` so other command files (e.g. recording-edit commands) can reuse
+/// the same gating.
 pub(crate) async fn content_sync_target(
     state: &AppState,
 ) -> Option<(PairedConnection, String, Arc<reqwest::Client>)> {
-    let db = Arc::clone(&state.db);
-    let http_client = state.http_client.clone();
-    tokio::task::spawn_blocking(move || content_sync_target_parts(&db, http_client))
-        .await
-        .ok()
-        .flatten()
+    content_sync_target_cached(&state.db, &state.pairing_cache, state.http_client.clone()).await
+}
+
+/// Cache-backed async counterpart of [`content_sync_target_parts`] for tasks
+/// that hold `Arc<Database>`, `Arc<PairingCache>`, and `Arc<reqwest::Client>`
+/// (e.g. `run_initial_sync`, `subscribe_content_sync`).
+async fn content_sync_target_cached(
+    db: &Arc<medical_db::Database>,
+    pairing_cache: &Arc<state::PairingCache>,
+    http_client: Arc<reqwest::Client>,
+) -> Option<(PairedConnection, String, Arc<reqwest::Client>)> {
+    // Gate 1: user opt-in (offloaded SQLite read).
+    let Ok(config) = crate::commands::load_app_config(db, "content sync").await else {
+        tracing::debug!("content sync skipped: could not load settings");
+        return None;
+    };
+    if !config.sync_content {
+        tracing::debug!("content sync skipped: sync_content is disabled in settings");
+        return None;
+    }
+    // Gate 2: paired connection with Tailscale + vocab port (cached).
+    let Some(conn) = pairing_cache.load_paired_connection().await else {
+        tracing::debug!("content sync skipped: not paired with an office server");
+        return None;
+    };
+    if conn.ports.vocab.is_none() {
+        tracing::debug!(
+            "content sync skipped: paired connection has no vocab port (server predates content sync?)"
+        );
+        return None;
+    }
+    if conn.tailscale.is_none() {
+        tracing::debug!(
+            "content sync skipped: paired connection has no Tailscale address \
+             (re-pair, or ensure the server advertises Tailscale)"
+        );
+        return None;
+    }
+    // Gate 3: bearer token (cached).
+    let Some(bearer) = pairing_cache.load_sharing_bearer().await else {
+        tracing::debug!("content sync skipped: no sharing bearer token (unpaired?)");
+        return None;
+    };
+    Some((conn, bearer, http_client))
 }
 
 /// Same gates as [`content_sync_target`], split out for `spawn_blocking`
@@ -511,15 +550,15 @@ const AUDIO_FETCH_SKIP_CAP: usize = 100;
 /// [`AUDIO_FETCH_SKIP_CAP`]).
 type AudioFetchSkips = Vec<(String, u64)>;
 
-/// The typed "no audio on the server" outcome the audio GET endpoint
-/// returns via `ContentRemote::fetch_audio` (whose error surface is
-/// stringly `AppError::Other`, so the discriminator is the producer's
-/// message). This is the ONLY failure shape that may enter the skip set: a
-/// transport/auth/5xx failure is potentially transient and must retry next
-/// cycle, while "row exists, file never arrives" is the permanent shape
-/// that head-of-line blocks later rows.
-fn is_no_audio_on_server(err: &AppError) -> bool {
-    err.to_string().contains("no audio on the office server")
+/// Classify the typed "no audio on the server" outcome returned by
+/// [`crate::content_remote::ContentRemote::fetch_audio`].
+///
+/// Only [`RemoteError::AudioNotFound`] may enter the skip set: transport,
+/// auth, and 5xx failures are potentially transient and must retry next cycle,
+/// while "row exists, file never arrives" is the permanent shape that
+/// head-of-line blocks later rows.
+fn is_no_audio_on_server(err: &RemoteError) -> bool {
+    matches!(err, RemoteError::AudioNotFound)
 }
 
 /// Record one consecutive "no audio on the server" miss for `rec_id`:
@@ -779,7 +818,7 @@ async fn run_sync<R: tauri::Runtime>(
     // and write errors are logged and don't abort the sync (limit 10 per
     // cycle to bound latency); a DB-level selection failure still fails
     // the round so the cursor doesn't advance past unmerged state.
-    sync_fetch_missing_audio(&db, data_dir, &remote.client).await?;
+    sync_fetch_missing_audio_with_remote(&db, data_dir, remote).await?;
 
     // ── Push ────────────────────────────────────────────────────────────
     // Use a SEPARATE push cursor (independent from the pull cursor) so that
@@ -1085,44 +1124,10 @@ async fn drain_audio_uploads<F, Fut>(
 /// the round; a DB-level selection failure propagates to the caller (the
 /// round fails and retries, matching the pre-extraction behavior).
 ///
-/// Rows the server answers "no audio on the server" enter the persisted
+/// Rows the server answers [`RemoteError::AudioNotFound`] enter the persisted
 /// skip set (see [`AUDIO_FETCH_SKIP_CAP`]) so a permanently-missing blob
 /// cannot head-of-line block the later rows behind it; every other failure
 /// shape retries next cycle.
-async fn sync_fetch_missing_audio(
-    db: &Arc<Database>,
-    data_dir: &std::path::Path,
-    client: &std::sync::Arc<reqwest::Client>,
-) -> AppResult<()> {
-    let audio_conn = crate::state::load_paired_connection_offload().await;
-    let audio_tailscale = audio_conn.as_ref().and_then(|c| c.tailscale.clone());
-    let audio_vocab_port = audio_conn.as_ref().and_then(|c| c.ports.vocab);
-    let audio_bearer = crate::state::load_sharing_bearer_offload().await;
-    let (Some(ts), Some(vp), Some(bearer)) = (audio_tailscale, audio_vocab_port, audio_bearer)
-    else {
-        return Ok(());
-    };
-    let audio_conn = crate::commands::sharing::PairedConnection {
-        lan: None,
-        tailscale: Some(ts),
-        ports: medical_sharing::qr::PairPorts {
-            ollama: 0,
-            whisper: 0,
-            pairing: 0,
-            lmstudio: None,
-            omlx: None,
-            vocab: Some(vp),
-        },
-        label: String::new(),
-    };
-    let remote_for_audio =
-        crate::content_remote::ContentRemote::from(&audio_conn, Some(bearer), Arc::clone(client));
-    let Some(audio_remote) = remote_for_audio else {
-        return Ok(());
-    };
-    sync_fetch_missing_audio_with_remote(db, data_dir, &audio_remote).await
-}
-
 async fn sync_fetch_missing_audio_with_remote(
     db: &Arc<Database>,
     data_dir: &std::path::Path,
@@ -1265,7 +1270,7 @@ async fn sync_fetch_missing_audio_with_remote(
             }
             Err(e) => {
                 tracing::debug!(
-                    error_kind = app_error_kind(&e),
+                    error_kind = e.kind_str(),
                     "sync: audio fetch failed (may not be available yet)"
                 );
             }
@@ -1322,7 +1327,9 @@ pub async fn sync_content_now(
     // Self-heal: backfill a missing Tailscale address before re-evaluating
     // the sync gate. Only runs when the paired connection doesn't already
     // have a Tailscale address, avoiding up to 5s latency per sync.
-    if state::load_paired_connection_offload()
+    if state
+        .pairing_cache
+        .load_paired_connection()
         .await
         .and_then(|c| c.tailscale)
         .is_none()
@@ -1375,44 +1382,38 @@ pub async fn run_initial_sync(app: tauri::AppHandle, db: Arc<Database>) {
     // sync_content_now. This is critical: without it, two concurrent sync
     // rounds could read the same cursor, double-merge, and interleave
     // writes at the SQLite level.
-    let sync_lock = app
-        .state::<crate::state::AppState>()
-        .content_sync_lock
-        .clone();
-    let data_dir = app.state::<crate::state::AppState>().data_dir.clone();
+    let app_state = app.state::<crate::state::AppState>();
+    let sync_lock = app_state.content_sync_lock.clone();
+    let data_dir = app_state.data_dir.clone();
+    let pairing_cache = Arc::clone(&app_state.pairing_cache);
+    let http_client = Arc::clone(&app_state.http_client);
     let _guard = sync_lock.lock().await;
 
-    // Re-evaluate the gates without an AppState: load config + pairing from
-    // disk directly. This mirrors content_sync_target but against raw state
-    // helpers since AppState may not be fully wired yet at the call site.
-    let config = crate::commands::settings::load_config_sync(&db).ok();
-    let enabled = config.map(|c| c.sync_content).unwrap_or(false);
+    let enabled = crate::commands::load_app_config(&db, "content sync")
+        .await
+        .map(|c| c.sync_content)
+        .unwrap_or(false);
     if !enabled {
         return;
     }
 
     // Self-heal: if paired over LAN without a Tailscale address, probe the
     // server's /info endpoint to backfill it before the Tailscale gate below.
-    // Runs on every startup so it retries until the server is reachable.
-    let _ = crate::commands::sharing::pairing::backfill_tailscale().await;
-
-    let Some(conn) = state::load_paired_connection_offload().await else {
-        return;
-    };
-    if conn.ports.vocab.is_none() || conn.tailscale.is_none() {
-        return;
+    // Runs on startup so it retries until the server is reachable.
+    if pairing_cache
+        .load_paired_connection()
+        .await
+        .and_then(|c| c.tailscale)
+        .is_none()
+    {
+        let _ = crate::commands::sharing::pairing::backfill_tailscale().await;
     }
-    let Some(bearer) = state::load_sharing_bearer_offload().await else {
+
+    let Some((conn, bearer, http_client)) =
+        content_sync_target_cached(&db, &pairing_cache, http_client).await
+    else {
         return;
     };
-    let http_client = Arc::new(
-        reqwest::Client::builder()
-            .pool_max_idle_per_host(4)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new()),
-    );
 
     let remote = match crate::content_remote::ContentRemote::from(&conn, Some(bearer), http_client)
     {
@@ -1484,129 +1485,37 @@ pub async fn subscribe_content_sync(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> AppResult<()> {
-    // When the gates fail (unpaired / sync disabled), cancel any existing
-    // subscriber rather than leaving it reconnecting with stale credentials.
-    // The probe result is otherwise unused — the spawned task re-resolves
-    // the target (connection + fresh bearer) on EVERY reconnect.
-    if content_sync_target(&state).await.is_none() {
-        return crate::commands::swap_sse_cancel_token(
-            &state.content_sse_cancel,
-            "content_sse_cancel",
-            None,
-        );
-    }
-
-    // Cancel any existing SSE subscriber task before spawning a new one (H1).
-    let cancel_token = tokio_util::sync::CancellationToken::new();
-    crate::commands::swap_sse_cancel_token(
-        &state.content_sse_cancel,
-        "content_sse_cancel",
-        Some(cancel_token.clone()),
-    )?;
-
-    let mut backoff = Duration::from_secs(5);
     let db_for_task = Arc::clone(&state.db);
-    let http_for_task = state.http_client.clone();
-    tokio::spawn(async move {
-        loop {
-            if cancel_token.is_cancelled() {
-                break;
+    let pairing_cache = Arc::clone(&state.pairing_cache);
+    let http_for_resolve = Arc::clone(&state.http_client);
+    let http_for_connect = Arc::clone(&state.http_client);
+    start_sse_subscriber(
+        app,
+        &state.content_sse_cancel,
+        SseSubscriberConfig {
+            label: "content",
+            event_name: "content-changed",
+            cancel_slot_label: "content_sse_cancel",
+        },
+        move || {
+            let db = Arc::clone(&db_for_task);
+            let cache = Arc::clone(&pairing_cache);
+            let http = Arc::clone(&http_for_resolve);
+            async move {
+                content_sync_target_cached(&db, &cache, http)
+                    .await
+                    .map(|(conn, bearer, _)| (conn, bearer))
             }
-            // Re-evaluate the sync target on EVERY reconnect: pairing may
-            // have changed since the last connection (re-pair issued a new
-            // token, a revoke killed the old one, sync was disabled). The
-            // subscribe_events_async contract requires exactly this — a
-            // captured subscribe-time connection+bearer 401-loops with
-            // dead credentials forever.
-            let target = tokio::task::spawn_blocking({
-                let db = Arc::clone(&db_for_task);
-                let http_client = http_for_task.clone();
-                move || content_sync_target_parts(&db, http_client)
-            })
-            .await
-            .ok()
-            .flatten();
-            let Some((conn_owned, bearer, http_client)) = target else {
-                // Unpaired / sync disabled / no token — nothing to
-                // subscribe to anymore. Exit instead of looping.
-                tracing::info!("content SSE: sync target no longer available; subscriber exiting");
-                break;
-            };
-            let remote = match crate::content_remote::ContentRemote::from(
-                &conn_owned,
-                Some(bearer.clone()),
-                http_client.clone(),
-            ) {
-                Some(r) => r,
-                None => {
-                    tracing::warn!("content SSE target unavailable, retrying");
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                    continue;
-                }
-            };
-            match remote.subscribe_events_async().await {
-                Ok(resp) => {
-                    tracing::info!("content SSE subscription connected");
-                    backoff = Duration::from_secs(5);
-                    let mut stream = resp.bytes_stream();
-                    // Buffer for incomplete SSE lines. TCP chunks can split a
-                    // `data: changed\n` across two reads; without buffering,
-                    // the split halves would never match and notifications
-                    // would be silently dropped.
-                    let mut sse_buffer = String::new();
-                    loop {
-                        // Cancellation must interrupt a healthy stream too —
-                        // the server keep-alives the SSE connection
-                        // indefinitely, so a reconnect-boundary check alone
-                        // never fires.
-                        tokio::select! {
-                            _ = cancel_token.cancelled() => break,
-                            chunk = stream.next() => {
-                                let bytes = match chunk {
-                                    Some(Ok(b)) => b,
-                                    Some(Err(_)) => {
-                                        tracing::warn!("content SSE chunk error");
-                                        break;
-                                    }
-                                    None => break,
-                                };
-                                sse_buffer.push_str(&String::from_utf8_lossy(&bytes));
-                                // Normalize CRLF to LF so the \n\n split works
-                                // regardless of whether intermediaries
-                                // (proxies, Tailscale) upgrade to CRLF.
-                                if sse_buffer.contains("\r\n") {
-                                    sse_buffer = sse_buffer.replace("\r\n", "\n");
-                                }
-                                // SSE events are separated by blank lines
-                                // (\n\n). Process only complete events.
-                                while let Some(idx) = sse_buffer.find("\n\n") {
-                                    let event = sse_buffer[..idx].to_string();
-                                    sse_buffer = sse_buffer[idx + 2..].to_string();
-                                    for line in event.lines() {
-                                        if line.starts_with("data: changed") {
-                                            let _ = app.emit("content-changed", ());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    tracing::info!("content SSE stream ended, reconnecting");
-                }
-                Err(e) => tracing::warn!(
-                    error_kind = app_error_kind(&e),
-                    "content SSE subscription failed, reconnecting"
-                ),
+        },
+        move |conn, bearer| {
+            let http = Arc::clone(&http_for_connect);
+            async move {
+                let remote = crate::content_remote::ContentRemote::from(&conn, Some(bearer), http)?;
+                Some(remote.subscribe_events().await)
             }
-            tokio::select! {
-                _ = cancel_token.cancelled() => break,
-                _ = tokio::time::sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(30));
-        }
-    });
-    Ok(())
+        },
+    )
+    .await
 }
 
 // ── Task 13: Audio commands ──────────────────────────────────────────────
@@ -2779,20 +2688,85 @@ mod tests {
         );
     }
 
-    /// The skip set only ever records the typed "no audio on the server"
-    /// 404 — transport/auth/5xx failures must retry next cycle instead of
-    /// silently suppressing the row.
+    /// The skip set classifies missing audio strictly by the typed
+    /// [`RemoteError::AudioNotFound`] variant — NEVER by matching prose
+    /// substrings. Even a `Transport` or `HttpStatus` error carrying the exact
+    /// legacy wording must NOT be misclassified as `AudioNotFound`.
     #[test]
-    fn is_no_audio_on_server_matches_only_the_typed_404_wording() {
-        assert!(is_no_audio_on_server(&AppError::Other(
-            "content audio fetch: no audio on the office server for this recording".into()
+    fn is_no_audio_on_server_matches_only_typed_audio_not_found_variant() {
+        assert!(is_no_audio_on_server(&RemoteError::AudioNotFound));
+        assert!(!is_no_audio_on_server(&RemoteError::HttpStatus {
+            status: reqwest::StatusCode::NOT_FOUND,
+            message: "content audio fetch: no audio on the office server for this recording".into(),
+        }));
+        assert!(!is_no_audio_on_server(&RemoteError::Transport(
+            "no audio on the office server".into(),
         )));
-        assert!(!is_no_audio_on_server(&AppError::Other(
-            "content audio fetch: HTTP 500".into()
-        )));
-        assert!(!is_no_audio_on_server(&AppError::Other(
-            "content audio fetch: office server does not support content sync (update it to a later release)".into()
-        )));
+        assert!(!is_no_audio_on_server(&RemoteError::Unauthorized));
+        assert!(!is_no_audio_on_server(&RemoteError::HttpStatus {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            message: "content audio fetch: HTTP 500".into(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn content_sync_target_cached_short_circuits_before_keychain_when_disabled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStringProvider {
+            reads: Arc<AtomicUsize>,
+        }
+        impl medical_security::keychain::StringSecretProvider for CountingStringProvider {
+            fn get_string(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<Option<String>> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(Some("bearer-token".into()))
+            }
+            fn set_string(
+                &self,
+                _account: &str,
+                _secret: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+            fn delete_string(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+        }
+
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                medical_security::keychain::clear_test_string_provider();
+            }
+        }
+
+        let _app_data_guard = crate::commands::sharing::test_app_data_guard().await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        medical_security::keychain::set_test_string_provider(CountingStringProvider {
+            reads: Arc::clone(&reads),
+        });
+        let _clear = ClearOnDrop;
+
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let cache = Arc::new(state::PairingCache::new());
+        let client = Arc::new(reqwest::Client::new());
+        // Default AppConfig has `sync_content == false`.
+        assert!(
+            content_sync_target_cached(&db, &cache, client)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "content_sync_target_cached must short-circuit before touching OS keychain when sync_content is false"
+        );
     }
 
     /// A skip must never outlive its usefulness: entries whose rows are no

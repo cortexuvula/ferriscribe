@@ -1,6 +1,5 @@
 <script lang="ts">
   import { pipeline, type PipelineStage } from '../../stores/pipeline.svelte';
-  import { generation } from '../../stores/generation.svelte';
   import { generationProgressText } from '../../utils/generationStats';
   import { formatTokensPerSecond } from '../../utils/format';
   import { resolveIcdCodes, billingCodesLabel } from '../../icd';
@@ -71,6 +70,7 @@
       case 'transcribing': return 'Transcribing audio...';
       case 'generating_soap': return 'Generating SOAP note...';
       case 'completed': return 'SOAP note ready';
+      case 'cancelled': return 'Processing cancelled';
       case 'failed': return 'Pipeline failed';
       case 'draft_retained': return 'SOAP not applied — saved as a review draft';
       case 'preservation_failed': return 'SOAP could not be saved';
@@ -80,10 +80,14 @@
 
   // Live clock for the pipeline-elapsed counter. Ticks once per second while
   // a pipeline is in flight, then stops so we don't burn a timer forever.
+  // Narrowed to a boolean `$derived` so 500ms progress ticks replacing
+  // `pipeline.state.current` don't tear down and recreate the 1s interval.
   let nowMs = $state(Date.now());
+  const isRunning = $derived(
+    pipeline.state.current !== null && pipeline.state.current.finishedAt === null,
+  );
   $effect(() => {
-    const cur = pipeline.state.current;
-    if (!cur || cur.finishedAt !== null) return;
+    if (!isRunning) return;
     nowMs = Date.now();
     const id = setInterval(() => { nowMs = Date.now(); }, 1000);
     return () => clearInterval(id);
@@ -138,8 +142,8 @@
 
     <p class="pipeline-label">{stageLabel(pipeline.state.current.stage)}</p>
 
-    {#if pipeline.state.current.stage === 'generating_soap' && generation.state.progress}
-      <p class="pipeline-progress">{generationProgressText(generation.state.progress)}</p>
+    {#if pipeline.state.current.stage === 'generating_soap' && pipeline.state.current.progress}
+      <p class="pipeline-progress">{generationProgressText(pipeline.state.current.progress)}</p>
     {/if}
 
     <p class="pipeline-elapsed">
@@ -190,6 +194,12 @@
           <IcdCodeList codes={icdCodes} label={billingCodesLabel(settings.state.icd_version, icdCodes)} />
         </div>
       {/if}
+    {/if}
+
+    {#if pipeline.state.current.stage === 'cancelled'}
+      <div class="post-actions">
+        <button class="btn-secondary" onclick={onRetry}>Retry</button>
+      </div>
     {/if}
 
     {#if pipeline.state.current.stage === 'failed'}

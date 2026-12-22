@@ -334,3 +334,169 @@ describe('pipeline duplicate-launch guard, PHI logging, cleanup & listener lifec
     await pipeline.init();
   });
 });
+
+describe('pipeline live generation progress stats', () => {
+  beforeEach(async () => {
+    selectRecordingMock.mockReset();
+    selectRecordingMock.mockResolvedValue(undefined);
+    recordingsLoadMock.mockReset();
+    recordingsLoadMock.mockResolvedValue(undefined);
+    processRecordingMock.mockReset();
+    processRecordingMock.mockResolvedValue({});
+    recordingsState.selectedRecording = null;
+    logInfo.mockReset();
+    logError.mockReset();
+    pipeline.reset();
+    await pipeline.init();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const sampleStats = { tokens: 128, elapsed_ms: 4000, tokens_per_second: 32.0 };
+  const updatedStats = { tokens: 256, elapsed_ms: 6000, tokens_per_second: 42.7 };
+
+  it('tracks live progress for an active recording in generating_soap and ignores unrelated recordings', () => {
+    pipeline.launch('rec-1');
+    expect(pipeline.state.current?.progress).toBeNull();
+    expect(pipeline.state.active['rec-1'].progress).toBeNull();
+
+    // Ignored while still transcribing (not yet in generating_soap).
+    pipeline.setProgressStats('rec-1', sampleStats);
+    expect(pipeline.state.current?.progress).toBeNull();
+
+    // Enter generating_soap -> progress stats update both active and current.
+    capturedHandler!({ payload: { recording_id: 'rec-1', stage: 'generating_soap' } });
+    pipeline.setProgressStats('rec-1', sampleStats);
+    expect(pipeline.state.active['rec-1'].progress).toEqual(sampleStats);
+    expect(pipeline.state.current?.progress).toEqual(sampleStats);
+
+    // Subsequent streaming ticks overwrite with latest stats.
+    pipeline.setProgressStats('rec-1', updatedStats);
+    expect(pipeline.state.current?.progress).toEqual(updatedStats);
+
+    // Unrelated recording events are ignored and do not create phantom entries.
+    pipeline.setProgressStats('rec-unrelated', sampleStats);
+    expect(pipeline.state.active['rec-unrelated']).toBeUndefined();
+    expect(pipeline.state.current?.progress).toEqual(updatedStats);
+
+    // Explicit null clears live stats while remaining in generating_soap.
+    pipeline.setProgressStats('rec-1', null);
+    expect(pipeline.state.active['rec-1'].progress).toBeNull();
+    expect(pipeline.state.current?.progress).toBeNull();
+  });
+
+  it('updates a background pipeline entry without mutating a different current pipeline', () => {
+    pipeline.launch('rec-1');
+    capturedHandler!({ payload: { recording_id: 'rec-1', stage: 'generating_soap' } });
+    pipeline.launch('rec-2');
+    capturedHandler!({ payload: { recording_id: 'rec-2', stage: 'generating_soap' } });
+
+    pipeline.setProgressStats('rec-1', sampleStats);
+    expect(pipeline.state.active['rec-1'].progress).toEqual(sampleStats);
+    expect(pipeline.state.current?.recordingId).toBe('rec-2');
+    expect(pipeline.state.current?.progress).toBeNull();
+  });
+
+  it.each(['completed', 'cancelled', 'failed', 'draft_retained', 'preservation_failed'] as const)(
+    'clears progress when transitioning to terminal stage %s and ignores late stats',
+    (terminalStage) => {
+      pipeline.launch('rec-1');
+      capturedHandler!({ payload: { recording_id: 'rec-1', stage: 'generating_soap' } });
+      pipeline.setProgressStats('rec-1', sampleStats);
+      expect(pipeline.state.current?.progress).toEqual(sampleStats);
+
+      capturedHandler!({
+        payload: {
+          recording_id: 'rec-1',
+          stage: terminalStage,
+          ...(terminalStage === 'failed' ? { error: 'boom' } : {}),
+        },
+      });
+      expect(pipeline.state.active['rec-1'].progress).toBeNull();
+      expect(pipeline.state.current?.progress).toBeNull();
+
+      // Late streaming events after terminal transition must not repopulate progress.
+      pipeline.setProgressStats('rec-1', updatedStats);
+      expect(pipeline.state.active['rec-1'].progress).toBeNull();
+      expect(pipeline.state.current?.progress).toBeNull();
+    },
+  );
+
+  it('clears progress when processRecording command rejects', async () => {
+    let rejectRun!: (err: Error) => void;
+    processRecordingMock.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectRun = reject; }),
+    );
+    pipeline.launch('rec-1');
+    capturedHandler!({ payload: { recording_id: 'rec-1', stage: 'generating_soap' } });
+    pipeline.setProgressStats('rec-1', sampleStats);
+    expect(pipeline.state.current?.progress).toEqual(sampleStats);
+
+    rejectRun(new Error('backend failure'));
+    await vi.waitFor(() => expect(pipeline.state.active['rec-1']?.stage).toBe('failed'));
+    expect(pipeline.state.active['rec-1'].progress).toBeNull();
+    expect(pipeline.state.current?.progress).toBeNull();
+  });
+
+  it('clears progress on reset()', () => {
+    pipeline.launch('rec-1');
+    capturedHandler!({ payload: { recording_id: 'rec-1', stage: 'generating_soap' } });
+    pipeline.setProgressStats('rec-1', sampleStats);
+    expect(pipeline.state.current?.progress).toEqual(sampleStats);
+
+    pipeline.reset();
+    expect(pipeline.state.current).toBeNull();
+    expect(pipeline.state.active).toEqual({});
+  });
+
+  it('treats pipeline-progress stage "cancelled" as terminal: freezes clock, clears progress, logs info, refreshes recordings, and schedules cleanup', () => {
+    vi.useFakeTimers();
+    pipeline.launch('rec-cancel-evt');
+    capturedHandler!({ payload: { recording_id: 'rec-cancel-evt', stage: 'generating_soap' } });
+    pipeline.setProgressStats('rec-cancel-evt', sampleStats);
+
+    capturedHandler!({ payload: { recording_id: 'rec-cancel-evt', stage: 'cancelled' } });
+
+    const entry = pipeline.state.active['rec-cancel-evt'];
+    expect(entry.stage).toBe('cancelled');
+    expect(entry.error).toBeNull();
+    expect(entry.progress).toBeNull();
+    expect(entry.finishedAt).not.toBeNull();
+    expect(pipeline.state.current?.stage).toBe('cancelled');
+    expect(logInfo).toHaveBeenCalledWith('Pipeline cancelled', { recording_id: 'rec-cancel-evt' });
+    expect(logError).not.toHaveBeenCalled();
+    expect(recordingsLoadMock).toHaveBeenCalledTimes(1);
+    expect(selectRecordingMock).not.toHaveBeenCalled();
+
+    // 30s cleanup removes the cancelled entry from active map.
+    vi.advanceTimersByTime(30_000);
+    expect(pipeline.state.active['rec-cancel-evt']).toBeUndefined();
+  });
+
+  it('handles AppError::Cancelled rejection cleanly without overwriting stage to failed or calling log.error', async () => {
+    vi.useFakeTimers();
+    let rejectRun!: (err: unknown) => void;
+    processRecordingMock.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectRun = reject; }),
+    );
+    pipeline.launch('rec-cancel-rej');
+    capturedHandler!({ payload: { recording_id: 'rec-cancel-rej', stage: 'generating_soap' } });
+    pipeline.setProgressStats('rec-cancel-rej', sampleStats);
+
+    rejectRun({ kind: 'Cancelled', message: 'Operation cancelled' });
+    await vi.waitFor(() => expect(pipeline.state.active['rec-cancel-rej']?.stage).toBe('cancelled'));
+
+    const entry = pipeline.state.active['rec-cancel-rej'];
+    expect(entry.error).toBeNull();
+    expect(entry.progress).toBeNull();
+    expect(entry.finishedAt).not.toBeNull();
+    expect(pipeline.state.current?.stage).toBe('cancelled');
+    expect(logInfo).toHaveBeenCalledWith('Pipeline cancelled', { recordingId: 'rec-cancel-rej' });
+    expect(logError).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(30_000);
+    expect(pipeline.state.active['rec-cancel-rej']).toBeUndefined();
+  });
+});

@@ -4,6 +4,7 @@ use medical_core::error::{AppError, AppResult};
 use medical_core::types::PatientContext;
 use medical_db::content_identity::ContentField;
 use medical_processing::document_generator;
+use tokio_util::sync::CancellationToken;
 
 use crate::state::AppState;
 
@@ -35,7 +36,7 @@ pub async fn generate_referral(
     patient_context: Option<PatientContext>,
 ) -> AppResult<super::GenerationOutcome> {
     // One generation per recording at a time (see acquire_generation_lock).
-    let _generation_lock = acquire_generation_lock(&state, &recording_id)?;
+    let (_generation_lock, cancel_token) = acquire_generation_lock(&state, &recording_id)?;
 
     if let Some(ref pc) = patient_context {
         validate_patient_context(pc)?;
@@ -53,6 +54,7 @@ pub async fn generate_referral(
         context.as_deref(),
         patient_context.as_ref(),
         folded.clone(),
+        &cancel_token,
     );
     run_generation_command(&app, &recording_id, "referral", folded.as_deref(), inner).await
 }
@@ -61,7 +63,7 @@ pub async fn generate_referral(
 /// (tests pass `None` — progress events are skipped; everything else,
 /// including the provenance write, runs identically).
 #[allow(clippy::too_many_arguments)]
-async fn generate_referral_inner(
+pub(crate) async fn generate_referral_inner(
     state: &AppState,
     app: Option<&tauri::AppHandle>,
     recording_id: &str,
@@ -70,7 +72,12 @@ async fn generate_referral_inner(
     raw_context: Option<&str>,
     patient_context: Option<&PatientContext>,
     folded: Option<String>,
+    cancel: &CancellationToken,
 ) -> AppResult<super::GenerationOutcome> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+
     // C2: reserve a bounded retry-capacity slot BEFORE any inference. A
     // full pool refuses the new producer start cleanly here — never an
     // eviction of an unpersisted draft later.
@@ -82,26 +89,36 @@ async fn generate_referral_inner(
     // coordinated Quit/Restart while LLM inference is still cancellable.
     retry_reservation.mark_pre_inference();
 
-    let (recording, settings, config) =
-        load_recording_and_settings(&state.db, recording_id).await?;
+    let (recording, settings, config) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = load_recording_and_settings(&state.db, recording_id) => res?,
+    };
 
     // Same generation-time cap every custom prompt gets — covers configs
     // that arrived via sync.
     ensure_prompt_within_cap(settings.custom_referral_prompt.as_deref(), "referral")?;
-    let specialty_body = resolve_specialty_prompt(state, &config, PackDocType::Referral).await?;
+    let specialty_body = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = resolve_specialty_prompt(state, &config, PackDocType::Referral) => res?,
+    };
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     // Referral generation only reads `soap_note` (never `transcript`).
-    let referral_start = super::e2_publish::capture_start_snapshot_async(
-        &state.db,
-        recording.id,
-        ContentField::Referral,
-        &[ContentField::SoapNote],
-        &settings.ai_provider,
-        &settings.model,
-        "referral",
-    )
-    .await?;
+    let referral_start = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = super::e2_publish::capture_start_snapshot_async(
+            &state.db,
+            recording.id,
+            ContentField::Referral,
+            &[ContentField::SoapNote],
+            &settings.ai_provider,
+            &settings.model,
+            "referral",
+        ) => res?,
+    };
 
     // C1: prompts/stats read the COHERENT captured snapshot — never the
     // earlier load (a clinician edit between load and capture must not
@@ -120,6 +137,7 @@ async fn generate_referral_inner(
         medical_core::preflight::CommandKind::GenerateReferral,
         "referral letter",
         "referral",
+        cancel,
         move |soap_note, settings| {
             document_generator::build_referral_prompt(
                 soap_note,
@@ -135,6 +153,10 @@ async fn generate_referral_inner(
         },
     )
     .await?;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
 
     // ── Stage17 E2: CAS publish-or-create-draft ────────────────────
     let mut metadata_patch = fresh_stats_patch(&captured, "referral");
@@ -158,6 +180,11 @@ async fn generate_referral_inner(
         "source_digest": source_digest,
     }))
     .unwrap_or_else(|_| "{}".into());
+
+    // Atomically honor a late cancellation and disarm further cancel requests
+    // before entering durable publication so `cancel_generation` can never
+    // return `Ok(true)` while the document is being committed.
+    super::helpers::commit_generation_to_publish(state, recording_id, cancel)?;
 
     // C1/C2: coordinator-owned publish (rendezvous → shared admission →
     // CAS → retry-memory conversion); dropping this future never orphans
@@ -223,6 +250,7 @@ pub(crate) async fn generate_referral_inner_for_test(
         inputs.context.as_deref(),
         inputs.patient_context.as_ref(),
         folded,
+        &CancellationToken::new(),
     )
     .await
     .map(|outcome| outcome.text)
@@ -258,6 +286,7 @@ mod preflight_tests {
             None,
             None,
             None,
+            &CancellationToken::new(),
         )
         .await;
         assert_endpoint_offline(result, "Ollama", start);
@@ -317,6 +346,7 @@ mod stats_tests {
             Some("Synthetic note"),
             Some(&pc),
             fold_structured_context(Some(&pc), Some("Synthetic note")),
+            &CancellationToken::new(),
         )
         .await
         .expect("referral generation succeeds")

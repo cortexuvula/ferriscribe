@@ -41,9 +41,9 @@ export default defineConfig({
       reporter: ['text', 'html', 'lcov'],
       include: ['src/**/*.{ts,svelte}'],
       exclude: ['src/**/*.test.ts', 'src/test-setup.*'],
-      // Floors, not targets — calibrated to just under the measured
-      // baseline (2026-08-25) so coverage drift fails CI instead of
-      // silently eroding. Ratchet up as the known gaps close.
+      // Floors, not targets — ratcheted to ~2 percentage points below the
+      // measured baseline (2026-12-22) so coverage drift fails CI instead of
+      // silently eroding. Ratchet up as additional gaps close.
       //
       // Must be an OBJECT: the global floors are the numeric properties and
       // each per-area floor is keyed by its glob. Vitest (4.x and 5.x alike)
@@ -52,35 +52,36 @@ export default defineConfig({
       // floors come out undefined — so an array-form gate is silently
       // ignored and `vitest --coverage` always exits 0.
       thresholds: {
-        // Workspace-wide floor (well-tested stores/utils mask these).
-        lines: 25,
-        statements: 25,
-        functions: 30,
-        branches: 20,
-        // Per-area floors (2026-09-02, measured baseline): without them the
-        // big component/page trees (Models, BackupWizard, EditorTab…) hide
-        // under the global average. Ratchet up as component tests land.
+        // Workspace-wide floor (2026-12-22; measured 80.68 / 78.56 / 77.95 / 68.24).
+        lines: 78,
+        statements: 76,
+        functions: 75,
+        branches: 66,
+        // Per-area floors (2026-12-22): without them the big component/page
+        // trees (Models, BackupWizard, EditorTab…) hide under the global
+        // average.
+        // Measured: 77.99 / 76.53 / 73.82 / 64.76.
         'src/lib/components/**': {
-          lines: 21,
-          statements: 24,
-          functions: 24,
-          branches: 12,
+          lines: 75,
+          statements: 74,
+          functions: 71,
+          branches: 62,
         },
+        // Measured: 66.11 / 66.39 / 67.40 / 56.53.
         'src/lib/pages/**': {
-          lines: 9,
-          statements: 12,
-          functions: 16,
-          branches: 5,
+          lines: 64,
+          statements: 64,
+          functions: 65,
+          branches: 54,
         },
-        // API wrapper floor (2026-09-08, measured 86.6/89.8/86.9 after the
-        // translation/support/letterAudiences wrapper tests landed): every
-        // new api module must arrive with its invoke-shape test instead of
-        // hiding under the global average.
+        // API wrapper floor (2026-12-22; measured 94.48 / 94.27 / 91.88 / 95.36):
+        // every new api module must arrive with its invoke-shape test instead
+        // of hiding under the global average.
         'src/lib/api/**': {
-          lines: 70,
-          statements: 70,
-          functions: 70,
-          branches: 70,
+          lines: 92,
+          statements: 92,
+          functions: 89,
+          branches: 93,
         },
       },
     },

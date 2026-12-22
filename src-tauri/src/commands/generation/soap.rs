@@ -6,6 +6,7 @@ use medical_core::error::{AppError, AppResult};
 use medical_core::types::PatientContext;
 use medical_db::content_identity::ContentField;
 use medical_processing::soap_generator::{self, SoapPromptConfig};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument};
 use uuid::Uuid;
 
@@ -41,8 +42,9 @@ pub async fn generate_soap(
 ) -> AppResult<super::GenerationOutcome> {
     // One generation per recording at a time — the pipeline and the
     // Generate/Record tabs go through different UI stores, so the backend
-    // enforces it. RAII guard releases on every exit path.
-    let _generation_lock = acquire_generation_lock(&state, &recording_id)?;
+    // enforces it. RAII guard releases on every exit path and exposes a
+    // CancellationToken so `cancel_generation` can abort an in-flight run.
+    let (_generation_lock, cancel_token) = acquire_generation_lock(&state, &recording_id)?;
 
     // Reject a malformed structured context up front.
     if let Some(ref pc) = patient_context {
@@ -65,17 +67,19 @@ pub async fn generate_soap(
     // completed, draft_retained, preservation_failed, failed) so it can
     // emit the truthful status for DraftRetained/PreservationFailed without
     // the outer wrapper emitting a misleading "completed".
-    generate_soap_inner(
+    generate_soap_inner_cancellable(
         &state,
         Some(&app),
         &recording_id,
         template.as_deref(),
         context.as_deref(),
         patient_context.as_ref(),
+        &cancel_token,
     )
     .await
 }
 
+#[cfg(test)]
 #[instrument(skip(state, app, context, patient_context), fields(recording_id = %recording_id))]
 pub(crate) async fn generate_soap_inner(
     state: &AppState,
@@ -85,6 +89,35 @@ pub(crate) async fn generate_soap_inner(
     context: Option<&str>,
     patient_context: Option<&PatientContext>,
 ) -> AppResult<super::GenerationOutcome> {
+    generate_soap_inner_cancellable(
+        state,
+        app,
+        recording_id,
+        template,
+        context,
+        patient_context,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+#[instrument(
+    skip(state, app, context, patient_context, cancel),
+    fields(recording_id = %recording_id)
+)]
+pub(crate) async fn generate_soap_inner_cancellable(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
+    recording_id: &str,
+    template: Option<&str>,
+    context: Option<&str>,
+    patient_context: Option<&PatientContext>,
+    cancel: &CancellationToken,
+) -> AppResult<super::GenerationOutcome> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+
     // C2: reserve a bounded retry-capacity slot BEFORE any inference. A
     // full pool refuses the new producer start cleanly here — never an
     // eviction of an unpersisted draft later. The reservation is MOVED into
@@ -99,8 +132,11 @@ pub(crate) async fn generate_soap_inner(
     // `run_producer_publish` below.
     retry_reservation.mark_pre_inference();
 
-    let (recording, settings, config) =
-        load_recording_and_settings(&state.db, recording_id).await?;
+    let (recording, settings, config) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = load_recording_and_settings(&state.db, recording_id) => res?,
+    };
 
     // A custom system prompt replaces the ~12K-char default wholesale;
     // bound it to the app-wide user-text budget so a pathological paste
@@ -136,6 +172,7 @@ pub(crate) async fn generate_soap_inner(
         context,
         patient_context,
         retry_reservation,
+        cancel,
     )
     .await;
     match result {
@@ -172,18 +209,25 @@ async fn generate_soap_after_started(
     context: Option<&str>,
     patient_context: Option<&PatientContext>,
     mut reservation: RetryReservation,
+    cancel: &CancellationToken,
 ) -> AppResult<super::GenerationOutcome> {
     // Capture frozen dispatch FIRST and preflight that exact bound target so
     // concurrent config/sharing mutations cannot desynchronize preflight and inference.
-    let dispatch =
-        crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider).await?;
-    crate::commands::providers::preflight_ai_dispatch(
-        state,
-        medical_core::preflight::CommandKind::GenerateSoap,
-        config,
-        &dispatch,
-    )
-    .await?;
+    let dispatch = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider) => res?,
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::providers::preflight_ai_dispatch(
+            state,
+            medical_core::preflight::CommandKind::GenerateSoap,
+            config,
+            &dispatch,
+        ) => res?,
+    };
     let provider = dispatch.provider;
 
     // ── Stage17 R3 (C1): COHERENT start capture at real execution start.
@@ -192,16 +236,19 @@ async fn generate_soap_after_started(
     // so a clinician edit during the awaited preflight/provider work can
     // never feed stale text to inference while newer identities certify it.
     let model_name = settings.model.clone();
-    let soap_start = super::e2_publish::capture_start_snapshot_async(
-        &state.db,
-        recording.id,
-        ContentField::SoapNote,
-        &[ContentField::Transcript],
-        provider.name(),
-        &model_name,
-        "soap",
-    )
-    .await?;
+    let soap_start = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = super::e2_publish::capture_start_snapshot_async(
+            &state.db,
+            recording.id,
+            ContentField::SoapNote,
+            &[ContentField::Transcript],
+            provider.name(),
+            &model_name,
+            "soap",
+        ) => res?,
+    };
     // C1: the transcript that feeds inference comes from the coherent
     // capture — never the earlier load.
     let transcript = require_transcript(&soap_start.recording_snapshot)?;
@@ -238,11 +285,17 @@ async fn generate_soap_after_started(
         "ICD candidate selection complete"
     );
 
+    let specialty_prompt = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = resolve_specialty_prompt(state, config, PackDocType::Soap) => res?,
+    };
+
     let prompt_config = SoapPromptConfig {
         template: soap_template,
         icd_version: settings.icd_version,
         custom_prompt: settings.custom_soap_prompt,
-        specialty_prompt: resolve_specialty_prompt(state, config, PackDocType::Soap).await?,
+        specialty_prompt,
         icd_candidates,
     };
 
@@ -265,7 +318,11 @@ async fn generate_soap_after_started(
     );
 
     let (response, generation_elapsed) =
-        stream_with_events(&provider, app, "soap", recording_id, request).await?;
+        stream_with_events(&provider, app, "soap", recording_id, request, cancel).await?;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
 
     let raw_soap = response.content;
     if raw_soap.is_empty() {
@@ -378,6 +435,11 @@ async fn generate_soap_after_started(
         "output_digest": output_digest,
     }))
     .unwrap_or_else(|_| "{}".into());
+
+    // Atomically honor a late cancellation and disarm further cancel requests
+    // before entering durable publication so `cancel_generation` can never
+    // return `Ok(true)` while the document is being committed.
+    super::helpers::commit_generation_to_publish(state, recording_id, cancel)?;
 
     // C1/C2: coordinator-owned publish task (rendezvous → admission →
     // CAS → retry-memory conversion). Promote the reservation to active

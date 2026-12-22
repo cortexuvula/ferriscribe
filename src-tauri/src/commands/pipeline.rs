@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, instrument, warn};
+use tracing::{error, info, instrument};
 use uuid::Uuid;
 
 use medical_core::error::{AppError, AppResult};
@@ -121,17 +121,24 @@ pub async fn process_recording(
 
     match transcript_result {
         Err(e) => {
-            error!(
-                recording_id = %rid,
-                error_kind = crate::phi_safe_log::app_error_kind(&e),
-                "Pipeline failed at transcription stage"
-            );
+            if matches!(e, AppError::Cancelled) {
+                info!(
+                    recording_id = %rid,
+                    "Pipeline cancelled during transcription stage"
+                );
+            } else {
+                error!(
+                    recording_id = %rid,
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
+                    "Pipeline failed at transcription stage"
+                );
+            }
             // Preserve EndpointOffline UX parity with `inner.rs`: the offline
             // dialog owns retry/switch-to-local, so suppress the terminal
-            // `failed` progress event (which would schedule UI cleanup).
-            if !matches!(e, AppError::EndpointOffline { .. }) {
-                let msg = e.to_string();
-                emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
+            // progress event. User cancellations emit `"cancelled"` rather
+            // than `"failed"` so no red error toast fires.
+            if let Some((stage, msg)) = stage_error_progress(&e) {
+                emit_progress(&app, &rid, stage, msg);
             }
             // Return the original typed error so the frontend receives a
             // structured {kind, message} payload instead of a plain string.
@@ -176,9 +183,11 @@ pub async fn process_recording(
     info!("Pipeline stage 1 complete: transcription succeeded");
 
     if cancel.is_cancelled() {
-        let msg = "Pipeline cancelled by user after transcription".to_string();
-        warn!("{msg}");
-        emit_progress(&app, &rid, job_stages::FAILED, Some(msg.clone()));
+        info!(
+            recording_id = %rid,
+            "Pipeline cancelled by user after transcription"
+        );
+        emit_progress(&app, &rid, super::generation::STATUS_CANCELLED, None);
         return Err(AppError::Cancelled);
     }
 
@@ -219,9 +228,11 @@ pub async fn process_recording(
     let soap_result = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
-            let msg = "Pipeline cancelled by user during SOAP generation".to_string();
-            warn!("{msg}");
-            emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
+            info!(
+                recording_id = %rid,
+                "Pipeline cancelled by user during SOAP generation"
+            );
+            emit_progress(&app, &rid, super::generation::STATUS_CANCELLED, None);
             return Err(AppError::Cancelled);
         }
         res = super::generation::soap::generate_soap(
@@ -283,17 +294,39 @@ pub async fn process_recording(
             Ok(final_result)
         }
         Err(e) => {
-            error!(
-                recording_id = %rid,
-                error_kind = crate::phi_safe_log::app_error_kind(&e),
-                "Pipeline failed at SOAP generation stage"
-            );
-            if !matches!(e, AppError::EndpointOffline { .. }) {
-                let msg = e.to_string();
-                emit_progress(&app, &rid, job_stages::FAILED, Some(msg));
+            if matches!(e, AppError::Cancelled) {
+                info!(
+                    recording_id = %rid,
+                    "Pipeline cancelled during SOAP generation stage"
+                );
+            } else {
+                error!(
+                    recording_id = %rid,
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
+                    "Pipeline failed at SOAP generation stage"
+                );
+            }
+            if let Some((stage, msg)) = stage_error_progress(&e) {
+                emit_progress(&app, &rid, stage, msg);
             }
             Err(e)
         }
+    }
+}
+
+/// Map a pipeline stage error to the terminal `pipeline-progress` `(stage, error)`
+/// payload to emit, or `None` when the event is intentionally suppressed.
+///
+/// - `AppError::Cancelled` emits `"cancelled"` with `error: None` (avoiding a
+///   red `"failed"` error toast and keeping mobile job status accurate).
+/// - `AppError::EndpointOffline` suppresses the terminal event because the
+///   offline dialog owns retry/switch-to-local.
+/// - All other errors emit `"failed"` with the error message.
+fn stage_error_progress(err: &AppError) -> Option<(&'static str, Option<String>)> {
+    match err {
+        AppError::Cancelled => Some((super::generation::STATUS_CANCELLED, None)),
+        AppError::EndpointOffline { .. } => None,
+        other => Some((job_stages::FAILED, Some(other.to_string()))),
     }
 }
 
@@ -579,5 +612,29 @@ mod tests {
             super::acquire_pipeline_cancel_slot(&cancels, "rec-1").is_ok(),
             "slot must be released on guard drop"
         );
+    }
+
+    #[test]
+    fn stage_error_progress_maps_cancelled_to_cancelled_not_failed() {
+        use medical_core::error::{AppError, OfflineReason, ServiceKind};
+        assert_eq!(
+            super::stage_error_progress(&AppError::Cancelled),
+            Some((super::super::generation::STATUS_CANCELLED, None)),
+            "cancelled pipeline stage must emit 'cancelled' with no error string"
+        );
+        assert_eq!(
+            super::stage_error_progress(&AppError::EndpointOffline {
+                service: ServiceKind::AiProvider,
+                endpoint: "http://127.0.0.1:11434".into(),
+                reason: OfflineReason::ConnectionRefused,
+                provider_name: "Ollama".into(),
+            }),
+            None,
+            "EndpointOffline must remain suppressed for the offline dialog"
+        );
+        let (stage, msg) = super::stage_error_progress(&AppError::Other("boom".into()))
+            .expect("ordinary error emits failed");
+        assert_eq!(stage, crate::job_stages::FAILED);
+        assert!(msg.as_deref().unwrap_or_default().contains("boom"));
     }
 }

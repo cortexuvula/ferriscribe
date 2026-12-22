@@ -24,6 +24,9 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 
 vi.mock('./api/export', () => ({
   exportAudio: vi.fn().mockResolvedValue(undefined),
+  exportPdf: vi.fn().mockResolvedValue([]),
+  exportDocx: vi.fn().mockResolvedValue([]),
+  exportFhir: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('./api/contentSync', () => ({
@@ -85,6 +88,14 @@ const mockSettingsNav = {
 };
 vi.mock('./stores/settingsNav.svelte', () => ({
   settingsNav: mockSettingsNav,
+}));
+
+vi.mock('./components/rich_editor/spellcheck/spellchecker', () => ({
+  getSpellchecker: () => ({
+    load: () => Promise.resolve(),
+    check: () => true,
+    checkWord: () => true,
+  }),
 }));
 
 // ── Recordings store mock ──────────────────────────────────────────────────
@@ -753,5 +764,163 @@ describe('EditorTab — saved transcript edit beats stale segments (contract lin
     expect(
       screen.getByText('Word timestamps could not be aligned reliably, so speaker labels were omitted'),
     ).toBeTruthy();
+  });
+});
+
+describe('EditorTab — Export wiring & header polish', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    await readySyntheticEditor(invoke as ReturnType<typeof vi.fn>, listen as ReturnType<typeof vi.fn>);
+    mockSelectedRecording = null;
+  });
+
+  afterEach(() => {
+    cleanup();
+    mockSelectedRecording = null;
+  });
+
+  it('hides Speed Read and Export document menu on transcript tab, and hides Refresh document when healthy', async () => {
+    mockSelectedRecording = makeRecording({
+      transcript: 'Synthetic transcript body.',
+      metadata: { diarization_outcome: 'off' },
+    });
+
+    const EditorTab = (await import('./pages/EditorTab.svelte')).default;
+    render(EditorTab, { tabId: 'transcript' as const });
+
+    expect(screen.queryByRole('button', { name: 'Speed Read' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Export$/i })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Export Audio' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Refresh/i })).toBeNull();
+  });
+
+  it('disables Export Audio and shows Exporting… while audio export is in flight', async () => {
+    mockSelectedRecording = makeRecording({
+      transcript: 'Synthetic transcript body.',
+      metadata: { diarization_outcome: 'off' },
+    });
+
+    const { save } = await import('@tauri-apps/plugin-dialog');
+    const { exportAudio } = await import('./api/export');
+    vi.mocked(save).mockResolvedValueOnce('/tmp/visit.wav');
+    let resolveExport!: () => void;
+    vi.mocked(exportAudio).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveExport = resolve;
+        }),
+    );
+
+    const EditorTab = (await import('./pages/EditorTab.svelte')).default;
+    render(EditorTab, { tabId: 'transcript' as const });
+
+    const btn = screen.getByRole('button', { name: 'Export Audio' }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    await fireEvent.click(btn);
+
+    const busyBtn = screen.getByRole('button', { name: 'Exporting…' }) as HTMLButtonElement;
+    expect(busyBtn.disabled).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(vi.mocked(exportAudio)).toHaveBeenCalledWith(RECORDING_ID, '/tmp/visit.wav');
+    });
+    resolveExport();
+    await vi.waitFor(() => {
+      const doneBtn = screen.getByRole('button', { name: 'Export Audio' }) as HTMLButtonElement;
+      expect(doneBtn.disabled).toBe(false);
+    });
+    expect(mockToasts.success).toHaveBeenCalledWith('Audio exported as WAV');
+  });
+
+  it('renders Speed Read and Export menu (with FHIR on SOAP, without FHIR on other doc tabs)', async () => {
+    mockSelectedRecording = makeRecording({
+      soap_note: 'S: Headache\nO: Normal\nA: Tension\nP: Rest',
+      referral: 'Dear Specialist,\nPlease evaluate.',
+      letter: 'Dear Patient,\nThank you.',
+      peer_discussion: 'Discussed case with colleague.',
+    });
+
+    const EditorTab = (await import('./pages/EditorTab.svelte')).default;
+
+    // SOAP tab: Speed Read + Export menu including FHIR
+    const soapView = render(EditorTab, { tabId: 'soap' as const });
+    expect(screen.getByRole('button', { name: 'Speed Read' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: /Export/i }));
+    expect(screen.getByRole('menuitem', { name: 'Export PDF' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Export DOCX' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Export FHIR' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Refresh/i })).toBeNull();
+    soapView.unmount();
+
+    // Referral / Letter / Peer Discussion: Speed Read + Export menu WITHOUT FHIR
+    for (const tabId of ['referral', 'letter', 'peer_discussion'] as const) {
+      const view = render(EditorTab, { tabId });
+      expect(screen.getByRole('button', { name: 'Speed Read' })).toBeTruthy();
+      await fireEvent.click(screen.getByRole('button', { name: /Export/i }));
+      expect(screen.getByRole('menuitem', { name: 'Export PDF' })).toBeTruthy();
+      expect(screen.getByRole('menuitem', { name: 'Export DOCX' })).toBeTruthy();
+      expect(screen.queryByRole('menuitem', { name: 'Export FHIR' })).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it('#87.1: disables ExportDocumentMenu with tooltip while edits are unsaved, saving, or failed, and re-enables once saved', async () => {
+    const { editorFrontier } = await import('./stores/editorFrontier');
+    mockSelectedRecording = makeRecording({
+      soap_note: 'S: Initial note',
+    });
+
+    const EditorTab = (await import('./pages/EditorTab.svelte')).default;
+    render(EditorTab, { tabId: 'soap' as const });
+
+    const exportBtn = () => screen.getByRole('button', { name: /^Export/i }) as HTMLButtonElement;
+    expect(exportBtn().disabled).toBe(false);
+
+    // Admit an edit without saving yet -> saveStatus === 'unsaved'
+    const target = editorFrontier.target(RECORDING_ID, 'soap_note');
+    expect(target).not.toBeNull();
+    editorFrontier.admit(target!, 'S: Updated dose to 5mg');
+
+    await vi.waitFor(() => {
+      expect(exportBtn().disabled).toBe(true);
+      expect(exportBtn().title).toBe('Wait for edits to finish saving before exporting');
+    });
+
+    // Trigger save with a held register_edit_operation -> saveStatus === 'saving'
+    const invokeMock = vi.mocked(invoke);
+    const origImpl = invokeMock.getMockImplementation();
+    let rejectRegister!: (err: Error) => void;
+    invokeMock.mockImplementation((...callArgs) => {
+      if (callArgs[0] === 'register_edit_operation') {
+        return new Promise((_res, rej) => {
+          rejectRegister = rej;
+        });
+      }
+      return origImpl ? origImpl(...callArgs) : Promise.resolve(undefined);
+    });
+
+    const failedSavePromise = editorFrontier.save(target!, 'S: Updated dose to 5mg');
+    await vi.waitFor(() => {
+      expect(screen.getByText('Saving…')).toBeTruthy();
+      expect(exportBtn().disabled).toBe(true);
+      expect(exportBtn().title).toBe('Wait for edits to finish saving before exporting');
+    });
+
+    // Fail registration -> saveStatus === 'error'
+    rejectRegister(new Error('SQLite busy'));
+    await failedSavePromise;
+    await vi.waitFor(() => {
+      expect(screen.getByText('Save failed')).toBeTruthy();
+      expect(exportBtn().disabled).toBe(true);
+      expect(exportBtn().title).toBe('Save failed — retry saving your edits before exporting');
+    });
+
+    // Restore mock and retry -> saveStatus === 'saved', Export re-enables!
+    if (origImpl) invokeMock.mockImplementation(origImpl);
+    await editorFrontier.retry(target!);
+    await vi.waitFor(() => {
+      expect(screen.getByText('Saved')).toBeTruthy();
+      expect(exportBtn().disabled).toBe(false);
+    });
   });
 });

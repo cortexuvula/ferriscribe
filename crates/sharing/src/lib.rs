@@ -49,6 +49,7 @@ pub mod qr;
 pub mod service_installer;
 pub mod suggested_label;
 pub mod tailscale;
+pub mod tls;
 pub mod token_store;
 pub mod upstream;
 pub mod whisper_supervisor;
@@ -83,8 +84,16 @@ pub enum SharingError {
     ServiceInstaller(String),
     #[error("Invalid path: {0}")]
     InvalidPath(String),
+    #[error("tls: {0}")]
+    Tls(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<tls::TlsError> for SharingError {
+    fn from(err: tls::TlsError) -> Self {
+        Self::Tls(err.to_string())
+    }
 }
 
 /// Convenience alias for `Result<T, SharingError>`.

@@ -11,37 +11,29 @@
 //! tombstones, with a legacy fallback), and a `subscribe_events` (SSE)
 //! method that mirror `conditions_remote`.
 
-use std::collections::VecDeque;
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::sync::Arc;
 
-use futures_util::StreamExt;
 use medical_core::error::{AppError, AppResult};
-use medical_core::types::RemoteEndpoint;
 use medical_core::types::user_dict_entry::{UserDictEntry, deterministic_id};
 use serde::Serialize;
 
 use crate::commands::sharing::PairedConnection;
+use crate::office_api_client::{
+    DEFAULT_API_TIMEOUT, OfficeApiClient, ServiceErrorProfile, SseEventStream,
+};
 
-/// Shared `reqwest::Client` for long-lived SSE streams (no total timeout;
-/// liveness via server keep-alive + caller reconnect loop). Reused across
-/// reconnects instead of allocating a fresh connection pool on every drop.
-static SSE_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_keepalive(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-});
+const USER_DICT_PROFILE: ServiceErrorProfile = ServiceErrorProfile {
+    api_label: "dictionary API",
+    not_found_message: "Office server does not support dictionary sync (update it to v0.10.84 or later).",
+    conflict_message: None,
+};
 
 /// HTTP client for the office server's `/v1/user-dictionary` CRUD API.
 ///
 /// Created via [`UserDictRemote::from`] when a paired connection is present.
 /// The dictionary API rides on the same port as the vocab API.
 pub struct UserDictRemote<'a> {
-    pub conn: &'a PairedConnection,
-    pub bearer: String,
-    pub client: std::sync::Arc<reqwest::Client>,
+    api: OfficeApiClient<'a>,
 }
 
 impl<'a> UserDictRemote<'a> {
@@ -51,42 +43,10 @@ impl<'a> UserDictRemote<'a> {
     pub fn from(
         conn: &'a PairedConnection,
         bearer: Option<String>,
-        client: std::sync::Arc<reqwest::Client>,
+        client: Arc<reqwest::Client>,
     ) -> Option<Self> {
-        let bearer = bearer?;
-        conn.ports.vocab?;
-        Some(Self {
-            conn,
-            bearer,
-            client,
-        })
-    }
-
-    fn endpoint(&self) -> AppResult<RemoteEndpoint> {
-        let port = self
-            .conn
-            .ports
-            .vocab
-            .ok_or_else(|| AppError::Other("paired server has no dictionary address".into()))?;
-        Ok(RemoteEndpoint {
-            lan: self.conn.lan.clone(),
-            tailscale: self.conn.tailscale.clone(),
-            port,
-            bearer: None,
-        })
-    }
-
-    async fn base_url(&self) -> AppResult<String> {
-        self.endpoint()?
-            .resolve_base_url()
-            .await
-            .map_err(|e| AppError::Other(format!("paired server unreachable: {:?}", e.reason)))
-    }
-
-    fn invalidate_base_url(&self) {
-        if let Ok(ep) = self.endpoint() {
-            ep.invalidate_cached_url();
-        }
+        let api = OfficeApiClient::lan_or_tailscale(conn, bearer, client, USER_DICT_PROFILE)?;
+        Some(Self { api })
     }
 
     /// List all words in the user dictionary.
@@ -96,23 +56,10 @@ impl<'a> UserDictRemote<'a> {
     /// Retained for callers that only want a read-only pull without pushing.)
     #[allow(dead_code)]
     pub async fn list(&self) -> AppResult<Vec<String>> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/user-dictionary");
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .send()
+        self.api
+            .get_json("/v1/user-dictionary", DEFAULT_API_TIMEOUT, "dict list")
             .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("dict list: {e}"))
-            })?;
-        check_status(&resp).await?;
-        resp.json::<Vec<String>>()
-            .await
-            .map_err(|e| AppError::Other(format!("dict list parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Add a word to the user dictionary. Returns `true` if inserted.
@@ -121,27 +68,18 @@ impl<'a> UserDictRemote<'a> {
     /// [`Self::sync`]. Retained for direct server-side mutation.)
     #[allow(dead_code)]
     pub async fn add(&self, word: &str) -> AppResult<bool> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/user-dictionary");
         let body = AddBody {
             word: word.to_string(),
         };
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(&body)
-            .send()
+        self.api
+            .post_json(
+                "/v1/user-dictionary",
+                &body,
+                DEFAULT_API_TIMEOUT,
+                "dict add",
+            )
             .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("dict add: {e}"))
-            })?;
-        check_status(&resp).await?;
-        resp.json::<bool>()
-            .await
-            .map_err(|e| AppError::Other(format!("dict add parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Push local entries (active + tombstones) and receive the server-merged
@@ -150,32 +88,15 @@ impl<'a> UserDictRemote<'a> {
     /// The server applies per-item last-write-wins merge against its own rows
     /// and returns the full resulting active list (as `Vec<String>` of words).
     pub async fn sync(&self, local_entries: Vec<UserDictEntry>) -> AppResult<Vec<String>> {
-        let base = self.base_url().await?;
-        self.sync_with_base(&base, local_entries).await
-    }
-
-    async fn sync_with_base(
-        &self,
-        base: &str,
-        local_entries: Vec<UserDictEntry>,
-    ) -> AppResult<Vec<String>> {
-        let url = format!("{base}/v1/user-dictionary/sync");
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(&local_entries)
-            .send()
+        self.api
+            .post_json(
+                "/v1/user-dictionary/sync",
+                &local_entries,
+                DEFAULT_API_TIMEOUT,
+                "dict sync",
+            )
             .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("dict sync: {e}"))
-            })?;
-        check_status(&resp).await?;
-        resp.json::<Vec<String>>()
-            .await
-            .map_err(|e| AppError::Other(format!("dict sync parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Full-fidelity sync (entries incl. tombstones) so deletions propagate.
@@ -205,20 +126,16 @@ impl<'a> UserDictRemote<'a> {
         &self,
         local_entries: Vec<UserDictEntry>,
     ) -> AppResult<(Vec<UserDictEntry>, bool)> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/user-dictionary/sync-full");
         let resp = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(&local_entries)
-            .send()
-            .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("dict sync-full: {e}"))
-            })?;
+            .api
+            .send_json(
+                reqwest::Method::POST,
+                "/v1/user-dictionary/sync-full",
+                &local_entries,
+                DEFAULT_API_TIMEOUT,
+                "dict sync-full",
+            )
+            .await?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND
             || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
@@ -236,7 +153,7 @@ impl<'a> UserDictRemote<'a> {
             let now = chrono::Utc::now()
                 .format("%Y-%m-%dT%H:%M:%S%.3fZ")
                 .to_string();
-            let words = self.sync_with_base(&base, local_entries).await?;
+            let words = self.sync(local_entries).await?;
             return Ok((
                 words
                     .iter()
@@ -247,117 +164,28 @@ impl<'a> UserDictRemote<'a> {
                 true,
             ));
         }
-        check_status(&resp).await?;
-        let entries = resp
-            .json::<Vec<UserDictEntry>>()
-            .await
-            .map_err(|e| AppError::Other(format!("dict sync-full parse: {e}")))?;
+        self.api.check_status(status, None)?;
+        let entries = OfficeApiClient::decode_json(resp, "dict sync-full").await?;
         Ok((entries, false))
     }
 
     /// Subscribe to SSE change notifications from the office server.
     ///
     /// Returns a stream that yields `()` for each `data: changed` event pushed
-    /// by the server's `/v1/user-dictionary/events` endpoint. The stream
-    /// stays open until the connection drops or the server closes it; callers
-    /// should wrap it in a reconnect loop with backoff.
-    ///
-    /// **No total timeout is set on the SSE request.** reqwest's `.timeout()`
-    /// is a hard total deadline from request start (it does NOT reset on
-    /// stream chunks). Capping at 300s — as before — forced a reconnect every
-    /// 5 min. Liveness is maintained by the server's keep-alive comments +
-    /// the caller's reconnect loop. A shared no-timeout client (`SSE_HTTP_CLIENT`)
-    /// is reused across reconnects because the app's shared client carries a
-    /// 30s total timeout that would cap the stream.
-    ///
-    /// The `data: connected` initial event is filtered out (only `changed`
-    /// events surface to the caller).
-    pub async fn subscribe_events(&self) -> AppResult<impl futures_util::Stream<Item = ()>> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/user-dictionary/events");
-        let resp = SSE_HTTP_CLIENT
-            .get(&url)
-            .bearer_auth(&self.bearer)
-            .send()
+    /// by the server's `/v1/user-dictionary/events` endpoint. Uses the shared
+    /// redirect-hardened SSE client (`Policy::none()`, no total timeout).
+    pub async fn subscribe_events(&self) -> AppResult<SseEventStream> {
+        self.api
+            .subscribe_changed_events("/v1/user-dictionary/events", "dict SSE connect")
             .await
-            .map_err(|e| {
-                self.invalidate_base_url();
-                AppError::Other(format!("dict SSE connect: {e}"))
-            })?;
-        if !resp.status().is_success() {
-            return Err(AppError::Other(format!(
-                "dict SSE connect failed: {}",
-                resp.status()
-            )));
-        }
-        Ok(sse_changed_stream(Box::pin(resp.bytes_stream())))
+            .map_err(AppError::from)
     }
-}
-
-/// Buffer raw SSE byte chunks, normalize `\r\n` to `\n`, and split on `\n\n`
-/// so TCP reads that bisect `data: changed` never drop notifications.
-fn sse_changed_stream<S, B, E>(bytes_stream: S) -> impl futures_util::Stream<Item = ()>
-where
-    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
-    B: AsRef<[u8]>,
-{
-    futures_util::stream::unfold(
-        (bytes_stream, String::new(), VecDeque::<()>::new()),
-        |(mut stream, mut buf, mut pending)| async move {
-            loop {
-                if let Some(()) = pending.pop_front() {
-                    return Some(((), (stream, buf, pending)));
-                }
-                match stream.next().await {
-                    Some(Ok(bytes)) => {
-                        buf.push_str(&String::from_utf8_lossy(bytes.as_ref()));
-                        if buf.contains("\r\n") {
-                            buf = buf.replace("\r\n", "\n");
-                        }
-                        while let Some(pos) = buf.find("\n\n") {
-                            let event: String = buf.drain(..pos + 2).collect();
-                            for line in event.lines() {
-                                if line.starts_with("data: changed") {
-                                    pending.push_back(());
-                                    break;
-                                }
-                            }
-                        }
-                        if buf.len() > 64 * 1024 {
-                            buf.clear();
-                        }
-                    }
-                    Some(Err(_)) | None => return None,
-                }
-            }
-        },
-    )
 }
 
 #[derive(Debug, Serialize)]
 #[allow(dead_code)]
 struct AddBody {
     word: String,
-}
-
-async fn check_status(resp: &reqwest::Response) -> AppResult<()> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(AppError::Other(
-            "Office server does not support dictionary sync (update it to v0.10.84 or later)."
-                .to_string(),
-        ));
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(AppError::Other(
-            "Office server rejected the bearer token. Try unpair → re-pair from this client."
-                .to_string(),
-        ));
-    }
-    Err(AppError::Other(format!("dictionary API: HTTP {status}")))
 }
 
 /// Convert one legacy (word-only) sync response word into a full entry.
@@ -381,6 +209,7 @@ fn legacy_word_to_entry(word: &str, now_iso: &str) -> UserDictEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
 
     /// The legacy-fallback word → entry synthesis must produce the SAME id
     /// and word value that `UserDictionaryRepo::add` wrote for that word —
@@ -433,9 +262,10 @@ mod tests {
             Ok(b"\n\r\n"),
             Ok(b"data: changed\n\ndata: changed\n\n"),
         ];
-        let events: Vec<()> = sse_changed_stream(futures_util::stream::iter(chunks))
-            .collect()
-            .await;
+        let events: Vec<()> =
+            crate::office_api_client::sse_changed_stream(futures_util::stream::iter(chunks))
+                .collect()
+                .await;
         assert_eq!(
             events.len(),
             3,
@@ -471,16 +301,93 @@ mod tests {
             },
             label: "office".into(),
         };
-        let remote = UserDictRemote::from(
-            &conn,
-            Some("tok".into()),
-            std::sync::Arc::new(reqwest::Client::new()),
-        )
-        .expect("remote");
+        let remote =
+            UserDictRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))
+                .expect("remote");
         let list = remote
             .list()
             .await
             .expect("must fall back to tailscale when LAN unreachable");
         assert_eq!(list, vec!["metformin"]);
+    }
+
+    #[tokio::test]
+    async fn user_dict_remote_sse_and_sync_refuse_307_and_308_redirects() {
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let shared_client =
+            std::sync::Arc::new(crate::state::build_shared_http_client().expect("shared client"));
+
+        for status in [307u16, 308u16] {
+            let redirect_target = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .expect(0)
+                .mount(&redirect_target)
+                .await;
+
+            let origin = MockServer::start().await;
+            let port = origin.address().port();
+            Mock::given(method("GET"))
+                .and(path("/v1/user-dictionary/events"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", format!("{}/events", redirect_target.uri())),
+                )
+                .expect(1)
+                .mount(&origin)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/user-dictionary/sync-full"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", format!("{}/sync-full", redirect_target.uri())),
+                )
+                .expect(1)
+                .mount(&origin)
+                .await;
+
+            let conn = PairedConnection {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                ports: medical_sharing::qr::PairPorts {
+                    ollama: 11435,
+                    whisper: 8081,
+                    pairing: 11436,
+                    lmstudio: None,
+                    omlx: None,
+                    vocab: Some(port),
+                },
+                label: "office".into(),
+            };
+            let remote = UserDictRemote::from(
+                &conn,
+                Some("synthetic-bearer-fixture".into()),
+                shared_client.clone(),
+            )
+            .expect("remote");
+
+            let sse_err = match remote.subscribe_events().await {
+                Ok(_) => panic!("dict SSE {status} redirect must fail, not follow"),
+                Err(e) => e,
+            };
+            assert!(
+                sse_err.to_string().contains(&status.to_string()),
+                "expected {status} error on dict SSE, got: {sse_err}"
+            );
+
+            let sync_err = remote
+                .sync_full(vec![])
+                .await
+                .expect_err("dict sync_full 307/308 redirect must fail, not follow");
+            assert!(
+                sync_err.to_string().contains(&status.to_string()),
+                "expected {status} error on dict sync_full, got: {sync_err}"
+            );
+
+            origin.verify().await;
+            redirect_target.verify().await;
+        }
     }
 }

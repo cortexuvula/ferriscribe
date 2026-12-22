@@ -700,14 +700,17 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
         return Err(QuitRefusal::ExportInFlight);
     }
 
-    // Step 3b — CANCEL pipelines and the chat stream (accept-and-
-    // recover: fail_stuck_processing_sweep / encryption_pending_sweep /
-    // orphaned_wav_sweep pick the pieces up on next boot).
+    // Step 3b — CANCEL pipelines, standalone generations, and the chat stream
+    // (accept-and-recover: fail_stuck_processing_sweep /
+    // encryption_pending_sweep / orphaned_wav_sweep pick the pieces up on next
+    // boot).
     let pipelines = cancel_inflight_pipelines(state);
+    let generations = cancel_inflight_generations(state);
     let chat = cancel_active_chat_stream(state).await;
-    if pipelines > 0 || chat {
+    if pipelines > 0 || generations > 0 || chat {
         tracing::info!(
             pipelines_cancelled = pipelines,
+            generations_cancelled = generations,
             chat_cancelled = chat,
             "cancelled in-flight work before quit"
         );
@@ -754,6 +757,32 @@ fn cancel_inflight_pipelines(state: &AppState) -> usize {
         }
         Err(_) => {
             tracing::warn!(poisoned = true, "pipeline cancel registry poisoned at quit");
+            0
+        }
+    }
+}
+
+/// Fire every active standalone-generation cancel token; returns how many were
+/// signalled. Uses `cancel_generation`'s exact mechanism (token `.cancel()`),
+/// skipping tokens that are already cancelled (e.g. runs already committed to
+/// durable publication, which are governed by the exit barrier).
+fn cancel_inflight_generations(state: &AppState) -> usize {
+    match state.generation_locks.lock() {
+        Ok(tokens) => {
+            let mut count = 0;
+            for token in tokens.values() {
+                if !token.is_cancelled() {
+                    token.cancel();
+                    count += 1;
+                }
+            }
+            count
+        }
+        Err(_) => {
+            tracing::warn!(
+                poisoned = true,
+                "generation cancel registry poisoned at quit"
+            );
             0
         }
     }
@@ -1037,6 +1066,34 @@ mod tests {
             .expect("idle state must settle cleanly");
         assert!(pipeline_token.is_cancelled());
         assert!(chat_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn settle_cancels_active_generation_locks() {
+        let state = quit_test_state().await;
+        let gen_token_1 = CancellationToken::new();
+        let gen_token_2 = CancellationToken::new();
+        let disarmed_token = CancellationToken::new();
+        disarmed_token.cancel();
+        {
+            let mut locks = state.generation_locks.lock().unwrap();
+            locks.insert("rec-a".to_string(), gen_token_1.clone());
+            locks.insert("rec-b".to_string(), gen_token_2.clone());
+            locks.insert("rec-publishing".to_string(), disarmed_token.clone());
+        }
+
+        settle_for_quit(&state)
+            .await
+            .expect("active generations must cancel cleanly on quit");
+        assert!(
+            gen_token_1.is_cancelled(),
+            "first standalone generation token must be cancelled by settle_recoverable"
+        );
+        assert!(
+            gen_token_2.is_cancelled(),
+            "second standalone generation token must be cancelled by settle_recoverable"
+        );
+        assert!(disarmed_token.is_cancelled());
     }
 
     /// High #10-2 / Decision #3 regression: a pre-inference reservation held

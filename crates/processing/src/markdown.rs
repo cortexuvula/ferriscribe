@@ -10,7 +10,7 @@
 //! | `[x](url)` links | stripped, text kept | left as-is |
 //! | `---` horizontal rules | removed | left as-is |
 //! | `[1]` citation markers | left as-is | removed |
-//! | fenced ` ``` ` code blocks | unwrapped (fence lines removed, content kept) | removed entirely |
+//! | fenced ` ``` ` code blocks | unwrapped (fence lines removed, content kept) | unwrapped (fence lines removed, content kept) |
 //! | `__bold__` | NOT handled (manual `_…_` scan skips it) | stripped |
 //! | 3+ blank lines | collapsed to 2 | left as-is |
 //! | leading/trailing whitespace | left as-is | trimmed |
@@ -51,6 +51,11 @@ mod tests {
             ("## Assessment", "ASSESSMENT", "Assessment"),
             // ── Bullets: • conversion vs as-is ───────────────────────────
             ("- nitroglycerin", "• nitroglycerin", "- nitroglycerin"),
+            (
+                "* nitroglycerin\n* aspirin",
+                "• nitroglycerin\n• aspirin",
+                "* nitroglycerin\n* aspirin",
+            ),
             // ── Links: stripped vs as-is ─────────────────────────────────
             (
                 "see [guidance](http://example.com) here",
@@ -65,14 +70,15 @@ mod tests {
             ),
             // ── Citations: as-is vs removed ──────────────────────────────
             ("chest pain [1][2]", "chest pain [1][2]", "chest pain"),
-            // ── Fenced code blocks: unwrapped vs removed ─────────────────
+            // ── Fenced code blocks: both unwrap (keep content) ───────────
             (
                 "start\n```\ncode line\n```\nend",
-                // strip_markdown unwraps fenced blocks (drops fence lines, keeps
-                // content) so LLMs that wrap a letter or table in ```text ... ```
-                // do not lose clinical text or leave stray `` lines behind.
+                // Both strippers unwrap fenced blocks (drop fence lines, keep
+                // content) so LLMs that wrap a note, letter, or section in
+                // ```text ... ``` do not lose clinical text or leave stray ``
+                // lines behind.
                 "start\ncode line\nend",
-                "start\n\nend",
+                "start\ncode line\nend",
             ),
             // ── Bold underscores: untouched vs stripped ──────────────────
             ("__underline__", "__underline__", "underline"),
@@ -106,5 +112,25 @@ mod tests {
     fn italic_underscores_agree_on_simple_emphasis() {
         assert_eq!(strip_markdown("take _with_ food"), "take with food");
         assert_eq!(clean_text("take _with_ food"), "take with food");
+    }
+
+    /// Pins `clean_text`'s line-oriented fence unwrapper (#86.5) across
+    /// 4-backtick nested fences, single-line fences, mid-line backticks, and
+    /// unclosed `max_tokens`-truncated fences.
+    #[test]
+    fn clean_text_fenced_code_edge_cases() {
+        assert_eq!(
+            clean_text("````markdown\nline1\n```text\ninner\n```\nline2\n````"),
+            "line1\ninner\nline2"
+        );
+        assert_eq!(clean_text("```single line```"), "single line");
+        assert_eq!(
+            clean_text("```text\nSubjective:\n- truncated before close"),
+            "Subjective:\n- truncated before close"
+        );
+        assert_eq!(
+            clean_text("```\nends with ```\nkept\n```"),
+            "ends with ```\nkept"
+        );
     }
 }

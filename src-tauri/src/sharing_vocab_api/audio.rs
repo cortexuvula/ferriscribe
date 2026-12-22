@@ -11,7 +11,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::Path;
 use axum::extract::State as AxumState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use medical_db::audio_artifacts::{
     AudioArtifactsRepo, AudioObligation, AudioPlacement, EvidenceCategory, VerifiedAeadEvidence,
@@ -27,7 +27,7 @@ use uuid::Uuid;
 // (mirrors the pattern in `content_sync.rs`).
 use tauri::Emitter as _;
 
-use super::{ApiState, authorize};
+use super::{ApiState, with_conn};
 
 /// Typed error for the audio GET path — each variant maps to a specific
 /// HTTP status instead of substring-matching an error message (the old
@@ -92,10 +92,8 @@ impl From<medical_core::error::AppError> for AudioGetError {
 /// count are logged — never the content.
 pub(super) async fn content_audio_get_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Path(recording_id): Path<String>,
 ) -> Result<Response, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let id_len = recording_id.len();
     let db = Arc::clone(&state.db);
     let data_dir = state.data_dir.clone();
@@ -208,11 +206,9 @@ pub(super) async fn content_audio_get_handler<R: tauri::Runtime>(
 /// on success. Only the ID length and byte count are logged.
 pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Path(recording_id): Path<String>,
     body: Bytes,
 ) -> Result<StatusCode, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let id_len = recording_id.len();
     let byte_count = body.len();
 
@@ -236,10 +232,9 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
     // category `server_put`) is enumerable by a closed-app sidecar before
     // the placeholder claim below, and every failure path after it
     // consumes/cancels it.
-    let (exists, reservation) = tokio::task::spawn_blocking({
-        let db = Arc::clone(&db);
-        move || -> Result<(bool, Option<String>), StatusCode> {
-            let conn = db.conn().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (exists, reservation) = with_conn(
+        &state,
+        move |_, conn| -> Result<(bool, Option<String>), StatusCode> {
             // Direct visibility query: `get_by_id` doesn't project
             // `deleted_at`, and a whole-row fetch of a tombstoned row
             // would pass here only for the guarded update below to 500
@@ -265,10 +260,9 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             Ok((true, Some(reservation.generation)))
-        }
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+        },
+    )
+    .await?;
     if !exists {
         return Err(StatusCode::NOT_FOUND);
     }

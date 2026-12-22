@@ -1,22 +1,14 @@
+// @vitest-environment jsdom
 /**
- * EndpointOfflineDialog — unit-level tests.
- *
- * @testing-library/svelte is not installed and the vitest environment is
- * "node" with no Svelte transformer, so full component rendering is not
- * available. These tests cover:
- *
- *   1. The `reasonSentence` copy logic (verified inline — matches the
- *      implementation exactly, so any copy change will break the test).
- *   2. The store contract that the dialog component drives: open →
- *      _resolve → promise settlement. This is the same boundary the
- *      component crosses, so these tests serve as integration-level
- *      proof that the wiring is correct.
- *
- * If a jsdom + Svelte transformer is added to the project in the future,
- * these tests should be replaced/augmented with full render tests.
+ * EndpointOfflineDialog — unit, store-contract, and component render tests.
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, cleanup } from '@testing-library/svelte';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import EndpointOfflineDialog from './EndpointOfflineDialog.svelte';
 import { endpointOfflineStore } from '../stores/endpointOffline.svelte';
+import { anyOverlayOpen, pushOverlay } from '../stores/overlay';
 import type {
   EndpointOfflinePayload,
   OfflineReason,
@@ -56,6 +48,11 @@ function reasonSentence(p: EndpointOfflinePayload): string {
       return `Couldn't establish a secure connection to ${provider_name} at ${endpoint}.`;
   }
 }
+
+afterEach(() => {
+  cleanup();
+  endpointOfflineStore.close();
+});
 
 // ---------------------------------------------------------------------------
 // reasonSentence copy tests
@@ -169,5 +166,139 @@ describe('EndpointOfflineDialog store contract', () => {
     endpointOfflineStore._resolve('retry');
     await expect(first).resolves.toBe('retry');
     await expect(second).resolves.toBe('retry');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Component render, overlay stack, OS-neutral copy, and z-index tests
+// ---------------------------------------------------------------------------
+
+describe('EndpointOfflineDialog component', () => {
+  beforeEach(() => endpointOfflineStore.close());
+
+  it('renders OS-neutral copy (no macOS-specific wording) and registers with pushOverlay', async () => {
+    const onopenSettings = vi.fn();
+    render(EndpointOfflineDialog, { onopenSettings });
+
+    expect(anyOverlayOpen()).toBe(false);
+    const pending = endpointOfflineStore.openAndWait(payload());
+
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(anyOverlayOpen()).toBe(true);
+
+    // OS-neutral copy — never mentions "Mac".
+    expect(dialog.textContent).not.toMatch(/\bMac\b/i);
+    expect(dialog.textContent).toContain('host computer');
+
+    // Escape closes the dialog and unregisters from the overlay stack.
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    await expect(pending).resolves.toBe('cancel');
+    expect(anyOverlayOpen()).toBe(false);
+  });
+
+  it('respects topmost overlay ordering on Escape', async () => {
+    render(EndpointOfflineDialog, { onopenSettings: vi.fn() });
+    const pending = endpointOfflineStore.openAndWait(payload());
+    await screen.findByRole('alertdialog');
+
+    // Push a higher overlay above the offline dialog; Escape should NOT dismiss it.
+    const topEl = document.createElement('div');
+    const popTop = pushOverlay(topEl);
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(endpointOfflineStore.state).not.toBeNull();
+
+    // Once the higher overlay closes, Escape dismisses the offline dialog.
+    popTop();
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    await expect(pending).resolves.toBe('cancel');
+    expect(anyOverlayOpen()).toBe(false);
+  });
+
+  it('routes Open Settings button to onopenSettings and settles with opened_settings', async () => {
+    const onopenSettings = vi.fn();
+    render(EndpointOfflineDialog, { onopenSettings });
+    const pending = endpointOfflineStore.openAndWait(payload({ service: 'RemoteStt' }));
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Open Settings' }));
+    expect(onopenSettings).toHaveBeenCalledWith('RemoteStt');
+    await expect(pending).resolves.toBe('opened_settings');
+    expect(anyOverlayOpen()).toBe(false);
+  });
+
+  it('uses z-index 3000 and responsive width min(32rem, calc(100vw - 32px))', () => {
+    const source = readFileSync(
+      resolve(__dirname, 'EndpointOfflineDialog.svelte'),
+      'utf8',
+    );
+    expect(source).toContain('z-index: 3000;');
+    expect(source).toContain('width: min(32rem, calc(100vw - 32px));');
+    expect(source).not.toContain('min-width: 32rem');
+  });
+
+  it('#87.13: skips restoreFocus when clicking Open Settings so focus is not stolen from SettingsDialog', async () => {
+    const invoker = document.createElement('button');
+    invoker.textContent = 'Background trigger';
+    document.body.append(invoker);
+    invoker.focus();
+
+    const settingsRoot = document.createElement('div');
+    const settingsInput = document.createElement('button');
+    settingsInput.textContent = 'Settings control';
+    settingsRoot.append(settingsInput);
+    document.body.append(settingsRoot);
+
+    let popSettings: (() => void) | null = null;
+    const clearSettingsOverlay = () => {
+      popSettings?.();
+    };
+    const onopenSettings = vi.fn(() => {
+      popSettings = pushOverlay(settingsRoot);
+      settingsInput.focus();
+    });
+
+    try {
+      render(EndpointOfflineDialog, { onopenSettings });
+      const pending = endpointOfflineStore.openAndWait(payload());
+      await screen.findByRole('alertdialog');
+
+      const invokerFocusSpy = vi.spyOn(invoker, 'focus');
+      await fireEvent.click(screen.getByRole('button', { name: 'Open Settings' }));
+      await expect(pending).resolves.toBe('opened_settings');
+
+      // Focus must remain inside SettingsDialog, never stolen back to invoker.
+      expect(invokerFocusSpy).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(settingsInput);
+    } finally {
+      clearSettingsOverlay();
+      settingsRoot.remove();
+      invoker.remove();
+    }
+  });
+
+  it('#87.13: restores focus on Cancel when invoker is connected, and skips when detached', async () => {
+    const invoker = document.createElement('button');
+    document.body.append(invoker);
+    invoker.focus();
+
+    try {
+      render(EndpointOfflineDialog, { onopenSettings: vi.fn() });
+      const pending1 = endpointOfflineStore.openAndWait(payload());
+      await screen.findByRole('alertdialog');
+      await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await expect(pending1).resolves.toBe('cancel');
+      expect(document.activeElement).toBe(invoker);
+
+      // Re-open, then detach invoker before closing -> must not call focus() on detached node.
+      const pending2 = endpointOfflineStore.openAndWait(payload());
+      await screen.findByRole('alertdialog');
+      const focusSpy = vi.spyOn(invoker, 'focus');
+      invoker.remove();
+      await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await expect(pending2).resolves.toBe('cancel');
+      expect(focusSpy).not.toHaveBeenCalled();
+    } finally {
+      invoker.remove();
+    }
   });
 });

@@ -17,7 +17,7 @@
   import ContextPanel from '../components/ContextPanel.svelte';
   import { rsvp } from '../stores/rsvp.svelte';
   import type { DocKind } from '../stores/rsvp.svelte';
-  import { formatError } from '../types/errors';
+  import { formatError, isTauriError } from '../types/errors';
   import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
   import { letterAudiences } from '../stores/letterAudiences.svelte';
   import { toasts } from '../stores/toasts.svelte';
@@ -341,7 +341,7 @@
     const recordingId = recordings.selectedRecording.id;
     const recordingDisplayName =
       recordings.selectedRecording.patient_name || recordings.selectedRecording.filename;
-    generation.startGenerating(type, recordingId);
+    const runId = generation.startGenerating(type, recordingId);
     // F1/F2: the freeform context carries ONLY notes + OCR. Structured
     // fields travel via patient_context on every type; Rust folds them
     // into the prompt for the derived types (and into the digest).
@@ -355,6 +355,7 @@
       generation.setError(
         `Supporting context is ${ctx.length.toLocaleString()} characters (max ${MAX_CONTEXT_CHARS.toLocaleString()}). Please trim the OCR preview or notes.`,
         recordingId,
+        runId,
       );
       return;
     }
@@ -374,10 +375,10 @@
       } else if (type === 'peer_discussion') {
         outcome = await generatePeerDiscussion(recordingId, physicianName, specialty, discussionReason, ctx, pc);
       } else {
-        generation.finish();
+        generation.finish(runId);
         return;
       }
-      generation.finish();
+      generation.finish(runId);
       const stillCurrent = recordings.selectedRecording?.id === recordingId;
       // Invalidate in-flight freshness responses only when still viewing this
       // recording — a completed background run must not flicker another
@@ -429,10 +430,26 @@
     } catch (e) {
       if (e instanceof OfflineCancelled) {
         // Dialog already informed the user; restore idle state without an error banner.
-        generation.finish();
+        generation.finish(runId);
         return;
       }
-      generation.setError(formatError(e) || `Failed to generate ${type}`, recordingId);
+      if (isTauriError(e) && e.kind === 'Cancelled') {
+        // User-initiated cancellation: restore idle state quietly without an
+        // error banner or failure toast; previous generated output stays intact.
+        generation.finish(runId);
+        return;
+      }
+      generation.setError(formatError(e) || `Failed to generate ${type}`, recordingId, runId);
+    }
+  }
+
+  async function handleCancel() {
+    try {
+      await generation.cancel();
+    } catch (e) {
+      // Do not call generation.setError() here: that clears `generating` while
+      // the backend generation may still be running. Surface the failure via toast.
+      toasts.error(formatError(e) || 'Failed to cancel generation');
     }
   }
 </script>
@@ -500,6 +517,7 @@
         {specialty}
         {discussionReason}
         onGenerate={handleGenerate}
+        onCancel={handleCancel}
         onCopy={handleCopy}
         onSpeedRead={handleSpeedRead}
         onClearError={() => generation.clearError()}

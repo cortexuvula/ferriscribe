@@ -6,21 +6,27 @@
 //! route through here instead of the local SettingsRepo so the server
 //! stays the canonical source of truth.
 
+use std::sync::Arc;
+
 use medical_core::error::{AppError, AppResult};
-use medical_core::types::RemoteEndpoint;
 use medical_core::types::settings::ContextTemplate;
 use serde::Serialize;
 
 use crate::commands::sharing::PairedConnection;
+use crate::office_api_client::{DEFAULT_API_TIMEOUT, OfficeApiClient, ServiceErrorProfile};
+
+const TEMPLATES_PROFILE: ServiceErrorProfile = ServiceErrorProfile {
+    api_label: "templates API",
+    not_found_message: "Office server does not support context-templates sync (update it to v0.10.34 or later).",
+    conflict_message: Some("A template with that name already exists on the office server."),
+};
 
 /// HTTP client for the office server's `/v1/context-templates` API.
 ///
 /// Created via [`TemplatesRemote::from`] when a paired connection is present.
 /// All methods send bearer-authenticated requests and return `AppResult`.
 pub struct TemplatesRemote<'a> {
-    pub conn: &'a PairedConnection,
-    pub bearer: String,
-    pub client: std::sync::Arc<reqwest::Client>,
+    api: OfficeApiClient<'a>,
 }
 
 impl<'a> TemplatesRemote<'a> {
@@ -31,54 +37,22 @@ impl<'a> TemplatesRemote<'a> {
     pub fn from(
         conn: &'a PairedConnection,
         bearer: Option<String>,
-        client: std::sync::Arc<reqwest::Client>,
+        client: Arc<reqwest::Client>,
     ) -> Option<Self> {
-        let bearer = bearer?;
-        // Templates ride on the same port as the vocab API. Absence means
-        // the office server predates the v0.10.31 vocab-sync release;
-        // treat that as "templates sync unavailable" and fall back to
-        // local.
-        conn.ports.vocab?;
-        Some(Self {
-            conn,
-            bearer,
-            client,
-        })
-    }
-
-    async fn base_url(&self) -> AppResult<String> {
-        let port = self
-            .conn
-            .ports
-            .vocab
-            .ok_or_else(|| AppError::Other("paired server has no vocab address".into()))?;
-        let ep = RemoteEndpoint {
-            lan: self.conn.lan.clone(),
-            tailscale: self.conn.tailscale.clone(),
-            port,
-            bearer: None,
-        };
-        ep.resolve_base_url()
-            .await
-            .map_err(|e| AppError::Other(format!("paired server unreachable: {:?}", e.reason)))
+        let api = OfficeApiClient::lan_or_tailscale(conn, bearer, client, TEMPLATES_PROFILE)?;
+        Some(Self { api })
     }
 
     /// List all context templates from the office server, sorted by name.
     pub async fn list(&self) -> AppResult<Vec<ContextTemplate>> {
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/context-templates");
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .send()
+        self.api
+            .get_json(
+                "/v1/context-templates",
+                DEFAULT_API_TIMEOUT,
+                "templates list",
+            )
             .await
-            .map_err(|e| AppError::Other(format!("templates list: {e}")))?;
-        check_status(&resp).await?;
-        resp.json::<Vec<ContextTemplate>>()
-            .await
-            .map_err(|e| AppError::Other(format!("templates list parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Create or update a context template by name.
@@ -88,21 +62,15 @@ impl<'a> TemplatesRemote<'a> {
             name: &'a str,
             body: &'a str,
         }
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/context-templates/upsert");
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(&B { name, body })
-            .send()
+        self.api
+            .post_json(
+                "/v1/context-templates/upsert",
+                &B { name, body },
+                DEFAULT_API_TIMEOUT,
+                "templates upsert",
+            )
             .await
-            .map_err(|e| AppError::Other(format!("templates upsert: {e}")))?;
-        check_status(&resp).await?;
-        resp.json::<ContextTemplate>()
-            .await
-            .map_err(|e| AppError::Other(format!("templates upsert parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Rename a context template (atomic rename on the server).
@@ -112,21 +80,15 @@ impl<'a> TemplatesRemote<'a> {
             old_name: &'a str,
             new_name: &'a str,
         }
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/context-templates/rename");
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(&B { old_name, new_name })
-            .send()
+        self.api
+            .post_json(
+                "/v1/context-templates/rename",
+                &B { old_name, new_name },
+                DEFAULT_API_TIMEOUT,
+                "templates rename",
+            )
             .await
-            .map_err(|e| AppError::Other(format!("templates rename: {e}")))?;
-        check_status(&resp).await?;
-        resp.json::<ContextTemplate>()
-            .await
-            .map_err(|e| AppError::Other(format!("templates rename parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// Delete a context template by name.
@@ -135,45 +97,16 @@ impl<'a> TemplatesRemote<'a> {
         struct B<'a> {
             name: &'a str,
         }
-        let base = self.base_url().await?;
-        let url = format!("{base}/v1/context-templates/delete");
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .bearer_auth(&self.bearer)
-            .json(&B { name })
-            .send()
+        self.api
+            .post_json_empty(
+                "/v1/context-templates/delete",
+                &B { name },
+                DEFAULT_API_TIMEOUT,
+                "templates delete",
+            )
             .await
-            .map_err(|e| AppError::Other(format!("templates delete: {e}")))?;
-        check_status(&resp).await?;
-        Ok(())
+            .map_err(AppError::from)
     }
-}
-
-async fn check_status(resp: &reqwest::Response) -> AppResult<()> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(AppError::Other(
-            "Office server does not support context-templates sync (update it to v0.10.34 or later)."
-                .to_string(),
-        ));
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(AppError::Other(
-            "Office server rejected the bearer token. Try unpair → re-pair from this client."
-                .to_string(),
-        ));
-    }
-    if status == reqwest::StatusCode::CONFLICT {
-        return Err(AppError::Other(
-            "A template with that name already exists on the office server.".to_string(),
-        ));
-    }
-    Err(AppError::Other(format!("templates API: HTTP {status}")))
 }
 
 #[cfg(test)]
@@ -205,16 +138,89 @@ mod tests {
             },
             label: "office".into(),
         };
-        let remote = TemplatesRemote::from(
-            &conn,
-            Some("tok".into()),
-            std::sync::Arc::new(reqwest::Client::new()),
-        )
-        .expect("remote");
+        let remote =
+            TemplatesRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))
+                .expect("remote");
         let list = remote
             .list()
             .await
             .expect("must fall back to tailscale when LAN unreachable");
         assert!(list.is_empty());
+    }
+
+    /// Regression test: after caching a LAN base URL, a transport error (LAN
+    /// disappears) must invalidate the cached URL so the next call fails over
+    /// to Tailscale immediately instead of pinning the dead LAN address for
+    /// the 45s cache TTL.
+    #[tokio::test]
+    async fn templates_remote_invalidates_cached_lan_url_on_transport_error_and_fails_over() {
+        let (port, lan_listener, ts_listener) =
+            crate::office_api_client::tests::bind_dual_loopback_listeners();
+
+        let lan_server = MockServer::builder().listener(lan_listener).start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/context-templates"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![ContextTemplate {
+                    name: "from-lan".into(),
+                    body: "lan".into(),
+                }]),
+            )
+            .mount(&lan_server)
+            .await;
+
+        let ts_server = MockServer::builder().listener(ts_listener).start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/context-templates"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![ContextTemplate {
+                    name: "from-tailscale".into(),
+                    body: "ts".into(),
+                }]),
+            )
+            .mount(&ts_server)
+            .await;
+
+        let conn = PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: Some("::1".into()),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 11435,
+                whisper: 8081,
+                pairing: 11436,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port),
+            },
+            label: "office".into(),
+        };
+        let remote =
+            TemplatesRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))
+                .expect("remote");
+
+        // 1. Initial call hits LAN and caches http://127.0.0.1:{port} for 45s.
+        let initial = remote.list().await.expect("initial LAN list");
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].name, "from-lan");
+
+        // 2. Drop the LAN server so the cached LAN URL becomes unreachable.
+        drop(lan_server);
+        crate::office_api_client::tests::wait_until_v4_closed(port).await;
+
+        // 3. First call after drop hits the cached dead LAN URL, fails with a
+        //    transport error, and MUST invalidate the cached base URL.
+        assert!(
+            remote.list().await.is_err(),
+            "call against dropped cached LAN URL must fail"
+        );
+
+        // 4. Next call re-probes (LAN dead -> Tailscale ::1 alive) and succeeds
+        //    immediately without waiting for the 45s cache TTL.
+        let failover = remote
+            .list()
+            .await
+            .expect("must fail over to Tailscale after cache invalidation");
+        assert_eq!(failover.len(), 1);
+        assert_eq!(failover[0].name, "from-tailscale");
     }
 }

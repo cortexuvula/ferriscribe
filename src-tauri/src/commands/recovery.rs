@@ -177,7 +177,7 @@ pub(crate) fn cleanup_stale_staging_dirs(data_dir: &Path, max_age: Duration) {
             continue;
         }
         let lock_path = path.join(".staging.lock");
-        if let Ok(lock_meta) = std::fs::symlink_metadata(&lock_path) {
+        let held_lock = if let Ok(lock_meta) = std::fs::symlink_metadata(&lock_path) {
             if lock_meta.file_type().is_symlink() {
                 continue;
             }
@@ -186,21 +186,67 @@ pub(crate) fn cleanup_stale_staging_dirs(data_dir: &Path, max_age: Duration) {
             };
             match fs2::FileExt::try_lock_exclusive(&lock_file) {
                 Ok(()) => {
-                    let _ = fs2::FileExt::unlock(&lock_file);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let same_inode = match (
+                            lock_file.metadata().ok(),
+                            std::fs::symlink_metadata(&lock_path).ok(),
+                        ) {
+                            (Some(fd_meta), Some(path_meta)) => {
+                                !path_meta.file_type().is_symlink()
+                                    && fd_meta.dev() == path_meta.dev()
+                                    && fd_meta.ino() == path_meta.ino()
+                            }
+                            _ => false,
+                        };
+                        if !same_inode {
+                            let _ = fs2::FileExt::unlock(&lock_file);
+                            continue;
+                        }
+                    }
+                    Some(lock_file)
                 }
                 Err(_) => {
                     // Actively locked by a live restore or drill — never delete.
                     continue;
                 }
             }
-        }
-        let is_stale = meta
-            .modified()
+        } else {
+            None
+        };
+
+        let is_stale = std::fs::symlink_metadata(&path)
             .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_dir())
+            .and_then(|m| m.modified().ok())
             .and_then(|m| now.duration_since(m).ok())
             .is_some_and(|age| age >= max_age);
         if is_stale {
-            let _ = std::fs::remove_dir_all(&path);
+            #[cfg(unix)]
+            {
+                // Hold the exclusive `.staging.lock` across `remove_dir_all` so
+                // a concurrent `DrillScratchRoot::prepare` cannot acquire
+                // `lock_shared` on this inode before removal finishes.
+                let _ = std::fs::remove_dir_all(&path);
+                if let Some(lock_file) = held_lock {
+                    let _ = fs2::FileExt::unlock(&lock_file);
+                    drop(lock_file);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                // Windows refuses `remove_dir_all` while a handle inside the
+                // directory remains open.
+                if let Some(lock_file) = held_lock {
+                    let _ = fs2::FileExt::unlock(&lock_file);
+                    drop(lock_file);
+                }
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        } else if let Some(lock_file) = held_lock {
+            let _ = fs2::FileExt::unlock(&lock_file);
+            drop(lock_file);
         }
     }
 }
@@ -2507,6 +2553,31 @@ mod tests {
 
         drop(live);
         assert!(!live_path.exists(), "RAII drop must remove staging dir");
+
+        // 4. `.drill-scratch` held by a live DrillScratchRoot (shared `.staging.lock`)
+        //    must survive cleanup even when aged >10m, and once dropped must be
+        //    removed cleanly while holding the exclusive lock across removal.
+        let drill_scratch = medical_backup::drill::DrillScratchRoot::prepare(root.path()).unwrap();
+        let drill_path = drill_scratch.path().to_path_buf();
+        std::fs::set_times(&drill_path, old_times).unwrap();
+
+        cleanup_stale_staging_dirs(root.path(), Duration::from_secs(600));
+        assert!(
+            drill_path.exists(),
+            "live .drill-scratch with shared lock must survive boot cleanup"
+        );
+
+        drop(drill_scratch);
+        std::fs::set_times(&drill_path, old_times).unwrap();
+        cleanup_stale_staging_dirs(root.path(), Duration::from_secs(600));
+        assert!(
+            !drill_path.exists(),
+            "unlocked stale .drill-scratch must be removed by boot cleanup"
+        );
+
+        // Recreating `.drill-scratch` afterwards works cleanly on a fresh inode.
+        let recreated = medical_backup::drill::DrillScratchRoot::prepare(root.path()).unwrap();
+        assert!(recreated.path().is_dir());
     }
 
     fn build_test_folder_backup(

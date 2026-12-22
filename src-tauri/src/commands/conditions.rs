@@ -18,72 +18,45 @@
 //! next `list` (which always pulls + merges when paired).
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures_util::StreamExt;
-use tauri::Emitter;
 use tracing::instrument;
 
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::condition_chip::ConditionChip;
 
+use crate::commands::sse_sync::{
+    SseReconnectDecision, SseSubscriberConfig, start_sse_subscriber, vocab_port_sse_gate,
+};
 use crate::state::{self, AppState};
-
-/// Reconnect decision for the condition-chip SSE subscriber's gate.
-/// Continue with the re-resolved target while every gate holds; exit
-/// cleanly the moment any fails — the content-sync subscriber's reconnect
-/// idiom (a captured subscribe-time connection+bearer 401-loops forever
-/// with revoked credentials after an unpair). Pure so the gate matrix is
-/// unit-testable; the twin in `user_dictionary.rs` carries the docs.
-enum ConditionSseReconnect {
-    Continue(crate::commands::sharing::PairedConnection, String),
-    Stop,
-}
-
-fn condition_sse_reconnect_decision(
-    sync_enabled: bool,
-    paired: Option<crate::commands::sharing::PairedConnection>,
-    bearer: Option<String>,
-) -> ConditionSseReconnect {
-    if !sync_enabled {
-        return ConditionSseReconnect::Stop;
-    }
-    let Some(conn) = paired else {
-        return ConditionSseReconnect::Stop;
-    };
-    if conn.ports.vocab.is_none() {
-        return ConditionSseReconnect::Stop;
-    }
-    match bearer {
-        Some(bearer) => ConditionSseReconnect::Continue(conn, bearer),
-        None => ConditionSseReconnect::Stop,
-    }
-}
 
 /// Returns `Some((conn, bearer))` when this client should route condition-chip
 /// operations through the office server: the `sync_condition_chips` opt-in is
 /// on AND the client is paired with a server that exposes the vocab/chips port.
 ///
-/// Returns `None` otherwise, in which case commands fall back to the local
-/// SQLite repo. Takes the DB handle directly (not `&AppState`) so the SSE
-/// subscriber task can re-resolve the target on every reconnect.
+/// Short-circuits on `sync_condition_chips == false`, absent pairing, and
+/// absent `ports.vocab` BEFORE touching the OS keychain. Reads pairing
+/// metadata and bearer through `pairing_cache` to avoid redundant disk reads
+/// and keychain IPC on repeated calls.
 async fn paired_conditions_target(
     db: &Arc<medical_db::Database>,
+    pairing_cache: &Arc<state::PairingCache>,
 ) -> Option<(crate::commands::sharing::PairedConnection, String)> {
     // Gate 1: the user must opt in to condition-chip sync. Offload SQLite
     // read onto spawn_blocking so async workers never stall (P2-24).
     let config = crate::commands::load_app_config(db, "conditions")
         .await
         .ok()?;
+    if !config.sync_condition_chips {
+        return None;
+    }
     // Gate 2: this client must be paired with a server that advertises the
     // vocab port (condition chips ride on the same port as the dictionary API).
-    match condition_sse_reconnect_decision(
-        config.sync_condition_chips,
-        state::load_paired_connection_offload().await,
-        state::load_sharing_bearer_offload().await,
-    ) {
-        ConditionSseReconnect::Continue(conn, bearer) => Some((conn, bearer)),
-        ConditionSseReconnect::Stop => None,
+    let conn = pairing_cache.load_paired_connection().await?;
+    conn.ports.vocab?;
+    let bearer = pairing_cache.load_sharing_bearer().await?;
+    match vocab_port_sse_gate(config.sync_condition_chips, Some(conn), Some(bearer)) {
+        SseReconnectDecision::Continue(conn, bearer) => Some((conn, bearer)),
+        SseReconnectDecision::Stop => None,
     }
 }
 
@@ -106,7 +79,7 @@ fn now_iso() -> String {
 pub async fn list_condition_chips(
     state: tauri::State<'_, AppState>,
 ) -> AppResult<Vec<ConditionChip>> {
-    if let Some((conn, bearer)) = paired_conditions_target(&state.db).await
+    if let Some((conn, bearer)) = paired_conditions_target(&state.db, &state.pairing_cache).await
         && let Some(remote) = crate::conditions_remote::ConditionsRemote::from(
             &conn,
             Some(bearer),
@@ -128,7 +101,10 @@ pub async fn list_condition_chips(
                 .map_err(crate::commands::join_err)?;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "conditions remote list failed, using local");
+                tracing::warn!(
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
+                    "conditions remote list failed, using local"
+                );
                 // Fall through to local fallback below.
             }
         }
@@ -171,7 +147,7 @@ pub async fn add_condition_chip(
     //    `PairedConnection` is moved into the task and the `ConditionsRemote`
     //    borrows it from within the task's scope (it cannot borrow from this
     //    frame because `tokio::spawn` requires `'static`).
-    if let Some((conn, bearer)) = paired_conditions_target(&state.db).await {
+    if let Some((conn, bearer)) = paired_conditions_target(&state.db, &state.pairing_cache).await {
         let http_client = state.http_client.clone();
         let chips_to_push = local_list.clone();
         tokio::spawn(async move {
@@ -189,7 +165,7 @@ pub async fn add_condition_chip(
             match remote.sync(chips_to_push).await {
                 Ok(_) => tracing::debug!("condition chip sync push succeeded"),
                 Err(e) => tracing::warn!(
-                    error = %e,
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
                     "condition chip sync push failed (will retry on next pull)"
                 ),
             }
@@ -226,7 +202,7 @@ pub async fn remove_condition_chip(
     // 2. Best-effort background sync — push ALL chips (including tombstones)
     //    so the server records the deletion. The owned `PairedConnection` is
     //    moved into the task and `ConditionsRemote` borrows it there.
-    if let Some((conn, bearer)) = paired_conditions_target(&state.db).await {
+    if let Some((conn, bearer)) = paired_conditions_target(&state.db, &state.pairing_cache).await {
         let http_client = state.http_client.clone();
         let db2 = Arc::clone(&state.db);
         tokio::spawn(async move {
@@ -240,12 +216,15 @@ pub async fn remove_condition_chip(
             {
                 Ok(Ok(chips)) => chips,
                 Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "failed to load chips for sync push (remove)");
+                    tracing::warn!(
+                        error_kind = crate::phi_safe_log::app_error_kind(&e),
+                        "failed to load chips for sync push (remove)"
+                    );
                     return;
                 }
                 Err(e) => {
                     tracing::warn!(
-                        error = %e,
+                        error_kind = crate::phi_safe_log::join_error_kind(&e),
                         "task join error loading chips for sync push (remove)"
                     );
                     return;
@@ -265,7 +244,7 @@ pub async fn remove_condition_chip(
             match remote.sync(all_chips).await {
                 Ok(_) => tracing::debug!("condition chip sync push (remove) succeeded"),
                 Err(e) => tracing::warn!(
-                    error = %e,
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
                     "condition chip sync push (remove) failed (will retry on next pull)"
                 ),
             }
@@ -298,7 +277,7 @@ pub async fn sync_condition_chips_cmd(
     .await
     .map_err(crate::commands::join_err)??;
 
-    if let Some((conn, bearer)) = paired_conditions_target(&state.db).await
+    if let Some((conn, bearer)) = paired_conditions_target(&state.db, &state.pairing_cache).await
         && let Some(remote) = crate::conditions_remote::ConditionsRemote::from(
             &conn,
             Some(bearer),
@@ -356,7 +335,7 @@ pub async fn increment_condition_chip_use(
 
     // 2. Best-effort background sync push (non-blocking). The increment only
     //    touches an active chip, so pushing the active list is sufficient.
-    if let Some((conn, bearer)) = paired_conditions_target(&state.db).await {
+    if let Some((conn, bearer)) = paired_conditions_target(&state.db, &state.pairing_cache).await {
         let http_client = state.http_client.clone();
         let chips_to_push = local_list.clone();
         tokio::spawn(async move {
@@ -374,7 +353,7 @@ pub async fn increment_condition_chip_use(
             match remote.sync(chips_to_push).await {
                 Ok(_) => tracing::debug!("condition chip sync push (increment_use) succeeded"),
                 Err(e) => tracing::warn!(
-                    error = %e,
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
                     "condition chip sync push (increment_use) failed (will retry on next pull)"
                 ),
             }
@@ -406,104 +385,32 @@ pub async fn subscribe_condition_chips(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> AppResult<()> {
-    // Gate the same way the other condition commands do: only subscribe when
-    // paired + sync enabled. When not paired, also cancel any existing
-    // subscriber — the user may have just unpaired, and the old task must
-    // not keep reconnecting with stale credentials. The probe result is
-    // otherwise unused — the spawned task re-resolves the target (fresh
-    // connection + bearer) on EVERY reconnect.
-    if paired_conditions_target(&state.db).await.is_none() {
-        return crate::commands::swap_sse_cancel_token(
-            &state.condition_sse_cancel,
-            "condition_sse_cancel",
-            None,
-        );
-    }
-
-    // Replace any previous subscriber: the frontend subscribes on every
-    // mount of ConditionChips, so without this each mount leaks an eternal
-    // reconnect loop holding its own SSE connection.
-    let cancel_token = tokio_util::sync::CancellationToken::new();
-    crate::commands::swap_sse_cancel_token(
-        &state.condition_sse_cancel,
-        "condition_sse_cancel",
-        Some(cancel_token.clone()),
-    )?;
-
-    let http_client = state.http_client.clone();
     let db_for_task = Arc::clone(&state.db);
-    tokio::spawn(async move {
-        let mut backoff = Duration::from_secs(5);
-        loop {
-            if cancel_token.is_cancelled() {
-                break;
+    let pairing_cache = Arc::clone(&state.pairing_cache);
+    let http_client = state.http_client.clone();
+    start_sse_subscriber(
+        app,
+        &state.condition_sse_cancel,
+        SseSubscriberConfig {
+            label: "condition chip",
+            event_name: "condition-chips-changed",
+            cancel_slot_label: "condition_sse_cancel",
+        },
+        move || {
+            let db = Arc::clone(&db_for_task);
+            let cache = Arc::clone(&pairing_cache);
+            async move { paired_conditions_target(&db, &cache).await }
+        },
+        move |conn, bearer| {
+            let http = http_client.clone();
+            async move {
+                let remote =
+                    crate::conditions_remote::ConditionsRemote::from(&conn, Some(bearer), http)?;
+                Some(remote.subscribe_events().await)
             }
-            // Re-evaluate pairing on EVERY reconnect — the content-sync
-            // subscriber's gate: pairing may have changed since the last
-            // connection (re-pair issued a new token, an unpair revoked the
-            // old one, sync was disabled). A captured subscribe-time
-            // connection+bearer 401-loops with dead credentials forever.
-            let Some((conn, bearer)) = paired_conditions_target(&db_for_task).await else {
-                tracing::info!(
-                    "condition chip SSE: pairing gate no longer holds; subscriber exiting"
-                );
-                break;
-            };
-            // `conn` and `bearer` are owned by this iteration; `ConditionsRemote`
-            // borrows `conn` from within the task scope (cannot borrow from the
-            // calling frame because `tokio::spawn` requires `'static`).
-            let remote = match crate::conditions_remote::ConditionsRemote::from(
-                &conn,
-                Some(bearer),
-                http_client.clone(),
-            ) {
-                Some(r) => r,
-                None => {
-                    tracing::warn!("condition chip SSE subscription target unavailable, retrying");
-                    tokio::select! {
-                        _ = cancel_token.cancelled() => break,
-                        _ = tokio::time::sleep(backoff) => {}
-                    }
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                    continue;
-                }
-            };
-            match remote.subscribe_events().await {
-                Ok(stream) => {
-                    tracing::info!("condition chip SSE subscription connected");
-                    backoff = Duration::from_secs(5);
-                    // The stream from `filter_map` is `!Unpin`; pin it on the
-                    // stack so `StreamExt::next` can borrow it mutably.
-                    tokio::pin!(stream);
-                    loop {
-                        // Cancellation must interrupt a healthy stream too —
-                        // an SSE connection stays open indefinitely, so a
-                        // top-of-loop check alone never fires.
-                        tokio::select! {
-                            _ = cancel_token.cancelled() => break,
-                            item = stream.next() => match item {
-                                Some(()) => {
-                                    let _ = app.emit("condition-chips-changed", ());
-                                }
-                                None => break,
-                            },
-                        }
-                    }
-                    tracing::info!("condition chip SSE stream ended, reconnecting");
-                }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "condition chip SSE subscription failed, reconnecting"
-                ),
-            }
-            tokio::select! {
-                _ = cancel_token.cancelled() => break,
-                _ = tokio::time::sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(30));
-        }
-    });
-    Ok(())
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -527,46 +434,88 @@ mod tests {
         }
     }
 
-    /// The reconnect gate's decision matrix: continue only while EVERY gate
-    /// holds, stop the moment any fails — the post-unpair 401-loop guard
-    /// (mirrors the content-sync subscriber's fix; twin of the dict gate's
-    /// test in user_dictionary.rs).
     #[test]
     fn condition_sse_reconnect_decision_matrix() {
-        // All gates hold → continue with the resolved target.
-        match condition_sse_reconnect_decision(
+        match vocab_port_sse_gate(
             true,
             Some(paired_fixture(Some(11437))),
             Some("bearer".into()),
         ) {
-            ConditionSseReconnect::Continue(_, bearer) => assert_eq!(bearer, "bearer"),
-            ConditionSseReconnect::Stop => panic!("a fully-paired client must continue"),
+            SseReconnectDecision::Continue(_, bearer) => assert_eq!(bearer, "bearer"),
+            SseReconnectDecision::Stop => panic!("a fully-paired client must continue"),
         }
-        // Sync disabled → stop (exits instead of looping).
-        assert!(matches!(
-            condition_sse_reconnect_decision(
-                false,
-                Some(paired_fixture(Some(11437))),
-                Some("b".into())
-            ),
-            ConditionSseReconnect::Stop
-        ));
-        // Unpaired → stop — the case the fix exists for: the old task kept
-        // its subscribe-time bearer and 401-looped forever after an unpair.
-        assert!(matches!(
-            condition_sse_reconnect_decision(true, None, Some("stale-bearer".into())),
-            ConditionSseReconnect::Stop
-        ));
-        // Paired but the server predates the vocab port → stop.
-        assert!(matches!(
-            condition_sse_reconnect_decision(true, Some(paired_fixture(None)), Some("b".into())),
-            ConditionSseReconnect::Stop
-        ));
-        // Paired with vocab port but the keychain entry is gone (revoked) →
-        // stop rather than connecting with no credentials.
-        assert!(matches!(
-            condition_sse_reconnect_decision(true, Some(paired_fixture(Some(11437))), None),
-            ConditionSseReconnect::Stop
-        ));
+        assert_eq!(
+            vocab_port_sse_gate(false, Some(paired_fixture(Some(11437))), Some("b".into())),
+            SseReconnectDecision::Stop
+        );
+        assert_eq!(
+            vocab_port_sse_gate(true, None, Some("stale-bearer".into())),
+            SseReconnectDecision::Stop
+        );
+        assert_eq!(
+            vocab_port_sse_gate(true, Some(paired_fixture(None)), Some("b".into())),
+            SseReconnectDecision::Stop
+        );
+        assert_eq!(
+            vocab_port_sse_gate(true, Some(paired_fixture(Some(11437))), None),
+            SseReconnectDecision::Stop
+        );
+    }
+
+    struct ClearStringProviderOnDrop;
+    impl Drop for ClearStringProviderOnDrop {
+        fn drop(&mut self) {
+            medical_security::keychain::clear_test_string_provider();
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_conditions_target_short_circuits_before_keychain_when_sync_disabled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStringProvider {
+            reads: Arc<AtomicUsize>,
+        }
+        impl medical_security::keychain::StringSecretProvider for CountingStringProvider {
+            fn get_string(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<Option<String>> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(Some("bearer-token".into()))
+            }
+            fn set_string(
+                &self,
+                _account: &str,
+                _secret: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+            fn delete_string(
+                &self,
+                _account: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Ok(())
+            }
+        }
+
+        let _app_data_guard = crate::commands::sharing::test_app_data_guard().await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        medical_security::keychain::set_test_string_provider(CountingStringProvider {
+            reads: Arc::clone(&reads),
+        });
+        let _clear = ClearStringProviderOnDrop;
+
+        let db = Arc::new(medical_db::Database::open_in_memory().expect("db"));
+        // Default AppConfig has `sync_condition_chips == false`.
+        let cache = Arc::new(state::PairingCache::new());
+        let target = paired_conditions_target(&db, &cache).await;
+
+        assert!(target.is_none());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "paired_conditions_target must short-circuit before touching the OS keychain when sync_condition_chips is false"
+        );
     }
 }

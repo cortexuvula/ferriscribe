@@ -16,7 +16,6 @@
   import StatusBar from './lib/components/StatusBar.svelte';
   import UpdateBanner from './lib/components/UpdateBanner.svelte';
   import BackupHealthBanner from './lib/components/BackupHealthBanner.svelte';
-  import StatusBadge from './lib/components/StatusBadge.svelte';
   import SettingsDialog from './lib/dialogs/SettingsDialog.svelte';
   import DatabaseRecoveryDialog, {
     type RecoveryKind,
@@ -69,8 +68,34 @@
   import TranslateTab from './lib/pages/TranslateTab.svelte';
   import EditorTab from './lib/pages/EditorTab.svelte';
 
+  const RECORDING_BOUND_TABS = new Set([
+    'generate',
+    'transcript',
+    'soap',
+    'referral',
+    'letter',
+    'peer_discussion',
+  ]);
+  const EDITOR_TABS = new Set([
+    'transcript',
+    'soap',
+    'referral',
+    'letter',
+    'peer_discussion',
+  ]);
+
   let activeTab = $state('record');
   let settingsOpen = $state(false);
+  const showSelectedRecordingBanner = $derived(
+    recordings.selectedRecording !== null && RECORDING_BOUND_TABS.has(activeTab),
+  );
+  const isEditorTab = $derived(EDITOR_TABS.has(activeTab));
+  const showEditParticipantError = $derived(
+    !$editParticipant.ready && Boolean($editParticipant.failed),
+  );
+  const showAppEditParticipantMessage = $derived(
+    Boolean($editParticipant.message) && !isEditorTab,
+  );
 
   // Any settingsNav.navigateTo(...) request also OPENS the dialog —
   // callers (onboarding deep-link, backup banner) don't need prop plumbing.
@@ -326,15 +351,28 @@
       const rec = recordings.selectedRecording;
       if (!rec) return;
       // Respect the active tab so editor users speed-read the doc they see.
-      if (activeTab === 'soap' && rec.soap_note) {
-        rsvp.openSoap(rec.soap_note);
-      } else if (activeTab === 'referral' && rec.referral) {
-        rsvp.openGeneric(rec.referral, 'referral');
-      } else if (activeTab === 'letter' && rec.letter) {
-        rsvp.openGeneric(rec.letter, 'letter');
-      } else if (activeTab === 'transcript') {
+      // Never fall through to SOAP when another editor tab's document is empty.
+      if (activeTab === 'soap') {
+        if (rec.soap_note) rsvp.openSoap(rec.soap_note);
+        return;
+      }
+      if (activeTab === 'referral') {
+        if (rec.referral) rsvp.openGeneric(rec.referral, 'referral');
+        return;
+      }
+      if (activeTab === 'letter') {
+        if (rec.letter) rsvp.openGeneric(rec.letter, 'letter');
+        return;
+      }
+      if (activeTab === 'peer_discussion') {
+        if (rec.peer_discussion) rsvp.openGeneric(rec.peer_discussion, 'letter');
+        return;
+      }
+      if (activeTab === 'transcript') {
         // Spec: transcripts are excluded from RSVP.
-      } else if (rec.soap_note) {
+        return;
+      }
+      if (rec.soap_note) {
         // Fallback for 'record' / 'generate' / other: prefer SOAP.
         rsvp.openSoap(rec.soap_note);
       }
@@ -383,18 +421,26 @@
           recording_id: string;
           progress?: GenerationProgressStats;
         }>('generation-progress', (event) => {
-          if (generation.state.generating === null) return;
-          if (event.payload.recording_id !== generation.state.generatingRecordingId) return;
-          const prettyType =
-            event.payload.type === 'peer_discussion'
-              ? 'Peer discussion'
-              : event.payload.type.charAt(0).toUpperCase() + event.payload.type.slice(1);
-          generation.setProgress(`${prettyType}: ${event.payload.status}`);
-          if (event.payload.status === 'generating' && event.payload.progress) {
-            generation.setProgressStats(event.payload.progress);
-          } else {
-            generation.setProgressStats(null);
+          const { type, status, recording_id, progress } = event.payload;
+          const liveStats = status === 'generating' && progress ? progress : null;
+
+          // Route SOAP streaming progress to an active pipeline run for this recording
+          // (pipeline.launch never sets generation.state.generating). Non-SOAP events
+          // and unrelated recordings are ignored so standalone GenerateTab runs cannot
+          // cross-contaminate pipeline state.
+          if (type === 'soap' && pipeline.isActive(recording_id)) {
+            pipeline.setProgressStats(recording_id, liveStats);
           }
+
+          // Keep standalone GenerateTab routing strictly filtered by generatingRecordingId.
+          if (generation.state.generating === null) return;
+          if (recording_id !== generation.state.generatingRecordingId) return;
+          const prettyType =
+            type === 'peer_discussion'
+              ? 'Peer discussion'
+              : type.charAt(0).toUpperCase() + type.slice(1);
+          generation.setProgress(`${prettyType}: ${status}`);
+          generation.setProgressStats(liveStats);
         }),
         (u) => {
           progressUnlisten = u;
@@ -709,11 +755,27 @@
   </aside>
 
   <main class="app-content">
-    {#if $editParticipant.message}<div role="status">{$editParticipant.message}</div>{/if}
-    {#if !$editParticipant.ready}
-      <button onclick={() => void editParticipant.start().catch(() => {})}>Retry editor initialization</button>
+    {#if showAppEditParticipantMessage || showEditParticipantError}
+      <div
+        class="editor-status-banner"
+        class:error={showEditParticipantError}
+        role={showEditParticipantError ? 'alert' : 'status'}
+      >
+        {#if showAppEditParticipantMessage}
+          <span class="editor-status-message">{$editParticipant.message}</span>
+        {/if}
+        {#if showEditParticipantError}
+          <button
+            type="button"
+            class="editor-retry-btn"
+            onclick={() => void editParticipant.start().catch(() => {})}
+          >
+            Retry editor initialization
+          </button>
+        {/if}
+      </div>
     {/if}
-    {#if recordings.selectedRecording}
+    {#if showSelectedRecordingBanner && recordings.selectedRecording}
       <div class="selected-recording-banner">
         <span class="banner-icon">🎙</span>
         <span class="banner-name">{recordings.selectedRecording.patient_name || recordings.selectedRecording.filename}</span>
@@ -747,7 +809,6 @@
 
   <footer class="app-statusbar">
     <StatusBar onopenSettings={onEndpointHealthOpenSettings} />
-    <StatusBadge />
   </footer>
   </div><!-- /.app-shell-grid -->
 </div>
@@ -801,6 +862,53 @@
   .app-statusbar {
     grid-column: 1 / -1;
     grid-row: 2;
+  }
+
+  .editor-status-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 16px;
+    background-color: var(--warning-bg);
+    border-bottom: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 1.4;
+    flex-shrink: 0;
+  }
+
+  .editor-status-banner.error {
+    background-color: var(--danger-bg);
+    border-bottom-color: color-mix(in srgb, var(--danger) 35%, transparent);
+    color: var(--danger-text);
+  }
+
+  .editor-status-message {
+    min-width: 0;
+  }
+
+  .editor-retry-btn {
+    flex-shrink: 0;
+    margin-left: auto;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+  }
+
+  .editor-retry-btn:hover {
+    background-color: var(--bg-hover);
+  }
+
+  .editor-retry-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .selected-recording-banner {

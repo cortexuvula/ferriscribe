@@ -11,6 +11,7 @@ use medical_core::types::settings::{AppConfig, IcdVersion, SoapTemplate};
 use medical_core::types::{CompletionRequest, Message, MessageContent, PatientContext, Role};
 use medical_db::recordings::RecordingsRepo;
 use tauri::Emitter;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::edit_coordinator::RetryReservation;
@@ -18,9 +19,9 @@ use crate::state::AppState;
 
 use super::e2_publish::{ProducerPublishOutcome, ProducerStartSnapshot, publish_or_create_draft};
 use super::{
-    GenerationProgress, MAX_CONTEXT_CHARS, MAX_LETTER_TYPE_CHARS, MAX_SOAP_NOTE_CHARS,
-    MAX_TRANSCRIPT_CHARS, PATIENT_CTX_MAX_ITEM_CHARS, PATIENT_CTX_MAX_ITEMS_PER_LIST,
-    format_progress_error,
+    GenerationProgress, GenerationProgressStats, MAX_CONTEXT_CHARS, MAX_LETTER_TYPE_CHARS,
+    MAX_SOAP_NOTE_CHARS, MAX_TRANSCRIPT_CHARS, PATIENT_CTX_MAX_ITEM_CHARS,
+    PATIENT_CTX_MAX_ITEMS_PER_LIST, format_progress_error,
 };
 
 /// Loaded settings needed for generation.
@@ -374,12 +375,12 @@ pub(super) async fn run_generation_command(
     result
 }
 
-/// RAII guard: removes the recording's key from the in-flight set on drop
-/// (success, error, or panic unwind) so an aborted generation never
-/// permanently blocks future ones for that recording.
+/// RAII guard: removes the recording's key from the in-flight map on drop
+/// (success, error, cancellation, or panic unwind) so an aborted generation
+/// never permanently blocks future ones for that recording.
 #[derive(Debug)]
 pub(super) struct GenerationLockGuard {
-    locks: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    locks: Arc<std::sync::Mutex<std::collections::HashMap<String, CancellationToken>>>,
     key: String,
 }
 
@@ -392,7 +393,7 @@ impl Drop for GenerationLockGuard {
             Err(poisoned) => {
                 tracing::error!(
                     key = %self.key,
-                    "generation lock set poisoned; entry leaked. \
+                    "generation lock map poisoned; entry leaked. \
                      Subsequent generations for this recording may be rejected."
                 );
                 // Best-effort cleanup using the poisoned inner.
@@ -402,7 +403,9 @@ impl Drop for GenerationLockGuard {
     }
 }
 
-/// Reject a second concurrent generation for the same recording.
+/// Reject a second concurrent generation for the same recording and create a
+/// [`CancellationToken`] that [`super::cancel_generation`] can signal to abort
+/// the in-flight run.
 ///
 /// The UI's `generation` store serializes same-tab clicks, but the
 /// background pipeline and the Generate/Record tabs go through different
@@ -414,21 +417,57 @@ impl Drop for GenerationLockGuard {
 pub(super) fn acquire_generation_lock(
     state: &AppState,
     recording_id: &str,
-) -> AppResult<GenerationLockGuard> {
+) -> AppResult<(GenerationLockGuard, CancellationToken)> {
     let mut guard = state
         .generation_locks
         .lock()
         .map_err(|e| AppError::MutexPoisoned(format!("generation_locks: {e}")))?;
-    if guard.contains(recording_id) {
+    if guard.contains_key(recording_id) {
         return Err(AppError::Other(
             "a generation is already running for this recording".to_string(),
         ));
     }
-    guard.insert(recording_id.to_string());
-    Ok(GenerationLockGuard {
-        locks: Arc::clone(&state.generation_locks),
-        key: recording_id.to_string(),
-    })
+    let cancel_token = CancellationToken::new();
+    guard.insert(recording_id.to_string(), cancel_token.clone());
+    Ok((
+        GenerationLockGuard {
+            locks: Arc::clone(&state.generation_locks),
+            key: recording_id.to_string(),
+        },
+        cancel_token,
+    ))
+}
+
+/// Atomically check cancellation and disarm future `cancel_generation` calls
+/// immediately before entering durable publication (`enter_publication()` +
+/// `run_producer_publish`).
+///
+/// Serialized under `state.generation_locks` against `cancel_generation_inner`:
+/// - If `cancel` was already cancelled, returns `Err(AppError::Cancelled)` so
+///   the generator aborts before publishing.
+/// - Otherwise, swaps the map's token for a pre-cancelled sentinel token while
+///   keeping the key present until `GenerationLockGuard` drops. Concurrent
+///   generations for the same recording remain blocked, while any late
+///   `cancel_generation` call during `run_producer_publish` returns `Ok(false)`
+///   instead of falsely claiming cancellation while the document commits.
+pub(super) fn commit_generation_to_publish(
+    state: &AppState,
+    recording_id: &str,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    let mut guard = state
+        .generation_locks
+        .lock()
+        .map_err(|e| AppError::MutexPoisoned(format!("generation_locks: {e}")))?;
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    if guard.contains_key(recording_id) {
+        let disarmed = CancellationToken::new();
+        disarmed.cancel();
+        guard.insert(recording_id.to_string(), disarmed);
+    }
+    Ok(())
 }
 
 /// Shared inner logic for document types generated from a SOAP note (referral,
@@ -461,6 +500,7 @@ pub(super) async fn generate_from_soap<F, S>(
     command_kind: medical_core::preflight::CommandKind,
     doc_type_label: &str,
     stats_key: &'static str,
+    cancel: &CancellationToken,
     build_prompt: F,
     set_field: S,
 ) -> AppResult<String>
@@ -470,13 +510,23 @@ where
 {
     use medical_processing::document_generator;
 
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+
     // Capture the frozen provider FIRST, then preflight THAT exact bound
     // target so concurrent config/sharing changes cannot split preflight from
     // inference.
-    let dispatch =
-        crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider).await?;
-    crate::commands::providers::preflight_ai_dispatch(state, command_kind, config, &dispatch)
-        .await?;
+    let dispatch = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider) => res?,
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::providers::preflight_ai_dispatch(state, command_kind, config, &dispatch) => res?,
+    };
     let provider = dispatch.provider;
 
     let soap_note = require_soap_note(recording)?;
@@ -499,8 +549,19 @@ where
     );
 
     let recording_id_str = recording.id.to_string();
-    let (response, generation_elapsed) =
-        stream_with_events(&provider, app, stats_key, &recording_id_str, request).await?;
+    let (response, generation_elapsed) = stream_with_events(
+        &provider,
+        app,
+        stats_key,
+        &recording_id_str,
+        request,
+        cancel,
+    )
+    .await?;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
 
     let text = document_generator::strip_markdown(&response.content);
     ensure_nonempty_output(&text, doc_type_label)?;
@@ -565,30 +626,54 @@ pub(super) fn require_soap_note(recording: &Recording) -> AppResult<&str> {
     Ok(soap_note)
 }
 
-/// Drive the streamed completion with live `generation-progress` events,
-/// preserving `EndpointOffline` verbatim (the frontend dialog keys on it),
-/// and time the call for the generation stat. Shared by every streaming
-/// generator; the command-specific pieces (prompt building, post-processing,
-/// persistence) stay at the call sites.
+/// Drive the streamed completion with cancellation support and live
+/// `generation-progress` events (including thinking vs streaming phases),
+/// preserving `EndpointOffline` and `Cancelled` verbatim, and time the call
+/// for the generation stat. Shared by every streaming generator; the
+/// command-specific pieces (prompt building, post-processing, persistence)
+/// stay at the call sites.
 pub(super) async fn stream_with_events(
     provider: &Arc<dyn AiProvider>,
     app: Option<&tauri::AppHandle>,
     doc_type: &str,
     recording_id: &str,
     request: CompletionRequest,
+    cancel: &CancellationToken,
 ) -> AppResult<(medical_core::types::CompletionResponse, std::time::Duration)> {
     let generation_start = std::time::Instant::now();
-    let response = super::stream::stream_to_completion(
+    let (response, _final_progress) = super::stream::stream_to_completion_cancellable(
         provider,
-        |stats| {
+        cancel,
+        |update| {
             if let Some(app) = app {
+                let (status, progress) = if update.phase == "thinking" {
+                    let label = if update.thinking_tokens > 0 {
+                        format!("thinking ({} tokens)", update.thinking_tokens)
+                    } else {
+                        "thinking".to_string()
+                    };
+                    (label, None)
+                } else if update.elapsed_ms > 0 && update.tokens_generated > 0 {
+                    let elapsed_secs = (update.elapsed_ms as f64 / 1000.0).max(f64::EPSILON);
+                    let tokens_per_second = update.tokens_generated as f64 / elapsed_secs;
+                    (
+                        "generating".to_string(),
+                        Some(GenerationProgressStats {
+                            tokens: update.tokens_generated,
+                            elapsed_ms: update.elapsed_ms,
+                            tokens_per_second,
+                        }),
+                    )
+                } else {
+                    ("generating".to_string(), None)
+                };
                 let _ = app.emit(
                     "generation-progress",
                     GenerationProgress {
                         doc_type: doc_type.to_string(),
-                        status: "generating".into(),
+                        status,
                         recording_id: recording_id.to_string(),
-                        progress: Some(*stats),
+                        progress,
                     },
                 );
             }
@@ -597,8 +682,8 @@ pub(super) async fn stream_with_events(
     )
     .await
     .map_err(|e| match e {
-        // Preserve EndpointOffline as-is so the frontend dialog can fire.
-        AppError::EndpointOffline { .. } => e,
+        // Preserve EndpointOffline (frontend dialog) and Cancelled verbatim.
+        AppError::EndpointOffline { .. } | AppError::Cancelled => e,
         // For other errors, keep the existing nicer wrapping.
         _ => AppError::ai_provider(format!(
             "AI completion failed: {}",
@@ -940,21 +1025,72 @@ mod tests {
         )
         .await;
 
-        let first = acquire_generation_lock(&state, &recording_id).expect("first acquire");
+        assert!(
+            !super::super::cancel_generation_inner(&state, &recording_id)
+                .expect("idle cancel returns false")
+        );
+
+        let (first, first_token) =
+            acquire_generation_lock(&state, &recording_id).expect("first acquire");
         let err = acquire_generation_lock(&state, &recording_id).expect_err("second acquire");
         assert!(
             err.to_string().contains("already running"),
             "expected already-running error: {err}"
         );
         // A different recording is unaffected.
-        let other = acquire_generation_lock(&state, "other-recording")
+        let (other, other_token) = acquire_generation_lock(&state, "other-recording")
             .expect("different recording acquires");
-        drop(other);
 
+        assert!(
+            super::super::cancel_generation_inner(&state, &recording_id)
+                .expect("active cancel returns true")
+        );
+        assert!(first_token.is_cancelled());
+        assert!(!other_token.is_cancelled());
+        // Calling cancel a second time while already cancelled returns false.
+        assert!(
+            !super::super::cancel_generation_inner(&state, &recording_id)
+                .expect("duplicate cancel returns false")
+        );
+
+        drop(other);
         drop(first);
-        let reacquired = acquire_generation_lock(&state, &recording_id)
+        let (reacquired, reacquired_token) = acquire_generation_lock(&state, &recording_id)
             .expect("lock released on drop, re-acquire works");
+        assert!(!reacquired_token.is_cancelled());
         drop(reacquired);
+    }
+
+    #[tokio::test]
+    async fn commit_generation_to_publish_atomically_checks_cancel_and_disarms_lock() {
+        let (state, recording_id) = super::super::test_helpers::build_test_state_with_recording(
+            AppConfig::default(),
+            "transcript",
+        )
+        .await;
+
+        // Already-cancelled token fails commit cleanly.
+        let (guard1, tok1) = acquire_generation_lock(&state, &recording_id).expect("acquire 1");
+        assert!(super::super::cancel_generation_inner(&state, &recording_id).unwrap());
+        assert!(matches!(
+            commit_generation_to_publish(&state, &recording_id, &tok1),
+            Err(AppError::Cancelled)
+        ));
+        drop(guard1);
+
+        // Clean commit disarms subsequent cancel calls while keeping the lock held.
+        let (guard2, tok2) = acquire_generation_lock(&state, &recording_id).expect("acquire 2");
+        commit_generation_to_publish(&state, &recording_id, &tok2).expect("commit succeeds");
+        assert!(
+            !super::super::cancel_generation_inner(&state, &recording_id).unwrap(),
+            "cancel after commit must return Ok(false)"
+        );
+        assert!(
+            acquire_generation_lock(&state, &recording_id).is_err(),
+            "overlapping lock must remain rejected until guard drops"
+        );
+        drop(guard2);
+        assert!(acquire_generation_lock(&state, &recording_id).is_ok());
     }
 
     #[test]

@@ -22,6 +22,7 @@
   } from '../utils/copyLogic';
   import { save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { exportAudio } from '../api/export';
+  import ExportDocumentMenu from '../components/ExportDocumentMenu.svelte';
   import { fetchAudioFromServer } from '../api/contentSync';
   import { toasts } from '../stores/toasts.svelte';
   import { settingsNav } from '../stores/settingsNav.svelte';
@@ -217,6 +218,16 @@
     }
     return 'idle';
   });
+  const exportDisabled = $derived(
+    saveStatus === 'saving' || saveStatus === 'unsaved' || saveStatus === 'error',
+  );
+  const exportDisabledReason = $derived(
+    saveStatus === 'error'
+      ? 'Save failed — retry saving your edits before exporting'
+      : saveStatus === 'saving' || saveStatus === 'unsaved'
+        ? 'Wait for edits to finish saving before exporting'
+        : undefined,
+  );
   const hasTranscriptDraft = $derived(
     target !== null &&
       $editLedger.getLatest(target) !== null &&
@@ -235,7 +246,7 @@
     if (id && ready) untrack(() => {
       void editorFrontier.prepare(id, () => !cancelled && !disposed && recordings.selectedRecording?.id === id)
         .then(() => { if (!cancelled) identityError = ''; })
-        .catch(() => { if (!cancelled) identityError = 'Could not read authenticated edit identities. Retry identity refresh; editing is disabled until ready.'; });
+        .catch(() => { if (!cancelled) identityError = 'Unable to sync this document for editing. Click Refresh document to try again; editing is paused until synced.'; });
     });
     return () => { cancelled = true; };
   });
@@ -275,7 +286,7 @@
     if (!t || readonly) return;
     saveError = null;
     try { await editorFrontier.retry(t); }
-    catch { if (!disposed && target === t) saveError = 'Retained edits are unsaved. Refresh current identity, review your retained text, then retry. If closing, wait for backend resume.'; }
+    catch { if (!disposed && target === t) saveError = 'Your recent changes have not been saved yet. Click Refresh document, review your text, then click Retry save.'; }
   }
   async function refreshIdentity() {
     const t = target;
@@ -286,8 +297,8 @@
         const refreshed = await editorFrontier.refresh(t, () => !disposed && recordings.selectedRecording?.id === id && target?.incarnation === t.incarnation);
         if (!refreshed) return;
       } else await editorFrontier.prepare(id, () => !disposed && recordings.selectedRecording?.id === id);
-      if (!disposed && recordings.selectedRecording?.id === id) { identityError = ''; saveError = 'Current identity refreshed. Your retained text is unchanged; review it, then Retry save creates a new operation.'; }
-    } catch { if (!disposed && recordings.selectedRecording?.id === id) identityError = 'Identity refresh failed. Retained text is unchanged. Retry refresh before saving.'; }
+      if (!disposed && recordings.selectedRecording?.id === id) { identityError = ''; saveError = 'Document synced. Your text is unchanged — review it, then click Retry save.'; }
+    } catch { if (!disposed && recordings.selectedRecording?.id === id) identityError = 'Could not sync this document. Your text is unchanged — try Refresh document again before saving.'; }
   }
 
   async function handleCopy() {
@@ -429,9 +440,22 @@
         <button class="btn-copy" disabled={readonly} onclick={() => void retrySave()}>Retry save</button>
       {/if}
       {#if content}
-        <button class="btn-copy" onclick={handleSpeedRead} title="Speed Read (Cmd/Ctrl+Shift+R)">
-          Speed Read
-        </button>
+        {#if tabId !== 'transcript'}
+          <button class="btn-copy" onclick={handleSpeedRead} title="Speed Read (Cmd/Ctrl+Shift+R)">
+            Speed Read
+          </button>
+          {#if recordings.selectedRecording}
+            <ExportDocumentMenu
+              recordingId={recordings.selectedRecording.id}
+              exportType={tabId}
+              patientName={recordings.selectedRecording.patient_name}
+              createdAt={recordings.selectedRecording.created_at}
+              includeFhir={tabId === 'soap'}
+              disabled={exportDisabled}
+              disabledTitle={exportDisabledReason}
+            />
+          {/if}
+        {/if}
         <button
           class="btn-copy"
           class:copied={copyStatus === 'copied'}
@@ -455,9 +479,10 @@
           <button
             class="btn-copy"
             onclick={handleExportAudio}
+            disabled={exportingAudio}
             title="Export the recording audio as a standard WAV file (decrypted, 16-bit PCM)"
           >
-            Export Audio
+            {#if exportingAudio}Exporting…{:else}Export Audio{/if}
           </button>
           {#if settings.state.sync_content}
             <button
@@ -489,11 +514,25 @@
     {/if}
   </div>
 
-  {#if $editParticipant.message}<p role="status">{$editParticipant.message}</p>{/if}
-  {#if identityError}<p role="alert">{identityError}</p>{/if}
-  {#if saveStatus === 'error'}<p role="status">Unsaved edits retained. {saveError ?? 'Save/reconcile before closing; registration or durability is not yet acknowledged.'}</p>{/if}
-  {#if recordings.selectedRecording}
-    <button class="btn-copy" disabled={!$editParticipant.ready || $editLedger.isFrozen()} onclick={() => void refreshIdentity()}>Refresh current identity</button>
+  {#if $editParticipant.message || identityError || saveStatus === 'error'}
+    <div class="editor-status-banner">
+      {#if $editParticipant.message}<p class="editor-notice" role="status">{$editParticipant.message}</p>{/if}
+      {#if identityError}<p class="editor-notice error" role="alert">{identityError}</p>{/if}
+      {#if saveStatus === 'error'}
+        <p class="editor-notice error" role="status">
+          Unsaved edits retained. {saveError ?? 'Your changes could not be saved yet. Click Retry save or Refresh document before closing.'}
+        </p>
+      {/if}
+      {#if recordings.selectedRecording && (identityError || saveStatus === 'error')}
+        <button
+          class="btn-copy"
+          disabled={!$editParticipant.ready || $editLedger.isFrozen()}
+          onclick={() => void refreshIdentity()}
+        >
+          Refresh document
+        </button>
+      {/if}
+    </div>
   {/if}
   <GeneratedDraftsBanner />
 
@@ -622,9 +661,37 @@
     transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
   }
 
-  .btn-copy:hover {
+  .btn-copy:hover:not(:disabled) {
     background-color: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .btn-copy:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .editor-status-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 8px 16px;
+    background-color: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .editor-notice {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-secondary);
+  }
+
+  .editor-notice.error {
+    color: var(--danger-text);
   }
 
   /* Keep the complete explanation below the wrapping controls. Squeezing it

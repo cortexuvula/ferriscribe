@@ -44,7 +44,16 @@ vi.mock('./lib/stores/updater.svelte', () => ({
 const mockStartBackgroundSync = vi.fn();
 const mockStopBackgroundSync = vi.fn();
 const mockRecordingsState = vi.hoisted(() => ({
-  selectedRecording: null as { id: string; filename: string; created_at: string; patient_name?: string | null; soap_note?: string | null; letter?: string | null } | null,
+  selectedRecording: null as {
+    id: string;
+    filename: string;
+    created_at: string;
+    patient_name?: string | null;
+    soap_note?: string | null;
+    referral?: string | null;
+    letter?: string | null;
+    peer_discussion?: string | null;
+  } | null,
   lastSyncedAt: null,
   syncNow: vi.fn(),
   handleRemoteUpdate: vi.fn(),
@@ -57,14 +66,30 @@ vi.mock('./lib/stores/recordings.svelte', () => ({
   stopBackgroundSync: (...args: unknown[]) => mockStopBackgroundSync(...args),
 }));
 
+type EditParticipantSnapshot = { ready: boolean; failed?: boolean; message: string | null };
+const mockEditState = vi.hoisted(() => {
+  let value: EditParticipantSnapshot = { ready: true, failed: false, message: null };
+  const subs = new Set<(v: EditParticipantSnapshot) => void>();
+  return {
+    get: () => value,
+    set: (next: EditParticipantSnapshot) => {
+      value = next;
+      subs.forEach((cb) => cb(value));
+    },
+    subscribe: (cb: (v: EditParticipantSnapshot) => void) => {
+      cb(value);
+      subs.add(cb);
+      return () => {
+        subs.delete(cb);
+      };
+    },
+  };
+});
 const mockEditStart = vi.fn(async () => {});
 const mockEditStop = vi.fn();
 vi.mock('./lib/stores/editParticipant', () => ({
   editParticipant: {
-    subscribe: (cb: (v: { ready: boolean; message: string | null }) => void) => {
-      cb({ ready: true, message: null });
-      return () => {};
-    },
+    subscribe: (cb: (v: EditParticipantSnapshot) => void) => mockEditState.subscribe(cb),
     start: () => mockEditStart(),
     stop: () => mockEditStop(),
   },
@@ -72,10 +97,14 @@ vi.mock('./lib/stores/editParticipant', () => ({
 
 const mockPipelineInit = vi.fn(async () => {});
 const mockPipelineDestroy = vi.fn();
+const mockPipelineIsActive = vi.fn((_id: string) => false);
+const mockPipelineSetProgressStats = vi.fn();
 vi.mock('./lib/stores/pipeline.svelte', () => ({
   pipeline: {
     init: () => mockPipelineInit(),
     destroy: () => mockPipelineDestroy(),
+    isActive: (id: string) => mockPipelineIsActive(id),
+    setProgressStats: (...args: unknown[]) => mockPipelineSetProgressStats(...args),
   },
 }));
 
@@ -176,7 +205,6 @@ vi.mock('./lib/components/Sidebar.svelte', () => ({
 }));
 vi.mock('./lib/components/StatusBar.svelte', () => ({ default: makeStub('statusbar') }));
 vi.mock('./lib/components/UpdateBanner.svelte', () => ({ default: makeStub('update-banner') }));
-vi.mock('./lib/components/StatusBadge.svelte', () => ({ default: makeStub('status-badge') }));
 vi.mock('./lib/dialogs/SettingsDialog.svelte', () => ({ default: makeStub('settings-dialog') }));
 vi.mock('./lib/components/EndpointOfflineDialog.svelte', () => ({ default: makeStub('offline-dialog') }));
 vi.mock('./lib/components/RsvpReader.svelte', () => ({ default: makeStub('rsvp-reader') }));
@@ -196,6 +224,7 @@ vi.mock('./lib/components/OnboardingWizard.svelte', () => ({
 
 import App from './App.svelte';
 import { settings } from './lib/stores/settings.svelte';
+import { generation } from './lib/stores/generation.svelte';
 import { rsvp } from './lib/stores/rsvp.svelte';
 import { letterWriter } from './lib/stores/letterWriter.svelte';
 
@@ -203,8 +232,11 @@ const baseConfig = JSON.parse(JSON.stringify(settings.state));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockPipelineIsActive.mockReturnValue(false);
   mockSpellState.ready = false;
   mockRecordingsState.selectedRecording = null;
+  generation.finish();
+  mockEditState.set({ ready: true, failed: false, message: null });
   rsvp.closeAll();
   letterWriter.handleClearAll();
   settings.loaded = false;
@@ -571,5 +603,239 @@ describe('App.svelte first-boot gating & privacy timing', () => {
       'letter',
     );
     expect(rsvp.state.reader.open).toBe(true);
+  });
+
+  it('routes generation-progress SOAP stats to active pipelines without cross-contaminating standalone generation', async () => {
+    const listeners = new Map<string, (event: { payload: unknown }) => void>();
+    mockListen.mockImplementation(async (event: string, cb: (event: { payload: unknown }) => void) => {
+      listeners.set(event, cb);
+      return () => {
+        listeners.delete(event);
+      };
+    });
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+    });
+    mockPipelineIsActive.mockImplementation((id: string) => id === 'rec-pipeline');
+
+    render(App);
+    await waitFor(() => expect(listeners.has('generation-progress')).toBe(true));
+    const emitProgress = listeners.get('generation-progress')!;
+
+    const pipelineStats = { tokens: 64, elapsed_ms: 2000, tokens_per_second: 32.0 };
+    const standaloneStats = { tokens: 99, elapsed_ms: 3000, tokens_per_second: 33.0 };
+
+    // Pipeline SOAP progress arrives while standalone generation is idle -> routed to pipeline only.
+    emitProgress({
+      payload: {
+        type: 'soap',
+        status: 'generating',
+        recording_id: 'rec-pipeline',
+        progress: pipelineStats,
+      },
+    });
+    expect(mockPipelineSetProgressStats).toHaveBeenCalledWith('rec-pipeline', pipelineStats);
+    expect(generation.state.progress).toBeNull();
+    expect(generation.state.progressStatus).toBeNull();
+
+    // Non-SOAP progress for the same recording must NOT touch pipeline SOAP stats.
+    mockPipelineSetProgressStats.mockClear();
+    emitProgress({
+      payload: {
+        type: 'referral',
+        status: 'generating',
+        recording_id: 'rec-pipeline',
+        progress: standaloneStats,
+      },
+    });
+    expect(mockPipelineSetProgressStats).not.toHaveBeenCalled();
+
+    // Standalone GenerateTab run for another recording stays strictly isolated to generation store.
+    generation.startGenerating('letter', 'rec-standalone');
+    emitProgress({
+      payload: {
+        type: 'letter',
+        status: 'generating',
+        recording_id: 'rec-standalone',
+        progress: standaloneStats,
+      },
+    });
+    expect(mockPipelineSetProgressStats).not.toHaveBeenCalled();
+    expect(generation.state.progressStatus).toBe('Letter: generating');
+    expect(generation.state.progress).toEqual(standaloneStats);
+
+    // Concurrent pipeline SOAP event clears/updates pipeline without clobbering standalone generation.
+    emitProgress({
+      payload: {
+        type: 'soap',
+        status: 'completed',
+        recording_id: 'rec-pipeline',
+      },
+    });
+    expect(mockPipelineSetProgressStats).toHaveBeenCalledWith('rec-pipeline', null);
+    expect(generation.state.progress).toEqual(standaloneStats);
+    expect(generation.state.progressStatus).toBe('Letter: generating');
+  });
+
+  it('scopes .selected-recording-banner strictly to recording-bound tabs', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+    });
+    mockRecordingsState.selectedRecording = {
+      id: 'rec-patient-a',
+      filename: 'visit.wav',
+      created_at: '2026-12-13T10:00:00.000Z',
+      patient_name: 'Patient A',
+      soap_note: 'SOAP text',
+    };
+
+    const { container } = render(App);
+    await screen.findByTestId('record-tab');
+    await waitFor(() => expect(sidebarControl.setActiveTab).not.toBeNull());
+
+    // Standalone / non-recording-bound tabs must NEVER show the selected-recording banner.
+    for (const tab of ['record', 'chat', 'translate', 'letter_writer', 'recordings']) {
+      sidebarControl.setActiveTab!(tab);
+      await waitFor(() => {
+        expect(container.querySelector('.selected-recording-banner')).toBeNull();
+      });
+    }
+
+    // Recording-bound tabs MUST show the selected-recording banner.
+    for (const tab of ['generate', 'transcript', 'soap', 'referral', 'letter', 'peer_discussion']) {
+      sidebarControl.setActiveTab!(tab);
+      await waitFor(() => {
+        const banner = container.querySelector('.selected-recording-banner');
+        expect(banner).not.toBeNull();
+        expect(banner?.textContent).toContain('Patient A');
+      });
+    }
+  });
+
+  it('Cmd/Ctrl+Shift+R on Peer Discussion opens Peer Discussion instead of falling through to SOAP', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+    });
+    mockRecordingsState.selectedRecording = {
+      id: 'rec-pd',
+      filename: 'pd.wav',
+      created_at: '2026-12-13T10:00:00.000Z',
+      patient_name: 'Patient PD',
+      soap_note: 'SOAP NOTE CONTENT',
+      peer_discussion: 'PEER DISCUSSION CONTENT',
+    };
+
+    const openSoapSpy = vi.spyOn(rsvp, 'openSoap');
+    const openGenericSpy = vi.spyOn(rsvp, 'openGeneric');
+
+    render(App);
+    await screen.findByTestId('record-tab');
+    await waitFor(() => expect(sidebarControl.setActiveTab).not.toBeNull());
+
+    sidebarControl.setActiveTab!('peer_discussion');
+    await screen.findByTestId('editor-tab');
+
+    await fireEvent.keyDown(window, { metaKey: true, shiftKey: true, key: 'R' });
+    expect(openSoapSpy).not.toHaveBeenCalled();
+    expect(openGenericSpy).toHaveBeenCalledWith('PEER DISCUSSION CONTENT', 'letter');
+    expect(rsvp.state.reader.open).toBe(true);
+  });
+
+  it('#87.17: Cmd/Ctrl+Shift+R on an empty peer_discussion/referral/letter tab does NOT fall through to SOAP', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+    });
+    mockRecordingsState.selectedRecording = {
+      id: 'rec-empty-doc-tabs',
+      filename: 'visit.wav',
+      created_at: '2026-12-13T10:00:00.000Z',
+      patient_name: 'Patient EmptyTabs',
+      soap_note: 'EXISTING SOAP NOTE',
+      referral: null,
+      letter: null,
+      peer_discussion: null,
+    };
+
+    const openSoapSpy = vi.spyOn(rsvp, 'openSoap');
+    const openGenericSpy = vi.spyOn(rsvp, 'openGeneric');
+
+    render(App);
+    await screen.findByTestId('record-tab');
+    await waitFor(() => expect(sidebarControl.setActiveTab).not.toBeNull());
+
+    for (const emptyTab of ['peer_discussion', 'referral', 'letter', 'transcript'] as const) {
+      sidebarControl.setActiveTab!(emptyTab);
+      await screen.findByTestId('editor-tab');
+
+      await fireEvent.keyDown(window, { metaKey: true, shiftKey: true, key: 'R' });
+      expect(openSoapSpy).not.toHaveBeenCalled();
+      expect(openGenericSpy).not.toHaveBeenCalled();
+      expect(rsvp.state.reader.open).toBe(false);
+      expect(rsvp.state.picker.open).toBe(false);
+    }
+
+    // On a non-editor tab like 'generate', fallback to SOAP still works.
+    sidebarControl.setActiveTab!('generate');
+    await screen.findByTestId('generate-tab');
+    await fireEvent.keyDown(window, { metaKey: true, shiftKey: true, key: 'R' });
+    expect(openSoapSpy).toHaveBeenCalledWith('EXISTING SOAP NOTE');
+  });
+
+  it('does not flash Retry editor initialization during async startup, shows it cleanly on init failure, and avoids duplicating EditorTab message', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+    });
+    // Simulate normal async startup: not ready yet, no failure.
+    mockEditState.set({ ready: false, failed: false, message: '' });
+
+    render(App);
+    await screen.findByTestId('record-tab');
+    await waitFor(() => expect(sidebarControl.setActiveTab).not.toBeNull());
+
+    expect(screen.queryByRole('button', { name: /Retry editor initialization/i })).toBeNull();
+
+    // Actual init failure on a non-editor tab -> shows styled alert banner with message + retry button.
+    const errMsg = 'Document editing could not be initialized. Your drafts are safe — click Retry to reconnect the editor.';
+    mockEditState.set({ ready: false, failed: true, message: errMsg });
+    const alertBanner = await screen.findByRole('alert');
+    expect(alertBanner.textContent).toContain(errMsg);
+    const retryBtn = screen.getByRole('button', { name: /Retry editor initialization/i });
+    mockEditStart.mockClear();
+    await fireEvent.click(retryBtn);
+    expect(mockEditStart).toHaveBeenCalledTimes(1);
+
+    // On an EditorTab (e.g. soap), EditorTab already renders $editParticipant.message,
+    // so App.svelte must not duplicate that copy while keeping the Retry action available.
+    sidebarControl.setActiveTab!('soap');
+    await screen.findByTestId('editor-tab');
+    await waitFor(() => {
+      const banner = screen.getByRole('alert');
+      expect(banner.textContent).not.toContain(errMsg);
+      expect(screen.getByRole('button', { name: /Retry editor initialization/i })).toBeTruthy();
+    });
+  });
+
+  it('does not mount StatusBadge or poll sharing_status from App', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+    });
+
+    render(App);
+    await screen.findByTestId('record-tab');
+
+    expect(screen.queryByTestId('status-badge')).toBeNull();
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === 'sharing_status')).toBe(false);
   });
 });

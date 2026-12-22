@@ -608,8 +608,13 @@ impl BoundAiProvider {
 }
 
 /// Shared reqwest builder for every local provider.
+///
+/// Redirects are explicitly disabled (`Policy::none()`) so a spoofed or
+/// compromised local inference server returning 307/308 cannot replay
+/// PHI-bearing POST prompts/OCR payloads or bearer tokens off-network.
 fn build_http_client(display: &str) -> AppResult<Client> {
     Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(5)
         .connect_timeout(std::time::Duration::from_secs(10))
         // Generous budget: reasoning ("thinking") models can spend many minutes
@@ -1822,5 +1827,82 @@ mod offline_tests {
 
         let err = p.available_models().await.unwrap_err();
         assert!(err.to_string().contains("no models"), "got: {err}");
+    }
+
+    /// Regression: `LocalOpenAiProvider` (which builds `OpenAiCompatibleClient`'s
+    /// `reqwest::Client`) must refuse 307/308 redirects rather than following them
+    /// and replaying POST PHI bodies or bearer tokens to another host.
+    #[tokio::test]
+    async fn openai_compat_provider_refuses_307_and_308_redirects() {
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [307u16, 308u16] {
+            let redirect_target = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "model": "m",
+                    "choices": [{
+                        "message": { "content": "redirected" },
+                        "finish_reason": "stop"
+                    }]
+                })))
+                .expect(0)
+                .mount(&redirect_target)
+                .await;
+
+            let origin = MockServer::start().await;
+            let chat_location = format!("{}/v1/chat/completions", redirect_target.uri());
+            let models_location = format!("{}/v1/models", redirect_target.uri());
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(status).insert_header("location", chat_location),
+                )
+                .expect(1)
+                .mount(&origin)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .respond_with(
+                    ResponseTemplate::new(status).insert_header("location", models_location),
+                )
+                .expect(1)
+                .mount(&origin)
+                .await;
+
+            let p = LocalOpenAiProvider::new(
+                &crate::ollama::META,
+                Some(origin.uri().as_str()),
+                false,
+                Some("synthetic-bearer-fixture".to_string()),
+                RetryConfig {
+                    max_retries: 0,
+                    ..RetryConfig::default()
+                },
+            )
+            .expect("build");
+
+            let complete_err = p
+                .complete(minimal_request("test-model"))
+                .await
+                .expect_err("307/308 redirect on completion must fail, not follow");
+            assert!(
+                complete_err.to_string().contains(&status.to_string()),
+                "expected HTTP {status} error, got: {complete_err}"
+            );
+
+            let models_err = p
+                .available_models()
+                .await
+                .expect_err("307/308 redirect on model list must fail, not follow");
+            assert!(
+                models_err.to_string().contains(&status.to_string()),
+                "expected HTTP {status} error, got: {models_err}"
+            );
+
+            origin.verify().await;
+            redirect_target.verify().await;
+        }
     }
 }

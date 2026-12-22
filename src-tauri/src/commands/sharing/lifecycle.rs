@@ -94,12 +94,13 @@ async fn start_sharing_locked(
         // lets the vocab API emit Tauri events to this server's own frontend
         // when a remote client pushes recordings (so the Recordings view
         // refreshes).
-        let vocab_handle = match crate::sharing_vocab_api::spawn(
+        let vocab_handle = match crate::sharing_vocab_api::spawn_with_tls(
             std::sync::Arc::clone(&state.db),
             service.token_store(),
             service.config().vocab_port,
             state.data_dir.clone(),
             app_handle.clone(),
+            service.tls_acceptor(),
         )
         .await
         {
@@ -323,15 +324,16 @@ async fn stop_sharing_locked(state: &AppState) -> AppResult<()> {
     // name. A server the user typed in stays theirs.
     let config = crate::commands::load_app_config(&state.db, "sharing stop").await?;
     let allow_public = config.allow_public_endpoint;
-    let paired = crate::state::load_paired_connection_offload().await;
+    let paired = state.pairing_cache.load_paired_connection().await;
     let bearer = if paired.is_some() {
-        crate::state::load_sharing_bearer_offload().await
+        state.pairing_cache.load_sharing_bearer().await
     } else {
         None
     };
 
-    let eps = if let Some(ref p) = paired {
-        super::owned_paired_endpoints(p, bearer, &config, &state.keys)
+    let eps = if let Some(p) = paired {
+        super::owned_paired_endpoints_offload(p, bearer, config.clone(), Arc::clone(&state.keys))
+            .await?
     } else {
         super::PairedEndpoints {
             ollama: None,
@@ -617,12 +619,45 @@ async fn build_sharing_config(
         defaults: advertised_defaults(settings),
         secondary_engine,
         secondary_internal_port: 8082,
+        tls_dir: resolve_office_tls_dir(&app_data, std::env::var(OFFICE_TLS_ENV).ok().as_deref()),
     })
 }
 
+/// Opt-in environment variable enabling pinned self-signed TLS on live Office
+/// Server listeners (`1` / `true`). Defaults to disabled (`None`) until
+/// client-side HTTPS/pinning is wired across all desktop/mobile clients so
+/// existing plaintext clients keep connecting without disruption.
+const OFFICE_TLS_ENV: &str = "FERRISCRIBE_OFFICE_TLS";
+
+fn resolve_office_tls_dir(
+    app_data: &std::path::Path,
+    env_val: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let enabled = env_val
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    enabled.then(|| app_data.join("tls"))
+}
+
 /// The engine the host has installed BESIDES its own, when both are set up.
-/// A disk check only — nothing is started and the host's settings are never
-/// touched. Any missing or unverified piece leaves the host single-engine.
+/// Nothing is started and the host's settings are never touched. Any missing
+/// or unverified piece leaves the host single-engine.
+///
+/// Upgrade invariant for legacy pre-integrity Whisper secondary installs:
+/// - If `bin/whisper-server` already has a valid integrity receipt, returns
+///   immediately from disk (no network).
+/// - If `bin/whisper-server` + a matching `.whisper-manifest-version` are
+///   present (regular non-symlink files in a non-symlink `bin/` dir) but
+///   `.whisper-binary-integrity.json` is absent:
+///   - When `binary_sha256` is pinned in `whisper-manifest.json`, the binary
+///     is verified and receipt-stamped offline.
+///   - Otherwise, Office Server startup runs staged `ensure_binary()` once
+///     (never on a client request path) to verify via the pinned release
+///     archive and stamp the receipt. Because `ensure_binary()` stages before
+///     replacing, an offline host never loses its binary and fails closed to
+///     single-engine mode until verified.
+/// - Tampered binaries, corrupt receipts, stale markers, and symlinks always
+///   fail closed (`None`).
 async fn detect_secondary_engine(
     data_dir: &std::path::Path,
     settings: &medical_core::types::settings::AppConfig,
@@ -633,7 +668,8 @@ async fn detect_secondary_engine(
         Ok((Some(server), model_path)) => {
             Some(medical_sharing::SecondaryEngine::Cohere { server, model_path })
         }
-        Ok((None, model_path)) => whisper_installed(data_dir, &model_path)
+        Ok((None, model_path)) => whisper_secondary_ready(data_dir, &model_path)
+            .await
             .then_some(medical_sharing::SecondaryEngine::Whisper { model_path }),
         Err(e) => {
             tracing::info!(
@@ -646,18 +682,75 @@ async fn detect_secondary_engine(
     }
 }
 
-/// Whether a lazy Whisper secondary has everything it needs on disk. Unlike
-/// the host's own engine it never downloads on demand: a cold start that
-/// fetches a binary would stall the client request behind it.
-fn whisper_installed(data_dir: &std::path::Path, model_path: &std::path::Path) -> bool {
-    model_path.is_file()
-        // The binary must be CACHED for the current manifest — the exact
-        // condition under which the supervisor reuses it. A missing binary or
-        // a stale marker would make the lazy start replace or download it
-        // while a client waits.
-        && medical_sharing::whisper_supervisor::WhisperSupervisor::cached_binary_ready(
-            &data_dir.join("bin"),
-        )
+/// Whether a lazy Whisper secondary has everything it needs on disk,
+/// handling legacy pre-integrity upgrades safely at Office Server startup.
+///
+/// Unlike a client transcription request (which only checks
+/// `cached_binary_ready`), Office Server startup can migrate a legacy
+/// pre-integrity binary offline (when `binary_sha256` is pinned) or run a
+/// single staged `ensure_binary()` re-verification so existing Cohere-primary
+/// + Whisper-secondary hosts do not silently lose Whisper on upgrade.
+async fn whisper_secondary_ready(data_dir: &std::path::Path, model_path: &std::path::Path) -> bool {
+    let bin_dir = data_dir.join("bin");
+    let model_owned = model_path.to_path_buf();
+    whisper_secondary_ready_with_reverify(data_dir, model_path, move || {
+        let bin_dir = bin_dir.clone();
+        let model_owned = model_owned.clone();
+        async move {
+            let sup = medical_sharing::whisper_supervisor::WhisperSupervisor::new(
+                bin_dir,
+                model_owned,
+                0,
+            );
+            sup.ensure_binary().await.map(|_| ())
+        }
+    })
+    .await
+}
+
+async fn whisper_secondary_ready_with_reverify<F, Fut>(
+    data_dir: &std::path::Path,
+    model_path: &std::path::Path,
+    reverify_online: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = medical_sharing::whisper_supervisor::Result<()>>,
+{
+    use medical_sharing::whisper_supervisor::{LegacyCacheStatus, WhisperSupervisor};
+
+    let model = model_path.to_path_buf();
+    let bin_dir = data_dir.join("bin");
+    let status = tokio::task::spawn_blocking(move || {
+        if !model.is_file() {
+            return LegacyCacheStatus::NotReady;
+        }
+        WhisperSupervisor::inspect_or_migrate_cached_binary(&bin_dir)
+    })
+    .await
+    .unwrap_or(LegacyCacheStatus::NotReady);
+
+    match status {
+        LegacyCacheStatus::Ready(_) | LegacyCacheStatus::MigratedOffline(_) => true,
+        LegacyCacheStatus::NeedsOnlineReverify => match reverify_online().await {
+            Ok(()) => {
+                let bin_dir = data_dir.join("bin");
+                tokio::task::spawn_blocking(move || {
+                    WhisperSupervisor::cached_binary_ready(&bin_dir)
+                })
+                .await
+                .unwrap_or(false)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "sharing: legacy cached whisper-server could not be re-verified; serving single engine"
+                );
+                false
+            }
+        },
+        LegacyCacheStatus::NotReady => false,
+    }
 }
 
 /// The clinical LLM this office server advertises on `/pair/enroll`: its own
@@ -805,15 +898,18 @@ int main(int argc, char **argv) {
         );
         let cohere = dir.path().join("transcribe-server");
         std::fs::copy(&whisper, &cohere).unwrap();
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../crates/sharing/whisper-manifest.json"
-        ))
-        .unwrap();
-        std::fs::write(
-            dir.path().join(".whisper-manifest-version"),
-            manifest["version"].as_str().unwrap(),
-        )
-        .unwrap();
+        match medical_sharing::whisper_supervisor::WhisperSupervisor::stamp_cached_binary_for_test(
+            dir.path(),
+        ) {
+            Ok(()) => {}
+            Err(medical_sharing::whisper_supervisor::WhisperError::UnsupportedPlatform) => {
+                eprintln!(
+                    "SKIP native lifecycle readiness test: unsupported whisper-server platform"
+                );
+                return;
+            }
+            Err(e) => panic!("stamp_cached_binary_for_test failed: {e}"),
+        }
         let bytes = std::fs::read(&cohere).unwrap();
         let identity = (
             cohere,
@@ -1193,12 +1289,20 @@ int main(int argc, char **argv) {
             "a binary not recorded against the current manifest would make the \
              lazy start replace or download it — on a client's request"
         );
-        let marker = dir.path().join("bin").join(".whisper-manifest-version");
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../crates/sharing/whisper-manifest.json"
-        ))
-        .unwrap();
-        std::fs::write(&marker, manifest["version"].as_str().unwrap()).unwrap();
+        let bin_dir = dir.path().join("bin");
+        let marker = bin_dir.join(".whisper-manifest-version");
+        match medical_sharing::whisper_supervisor::WhisperSupervisor::stamp_cached_binary_for_test(
+            &bin_dir,
+        ) {
+            Ok(()) => {}
+            Err(medical_sharing::whisper_supervisor::WhisperError::UnsupportedPlatform) => {
+                eprintln!(
+                    "SKIP secondary engine disk detection test: unsupported whisper-server platform"
+                );
+                return;
+            }
+            Err(e) => panic!("stamp_cached_binary_for_test failed: {e}"),
+        }
         assert_eq!(
             super::detect_secondary_engine(dir.path(), &settings).await,
             Some(SecondaryEngine::Whisper {
@@ -1718,15 +1822,18 @@ int main(int argc, char **argv) {
         );
         let cohere = dir.path().join("transcribe-server");
         std::fs::copy(&whisper, &cohere).unwrap();
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../crates/sharing/whisper-manifest.json"
-        ))
-        .unwrap();
-        std::fs::write(
-            dir.path().join(".whisper-manifest-version"),
-            manifest["version"].as_str().unwrap(),
-        )
-        .unwrap();
+        match medical_sharing::whisper_supervisor::WhisperSupervisor::stamp_cached_binary_for_test(
+            dir.path(),
+        ) {
+            Ok(()) => {}
+            Err(medical_sharing::whisper_supervisor::WhisperError::UnsupportedPlatform) => {
+                eprintln!(
+                    "SKIP transactional engine-switch test: unsupported whisper-server platform"
+                );
+                return;
+            }
+            Err(e) => panic!("stamp_cached_binary_for_test failed: {e}"),
+        }
         let bytes = std::fs::read(&cohere).unwrap();
         let cohere_identity = (
             cohere,
@@ -1972,5 +2079,192 @@ int main(int argc, char **argv) {
         let defaults = super::advertised_defaults(&cfg);
         assert_eq!(defaults.default_ocr_model, None);
         assert_eq!(defaults.default_translation_model, None);
+    }
+
+    #[test]
+    fn build_sharing_config_gates_office_tls_opt_in_and_wires_vocab_api_acceptor() {
+        let base = std::path::Path::new("/tmp/ferriscribe-test-data");
+        assert_eq!(super::resolve_office_tls_dir(base, None), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("")), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("0")), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("false")), None);
+        assert_eq!(
+            super::resolve_office_tls_dir(base, Some("1")),
+            Some(base.join("tls"))
+        );
+        assert_eq!(
+            super::resolve_office_tls_dir(base, Some("TRUE")),
+            Some(base.join("tls"))
+        );
+
+        let code: String = include_str!("lifecycle.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let build = code
+            .split("async fn build_sharing_config(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("build_sharing_config must exist");
+        assert!(
+            build.contains("resolve_office_tls_dir(&app_data")
+                && build.contains("OFFICE_TLS_ENV")
+                && !build.contains("tls_dir: Some("),
+            "live Office Server TLS must stay behind the FERRISCRIBE_OFFICE_TLS opt-in gate until clients speak HTTPS"
+        );
+        let start = code
+            .split("async fn start_sharing_locked(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("start_sharing_locked must exist");
+        assert!(
+            start.contains("spawn_with_tls(") && start.contains("service.tls_acceptor()"),
+            "vocab API must inherit the Office Server's TLS acceptor"
+        );
+    }
+
+    #[tokio::test]
+    async fn sharing_service_with_tls_dir_exposes_persistent_identity_and_acceptor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tls_dir = dir.path().join("tls");
+        let cfg = medical_sharing::SharingConfig {
+            friendly_name: "Lifecycle TLS Server".into(),
+            token_store_path: dir.path().join("tokens.db"),
+            token_store_key: [7u8; 32],
+            tls_dir: Some(tls_dir.clone()),
+            ..Default::default()
+        };
+        let svc = medical_sharing::SharingService::new(cfg.clone()).expect("init TLS service");
+        let fp = svc
+            .tls_fingerprint()
+            .expect("fingerprint must be present")
+            .to_string();
+        assert!(fp.starts_with(medical_sharing::tls::FINGERPRINT_PREFIX));
+        assert!(svc.tls_acceptor().is_some());
+
+        // Second start against the same data dir reloads the identical fingerprint.
+        let svc2 = medical_sharing::SharingService::new(cfg).expect("reload TLS service");
+        assert_eq!(svc2.tls_fingerprint(), Some(fp.as_str()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = std::fs::metadata(tls_dir.join(medical_sharing::tls::KEY_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600);
+        }
+    }
+
+    /// Regression test (#85.2): legacy pre-integrity Whisper secondary installs
+    /// (`whisper-server` + matching `.whisper-manifest-version`, no receipt)
+    /// trigger staged re-verification at Office Server startup so Cohere-primary
+    /// + Whisper-secondary upgrades don't silently lose Whisper, while tampered
+    /// receipts, tampered binaries, and symlinks ALWAYS fail closed without
+    /// calling re-verification.
+    #[tokio::test]
+    async fn whisper_secondary_upgrade_reverify_and_fail_closed_invariants() {
+        use medical_sharing::whisper_supervisor::{WhisperError, WhisperSupervisor};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let model = dir.path().join("ggml-large-v3-turbo.bin");
+        std::fs::write(&model, b"synthetic-model").unwrap();
+        let binary_name = if cfg!(windows) {
+            "whisper-server.exe"
+        } else {
+            "whisper-server"
+        };
+        let bin_path = bin_dir.join(binary_name);
+        std::fs::write(&bin_path, b"synthetic-whisper-binary").unwrap();
+
+        // Check platform support via stamp_cached_binary_for_test first so
+        // unsupported platforms (macos-x86_64 / linux-aarch64) skip cleanly.
+        match WhisperSupervisor::stamp_cached_binary_for_test(&bin_dir) {
+            Ok(()) => {}
+            Err(WhisperError::UnsupportedPlatform) => {
+                eprintln!(
+                    "SKIP whisper secondary upgrade test: unsupported whisper-server platform"
+                );
+                return;
+            }
+            Err(e) => panic!("stamp_cached_binary_for_test failed: {e}"),
+        }
+
+        // Remove ONLY the receipt to simulate a legacy pre-integrity install
+        // (binary + current `.whisper-manifest-version` remain).
+        std::fs::remove_file(bin_dir.join(".whisper-binary-integrity.json")).unwrap();
+
+        // 1. Offline failure during re-verify fails closed AND preserves binary.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let ready_offline =
+            super::whisper_secondary_ready_with_reverify(dir.path(), &model, move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                async { Err(WhisperError::Download("offline".into())) }
+            })
+            .await;
+        assert!(!ready_offline, "offline legacy upgrade must fail closed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(bin_path.is_file(), "prior binary must remain intact");
+
+        // 2. Online re-verify that stamps a valid receipt restores secondary Whisper!
+        let bin_dir_for_stamp = bin_dir.clone();
+        let ready_online =
+            super::whisper_secondary_ready_with_reverify(dir.path(), &model, move || async move {
+                WhisperSupervisor::stamp_cached_binary_for_test(&bin_dir_for_stamp)
+            })
+            .await;
+        assert!(
+            ready_online,
+            "verified legacy upgrade must restore Whisper secondary engine"
+        );
+
+        // 3. Corrupt receipt MUST fail closed without ever invoking re-verify.
+        std::fs::write(bin_dir.join(".whisper-binary-integrity.json"), b"{bad").unwrap();
+        let corrupt_calls = Arc::new(AtomicUsize::new(0));
+        let corrupt_ref = Arc::clone(&corrupt_calls);
+        let ready_corrupt =
+            super::whisper_secondary_ready_with_reverify(dir.path(), &model, move || {
+                corrupt_ref.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            })
+            .await;
+        assert!(!ready_corrupt, "corrupt receipt must fail closed");
+        assert_eq!(
+            corrupt_calls.load(Ordering::SeqCst),
+            0,
+            "corrupt receipt must not be treated as a legacy upgrade"
+        );
+
+        // 4. Symlinked binary without receipt MUST fail closed without re-verify.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            std::fs::remove_file(bin_dir.join(".whisper-binary-integrity.json")).unwrap();
+            let decoy = dir.path().join("decoy-bin");
+            std::fs::write(&decoy, b"decoy").unwrap();
+            std::fs::remove_file(&bin_path).unwrap();
+            symlink(&decoy, &bin_path).unwrap();
+
+            let sym_calls = Arc::new(AtomicUsize::new(0));
+            let sym_ref = Arc::clone(&sym_calls);
+            let ready_sym =
+                super::whisper_secondary_ready_with_reverify(dir.path(), &model, move || {
+                    sym_ref.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(()) }
+                })
+                .await;
+            assert!(!ready_sym, "symlinked binary must fail closed");
+            assert_eq!(sym_calls.load(Ordering::SeqCst), 0);
+        }
     }
 }

@@ -5,6 +5,7 @@ use medical_core::error::{AppError, AppResult};
 use medical_db::content_identity::ContentField;
 use medical_processing::document_generator;
 use medical_processing::peer_discussion::{self, PeerDiscussionPromptConfig};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::state::AppState;
@@ -37,7 +38,7 @@ pub async fn generate_peer_discussion(
     patient_context: Option<medical_core::types::PatientContext>,
 ) -> AppResult<super::GenerationOutcome> {
     // One generation per recording at a time (see acquire_generation_lock).
-    let _generation_lock = acquire_generation_lock(&state, &recording_id)?;
+    let (_generation_lock, cancel_token) = acquire_generation_lock(&state, &recording_id)?;
 
     if physician_name.trim().is_empty() {
         return Err(AppError::InvalidInput(
@@ -67,6 +68,7 @@ pub async fn generate_peer_discussion(
         folded.as_deref(),
         patient_context.as_ref(),
         context.as_deref(),
+        &cancel_token,
     );
     run_generation_command(
         &app,
@@ -79,7 +81,7 @@ pub async fn generate_peer_discussion(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn generate_peer_discussion_inner(
+pub(crate) async fn generate_peer_discussion_inner(
     state: &AppState,
     app: Option<&tauri::AppHandle>,
     recording_id: &str,
@@ -89,7 +91,12 @@ async fn generate_peer_discussion_inner(
     context: Option<&str>,
     patient_context: Option<&medical_core::types::PatientContext>,
     raw_context: Option<&str>,
+    cancel: &CancellationToken,
 ) -> AppResult<super::GenerationOutcome> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+
     // C2: reserve a bounded retry-capacity slot BEFORE any inference. A
     // full pool refuses the new producer start cleanly here — never an
     // eviction of an unpersisted draft later.
@@ -101,8 +108,11 @@ async fn generate_peer_discussion_inner(
     // coordinated Quit/Restart while LLM inference is still cancellable.
     retry_reservation.mark_pre_inference();
 
-    let (recording, settings, config) =
-        load_recording_and_settings(&state.db, recording_id).await?;
+    let (recording, settings, config) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = load_recording_and_settings(&state.db, recording_id) => res?,
+    };
 
     // Same generation-time cap every custom prompt gets — covers configs
     // that arrived via sync.
@@ -111,29 +121,38 @@ async fn generate_peer_discussion_inner(
         "peer discussion",
     )?;
 
-    let dispatch =
-        crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider).await?;
-    crate::commands::providers::preflight_ai_dispatch(
-        state,
-        medical_core::preflight::CommandKind::GeneratePeerDiscussion,
-        &config,
-        &dispatch,
-    )
-    .await?;
+    let dispatch = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::providers::capture_ai_dispatch(state, &settings.ai_provider) => res?,
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::providers::preflight_ai_dispatch(
+            state,
+            medical_core::preflight::CommandKind::GeneratePeerDiscussion,
+            &config,
+            &dispatch,
+        ) => res?,
+    };
     let provider = dispatch.provider;
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     let model_name = settings.model.clone();
-    let peer_start = super::e2_publish::capture_start_snapshot_async(
-        &state.db,
-        recording.id,
-        ContentField::PeerDiscussion,
-        &[ContentField::Transcript],
-        &settings.ai_provider,
-        &model_name,
-        "peer_discussion",
-    )
-    .await?;
+    let peer_start = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = super::e2_publish::capture_start_snapshot_async(
+            &state.db,
+            recording.id,
+            ContentField::PeerDiscussion,
+            &[ContentField::Transcript],
+            &settings.ai_provider,
+            &model_name,
+            "peer_discussion",
+        ) => res?,
+    };
 
     // C1: prompts/stats read the COHERENT captured snapshot — never the
     // earlier load.
@@ -150,13 +169,18 @@ async fn generate_peer_discussion_inner(
         "Generating peer discussion note"
     );
 
+    let specialty_prompt = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = resolve_specialty_prompt(state, &config, PackDocType::PeerDiscussion) => res?,
+    };
+
     let prompt_config = PeerDiscussionPromptConfig {
         physician_name: physician_name.to_string(),
         specialty: specialty.to_string(),
         reason: reason.to_string(),
         custom_prompt: settings.custom_peer_discussion_prompt.clone(),
-        specialty_prompt: resolve_specialty_prompt(state, &config, PackDocType::PeerDiscussion)
-            .await?,
+        specialty_prompt,
     };
 
     let system_prompt = peer_discussion::build_peer_discussion_prompt(&prompt_config);
@@ -177,8 +201,19 @@ async fn generate_peer_discussion_inner(
         None,
     );
 
-    let (response, generation_elapsed) =
-        stream_with_events(&provider, app, "peer_discussion", recording_id, request).await?;
+    let (response, generation_elapsed) = stream_with_events(
+        &provider,
+        app,
+        "peer_discussion",
+        recording_id,
+        request,
+        cancel,
+    )
+    .await?;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
 
     // Same plain-text safety net referral/letter get: the system prompt
     // demands plain text, but a model that ignores it must not leak markdown
@@ -229,6 +264,11 @@ async fn generate_peer_discussion_inner(
         "output_digest": output_digest,
     }))
     .unwrap_or_else(|_| "{}".into());
+
+    // Atomically honor a late cancellation and disarm further cancel requests
+    // before entering durable publication so `cancel_generation` can never
+    // return `Ok(true)` while the document is being committed.
+    super::helpers::commit_generation_to_publish(state, recording_id, cancel)?;
 
     // C1/C2: coordinator-owned publish (rendezvous → shared admission →
     // CAS → retry-memory conversion); dropping this future never orphans
@@ -293,6 +333,7 @@ pub(crate) async fn generate_peer_discussion_inner_for_test(
         folded.as_deref(),
         inputs.patient_context.as_ref(),
         inputs.context.as_deref(),
+        &CancellationToken::new(),
     )
     .await
     .map(|outcome| outcome.text)
@@ -327,6 +368,7 @@ mod preflight_tests {
             None, // context
             None, // patient_context
             None, // raw_context
+            &CancellationToken::new(),
         )
         .await;
         assert_endpoint_offline(result, "Ollama", start);
@@ -369,6 +411,7 @@ mod stats_tests {
             None, // context
             None, // patient_context
             None, // raw_context
+            &CancellationToken::new(),
         )
         .await
         .expect("peer discussion generation succeeds")
@@ -423,6 +466,7 @@ mod stats_tests {
             None, // context
             None, // patient_context
             None, // raw_context
+            &CancellationToken::new(),
         )
         .await
         .expect("peer discussion generation succeeds")
