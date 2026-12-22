@@ -16,6 +16,8 @@ mod edit_coordinator;
 mod job_stages;
 #[path = "../src/live_diarization.rs"]
 mod live_diarization;
+#[path = "../src/office_api_client.rs"]
+mod office_api_client;
 #[path = "../src/phi_safe_log.rs"]
 mod phi_safe_log;
 #[path = "../src/screen_capture.rs"]

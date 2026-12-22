@@ -28,45 +28,15 @@
 //! patient-context-specific terms (PHI). Only counts and lengths are logged.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures_util::StreamExt;
-use tauri::Emitter;
 use tracing::instrument;
 
 use medical_core::error::{AppError, AppResult};
 
+use crate::commands::sse_sync::{
+    SseReconnectDecision, SseSubscriberConfig, start_sse_subscriber, vocab_port_sse_gate,
+};
 use crate::state::{self, AppState};
-
-/// Reconnect decision for the dict SSE subscriber's gate. Continue with the
-/// re-resolved target while every gate holds; exit cleanly the moment any
-/// fails — the content-sync subscriber's reconnect idiom (a captured
-/// subscribe-time connection+bearer 401-loops forever with revoked
-/// credentials after an unpair). Pure so the gate matrix is unit-testable.
-enum DictSseReconnect {
-    Continue(crate::commands::sharing::PairedConnection, String),
-    Stop,
-}
-
-fn dict_sse_reconnect_decision(
-    sync_enabled: bool,
-    paired: Option<crate::commands::sharing::PairedConnection>,
-    bearer: Option<String>,
-) -> DictSseReconnect {
-    if !sync_enabled {
-        return DictSseReconnect::Stop;
-    }
-    let Some(conn) = paired else {
-        return DictSseReconnect::Stop;
-    };
-    if conn.ports.vocab.is_none() {
-        return DictSseReconnect::Stop;
-    }
-    match bearer {
-        Some(bearer) => DictSseReconnect::Continue(conn, bearer),
-        None => DictSseReconnect::Stop,
-    }
-}
 
 /// Returns `Some((conn, bearer))` when this client should route user-dictionary
 /// operations through the office server: the `sync_user_dictionary` opt-in is
@@ -93,9 +63,9 @@ async fn paired_dict_target(
     let conn = pairing_cache.load_paired_connection().await?;
     conn.ports.vocab?;
     let bearer = pairing_cache.load_sharing_bearer().await?;
-    match dict_sse_reconnect_decision(config.sync_user_dictionary, Some(conn), Some(bearer)) {
-        DictSseReconnect::Continue(conn, bearer) => Some((conn, bearer)),
-        DictSseReconnect::Stop => None,
+    match vocab_port_sse_gate(config.sync_user_dictionary, Some(conn), Some(bearer)) {
+        SseReconnectDecision::Continue(conn, bearer) => Some((conn, bearer)),
+        SseReconnectDecision::Stop => None,
     }
 }
 
@@ -391,105 +361,32 @@ pub async fn subscribe_user_dictionary(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> AppResult<()> {
-    // Gate the same way the other dict commands do: only subscribe when
-    // paired + sync enabled. When not paired, also cancel any existing
-    // subscriber — the user may have just unpaired, and the old task must
-    // not keep reconnecting with stale credentials. The probe result is
-    // otherwise unused — the spawned task re-resolves the target (fresh
-    // connection + bearer) on EVERY reconnect.
-    if paired_dict_target(&state.db, &state.pairing_cache)
-        .await
-        .is_none()
-    {
-        return crate::commands::swap_sse_cancel_token(
-            &state.dict_sse_cancel,
-            "dict_sse_cancel",
-            None,
-        );
-    }
-
-    // Replace any previous subscriber (same discipline as the content-sync
-    // and condition-chip subscribers).
-    let cancel_token = tokio_util::sync::CancellationToken::new();
-    crate::commands::swap_sse_cancel_token(
-        &state.dict_sse_cancel,
-        "dict_sse_cancel",
-        Some(cancel_token.clone()),
-    )?;
-
-    let http_client = state.http_client.clone();
     let db_for_task = Arc::clone(&state.db);
     let pairing_cache = Arc::clone(&state.pairing_cache);
-    tokio::spawn(async move {
-        let mut backoff = Duration::from_secs(5);
-        loop {
-            if cancel_token.is_cancelled() {
-                break;
+    let http_client = state.http_client.clone();
+    start_sse_subscriber(
+        app,
+        &state.dict_sse_cancel,
+        SseSubscriberConfig {
+            label: "dict",
+            event_name: "user-dictionary-changed",
+            cancel_slot_label: "dict_sse_cancel",
+        },
+        move || {
+            let db = Arc::clone(&db_for_task);
+            let cache = Arc::clone(&pairing_cache);
+            async move { paired_dict_target(&db, &cache).await }
+        },
+        move |conn, bearer| {
+            let http = http_client.clone();
+            async move {
+                let remote =
+                    crate::user_dict_remote::UserDictRemote::from(&conn, Some(bearer), http)?;
+                Some(remote.subscribe_events().await)
             }
-            // Re-evaluate pairing on EVERY reconnect — the content-sync
-            // subscriber's gate: pairing may have changed since the last
-            // connection (re-pair issued a new token, an unpair revoked the
-            // old one, sync was disabled). A captured subscribe-time
-            // connection+bearer 401-loops with dead credentials forever.
-            let Some((conn, bearer)) = paired_dict_target(&db_for_task, &pairing_cache).await
-            else {
-                tracing::info!("dict SSE: pairing gate no longer holds; subscriber exiting");
-                break;
-            };
-            // `conn` and `bearer` are owned by this iteration; `UserDictRemote`
-            // borrows `conn` from within the task scope (cannot borrow from the
-            // calling frame because `tokio::spawn` requires `'static`).
-            let remote = match crate::user_dict_remote::UserDictRemote::from(
-                &conn,
-                Some(bearer),
-                http_client.clone(),
-            ) {
-                Some(r) => r,
-                None => {
-                    tracing::warn!("dict SSE subscription target unavailable, retrying");
-                    tokio::select! {
-                        _ = cancel_token.cancelled() => break,
-                        _ = tokio::time::sleep(backoff) => {}
-                    }
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                    continue;
-                }
-            };
-            match remote.subscribe_events().await {
-                Ok(stream) => {
-                    tracing::info!("dict SSE subscription connected");
-                    backoff = Duration::from_secs(5);
-                    // The stream from `filter_map` is `!Unpin`; pin it on the
-                    // stack so `StreamExt::next` can borrow it mutably.
-                    tokio::pin!(stream);
-                    loop {
-                        // Cancellation must interrupt a healthy stream too —
-                        // an SSE connection stays open indefinitely.
-                        tokio::select! {
-                            _ = cancel_token.cancelled() => break,
-                            item = stream.next() => match item {
-                                Some(()) => {
-                                    let _ = app.emit("user-dictionary-changed", ());
-                                }
-                                None => break,
-                            },
-                        }
-                    }
-                    tracing::info!("dict SSE stream ended, reconnecting");
-                }
-                Err(e) => tracing::warn!(
-                    error_kind = crate::phi_safe_log::app_error_kind(&e),
-                    "dict SSE subscription failed, reconnecting"
-                ),
-            }
-            tokio::select! {
-                _ = cancel_token.cancelled() => break,
-                _ = tokio::time::sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(30));
-        }
-    });
-    Ok(())
+        },
+    )
+    .await
 }
 
 // --- small async helpers that run on the blocking pool ---
@@ -553,36 +450,30 @@ mod tests {
     #[test]
     fn dict_sse_reconnect_decision_matrix() {
         // All gates hold → continue with the resolved target.
-        match dict_sse_reconnect_decision(
+        match vocab_port_sse_gate(
             true,
             Some(paired_fixture(Some(11437))),
             Some("bearer".into()),
         ) {
-            DictSseReconnect::Continue(_, bearer) => assert_eq!(bearer, "bearer"),
-            DictSseReconnect::Stop => panic!("a fully-paired client must continue"),
+            SseReconnectDecision::Continue(_, bearer) => assert_eq!(bearer, "bearer"),
+            SseReconnectDecision::Stop => panic!("a fully-paired client must continue"),
         }
-        // Sync disabled → stop (exits instead of looping).
-        assert!(matches!(
-            dict_sse_reconnect_decision(false, Some(paired_fixture(Some(11437))), Some("b".into())),
-            DictSseReconnect::Stop
-        ));
-        // Unpaired → stop — the case the fix exists for: the old task kept
-        // its subscribe-time bearer and 401-looped forever after an unpair.
-        assert!(matches!(
-            dict_sse_reconnect_decision(true, None, Some("stale-bearer".into())),
-            DictSseReconnect::Stop
-        ));
-        // Paired but the server predates the vocab port → stop.
-        assert!(matches!(
-            dict_sse_reconnect_decision(true, Some(paired_fixture(None)), Some("b".into())),
-            DictSseReconnect::Stop
-        ));
-        // Paired with vocab port but the keychain entry is gone (revoked) →
-        // stop rather than connecting with no credentials.
-        assert!(matches!(
-            dict_sse_reconnect_decision(true, Some(paired_fixture(Some(11437))), None),
-            DictSseReconnect::Stop
-        ));
+        assert_eq!(
+            vocab_port_sse_gate(false, Some(paired_fixture(Some(11437))), Some("b".into())),
+            SseReconnectDecision::Stop
+        );
+        assert_eq!(
+            vocab_port_sse_gate(true, None, Some("stale-bearer".into())),
+            SseReconnectDecision::Stop
+        );
+        assert_eq!(
+            vocab_port_sse_gate(true, Some(paired_fixture(None)), Some("b".into())),
+            SseReconnectDecision::Stop
+        );
+        assert_eq!(
+            vocab_port_sse_gate(true, Some(paired_fixture(Some(11437))), None),
+            SseReconnectDecision::Stop
+        );
     }
 
     struct ClearStringProviderOnDrop;

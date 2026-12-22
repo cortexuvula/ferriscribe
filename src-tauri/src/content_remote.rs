@@ -21,13 +21,24 @@
 //! lengths. The wire payload itself (request and response bodies) is handled
 //! by `reqwest`'s JSON and byte decoders and never stringified for logs.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use medical_core::error::{AppError, AppResult};
-use medical_core::types::endpoint::http_url;
 use medical_db::content_sync::{MergeConflict, PurgedRef, SyncRecording};
 
 use crate::commands::sharing::PairedConnection;
+use crate::office_api_client::{
+    OfficeApiClient, RemoteError, RemoteResult, ServiceErrorProfile, SseEventStream,
+};
+
+pub(crate) use crate::office_api_client::is_valid_tailscale_host;
+
+const CONTENT_PROFILE: ServiceErrorProfile = ServiceErrorProfile {
+    api_label: "content API",
+    not_found_message: "office server does not support content sync (update it to a later release)",
+    conflict_message: None,
+};
 
 /// Server-side diagnostics returned by `GET /v1/content/sync/meta`.
 ///
@@ -70,72 +81,18 @@ pub struct PushResponse {
     pub server_time: String,
 }
 
-/// Build a dedicated `reqwest::Client` for a long-lived SSE stream.
-///
-/// Unlike the shared `state.http_client` (which carries a 30s total timeout
-/// appropriate for request/response calls), this client has **no total
-/// timeout** — only a connect timeout and TCP keepalive. SSE streams must not
-/// be capped by a hard deadline; liveness is maintained by the server's
-/// keep-alive comments and the caller's reconnect loop. See
-/// [`ContentRemote::subscribe_events_async`] for the rationale.
-fn sse_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_keepalive(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
-/// Strict Tailscale-only host validator for PHI-bearing content sync.
-///
-/// Rejects empty strings, whitespace/control characters, URL delimiters
-/// (`/`, `\`, `?`, `#`, `@`), invalid IPv6 colons, and anything that
-/// `endpoint_policy::classify_endpoint` does not classify as
-/// `EndpointKind::Tailscale` (100.64.0.0/10 CGNAT or `*.ts.net` MagicDNS).
-pub(crate) fn is_valid_tailscale_host(host: &str) -> bool {
-    let trimmed = host.trim();
-    if trimmed.is_empty()
-        || trimmed != host
-        || trimmed.bytes().any(|b| {
-            b.is_ascii_whitespace()
-                || b.is_ascii_control()
-                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@')
-        })
-    {
-        return false;
-    }
-    if trimmed.contains(':') {
-        let bare = trimmed
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(trimmed);
-        if bare.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-    }
-    medical_core::endpoint_policy::classify_endpoint(trimmed)
-        == medical_core::endpoint_policy::EndpointKind::Tailscale
-}
-
 /// HTTP client for the office server's `/v1/content/*` API.
 ///
 /// Created via [`ContentRemote::from`] only when the paired connection
-/// exposes a Tailscale address (the transport security gate). All methods
-/// send bearer-authenticated requests and return `AppResult`.
+/// exposes a Tailscale address (the transport security gate).
 ///
 /// Timeouts are tiered by payload sensitivity to latency:
 /// * `meta` — 10s (small diagnostic payload).
 /// * `pull` / `push` — 30s (batches up to 200 recordings of field metadata).
 /// * audio fetch / upload — 120s (large binary blobs).
-/// * SSE subscribe — long-lived; relies on per-chunk activity rather than a
-///   single total timeout.
+/// * SSE subscribe — long-lived; uses the shared redirect-hardened SSE client.
 pub struct ContentRemote<'a> {
-    pub conn: &'a PairedConnection,
-    pub bearer: String,
-    pub client: std::sync::Arc<reqwest::Client>,
-    #[cfg(test)]
-    allow_loopback_for_test: bool,
+    api: OfficeApiClient<'a>,
 }
 
 impl<'a> ContentRemote<'a> {
@@ -153,26 +110,10 @@ impl<'a> ContentRemote<'a> {
     pub fn from(
         conn: &'a PairedConnection,
         bearer: Option<String>,
-        client: std::sync::Arc<reqwest::Client>,
+        client: Arc<reqwest::Client>,
     ) -> Option<Self> {
-        let bearer = bearer?;
-        // Gate: the vocab port hosts the /v1/content/* routes.
-        conn.ports.vocab?;
-        // CRITICAL transport-security gate: route exclusively over Tailscale.
-        // No LAN or public fallback for content sync — PHI must not leave the
-        // tailnet.
-        let ts = conn.tailscale.as_deref()?;
-        if !is_valid_tailscale_host(ts) {
-            tracing::warn!("content_remote: rejecting non-Tailscale host in paired connection");
-            return None;
-        }
-        Some(Self {
-            conn,
-            bearer,
-            client,
-            #[cfg(test)]
-            allow_loopback_for_test: false,
-        })
+        let api = OfficeApiClient::tailscale_only(conn, bearer, client, CONTENT_PROFILE)?;
+        Some(Self { api })
     }
 
     /// Test-only constructor allowing loopback wiremock fixtures while keeping
@@ -182,72 +123,24 @@ impl<'a> ContentRemote<'a> {
     pub(crate) fn from_test_loopback(
         conn: &'a PairedConnection,
         bearer: Option<String>,
-        client: std::sync::Arc<reqwest::Client>,
+        client: Arc<reqwest::Client>,
     ) -> Option<Self> {
-        let bearer = bearer?;
-        conn.ports.vocab?;
-        let host = conn.tailscale.as_deref()?;
-        let kind = medical_core::endpoint_policy::classify_endpoint(host);
-        if kind != medical_core::endpoint_policy::EndpointKind::Tailscale
-            && kind != medical_core::endpoint_policy::EndpointKind::Loopback
-        {
-            return None;
-        }
-        Some(Self {
-            conn,
-            bearer,
-            client,
-            allow_loopback_for_test: true,
-        })
-    }
-
-    /// Build the base URL `http://{tailscale}:{vocab}`.
-    ///
-    /// Returns `None` if the Tailscale host or vocab port is missing or fails
-    /// the Tailscale transport-security gate.
-    fn base_url(&self) -> Option<String> {
-        let port = self.conn.ports.vocab?;
-        let host = self.conn.tailscale.as_deref()?;
-        let allowed = is_valid_tailscale_host(host) || {
-            #[cfg(test)]
-            {
-                self.allow_loopback_for_test
-                    && medical_core::endpoint_policy::classify_endpoint(host)
-                        == medical_core::endpoint_policy::EndpointKind::Loopback
-            }
-            #[cfg(not(test))]
-            {
-                false
-            }
-        };
-        if !allowed {
-            return None;
-        }
-        Some(http_url(host, port))
+        let api =
+            OfficeApiClient::tailscale_or_loopback_for_test(conn, bearer, client, CONTENT_PROFILE)?;
+        Some(Self { api })
     }
 
     /// `GET /v1/content/sync/meta` — server diagnostics.
-    ///
-    /// Used to decide whether a full re-pull is warranted (e.g. the server's
-    /// `latest_updated_at` is newer than our cursor by a wide margin).
     #[allow(dead_code)] // part of the client API surface; used by re-pull heuristics
     pub async fn meta(&self) -> AppResult<ServerMeta> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("content remote has no tailscale base URL".into()))?;
-        let url = format!("{base}/v1/content/sync/meta");
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(Duration::from_secs(10))
-            .bearer_auth(&self.bearer)
-            .send()
+        self.api
+            .get_json(
+                "/v1/content/sync/meta",
+                Duration::from_secs(10),
+                "content meta",
+            )
             .await
-            .map_err(|e| AppError::Other(format!("content meta: {e}")))?;
-        check_status(&resp).await?;
-        resp.json::<ServerMeta>()
-            .await
-            .map_err(|e| AppError::Other(format!("content meta parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// `GET /v1/content/sync?since={cursor}&limit=200` — incremental delta pull.
@@ -256,32 +149,21 @@ impl<'a> ContentRemote<'a> {
     /// by `updated_at` ascending; advance the cursor to the last record's
     /// `updated_at` and pull again while `has_more` is true.
     pub async fn pull(&self, since: Option<&str>) -> AppResult<PullResponse> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("content remote has no tailscale base URL".into()))?;
-        let url = match since {
+        let path = match since {
             // The cursor is an RFC-3339 timestamp whose `+00:00` suffix
             // decodes as a space under form-url decoding — it MUST be
             // percent-encoded or the server-side `since` filter silently
             // sees a corrupted value.
             Some(cursor) => format!(
-                "{base}/v1/content/sync?since={}&limit=200",
+                "/v1/content/sync?since={}&limit=200",
                 urlencoding::encode(cursor)
             ),
-            None => format!("{base}/v1/content/sync?limit=200"),
+            None => "/v1/content/sync?limit=200".to_string(),
         };
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(Duration::from_secs(30))
-            .bearer_auth(&self.bearer)
-            .send()
+        self.api
+            .get_json(&path, Duration::from_secs(30), "content pull")
             .await
-            .map_err(|e| AppError::Other(format!("content pull: {e}")))?;
-        check_status(&resp).await?;
-        resp.json::<PullResponse>()
-            .await
-            .map_err(|e| AppError::Other(format!("content pull parse: {e}")))
+            .map_err(AppError::from)
     }
 
     /// `POST /v1/content/sync` — push local recordings (two-way merge).
@@ -293,12 +175,6 @@ impl<'a> ContentRemote<'a> {
 
     /// `POST /v1/content/sync` — push local recordings and/or purge ledger
     /// notifications (`purged`) to the office server (#6-HIGH-4).
-    ///
-    /// The server applies per-field last-write-wins merge against its own
-    /// rows, applies incoming `purged` refs via `apply_purged_refs`, and
-    /// returns the fields where the server's copy won. After a successful
-    /// merge the server broadcasts on its content-changed SSE channel so
-    /// other clients refresh.
     ///
     /// Wire compatibility: `purged` is omitted when empty so the body stays
     /// byte-identical to `{ "recordings": [...] }` for older servers.
@@ -314,28 +190,19 @@ impl<'a> ContentRemote<'a> {
             purged: Vec<PurgedRef>,
         }
 
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("content remote has no tailscale base URL".into()))?;
-        let url = format!("{base}/v1/content/sync");
         // Log counts only — never the payload (PHI).
         let count = recordings.len();
         let purged_count = purged.len();
         let body = PushBody { recordings, purged };
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(Duration::from_secs(30))
-            .bearer_auth(&self.bearer)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AppError::Other(format!("content push: {e}")))?;
-        check_status(&resp).await?;
-        let parsed = resp
-            .json::<PushResponse>()
-            .await
-            .map_err(|e| AppError::Other(format!("content push parse: {e}")))?;
+        let parsed: PushResponse = self
+            .api
+            .post_json(
+                "/v1/content/sync",
+                &body,
+                Duration::from_secs(30),
+                "content push",
+            )
+            .await?;
         tracing::debug!(
             pushed_count = count,
             purged_count,
@@ -347,38 +214,33 @@ impl<'a> ContentRemote<'a> {
 
     /// `GET /v1/content/audio/{id}` — download decrypted audio bytes.
     ///
-    /// Returns the raw plaintext audio bytes. The caller re-encrypts them
-    /// locally before writing to disk; this function never persists plaintext.
-    pub async fn fetch_audio(&self, recording_id: &str) -> AppResult<Vec<u8>> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("content remote has no tailscale base URL".into()))?;
-        let url = format!("{base}/v1/content/audio/{recording_id}");
+    /// Returns the raw plaintext audio bytes, or a typed [`RemoteError`]
+    /// (notably [`RemoteError::AudioNotFound`] on HTTP 404 so callers classify
+    /// missing audio by enum variant rather than prose substring matching).
+    /// The caller re-encrypts bytes locally before writing to disk; this
+    /// function never persists plaintext.
+    pub async fn fetch_audio(&self, recording_id: &str) -> RemoteResult<Vec<u8>> {
+        let path = format!("/v1/content/audio/{recording_id}");
         let resp = self
-            .client
-            .get(&url)
-            .timeout(Duration::from_secs(120))
-            .bearer_auth(&self.bearer)
-            .send()
-            .await
-            .map_err(|e| AppError::Other(format!("content audio fetch: {e}")))?;
+            .api
+            .send_request(
+                reqwest::Method::GET,
+                &path,
+                Duration::from_secs(120),
+                "content audio fetch",
+            )
+            .await?;
         let status = resp.status();
-        if !status.is_success() {
+        if status == reqwest::StatusCode::NOT_FOUND {
             // 404 here means "no audio on the server yet" (row exists, file
-            // doesn't) — NOT "server predates content sync". The generic
-            // map_status_error wording would send the user chasing a
-            // phantom upgrade.
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(AppError::Other(
-                    "content audio fetch: no audio on the office server for this recording".into(),
-                ));
-            }
-            return Err(map_status_error(status, "content audio fetch"));
+            // doesn't) — NOT "server predates content sync".
+            return Err(RemoteError::AudioNotFound);
         }
+        self.api.check_status(status, Some("content audio fetch"))?;
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| AppError::Other(format!("content audio fetch body: {e}")))?;
+            .map_err(|e| RemoteError::Decode(format!("content audio fetch body: {e}")))?;
         let byte_count = bytes.len();
         tracing::debug!(
             recording_id_len = recording_id.len(),
@@ -396,21 +258,19 @@ impl<'a> ContentRemote<'a> {
     /// treated as success — the first writer wins and there is nothing more
     /// for us to do.
     pub async fn upload_audio(&self, recording_id: &str, data: Vec<u8>) -> AppResult<()> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("content remote has no tailscale base URL".into()))?;
-        let url = format!("{base}/v1/content/audio/{recording_id}");
+        let path = format!("/v1/content/audio/{recording_id}");
         let byte_count = data.len();
         let resp = self
-            .client
-            .put(&url)
-            .timeout(Duration::from_secs(120))
-            .bearer_auth(&self.bearer)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(data)
-            .send()
-            .await
-            .map_err(|e| AppError::Other(format!("content audio upload: {e}")))?;
+            .api
+            .send_bytes(
+                reqwest::Method::PUT,
+                &path,
+                data,
+                "application/octet-stream",
+                Duration::from_secs(120),
+                "content audio upload",
+            )
+            .await?;
 
         let status = resp.status();
         // First-write-wins: a 409 means the server already has this audio;
@@ -423,82 +283,27 @@ impl<'a> ContentRemote<'a> {
             );
             return Ok(());
         }
-        if status.is_success() {
-            tracing::debug!(
-                recording_id_len = recording_id.len(),
-                byte_count,
-                "content audio upload ok"
-            );
-            return Ok(());
-        }
-        Err(map_status_error(status, "content audio upload"))
+        self.api
+            .check_status(status, Some("content audio upload"))?;
+        tracing::debug!(
+            recording_id_len = recording_id.len(),
+            byte_count,
+            "content audio upload ok"
+        );
+        Ok(())
     }
 
-    /// `GET /v1/content/events` — open the SSE change-notification stream.
+    /// `GET /v1/content/events` — subscribe to SSE change notifications.
     ///
-    /// Returns the raw `reqwest::Response`; the caller reads the body as a
-    /// byte stream and parses `data: changed` lines.
-    ///
-    /// **No total timeout is set on the SSE request.** SSE is a long-lived
-    /// stream; reqwest's `.timeout()` is a *hard total deadline from request
-    /// start* (it does NOT reset on stream chunks, despite a common
-    /// misconception). Capping it at 300s — as this code did before — forced
-    /// a reconnect storm every 5 minutes (311 warnings/day in user logs).
-    /// Liveness is instead maintained by the server's SSE `keep_alive`
-    /// comments (every 15s, preventing NAT/relay idle closes) and the caller's
-    /// reconnect loop with backoff (which handles genuine disconnects).
-    ///
-    /// A dedicated client is built here (rather than reusing `self.client`)
-    /// because the shared client carries a 30s total timeout that would cap
-    /// the stream even without an explicit per-request timeout.
-    ///
-    /// Unlike [`ConditionsRemote::subscribe_events`](crate::conditions_remote::ConditionsRemote::subscribe_events),
-    /// this returns the raw response rather than a parsed stream so the
-    /// caller owns the reconnect/backoff loop (it also needs to re-evaluate
-    /// the sync target on each reconnect in case pairing changed).
-    pub async fn subscribe_events_async(&self) -> AppResult<reqwest::Response> {
-        let base = self
-            .base_url()
-            .ok_or_else(|| AppError::Other("content remote has no tailscale base URL".into()))?;
-        let url = format!("{base}/v1/content/events");
-        let resp = sse_client()
-            .get(&url)
-            .bearer_auth(&self.bearer)
-            .send()
+    /// Returns a stream that yields `()` for each `data: changed` event pushed
+    /// by the server. Uses the shared redirect-hardened SSE client
+    /// (`Policy::none()`, no total timeout) and shared SSE event framing.
+    pub async fn subscribe_events(&self) -> AppResult<SseEventStream> {
+        self.api
+            .subscribe_changed_events("/v1/content/events", "content SSE connect")
             .await
-            .map_err(|e| AppError::Other(format!("content SSE connect: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            return Err(map_status_error(status, "content SSE connect"));
-        }
-        Ok(resp)
+            .map_err(AppError::from)
     }
-}
-
-/// Map a non-success HTTP status to a user-actionable `AppError`.
-///
-/// Shared by all methods. Always returns an error; the `ctx` string is folded
-/// into the message so logs identify which call failed.
-async fn check_status(resp: &reqwest::Response) -> AppResult<()> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    Err(map_status_error(status, "content API"))
-}
-
-fn map_status_error(status: reqwest::StatusCode, ctx: &str) -> AppError {
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return AppError::Other(format!(
-            "{ctx}: office server does not support content sync (update it to a later release)"
-        ));
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return AppError::Other(format!(
-            "{ctx}: office server rejected the bearer token (try unpair → re-pair)"
-        ));
-    }
-    AppError::Other(format!("{ctx}: HTTP {status}"))
 }
 
 #[cfg(test)]
@@ -556,7 +361,7 @@ mod tests {
             },
             label: "office".into(),
         };
-        let client = std::sync::Arc::new(reqwest::Client::new());
+        let client = Arc::new(reqwest::Client::new());
 
         for valid in ["clinic.tail-abc.ts.net", "100.64.0.1", "100.127.255.254"] {
             let conn = mk(Some(valid));
@@ -585,5 +390,69 @@ mod tests {
                 "non-Tailscale / spoofed host {invalid:?} must be rejected"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_audio_returns_typed_remote_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let port = server.address().port();
+
+        Mock::given(method("GET"))
+            .and(path("/v1/content/audio/missing"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/content/audio/unauth"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/content/audio/err"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/content/audio/ok"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"RIFFWAVE".to_vec()))
+            .mount(&server)
+            .await;
+
+        let conn = PairedConnection {
+            lan: None,
+            tailscale: Some("127.0.0.1".into()),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 0,
+                whisper: 0,
+                pairing: 0,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port),
+            },
+            label: "office".into(),
+        };
+        let remote = ContentRemote::from_test_loopback(
+            &conn,
+            Some("tok".into()),
+            Arc::new(reqwest::Client::new()),
+        )
+        .expect("remote");
+
+        assert!(matches!(
+            remote.fetch_audio("missing").await,
+            Err(RemoteError::AudioNotFound)
+        ));
+        assert!(matches!(
+            remote.fetch_audio("unauth").await,
+            Err(RemoteError::Unauthorized)
+        ));
+        assert!(matches!(
+            remote.fetch_audio("err").await,
+            Err(RemoteError::HttpStatus { status, .. }) if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert_eq!(remote.fetch_audio("ok").await.expect("ok"), b"RIFFWAVE");
     }
 }

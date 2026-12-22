@@ -53,6 +53,7 @@ mod edit_coordinator;
 mod edit_coordinator_e1b_tests;
 mod job_stages;
 pub(crate) mod live_diarization;
+pub(crate) mod office_api_client;
 pub(crate) mod phi_safe_log;
 mod screen_capture;
 mod sharing_vocab_api;
