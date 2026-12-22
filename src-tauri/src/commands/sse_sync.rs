@@ -146,15 +146,27 @@ async fn run_sse_loop<ResolveFn, ResolveFut, ConnectFn, ConnectFut, OnChange>(
         }
         // Re-evaluate pairing + opt-in on EVERY reconnect so an unpair,
         // revoked token, or disabled setting exits cleanly instead of
-        // 401-looping forever with stale credentials.
-        let Some((conn, bearer)) = resolve_target().await else {
+        // 401-looping forever with stale credentials. Race cancellation around
+        // both resolve_target() and connect() so a stalled peer or blocking
+        // lookup can never hang or leak the subscriber task.
+        let target = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => break,
+            res = resolve_target() => res,
+        };
+        let Some((conn, bearer)) = target else {
             tracing::info!(
                 subscriber = label,
                 "SSE: pairing gate no longer holds; subscriber exiting"
             );
             break;
         };
-        let connect_result = match connect(conn, bearer).await {
+        let connect_opt = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => break,
+            res = connect(conn, bearer) => res,
+        };
+        let connect_result = match connect_opt {
             Some(res) => res,
             None => {
                 tracing::warn!(
@@ -328,6 +340,73 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("cancel must interrupt open stream promptly")
+            .expect("task exited cleanly");
+    }
+
+    #[tokio::test]
+    async fn run_sse_loop_exits_promptly_when_cancelled_during_stalled_connect() {
+        let token = CancellationToken::new();
+        let cancel_trigger = token.clone();
+        let (connecting_tx, connecting_rx) = tokio::sync::oneshot::channel::<()>();
+        let connecting_tx = Arc::new(Mutex::new(Some(connecting_tx)));
+
+        let handle = tokio::spawn(run_sse_loop(
+            token,
+            "test-cancel-connect",
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move || async move { Some((paired_fixture(Some(11437)), "tok".into())) },
+            move |_conn, _bearer| {
+                let connecting_tx = Arc::clone(&connecting_tx);
+                async move {
+                    if let Some(tx) = connecting_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    // Simulate a peer that accepts TCP and stalls forever before headers.
+                    std::future::pending::<Option<AppResult<SseEventStream>>>().await
+                }
+            },
+            || {},
+        ));
+
+        connecting_rx.await.expect("entered connect()");
+        cancel_trigger.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("cancel must interrupt stalled connect() promptly")
+            .expect("task exited cleanly");
+    }
+
+    #[tokio::test]
+    async fn run_sse_loop_exits_promptly_when_cancelled_during_stalled_resolve_target() {
+        let token = CancellationToken::new();
+        let cancel_trigger = token.clone();
+        let (resolving_tx, resolving_rx) = tokio::sync::oneshot::channel::<()>();
+        let resolving_tx = Arc::new(Mutex::new(Some(resolving_tx)));
+
+        let handle = tokio::spawn(run_sse_loop(
+            token,
+            "test-cancel-resolve",
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move || {
+                let resolving_tx = Arc::clone(&resolving_tx);
+                async move {
+                    if let Some(tx) = resolving_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<Option<(PairedConnection, String)>>().await
+                }
+            },
+            move |_conn, _bearer| async move { None },
+            || {},
+        ));
+
+        resolving_rx.await.expect("entered resolve_target()");
+        cancel_trigger.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("cancel must interrupt stalled resolve_target() promptly")
             .expect("task exited cleanly");
     }
 }

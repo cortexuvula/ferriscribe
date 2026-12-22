@@ -40,7 +40,7 @@ const MAX_EXTRACTED_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 /// never drift apart.
 const INFERENCE_PATH: &str = "/v1/audio/transcriptions";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Manifest {
     /// Cache-busting key. Stored alongside the installed binary in
     /// `.whisper-manifest-version`; on startup the supervisor invalidates
@@ -58,7 +58,7 @@ struct Manifest {
 /// `sha256` is the compiled-in SHA-256 of the downloaded release archive.
 /// Optional `binary_sha256`, when present in the manifest, additionally pins
 /// the extracted executable's SHA-256 directly at compile time.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct BinaryEntry {
     url: Option<String>,
     sha256: Option<String>,
@@ -66,6 +66,28 @@ struct BinaryEntry {
     binary_sha256: Option<String>,
     archive: Option<String>,
     binary_name: String,
+}
+
+/// Outcome of inspecting a cached `whisper-server` directory, including
+/// offline migration of legacy pre-integrity installs (binary + matching
+/// `.whisper-manifest-version` present, `.whisper-binary-integrity.json`
+/// absent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyCacheStatus {
+    /// Already verified against `.whisper-binary-integrity.json`.
+    Ready(PathBuf),
+    /// Legacy pre-integrity binary matched compiled-in `binary_sha256` and was
+    /// stamped with `.whisper-binary-integrity.json` offline.
+    MigratedOffline(PathBuf),
+    /// Legacy pre-integrity regular non-symlink binary matched the current
+    /// `.whisper-manifest-version`, but no compiled-in `binary_sha256` pin is
+    /// set in the manifest so offline verification is not possible. Callers
+    /// running at Office Server startup should invoke `ensure_binary()` to
+    /// re-verify via staged download + archive SHA-256 check.
+    NeedsOnlineReverify,
+    /// Missing, stale, symlinked, or tampered cache — must fail closed and
+    /// never be treated as a legacy upgrade.
+    NotReady,
 }
 
 /// Extraction-time integrity receipt stored alongside the cached
@@ -90,14 +112,21 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 }
 
 fn verify_cached_whisper_binary(binary_dir: &Path) -> std::result::Result<PathBuf, String> {
+    let manifest: Manifest =
+        serde_json::from_str(MANIFEST).map_err(|e| format!("manifest parse failed: {e}"))?;
+    verify_cached_whisper_binary_with_manifest(binary_dir, &manifest)
+}
+
+fn verify_cached_whisper_binary_with_manifest(
+    binary_dir: &Path,
+    manifest: &Manifest,
+) -> std::result::Result<PathBuf, String> {
     let dir_meta = std::fs::symlink_metadata(binary_dir)
         .map_err(|e| format!("whisper binary dir unavailable: {e}"))?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Err("refusing symlinked or non-directory whisper binary cache".into());
     }
 
-    let manifest: Manifest =
-        serde_json::from_str(MANIFEST).map_err(|e| format!("manifest parse failed: {e}"))?;
     let entry = manifest
         .binaries
         .get(platform_key())
@@ -151,6 +180,89 @@ fn verify_cached_whisper_binary(binary_dir: &Path) -> std::result::Result<PathBu
     }
 
     Ok(bin_path)
+}
+
+fn inspect_or_migrate_cached_binary_with_manifest(
+    binary_dir: &Path,
+    manifest: &Manifest,
+) -> LegacyCacheStatus {
+    if let Ok(bin_path) = verify_cached_whisper_binary_with_manifest(binary_dir, manifest) {
+        return LegacyCacheStatus::Ready(bin_path);
+    }
+
+    let Ok(dir_meta) = std::fs::symlink_metadata(binary_dir) else {
+        return LegacyCacheStatus::NotReady;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return LegacyCacheStatus::NotReady;
+    }
+
+    let Some(entry) = manifest.binaries.get(platform_key()) else {
+        return LegacyCacheStatus::NotReady;
+    };
+    let Some(expected_archive_sha256) = entry.sha256.as_deref() else {
+        return LegacyCacheStatus::NotReady;
+    };
+
+    // Only treat as a legacy pre-integrity install when the receipt file is
+    // genuinely absent (`NotFound`). Any existing (corrupt, tampered, or
+    // symlinked) receipt MUST fail closed.
+    match std::fs::symlink_metadata(binary_dir.join(WHISPER_INTEGRITY_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return LegacyCacheStatus::NotReady,
+    }
+
+    let Ok(version_bytes) = read_file_nofollow(&binary_dir.join(WHISPER_VERSION_FILE)) else {
+        return LegacyCacheStatus::NotReady;
+    };
+    if version_bytes.len() > 256 {
+        return LegacyCacheStatus::NotReady;
+    }
+    let Ok(version) = std::str::from_utf8(&version_bytes) else {
+        return LegacyCacheStatus::NotReady;
+    };
+    if version.trim() != manifest.version.trim() {
+        return LegacyCacheStatus::NotReady;
+    }
+
+    let bin_path = binary_dir.join(&entry.binary_name);
+    let Ok(bin_meta) = std::fs::symlink_metadata(&bin_path) else {
+        return LegacyCacheStatus::NotReady;
+    };
+    if bin_meta.file_type().is_symlink() || !bin_meta.file_type().is_file() || bin_meta.len() == 0 {
+        return LegacyCacheStatus::NotReady;
+    }
+
+    if let Some(pinned_bin_sha) = entry.binary_sha256.as_deref() {
+        let Ok(actual_sha) = medical_core::net::file_sha256(&bin_path) else {
+            return LegacyCacheStatus::NotReady;
+        };
+        if actual_sha != pinned_bin_sha {
+            warn!(
+                "legacy cached whisper-server failed compiled binary_sha256 check; refusing offline migration"
+            );
+            return LegacyCacheStatus::NotReady;
+        }
+        if let Err(e) = write_whisper_binary_receipt(
+            binary_dir,
+            &manifest.version,
+            expected_archive_sha256,
+            &entry.binary_name,
+            Some(pinned_bin_sha),
+        ) {
+            warn!(
+                error = %e,
+                "failed to stamp offline integrity receipt for legacy cached whisper-server"
+            );
+            return LegacyCacheStatus::NotReady;
+        }
+        match verify_cached_whisper_binary_with_manifest(binary_dir, manifest) {
+            Ok(verified) => LegacyCacheStatus::MigratedOffline(verified),
+            Err(_) => LegacyCacheStatus::NotReady,
+        }
+    } else {
+        LegacyCacheStatus::NeedsOnlineReverify
+    }
 }
 
 fn write_whisper_binary_receipt(
@@ -325,6 +437,19 @@ impl WhisperSupervisor {
         verify_cached_whisper_binary(binary_dir).is_ok()
     }
 
+    /// Inspect `binary_dir` and, for a legacy pre-integrity install (binary +
+    /// current `.whisper-manifest-version`, missing `.whisper-binary-integrity.json`),
+    /// stamp the receipt offline when `binary_sha256` is pinned in the manifest.
+    ///
+    /// Tampered binaries, corrupt receipts, stale markers, and symlinks always
+    /// return [`LegacyCacheStatus::NotReady`] (fail closed).
+    pub fn inspect_or_migrate_cached_binary(binary_dir: &Path) -> LegacyCacheStatus {
+        let Ok(manifest) = serde_json::from_str::<Manifest>(MANIFEST) else {
+            return LegacyCacheStatus::NotReady;
+        };
+        inspect_or_migrate_cached_binary_with_manifest(binary_dir, &manifest)
+    }
+
     /// Stamp the current manifest version and integrity receipt for an
     /// already-present `whisper-server` binary in `binary_dir`.
     ///
@@ -365,15 +490,28 @@ impl WhisperSupervisor {
     ///
     /// Enforces a private `0700` non-symlink cache directory and verifies the
     /// cached binary's non-symlink status + SHA-256 integrity receipt against
-    /// the current manifest before reuse. Tampered, stale, or symlinked cache
-    /// entries are removed and cleanly re-fetched (failing closed on symlinked
-    /// cache dir or download/hash failure).
+    /// the current manifest before reuse.
+    ///
+    /// Upgrade & offline safety invariants:
+    /// - Legacy pre-integrity installs (`whisper-server` + matching
+    ///   `.whisper-manifest-version`, missing `.whisper-binary-integrity.json`)
+    ///   are verified and receipt-stamped offline whenever `binary_sha256` is
+    ///   pinned in `whisper-manifest.json`.
+    /// - When a download is needed, the archive download, archive SHA-256
+    ///   check, extraction into a private staging subdirectory, and optional
+    ///   `binary_sha256` verification ALL complete BEFORE any existing cached
+    ///   `whisper-server` binary or metadata is replaced — so offline or
+    ///   transient-network hosts never lose a working cached binary.
     pub async fn ensure_binary(&self) -> Result<PathBuf> {
         if let Some((binary, _, _)) = &self.cohere_binary {
             return Ok(binary.clone());
         }
         let manifest: Manifest =
             serde_json::from_str(MANIFEST).map_err(|e| WhisperError::Manifest(e.to_string()))?;
+        self.ensure_binary_with_manifest(&manifest).await
+    }
+
+    async fn ensure_binary_with_manifest(&self, manifest: &Manifest) -> Result<PathBuf> {
         let key = platform_key();
         let entry = manifest
             .binaries
@@ -404,14 +542,20 @@ impl WhisperSupervisor {
             .map_err(|e| WhisperError::Download(format!("ensure binary dir task failed: {e}")))??;
 
         let dir_for_verify = self.binary_dir.clone();
-        let verify_res =
-            tokio::task::spawn_blocking(move || verify_cached_whisper_binary(&dir_for_verify))
-                .await
-                .map_err(|e| WhisperError::Manifest(format!("verify task failed: {e}")))?;
+        let manifest_for_verify = manifest.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            inspect_or_migrate_cached_binary_with_manifest(&dir_for_verify, &manifest_for_verify)
+        })
+        .await
+        .map_err(|e| WhisperError::Manifest(format!("verify task failed: {e}")))?;
 
-        match verify_res {
-            Ok(bin_path) => return Ok(bin_path),
-            Err(reason) => {
+        match status {
+            LegacyCacheStatus::Ready(bin_path) => return Ok(bin_path),
+            LegacyCacheStatus::MigratedOffline(bin_path) => {
+                info!("migrated legacy cached whisper-server integrity receipt offline");
+                return Ok(bin_path);
+            }
+            LegacyCacheStatus::NeedsOnlineReverify | LegacyCacheStatus::NotReady => {
                 let bin_path = self.binary_dir.join(&entry.binary_name);
                 let lock_path = self.binary_dir.join(WHISPER_VERSION_FILE);
                 let receipt_path = self.binary_dir.join(WHISPER_INTEGRITY_FILE);
@@ -420,43 +564,107 @@ impl WhisperSupervisor {
                     || std::fs::symlink_metadata(&receipt_path).is_ok();
                 if had_cached_artifacts {
                     warn!(
-                        reason = %reason,
-                        "cached whisper-server failed integrity verification; removing and re-downloading"
+                        "cached whisper-server requires staged re-download and verification; preserving prior files until staging succeeds"
                     );
-                    // remove_file unlinks symlinks without following them.
-                    let _ = tokio::fs::remove_file(&bin_path).await;
-                    let _ = tokio::fs::remove_file(&lock_path).await;
-                    let _ = tokio::fs::remove_file(&receipt_path).await;
                 }
             }
         }
 
-        let bin_path = self
-            .download_and_verify(url, archive, Some(archive_sha256), &entry.binary_name)
-            .await?;
+        // Stage download + archive SHA-256 verification BEFORE touching any
+        // existing files in `self.binary_dir` so offline or transient-network
+        // hosts never lose a working cached binary.
+        let bytes = medical_core::net::download_bytes(url, Some(archive_sha256))
+            .await
+            .map_err(|e| match e {
+                medical_core::net::DownloadError::HashMismatch { expected, got } => {
+                    WhisperError::HashMismatch { expected, got }
+                }
+                other => WhisperError::Download(other.to_string()),
+            })?;
 
         let binary_dir = self.binary_dir.clone();
+        let archive = archive.to_string();
+        let manifest_for_install = manifest.clone();
         let manifest_version = manifest.version.clone();
         let archive_sha256 = archive_sha256.to_string();
         let binary_name = entry.binary_name.clone();
         let expected_binary_sha256 = entry.binary_sha256.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            write_whisper_binary_receipt(
-                &binary_dir,
-                &manifest_version,
-                &archive_sha256,
-                &binary_name,
-                expected_binary_sha256.as_deref(),
+
+        tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            static NEXT_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+            ensure_private_dir(&binary_dir)?;
+
+            // Extract and verify inside a private staging dir so any extraction
+            // or binary_sha256 failure leaves the prior cached binary intact.
+            let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            let staging_dir = binary_dir.join(format!(".staging-{}-{seq}", std::process::id()));
+            struct StagingGuard(PathBuf);
+            impl Drop for StagingGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            ensure_private_dir(&staging_dir)?;
+            let _cleanup = StagingGuard(staging_dir.clone());
+
+            Self::extract_archive(&bytes, &archive, &staging_dir, &binary_name)?;
+            let staged_bin = staging_dir.join(&binary_name);
+            let meta = std::fs::symlink_metadata(&staged_bin)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
+                return Err(WhisperError::Manifest(
+                    "refusing symlinked, empty, or non-regular extracted binary".into(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = meta.permissions();
+                perms.set_mode(0o700);
+                std::fs::set_permissions(&staged_bin, perms)?;
+            }
+
+            let size = meta.len();
+            let sha256 = medical_core::net::file_sha256(&staged_bin)?;
+            if let Some(pinned) = expected_binary_sha256.as_deref()
+                && sha256 != pinned
+            {
+                return Err(WhisperError::HashMismatch {
+                    expected: pinned.to_string(),
+                    got: sha256,
+                });
+            }
+
+            let receipt = WhisperBinaryReceipt {
+                version: manifest_version.trim().to_string(),
+                archive_sha256,
+                binary_name: binary_name.clone(),
+                size,
+                sha256,
+            };
+            let receipt_bytes = serde_json::to_vec(&receipt)
+                .map_err(|e| WhisperError::Manifest(format!("serialize receipt: {e}")))?;
+
+            // Staging and all SHA-256 checks succeeded — atomically swap into place.
+            let dest = binary_dir.join(&binary_name);
+            if let Ok(existing_meta) = std::fs::symlink_metadata(&dest)
+                && existing_meta.file_type().is_symlink()
+            {
+                // Unlink stale symlink without following it before placing verified binary.
+                std::fs::remove_file(&dest)?;
+            }
+            std::fs::rename(&staged_bin, &dest)?;
+            atomic_write_private(&binary_dir.join(WHISPER_INTEGRITY_FILE), &receipt_bytes)?;
+            atomic_write_private(
+                &binary_dir.join(WHISPER_VERSION_FILE),
+                manifest_version.trim().as_bytes(),
             )?;
-            verify_cached_whisper_binary(&binary_dir).map_err(|reason| {
-                WhisperError::Manifest(format!("post-install verify: {reason}"))
-            })?;
-            Ok(())
+
+            verify_cached_whisper_binary_with_manifest(&binary_dir, &manifest_for_install)
+                .map_err(|reason| WhisperError::Manifest(format!("post-install verify: {reason}")))
         })
         .await
-        .map_err(|e| WhisperError::Download(format!("stamp receipt task failed: {e}")))??;
-
-        Ok(bin_path)
+        .map_err(|e| WhisperError::Download(format!("staged install task failed: {e}")))?
     }
 
     /// Download an archive from `url`, verify its SHA-256 against
@@ -467,6 +675,7 @@ impl WhisperSupervisor {
     /// Extracted into a `pub(crate)` helper so unit tests can supply a
     /// wiremock URL + a controlled archive body. The receipt + version stamp
     /// writes stay in `ensure_binary` — this helper is unaware of the manifest.
+    #[cfg(test)]
     pub(crate) async fn download_and_verify(
         &self,
         url: &str,
@@ -918,16 +1127,20 @@ fn extract_zip(bytes: &[u8], out_dir: &Path, binary_name: &str) -> Result<()> {
         let file = zip
             .by_index(i)
             .map_err(|e| WhisperError::Manifest(e.to_string()))?;
+        if file.is_dir() {
+            continue;
+        }
         let name = file
             .name()
             .map_err(|e| WhisperError::Manifest(e.to_string()))?
             .to_string();
         if Path::new(&name).file_name().and_then(|s| s.to_str()) == Some(binary_name) {
             // The entry's declared size is untrusted zip metadata: refuse
-            // oversized entries up front, then bound the actual decompressed
-            // stream too, so a corrupted or tampered archive can't OOM the
-            // app via a huge allocation. The archive's SHA-256 is verified
-            // before extraction runs; this is belt-and-suspenders.
+            // oversized entries up front, cap the initial Vec pre-allocation,
+            // and bound the actual decompressed stream too, so a corrupted or
+            // tampered archive can't OOM the app via a huge allocation. The
+            // archive's SHA-256 is verified before extraction runs; this is
+            // belt-and-suspenders.
             if file.size() > MAX_EXTRACTED_BINARY_BYTES {
                 return Err(WhisperError::Manifest(format!(
                     "zip entry '{name}' declares {} bytes; over the {}-byte extraction cap",
@@ -935,7 +1148,10 @@ fn extract_zip(bytes: &[u8], out_dir: &Path, binary_name: &str) -> Result<()> {
                     MAX_EXTRACTED_BINARY_BYTES
                 )));
             }
-            let mut buf = Vec::with_capacity(file.size() as usize);
+            let initial_cap = usize::try_from(file.size())
+                .unwrap_or(usize::MAX)
+                .min(4 * 1024 * 1024);
+            let mut buf = Vec::with_capacity(initial_cap);
             let mut limited = std::io::Read::take(file, MAX_EXTRACTED_BINARY_BYTES + 1);
             let n = std::io::Read::read_to_end(&mut limited, &mut buf)?;
             if n as u64 > MAX_EXTRACTED_BINARY_BYTES {
@@ -1699,6 +1915,7 @@ int main(int argc, char **argv) {
     fn fixture() -> Option<Fixture> {
         let manifest: Manifest = serde_json::from_str(MANIFEST).expect("manifest parses");
         let entry = manifest.binaries.get(platform_key())?;
+        entry.sha256.as_ref()?;
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("fake.c");
         std::fs::write(&source, FAKE_SERVER_C).expect("write fake source");
@@ -2361,6 +2578,232 @@ int main(int argc, char **argv) {
                 .await
                 .is_err(),
             "spawn_once_at must fail closed on symlinked cache dir"
+        );
+    }
+
+    fn test_manifest_for_current_platform(
+        url: String,
+        archive_sha256: String,
+        binary_sha256: Option<String>,
+        binary_name: &str,
+    ) -> Manifest {
+        let mut binaries = std::collections::HashMap::new();
+        binaries.insert(
+            platform_key().to_string(),
+            BinaryEntry {
+                url: Some(url),
+                sha256: Some(archive_sha256),
+                binary_sha256,
+                archive: Some("zip".to_string()),
+                binary_name: binary_name.to_string(),
+            },
+        );
+        Manifest {
+            version: "v-test-upgrade-1".to_string(),
+            binaries,
+        }
+    }
+
+    /// Regression test (#85.2): `ensure_binary` must stage download + SHA-256
+    /// verification BEFORE touching any prior cached binary so offline or
+    /// transient-network hosts never lose a working cached binary.
+    #[tokio::test]
+    async fn ensure_binary_stages_download_and_preserves_prior_binary_on_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary_name = if cfg!(windows) {
+            "whisper-server.exe"
+        } else {
+            "whisper-server"
+        };
+        let prior_bin = dir.path().join(binary_name);
+        let prior_ver = dir.path().join(WHISPER_VERSION_FILE);
+        std::fs::write(&prior_bin, b"existing-working-binary").expect("write prior binary");
+        std::fs::write(&prior_ver, "v-test-upgrade-1").expect("write prior version");
+
+        let new_bytes = b"fresh-verified-binary";
+        let zip_bytes = build_zip_with(binary_name, new_bytes);
+        let archive_sha = hex::encode(Sha256::digest(&zip_bytes));
+        let new_bin_sha = hex::encode(Sha256::digest(new_bytes));
+
+        let server = MockServer::start().await;
+        // 1. Transient server 503 failure must NOT wipe the prior binary or marker.
+        Mock::given(http_method("GET"))
+            .and(http_path("/fail.zip"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let fail_manifest = test_manifest_for_current_platform(
+            format!("{}/fail.zip", server.uri()),
+            archive_sha.clone(),
+            None,
+            binary_name,
+        );
+        let sup = WhisperSupervisor::new(dir.path().to_path_buf(), dir.path().join("m.bin"), 0);
+        assert!(
+            sup.ensure_binary_with_manifest(&fail_manifest)
+                .await
+                .is_err(),
+            "503 download must fail"
+        );
+        assert_eq!(
+            std::fs::read(&prior_bin).expect("prior binary preserved"),
+            b"existing-working-binary",
+            "offline / transient download failure must never delete prior cached binary"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&prior_ver).expect("prior version preserved"),
+            "v-test-upgrade-1",
+            "offline / transient download failure must never delete prior version marker"
+        );
+
+        // 2. Archive SHA-256 OK, but pinned binary_sha256 mismatch must fail AND
+        // preserve the prior binary (cleaning up staging dir).
+        Mock::given(http_method("GET"))
+            .and(http_path("/ok.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip_bytes.clone()))
+            .mount(&server)
+            .await;
+        let bad_bin_pin_manifest = test_manifest_for_current_platform(
+            format!("{}/ok.zip", server.uri()),
+            archive_sha.clone(),
+            Some("0".repeat(64)),
+            binary_name,
+        );
+        assert!(matches!(
+            sup.ensure_binary_with_manifest(&bad_bin_pin_manifest).await,
+            Err(WhisperError::HashMismatch { .. })
+        ));
+        assert_eq!(
+            std::fs::read(&prior_bin).expect("prior binary preserved on pin mismatch"),
+            b"existing-working-binary"
+        );
+
+        // 3. Valid download + matching archive SHA-256 + matching binary_sha256
+        // atomically replaces the binary, stamps receipt, and cleans up staging.
+        let ok_manifest = test_manifest_for_current_platform(
+            format!("{}/ok.zip", server.uri()),
+            archive_sha,
+            Some(new_bin_sha),
+            binary_name,
+        );
+        let installed = sup
+            .ensure_binary_with_manifest(&ok_manifest)
+            .await
+            .expect("staged install should succeed");
+        assert_eq!(installed, prior_bin);
+        assert_eq!(std::fs::read(&prior_bin).unwrap(), new_bytes);
+        assert!(verify_cached_whisper_binary_with_manifest(dir.path(), &ok_manifest).is_ok());
+        // No leftover `.staging-*` directories.
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".staging-"),
+                "staging dir leaked: {name:?}"
+            );
+        }
+    }
+
+    /// Regression test (#85.2): legacy pre-integrity installs (`whisper-server`
+    /// and current `.whisper-manifest-version`, no `.whisper-binary-integrity.json`)
+    /// migrate offline when `binary_sha256` is pinned, request online staged
+    /// re-verification when unpinned, and ALWAYS fail closed on tampered
+    /// binaries, corrupt receipts, or symlinks.
+    #[test]
+    fn legacy_cached_binary_migration_handles_pin_tamper_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary_name = if cfg!(windows) {
+            "whisper-server.exe"
+        } else {
+            "whisper-server"
+        };
+        let bin_path = dir.path().join(binary_name);
+        let ver_path = dir.path().join(WHISPER_VERSION_FILE);
+        let receipt_path = dir.path().join(WHISPER_INTEGRITY_FILE);
+
+        let body = b"legacy-installed-whisper-server";
+        let body_sha = hex::encode(Sha256::digest(body));
+        let archive_sha = "a".repeat(64);
+        std::fs::write(&bin_path, body).unwrap();
+        std::fs::write(&ver_path, "v-test-upgrade-1").unwrap();
+
+        // 1. Without binary_sha256 pin -> NeedsOnlineReverify (never stamps blind).
+        let unpinned = test_manifest_for_current_platform(
+            "http://127.0.0.1:1/unused.zip".into(),
+            archive_sha.clone(),
+            None,
+            binary_name,
+        );
+        assert_eq!(
+            inspect_or_migrate_cached_binary_with_manifest(dir.path(), &unpinned),
+            LegacyCacheStatus::NeedsOnlineReverify
+        );
+        assert!(!receipt_path.exists());
+
+        // 2. With WRONG binary_sha256 pin (tampered legacy binary) -> NotReady.
+        let wrong_pin = test_manifest_for_current_platform(
+            "http://127.0.0.1:1/unused.zip".into(),
+            archive_sha.clone(),
+            Some("f".repeat(64)),
+            binary_name,
+        );
+        assert_eq!(
+            inspect_or_migrate_cached_binary_with_manifest(dir.path(), &wrong_pin),
+            LegacyCacheStatus::NotReady
+        );
+        assert!(!receipt_path.exists());
+
+        // 3. Symlinked legacy binary (even pointing to exact matching bytes!) -> NotReady.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let decoy_dir = tempfile::tempdir().unwrap();
+            let decoy = decoy_dir.path().join("real-bin");
+            std::fs::write(&decoy, body).unwrap();
+            let sym_cache = tempfile::tempdir().unwrap();
+            std::fs::write(
+                sym_cache.path().join(WHISPER_VERSION_FILE),
+                "v-test-upgrade-1",
+            )
+            .unwrap();
+            symlink(&decoy, sym_cache.path().join(binary_name)).unwrap();
+
+            let pinned = test_manifest_for_current_platform(
+                "http://127.0.0.1:1/unused.zip".into(),
+                archive_sha.clone(),
+                Some(body_sha.clone()),
+                binary_name,
+            );
+            assert_eq!(
+                inspect_or_migrate_cached_binary_with_manifest(sym_cache.path(), &pinned),
+                LegacyCacheStatus::NotReady,
+                "symlinked legacy binary must fail closed"
+            );
+        }
+
+        // 4. Corrupt existing receipt -> NotReady (never treated as legacy install).
+        std::fs::write(&receipt_path, b"{corrupt").unwrap();
+        let pinned = test_manifest_for_current_platform(
+            "http://127.0.0.1:1/unused.zip".into(),
+            archive_sha,
+            Some(body_sha),
+            binary_name,
+        );
+        assert_eq!(
+            inspect_or_migrate_cached_binary_with_manifest(dir.path(), &pinned),
+            LegacyCacheStatus::NotReady,
+            "corrupt receipt must fail closed, never migrate"
+        );
+        std::fs::remove_file(&receipt_path).unwrap();
+
+        // 5. Matching binary_sha256 pin -> MigratedOffline, stamps receipt, then Ready.
+        assert_eq!(
+            inspect_or_migrate_cached_binary_with_manifest(dir.path(), &pinned),
+            LegacyCacheStatus::MigratedOffline(bin_path.clone())
+        );
+        assert!(receipt_path.is_file());
+        assert_eq!(
+            inspect_or_migrate_cached_binary_with_manifest(dir.path(), &pinned),
+            LegacyCacheStatus::Ready(bin_path)
         );
     }
 }

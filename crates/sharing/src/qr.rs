@@ -144,6 +144,7 @@ pub fn decode_with_tls(url: &str) -> Result<DecodedPairPayload, QrDecodeError> {
     let query = url
         .strip_prefix("ferriscribe://pair?")
         .ok_or(QrDecodeError::InvalidScheme)?;
+    let query = query.split_once('#').map_or(query, |(q, _)| q);
 
     let mut params: BTreeMap<String, String> = BTreeMap::new();
     for pair in query.split('&') {
@@ -316,5 +317,24 @@ mod tests {
             decode_with_tls(&bad_url),
             Err(QrDecodeError::InvalidParam { name: "tf", .. })
         ));
+    }
+
+    #[test]
+    fn decode_with_tls_strips_trailing_fragment() {
+        let p = sample();
+        let fp = format!("sha256:{}", "a1b2c3d4".repeat(8));
+
+        let url_with_fragment = format!("{}#ignored-fragment", encode_with_tls(&p, Some(&fp)));
+        let decoded = decode_with_tls(&url_with_fragment).expect("decode with #fragment");
+        assert_eq!(decoded.payload, p);
+        assert_eq!(decoded.tls_fingerprint.as_deref(), Some(fp.as_str()));
+
+        // Fragment right after the final parameter when `tf` is absent must
+        // not corrupt the last port value (`wp`).
+        let legacy_with_fragment = format!("{}#section", encode(&p));
+        let legacy_decoded =
+            decode_with_tls(&legacy_with_fragment).expect("decode legacy with #fragment");
+        assert_eq!(legacy_decoded.payload, p);
+        assert_eq!(legacy_decoded.tls_fingerprint, None);
     }
 }

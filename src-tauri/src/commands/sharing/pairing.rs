@@ -4,26 +4,24 @@
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::is_specialized_model;
 use medical_sharing::orchestrator::ServerDefaults;
-use medical_sharing::qr::{PairPayload, PairPorts, encode};
+use medical_sharing::qr::{PairPayload, PairPorts, encode_with_tls};
 use tauri::State;
 
 use crate::state::AppState;
 
 use super::{ClientDto, PairedConnection, paired_connection_path};
 
-#[tauri::command]
-pub async fn pairing_qr(state: State<'_, AppState>) -> AppResult<String> {
-    let svc = state.sharing.read().await;
-    let svc = svc
-        .as_ref()
-        .ok_or_else(|| AppError::Other("sharing not running".into()))?;
-    let code = svc.pairing_state().issue_code().await;
+fn format_pairing_qr(
+    svc: &medical_sharing::SharingService,
+    lan: Option<String>,
+    tailscale: Option<String>,
+    code: String,
+) -> String {
     let cfg = svc.config();
-    let lan = local_lan_address();
     let payload = PairPayload {
         host: cfg.friendly_name.clone(),
         lan,
-        tailscale: tailscale_address().await,
+        tailscale,
         ports: PairPorts {
             ollama: cfg.ollama_proxy_port,
             whisper: cfg.whisper_proxy_port,
@@ -34,7 +32,19 @@ pub async fn pairing_qr(state: State<'_, AppState>) -> AppResult<String> {
         },
         code,
     };
-    Ok(encode(&payload))
+    encode_with_tls(&payload, svc.tls_fingerprint())
+}
+
+#[tauri::command]
+pub async fn pairing_qr(state: State<'_, AppState>) -> AppResult<String> {
+    let svc = state.sharing.read().await;
+    let svc = svc
+        .as_ref()
+        .ok_or_else(|| AppError::Other("sharing not running".into()))?;
+    let code = svc.pairing_state().issue_code().await;
+    let lan = local_lan_address();
+    let tailscale = tailscale_address().await;
+    Ok(format_pairing_qr(svc, lan, tailscale, code))
 }
 
 #[tauri::command]
@@ -219,7 +229,7 @@ pub(super) async fn pair_with_server_inner(
         .await
         .ok()
         .unwrap_or(initial_cfg);
-    let prior_service_keys: [(&'static str, Option<String>); 4] = {
+    let prior_service_keys: [(&'static str, Result<Option<String>, String>); 4] = {
         let keys = std::sync::Arc::clone(&state.keys);
         tokio::task::spawn_blocking(move || {
             [
@@ -228,7 +238,7 @@ pub(super) async fn pair_with_server_inner(
                 "lmstudio_api_key",
                 "omlx_api_key",
             ]
-            .map(|slot| (slot, keys.get_key(slot).ok().flatten()))
+            .map(|slot| (slot, keys.get_key(slot).map_err(|e| e.to_string())))
         })
         .await
         .map_err(crate::commands::join_err)?
@@ -285,6 +295,7 @@ pub(super) async fn pair_with_server_inner(
                 &prior_cfg,
                 &prior_service_keys,
                 false,
+                false,
             )
             .await;
             return Err(err);
@@ -301,6 +312,7 @@ pub(super) async fn pair_with_server_inner(
             &prior_cfg,
             &prior_service_keys,
             true,
+            false,
         )
         .await;
         return Err(err);
@@ -350,6 +362,7 @@ pub(super) async fn pair_with_server_inner(
             &prior_cfg,
             &prior_service_keys,
             true,
+            true,
         )
         .await;
         return Err(err);
@@ -358,17 +371,21 @@ pub(super) async fn pair_with_server_inner(
 }
 
 /// Full rollback for Phase 3/4/6 failures: restores Phase 2 credentials,
-/// per-service keychain slots, `stt_mode`/`stt_remote_engine` in AppConfig
-/// (when Phase 4 ran), and re-initializes the live AI and STT providers so the
-/// running app never stays pointed at the failed server or token.
+/// per-service keychain slots (ONLY when Phase 6 began mutating them and ONLY
+/// for slots whose pre-pair snapshot read cleanly), `stt_mode`/`stt_remote_engine`
+/// in AppConfig (when Phase 4 ran), and re-initializes the live AI and STT
+/// providers respecting per-service ownership (`owned_paired_endpoints`) so
+/// custom provider overrides are never clobbered.
+#[allow(clippy::too_many_arguments)]
 async fn rollback_pair_mutation(
     state: &AppState,
     mutation: &std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>,
     prior_conn: Option<&PairedConnection>,
     prior_bearer: Option<&str>,
     prior_cfg: &medical_core::types::settings::AppConfig,
-    prior_service_keys: &[(&'static str, Option<String>); 4],
+    prior_service_keys: &[(&'static str, Result<Option<String>, String>); 4],
     revert_stt: bool,
+    revert_service_keys: bool,
 ) {
     let db = std::sync::Arc::clone(&state.db);
     let keys = std::sync::Arc::clone(&state.keys);
@@ -385,15 +402,25 @@ async fn rollback_pair_mutation(
         rollback_phase2(prior_conn_owned.as_ref(), prior_bearer_owned.as_deref());
         pairing_cache.invalidate();
 
-        for (slot, prev_val) in &prior_keys_owned {
-            match prev_val {
-                Some(v) => {
-                    if let Err(e) = keys.store_key(slot, v) {
-                        tracing::warn!(slot, error = %e, "pair rollback: failed to restore prior service key");
+        if revert_service_keys {
+            for (slot, prev_res) in &prior_keys_owned {
+                match prev_res {
+                    Ok(Some(v)) => {
+                        if let Err(e) = keys.store_key(slot, v) {
+                            tracing::warn!(slot, error = %e, "pair rollback: failed to restore prior service key");
+                        }
                     }
-                }
-                None => {
-                    let _ = keys.remove_key(slot);
+                    Ok(None) => {
+                        let _ = keys.remove_key(slot);
+                    }
+                    Err(_) => {
+                        // Never delete or overwrite a key slot whose prior
+                        // value could not be read cleanly before pairing.
+                        tracing::warn!(
+                            slot,
+                            "pair rollback: skipping service key restore because prior snapshot failed"
+                        );
+                    }
                 }
             }
         }
@@ -425,8 +452,14 @@ async fn rollback_pair_mutation(
             prior_cfg_owned
         };
 
-        let prior_eps =
-            prior_conn_owned.map(|c| super::paired_endpoints(&c, prior_bearer_owned.clone()));
+        let prior_eps = prior_conn_owned.map(|c| {
+            super::owned_paired_endpoints(
+                &c,
+                prior_bearer_owned.clone(),
+                &restored_cfg,
+                keys.as_ref(),
+            )
+        });
         let (ollama_ep, lmstudio_ep, omlx_ep, whisper_ep) = match prior_eps {
             Some(eps) => (eps.ollama, eps.lmstudio, eps.omlx, eps.whisper),
             None => (None, None, None, None),
@@ -4541,5 +4574,244 @@ mod command_tests {
             bearer_misses_after_pair + 2,
             "unpair must invalidate bearer cache"
         );
+    }
+
+    /// Regression test (#85.4): `rollback_pair_mutation` must:
+    /// 1. Not touch per-service keys when `revert_service_keys == false` (Phase 3/4).
+    /// 2. Skip any slot whose pre-pair snapshot was `Err(_)` (never delete user API keys).
+    /// 3. Resolve `prior_eps` via `owned_paired_endpoints` so custom provider
+    ///    overrides (e.g., custom Ollama host/port/key) are preserved instead of
+    ///    being forcibly re-routed onto the prior paired server's proxies.
+    #[tokio::test]
+    async fn rollback_pair_mutation_preserves_unreadable_keys_and_custom_provider_overrides() {
+        use medical_core::traits::AiProvider;
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+
+        // Mock "Server A" (prior paired server) vs "Custom Ollama" (user override).
+        let server_a = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer server-a-token",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": [{"id": "server-a-omlx"}] })),
+            )
+            .mount(&server_a)
+            .await;
+
+        let custom_ollama = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer custom-ollama-secret",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": [{"id": "custom-llama"}] })),
+            )
+            .expect(1)
+            .mount(&custom_ollama)
+            .await;
+
+        let mut prior_cfg = medical_core::types::settings::AppConfig::default();
+        prior_cfg.ai_provider = "omlx".into();
+        prior_cfg.ai_model = "server-a-omlx".into();
+        // oMLX is owned by Server A; Ollama is a custom user override.
+        prior_cfg.omlx_host = "127.0.0.1".into();
+        prior_cfg.omlx_port = server_a.address().port();
+        prior_cfg.ollama_host = "127.0.0.1".into();
+        prior_cfg.ollama_port = custom_ollama.address().port();
+
+        let (state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                prior_cfg.clone(),
+                "synthetic",
+            )
+            .await;
+        state
+            .keys
+            .store_key("ollama_api_key", "custom-ollama-secret")
+            .unwrap();
+        state
+            .keys
+            .store_key("omlx_api_key", "server-a-token")
+            .unwrap();
+        state
+            .keys
+            .store_key("lmstudio_api_key", "mutated-phase6-key")
+            .unwrap();
+
+        let prior_conn = PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            ports: PairPorts {
+                ollama: server_a.address().port(),
+                whisper: 8081,
+                pairing: server_a.address().port(),
+                lmstudio: None,
+                omlx: Some(server_a.address().port()),
+                vocab: None,
+            },
+            label: "Server-A".into(),
+        };
+
+        let mutation =
+            std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+
+        // Case 1: Phase 3/4 rollback (`revert_service_keys = false`) must NOT
+        // remove existing keys even if their snapshot had `Ok(None)` or `Err(_)`.
+        let phase3_snapshot: [(&'static str, Result<Option<String>, String>); 4] = [
+            ("stt_remote_api_key", Ok(None)),
+            ("ollama_api_key", Ok(None)),
+            ("lmstudio_api_key", Ok(None)),
+            ("omlx_api_key", Ok(None)),
+        ];
+        rollback_pair_mutation(
+            &state,
+            &mutation,
+            Some(&prior_conn),
+            Some("server-a-token"),
+            &prior_cfg,
+            &phase3_snapshot,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(
+            state.keys.get_key("ollama_api_key").unwrap().as_deref(),
+            Some("custom-ollama-secret"),
+            "Phase 3/4 rollback must not mutate per-service keys"
+        );
+        assert_eq!(
+            state.keys.get_key("lmstudio_api_key").unwrap().as_deref(),
+            Some("mutated-phase6-key")
+        );
+
+        // Case 2: Phase 6 rollback (`revert_service_keys = true`):
+        // - `ollama_api_key` snapshot was `Err` -> MUST be left untouched!
+        // - `lmstudio_api_key` snapshot was `Ok(None)` -> removed cleanly.
+        // - `omlx_api_key` snapshot was `Ok(Some("server-a-token"))` -> restored.
+        let phase6_snapshot: [(&'static str, Result<Option<String>, String>); 4] = [
+            ("stt_remote_api_key", Ok(None)),
+            (
+                "ollama_api_key",
+                Err("transient keychain read error".into()),
+            ),
+            ("lmstudio_api_key", Ok(None)),
+            ("omlx_api_key", Ok(Some("server-a-token".into()))),
+        ];
+        rollback_pair_mutation(
+            &state,
+            &mutation,
+            Some(&prior_conn),
+            Some("server-a-token"),
+            &prior_cfg,
+            &phase6_snapshot,
+            false,
+            true,
+        )
+        .await;
+
+        assert_eq!(
+            state.keys.get_key("ollama_api_key").unwrap().as_deref(),
+            Some("custom-ollama-secret"),
+            "Err(_) snapshot must never delete an existing user API key"
+        );
+        assert_eq!(
+            state.keys.get_key("lmstudio_api_key").unwrap(),
+            None,
+            "Ok(None) snapshot on Phase 6 rollback removes newly-written key"
+        );
+        assert_eq!(
+            state.keys.get_key("omlx_api_key").unwrap().as_deref(),
+            Some("server-a-token")
+        );
+
+        // Live Ollama provider must still hit the user's custom Ollama server
+        // with `custom-ollama-secret` (NOT Server A's proxy!).
+        let ollama = state
+            .ollama_provider
+            .read()
+            .await
+            .clone()
+            .expect("ollama provider");
+        let models = ollama
+            .available_models()
+            .await
+            .expect("custom ollama must still be reachable after rollback");
+        assert_eq!(models[0].id, "custom-llama");
+        custom_ollama.verify().await;
+
+        // Live oMLX provider (owned by Server A) must still route to Server A.
+        let omlx = state
+            .omlx_provider
+            .read()
+            .await
+            .clone()
+            .expect("omlx provider");
+        let omlx_models = omlx
+            .available_models()
+            .await
+            .expect("paired omlx must still route to Server A");
+        assert_eq!(omlx_models[0].id, "server-a-omlx");
+
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Regression test (#85.6): `pairing_qr` must emit `tf=` when the Office
+    /// Server has TLS enabled, and omit `tf=` in plaintext mode.
+    #[test]
+    fn format_pairing_qr_emits_tls_fingerprint_when_service_has_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let tls_svc = medical_sharing::SharingService::new(medical_sharing::SharingConfig {
+            friendly_name: "TLS Clinic Server".into(),
+            token_store_path: dir.path().join("tls-tokens.db"),
+            token_store_key: [3u8; 32],
+            tls_dir: Some(dir.path().join("tls")),
+            ..Default::default()
+        })
+        .expect("init TLS service");
+        let expected_fp = tls_svc
+            .tls_fingerprint()
+            .expect("TLS service has fingerprint")
+            .to_string();
+
+        let qr_tls =
+            format_pairing_qr(&tls_svc, Some("192.168.1.50".into()), None, "654321".into());
+        let decoded = medical_sharing::qr::decode_with_tls(&qr_tls).expect("decode TLS QR");
+        assert_eq!(
+            decoded.tls_fingerprint.as_deref(),
+            Some(expected_fp.as_str())
+        );
+        assert_eq!(decoded.payload.host, "TLS Clinic Server");
+        assert_eq!(decoded.payload.code, "654321");
+
+        let plain_svc = medical_sharing::SharingService::new(medical_sharing::SharingConfig {
+            friendly_name: "Plain Clinic Server".into(),
+            token_store_path: dir.path().join("plain-tokens.db"),
+            token_store_key: [4u8; 32],
+            tls_dir: None,
+            ..Default::default()
+        })
+        .expect("init plain service");
+        let qr_plain = format_pairing_qr(
+            &plain_svc,
+            Some("192.168.1.50".into()),
+            None,
+            "111222".into(),
+        );
+        let decoded_plain =
+            medical_sharing::qr::decode_with_tls(&qr_plain).expect("decode plain QR");
+        assert_eq!(decoded_plain.tls_fingerprint, None);
     }
 }

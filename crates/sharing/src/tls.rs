@@ -36,8 +36,7 @@ use std::time::Duration;
 use medical_security::secure_fs;
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
@@ -46,7 +45,8 @@ use tokio_rustls::rustls::crypto::{
     verify_tls13_signature,
 };
 use tokio_rustls::rustls::pki_types::{
-    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+    ServerName, UnixTime,
 };
 use tokio_rustls::rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error as RustlsError, OtherError,
@@ -75,10 +75,6 @@ const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 /// Maximum time allowed for a single inbound TLS handshake before dropping the
 /// socket so slow/malicious clients cannot starve healthy connections.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Channel capacity for completed TLS connections waiting to be pulled by
-/// `axum::serve`.
-const ACCEPTED_CHANNEL_CAPACITY: usize = 64;
 
 /// Errors returned by Office Server TLS identity, acceptor, or pinned-client
 /// operations.
@@ -161,13 +157,23 @@ fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-/// Self-signed TLS leaf certificate and PKCS#8 private key for an Office Server.
+/// Encoding format of a loaded private key, preserved so `build_tls_acceptor`
+/// reconstructs the exact [`PrivateKeyDer`] variant parsed from PEM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivateKeyKind {
+    Pkcs8,
+    Pkcs1,
+    Sec1,
+}
+
+/// Self-signed TLS leaf certificate and private key for an Office Server.
 ///
 /// [`Debug`] intentionally omits all private key bytes.
 #[derive(Clone)]
 pub struct TlsIdentity {
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
+    key_kind: PrivateKeyKind,
     fingerprint: String,
 }
 
@@ -320,6 +326,7 @@ impl TlsIdentity {
             Self {
                 cert_der,
                 key_der,
+                key_kind: PrivateKeyKind::Pkcs8,
                 fingerprint,
             },
             cert_pem,
@@ -342,12 +349,23 @@ impl TlsIdentity {
             .map_err(|e| TlsError::InvalidPem(format!("private key PEM: {e}")))?
             .ok_or_else(|| TlsError::InvalidPem("no private key found in PEM".into()))?;
 
+        let (key_kind, key_der) = match key {
+            PrivateKeyDer::Pkcs8(k) => (PrivateKeyKind::Pkcs8, k.secret_pkcs8_der().to_vec()),
+            PrivateKeyDer::Pkcs1(k) => (PrivateKeyKind::Pkcs1, k.secret_pkcs1_der().to_vec()),
+            PrivateKeyDer::Sec1(k) => (PrivateKeyKind::Sec1, k.secret_sec1_der().to_vec()),
+            _ => {
+                return Err(TlsError::InvalidPem(
+                    "unsupported private key DER format".into(),
+                ));
+            }
+        };
+
         let cert_der = leaf.as_ref().to_vec();
-        let key_der = key.secret_der().to_vec();
         let fingerprint = fingerprint_der(&cert_der);
         Ok(Self {
             cert_der,
             key_der,
+            key_kind,
             fingerprint,
         })
     }
@@ -359,7 +377,17 @@ pub fn build_tls_acceptor(identity: &TlsIdentity) -> Result<TlsAcceptor, TlsErro
     ensure_crypto_provider();
     let provider: Arc<CryptoProvider> = Arc::new(aws_lc_rs::default_provider());
     let cert_chain = vec![CertificateDer::from(identity.cert_der.clone())];
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
+    let key = match identity.key_kind {
+        PrivateKeyKind::Pkcs8 => {
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()))
+        }
+        PrivateKeyKind::Pkcs1 => {
+            PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(identity.key_der.clone()))
+        }
+        PrivateKeyKind::Sec1 => {
+            PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(identity.key_der.clone()))
+        }
+    };
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::Config(e.to_string()))?
@@ -484,76 +512,29 @@ pub fn build_pinned_reqwest_client(
 /// (from `axum::serve::ListenerExt`) when using
 /// `into_make_service_with_connect_info::<SocketAddr>()`, because Axum's
 /// blanket `Connected<IncomingStream<TapIo<L, F>>>` impl is required for
-/// custom `Listener` types. Dropping `TlsListener` aborts the background
-/// accept loop and releases the underlying TCP listener immediately.
+/// custom `Listener` types.
+///
+/// Owns `TcpListener` directly (no detached background accept task), so
+/// dropping `TlsListener` closes the listening socket **synchronously** and
+/// aborts any in-flight handshake tasks in its `JoinSet`, eliminating
+/// `EADDRINUSE` races on fast Office Server restarts.
 pub struct TlsListener {
+    listener: TcpListener,
     local_addr: SocketAddr,
-    rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
-    accept_task: JoinHandle<()>,
+    acceptor: TlsAcceptor,
+    handshakes: JoinSet<Option<(TlsStream<TcpStream>, SocketAddr)>>,
 }
 
 impl TlsListener {
     /// Wrap a pre-bound `TcpListener` with `acceptor` for use with `axum::serve`.
     pub fn new(listener: TcpListener, acceptor: TlsAcceptor) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
-        let (tx, rx) = mpsc::channel(ACCEPTED_CHANNEL_CAPACITY);
-        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
-
-        let accept_task = tokio::spawn(async move {
-            loop {
-                let (tcp, peer_addr) = match listener.accept().await {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        if is_connection_error(&e) {
-                            continue;
-                        }
-                        debug!(error = %e, "sharing tls: transient TCP accept error");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                };
-                let _ = tcp.set_nodelay(true);
-
-                let Ok(permit) = permits.clone().acquire_owned().await else {
-                    break;
-                };
-                let acceptor = acceptor.clone();
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
-                        Ok(Ok(tls_stream)) => {
-                            let _ = tx.send((tls_stream, peer_addr)).await;
-                        }
-                        Ok(Err(e)) => {
-                            debug!(
-                                peer = %peer_addr,
-                                error = %e,
-                                "sharing tls: inbound TLS handshake failed"
-                            );
-                        }
-                        Err(_) => {
-                            debug!(
-                                peer = %peer_addr,
-                                "sharing tls: inbound TLS handshake timed out"
-                            );
-                        }
-                    }
-                });
-            }
-        });
-
         Ok(Self {
+            listener,
             local_addr,
-            rx,
-            accept_task,
+            acceptor,
+            handshakes: JoinSet::new(),
         })
-    }
-}
-
-impl Drop for TlsListener {
-    fn drop(&mut self) {
-        self.accept_task.abort();
     }
 }
 
@@ -562,9 +543,51 @@ impl axum::serve::Listener for TlsListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.rx.recv().await {
-            Some(pair) => pair,
-            None => std::future::pending().await,
+        loop {
+            let can_accept = self.handshakes.len() < MAX_CONCURRENT_HANDSHAKES;
+            let has_handshakes = !self.handshakes.is_empty();
+            tokio::select! {
+                Some(joined) = self.handshakes.join_next(), if has_handshakes => {
+                    if let Ok(Some(pair)) = joined {
+                        return pair;
+                    }
+                }
+                accepted = self.listener.accept(), if can_accept => {
+                    match accepted {
+                        Ok((tcp, peer_addr)) => {
+                            let _ = tcp.set_nodelay(true);
+                            let acceptor = self.acceptor.clone();
+                            self.handshakes.spawn(async move {
+                                match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                                    Ok(Ok(tls_stream)) => Some((tls_stream, peer_addr)),
+                                    Ok(Err(e)) => {
+                                        debug!(
+                                            peer = %peer_addr,
+                                            error = %e,
+                                            "sharing tls: inbound TLS handshake failed"
+                                        );
+                                        None
+                                    }
+                                    Err(_) => {
+                                        debug!(
+                                            peer = %peer_addr,
+                                            "sharing tls: inbound TLS handshake timed out"
+                                        );
+                                        None
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            if is_connection_error(&e) {
+                                continue;
+                            }
+                            debug!(error = %e, "sharing tls: transient TCP accept error");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -758,5 +781,116 @@ mod tests {
 
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn tls_listener_drops_tcp_listener_synchronously_for_immediate_rebind() {
+        let server_id = TlsIdentity::generate_ephemeral().expect("server identity");
+        let acceptor = build_tls_acceptor(&server_id).expect("acceptor");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let tls_listener = TlsListener::new(listener, acceptor.clone()).expect("tls listener");
+
+        // Dropping TlsListener must close the underlying TcpListener
+        // synchronously — no sleep or yield needed before re-binding the port.
+        drop(tls_listener);
+        let rebound = TcpListener::bind(addr)
+            .await
+            .expect("immediate re-bind after drop(TlsListener) must not hit EADDRINUSE");
+
+        // Also verify fast stop -> rebind when running under axum::serve.
+        let tls_listener = TlsListener::new(rebound, acceptor).expect("tls listener 2");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let app = Router::new().route("/ping", get(|| async { "pong" }));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(tls_listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let pinned =
+            build_pinned_reqwest_client(server_id.fingerprint(), Some(Duration::from_secs(5)))
+                .expect("pinned client");
+        let resp = pinned
+            .get(format!("https://{addr}/ping"))
+            .send()
+            .await
+            .expect("GET /ping");
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(pinned);
+
+        let _ = tx.send(());
+        handle.await.expect("graceful shutdown joined");
+
+        // Port must be immediately re-bindable once the serve task completes.
+        let rebound_again = TcpListener::bind(addr)
+            .await
+            .expect("immediate re-bind after graceful shutdown must not hit EADDRINUSE");
+        drop(rebound_again);
+    }
+
+    #[test]
+    fn from_pem_bytes_preserves_private_key_der_variant() {
+        // Generate a PKCS#8 ECDSA P-256 identity and verify PKCS#8 round-trip,
+        // then unwrap the inner SEC1 ECPrivateKey OCTET STRING from PKCS#8 and
+        // verify SEC1 (`BEGIN EC PRIVATE KEY`) is preserved and accepted by rustls.
+        let (identity, cert_pem, pkcs8_pem) = TlsIdentity::generate_with_pem().expect("generate");
+        let loaded_pkcs8 =
+            TlsIdentity::from_pem_bytes(cert_pem.as_bytes(), pkcs8_pem.as_bytes()).expect("pkcs8");
+        assert_eq!(loaded_pkcs8.key_kind, PrivateKeyKind::Pkcs8);
+        assert!(build_tls_acceptor(&loaded_pkcs8).is_ok());
+
+        // Minimal ASN.1 DER extractor for the OCTET STRING (tag 0x04) holding
+        // the SEC1 ECPrivateKey inside PKCS#8 PrivateKeyInfo:
+        // SEQUENCE { INTEGER(0), SEQUENCE(algId), OCTET STRING(sec1) }
+        fn read_der_len(buf: &[u8]) -> (usize, usize) {
+            if buf[0] & 0x80 == 0 {
+                (buf[0] as usize, 1)
+            } else {
+                let n = (buf[0] & 0x7f) as usize;
+                let mut len = 0usize;
+                for &b in &buf[1..=n] {
+                    len = (len << 8) | (b as usize);
+                }
+                (len, 1 + n)
+            }
+        }
+        let der = &identity.key_der;
+        assert_eq!(der[0], 0x30, "outer SEQUENCE");
+        let (_, outer_hdr) = read_der_len(&der[1..]);
+        let mut pos = 1 + outer_hdr;
+        // Skip version INTEGER
+        assert_eq!(der[pos], 0x02);
+        let (vlen, vhdr) = read_der_len(&der[pos + 1..]);
+        pos += 1 + vhdr + vlen;
+        // Skip algorithmIdentifier SEQUENCE
+        assert_eq!(der[pos], 0x30);
+        let (alen, ahdr) = read_der_len(&der[pos + 1..]);
+        pos += 1 + ahdr + alen;
+        // Read privateKey OCTET STRING (SEC1 DER)
+        assert_eq!(der[pos], 0x04);
+        let (slen, shdr) = read_der_len(&der[pos + 1..]);
+        let sec1_der = &der[pos + 1 + shdr..pos + 1 + shdr + slen];
+
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(sec1_der);
+        let sec1_pem =
+            format!("-----BEGIN EC PRIVATE KEY-----\n{b64}\n-----END EC PRIVATE KEY-----\n");
+
+        let loaded_sec1 =
+            TlsIdentity::from_pem_bytes(cert_pem.as_bytes(), sec1_pem.as_bytes()).expect("sec1");
+        assert_eq!(
+            loaded_sec1.key_kind,
+            PrivateKeyKind::Sec1,
+            "SEC1 private key variant must be preserved"
+        );
+        assert_eq!(loaded_sec1.fingerprint(), identity.fingerprint());
+        assert!(
+            build_tls_acceptor(&loaded_sec1).is_ok(),
+            "rustls must accept preserved SEC1 PrivateKeyDer"
+        );
     }
 }
