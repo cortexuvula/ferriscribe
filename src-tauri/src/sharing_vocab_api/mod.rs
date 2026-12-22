@@ -1,8 +1,13 @@
 //! Server-canonical sync APIs for paired clients (vocabulary, context
-//! templates, and the per-user spellcheck dictionary). Lives on the
-//! office server alongside the sharing service. Bearer-validated against
-//! the same `TokenStore` the auth proxy uses, so any client whose
-//! pairing has been revoked is rejected here too.
+//! templates, per-user spellcheck dictionary, condition chips, clinical
+//! content sync, and mobile endpoints). Lives on the office server alongside
+//! the sharing service. Bearer-validated once per request via
+//! `require_bearer_auth` against the same `TokenStore` the auth proxy uses,
+//! so any client whose pairing has been revoked is rejected here too.
+//!
+//! PHI-bearing routes (`/v1/content/*`, `/v1/recordings/*`, `/v1/jobs/*`)
+//! additionally enforce a Tailscale/loopback-only peer-IP gate so a clinic
+//! LAN client cannot bypass `ContentRemote`'s Tailscale transport restriction.
 //!
 //! Routes:
 //!   /v1/vocabulary
@@ -41,16 +46,17 @@
 //! `DELETE /v1/user-dictionary/{word}` route carries the word in its path
 //! segment, so raw request paths must NOT be logged on dictionary routes.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{ConnectInfo, DefaultBodyLimit};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use medical_db::Database;
 use medical_sharing::token_store::TokenStore;
-use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 use tracing::{info, warn};
 
@@ -187,16 +193,21 @@ pub async fn spawn(
     // AppHandle<Wry>; merge it on the concrete runtime. `spawn`'s own
     // `app_handle: AppHandle` IS AppHandle<Wry> (default-runtime alias), so
     // `state` is already the Wry flavor — clone for the sub-router.
+    // `/v1/recordings/{id}/generate/{doc_type}` is a PHI route and gets the
+    // exact same peer-IP -> bearer-auth -> body-limit stack as `phi_routes`.
     let app = build_router(state.clone()).merge(
         mobile::generate_route(state.clone())
-            .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES))
-            .layer(axum::middleware::from_fn_with_state(
+            .route_layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES))
+            .route_layer(axum::middleware::from_fn_with_state(
                 state,
                 require_bearer_auth,
+            ))
+            .route_layer(axum::middleware::from_fn(
+                require_tailscale_or_loopback_peer,
             )),
     );
 
-    let addr: std::net::SocketAddr = format!("0.0.0.0:{port}")
+    let addr: SocketAddr = format!("0.0.0.0:{port}")
         .parse()
         .map_err(|e: std::net::AddrParseError| format!("vocab_api bind addr parse: {e}"))?;
     let listener = tokio::net::TcpListener::bind(addr)
@@ -215,7 +226,12 @@ pub async fn spawn(
     info!(port, "vocab API listening");
     Ok(VocabApiHandle {
         server: tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, app).await {
+            if let Err(e) = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            {
                 warn!("vocab_api serve exited: {e}");
             }
         }),
@@ -258,8 +274,47 @@ pub(crate) fn stage19_router(app_handle: AppHandle) -> Result<(Router, String), 
         jobs: Arc::new(mobile::JobRegistry::new()),
     };
     // No fake routes/generation server: only the exact production router.
-    // The caller binds the single admitted loopback port, never 0.0.0.0.
-    Ok((build_router(state), token))
+    // The caller binds the single admitted loopback port (127.0.0.1), never
+    // 0.0.0.0, and serves the bare Router without `into_make_service_with_connect_info`,
+    // so attach loopback ConnectInfo for the PHI peer-IP middleware.
+    let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    Ok((
+        build_router(state).layer(axum::Extension(ConnectInfo(loopback))),
+        token,
+    ))
+}
+
+/// Verified bearer-token client ID inserted into request extensions by
+/// [`require_bearer_auth`]. Handlers that need the calling client's ID
+/// (e.g. `POST /v1/devices/self`) extract `axum::Extension<AuthenticatedClient>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AuthenticatedClient(pub(super) i64);
+
+/// Run a database closure on the Tokio blocking pool.
+///
+/// Shared spine for handlers that touch SQLite: clone the pool `Arc`,
+/// `spawn_blocking`, check out `db.conn()` (500 on pool failure), run the
+/// closure, 500 on join failure. The closure owns its error mapping and also
+/// receives the `Arc<Database>` for paths that re-enter the repo layer with
+/// it (e.g. `save_recording_field_inner`).
+pub(super) async fn with_conn<T, F, R>(state: &ApiState<R>, f: F) -> Result<T, StatusCode>
+where
+    R: tauri::Runtime,
+    T: Send + 'static,
+    F: FnOnce(Arc<medical_db::Database>, medical_db::PooledConnection) -> Result<T, StatusCode>
+        + Send
+        + 'static,
+{
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let conn = db.conn().map_err(|_| {
+            warn!("vocab_api: db pool checkout failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        f(db, conn)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
 /// Assemble the full vocab/templates/dictionary/chips/content router.
@@ -269,28 +324,122 @@ pub(crate) fn stage19_router(app_handle: AppHandle) -> Result<(Router, String), 
 const JSON_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum binary audio upload size for recording transfer routes (1 GiB).
 const AUDIO_BODY_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+/// PHI-safe 403 body returned when a non-Tailscale/non-loopback peer hits a PHI route.
+const PHI_TRANSPORT_FORBIDDEN_MSG: &str = "PHI routes require Tailscale or loopback transport";
+
+/// Returns `true` when `ip` is a loopback address (`127.0.0.0/8`, `::1`) or
+/// a Tailscale tailnet address (`100.64.0.0/10` CGNAT, `fd7a:115c:a1e0::/48`
+/// Tailscale IPv6), unwrapping IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`)
+/// before classification.
+///
+/// Clinic LAN RFC1918 addresses (`10/8`, `172.16/12`, `192.168/16`), generic
+/// IPv6 ULA outside `fd7a:115c:a1e0::/48`, link-local addresses, and public
+/// IPs all return `false`.
+pub(super) fn is_tailscale_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_tailscale_or_loopback_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_tailscale_or_loopback_ipv4(v4);
+            }
+            if v6.is_loopback() {
+                return true;
+            }
+            let [s0, s1, s2, ..] = v6.segments();
+            // Tailscale IPv6 ULA prefix: fd7a:115c:a1e0::/48
+            s0 == 0xfd7a && s1 == 0x115c && s2 == 0xa1e0
+        }
+    }
+}
+
+fn is_tailscale_or_loopback_ipv4(v4: Ipv4Addr) -> bool {
+    if v4.is_loopback() {
+        return true;
+    }
+    let [a, b, _, _] = v4.octets();
+    // Tailscale CGNAT: 100.64.0.0/10 (100.64.0.0 ..= 100.127.255.255)
+    a == 100 && (64..=127).contains(&b)
+}
+
+/// Coarse, PHI-safe classification of a rejected peer IP for diagnostic logs
+/// (never logs request paths, tokens, or clinical content).
+fn rejected_peer_class(ip: IpAddr) -> &'static str {
+    let v4 = match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    if let Some(v4) = v4 {
+        let [a, b, _, _] = v4.octets();
+        if a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) {
+            return "lan_rfc1918";
+        }
+        if v4.is_link_local() {
+            return "link_local";
+        }
+        return "other_ipv4";
+    }
+    if let IpAddr::V6(v6) = ip {
+        let seg0 = v6.segments()[0];
+        if seg0 & 0xffc0 == 0xfe80 {
+            return "link_local_ipv6";
+        }
+        if seg0 & 0xfe00 == 0xfc00 {
+            return "ula_non_tailscale";
+        }
+    }
+    "other_ipv6"
+}
+
+/// Axum middleware enforcing that PHI-bearing routes (`/v1/content/*`,
+/// `/v1/recordings/*`, `/v1/jobs/*`) are reachable only from Tailscale or
+/// loopback peers. Fails closed with `403 Forbidden` if `ConnectInfo<SocketAddr>`
+/// is missing or outside the allowed ranges.
+pub(super) async fn require_tailscale_or_loopback_peer(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
+    let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied() else {
+        warn!(
+            status = StatusCode::FORBIDDEN.as_u16(),
+            "vocab_api: rejected PHI request (missing peer ConnectInfo)"
+        );
+        return Err((StatusCode::FORBIDDEN, PHI_TRANSPORT_FORBIDDEN_MSG));
+    };
+    if !is_tailscale_or_loopback_ip(addr.ip()) {
+        warn!(
+            status = StatusCode::FORBIDDEN.as_u16(),
+            peer_class = rejected_peer_class(addr.ip()),
+            "vocab_api: rejected PHI request from non-Tailscale/non-loopback peer"
+        );
+        return Err((StatusCode::FORBIDDEN, PHI_TRANSPORT_FORBIDDEN_MSG));
+    }
+    Ok(next.run(req).await)
+}
 
 /// Axum middleware that enforces bearer authentication + pre-validation
 /// admission control BEFORE request body extraction or JSON deserialization (#41).
 ///
 /// Offloads `authorize()` onto `tokio::task::spawn_blocking` so SQLCipher
 /// token validation and debounced `last_seen_at` writes never stall Tokio
-/// async worker threads.
+/// async worker threads, and stores [`AuthenticatedClient`] in request
+/// extensions so downstream handlers never re-run bearer validation.
 async fn require_bearer_auth<R: tauri::Runtime>(
     axum::extract::State(state): axum::extract::State<ApiState<R>>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, StatusCode> {
     let headers = req.headers().clone();
     let auth_state = state.clone();
-    tokio::task::spawn_blocking(move || authorize(&auth_state, &headers))
+    let client_id = tokio::task::spawn_blocking(move || authorize(&auth_state, &headers))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    req.extensions_mut().insert(AuthenticatedClient(client_id));
     Ok(next.run(req).await)
 }
 
 pub(super) fn build_router<R: tauri::Runtime>(state: ApiState<R>) -> Router {
-    let json_routes = Router::new()
+    // Non-PHI routes: reachable on LAN or Tailscale (bearer-authenticated).
+    let lan_routes = Router::new()
         .route(
             "/v1/vocabulary",
             get(vocabulary::list_handler)
@@ -355,6 +504,21 @@ pub(super) fn build_router<R: tauri::Runtime>(state: ApiState<R>) -> Router {
             get(condition_chips::condition_chips_events_handler),
         )
         .route(
+            "/v1/devices/self",
+            post(mobile::devices_self_revoke_handler),
+        )
+        .route_layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ));
+
+    // PHI routes (/v1/content/*, /v1/recordings/*, /v1/jobs/*): restricted to
+    // Tailscale or loopback peers so LAN clients cannot bypass ContentRemote's
+    // Tailscale gate. Peer-IP check wraps bearer auth so LAN probes fail
+    // immediately with 403 before touching SQLite or the auth fail-limiter.
+    let phi_json_routes = Router::new()
+        .route(
             "/v1/content/sync",
             get(content_sync::content_sync_pull_handler)
                 .post(content_sync::content_sync_push_handler),
@@ -377,15 +541,11 @@ pub(super) fn build_router<R: tauri::Runtime>(state: ApiState<R>) -> Router {
             get(mobile::document_get_handler).put(mobile::document_put_handler),
         )
         .route("/v1/recordings/{id}/export", get(mobile::export_handler))
-        .route(
-            "/v1/devices/self",
-            post(mobile::devices_self_revoke_handler),
-        )
-        .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES));
+        .route_layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES));
 
     // Audio transfer routes retain the 1 GiB body limit for multi-hour recordings
     // without enlarging JSON route limits (#41).
-    let audio_routes = Router::new()
+    let phi_audio_routes = Router::new()
         .route(
             "/v1/content/audio/{recording_id}",
             get(audio::content_audio_get_handler).put(audio::content_audio_put_handler),
@@ -394,18 +554,22 @@ pub(super) fn build_router<R: tauri::Runtime>(state: ApiState<R>) -> Router {
             "/v1/recordings",
             post(mobile::create_recording_handler).get(mobile::list_recordings_handler),
         )
-        .layer(DefaultBodyLimit::max(AUDIO_BODY_LIMIT_BYTES));
+        .route_layer(DefaultBodyLimit::max(AUDIO_BODY_LIMIT_BYTES));
 
-    json_routes
-        .merge(audio_routes)
-        .layer(axum::middleware::from_fn_with_state(
+    let phi_routes = phi_json_routes
+        .merge(phi_audio_routes)
+        .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_bearer_auth,
         ))
-        .with_state(state)
+        .route_layer(axum::middleware::from_fn(
+            require_tailscale_or_loopback_peer,
+        ));
+
+    lan_routes.merge(phi_routes).with_state(state)
 }
 
-pub(super) fn extract_bearer(headers: &HeaderMap) -> Option<String> {
+fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     let v = headers
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()
@@ -417,7 +581,7 @@ pub(super) fn extract_bearer(headers: &HeaderMap) -> Option<String> {
         .then(|| rest.trim().to_string())
 }
 
-pub(super) fn authorize<R: tauri::Runtime>(
+fn authorize<R: tauri::Runtime>(
     state: &ApiState<R>,
     headers: &HeaderMap,
 ) -> Result<i64, StatusCode> {

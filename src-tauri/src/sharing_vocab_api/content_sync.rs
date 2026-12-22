@@ -8,12 +8,11 @@
 //! and lengths.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::Query;
 use axum::extract::State as AxumState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use chrono::Utc;
 use futures_util::Stream;
@@ -27,7 +26,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use super::{ApiState, authorize};
+use super::{ApiState, with_conn};
 
 // ── Content-sync DTOs ───────────────────────────────────────────────────
 //
@@ -219,18 +218,13 @@ pub(super) fn load_sync_recordings(
 /// item's `updated_at` as the next cursor.
 pub(super) async fn content_sync_pull_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Query(q): Query<SyncSinceQuery>,
 ) -> Result<Json<ContentPullResponse>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let limit = q.limit.unwrap_or(200).clamp(1, 500) as u32;
     let since = q.since;
-    let db = Arc::clone(&state.db);
 
-    let pulled = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<SyncRecording>, bool, Vec<PurgedRef>), medical_core::error::AppError>
-        {
-            let conn = db.conn()?;
+    let (recordings, has_more, purged) = with_conn(&state, move |_, conn| {
+        let res = (|| -> Result<(Vec<SyncRecording>, bool, Vec<PurgedRef>), medical_core::error::AppError> {
             let (ids, has_more) = ContentSyncRepo::changed_since(&conn, since.as_deref(), limit)
                 .map_err(medical_core::error::AppError::from)?;
             let recs = load_sync_recordings(&conn, &ids)?;
@@ -246,20 +240,17 @@ pub(super) async fn content_sync_pull_handler<R: tauri::Runtime>(
             let purged = ContentSyncRepo::purged_since(&conn, since.as_deref())
                 .map_err(medical_core::error::AppError::from)?;
             Ok((recs, has_more, purged))
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!(
-            error_kind = crate::phi_safe_log::app_error_kind(&e),
-            sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
-            "content_sync pull failed"
-        );
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
-    let (recordings, has_more, purged) = pulled;
+        })();
+        res.map_err(|e| {
+            warn!(
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
+                "content_sync pull failed"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await?;
 
     info!(
         count = recordings.len(),
@@ -284,11 +275,8 @@ pub(super) async fn content_sync_pull_handler<R: tauri::Runtime>(
 /// clients refresh.
 pub(super) async fn content_sync_push_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Json(req): Json<ContentPushRequest>,
 ) -> Result<Json<ContentPushResponse>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
-    let db = Arc::clone(&state.db);
     let incoming_count = req.recordings.len();
     let incoming_purged_count = req.purged.len();
     let purged_ids_for_emit: Vec<String> = req.purged.iter().map(|p| p.id.clone()).collect();
@@ -300,28 +288,27 @@ pub(super) async fn content_sync_push_handler<R: tauri::Runtime>(
     // events are sent so a slow broadcast never blocks other merges.
     let merge_guard = state.merge_lock.lock().await;
 
-    let result = tokio::task::spawn_blocking(
-        move || -> Result<medical_db::content_sync::MergeResult, medical_core::error::AppError> {
-            let conn = db.conn()?;
-            let merge_result = ContentSyncRepo::merge_incoming(&conn, &req.recordings)
-                .map_err(medical_core::error::AppError::from)?;
-            if !req.purged.is_empty() {
-                ContentSyncRepo::apply_purged_refs(&conn, &req.purged)
+    let result = with_conn(&state, move |_, conn| {
+        let res =
+            (|| -> Result<medical_db::content_sync::MergeResult, medical_core::error::AppError> {
+                let merge_result = ContentSyncRepo::merge_incoming(&conn, &req.recordings)
                     .map_err(medical_core::error::AppError::from)?;
-            }
-            Ok(merge_result)
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!(
-            error_kind = crate::phi_safe_log::app_error_kind(&e),
-            sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
-            "content_sync push failed"
-        );
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+                if !req.purged.is_empty() {
+                    ContentSyncRepo::apply_purged_refs(&conn, &req.purged)
+                        .map_err(medical_core::error::AppError::from)?;
+                }
+                Ok(merge_result)
+            })();
+        res.map_err(|e| {
+            warn!(
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
+                "content_sync push failed"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await?;
 
     // Release the merge lock before fanning out notifications so a slow
     // broadcast/SSE never blocks the next concurrent push merge.
@@ -368,40 +355,33 @@ pub(super) async fn content_sync_push_handler<R: tauri::Runtime>(
 /// whether a full re-pull is warranted.
 pub(super) async fn content_sync_meta_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
 ) -> Result<Json<ContentMetaResponse>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
-    let db = Arc::clone(&state.db);
-
-    let (count, latest) = tokio::task::spawn_blocking(
-        move || -> Result<(i64, Option<String>), medical_core::error::AppError> {
-            let conn = db.conn()?;
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM recordings WHERE deleted_at IS NULL",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?;
-            let latest: Option<String> = conn
-                .query_row("SELECT MAX(updated_at) FROM recordings", [], |row| {
-                    row.get(0)
-                })
-                .ok()
-                .flatten();
-            Ok((count, latest))
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!(
-            error_kind = crate::phi_safe_log::app_error_kind(&e),
-            sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
-            "content_sync meta failed"
-        );
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let (count, latest) = with_conn(&state, move |_, conn| {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM recordings WHERE deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                let app_err = medical_core::error::AppError::from(medical_db::DbError::from(e));
+                warn!(
+                    error_kind = crate::phi_safe_log::app_error_kind(&app_err),
+                    sqlite_extended_code =
+                        crate::phi_safe_log::app_error_sqlite_code(&app_err).unwrap_or(0),
+                    "content_sync meta failed"
+                );
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        let latest: Option<String> = conn
+            .query_row("SELECT MAX(updated_at) FROM recordings", [], |row| {
+                row.get(0)
+            })
+            .ok()
+            .flatten();
+        Ok((count, latest))
+    })
+    .await?;
 
     debug!(count, "content_sync: meta");
     Ok(Json(ContentMetaResponse {
@@ -418,9 +398,7 @@ pub(super) async fn content_sync_meta_handler<R: tauri::Runtime>(
 /// the condition-chips events handler.
 pub(super) async fn content_events_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let mut rx = state.content_changed_tx.subscribe();
     let stream = async_stream::stream! {
         yield Ok(Event::default().data("connected"));

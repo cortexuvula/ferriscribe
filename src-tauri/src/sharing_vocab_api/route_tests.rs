@@ -12,10 +12,12 @@
 //! through the global mock keychain provider on the handler's
 //! spawn_blocking threads.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use medical_db::Database;
 use medical_sharing::token_store::TokenStore;
@@ -23,6 +25,10 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::{ApiState, build_router};
+
+fn loopback_peer() -> SocketAddr {
+    "127.0.0.1:50000".parse().expect("loopback socket addr")
+}
 
 struct TestApp {
     router: Router,
@@ -84,13 +90,27 @@ async fn test_app_with_db(db: Arc<Database>) -> TestApp {
     }
 }
 
-/// One-shot request through the real router. Returns (status, parsed body).
+/// One-shot request through the real router as a loopback peer. Returns
+/// `(status, parsed body)`.
 async fn req(
     app: &TestApp,
     method: &str,
     uri: &str,
     bearer: Option<&str>,
     body: Option<Value>,
+) -> (StatusCode, Value) {
+    req_with_peer(app, method, uri, bearer, body, Some(loopback_peer())).await
+}
+
+/// One-shot request through the real router with an explicit peer
+/// `SocketAddr` (or `None` to test missing `ConnectInfo` fail-closed).
+async fn req_with_peer(
+    app: &TestApp,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+    peer: Option<SocketAddr>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method(method)
@@ -103,10 +123,14 @@ async fn req(
         Some(v) => Body::from(v.to_string()),
         None => Body::empty(),
     };
+    let mut request = builder.body(body).expect("request");
+    if let Some(addr) = peer {
+        request.extensions_mut().insert(ConnectInfo(addr));
+    }
     let response = app
         .router
         .clone()
-        .oneshot(builder.body(body).expect("request"))
+        .oneshot(request)
         .await
         .expect("router responds");
     let status = response.status();
@@ -629,10 +653,14 @@ mod mobile_api_tests {
             format!("Bearer {}", bearer.expect("bearer")),
         );
         builder = builder.header("content-type", "application/json");
+        let mut request = builder.body(Body::empty()).expect("request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_peer()));
         let response = app
             .router
             .clone()
-            .oneshot(builder.body(Body::empty()).expect("request"))
+            .oneshot(request)
             .await
             .expect("router responds");
         let status = response.status();
@@ -1024,7 +1052,12 @@ mod mobile_api_tests {
         let address = listener.local_addr().unwrap();
         let router = app.router.clone();
         let _server = Server(tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
         }));
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -2003,12 +2036,15 @@ mod registry_internals_tests {
         let app = test_app().await;
         let rid = Uuid::new_v4().to_string();
 
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method("GET")
             .uri(format!("/v1/jobs/{rid}/events"))
             .header("authorization", format!("Bearer {}", app.token))
             .body(Body::empty())
             .expect("request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_peer()));
         let response = app
             .router
             .clone()
@@ -2082,10 +2118,14 @@ mod audio_roundtrip_tests {
         if !body.is_empty() {
             builder = builder.header("content-type", "application/octet-stream");
         }
+        let mut request = builder.body(Body::from(body)).expect("request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_peer()));
         let response = app
             .router
             .clone()
-            .oneshot(builder.body(Body::from(body)).expect("request"))
+            .oneshot(request)
             .await
             .expect("router responds");
         let status = response.status();
@@ -2618,6 +2658,253 @@ mod audio_roundtrip_tests {
             Some(legacy_ts),
             "pull response must preserve raw space-format updated_at"
         );
+    }
+}
+
+// ── Peer-IP gate & single-auth regression tests (Sprint 1 Items 3 & 6) ──────
+
+mod peer_ip_gate_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn peer(addr: &str) -> SocketAddr {
+        addr.parse().expect("valid SocketAddr")
+    }
+
+    #[test]
+    fn tailscale_and_loopback_ip_classifier_covers_all_ranges_and_v4_mapped_v6() {
+        for allowed in [
+            "127.0.0.1",
+            "127.0.0.99",
+            "127.255.255.254",
+            "::1",
+            "100.64.0.0",
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.127.255.255",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0:ab12:4843:cd96:6258:b240",
+            "::ffff:127.0.0.1",
+            "::ffff:100.64.0.1",
+            "::ffff:100.127.255.254",
+        ] {
+            let ip: IpAddr = allowed.parse().expect("parse ip");
+            assert!(
+                super::super::is_tailscale_or_loopback_ip(ip),
+                "expected allowed peer IP: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "192.168.1.50",
+            "10.0.0.5",
+            "172.16.0.10",
+            "172.31.255.254",
+            "169.254.1.1",
+            "100.63.255.255",
+            "100.128.0.0",
+            "8.8.8.8",
+            "0.0.0.0",
+            "::",
+            "fd00::1",
+            "fd7a:115c:a1e1::1",
+            "fe80::1",
+            "2001:db8::1",
+            "::ffff:192.168.1.50",
+            "::ffff:10.0.0.1",
+            "::ffff:100.63.255.255",
+            "::ffff:8.8.8.8",
+        ] {
+            let ip: IpAddr = rejected.parse().expect("parse ip");
+            assert!(
+                !super::super::is_tailscale_or_loopback_ip(ip),
+                "expected rejected peer IP: {rejected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn phi_routes_reject_lan_and_missing_connect_info_with_403() {
+        let app = test_app().await;
+        let rec_id = uuid::Uuid::new_v4().to_string();
+        let phi_endpoints: &[(&str, String)] = &[
+            ("GET", "/v1/content/sync".into()),
+            ("POST", "/v1/content/sync".into()),
+            ("GET", "/v1/content/sync/meta".into()),
+            ("GET", "/v1/content/events".into()),
+            ("GET", format!("/v1/content/audio/{rec_id}")),
+            ("PUT", format!("/v1/content/audio/{rec_id}")),
+            ("GET", "/v1/recordings".into()),
+            ("POST", "/v1/recordings".into()),
+            ("GET", format!("/v1/recordings/{rec_id}/documents/soap")),
+            ("PUT", format!("/v1/recordings/{rec_id}/documents/soap")),
+            (
+                "GET",
+                format!("/v1/recordings/{rec_id}/export?format=pdf&doc_type=soap"),
+            ),
+            ("GET", format!("/v1/jobs/{rec_id}")),
+            ("GET", format!("/v1/jobs/{rec_id}/events")),
+        ];
+
+        for bad_peer in [
+            Some(peer("192.168.1.50:54321")),
+            Some(peer("10.0.0.5:54321")),
+            Some(peer("172.16.0.10:54321")),
+            Some(peer("[fd00::1]:54321")),
+            Some(peer("[::ffff:192.168.1.50]:54321")),
+            None, // fail closed when ConnectInfo is absent
+        ] {
+            for (method, uri) in phi_endpoints {
+                let (status, body) =
+                    req_with_peer(&app, method, uri, authed(&app), None, bad_peer).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "PHI route {method} {uri} must 403 for peer {bad_peer:?}, got {status} ({body})"
+                );
+                assert!(
+                    body.as_str()
+                        .is_some_and(|s| s.contains("Tailscale or loopback")),
+                    "403 body must carry PHI-safe transport message on {method} {uri}: {body}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn phi_routes_allow_loopback_and_tailscale_v4_v6_and_mapped_peers() {
+        let app = test_app().await;
+
+        for allowed_peer in [
+            peer("127.0.0.1:50000"),
+            peer("[::1]:50000"),
+            peer("100.64.0.1:50000"),
+            peer("[fd7a:115c:a1e0::1]:50000"),
+            peer("[::ffff:127.0.0.1]:50000"),
+            peer("[::ffff:100.64.0.1]:50000"),
+        ] {
+            for uri in [
+                "/v1/content/sync/meta",
+                "/v1/content/sync",
+                "/v1/recordings",
+            ] {
+                let (status, body) =
+                    req_with_peer(&app, "GET", uri, authed(&app), None, Some(allowed_peer)).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "PHI route GET {uri} must allow peer {allowed_peer}, got {status} ({body})"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_phi_routes_remain_reachable_over_lan() {
+        let app = test_app().await;
+        let lan = Some(peer("192.168.1.50:54321"));
+
+        for uri in [
+            "/v1/vocabulary",
+            "/v1/context-templates",
+            "/v1/user-dictionary",
+            "/v1/condition-chips",
+        ] {
+            let (status, body) = req_with_peer(&app, "GET", uri, authed(&app), None, lan).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "non-PHI route GET {uri} must stay reachable on LAN, got {status} ({body})"
+            );
+        }
+
+        // Self-revocation is also non-PHI and must stay reachable on LAN,
+        // revoking ONLY the calling client (leaving a second paired client intact).
+        let second = app.tokens.issue("second-client").expect("issue second");
+        let (status, _) =
+            req_with_peer(&app, "POST", "/v1/devices/self", authed(&app), None, lan).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // First client's token is now revoked…
+        let (status, _) =
+            req_with_peer(&app, "GET", "/v1/vocabulary", authed(&app), None, lan).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // …while the second client's token remains valid.
+        let (status, _) = req_with_peer(
+            &app,
+            "GET",
+            "/v1/vocabulary",
+            Some(second.token.as_str()),
+            None,
+            lan,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn lan_rejection_on_phi_routes_runs_before_auth_fail_limiter() {
+        let app = test_app().await;
+        let lan = Some(peer("192.168.1.50:54321"));
+
+        // Hammer a PHI route from LAN with forged tokens more times than the
+        // 5-slot fail-limiter budget: every request must immediately 403 and
+        // must NOT drain the auth bucket for legitimate peers.
+        for _ in 0..8 {
+            let (status, _) = req_with_peer(
+                &app,
+                "GET",
+                "/v1/content/sync/meta",
+                Some("forged"),
+                None,
+                lan,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // A loopback probe with a bad token still gets an honest 401 (not 429).
+        let (status, _) = req(&app, "GET", "/v1/content/sync/meta", Some("forged"), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn generate_route_middleware_stack_enforces_peer_ip_gate() {
+        // Mirrors `spawn()`'s route_layer stack on `/v1/recordings/{id}/generate/{doc_type}`
+        // using a stub handler so MockRuntime tests verify the exact middleware wiring.
+        let router = Router::new()
+            .route(
+                "/v1/recordings/{id}/generate/{doc_type}",
+                axum::routing::post(|| async { StatusCode::ACCEPTED }),
+            )
+            .route_layer(axum::middleware::from_fn(
+                super::super::require_tailscale_or_loopback_peer,
+            ));
+
+        let rid = uuid::Uuid::new_v4();
+        let uri = format!("/v1/recordings/{rid}/generate/soap");
+
+        let mut lan_req = Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .body(Body::empty())
+            .expect("req");
+        lan_req
+            .extensions_mut()
+            .insert(ConnectInfo(peer("192.168.1.50:54321")));
+        let lan_resp = router.clone().oneshot(lan_req).await.expect("resp");
+        assert_eq!(lan_resp.status(), StatusCode::FORBIDDEN);
+
+        let mut ts_req = Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .body(Body::empty())
+            .expect("req");
+        ts_req
+            .extensions_mut()
+            .insert(ConnectInfo(peer("100.64.0.1:54321")));
+        let ts_resp = router.oneshot(ts_req).await.expect("resp");
+        assert_eq!(ts_resp.status(), StatusCode::ACCEPTED);
     }
 }
 

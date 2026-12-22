@@ -38,11 +38,12 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::Json;
 use axum::extract::Path;
 use axum::extract::Query;
 use axum::extract::State as AxumState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
@@ -59,7 +60,7 @@ use serde::Serialize;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use super::{ApiState, authorize};
+use super::{ApiState, AuthenticatedClient, with_conn};
 
 // ---------------------------------------------------------------------------
 // Doc types
@@ -156,33 +157,9 @@ fn recording_is_active(conn: &medical_db::Connection, uuid: &Uuid) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Shared handler scaffolding — the authorize→spawn_blocking→conn spine and
-// the recording-visibility/fan-out steps every mobile DB handler repeats.
+// Shared handler scaffolding — the recording-visibility/fan-out steps every
+// mobile DB handler repeats (DB blocking offload lives in `super::with_conn`).
 // ----------------------------------------------------------------------------
-
-/// Run a database closure on the blocking pool.
-///
-/// The spine of every mobile handler that touches the DB: clone the pool
-/// Arc, `spawn_blocking`, `db.conn()` (500 on pool failure), run the
-/// closure, 500 on join failure. The closure owns its error mapping.
-/// The closure also receives the `Arc<Database>` for paths that need to
-/// re-enter the repo layer with it (`save_recording_field_inner`).
-async fn with_conn<T, F, R>(state: &ApiState<R>, f: F) -> Result<T, StatusCode>
-where
-    R: tauri::Runtime,
-    T: Send + 'static,
-    F: FnOnce(Arc<medical_db::Database>, medical_db::PooledConnection) -> Result<T, StatusCode>
-        + Send
-        + 'static,
-{
-    let db = Arc::clone(&state.db);
-    tokio::task::spawn_blocking(move || {
-        let conn = db.conn().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        f(db, conn)
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-}
 
 /// The tombstone gate: 404 unless the recording exists and is active.
 /// `what` names the rejecting handler for the log line (ids only, no PHI).
@@ -565,11 +542,8 @@ fn decode_cursor(raw: &str) -> Option<ListCursor> {
 /// always a hydrated row's stamp, so it always parses.
 pub(super) async fn list_recordings_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Query(q): Query<ListRecordingsQuery>,
 ) -> Result<Json<ListRecordingsResponse>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
-
     let limit = q.limit.unwrap_or(20).clamp(1, 100);
     let cursor = match q.cursor.as_deref() {
         None => None,
@@ -582,14 +556,15 @@ pub(super) async fn list_recordings_handler<R: tauri::Runtime>(
         },
     };
 
-    let db = Arc::clone(&state.db);
-    let out = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<medical_db::content_sync::SyncRecording>, bool), StatusCode> {
-            // ONE pooled connection for both the id query and hydration:
-            // in-memory test pools are max_size=1, and a second
-            // spawn_blocking's db.conn() would block on the pool until the
-            // first releases — a self-deadlock surfaced as 500s.
-            let conn = db.conn().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // ONE pooled connection for both the id query and hydration:
+    // in-memory test pools are max_size=1, and a second spawn_blocking's
+    // db.conn() would block on the pool until the first releases — a
+    // self-deadlock surfaced as 500s.
+    let (recordings, has_more) = with_conn(
+        &state,
+        move |_,
+              conn|
+              -> Result<(Vec<medical_db::content_sync::SyncRecording>, bool), StatusCode> {
             // Fetch limit+1 to detect has_more without a COUNT.
             let fetch = limit as i64 + 1;
 
@@ -648,10 +623,7 @@ pub(super) async fn list_recordings_handler<R: tauri::Runtime>(
             Ok((recordings, has_more))
         },
     )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-
-    let (recordings, has_more) = out;
+    .await?;
     let next_cursor = if has_more {
         recordings.last().map(encode_cursor)
     } else {
@@ -697,11 +669,8 @@ pub(super) struct CreateRecordingResponse {
 /// rows — a resurrected id would corrupt sync tombstone semantics).
 pub(super) async fn create_recording_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Json(req): Json<CreateRecordingRequest>,
 ) -> Result<(StatusCode, Json<CreateRecordingResponse>), StatusCode> {
-    let _ = authorize(&state, &headers)?;
-
     let filename = req.filename.trim().to_string();
     if filename.is_empty() || filename.chars().count() > MAX_FILENAME_CHARS {
         warn!("mobile: create recording rejected, invalid filename length");
@@ -800,10 +769,8 @@ pub(super) async fn create_recording_handler<R: tauri::Runtime>(
 /// row, not this registry).
 pub(super) async fn job_status_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Path(recording_id): Path<String>,
 ) -> Result<Json<JobSnapshot>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     match state.jobs.get(&recording_id) {
         Some(snap) => {
             info!(recording_id = %recording_id, stage = %snap.stage, "mobile: job status");
@@ -821,10 +788,8 @@ pub(super) async fn job_status_handler<R: tauri::Runtime>(
 /// client doesn't wait a round-trip for state.
 pub(super) async fn job_events_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Path(recording_id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let mut rx = state.jobs.subscribe();
     let jobs = Arc::clone(&state.jobs);
     let rid = recording_id.clone();
@@ -884,10 +849,8 @@ pub(super) struct DocumentPutRequest {
 /// when the document has not been generated yet.
 pub(super) async fn document_get_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Path((recording_id, doc_type)): Path<(String, String)>,
 ) -> Result<Json<DocumentResponse>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let doc = parse_doc_type(&doc_type).ok_or(StatusCode::BAD_REQUEST)?;
     let uuid = Uuid::parse_str(&recording_id).map_err(|_| StatusCode::BAD_REQUEST)?;
 
@@ -929,11 +892,9 @@ pub(super) async fn document_get_handler<R: tauri::Runtime>(
 /// `metadata` field revision.
 pub(super) async fn document_put_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Path((recording_id, doc_type)): Path<(String, String)>,
     Json(req): Json<DocumentPutRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let doc = parse_doc_type(&doc_type).ok_or(StatusCode::BAD_REQUEST)?;
     let uuid = Uuid::parse_str(&recording_id).map_err(|_| StatusCode::BAD_REQUEST)?;
     if !req.content.is_empty() && req.content.chars().count() > max_doc_chars(doc) {
@@ -1061,11 +1022,9 @@ pub(super) struct ExportQuery {
 /// errors can't surface as 500s.
 pub(super) async fn export_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Path(recording_id): Path<String>,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let doc = parse_doc_type(&q.doc_type).ok_or(StatusCode::BAD_REQUEST)?;
     let pdf = match q.format.as_str() {
         "pdf" => true,
@@ -1136,13 +1095,16 @@ pub(super) async fn export_handler<R: tauri::Runtime>(
 /// subsequent request.
 pub(super) async fn devices_self_revoke_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
+    Extension(AuthenticatedClient(client_id)): Extension<AuthenticatedClient>,
 ) -> Result<StatusCode, StatusCode> {
-    let client_id = authorize(&state, &headers)?;
-    state.tokens.revoke(client_id).map_err(|e| {
-        warn!(error = %e, "mobile: self-revoke failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let tokens = Arc::clone(&state.tokens);
+    tokio::task::spawn_blocking(move || tokens.revoke(client_id))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|e| {
+            warn!(error = %e, "mobile: self-revoke failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     info!(client_id, "mobile: device self-revoked");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1198,9 +1160,7 @@ pub(super) async fn validate_generate_request<R: tauri::Runtime>(
         }
     }
     let uuid = Uuid::parse_str(recording_id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let db = Arc::clone(&state.db);
-    tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
-        let conn = db.conn().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    with_conn(state, move |_, conn| -> Result<(), StatusCode> {
         require_active_recording(&conn, &uuid, "mobile: generate validation")?;
         if doc == DocType::Soap {
             // process_recording transcribes first — without audio it can
@@ -1218,8 +1178,7 @@ pub(super) async fn validate_generate_request<R: tauri::Runtime>(
         }
         Ok(())
     })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    .await?;
     Ok(doc)
 }
 
@@ -1248,13 +1207,11 @@ pub(super) fn generate_route(state: ApiState<tauri::Wry>) -> axum::Router {
 /// through the same event-driven job registry.
 async fn generate_handler(
     AxumState(state): AxumState<ApiState<tauri::Wry>>,
-    headers: HeaderMap,
     Path((recording_id, doc_type)): Path<(String, String)>,
     Json(req): Json<GenerateRequest>,
 ) -> Result<StatusCode, StatusCode> {
     use tauri::Manager as _;
 
-    let _ = authorize(&state, &headers)?;
     let doc = validate_generate_request(&state, &recording_id, &doc_type, &req).await?;
 
     // AppState is managed whenever the sharing lifecycle (which owns this

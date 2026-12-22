@@ -5,17 +5,15 @@
 //! the whole settings blob. SettingsRepo is sync; we wrap in spawn_blocking
 //! to keep the axum runtime free.
 
-use std::sync::Arc;
-
 use axum::Json;
 use axum::extract::State as AxumState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use medical_core::types::settings::ContextTemplate;
 use medical_db::settings::SettingsRepo;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use super::{ApiState, authorize};
+use super::{ApiState, with_conn};
 
 #[derive(Deserialize)]
 pub(super) struct TemplateUpsertBody {
@@ -35,10 +33,9 @@ pub(super) struct TemplateDeleteBody {
 }
 
 fn ctx_templates_load_sorted(
-    db: &medical_db::Database,
+    conn: &medical_db::Connection,
 ) -> Result<Vec<ContextTemplate>, medical_core::error::AppError> {
-    let conn = db.conn()?;
-    let mut cfg = SettingsRepo::load_config(&conn)?;
+    let mut cfg = SettingsRepo::load_config(conn)?;
     cfg.migrate();
     let mut t = cfg.custom_context_templates;
     t.sort_by_key(|a| a.name.to_lowercase());
@@ -47,27 +44,22 @@ fn ctx_templates_load_sorted(
 
 pub(super) async fn templates_list_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
 ) -> Result<Json<Vec<ContextTemplate>>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
-    let db = Arc::clone(&state.db);
-    let list = tokio::task::spawn_blocking(move || ctx_templates_load_sorted(&db))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|e| {
+    let list = with_conn(&state, move |_, conn| {
+        ctx_templates_load_sorted(&conn).map_err(|e| {
             warn!("templates list failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+        })
+    })
+    .await?;
     debug!(count = list.len(), "vocab_api: templates list");
     Ok(Json(list))
 }
 
 pub(super) async fn templates_upsert_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Json(body): Json<TemplateUpsertBody>,
 ) -> Result<Json<ContextTemplate>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let name = body.name.trim().to_string();
     let body_text = body.body.trim().to_string();
     if name.is_empty() || body_text.is_empty() {
@@ -79,11 +71,9 @@ pub(super) async fn templates_upsert_handler<R: tauri::Runtime>(
     // settings fields saved in the interleaving.
     let _merge_guard = state.merge_lock.lock().await;
     let mutation = medical_stt_providers::models::cohere_settings_lock().await;
-    let db = Arc::clone(&state.db);
-    let entry = tokio::task::spawn_blocking(
-        move || -> Result<ContextTemplate, medical_core::error::AppError> {
-            let _mutation = mutation;
-            let conn = db.conn()?;
+    let entry = with_conn(&state, move |_, conn| {
+        let _mutation = mutation;
+        let res = (|| -> Result<ContextTemplate, medical_core::error::AppError> {
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?;
@@ -108,24 +98,21 @@ pub(super) async fn templates_upsert_handler<R: tauri::Runtime>(
             tx.commit()
                 .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?;
             Ok(entry)
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!("templates upsert failed: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+        })();
+        res.map_err(|e| {
+            warn!("templates upsert failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await?;
     info!(name_len = entry.name.len(), "vocab_api: template upserted");
     Ok(Json(entry))
 }
 
 pub(super) async fn templates_rename_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Json(body): Json<TemplateRenameBody>,
 ) -> Result<Json<ContextTemplate>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let new_name = body.new_name.trim().to_string();
     if new_name.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
@@ -133,19 +120,15 @@ pub(super) async fn templates_rename_handler<R: tauri::Runtime>(
     let old_name = body.old_name;
     let _merge_guard = state.merge_lock.lock().await;
     let mutation = medical_stt_providers::models::cohere_settings_lock().await;
-    let db = Arc::clone(&state.db);
     enum TemplateMutationErr {
         Conflict,
         NotFound,
         Internal(medical_core::error::AppError),
     }
 
-    let entry =
-        tokio::task::spawn_blocking(move || -> Result<ContextTemplate, TemplateMutationErr> {
-            let _mutation = mutation;
-            let conn = db.conn().map_err(|e| {
-                TemplateMutationErr::Internal(medical_core::error::AppError::from(e))
-            })?;
+    let entry = with_conn(&state, move |_, conn| {
+        let _mutation = mutation;
+        let res = (|| -> Result<ContextTemplate, TemplateMutationErr> {
             let tx = conn.unchecked_transaction().map_err(|e| {
                 TemplateMutationErr::Internal(medical_core::error::AppError::from(
                     medical_db::DbError::from(e),
@@ -188,70 +171,65 @@ pub(super) async fn templates_rename_handler<R: tauri::Runtime>(
                 ))
             })?;
             Ok(renamed)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|e| match e {
+        })();
+        res.map_err(|e| match e {
             TemplateMutationErr::Conflict => StatusCode::CONFLICT,
             TemplateMutationErr::NotFound => StatusCode::NOT_FOUND,
             TemplateMutationErr::Internal(err) => {
                 warn!("templates rename: {err}");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
-        })?;
+        })
+    })
+    .await?;
     Ok(Json(entry))
 }
 
 pub(super) async fn templates_delete_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Json(body): Json<TemplateDeleteBody>,
 ) -> Result<StatusCode, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let name = body.name;
     let _merge_guard = state.merge_lock.lock().await;
     let mutation = medical_stt_providers::models::cohere_settings_lock().await;
-    let db = Arc::clone(&state.db);
     enum DeleteErr {
         NotFound,
         Internal(medical_core::error::AppError),
     }
-    tokio::task::spawn_blocking(move || -> Result<(), DeleteErr> {
+    with_conn(&state, move |_, conn| {
         let _mutation = mutation;
-        let conn = db
-            .conn()
-            .map_err(|e| DeleteErr::Internal(medical_core::error::AppError::from(e)))?;
-        let tx = conn.unchecked_transaction().map_err(|e| {
-            DeleteErr::Internal(medical_core::error::AppError::from(
-                medical_db::DbError::from(e),
-            ))
-        })?;
-        let mut cfg = SettingsRepo::load_config(&tx)
-            .map_err(|e| DeleteErr::Internal(medical_core::error::AppError::from(e)))?;
-        cfg.migrate();
-        let idx = cfg
-            .custom_context_templates
-            .iter()
-            .position(|t| t.name == name)
-            .ok_or(DeleteErr::NotFound)?;
-        cfg.custom_context_templates.remove(idx);
-        SettingsRepo::save_config(&tx, &cfg)
-            .map_err(|e| DeleteErr::Internal(medical_core::error::AppError::from(e)))?;
-        tx.commit().map_err(|e| {
-            DeleteErr::Internal(medical_core::error::AppError::from(
-                medical_db::DbError::from(e),
-            ))
-        })?;
-        Ok(())
+        let res = (|| -> Result<(), DeleteErr> {
+            let tx = conn.unchecked_transaction().map_err(|e| {
+                DeleteErr::Internal(medical_core::error::AppError::from(
+                    medical_db::DbError::from(e),
+                ))
+            })?;
+            let mut cfg = SettingsRepo::load_config(&tx)
+                .map_err(|e| DeleteErr::Internal(medical_core::error::AppError::from(e)))?;
+            cfg.migrate();
+            let idx = cfg
+                .custom_context_templates
+                .iter()
+                .position(|t| t.name == name)
+                .ok_or(DeleteErr::NotFound)?;
+            cfg.custom_context_templates.remove(idx);
+            SettingsRepo::save_config(&tx, &cfg)
+                .map_err(|e| DeleteErr::Internal(medical_core::error::AppError::from(e)))?;
+            tx.commit().map_err(|e| {
+                DeleteErr::Internal(medical_core::error::AppError::from(
+                    medical_db::DbError::from(e),
+                ))
+            })?;
+            Ok(())
+        })();
+        res.map_err(|e| match e {
+            DeleteErr::NotFound => StatusCode::NOT_FOUND,
+            DeleteErr::Internal(err) => {
+                warn!("templates delete: {err}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })
     })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| match e {
-        DeleteErr::NotFound => StatusCode::NOT_FOUND,
-        DeleteErr::Internal(err) => {
-            warn!("templates delete: {err}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    })?;
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

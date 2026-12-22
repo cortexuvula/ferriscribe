@@ -12,17 +12,15 @@
 //! long enough for every machine to have seen them. No PHI in logs; only
 //! counts and lengths are logged.
 
-use std::sync::Arc;
-
 use axum::Json;
 use axum::extract::State as AxumState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::Stream;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
-use super::{ApiState, authorize};
+use super::{ApiState, with_conn};
 
 /// GET /v1/condition-chips — return ALL condition chips, including
 /// tombstones. Tombstones travel intentionally: a client that never learned
@@ -32,23 +30,14 @@ use super::{ApiState, authorize};
 /// `merge_incoming`, whose return value is the active list.
 pub(super) async fn condition_chips_list_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
 ) -> Result<Json<Vec<medical_core::types::condition_chip::ConditionChip>>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
-    let db = Arc::clone(&state.db);
-    let chips = tokio::task::spawn_blocking(
-        move || -> Result<Vec<medical_core::types::condition_chip::ConditionChip>, medical_core::error::AppError> {
-            let conn = db.conn()?;
-            medical_db::condition_chips::ConditionChipsRepo::list_all(&conn)
-                .map_err(medical_core::error::AppError::from)
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!("condition_chips_api list failed: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let chips = with_conn(&state, move |_, conn| {
+        medical_db::condition_chips::ConditionChipsRepo::list_all(&conn).map_err(|e| {
+            warn!("condition_chips_api list failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await?;
     debug!(count = chips.len(), "condition_chips_api: list");
     Ok(Json(chips))
 }
@@ -63,12 +52,8 @@ pub(super) async fn condition_chips_list_handler<R: tauri::Runtime>(
 /// list for its UI.
 pub(super) async fn condition_chips_sync_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
     Json(incoming): Json<Vec<medical_core::types::condition_chip::ConditionChip>>,
 ) -> Result<Json<Vec<medical_core::types::condition_chip::ConditionChip>>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
-    let db = Arc::clone(&state.db);
-
     let incoming_count = incoming.len();
 
     // Serialize concurrent merges (same discipline as the content-push
@@ -84,26 +69,25 @@ pub(super) async fn condition_chips_sync_handler<R: tauri::Runtime>(
     let cutoff = chrono::Utc::now() - chrono::Duration::days(365);
     let cutoff_iso = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-    let merged = tokio::task::spawn_blocking(
-        move || -> Result<Vec<medical_core::types::condition_chip::ConditionChip>, medical_core::error::AppError> {
-            let conn = db.conn()?;
+    let merged = with_conn(&state, move |_, conn| {
+        let res = (|| -> Result<Vec<medical_core::types::condition_chip::ConditionChip>, medical_core::error::AppError> {
             // Merge the client's list in (LWW; ties break toward the
             // tombstone). The merge's return value is the ACTIVE list —
             // discard it and serve the FULL list so tombstones travel.
             medical_db::condition_chips::ConditionChipsRepo::merge_incoming(&conn, &incoming)
                 .map_err(medical_core::error::AppError::from)?;
             // Best-effort prune — don't fail the sync if pruning errors.
-            let _ = medical_db::condition_chips::ConditionChipsRepo::prune_tombstones(&conn, &cutoff_iso);
+            let _ =
+                medical_db::condition_chips::ConditionChipsRepo::prune_tombstones(&conn, &cutoff_iso);
             medical_db::condition_chips::ConditionChipsRepo::list_all(&conn)
                 .map_err(medical_core::error::AppError::from)
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!("condition_chips_api sync failed: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+        })();
+        res.map_err(|e| {
+            warn!("condition_chips_api sync failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await?;
 
     // Release the merge lock before the SSE fan-out.
     drop(merge_guard);
@@ -139,9 +123,7 @@ pub(super) async fn condition_chips_sync_handler<R: tauri::Runtime>(
 /// disconnects or the server shuts down.
 pub(super) async fn condition_chips_events_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
-    headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, StatusCode> {
-    let _ = authorize(&state, &headers)?;
     let mut rx = state.chips_changed_tx.subscribe();
     let stream = async_stream::stream! {
         yield Ok(Event::default().data("connected"));

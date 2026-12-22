@@ -3,8 +3,6 @@
 //! Authentication is enforced once by the router's `require_bearer_auth`
 //! middleware (`sharing_vocab_api/mod.rs`); handlers do not repeat `authorize`.
 
-use std::sync::Arc;
-
 use axum::Json;
 use axum::extract::Path;
 use axum::extract::Query;
@@ -12,13 +10,12 @@ use axum::extract::State as AxumState;
 use axum::http::StatusCode;
 use chrono::Utc;
 use medical_core::types::vocabulary::{VocabularyCategory, VocabularyEntry};
-use medical_db::Database;
 use medical_db::vocabulary::VocabularyRepo;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use super::ApiState;
+use super::{ApiState, with_conn};
 
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
@@ -92,20 +89,13 @@ pub(super) async fn list_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Vec<VocabularyEntry>>, StatusCode> {
-    let db = Arc::clone(&state.db);
-    let entries = tokio::task::spawn_blocking(
-        move || -> Result<Vec<VocabularyEntry>, medical_core::error::AppError> {
-            let conn = db.conn()?;
-            list_entries_from_conn(&conn, q.category.as_deref(), q.enabled.as_deref())
-                .map_err(medical_core::error::AppError::from)
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!("vocab_api list failed: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let entries = with_conn(&state, move |_, conn| {
+        list_entries_from_conn(&conn, q.category.as_deref(), q.enabled.as_deref()).map_err(|e| {
+            warn!("vocab_api list failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await?;
     debug!(count = entries.len(), "vocab_api: list");
     Ok(Json(entries))
 }
@@ -113,16 +103,10 @@ pub(super) async fn list_handler<R: tauri::Runtime>(
 pub(super) async fn count_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
 ) -> Result<Json<(u32, u32)>, StatusCode> {
-    let db: Arc<Database> = Arc::clone(&state.db);
-    let counts = tokio::task::spawn_blocking(
-        move || -> Result<(u32, u32), medical_core::error::AppError> {
-            let conn = db.conn()?;
-            VocabularyRepo::count(&conn).map_err(medical_core::error::AppError::from)
-        },
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let counts = with_conn(&state, move |_, conn| {
+        VocabularyRepo::count(&conn).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await?;
     Ok(Json(counts))
 }
 
@@ -156,26 +140,22 @@ pub(super) async fn insert_handler<R: tauri::Runtime>(
         created_at: now,
         updated_at: now,
     };
-    let db = Arc::clone(&state.db);
     let entry_clone = entry.clone();
-    let insert_result = tokio::task::spawn_blocking(move || -> Result<(), medical_db::DbError> {
-        let conn = db.conn()?;
-        VocabularyRepo::insert(&conn, &entry_clone)
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    match insert_result {
-        Ok(()) => {}
-        // A duplicate find_text is a client-input problem, not a server
-        // fault — 409 lets the client show its already-exists message
-        // instead of a generic 500.
-        Err(e) if e.is_unique_violation() => return Err(StatusCode::CONFLICT),
-        Err(e) => {
-            // Constraint text names the column, not the row value — safe to log.
-            warn!("vocab_api insert failed: {e}");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    with_conn(&state, move |_, conn| {
+        match VocabularyRepo::insert(&conn, &entry_clone) {
+            Ok(()) => Ok(()),
+            // A duplicate find_text is a client-input problem, not a server
+            // fault — 409 lets the client show its already-exists message
+            // instead of a generic 500.
+            Err(e) if e.is_unique_violation() => Err(StatusCode::CONFLICT),
+            Err(e) => {
+                // Constraint text names the column, not the row value — safe to log.
+                warn!("vocab_api insert failed: {e}");
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
         }
-    }
+    })
+    .await?;
     info!(
         find_len = entry.find_text.len(),
         "vocab_api: inserted entry"
@@ -199,23 +179,15 @@ pub(super) async fn upsert_handler<R: tauri::Runtime>(
         created_at: now,
         updated_at: now,
     };
-    let db = Arc::clone(&state.db);
-    let persisted =
-        tokio::task::spawn_blocking(move || -> Result<VocabularyEntry, medical_db::DbError> {
-            let conn = db.conn()?;
-            // Single atomic UPSERT ... RETURNING * (preserves the existing
-            // row's id and created_at on conflict without scanning the table).
-            VocabularyRepo::upsert_returning(&conn, &entry)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let persisted = match persisted {
-        Ok(e) => e,
-        Err(e) => {
+    let persisted = with_conn(&state, move |_, conn| {
+        // Single atomic UPSERT ... RETURNING * (preserves the existing
+        // row's id and created_at on conflict without scanning the table).
+        VocabularyRepo::upsert_returning(&conn, &entry).map_err(|e| {
             warn!("vocab_api upsert failed: {e}");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await?;
     info!(
         find_len = persisted.find_text.len(),
         "vocab_api: upserted entry"
@@ -229,23 +201,19 @@ pub(super) async fn update_handler<R: tauri::Runtime>(
     Json(body): Json<UpsertBody>,
 ) -> Result<Json<VocabularyEntry>, StatusCode> {
     let uuid = Uuid::parse_str(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let db = Arc::clone(&state.db);
-    let update_result =
-        tokio::task::spawn_blocking(move || -> Result<VocabularyEntry, medical_db::DbError> {
-            let conn = db.conn()?;
-            update_entry_in_conn(&conn, &uuid, body)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    match update_result {
-        Ok(entry) => Ok(Json(entry)),
-        Err(e) if e.is_unique_violation() => Err(StatusCode::CONFLICT),
-        Err(medical_db::DbError::NotFound(_)) => Err(StatusCode::NOT_FOUND),
-        Err(e) => {
-            warn!("vocab_api update failed: {e}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+    let entry = with_conn(&state, move |_, conn| {
+        match update_entry_in_conn(&conn, &uuid, body) {
+            Ok(entry) => Ok(entry),
+            Err(e) if e.is_unique_violation() => Err(StatusCode::CONFLICT),
+            Err(medical_db::DbError::NotFound(_)) => Err(StatusCode::NOT_FOUND),
+            Err(e) => {
+                warn!("vocab_api update failed: {e}");
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
         }
-    }
+    })
+    .await?;
+    Ok(Json(entry))
 }
 
 pub(super) async fn delete_handler<R: tauri::Runtime>(
@@ -253,28 +221,20 @@ pub(super) async fn delete_handler<R: tauri::Runtime>(
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
     let uuid = Uuid::parse_str(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let db = Arc::clone(&state.db);
-    tokio::task::spawn_blocking(move || -> Result<(), medical_core::error::AppError> {
-        let conn = db.conn()?;
-        VocabularyRepo::delete(&conn, &uuid).map_err(medical_core::error::AppError::from)
+    with_conn(&state, move |_, conn| {
+        VocabularyRepo::delete(&conn, &uuid).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn delete_all_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
 ) -> Result<Json<u32>, StatusCode> {
-    let db = Arc::clone(&state.db);
-    let n = tokio::task::spawn_blocking(move || -> Result<u32, medical_core::error::AppError> {
-        let conn = db.conn()?;
-        VocabularyRepo::delete_all(&conn).map_err(medical_core::error::AppError::from)
+    let n = with_conn(&state, move |_, conn| {
+        VocabularyRepo::delete_all(&conn).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .await?;
     info!(count = n, "vocab_api: deleted all entries");
     Ok(Json(n))
 }
@@ -282,6 +242,7 @@ pub(super) async fn delete_all_handler<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use medical_db::Database;
 
     #[test]
     fn parse_enabled_filter_accepts_numeric_and_boolean_forms() {
