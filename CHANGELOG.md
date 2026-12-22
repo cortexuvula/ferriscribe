@@ -9,6 +9,21 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.95.1] — 2026-12-21 — Letter writing pipeline hardening (export, clinical safety, streaming, freshness & UI isolation)
+
+Fixes all P0/P1 bugs and coupled P2 edge cases uncovered in an end-to-end audit
+of FerriScribe's standalone Letter Writer and recording-based Letter pipelines:
+
+### Fixed
+- **PDF & DOCX letter export (`crates/export/src/pdf.rs`, `docx.rs`, `commands/export.rs`):**
+  Split document lines before WinAnsi mapping so PDF exports no longer replace newlines with `?`, added ASCII/Latin-1 transliteration for clinical Unicode (`≥`, `≤`, `−`, `μ`, `α`, `β`, `→`, `↑`, `↓`), scoped `S:/O:/A:/P:` header styling strictly to SOAP notes, switched export header dates to `Local`, rejected empty/whitespace bodies, and stripped XML-illegal C0 control characters in DOCX.
+- **Clinical safety, sanitization & markdown stripping (`crates/processing/`, `m027_harden_builtin_letter_audiences.rs`):**
+  Added letter-safe anti-fabrication guardrails to built-in letter/referral/letter-writer prompts and updated unmodified seeded audiences via migration `m027` (removing hardcoded ICD-10/CPT demand in Insurance Company and ungrounded cost justification in Tax Authority); fixed `strip_markdown` list/code-fence corruption; normalized CRLF and stripped `\0` before `DANGEROUS_PATTERNS` while preserving legitimate EHR `"override:"` text; delimited `<source_document>` before writer instructions; fixed blank `user_template`/custom-prompt fallbacks and single-pass placeholder substitution.
+- **Backend generation, cancellation, freshness & Letter Audiences (`src-tauri/src/commands/generation/`, `letter_audiences.rs`, `crates/db/src/letter_audiences.rs`):**
+  Fixed `RetryReservation::mark_pre_inference()`/`enter_publication()` across letter/referral/synopsis/peer-discussion so Quit/Restart is not blocked during inference; upgraded standalone `generate_letter_from_document` to streaming with idle/first-chunk timeouts, `letter-writer-progress` events, concurrency locking, `cancel_letter_writer`, and char-based caps; hardened `upsert_letter_audience` against fake/overwritten built-ins and uncapped prompts; updated `letter_input_digest` to hash resolved audience content and exclude irrelevant settings; removed spurious transcript capture on letter generation.
+- **Frontend Letter UX, cross-recording isolation & accessibility (`GenerateTab.svelte`, `GenerateControls.svelte`, `LetterWriterTab.svelte`, `LetterAudiences.svelte`, `App.svelte`):**
+  Fixed default Patient audience UUID lookup, deleted-audience revalidation, and added a `"Default (Custom / Specialty Prompt)"` dropdown option plus Prompts precedence notice; isolated generation spinner/errors/Retry/conflict-draft reloads per recording ID; locked `LetterWriterTab` output and `OcrDropZone` during generation with live progress and Cancel; fixed `Cmd/Ctrl+Shift+R` RSVP routing on `LetterWriterTab`; hardened `LetterAudiences` settings error/edit states, keyboard focus outlines, dark input contrast, and PHI-safe `sanitizedErr` logging.
+
 ## [0.95.0] — 2026-12-21 — Dark default theme & dark-themed onboarding
 
 Defaults new installs to the dark theme across native window chrome, pre-paint

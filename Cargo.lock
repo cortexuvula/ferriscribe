@@ -5885,7 +5885,7 @@ dependencies = [
 
 [[package]]
 name = "rust-medical-assistant"
-version = "0.95.0"
+version = "0.95.1"
 dependencies = [
  "async-stream",
  "async-trait",
