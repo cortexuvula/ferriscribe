@@ -1,6 +1,6 @@
 <script lang="ts">
   import { endpointOfflineStore } from '../stores/endpointOffline.svelte';
-  import { pushOverlay, isTopmostOverlay, trapTabWithin } from '../stores/overlay';
+  import { pushOverlay, isTopmostOverlay, anyOverlayOpen, trapTabWithin } from '../stores/overlay';
   import type {
     EndpointOfflinePayload,
     OfflineReason,
@@ -15,18 +15,25 @@
   let root: HTMLDivElement | undefined = $state(undefined);
   let retryBtn: HTMLButtonElement | undefined = $state(undefined);
   let restoreFocus: HTMLElement | null = null;
+  let skipRestoreFocus = false;
 
   // Register on the shared overlay stack so global shortcuts (e.g. Record tab
   // Space-to-record) stand down, Escape only dismisses the topmost overlay,
-  // focus starts on Retry, and focus returns to the invoker on close.
+  // focus starts on Retry, and focus returns to the invoker on close unless
+  // transitioning directly into another open overlay (e.g. SettingsDialog).
   $effect(() => {
     if (endpointOfflineStore.state && root) {
+      skipRestoreFocus = false;
       const unregister = pushOverlay(root);
       restoreFocus = (document.activeElement as HTMLElement) ?? null;
       (retryBtn ?? root).focus();
       return () => {
         unregister();
-        restoreFocus?.focus();
+        const shouldRestore = !skipRestoreFocus && !anyOverlayOpen();
+        skipRestoreFocus = false;
+        if (shouldRestore && restoreFocus?.isConnected) {
+          restoreFocus.focus();
+        }
         restoreFocus = null;
       };
     }
@@ -53,6 +60,7 @@
     endpointOfflineStore._resolve('cancel');
   }
   function onOpenSettingsClick() {
+    skipRestoreFocus = true;
     if (endpointOfflineStore.state) {
       onopenSettings(endpointOfflineStore.state.payload.service);
     }

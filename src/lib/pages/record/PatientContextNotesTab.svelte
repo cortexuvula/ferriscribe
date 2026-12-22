@@ -1,7 +1,7 @@
 <script lang="ts">
   import { upsertContextTemplate } from '../../api/contextTemplates';
   import { contextTemplates } from '../../stores/contextTemplates.svelte';
-  import { pushOverlay, isTopmostOverlay, trapTabWithin } from '../../stores/overlay';
+  import { pushOverlay, isTopmostOverlay, anyOverlayOpen, trapTabWithin } from '../../stores/overlay';
   import { formatError } from '../../types/errors';
 
   type Props = {
@@ -13,7 +13,11 @@
   let saveModalOpen = $state(false);
   let saveModalName = $state('');
   let saveModalError = $state('');
-  let saveModalOverwriteConfirm = $state(false);
+  let overwriteConfirmedName = $state<string | null>(null);
+  let savingTemplate = $state(false);
+  const saveModalOverwriteConfirm = $derived(
+    overwriteConfirmedName !== null && overwriteConfirmedName === saveModalName.trim(),
+  );
   let saveModalRoot: HTMLDivElement | undefined = $state(undefined);
   let saveNameInput: HTMLInputElement | undefined = $state(undefined);
   let restoreFocus: HTMLElement | null = null;
@@ -29,7 +33,9 @@
       (saveNameInput ?? saveModalRoot).focus();
       return () => {
         unregister();
-        restoreFocus?.focus();
+        if (!anyOverlayOpen() && restoreFocus?.isConnected) {
+          restoreFocus.focus();
+        }
         restoreFocus = null;
       };
     }
@@ -62,34 +68,51 @@
     if (contextText.trim() === '') return;
     saveModalName = '';
     saveModalError = '';
-    saveModalOverwriteConfirm = false;
+    overwriteConfirmedName = null;
+    savingTemplate = false;
     saveModalOpen = true;
   }
 
   function closeSaveModal() {
     saveModalOpen = false;
     saveModalError = '';
-    saveModalOverwriteConfirm = false;
+    overwriteConfirmedName = null;
+  }
+
+  function handleNameInput() {
+    overwriteConfirmedName = null;
+    saveModalError = '';
+  }
+
+  function handleNameKeydown(e: KeyboardEvent) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void confirmSaveTemplate();
+    }
   }
 
   async function confirmSaveTemplate() {
+    if (savingTemplate) return;
     const name = saveModalName.trim();
     if (!name) {
       saveModalError = 'Name is required.';
       return;
     }
     const exists = contextTemplates.list.some((t) => t.name === name);
-    if (exists && !saveModalOverwriteConfirm) {
-      saveModalOverwriteConfirm = true;
-      saveModalError = `A template named "${name}" exists. Click Save again to overwrite.`;
+    if (exists && overwriteConfirmedName !== name) {
+      overwriteConfirmedName = name;
+      saveModalError = `A template named "${name}" exists. Click Overwrite to replace it.`;
       return;
     }
+    savingTemplate = true;
     try {
       await upsertContextTemplate(name, contextText);
       await contextTemplates.load();
       closeSaveModal();
     } catch (err) {
       saveModalError = formatError(err) || 'Failed to save template.';
+    } finally {
+      savingTemplate = false;
     }
   }
 </script>
@@ -160,6 +183,8 @@
           type="text"
           bind:this={saveNameInput}
           bind:value={saveModalName}
+          oninput={handleNameInput}
+          onkeydown={handleNameKeydown}
           placeholder="e.g. Follow-up visit"
         />
       </label>
@@ -168,8 +193,13 @@
         <pre class="save-modal-preview">{contextText}</pre>
       </div>
       <div class="save-modal-actions">
-        <button type="button" class="btn-save" onclick={confirmSaveTemplate}>
-          {saveModalOverwriteConfirm ? 'Overwrite' : 'Save'}
+        <button
+          type="button"
+          class="btn-save"
+          disabled={savingTemplate}
+          onclick={() => void confirmSaveTemplate()}
+        >
+          {savingTemplate ? 'Saving…' : saveModalOverwriteConfirm ? 'Overwrite' : 'Save'}
         </button>
         <button type="button" class="btn-cancel" onclick={closeSaveModal}>Cancel</button>
       </div>

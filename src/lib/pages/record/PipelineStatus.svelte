@@ -79,10 +79,14 @@
 
   // Live clock for the pipeline-elapsed counter. Ticks once per second while
   // a pipeline is in flight, then stops so we don't burn a timer forever.
+  // Narrowed to a boolean `$derived` so 500ms progress ticks replacing
+  // `pipeline.state.current` don't tear down and recreate the 1s interval.
   let nowMs = $state(Date.now());
+  const isRunning = $derived(
+    pipeline.state.current !== null && pipeline.state.current.finishedAt === null,
+  );
   $effect(() => {
-    const cur = pipeline.state.current;
-    if (!cur || cur.finishedAt !== null) return;
+    if (!isRunning) return;
     nowMs = Date.now();
     const id = setInterval(() => { nowMs = Date.now(); }, 1000);
     return () => clearInterval(id);

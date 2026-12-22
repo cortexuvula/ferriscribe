@@ -235,4 +235,70 @@ describe('EndpointOfflineDialog component', () => {
     expect(source).toContain('width: min(32rem, calc(100vw - 32px));');
     expect(source).not.toContain('min-width: 32rem');
   });
+
+  it('#87.13: skips restoreFocus when clicking Open Settings so focus is not stolen from SettingsDialog', async () => {
+    const invoker = document.createElement('button');
+    invoker.textContent = 'Background trigger';
+    document.body.append(invoker);
+    invoker.focus();
+
+    const settingsRoot = document.createElement('div');
+    const settingsInput = document.createElement('button');
+    settingsInput.textContent = 'Settings control';
+    settingsRoot.append(settingsInput);
+    document.body.append(settingsRoot);
+
+    let popSettings: (() => void) | null = null;
+    const clearSettingsOverlay = () => {
+      popSettings?.();
+    };
+    const onopenSettings = vi.fn(() => {
+      popSettings = pushOverlay(settingsRoot);
+      settingsInput.focus();
+    });
+
+    try {
+      render(EndpointOfflineDialog, { onopenSettings });
+      const pending = endpointOfflineStore.openAndWait(payload());
+      await screen.findByRole('alertdialog');
+
+      const invokerFocusSpy = vi.spyOn(invoker, 'focus');
+      await fireEvent.click(screen.getByRole('button', { name: 'Open Settings' }));
+      await expect(pending).resolves.toBe('opened_settings');
+
+      // Focus must remain inside SettingsDialog, never stolen back to invoker.
+      expect(invokerFocusSpy).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(settingsInput);
+    } finally {
+      clearSettingsOverlay();
+      settingsRoot.remove();
+      invoker.remove();
+    }
+  });
+
+  it('#87.13: restores focus on Cancel when invoker is connected, and skips when detached', async () => {
+    const invoker = document.createElement('button');
+    document.body.append(invoker);
+    invoker.focus();
+
+    try {
+      render(EndpointOfflineDialog, { onopenSettings: vi.fn() });
+      const pending1 = endpointOfflineStore.openAndWait(payload());
+      await screen.findByRole('alertdialog');
+      await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await expect(pending1).resolves.toBe('cancel');
+      expect(document.activeElement).toBe(invoker);
+
+      // Re-open, then detach invoker before closing -> must not call focus() on detached node.
+      const pending2 = endpointOfflineStore.openAndWait(payload());
+      await screen.findByRole('alertdialog');
+      const focusSpy = vi.spyOn(invoker, 'focus');
+      invoker.remove();
+      await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await expect(pending2).resolves.toBe('cancel');
+      expect(focusSpy).not.toHaveBeenCalled();
+    } finally {
+      invoker.remove();
+    }
+  });
 });

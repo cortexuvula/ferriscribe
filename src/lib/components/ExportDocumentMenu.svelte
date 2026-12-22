@@ -16,6 +16,7 @@
     createdAt?: string | null;
     includeFhir?: boolean;
     disabled?: boolean;
+    disabledTitle?: string;
   }
 
   const {
@@ -25,6 +26,7 @@
     createdAt = null,
     includeFhir = false,
     disabled = false,
+    disabledTitle = undefined,
   }: Props = $props();
 
   const DOC_SLUGS: Record<DocumentExportType, string> = {
@@ -59,17 +61,29 @@
     return `${yyyy}-${mm}-${dd}`;
   }
 
-  function buildDefaultFilename(ext: 'pdf' | 'docx' | 'json', slugOverride?: string): string {
+  function buildDefaultFilename(
+    ext: 'pdf' | 'docx' | 'json',
+    targetExportType: DocumentExportType,
+    targetPatientName: string | null,
+    targetCreatedAt: string | null,
+    slugOverride?: string,
+  ): string {
     const parts: string[] = [];
-    if (patientName) {
-      const safeName = sanitizeFilenameSegment(patientName);
+    if (targetPatientName) {
+      const safeName = sanitizeFilenameSegment(targetPatientName);
       if (safeName) parts.push(safeName);
     }
-    parts.push(slugOverride ?? DOC_SLUGS[exportType]);
-    const datePart = formatLocalDate(createdAt);
+    parts.push(slugOverride ?? DOC_SLUGS[targetExportType]);
+    const datePart = formatLocalDate(targetCreatedAt);
     if (datePart) parts.push(datePart);
     return `${parts.join('_')}.${ext}`;
   }
+
+  $effect(() => {
+    if (disabled && open) {
+      open = false;
+    }
+  });
 
   $effect(() => {
     if (!open) return;
@@ -101,35 +115,42 @@
 
   async function runExport(format: 'pdf' | 'docx' | 'fhir') {
     if (disabled || exporting) return;
+    // Snapshot reactive props synchronously before awaiting the OS save dialog
+    // so a recording/tab change mid-dialog can never write Patient B's document
+    // under Patient A's filename.
+    const targetRecordingId = recordingId;
+    const targetExportType = exportType;
+    const targetPatientName = patientName;
+    const targetCreatedAt = createdAt;
     open = false;
     exporting = true;
     try {
       if (format === 'pdf') {
         const selected = await saveDialog({
           title: 'Export document as PDF',
-          defaultPath: buildDefaultFilename('pdf'),
+          defaultPath: buildDefaultFilename('pdf', targetExportType, targetPatientName, targetCreatedAt),
           filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
         });
         if (!selected) return;
-        await exportPdf(recordingId, exportType, selected);
+        await exportPdf(targetRecordingId, targetExportType, selected);
         toasts.success('Exported as PDF');
       } else if (format === 'docx') {
         const selected = await saveDialog({
           title: 'Export document as Word (.docx)',
-          defaultPath: buildDefaultFilename('docx'),
+          defaultPath: buildDefaultFilename('docx', targetExportType, targetPatientName, targetCreatedAt),
           filters: [{ name: 'Word Document', extensions: ['docx'] }],
         });
         if (!selected) return;
-        await exportDocx(recordingId, exportType, selected);
+        await exportDocx(targetRecordingId, targetExportType, selected);
         toasts.success('Exported as DOCX');
       } else {
         const selected = await saveDialog({
           title: 'Export as FHIR R4 Bundle (.json)',
-          defaultPath: buildDefaultFilename('json', 'fhir_bundle'),
+          defaultPath: buildDefaultFilename('json', targetExportType, targetPatientName, targetCreatedAt, 'fhir_bundle'),
           filters: [{ name: 'FHIR R4 JSON', extensions: ['json'] }],
         });
         if (!selected) return;
-        await exportFhir(recordingId, selected);
+        await exportFhir(targetRecordingId, selected);
         toasts.success('Exported as FHIR R4 JSON');
       }
     } catch (e) {
@@ -148,7 +169,7 @@
     aria-expanded={open}
     disabled={disabled || exporting}
     onclick={toggleMenu}
-    title="Export this document to PDF, DOCX, or FHIR"
+    title={disabled && disabledTitle ? disabledTitle : 'Export this document to PDF, DOCX, or FHIR'}
   >
     {#if exporting}
       Exporting…

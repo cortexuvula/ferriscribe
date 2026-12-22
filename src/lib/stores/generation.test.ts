@@ -121,15 +121,63 @@ describe('GenerationStore', () => {
     expect(generation.state.cancelling).toBe(false);
   });
 
-  it('cancel() finishes cleanly when backend reports no active generation', async () => {
-    cancelGenerationMock.mockResolvedValueOnce(false);
+  it('#87.6: cancel() retries when backend returns false early and succeeds once lock is acquired', async () => {
+    cancelGenerationMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     generation.startGenerating('referral', 'rec-2');
-    const result = await generation.cancel();
+    const result = await generation.cancel([1, 1]);
+    expect(result).toBe(true);
+    expect(cancelGenerationMock).toHaveBeenCalledTimes(2);
+    expect(generation.state.generating).toBe('referral');
+    expect(generation.state.generatingRecordingId).toBe('rec-2');
+    expect(generation.state.cancelling).toBe(true);
+    expect(generation.state.error).toBeNull();
+  });
+
+  it('#87.6: cancel() does not call finish() prematurely if backend keeps returning false while run is unsettled', async () => {
+    cancelGenerationMock.mockResolvedValue(false);
+    generation.startGenerating('referral', 'rec-2');
+    const result = await generation.cancel([1, 1]);
     expect(result).toBe(false);
-    expect(generation.state.generating).toBeNull();
-    expect(generation.state.generatingRecordingId).toBeNull();
+    expect(cancelGenerationMock).toHaveBeenCalledTimes(3);
+    // Run is still in flight — keep generating active and clear cancelling so
+    // the user can retry Cancel or wait for the invoke to settle.
+    expect(generation.state.generating).toBe('referral');
+    expect(generation.state.generatingRecordingId).toBe('rec-2');
     expect(generation.state.cancelling).toBe(false);
     expect(generation.state.error).toBeNull();
+  });
+
+  it('#87.6: cancel() stops retrying immediately if the run settles during retry delay', async () => {
+    cancelGenerationMock.mockResolvedValueOnce(false);
+    const runId = generation.startGenerating('soap', 'rec-early');
+    const cancelPromise = generation.cancel([20, 20]);
+    // Yield so first cancelGeneration resolves, then settle the run before retry fires.
+    await Promise.resolve();
+    generation.finish(runId);
+    const result = await cancelPromise;
+    expect(result).toBe(false);
+    expect(cancelGenerationMock).toHaveBeenCalledTimes(1);
+    expect(generation.state.generating).toBeNull();
+  });
+
+  it('#87.6: monotonic runId prevents a superseded run from wiping a subsequent recording generation', () => {
+    const run1 = generation.startGenerating('soap', 'rec-a');
+    const run2 = generation.startGenerating('letter', 'rec-b');
+    expect(run2).toBeGreaterThan(run1);
+
+    // Late finish or error from run1 must be ignored.
+    expect(generation.finish(run1)).toBe(false);
+    expect(generation.state.generating).toBe('letter');
+    expect(generation.state.generatingRecordingId).toBe('rec-b');
+
+    expect(generation.setError('late failure from rec-a', 'rec-a', run1)).toBe(false);
+    expect(generation.state.generating).toBe('letter');
+    expect(generation.state.generatingRecordingId).toBe('rec-b');
+    expect(generation.state.error).toBeNull();
+
+    // Matching run2 settles cleanly.
+    expect(generation.finish(run2)).toBe(true);
+    expect(generation.state.generating).toBeNull();
   });
 
   it('cancel() resets cancelling flag if IPC throws', async () => {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { rsvp } from '../stores/rsvp.svelte';
   import { settings } from '../stores/settings.svelte';
-  import { pushOverlay, isTopmostOverlay, trapTabWithin } from '../stores/overlay';
+  import { pushOverlay, isTopmostOverlay, anyOverlayOpen, trapTabWithin } from '../stores/overlay';
   import { SvelteSet } from 'svelte/reactivity';
   import { tokenize, type Section } from '../rsvp/engine';
 
@@ -11,15 +11,21 @@
   let backdropEl: HTMLDivElement | undefined = $state(undefined);
   let dialogEl: HTMLDivElement | undefined = $state(undefined);
   let restoreFocus: HTMLElement | null = null;
+  let skipRestoreFocus = false;
 
   $effect(() => {
     if (rsvp.state.picker.open && backdropEl) {
+      skipRestoreFocus = false;
       const unregister = pushOverlay(backdropEl);
       restoreFocus = (document.activeElement as HTMLElement) ?? null;
       dialogEl?.focus();
       return () => {
         unregister();
-        restoreFocus?.focus();
+        const shouldRestore = !skipRestoreFocus && !anyOverlayOpen();
+        skipRestoreFocus = false;
+        if (shouldRestore && restoreFocus?.isConnected) {
+          restoreFocus.focus();
+        }
         restoreFocus = null;
       };
     }
@@ -63,6 +69,7 @@
       settings.updateField('rsvp_remember_sections', false);
     }
 
+    skipRestoreFocus = true;
     rsvp.startReading(joined, 'soap');
   }
 
@@ -84,7 +91,9 @@
       cancel();
       return;
     }
-    trapTabWithin(backdropEl, e);
+    if (dialogEl) {
+      trapTabWithin(dialogEl, e);
+    }
   }
 </script>
 

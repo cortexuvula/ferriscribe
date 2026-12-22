@@ -351,17 +351,28 @@
       const rec = recordings.selectedRecording;
       if (!rec) return;
       // Respect the active tab so editor users speed-read the doc they see.
-      if (activeTab === 'soap' && rec.soap_note) {
-        rsvp.openSoap(rec.soap_note);
-      } else if (activeTab === 'referral' && rec.referral) {
-        rsvp.openGeneric(rec.referral, 'referral');
-      } else if (activeTab === 'letter' && rec.letter) {
-        rsvp.openGeneric(rec.letter, 'letter');
-      } else if (activeTab === 'peer_discussion' && rec.peer_discussion) {
-        rsvp.openGeneric(rec.peer_discussion, 'letter');
-      } else if (activeTab === 'transcript') {
+      // Never fall through to SOAP when another editor tab's document is empty.
+      if (activeTab === 'soap') {
+        if (rec.soap_note) rsvp.openSoap(rec.soap_note);
+        return;
+      }
+      if (activeTab === 'referral') {
+        if (rec.referral) rsvp.openGeneric(rec.referral, 'referral');
+        return;
+      }
+      if (activeTab === 'letter') {
+        if (rec.letter) rsvp.openGeneric(rec.letter, 'letter');
+        return;
+      }
+      if (activeTab === 'peer_discussion') {
+        if (rec.peer_discussion) rsvp.openGeneric(rec.peer_discussion, 'letter');
+        return;
+      }
+      if (activeTab === 'transcript') {
         // Spec: transcripts are excluded from RSVP.
-      } else if (rec.soap_note) {
+        return;
+      }
+      if (rec.soap_note) {
         // Fallback for 'record' / 'generate' / other: prefer SOAP.
         rsvp.openSoap(rec.soap_note);
       }

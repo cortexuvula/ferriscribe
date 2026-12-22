@@ -218,6 +218,16 @@
     }
     return 'idle';
   });
+  const exportDisabled = $derived(
+    saveStatus === 'saving' || saveStatus === 'unsaved' || saveStatus === 'error',
+  );
+  const exportDisabledReason = $derived(
+    saveStatus === 'error'
+      ? 'Save failed — retry saving your edits before exporting'
+      : saveStatus === 'saving' || saveStatus === 'unsaved'
+        ? 'Wait for edits to finish saving before exporting'
+        : undefined,
+  );
   const hasTranscriptDraft = $derived(
     target !== null &&
       $editLedger.getLatest(target) !== null &&
@@ -441,6 +451,8 @@
               patientName={recordings.selectedRecording.patient_name}
               createdAt={recordings.selectedRecording.created_at}
               includeFhir={tabId === 'soap'}
+              disabled={exportDisabled}
+              disabledTitle={exportDisabledReason}
             />
           {/if}
         {/if}

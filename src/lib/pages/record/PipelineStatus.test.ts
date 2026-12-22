@@ -154,4 +154,50 @@ describe('PipelineStatus.svelte live generation progress', () => {
     await screen.findByText('Generating SOAP note...');
     expect(document.querySelector('.pipeline-progress')).toBeNull();
   });
+
+  it('#86.9: does not tear down or recreate the 1s elapsed setInterval on 500ms progress ticks', async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    const oneSecIntervals = () => setIntervalSpy.mock.calls.filter(([, delay]) => delay === 1000);
+    try {
+      pipeline.launch('rec-timer');
+      render(PipelineStatus, { props: makeProps() });
+
+      pipelineProgressHandler!({
+        payload: { recording_id: 'rec-timer', stage: 'generating_soap' },
+      });
+      await screen.findByText('Generating SOAP note...');
+
+      expect(oneSecIntervals()).toHaveLength(1);
+      const timerHandle = setIntervalSpy.mock.results[
+        setIntervalSpy.mock.calls.findIndex(([, delay]) => delay === 1000)
+      ]?.value;
+
+      // Push 5 progress ticks (each replaces pipeline.state.current with a new object).
+      for (let i = 1; i <= 5; i++) {
+        pipeline.setProgressStats('rec-timer', {
+          tokens: i * 50,
+          elapsed_ms: i * 500,
+          tokens_per_second: 100.0,
+        });
+        await waitFor(() => {
+          expect(document.querySelector('.pipeline-progress')?.textContent).toContain(`${i * 50} tokens`);
+        });
+      }
+
+      // The 1s elapsed interval must NOT have been torn down or recreated across progress ticks.
+      expect(oneSecIntervals()).toHaveLength(1);
+      expect(clearIntervalSpy).not.toHaveBeenCalledWith(timerHandle);
+
+      // Completing the pipeline stops the 1s interval once.
+      pipelineProgressHandler!({
+        payload: { recording_id: 'rec-timer', stage: 'completed' },
+      });
+      await screen.findByText('SOAP note ready');
+      expect(clearIntervalSpy).toHaveBeenCalledWith(timerHandle);
+    } finally {
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
+  });
 });

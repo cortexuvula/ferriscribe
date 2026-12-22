@@ -82,4 +82,63 @@ describe('PatientContextNotesTab — Save as Template modal accessibility & over
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(anyOverlayOpen()).toBe(false);
   });
+
+  it('#87.12: resets overwrite confirmation and error when editing the template name (no silent overwrite)', async () => {
+    mockTemplatesState.list = [
+      { name: 'Follow-up', body: 'Old follow-up body' },
+      { name: 'Cardiology', body: 'Important cardiology template' },
+    ];
+
+    render(PatientContextNotesTab, { contextText: 'New note body' });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save as template' }));
+    const input = await screen.findByPlaceholderText('e.g. Follow-up visit');
+
+    // Attempt to save under existing name "Follow-up" -> prompts for overwrite confirmation.
+    await fireEvent.input(input, { target: { value: 'Follow-up' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getByRole('alert').textContent).toContain('Follow-up');
+    expect(screen.getByRole('button', { name: 'Overwrite' })).toBeTruthy();
+    expect(mockUpsertContextTemplate).not.toHaveBeenCalled();
+
+    // Edit input to a DIFFERENT existing name "Cardiology" -> confirmation & error MUST reset.
+    await fireEvent.input(input, { target: { value: 'Cardiology' } });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save' })).toBeTruthy();
+
+    // Clicking Save must ask for confirmation for "Cardiology" instead of silently overwriting it!
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(mockUpsertContextTemplate).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toContain('Cardiology');
+    expect(screen.getByRole('button', { name: 'Overwrite' })).toBeTruthy();
+
+    // Explicit second click confirms overwrite for "Cardiology".
+    await fireEvent.click(screen.getByRole('button', { name: 'Overwrite' }));
+    expect(mockUpsertContextTemplate).toHaveBeenCalledTimes(1);
+    expect(mockUpsertContextTemplate).toHaveBeenCalledWith('Cardiology', 'New note body');
+  });
+
+  it('#87.12: guards against double-click while saving and supports Enter key submit', async () => {
+    let resolveSave!: () => void;
+    mockUpsertContextTemplate.mockImplementationOnce(
+      () => new Promise<void>((res) => (resolveSave = res)),
+    );
+
+    render(PatientContextNotesTab, { contextText: 'Quick template' });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save as template' }));
+    const input = await screen.findByPlaceholderText('e.g. Follow-up visit');
+
+    await fireEvent.input(input, { target: { value: 'New Template' } });
+    // Submit via Enter key in the input.
+    await fireEvent.keyDown(input, { key: 'Enter' });
+
+    const savingBtn = screen.getByRole('button', { name: 'Saving…' }) as HTMLButtonElement;
+    expect(savingBtn.disabled).toBe(true);
+    // Second submit via click or Enter while in flight must be ignored.
+    await fireEvent.click(savingBtn);
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    expect(mockUpsertContextTemplate).toHaveBeenCalledTimes(1);
+
+    resolveSave();
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
 });

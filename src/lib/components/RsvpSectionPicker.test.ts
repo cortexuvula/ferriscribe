@@ -68,4 +68,53 @@ describe('RsvpSectionPicker — overlay stack, Escape, and ARIA semantics', () =
     expect(rsvp.state.reader.open).toBe(true);
     expect(anyOverlayOpen()).toBe(false);
   });
+
+  it('#87.13: skips restoreFocus when transitioning to RsvpReader via Start reading, but restores on Cancel', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Speed Read';
+    document.body.append(trigger);
+
+    try {
+      render(RsvpSectionPicker);
+
+      // Cancel restores focus to the trigger button.
+      trigger.focus();
+      rsvp.openSoap(sampleSoap);
+      await screen.findByRole('dialog', { name: 'Choose sections to read' });
+      await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(document.activeElement).toBe(trigger);
+
+      // Start reading transitions directly into RsvpReader -> must NOT steal focus back to trigger.
+      trigger.focus();
+      rsvp.openSoap(sampleSoap);
+      await screen.findByRole('dialog', { name: 'Choose sections to read' });
+      const triggerFocusSpy = vi.spyOn(trigger, 'focus');
+      await fireEvent.click(screen.getByRole('button', { name: 'Start reading' }));
+      expect(rsvp.state.reader.open).toBe(true);
+      expect(triggerFocusSpy).not.toHaveBeenCalled();
+    } finally {
+      trigger.remove();
+    }
+  });
+
+  it('#87.14: traps initial Shift+Tab inside dialogEl instead of escaping behind the backdrop', async () => {
+    render(RsvpSectionPicker);
+    rsvp.openSoap(sampleSoap);
+    const dialog = await screen.findByRole('dialog', { name: 'Choose sections to read' });
+
+    // jsdom reports offsetParent === null unless stubbed; mark dialog focusables visible.
+    const focusables = dialog.querySelectorAll<HTMLElement>('button, input');
+    for (const el of focusables) {
+      Object.defineProperty(el, 'offsetParent', { configurable: true, get: () => dialog });
+    }
+
+    // Initial focus lands on dialogEl itself.
+    expect(document.activeElement).toBe(dialog);
+
+    // Pressing Shift+Tab right after opening must be intercepted and wrap to the last focusable button.
+    const ev = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, cancelable: true });
+    window.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Start reading' }));
+  });
 });

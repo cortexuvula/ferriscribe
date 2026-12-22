@@ -26,6 +26,9 @@ export interface GenerationState {
 }
 
 class GenerationStore {
+  private nextRunId = 0;
+  private activeRunId: number | null = null;
+
   state = $state<GenerationState>({
     generating: null,
     generatingRecordingId: null,
@@ -37,7 +40,12 @@ class GenerationStore {
     lastFailedType: null,
   });
 
-  startGenerating(type: 'soap' | 'referral' | 'letter' | 'peer_discussion', recordingId: string) {
+  startGenerating(
+    type: 'soap' | 'referral' | 'letter' | 'peer_discussion',
+    recordingId: string,
+  ): number {
+    const runId = ++this.nextRunId;
+    this.activeRunId = runId;
     this.state = {
       ...this.state,
       generating: type,
@@ -49,6 +57,7 @@ class GenerationStore {
       progressStatus: null,
       progress: null,
     };
+    return runId;
   }
 
   setProgress(status: string) {
@@ -66,11 +75,19 @@ class GenerationStore {
 
   /** Cancel the active generation on the backend. Keeps `cancelling: true`
    *  while the active request unwinds (the caller's `Cancelled` catch calls
-   *  `finish()`), or clears immediately if nothing was active on the backend.
+   *  `finish(runId)`). If the backend reports no active lock yet (early click
+   *  before `acquire_generation_lock`), retries briefly while the run is still
+   *  in flight and never calls `finish()` prematurely while unsettled.
    *  Never sets a failure error or toast on intentional cancel. */
-  async cancel(): Promise<boolean> {
+  async cancel(retryDelaysMs: readonly number[] = [50, 100, 150]): Promise<boolean> {
     const recordingId = this.state.generatingRecordingId;
-    if (this.state.generating === null || !recordingId || this.state.cancelling) {
+    const runId = this.activeRunId;
+    if (
+      this.state.generating === null ||
+      !recordingId ||
+      runId === null ||
+      this.state.cancelling
+    ) {
       return false;
     }
     this.state = {
@@ -80,20 +97,37 @@ class GenerationStore {
       progress: null,
     };
     try {
-      const cancelled = await cancelGeneration(recordingId);
-      if (!cancelled && this.state.generatingRecordingId === recordingId) {
-        this.finish();
+      let cancelled = await cancelGeneration(recordingId);
+      for (const delayMs of retryDelaysMs) {
+        if (cancelled || this.activeRunId !== runId) break;
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        if (this.activeRunId !== runId) break;
+        cancelled = await cancelGeneration(recordingId);
+      }
+      if (!cancelled && this.activeRunId === runId) {
+        // Keep `generating` active while the frontend invoke promise is still
+        // unsettled so a subsequent run cannot race with the in-flight one.
+        // Clear `cancelling` so the user can retry Cancel if needed.
+        this.state = {
+          ...this.state,
+          cancelling: false,
+          progressStatus: null,
+        };
       }
       return cancelled;
     } catch (e) {
-      if (this.state.generatingRecordingId === recordingId) {
-        this.state = { ...this.state, cancelling: false };
+      if (this.activeRunId === runId) {
+        this.state = { ...this.state, cancelling: false, progressStatus: null };
       }
       throw e;
     }
   }
 
-  setError(error: string, recordingId?: string | null) {
+  setError(error: string, recordingId?: string | null, runId?: number): boolean {
+    if (runId !== undefined && this.activeRunId !== runId) {
+      return false;
+    }
+    this.activeRunId = null;
     // Preserve the generating type and recording id so the error banner and
     // Retry affordance stay strictly scoped to the recording that failed.
     const targetRecordingId =
@@ -109,9 +143,14 @@ class GenerationStore {
       errorRecordingId: targetRecordingId,
       lastFailedType: this.state.generating,
     };
+    return true;
   }
 
-  finish() {
+  finish(runId?: number): boolean {
+    if (runId !== undefined && this.activeRunId !== runId) {
+      return false;
+    }
+    this.activeRunId = null;
     this.state = {
       ...this.state,
       generating: null,
@@ -123,6 +162,7 @@ class GenerationStore {
       errorRecordingId: null,
       lastFailedType: null,
     };
+    return true;
   }
 
   clearError() {

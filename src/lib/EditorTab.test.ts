@@ -863,4 +863,64 @@ describe('EditorTab — Export wiring & header polish', () => {
       view.unmount();
     }
   });
+
+  it('#87.1: disables ExportDocumentMenu with tooltip while edits are unsaved, saving, or failed, and re-enables once saved', async () => {
+    const { editorFrontier } = await import('./stores/editorFrontier');
+    mockSelectedRecording = makeRecording({
+      soap_note: 'S: Initial note',
+    });
+
+    const EditorTab = (await import('./pages/EditorTab.svelte')).default;
+    render(EditorTab, { tabId: 'soap' as const });
+
+    const exportBtn = () => screen.getByRole('button', { name: /^Export/i }) as HTMLButtonElement;
+    expect(exportBtn().disabled).toBe(false);
+
+    // Admit an edit without saving yet -> saveStatus === 'unsaved'
+    const target = editorFrontier.target(RECORDING_ID, 'soap_note');
+    expect(target).not.toBeNull();
+    editorFrontier.admit(target!, 'S: Updated dose to 5mg');
+
+    await vi.waitFor(() => {
+      expect(exportBtn().disabled).toBe(true);
+      expect(exportBtn().title).toBe('Wait for edits to finish saving before exporting');
+    });
+
+    // Trigger save with a held register_edit_operation -> saveStatus === 'saving'
+    const invokeMock = vi.mocked(invoke);
+    const origImpl = invokeMock.getMockImplementation();
+    let rejectRegister!: (err: Error) => void;
+    invokeMock.mockImplementation((...callArgs) => {
+      if (callArgs[0] === 'register_edit_operation') {
+        return new Promise((_res, rej) => {
+          rejectRegister = rej;
+        });
+      }
+      return origImpl ? origImpl(...callArgs) : Promise.resolve(undefined);
+    });
+
+    const failedSavePromise = editorFrontier.save(target!, 'S: Updated dose to 5mg');
+    await vi.waitFor(() => {
+      expect(screen.getByText('Saving…')).toBeTruthy();
+      expect(exportBtn().disabled).toBe(true);
+      expect(exportBtn().title).toBe('Wait for edits to finish saving before exporting');
+    });
+
+    // Fail registration -> saveStatus === 'error'
+    rejectRegister(new Error('SQLite busy'));
+    await failedSavePromise;
+    await vi.waitFor(() => {
+      expect(screen.getByText('Save failed')).toBeTruthy();
+      expect(exportBtn().disabled).toBe(true);
+      expect(exportBtn().title).toBe('Save failed — retry saving your edits before exporting');
+    });
+
+    // Restore mock and retry -> saveStatus === 'saved', Export re-enables!
+    if (origImpl) invokeMock.mockImplementation(origImpl);
+    await editorFrontier.retry(target!);
+    await vi.waitFor(() => {
+      expect(screen.getByText('Saved')).toBeTruthy();
+      expect(exportBtn().disabled).toBe(false);
+    });
+  });
 });

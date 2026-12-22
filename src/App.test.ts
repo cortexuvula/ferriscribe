@@ -747,6 +747,48 @@ describe('App.svelte first-boot gating & privacy timing', () => {
     expect(rsvp.state.reader.open).toBe(true);
   });
 
+  it('#87.17: Cmd/Ctrl+Shift+R on an empty peer_discussion/referral/letter tab does NOT fall through to SOAP', async () => {
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      tos_accepted_at: '2026-12-13T10:00:00.000Z',
+      onboarding_completed: true,
+    });
+    mockRecordingsState.selectedRecording = {
+      id: 'rec-empty-doc-tabs',
+      filename: 'visit.wav',
+      created_at: '2026-12-13T10:00:00.000Z',
+      patient_name: 'Patient EmptyTabs',
+      soap_note: 'EXISTING SOAP NOTE',
+      referral: null,
+      letter: null,
+      peer_discussion: null,
+    };
+
+    const openSoapSpy = vi.spyOn(rsvp, 'openSoap');
+    const openGenericSpy = vi.spyOn(rsvp, 'openGeneric');
+
+    render(App);
+    await screen.findByTestId('record-tab');
+    await waitFor(() => expect(sidebarControl.setActiveTab).not.toBeNull());
+
+    for (const emptyTab of ['peer_discussion', 'referral', 'letter', 'transcript'] as const) {
+      sidebarControl.setActiveTab!(emptyTab);
+      await screen.findByTestId('editor-tab');
+
+      await fireEvent.keyDown(window, { metaKey: true, shiftKey: true, key: 'R' });
+      expect(openSoapSpy).not.toHaveBeenCalled();
+      expect(openGenericSpy).not.toHaveBeenCalled();
+      expect(rsvp.state.reader.open).toBe(false);
+      expect(rsvp.state.picker.open).toBe(false);
+    }
+
+    // On a non-editor tab like 'generate', fallback to SOAP still works.
+    sidebarControl.setActiveTab!('generate');
+    await screen.findByTestId('generate-tab');
+    await fireEvent.keyDown(window, { metaKey: true, shiftKey: true, key: 'R' });
+    expect(openSoapSpy).toHaveBeenCalledWith('EXISTING SOAP NOTE');
+  });
+
   it('does not flash Retry editor initialization during async startup, shows it cleanly on init failure, and avoids duplicating EditorTab message', async () => {
     mockGetSettings.mockResolvedValue({
       ...baseConfig,

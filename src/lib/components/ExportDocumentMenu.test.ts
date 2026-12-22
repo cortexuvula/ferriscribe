@@ -179,4 +179,62 @@ describe('ExportDocumentMenu', () => {
     await fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('menu')).toBeNull();
   });
+
+  it('#87.7: snapshots recordingId and exportType before awaiting saveDialog so prop changes cannot misfile another patient', async () => {
+    let resolveDialog!: (path: string | null) => void;
+    mockSaveDialog.mockImplementationOnce(
+      () => new Promise<string | null>((res) => (resolveDialog = res)),
+    );
+
+    const view = render(ExportDocumentMenu, {
+      recordingId: 'patient-a',
+      exportType: 'soap',
+      patientName: 'Alice A',
+      includeFhir: true,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Export/i }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Export PDF' }));
+
+    await vi.waitFor(() => expect(mockSaveDialog).toHaveBeenCalledTimes(1));
+
+    // User/sync switches recording and tab while the OS save dialog is open.
+    await view.rerender({
+      recordingId: 'patient-b',
+      exportType: 'referral',
+      patientName: 'Bob B',
+      includeFhir: false,
+    });
+
+    resolveDialog('/tmp/Alice_A_soap_note.pdf');
+
+    await vi.waitFor(() => {
+      expect(mockExportPdf).toHaveBeenCalledWith('patient-a', 'soap', '/tmp/Alice_A_soap_note.pdf');
+    });
+    expect(mockExportPdf).not.toHaveBeenCalledWith('patient-b', expect.anything(), expect.anything());
+  });
+
+  it('closes an open dropdown and shows disabledTitle when disabled becomes true', async () => {
+    const view = render(ExportDocumentMenu, {
+      recordingId: 'rec-1',
+      exportType: 'soap',
+      disabled: false,
+      disabledTitle: 'Wait for edits to finish saving before exporting',
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Export/i }));
+    expect(screen.getByRole('menu')).toBeTruthy();
+
+    await view.rerender({
+      recordingId: 'rec-1',
+      exportType: 'soap',
+      disabled: true,
+      disabledTitle: 'Wait for edits to finish saving before exporting',
+    });
+
+    expect(screen.queryByRole('menu')).toBeNull();
+    const trigger = screen.getByRole('button', { name: /Export/i }) as HTMLButtonElement;
+    expect(trigger.disabled).toBe(true);
+    expect(trigger.title).toBe('Wait for edits to finish saving before exporting');
+  });
 });
