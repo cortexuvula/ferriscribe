@@ -618,8 +618,24 @@ async fn build_sharing_config(
         defaults: advertised_defaults(settings),
         secondary_engine,
         secondary_internal_port: 8082,
-        tls_dir: Some(app_data.join("tls")),
+        tls_dir: resolve_office_tls_dir(&app_data, std::env::var(OFFICE_TLS_ENV).ok().as_deref()),
     })
+}
+
+/// Opt-in environment variable enabling pinned self-signed TLS on live Office
+/// Server listeners (`1` / `true`). Defaults to disabled (`None`) until
+/// client-side HTTPS/pinning is wired across all desktop/mobile clients so
+/// existing plaintext clients keep connecting without disruption.
+const OFFICE_TLS_ENV: &str = "FERRISCRIBE_OFFICE_TLS";
+
+fn resolve_office_tls_dir(
+    app_data: &std::path::Path,
+    env_val: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let enabled = env_val
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    enabled.then(|| app_data.join("tls"))
 }
 
 /// The engine the host has installed BESIDES its own, when both are set up.
@@ -1967,7 +1983,21 @@ int main(int argc, char **argv) {
     }
 
     #[test]
-    fn build_sharing_config_wires_office_tls_dir_and_vocab_api_acceptor() {
+    fn build_sharing_config_gates_office_tls_opt_in_and_wires_vocab_api_acceptor() {
+        let base = std::path::Path::new("/tmp/ferriscribe-test-data");
+        assert_eq!(super::resolve_office_tls_dir(base, None), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("")), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("0")), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("false")), None);
+        assert_eq!(
+            super::resolve_office_tls_dir(base, Some("1")),
+            Some(base.join("tls"))
+        );
+        assert_eq!(
+            super::resolve_office_tls_dir(base, Some("TRUE")),
+            Some(base.join("tls"))
+        );
+
         let code: String = include_str!("lifecycle.rs")
             .lines()
             .filter(|l| {
@@ -1982,8 +2012,10 @@ int main(int argc, char **argv) {
             .and_then(|rest| rest.split("\n}").next())
             .expect("build_sharing_config must exist");
         assert!(
-            build.contains("tls_dir: Some(app_data.join(\"tls\"))"),
-            "live Office Server starts must persist pinned TLS identity under data_dir/tls"
+            build.contains("resolve_office_tls_dir(&app_data")
+                && build.contains("OFFICE_TLS_ENV")
+                && !build.contains("tls_dir: Some("),
+            "live Office Server TLS must stay behind the FERRISCRIBE_OFFICE_TLS opt-in gate until clients speak HTTPS"
         );
         let start = code
             .split("async fn start_sharing_locked(")
