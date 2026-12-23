@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import StatusBar from './StatusBar.svelte';
 import { backupStatusStore } from '../stores/backupStatus.svelte';
 import { settingsNav } from '../stores/settingsNav.svelte';
+import { translation } from '../stores/translation.svelte';
 import type { BackupStatus } from '../api/backup';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -76,6 +77,7 @@ afterEach(() => {
   cleanup();
   backupStatusStore.reset();
   settingsNav.clear();
+  translation.destroy();
 });
 
 describe('StatusBar backup indicator pill', () => {
@@ -105,5 +107,27 @@ describe('StatusBar backup indicator pill', () => {
     render(StatusBar, { props: { onopenSettings: () => {} } });
     const pill = screen.getByTestId('statusbar-backup-pill');
     expect(pill.textContent).toContain('Backed up');
+  });
+});
+
+describe('StatusBar translation capture indicator', () => {
+  it('shows active translation recording indicator and elapsed time when Translate tab is capturing', () => {
+    translation.phase = 'recording';
+    translation.elapsed = 14;
+    render(StatusBar, { props: { onopenSettings: () => {} } });
+    const status = screen.getByTestId('statusbar-translation-status');
+    expect(status.textContent).toContain('TRANSLATE');
+    expect(document.body.textContent).toContain('00:14');
+  });
+
+  it('shows transcribing and translating status while Translate tab is processing', () => {
+    translation.phase = 'transcribing';
+    render(StatusBar, { props: { onopenSettings: () => {} } });
+    expect(screen.getByTestId('statusbar-translation-status').textContent).toContain('Transcribing');
+
+    cleanup();
+    translation.phase = 'translating';
+    render(StatusBar, { props: { onopenSettings: () => {} } });
+    expect(screen.getByTestId('statusbar-translation-status').textContent).toContain('Translating');
   });
 });

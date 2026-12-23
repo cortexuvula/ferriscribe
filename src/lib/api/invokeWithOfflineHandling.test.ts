@@ -111,4 +111,21 @@ describe('invokeWithOfflineHandling', () => {
     // Tauri's invoke accepts the empty object as args.
     expect(invokeMock).toHaveBeenCalledWith('zero_arg_cmd', {});
   });
+
+  it('forwards recordingSaved: false option to endpointOfflineStore without leaking it to invoke args', async () => {
+    invokeMock.mockRejectedValueOnce(offlinePayload());
+    const pending = invokeWithOfflineHandling(
+      'translation_text_utterance',
+      { speaker: 'provider', text: 'hi' },
+      { recordingSaved: false },
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(endpointOfflineStore.state?.recordingSaved).toBe(false);
+    expect(invokeMock).toHaveBeenCalledWith('translation_text_utterance', {
+      speaker: 'provider',
+      text: 'hi',
+    });
+    endpointOfflineStore._resolve('cancel');
+    await expect(pending).rejects.toBeInstanceOf(OfflineCancelled);
+  });
 });

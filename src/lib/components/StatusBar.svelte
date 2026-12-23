@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { audio } from '../stores/audio.svelte';
+  import { translation } from '../stores/translation.svelte';
   import { settings } from '../stores/settings.svelte';
   import { remoteAi } from '../stores/remoteAi.svelte';
   import { backupStatusStore } from '../stores/backupStatus.svelte';
@@ -91,6 +92,13 @@
     {:else if audio.state.state === 'paused'}
       <span class="status-indicator paused">⏸ PAUSED</span>
       <span class="status-timer">{formatDuration(audio.state.elapsed)}</span>
+    {:else if translation.phase === 'recording'}
+      <span class="status-indicator recording" data-testid="statusbar-translation-status">● TRANSLATE</span>
+      <span class="status-timer">{formatDuration(translation.elapsed)}</span>
+    {:else if translation.phase === 'transcribing'}
+      <span class="status-indicator translating" data-testid="statusbar-translation-status">Translate: Transcribing…</span>
+    {:else if translation.phase === 'translating'}
+      <span class="status-indicator translating" data-testid="statusbar-translation-status">Translate: Translating…</span>
     {:else if audio.state.state === 'stopped'}
       <span class="status-indicator stopped">■ Stopped</span>
     {:else}
@@ -173,6 +181,10 @@
 
   .status-indicator.recording {
     color: var(--danger-text);
+  }
+
+  .status-indicator.translating {
+    color: var(--accent-solid);
   }
 
   .backup-pill {

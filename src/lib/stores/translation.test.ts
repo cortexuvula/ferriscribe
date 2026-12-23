@@ -1,17 +1,21 @@
+// @vitest-environment jsdom
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 // Handler-capturing event mock (chat.test.ts pattern) so tests can fire
 // `waveform-data` / `translation-progress` with realistic payload shapes.
 type CapturedHandler = (event: { event: string; payload: unknown }) => void;
 const listeners = vi.hoisted(() => new Map<string, CapturedHandler[]>());
-vi.mock('@tauri-apps/api/event', () => ({
-  listen: vi.fn((name: string, handler: CapturedHandler) => {
+const listenMock = vi.hoisted(() =>
+  vi.fn((name: string, handler: CapturedHandler) => {
     if (!listeners.has(name)) listeners.set(name, []);
     listeners.get(name)!.push(handler);
     return Promise.resolve(() => {
       listeners.set(name, (listeners.get(name) || []).filter((h) => h !== handler));
     });
-  }),
+  })
+);
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: listenMock,
 }));
 
 function emit(name: string, payload: unknown) {
@@ -26,6 +30,7 @@ vi.mock('../api/translation', () => ({
   exportSession: vi.fn(),
   captureStart: vi.fn().mockResolvedValue(undefined),
   captureStop: vi.fn(),
+  captureCancel: vi.fn().mockResolvedValue(undefined),
   textUtterance: vi.fn(),
   speak: vi.fn().mockResolvedValue(undefined),
 }));
@@ -37,14 +42,12 @@ vi.mock('../types/errors', () => ({
   formatError: vi.fn((e: unknown) => String(e)),
 }));
 
-const { translation } = await import('./translation.svelte');
-
-import { MAX_UTTERANCE_SECS, decideLanguageChange } from './translation.svelte';
+const { translation, MAX_UTTERANCE_SECS, decideLanguageChange } = await import(
+  './translation.svelte'
+);
+const { OfflineCancelled } = await import('../api/invokeWithOfflineHandling');
 
 describe('decideLanguageChange', () => {
-  // Regression for the stuck-tab bug: picking Patient = English while
-  // Physician was still English used to silently no-op, leaving the store
-  // empty while the selects displayed real languages.
   it('equal picks are invalid with a reason — not a silent none', () => {
     const decision = decideLanguageChange('en', 'en', 0);
     expect(decision.action).toBe('invalid');
@@ -120,39 +123,99 @@ describe('TranslationStore', () => {
     expect(translation.entries).toHaveLength(1);
   });
 
+  it('init deduplicates concurrent calls and retries supportedLanguages when empty', async () => {
+    const { supportedLanguages, getSession } = await import('../api/translation');
+    let resolveLangs!: (v: Array<{ code: string; name: string }>) => void;
+    vi.mocked(supportedLanguages).mockImplementationOnce(
+      () => new Promise((res) => (resolveLangs = res))
+    );
+    vi.mocked(getSession).mockResolvedValue(null);
+
+    // Concurrent calls share one in-flight initPromise and register only ONE listener.
+    const p1 = translation.init();
+    const p2 = translation.init();
+    await vi.waitFor(() => expect(resolveLangs).toBeTypeOf('function'));
+    resolveLangs([]);
+    await Promise.all([p1, p2]);
+    expect(listeners.get('translation-progress')).toHaveLength(1);
+    expect(translation.languages).toHaveLength(0);
+
+    // Because languages is still empty, a subsequent init() retries supportedLanguages().
+    vi.mocked(supportedLanguages).mockResolvedValueOnce([{ code: 'en', name: 'English' }]);
+    await translation.init();
+    expect(translation.languages).toEqual([{ code: 'en', name: 'English' }]);
+    expect(listeners.get('translation-progress')).toHaveLength(1);
+  });
+
+  it('init rehydrates an active backend capture after a webview reload', async () => {
+    const { supportedLanguages, getSession } = await import('../api/translation');
+    vi.mocked(supportedLanguages).mockResolvedValue([{ code: 'en', name: 'English' }]);
+    const startedMs = Date.now() - 12_000;
+    vi.mocked(getSession).mockResolvedValue({
+      source_lang: 'en',
+      target_lang: 'es',
+      history: [],
+      mode: 'bidirectional',
+      created_at: '2026-09-04T11:00:00Z',
+      capture_active: true,
+      capture_speaker: 'patient',
+      capture_started_at_ms: startedMs,
+    });
+
+    await translation.init();
+
+    expect(translation.phase).toBe('recording');
+    expect(translation.activeSpeaker).toBe('patient');
+    expect(translation.captureActive).toBe(true);
+    expect(translation.elapsed).toBeGreaterThanOrEqual(11);
+    expect(listeners.get('waveform-data')).toHaveLength(1);
+  });
+
   it('capture toggles recording → processing → appended entry', async () => {
     const { captureStart, captureStop } = await import('../api/translation');
     vi.mocked(captureStart).mockResolvedValue(undefined);
     const entry = makeEntry('patient', '你好', 'Hello');
     vi.mocked(captureStop).mockResolvedValue({ entry, note: null });
 
-    // Start: phase flips to recording, speaker recorded.
     await translation.capture('patient');
     expect(translation.phase).toBe('recording');
     expect(translation.activeSpeaker).toBe('patient');
+    expect(translation.captureActive).toBe(true);
     expect(vi.mocked(captureStart)).toHaveBeenCalledWith('patient');
 
-    // Waveform events land in the meter buffer.
     emit('waveform-data', [0.1, 0.5, 0.2]);
     expect(translation.waveform).toEqual([0.1, 0.5, 0.2]);
 
-    // Stop: entry appended, back to idle.
     await translation.capture('patient');
     expect(translation.phase).toBe('idle');
     expect(translation.activeSpeaker).toBeNull();
+    expect(translation.captureActive).toBe(false);
     expect(translation.entries).toEqual([entry]);
-    // The waveform listener was torn down on stop.
     expect(listeners.get('waveform-data')).toHaveLength(0);
   });
 
-  it('progress events refine the phase during stop', async () => {
-    // The progress listener is registered by init() — fire it up with
-    // inert mocks first.
+  it('waveform buffer caps at 256 samples', async () => {
+    const { captureStart } = await import('../api/translation');
+    vi.mocked(captureStart).mockResolvedValue(undefined);
+    await translation.capture('patient');
+
+    emit('waveform-data', Array.from({ length: 200 }, (_, i) => i));
+    emit('waveform-data', Array.from({ length: 100 }, (_, i) => 200 + i));
+    expect(translation.waveform).toHaveLength(256);
+    expect(translation.waveform[0]).toBe(44);
+    expect(translation.waveform[255]).toBe(299);
+  });
+
+  it('progress events refine the phase during stop and ignore late events while idle', async () => {
     const { supportedLanguages, getSession, captureStart, captureStop } =
       await import('../api/translation');
     vi.mocked(supportedLanguages).mockResolvedValue([]);
     vi.mocked(getSession).mockResolvedValue(null);
     await translation.init();
+
+    // Late/stray progress event while idle must NOT wedge phase.
+    emit('translation-progress', 'translating');
+    expect(translation.phase).toBe('idle');
 
     vi.mocked(captureStart).mockResolvedValue(undefined);
     let release!: (v: import('../api/translation').CaptureStopResult) => void;
@@ -164,13 +227,57 @@ describe('TranslationStore', () => {
     const stopping = translation.capture('provider');
     expect(translation.phase).toBe('transcribing');
 
-    // Backend progress event fires while the stop command is in flight.
     emit('translation-progress', 'translating');
     expect(translation.phase).toBe('translating');
 
     release({ entry: makeEntry('provider', 'Hello', '你好'), note: null });
     await stopping;
     expect(translation.phase).toBe('idle');
+
+    // A late event arriving after stopCapture finishes must not re-wedge phase.
+    emit('translation-progress', 'transcribing');
+    expect(translation.phase).toBe('idle');
+  });
+
+  it('exposes reactive busy/captureActive during captureStart and ignores rapid double-taps', async () => {
+    const { captureStart } = await import('../api/translation');
+    let releaseStart!: () => void;
+    vi.mocked(captureStart).mockImplementation(
+      () => new Promise<void>((res) => (releaseStart = res))
+    );
+
+    const first = translation.capture('patient');
+    await vi.waitFor(() => expect(releaseStart).toBeTypeOf('function'));
+    expect(translation.busy).toBe(true);
+    expect(translation.captureActive).toBe(true);
+
+    // Second tap during busy window must be ignored.
+    await translation.capture('patient');
+    expect(vi.mocked(captureStart)).toHaveBeenCalledTimes(1);
+
+    releaseStart();
+    await first;
+    expect(translation.busy).toBe(false);
+    expect(translation.phase).toBe('recording');
+    expect(translation.captureActive).toBe(true);
+  });
+
+  it('cancelCapture aborts active capture without calling captureStop', async () => {
+    const { captureStart, captureStop, captureCancel } = await import('../api/translation');
+    vi.mocked(captureStart).mockResolvedValue(undefined);
+
+    await translation.capture('patient');
+    expect(translation.phase).toBe('recording');
+
+    const ok = await translation.cancelCapture();
+    expect(ok).toBe(true);
+    expect(vi.mocked(captureCancel)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(captureStop)).not.toHaveBeenCalled();
+    expect(translation.phase).toBe('idle');
+    expect(translation.activeSpeaker).toBeNull();
+    expect(translation.elapsed).toBe(0);
+    expect(translation.captureActive).toBe(false);
+    expect(listeners.get('waveform-data')).toHaveLength(0);
   });
 
   it('capture start failure surfaces an error and stays idle', async () => {
@@ -179,6 +286,7 @@ describe('TranslationStore', () => {
 
     await translation.capture('patient');
     expect(translation.phase).toBe('idle');
+    expect(translation.captureActive).toBe(false);
     expect(translation.error).toContain('mic busy');
     expect(listeners.get('waveform-data')).toHaveLength(0);
   });
@@ -191,35 +299,61 @@ describe('TranslationStore', () => {
     await translation.capture('patient');
     await translation.capture('patient');
     expect(translation.phase).toBe('idle');
+    expect(translation.captureActive).toBe(false);
     expect(translation.error).toContain('no speech');
     expect(translation.entries).toHaveLength(0);
   });
 
-  it('submitText appends the translated entry', async () => {
+  it('submitText sets activeSpeaker while translating and returns true/false accurately', async () => {
     const { textUtterance } = await import('../api/translation');
     const entry = makeEntry('provider', 'Take two pills', '吃两片药');
-    vi.mocked(textUtterance).mockResolvedValue(entry);
+    let release!: (v: typeof entry) => void;
+    vi.mocked(textUtterance).mockImplementationOnce(
+      () => new Promise((res) => (release = res))
+    );
 
-    await translation.submitText('provider', 'Take two pills');
+    const pending = translation.submitText('provider', 'Take two pills');
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    expect(translation.phase).toBe('translating');
+    expect(translation.activeSpeaker).toBe('provider');
+    expect(translation.busy).toBe(true);
+    expect(translation.captureActive).toBe(false);
 
+    release(entry);
+    await expect(pending).resolves.toBe(true);
     expect(vi.mocked(textUtterance)).toHaveBeenCalledWith('provider', 'Take two pills');
     expect(translation.entries).toEqual([entry]);
+    expect(translation.phase).toBe('idle');
+    expect(translation.activeSpeaker).toBeNull();
+  });
+
+  it('submitText returns false on error and suppresses error banner on OfflineCancelled', async () => {
+    const { textUtterance } = await import('../api/translation');
+    vi.mocked(textUtterance).mockRejectedValueOnce(new Error('LLM failed'));
+    await expect(translation.submitText('provider', 'hello')).resolves.toBe(false);
+    expect(translation.error).toContain('LLM failed');
+    expect(translation.phase).toBe('idle');
+
+    translation.error = null;
+    vi.mocked(textUtterance).mockRejectedValueOnce(new OfflineCancelled('cancel'));
+    await expect(translation.submitText('provider', 'hello')).resolves.toBe(false);
+    expect(translation.error).toBeNull();
     expect(translation.phase).toBe('idle');
   });
 
   it('submitText rejects empty input and missing languages', async () => {
-    await translation.submitText('provider', '   ');
+    await expect(translation.submitText('provider', '   ')).resolves.toBe(false);
     expect(translation.entries).toHaveLength(0);
 
     translation.patientLang = '';
-    await translation.submitText('provider', 'hello');
+    await expect(translation.submitText('provider', 'hello')).resolves.toBe(false);
     expect(translation.entries).toHaveLength(0);
     expect(translation.error).toContain('Pick both languages');
   });
 
-  it('restartSession resets entries and stores the language pair', async () => {
+  it('restartSession resets entries on success and preserves languages on failure', async () => {
     const { startSession } = await import('../api/translation');
-    vi.mocked(startSession).mockResolvedValue({
+    vi.mocked(startSession).mockResolvedValueOnce({
       source_lang: 'en',
       target_lang: 'fr',
       history: [],
@@ -228,11 +362,42 @@ describe('TranslationStore', () => {
     });
     translation.entries = [makeEntry('provider', 'x', 'y')];
 
-    await translation.restartSession('en', 'fr');
-
+    await expect(translation.restartSession('en', 'fr')).resolves.toBe(true);
     expect(vi.mocked(startSession)).toHaveBeenCalledWith('fr', 'en');
     expect(translation.providerLang).toBe('en');
     expect(translation.patientLang).toBe('fr');
+    expect(translation.entries).toHaveLength(0);
+
+    // Failure leaves existing languages intact and returns false.
+    vi.mocked(startSession).mockRejectedValueOnce(new Error('backend busy'));
+    await expect(translation.restartSession('de', 'es')).resolves.toBe(false);
+    expect(translation.providerLang).toBe('en');
+    expect(translation.patientLang).toBe('fr');
+    expect(translation.error).toContain('backend busy');
+  });
+
+  it('clear cancels active recording via captureCancel (not captureStop) and holds busy across clearSession', async () => {
+    const { captureStart, captureStop, captureCancel, clearSession } =
+      await import('../api/translation');
+    vi.mocked(captureStart).mockResolvedValue(undefined);
+    let releaseClear!: () => void;
+    vi.mocked(clearSession).mockImplementationOnce(
+      () => new Promise<void>((res) => (releaseClear = res))
+    );
+
+    await translation.capture('patient');
+    translation.entries = [makeEntry('provider', 'x', 'y')];
+
+    const clearing = translation.clear();
+    await vi.waitFor(() => expect(releaseClear).toBeTypeOf('function'));
+    expect(translation.busy).toBe(true);
+    expect(vi.mocked(captureCancel)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(captureStop)).not.toHaveBeenCalled();
+
+    releaseClear();
+    await expect(clearing).resolves.toBe(true);
+    expect(translation.busy).toBe(false);
+    expect(translation.phase).toBe('idle');
     expect(translation.entries).toHaveLength(0);
   });
 
@@ -240,7 +405,7 @@ describe('TranslationStore', () => {
     const { clearSession } = await import('../api/translation');
     translation.entries = [makeEntry('provider', 'x', 'y')];
 
-    await translation.clear();
+    await expect(translation.clear()).resolves.toBe(true);
 
     expect(vi.mocked(clearSession)).toHaveBeenCalled();
     expect(translation.entries).toHaveLength(0);
@@ -257,12 +422,8 @@ describe('TranslationStore', () => {
     });
     vi.mocked(captureStart).mockResolvedValue(undefined);
 
-    // Fresh store: no backend session (sessions die with the app process).
     await translation.capture('patient');
 
-    // The session is started on demand with the store's language pair
-    // (patient first, provider second — the api's argument order) BEFORE
-    // the capture begins.
     expect(vi.mocked(startSession)).toHaveBeenCalledWith('zh', 'en');
     expect(vi.mocked(captureStart)).toHaveBeenCalled();
     expect(translation.phase).toBe('recording');
@@ -287,13 +448,9 @@ describe('TranslationStore', () => {
     );
 
     const starting = translation.capture('patient');
-    // Wait until the store is actually parked on the pending captureStart
-    // (ensureSession's awaits resolve on earlier microtask ticks).
     await vi.waitFor(() => expect(release.start).not.toBeNull());
 
-    // captureStart is still pending → the store is busy; clear must not
-    // race it (this is exactly the backend's session-guard window).
-    await translation.clear();
+    await expect(translation.clear()).resolves.toBe(false);
     expect(vi.mocked(clearSession)).not.toHaveBeenCalled();
 
     release.start!();
@@ -319,9 +476,6 @@ describe('TranslationStore', () => {
   });
 
   it('a pre-upload refusal from remote Cohere reaches the clinician as the same actionable notice', async () => {
-    // The Translate tab takes its session language to the same STT provider
-    // a recording uses, so it gets the same engine/language check — carried
-    // as a note, with nothing uploaded and nothing translated.
     const { captureStart, captureStop } = await import('../api/translation');
     vi.mocked(captureStart).mockResolvedValue(undefined);
     vi.mocked(captureStop).mockResolvedValue({
@@ -338,12 +492,16 @@ describe('TranslationStore', () => {
     expect(translation.notice).toContain('Choose a supported explicit transcription language');
   });
 
-  it('notices dismiss themselves after a few seconds', async () => {
+  it('notices dismiss themselves after a few seconds and dismissNotice cancels early', async () => {
     vi.useFakeTimers();
     try {
       translation.setNotice('tap too short');
       expect(translation.notice).toBe('tap too short');
       vi.advanceTimersByTime(4100);
+      expect(translation.notice).toBeNull();
+
+      translation.setNotice('second notice');
+      translation.dismissNotice();
       expect(translation.notice).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -357,8 +515,6 @@ describe('TranslationStore', () => {
       note: null,
     });
 
-    // Simulate a capture that has run past the cap (the timer tick calls
-    // checkAutoStop every second).
     translation.phase = 'recording';
     translation.activeSpeaker = 'patient';
     translation.elapsed = MAX_UTTERANCE_SECS;
@@ -369,12 +525,87 @@ describe('TranslationStore', () => {
     expect(translation.notice).toContain('stopped automatically');
   });
 
-  it('speak calls the api with the translated text and target language', async () => {
+  it('elapsed derives from wall-clock Date.now() and enforces 120s cap on visibilitychange', async () => {
+    vi.useFakeTimers();
+    try {
+      const { captureStart, captureStop } = await import('../api/translation');
+      vi.mocked(captureStart).mockResolvedValue(undefined);
+      vi.mocked(captureStop).mockResolvedValue({ entry: null, note: null });
+
+      await translation.capture('patient');
+      expect(translation.elapsed).toBe(0);
+
+      // Jump wall-clock forward 125 seconds (simulating background tab timer throttling)
+      // and fire visibilitychange — must immediately sync elapsed and auto-stop.
+      vi.setSystemTime(Date.now() + 125_000);
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'visible',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      expect(translation.elapsed).toBeGreaterThanOrEqual(125);
+      expect(vi.mocked(captureStop)).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('subscribeWaveform epoch fence discards listener if destroy() runs mid-listen', async () => {
+    const { captureStart } = await import('../api/translation');
+    const unlistenSpy = vi.fn();
+    let resolveListen!: (fn: () => void) => void;
+    listenMock.mockImplementationOnce(
+      () => new Promise((res) => (resolveListen = res))
+    );
+
+    const starting = translation.capture('patient');
+    await vi.waitFor(() => expect(resolveListen).toBeTypeOf('function'));
+
+    translation.destroy();
+    resolveListen(unlistenSpy);
+    await starting;
+
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(captureStart)).not.toHaveBeenCalled();
+  });
+
+  it('speak calls the api, debounces concurrent clicks, clears prior error on success, and surfaces errors', async () => {
     const { speak } = await import('../api/translation');
     const entry = makeEntry('provider', 'Hello', '你好');
+    let releaseSpeak!: () => void;
+    vi.mocked(speak).mockImplementationOnce(
+      () => new Promise<void>((res) => (releaseSpeak = res))
+    );
 
-    translation.speak(entry);
-
+    translation.error = 'old error';
+    const first = translation.speak(entry);
+    expect(translation.speaking).toBe(true);
+    // Second rapid click is debounced while first is in flight.
+    await translation.speak(entry);
+    expect(vi.mocked(speak)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(speak)).toHaveBeenCalledWith('你好', 'zh');
+
+    releaseSpeak();
+    await first;
+    expect(translation.speaking).toBe(false);
+    expect(translation.error).toBeNull();
+
+    vi.mocked(speak).mockRejectedValueOnce(new Error('no voice'));
+    await translation.speak(entry);
+    expect(translation.error).toContain('no voice');
+    expect(translation.speaking).toBe(false);
+  });
+
+  it('exportText returns transcript on success and sets error on failure', async () => {
+    const { exportSession } = await import('../api/translation');
+    vi.mocked(exportSession).mockResolvedValueOnce('[12:00:00] Provider: Hi');
+    translation.error = 'stale error';
+    await expect(translation.exportText()).resolves.toBe('[12:00:00] Provider: Hi');
+    expect(translation.error).toBeNull();
+
+    vi.mocked(exportSession).mockRejectedValueOnce(new Error('no session'));
+    await expect(translation.exportText()).resolves.toBeNull();
+    expect(translation.error).toContain('no session');
   });
 });

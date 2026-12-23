@@ -39,6 +39,7 @@
   import type { RecordingsRetentionUpdatedPayload } from './lib/api/recordings';
   import { pipeline } from './lib/stores/pipeline.svelte';
   import { audio } from './lib/stores/audio.svelte';
+  import { translation } from './lib/stores/translation.svelte';
   import { toasts } from './lib/stores/toasts.svelte';
   import ToastContainer from './lib/components/ToastContainer.svelte';
   import ConfirmHost from './lib/components/ConfirmHost.svelte';
@@ -306,6 +307,7 @@
     updater.stopAutoCheck();
     backupStatusStore.stop();
     audio.destroy();
+    translation.destroy();
   }
 
   async function startAppRuntime() {

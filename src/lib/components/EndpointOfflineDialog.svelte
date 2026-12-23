@@ -112,7 +112,11 @@
           <li>The host computer is asleep or has lost network connectivity</li>
           <li>The address in Settings has changed</li>
         </ul>
-        <p><strong>Your recording is saved.</strong> You can process it once the server is back online.</p>
+        {#if endpointOfflineStore.state.recordingSaved}
+          <p><strong>Your recording is saved.</strong> You can process it once the server is back online.</p>
+        {:else}
+          <p>Retry once the server is back online, or open Settings to check the server address.</p>
+        {/if}
       </div>
       <div class="modal-actions">
         <button type="button" onclick={onOpenSettingsClick}>

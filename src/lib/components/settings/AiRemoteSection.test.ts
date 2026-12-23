@@ -286,9 +286,88 @@ describe('AiRemoteSection', () => {
     });
 
     await waitFor(() =>
-      expect(mockUsePairedAiProvider).toHaveBeenCalledWith('ollama', 'qwen3:8b', undefined),
+      expect(mockUsePairedAiProvider).toHaveBeenCalledWith('ollama', 'qwen3:8b', undefined, undefined),
     );
     expect(mockApplyCommitted).toHaveBeenCalled();
+  });
+
+  it('passes translationModel: null to usePairedAiProvider when saved translation_model is stale on the target provider', async () => {
+    mockState.translation_model = 'stale-trans-model';
+    mockUsePairedAiProvider.mockResolvedValueOnce({
+      ...mockState,
+      ai_provider: 'ollama',
+      ai_model: 'qwen3:8b',
+      ocr_model: null,
+      translation_model: null,
+    });
+
+    const { container } = render(AiRemoteSection);
+    await waitFor(() => expect(screen.getByText(/Clinic Mac · Connected/)).toBeTruthy());
+
+    await fireEvent.change(container.querySelector('#ai-provider')!, {
+      target: { value: 'ollama' },
+    });
+
+    await waitFor(() =>
+      expect(mockUsePairedAiProvider).toHaveBeenCalledWith('ollama', 'qwen3:8b', undefined, null),
+    );
+  });
+
+  it('surfaces outer + inner warnings when saved translation_model is unavailable and warns on specialized translation models', async () => {
+    mockState.translation_model = 'retired-trans-model';
+    render(AiRemoteSection);
+
+    const outerWarn = await screen.findByText(/no longer offers your saved translation model/i);
+    expect(outerWarn.textContent).toContain('retired-trans-model');
+    expect(outerWarn.closest('details')).toBeNull();
+
+    cleanup();
+    mockState.translation_model = 'GLM-OCR-bf16';
+    render(AiRemoteSection);
+    const specializedWarn = await screen.findByText(/cannot reliably translate clinical conversations/i);
+    expect(specializedWarn.textContent).toContain('GLM-OCR-bf16');
+  });
+
+  it('only labels default_translation_model as Office server default when viewing the server active provider', async () => {
+    mockState.ai_provider = 'ollama';
+    mockState.ai_model = 'qwen3:8b';
+    mockGetRemoteAiCapabilities.mockResolvedValue(
+      makePairedCapabilities({
+        active_provider: 'omlx',
+        default_translation_model: 'qwen3:8b',
+        providers: [
+          {
+            id: 'ollama',
+            label: 'Ollama',
+            proxy_port: 11435,
+            available: true,
+            active: false,
+            running: true,
+            owned_by_pairing: true,
+            adoptable_from_pairing: false,
+            models: [{ id: 'qwen3:8b', name: 'qwen3:8b', clinical: true, ocr: false }],
+          },
+          {
+            id: 'omlx',
+            label: 'oMLX',
+            proxy_port: 8001,
+            available: true,
+            active: true,
+            running: true,
+            owned_by_pairing: true,
+            adoptable_from_pairing: false,
+            models: [{ id: 'qwen3:8b', name: 'qwen3:8b', clinical: true, ocr: false }],
+          },
+        ],
+      }),
+    );
+
+    const { container } = render(AiRemoteSection);
+    await waitFor(() => expect(screen.getByText(/Clinic Mac · Connected/)).toBeTruthy());
+    const transSelect = container.querySelector('#translation-model') as HTMLSelectElement;
+    const optionTexts = Array.from(transSelect.options).map((o) => o.textContent);
+    expect(optionTexts).toContain('qwen3:8b');
+    expect(optionTexts.some((t) => t?.includes('Office server default'))).toBe(false);
   });
 
   it('falls back to manual provider switch when picking a Local / custom provider while paired', async () => {

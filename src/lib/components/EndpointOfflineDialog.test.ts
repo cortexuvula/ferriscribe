@@ -190,11 +190,25 @@ describe('EndpointOfflineDialog component', () => {
     // OS-neutral copy — never mentions "Mac".
     expect(dialog.textContent).not.toMatch(/\bMac\b/i);
     expect(dialog.textContent).toContain('host computer');
+    // Default (recordingSaved omitted) preserves the recording-saved assurance.
+    expect(dialog.textContent).toContain('Your recording is saved.');
 
     // Escape closes the dialog and unregisters from the overlay stack.
     await fireEvent.keyDown(window, { key: 'Escape' });
     await expect(pending).resolves.toBe('cancel');
     expect(anyOverlayOpen()).toBe(false);
+  });
+
+  it('omits "Your recording is saved." when opened with recordingSaved: false (ephemeral translation)', async () => {
+    render(EndpointOfflineDialog, { onopenSettings: vi.fn() });
+    const pending = endpointOfflineStore.openAndWait(payload(), { recordingSaved: false });
+
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog.textContent).not.toContain('Your recording is saved');
+    expect(dialog.textContent).toContain('Retry once the server is back online');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await expect(pending).resolves.toBe('cancel');
   });
 
   it('respects topmost overlay ordering on Escape', async () => {
