@@ -148,7 +148,7 @@ pub struct BuildOptions {
     /// a missing mounted root is never conjured.
     pub staging_root: Option<PathBuf>,
     /// Injectable capacity observation (deterministic synthetic tests);
-    /// `None` → the real fs2-backed probe.
+    /// `None` → the real filesystem probe.
     pub capacity_probe: Option<std::sync::Arc<dyn crate::coverage::CapacityProbe>>,
     /// Injectable capture-phase observer (deterministic synthetic tests,
     /// same seam class as `capacity_probe`). Called at named phase
@@ -1772,6 +1772,61 @@ struct MembershipRow {
     evidence_category: Option<String>,
 }
 
+impl MembershipRow {
+    /// Resolve a capture candidate and the disposition to use if no regular
+    /// file is available. Sizing and capture must apply the same exclusions.
+    fn capture_path(&self, root: &Path) -> (Option<PathBuf>, RowDisposition) {
+        let raw = self.audio_path.as_deref().unwrap_or_default().trim();
+        let absent = match (
+            self.obligation.as_deref(),
+            self.placement.as_deref(),
+            self.lifecycle.as_deref(),
+        ) {
+            (Some("EXPLICIT_NONE"), _, _) => return (None, RowDisposition::AudioFree),
+            (Some("REQUIRED"), Some("REMOTE_DEFERRED"), _) => {
+                return (None, RowDisposition::RemoteExcluded);
+            }
+            (Some("REQUIRED"), Some("REQUIRED_HERE"), Some("PENDING")) => {
+                return (None, RowDisposition::PendingExcluded);
+            }
+            // A finalized local obligation applies even with a blank path.
+            (Some("REQUIRED"), Some("REQUIRED_HERE"), Some("FINALIZED")) => {
+                RowDisposition::MissingRequired
+            }
+            (Some("REQUIRED"), _, Some("FINALIZED")) if !raw.is_empty() => {
+                RowDisposition::MissingRequired
+            }
+            // Legacy or unrecognized evidence: capture a file if present.
+            _ => RowDisposition::Unknown,
+        };
+        // Path::join preserves absolute bindings and roots relative ones.
+        let path = (!raw.is_empty())
+            .then(|| root.join(raw))
+            .filter(|p| p.is_file());
+        (path, absent)
+    }
+}
+
+#[derive(Default)]
+struct AudioEstimate {
+    seen: std::collections::HashSet<PathBuf>,
+    bytes: u64,
+}
+
+impl AudioEstimate {
+    fn include(&mut self, canonical_file: &Path) -> BackupResult<()> {
+        if self.seen.insert(canonical_file.to_path_buf()) {
+            self.bytes = self
+                .bytes
+                .checked_add(fs::metadata(canonical_file)?.len())
+                .ok_or_else(|| {
+                    BackupError::Setup("capacity estimate overflow while sizing audio".into())
+                })?;
+        }
+        Ok(())
+    }
+}
+
 /// Read the coherent membership + evidence from the frozen encrypted DB
 /// copy: EVERY recordings row (including retained Trash), joined with
 /// local audio evidence state, plus the durable pending reservations.
@@ -1982,35 +2037,11 @@ fn build_snapshot_v4(
     let aes_key = keys::snapshot_aes_key(&opts.wrapping_key);
     let wav_key = file_crypto::derive_file_key(&opts.db_key);
     let payload_dir = snap_dir.join(PAYLOAD_DIR);
-    fs::create_dir_all(&payload_dir)?;
-
     let mut entries: Vec<ManifestEntry> = Vec::new();
     let mut total_bytes: u64 = 0;
 
-    // 1. Conservative capacity gate BEFORE payload allocation. Peak
-    // estimate: the DB copy (fresh salt each VACUUM — assume up to 2x
-    // source size), the private audio copies, and a same-volume
-    // re-pull/assemble pass (another audio-sized copy), plus headroom.
-    // Integer overflow is a refusal, not a wraparound.
-    let src_db_len = fs::metadata(&opts.db_path)?.len();
-    let mut audio_estimate: u64 = 0;
-    for entry in fs::read_dir(&opts.recordings_dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            audio_estimate = audio_estimate
-                .checked_add(entry.metadata()?.len())
-                .ok_or_else(|| {
-                    BackupError::Setup("capacity estimate overflow while sizing audio".into())
-                })?;
-        }
-    }
-    let headroom: u64 = 64 * 1024 * 1024;
-    let estimated_peak = src_db_len
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(audio_estimate))
-        .and_then(|v| v.checked_mul(2))
-        .and_then(|v| v.checked_add(headroom))
-        .ok_or_else(|| BackupError::Setup("capacity estimate overflow".into()))?;
+    // 1. Observe once before allocating. Reserve up to twice the DB size
+    // for VACUUM, then double the whole payload for same-volume reassembly.
     let probe: std::sync::Arc<dyn crate::coverage::CapacityProbe> = opts
         .capacity_probe
         .clone()
@@ -2021,18 +2052,31 @@ fn build_snapshot_v4(
             stage_root.display()
         ))
     })?;
-    if available < estimated_peak {
-        return Err(BackupError::Setup(format!(
-            "insufficient space on {}: estimated peak need ~{} bytes (db copy + private audio \
-             copies + re-pull pass + headroom), available {} — refusing before allocating; \
-             existing recovery points are untouched",
-            stage_root.display(),
-            estimated_peak,
-            available
-        )));
-    }
+    let check_capacity = |db_size: u64, audio_estimate: u64| -> BackupResult<()> {
+        let headroom = 64 * 1024 * 1024;
+        let estimated_peak = db_size
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(audio_estimate))
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_add(headroom))
+            .ok_or_else(|| BackupError::Setup("capacity estimate overflow".into()))?;
+        if available < estimated_peak {
+            return Err(BackupError::Setup(format!(
+                "insufficient space on {}: estimated peak need ~{} bytes (db copy + private audio \
+                 copies + re-pull pass + headroom), available {} — refusing before allocating; \
+                 existing recovery points are untouched",
+                stage_root.display(),
+                estimated_peak,
+                available
+            )));
+        }
+        Ok(())
+    };
+    let src_db_len = fs::metadata(&opts.db_path)?.len();
+    check_capacity(src_db_len, 0)?;
 
     // 2. Coherent DB copy (VACUUM INTO under the capture guard).
+    fs::create_dir_all(&payload_dir)?;
     let db_staged = payload_dir.join("db-copy.tmp");
     medical_db::snapshot_db_to(&opts.db_path, opts.db_key, &db_staged)?;
     let db_bytes = fs::read(&db_staged)?;
@@ -2051,6 +2095,20 @@ fn build_snapshot_v4(
     // pending reservations).
     let (rows, reservations, recording_count) =
         read_membership(&payload_dir.join(&db_hash), opts.db_key)?;
+    let canonical_root = fs::canonicalize(&opts.recordings_dir)?;
+    let db_size = src_db_len.max(db_len);
+    let mut estimate = AudioEstimate::default();
+    for row in &rows {
+        // Leave binding errors to capture so it retains its precise refusals.
+        if let (Some(path), _) = row.capture_path(&opts.recordings_dir)
+            && let Ok(file) = fs::canonicalize(path)
+            && file.starts_with(&canonical_root)
+        {
+            estimate.include(&file)?;
+        }
+    }
+    check_capacity(db_size, estimate.bytes)?;
+    drop(estimate);
     if let Some(observer) = &opts.capture_observer {
         // Deterministic barrier point: everything published after this
         // runs against the LIVE DB/files only — the frozen membership of
@@ -2059,81 +2117,22 @@ fn build_snapshot_v4(
     }
 
     // 4. DB-derived per-row coverage + private copies.
-    let canonical_root = std::fs::canonicalize(&opts.recordings_dir)?;
+    let mut capture_size = AudioEstimate::default();
     let mut coverage_entries: Vec<AudioCoverageEntry> = Vec::new();
     let mut staged_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in rows {
+        let (resolved, absent) = row.capture_path(&opts.recordings_dir);
         let mut entry = AudioCoverageEntry {
             recording_uuid: row.recording_uuid.clone(),
             generation: row.generation.clone(),
             evidence_category: row.evidence_category.clone(),
-            disposition: RowDisposition::Unknown.as_wire().to_string(),
+            disposition: absent.as_wire().to_string(),
             restored_path: None,
             source_rel_path: None,
             payload_sha256: None,
             payload_len: None,
         };
-        let has_audio_path = row
-            .audio_path
-            .as_deref()
-            .is_some_and(|p| !p.trim().is_empty());
-        let want_capture = match (
-            row.obligation.as_deref(),
-            row.placement.as_deref(),
-            row.lifecycle.as_deref(),
-        ) {
-            // Explicit none: audio-free by intent.
-            (Some("EXPLICIT_NONE"), _, _) => {
-                entry.disposition = RowDisposition::AudioFree.as_wire().into();
-                false
-            }
-            // Positively remote-deferred: excluded and counted.
-            (Some("REQUIRED"), Some("REMOTE_DEFERRED"), _) => {
-                entry.disposition = RowDisposition::RemoteExcluded.as_wire().into();
-                false
-            }
-            // Required here, still pending: excluded and counted.
-            (Some("REQUIRED"), Some("REQUIRED_HERE"), Some("PENDING")) => {
-                entry.disposition = RowDisposition::PendingExcluded.as_wire().into();
-                false
-            }
-            // Required here + finalized: must be captured (even if audio_path
-            // is empty/whitespace, classify MissingRequired rather than Unknown).
-            (Some("REQUIRED"), Some("REQUIRED_HERE"), Some("FINALIZED")) => true,
-            // Unknown lifecycle / legacy rows: capture only when a non-empty
-            // audio path is present.
-            (Some("REQUIRED"), Some("REQUIRED_HERE"), Some("UNKNOWN"))
-            | (Some("REQUIRED"), Some("UNKNOWN"), _)
-            | (None, _, _)
-            | (Some("UNKNOWN"), _, _)
-            // Unrecognized/foreign values: no coherent evidence — treat
-            // as legacy (capture only if a path is present).
-            | (Some(_), _, _) => has_audio_path,
-        };
-        if want_capture {
-            let raw = row.audio_path.as_deref().map(str::trim).unwrap_or("");
-            let resolved = if raw.is_empty() {
-                None
-            } else {
-                let path = PathBuf::from(raw);
-                Some(if path.is_absolute() {
-                    path
-                } else {
-                    opts.recordings_dir.join(path)
-                })
-            };
-            let Some(resolved) = resolved.filter(|p| p.is_file()) else {
-                // Absent, empty/whitespace, or non-regular-file (e.g. dir):
-                // REQUIRED+FINALIZED is missing required audio (DEVICE cannot
-                // qualify); absent legacy stays UNKNOWN.
-                if row.obligation.as_deref() == Some("REQUIRED")
-                    && row.lifecycle.as_deref() == Some("FINALIZED")
-                {
-                    entry.disposition = RowDisposition::MissingRequired.as_wire().into();
-                }
-                coverage_entries.push(entry);
-                continue;
-            };
+        if let Some(resolved) = resolved {
             let canonical_file = std::fs::canonicalize(&resolved).map_err(|e| {
                 BackupError::Setup(format!(
                     "cannot canonicalize audio binding for recording {}: {e}",
@@ -2151,6 +2150,10 @@ fn build_snapshot_v4(
                     safe_recording_id_prefix(&row.recording_uuid)
                 )));
             }
+            // A filesystem outside the app's mutation guard can expose a
+            // previously unavailable or larger file between the two passes.
+            capture_size.include(&canonical_file)?;
+            check_capacity(db_size, capture_size.bytes)?;
             // Private inode copy + identity validation + hash.
             let tmp = payload_dir.join(format!(".audio-{}", uuid::Uuid::new_v4().simple()));
             let (hash, len) = copy_private_hashchecked(&canonical_file, &tmp, &row.recording_uuid)?;
@@ -5161,6 +5164,113 @@ mod stage03_tests {
                 .as_ref()
                 .is_some_and(|s| s.device_qualifies()),
             "retry after barrier release fully qualifies"
+        );
+    }
+
+    #[test]
+    fn g4_capacity_ignores_unreferenced_audio() {
+        let src = rich_source(false);
+        let dest = tempfile::tempdir().unwrap();
+        let decoy = fs::File::create(src.recordings.join("unreferenced.enc")).unwrap();
+        decoy.set_len(4 * 1024 * 1024).unwrap();
+
+        let audio: u64 = ["finalized.enc", "legacy.enc", "trash.enc"]
+            .iter()
+            .map(|name| fs::metadata(src.recordings.join(name)).unwrap().len())
+            .sum();
+        let db_peak = 4 * fs::metadata(&src.db_path).unwrap().len() + 64 * 1024 * 1024;
+        let available = db_peak + 2 * audio + 1024 * 1024;
+        // The old top-level scan charged the decoy twice, exceeding this budget.
+        assert!(available < db_peak + 2 * decoy.metadata().unwrap().len());
+        let opts = BuildOptions {
+            capacity_probe: Some(std::sync::Arc::new(FixedCapacity(Some(available)))),
+            ..v4_opts(&src, dest.path(), BackupScope::Device)
+        };
+        let lease = source_lease(src.data.path());
+        let receipt = build_snapshot(&opts, &lease).expect("only captured audio needs space");
+        assert_eq!(receipt.coverage_summary.unwrap().captured, 3);
+    }
+
+    #[test]
+    fn g4_capacity_refuses_nested_referenced_audio_and_preserves_history() {
+        struct NoCapture;
+        impl CaptureObserver for NoCapture {
+            fn membership_frozen(&self, _: u64) {
+                panic!("capacity refusal must precede the capture barrier");
+            }
+        }
+
+        let src = rich_source(false);
+        let dest = tempfile::tempdir().unwrap();
+        // A relative binding below the top level was invisible to read_dir.
+        let relative = PathBuf::from("nested/large.enc");
+        fs::create_dir(src.recordings.join("nested")).unwrap();
+        let key = file_crypto::derive_file_key(&src.db_key);
+        let blob = file_crypto::encrypt_bytes_with_key(&key, &vec![0; 2 * 1024 * 1024]).unwrap();
+        fs::write(src.recordings.join(&relative), &blob).unwrap();
+        let conn = rusqlite::Connection::open(&src.db_path).unwrap();
+        medical_db::encryption::apply_pragma_key(&conn, &src.db_key).unwrap();
+        RecordingsRepo::insert(&conn, &Recording::new("large.enc", relative)).unwrap();
+        drop(conn);
+
+        let (prior, lease) = build_v4(&src, dest.path());
+        assert_eq!(prior.coverage_summary.unwrap().captured, 4);
+        let db_peak = 4 * fs::metadata(&src.db_path).unwrap().len() + 64 * 1024 * 1024;
+        let available = db_peak + 1024;
+        assert!(db_peak < available && available < db_peak + 2 * blob.len() as u64);
+        let opts = BuildOptions {
+            capacity_probe: Some(std::sync::Arc::new(FixedCapacity(Some(available)))),
+            capture_observer: Some(std::sync::Arc::new(NoCapture)),
+            ..v4_opts(&src, dest.path(), BackupScope::Device)
+        };
+        let err =
+            build_snapshot(&opts, &lease).expect_err("audio must exceed the remaining budget");
+        assert!(
+            matches!(&err, BackupError::Setup(msg) if msg.contains("insufficient space")),
+            "{err}"
+        );
+        let remaining: Vec<_> = fs::read_dir(dest.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let prior_dir = dest.path().join(prior.snapshot_id);
+        assert_eq!(
+            remaining.as_slice(),
+            std::slice::from_ref(&prior_dir),
+            "no partial snapshot or .tmp-* left behind"
+        );
+        verify_snapshot(&prior_dir, &opts.wrapping_key).expect("prior snapshot intact");
+    }
+
+    #[test]
+    fn g4_capacity_rechecks_audio_that_appears_after_sizing() {
+        struct LateAudio(PathBuf);
+        impl CaptureObserver for LateAudio {
+            fn membership_frozen(&self, _: u64) {
+                // Simulate a file becoming visible outside the app's capture guard.
+                fs::File::create(&self.0)
+                    .unwrap()
+                    .set_len(4 * 1024 * 1024)
+                    .unwrap();
+            }
+        }
+
+        let src = rich_source(false);
+        let path = src.recordings.join("legacy.enc");
+        fs::remove_file(&path).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let available = 4 * fs::metadata(&src.db_path).unwrap().len() + 65 * 1024 * 1024;
+        let opts = BuildOptions {
+            capacity_probe: Some(std::sync::Arc::new(FixedCapacity(Some(available)))),
+            capture_observer: Some(std::sync::Arc::new(LateAudio(path.clone()))),
+            ..v4_opts(&src, dest.path(), BackupScope::Device)
+        };
+        let lease = source_lease(src.data.path());
+        let err = build_snapshot(&opts, &lease).expect_err("late file exceeds budget");
+        assert!(path.is_file(), "initial capacity check must have passed");
+        assert!(
+            matches!(&err, BackupError::Setup(msg) if msg.contains("insufficient space")),
+            "{err}"
         );
     }
 
