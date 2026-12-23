@@ -160,6 +160,12 @@ impl ChatDocIndex {
         self.inner.is_none()
     }
 
+    /// Monotonic clear epoch stored on this slot (for post-merge integration tests).
+    #[cfg(test)]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Build the index without progress reporting.
     #[allow(dead_code)]
     pub(crate) async fn build(
@@ -614,6 +620,7 @@ impl ChatDocIndexInner {
 
 /// Lock-free, cancel-aware chart-review retrieval (P2-25), delegating to
 /// [`retrieve_excerpts_cancellable_with_progress`] without progress events.
+#[cfg(test)]
 pub(crate) async fn retrieve_excerpts_cancellable<F, Fut>(
     cache: &tokio::sync::Mutex<Option<ChatDocIndex>>,
     documents: &[ChatDocumentInput],

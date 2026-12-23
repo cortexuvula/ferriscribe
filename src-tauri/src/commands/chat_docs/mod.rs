@@ -26,25 +26,11 @@ use medical_core::error::AppResult;
 use super::chat::ChatDocumentInput;
 
 pub(crate) use embeddings::embeddings_for_dispatch;
-// Re-exported for crate-internal cross-boundary consumers (`chat.rs` post-merge)
-// and unit tests without triggering `-D warnings` before callers wire them.
-#[allow(unused_imports)]
-pub(crate) use embeddings::{
-    embeddings_for_bound, embeddings_for_config, embeddings_for_paired_endpoint,
-    resolve_embedding_model,
-};
-pub(crate) use index::{ChatDocIndex, clear_doc_index, retrieve_excerpts_cancellable};
-#[allow(unused_imports)]
 pub(crate) use index::{
-    IndexingProgressCallback, RetrievalResult, doc_set_key,
+    ChatDocIndex, IndexingProgressCallback, clear_doc_index,
     retrieve_excerpts_cancellable_with_progress,
 };
-#[cfg(test)]
-#[allow(unused_imports)]
-pub(crate) use query::build_excerpt_section;
 pub(crate) use query::{build_excerpt_section_with_mode, compose_retrieval_query};
-#[allow(unused_imports)]
-pub(crate) use query::{dedupe_names, sanitize_doc_name};
 
 /// Total document chars at or below which the full-documents (stuffing)
 /// mode is used; above it, retrieval. 96k chars = the frontend's
@@ -59,6 +45,20 @@ pub(crate) const MAX_RETRIEVAL_CHAR_LIMIT: usize = 5_000_000;
 
 const _: () = assert!(STUFFING_CHAR_LIMIT < MAX_RETRIEVAL_CHAR_LIMIT);
 
+/// Testable core of `chat_clear_documents`: cancels any active chat stream
+/// (3-tuple `(slot_id, stream_id, token)`) and drops the conversation document
+/// index with a monotonic epoch bump.
+pub(crate) async fn chat_clear_documents_inner(state: &crate::state::AppState) {
+    {
+        let slot = state.chat_stream_cancel.lock().await;
+        if let Some((_, id, token)) = slot.as_ref() {
+            tracing::info!(stream_id = %id, "chat_clear_documents: cancelling active stream");
+            token.cancel();
+        }
+    }
+    clear_doc_index(&state.chat_doc_index).await;
+}
+
 /// Drop the conversation document index (chart-review mode teardown) and
 /// cancel any active chat stream so in-flight indexing/streaming stops
 /// immediately and cannot re-install cleared PHI.
@@ -69,14 +69,7 @@ const _: () = assert!(STUFFING_CHAR_LIMIT < MAX_RETRIEVAL_CHAR_LIMIT);
 pub async fn chat_clear_documents(
     state: tauri::State<'_, crate::state::AppState>,
 ) -> AppResult<()> {
-    {
-        let slot = state.chat_stream_cancel.lock().await;
-        if let Some((id, token)) = slot.as_ref() {
-            tracing::info!(stream_id = %id, "chat_clear_documents: cancelling active stream");
-            token.cancel();
-        }
-    }
-    clear_doc_index(&state.chat_doc_index).await;
+    chat_clear_documents_inner(&state).await;
     Ok(())
 }
 

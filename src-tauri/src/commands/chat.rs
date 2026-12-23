@@ -269,6 +269,15 @@ struct ThinkingPayload {
     chars: usize,
 }
 
+/// Payload emitted (throttled) during chart-review document chunk indexing.
+/// PHI-safe: carries chunk counts only, never document content.
+#[derive(Debug, Clone, Serialize)]
+struct IndexingPayload {
+    stream_id: String,
+    done: usize,
+    total: usize,
+}
+
 /// Payload emitted once per `chat_stream` when documents are attached so the UI
 /// can indicate stuffing vs chart-review retrieval (and BM25-only fallback).
 #[derive(Debug, Clone, Serialize)]
@@ -655,17 +664,30 @@ async fn chat_stream_inner(
 
     // Document mode: stuff whole documents when they fit the context
     // budget; retrieve cited excerpts when they don't (chart-review
-    // scale — 300-600 page drops). See commands/chat_docs.rs.
-    // MERGE_HOOK: clear_doc_index + chat-indexing progress
+    // scale — 300-600 page drops). See commands/chat_docs/.
     let resolved_system = if doc_chars > chat_docs::STUFFING_CHAR_LIMIT {
         let base = resolve_system_prompt(system_prompt).expect("resolver always returns Some");
         let docs = documents.as_deref().expect("non-empty checked above");
-        let Some(retrieval) = chat_docs::retrieve_excerpts_cancellable(
+        let progress_emit = Arc::clone(&emit);
+        let progress_stream_id = stream_id.clone();
+        let on_progress: chat_docs::IndexingProgressCallback = Arc::new(move |done, total| {
+            emit_json(
+                &progress_emit,
+                "chat-indexing",
+                &IndexingPayload {
+                    stream_id: progress_stream_id.clone(),
+                    done,
+                    total,
+                },
+            );
+        });
+        let Some(retrieval) = chat_docs::retrieve_excerpts_cancellable_with_progress(
             &state.chat_doc_index,
             docs,
             &retrieval_query,
             || chat_docs::embeddings_for_dispatch(state, &cfg, bound_provider.as_ref()),
             &cancel,
+            Some(on_progress),
         )
         .await?
         else {
@@ -695,10 +717,10 @@ async fn chat_stream_inner(
         ));
         prompt
     } else {
-        // Drop any stale chart-review PHI index when returning to stuffing or
-        // plain-chat mode.
-        // MERGE_HOOK: clear_doc_index + chat-indexing progress
-        *state.chat_doc_index.lock().await = None;
+        // Drop any stale chart-review PHI index and bump its monotonic epoch
+        // tombstone when returning to stuffing or plain-chat mode so an
+        // in-flight build can never resurrect cleared PHI.
+        chat_docs::clear_doc_index(&state.chat_doc_index).await;
         if has_documents {
             emit_json(
                 &emit,
@@ -968,6 +990,7 @@ async fn chat_stream_inner(
 /// filter out events from a previous, still-draining stream:
 /// - `chat-token`          — for each text delta (`TokenPayload`)
 /// - `chat-thinking`       — throttled PHI-safe reasoning heartbeat (`ThinkingPayload`)
+/// - `chat-indexing`       — throttled PHI-safe chunk indexing progress (`IndexingPayload`)
 /// - `chat-retrieval-mode` — once when documents are attached (`RetrievalModePayload`)
 /// - `chat-done`           — exactly once when the stream finishes (`DonePayload`)
 /// - `chat-error`          — on error (`ErrorPayload`)
@@ -1990,5 +2013,168 @@ mod preflight_tests {
         let err = task.await.expect("join").expect_err("must cancel");
         assert!(matches!(err, AppError::Cancelled), "got {err:?}");
         assert!(state.chat_agent_cancels.lock().unwrap().is_empty());
+    }
+
+    /// Post-merge integration (H3 + H6 + L11):
+    /// 1. Chart-review retrieval (`doc_chars > STUFFING_CHAR_LIMIT`) emits
+    ///    `chat-indexing` `{ stream_id, done, total }` progress events and
+    ///    `chat-retrieval-mode` `{ stream_id, mode: "retrieval", bm25_only: false }`,
+    ///    installing the populated index into `state.chat_doc_index`.
+    /// 2. Switching back to non-retrieval chat calls `clear_doc_index`, dropping
+    ///    all PHI (`is_empty() == true`) and bumping the monotonic `epoch`.
+    /// 3. `chat_clear_documents_inner` cancels a 3-tuple `chat_stream_cancel`
+    ///    token and bumps the monotonic `epoch` again.
+    #[tokio::test]
+    async fn chat_stream_emits_chat_indexing_progress_and_non_retrieval_bumps_clear_epoch() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let emb_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let n = body["input"].as_array().map_or(1, Vec::len);
+                let data: Vec<_> = (0..n)
+                    .map(|idx| serde_json::json!({ "index": idx, "embedding": [1.0, 0.0] }))
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data }))
+            })
+            .mount(&emb_server)
+            .await;
+
+        let provider = Arc::new(ScriptedChatProvider::ok_stream(
+            "ollama",
+            vec![
+                Ok(StreamChunk::Delta {
+                    text: "TSH is 6.8".into(),
+                }),
+                Ok(StreamChunk::Done),
+            ],
+        ));
+        let mut config = AppConfig::default();
+        config.ai_provider = "ollama".to_string();
+        config.ollama_host = emb_server.address().ip().to_string();
+        config.ollama_port = emb_server.address().port();
+        config.ai_model = "test-model".to_string();
+        let (state, _tmp) =
+            crate::commands::generation::test_helpers::build_test_state_with_provider(
+                config,
+                "",
+                Arc::clone(&provider) as _,
+            )
+            .await;
+
+        // Oversized document (> 96_000 bytes) triggers chart-review retrieval mode.
+        let filler = "routine follow-up clinical progress note ".repeat(2_500);
+        let chart_text =
+            format!("{filler}\nEndocrine labs: TSH 6.8 mIU/L, levothyroxine 75 mcg daily.");
+        assert!(chart_text.len() > chat_docs::STUFFING_CHAR_LIMIT);
+
+        let (emit, events) = event_collector();
+        let sup = chat_stream_inner(
+            &state,
+            emit,
+            vec![user_msg("What is the patient's TSH?")],
+            None,
+            None,
+            Some(vec![ChatDocumentInput {
+                name: "chart.pdf".into(),
+                content: chart_text,
+            }]),
+            Some("s-rag-1".into()),
+            ChatStreamTimeouts::default(),
+        )
+        .await
+        .expect("retrieval stream starts")
+        .expect("supervisor spawned");
+        sup.await.expect("supervisor finishes");
+
+        {
+            let captured = events.lock().unwrap();
+            let indexing: Vec<_> = captured
+                .iter()
+                .filter(|(e, _)| e == "chat-indexing")
+                .collect();
+            assert!(
+                indexing.len() >= 2,
+                "expected start and completion chat-indexing events, got {indexing:?}"
+            );
+            assert_eq!(indexing[0].1["stream_id"], "s-rag-1");
+            assert_eq!(indexing[0].1["done"], 0);
+            let total = indexing[0].1["total"]
+                .as_u64()
+                .expect("numeric total chunks");
+            assert!(total >= 2, "oversized chart must span multiple chunks");
+            let last_idx = indexing.last().unwrap();
+            assert_eq!(last_idx.1["stream_id"], "s-rag-1");
+            assert_eq!(last_idx.1["done"], total);
+            assert_eq!(last_idx.1["total"], total);
+
+            let mode_events: Vec<_> = captured
+                .iter()
+                .filter(|(e, _)| e == "chat-retrieval-mode")
+                .collect();
+            assert_eq!(mode_events.len(), 1);
+            assert_eq!(mode_events[0].1["stream_id"], "s-rag-1");
+            assert_eq!(mode_events[0].1["mode"], "retrieval");
+            assert_eq!(mode_events[0].1["bm25_only"], false);
+        }
+
+        // Index is populated in memory at epoch 0.
+        let epoch_after_retrieval = {
+            let guard = state.chat_doc_index.lock().await;
+            let entry = guard.as_ref().expect("index cached after retrieval");
+            assert!(!entry.is_empty());
+            entry.epoch()
+        };
+        assert_eq!(epoch_after_retrieval, 0);
+
+        // Non-retrieval turn must call `clear_doc_index`, dropping PHI and bumping epoch.
+        let (emit2, _events2) = event_collector();
+        let sup2 = chat_stream_inner(
+            &state,
+            emit2,
+            vec![user_msg("Plain question without docs")],
+            None,
+            None,
+            None,
+            Some("s-plain-2".into()),
+            ChatStreamTimeouts::default(),
+        )
+        .await
+        .expect("plain stream starts")
+        .expect("supervisor spawned");
+        sup2.await.expect("supervisor finishes");
+
+        let epoch_after_non_retrieval = {
+            let guard = state.chat_doc_index.lock().await;
+            let entry = guard
+                .as_ref()
+                .expect("cleared epoch tombstone must be retained");
+            assert!(entry.is_empty(), "non-retrieval turn must drop cached PHI");
+            entry.epoch()
+        };
+        assert_eq!(
+            epoch_after_non_retrieval,
+            epoch_after_retrieval + 1,
+            "non-retrieval turn must bump monotonic clear epoch"
+        );
+
+        // `chat_clear_documents_inner` must cancel a 3-tuple slot and bump epoch again.
+        let active_token = CancellationToken::new();
+        *state.chat_stream_cancel.lock().await =
+            Some((7, "s-active-3".into(), active_token.clone()));
+        chat_docs::chat_clear_documents_inner(&state).await;
+        assert!(
+            active_token.is_cancelled(),
+            "chat_clear_documents must cancel active 3-tuple stream token"
+        );
+        {
+            let guard = state.chat_doc_index.lock().await;
+            let entry = guard.as_ref().expect("tombstone present");
+            assert!(entry.is_empty());
+            assert_eq!(entry.epoch(), epoch_after_non_retrieval + 1);
+        }
     }
 }
