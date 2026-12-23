@@ -9,6 +9,28 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.96.1] — 2026-12-23 — Translation pipeline hardening (PHI safety, clinical accuracy, capture lifecycle, sharing & UX)
+
+Addresses all verified findings from an end-to-end security, clinical-accuracy,
+backend-lifecycle, and frontend-UX audit of FerriScribe's live translation
+pipeline:
+
+### Security
+- **Suppress `tts` crate trace logging (`src-tauri/src/lib.rs`):**
+  Added `build_env_filter_from` to strip explicit `tts`/`tts::*` overrides from `RUST_LOG` and unconditionally append `tts=off`, preventing upstream `tts-0.26.3`'s `log::trace!("speak({}, {})", ...)` from writing spoken PHI to logs even under `RUST_LOG=trace`.
+- **Private `0700`/`0600` utterance WAV handling & sweep durability (`crates/audio/src/capture.rs`, `src-tauri/src/commands/translation.rs`, `src-tauri/src/sweeps.rs`):**
+  Created `data_dir/translation` via `ensure_private_dir` (`0700`) inside `spawn_blocking`, added `start_capture_private` (`0600` + `O_CREAT | O_EXCL` refusing existing files and symlinks), held `recording_active = true` and `active_translation_wav` until *after* `spawn_blocking` stops the stream and shreds the WAV on every exit path, and updated `translation_wav_sweep` to shred crash leftovers immediately at boot and periodically in-session.
+- **Redact raw AI HTTP error bodies (`crates/ai-providers/src/openai_compat/methods.rs`):**
+  Replaced 200-char raw response body echoes on HTTP errors with `format_http_error`, emitting only validated ASCII `error.type`/`error.code` identifiers or plain HTTP status codes.
+
+### Fixed
+- **Core AI translation accuracy, thinking control & truncation (`crates/ai-providers/`, `crates/translation/`, `crates/core/`):**
+  Fixed `strip_leading_think_block` and `ThinkFilter` to strip prompt-injected `</think>` and `<thought>` blocks case-insensitively; cleared `reasoning_effort` on `AssistantPrefill` servers (LM Studio / oMLX) with automatic one-shot retry without prefill on template rejection or empty output; exposed `finish_reason` on `CompletionResponse` and optional per-request `timeout` (`60 s` for translation) on `CompletionRequest`; surfaced `finish_reason == "length"` truncations and reasoning-token exhaustion accurately without hardcoded `"LM Studio"` wording; hardened `AiTranslationProvider::translate` with full language names, `<source_text>` delimiters with escaping, and anti-injection rules; added `UrlCache::invalidate_url` for immediate LAN→Tailscale failover on `EndpointOffline`; expanded `supported_languages()` to 16 languages (`+el, nl, pl, vi`) to match onboarding.
+- **Backend session isolation, capture slot, TTS, STT & Office Server sharing (`src-tauri/src/commands/`, `crates/tts-providers/`, `crates/stt-providers/`, `crates/sharing/`):**
+  Protected the full capture-stop → WAV → STT → LLM → history-push pipeline with an atomic RAII `InFlightGuard` (`Arc<AtomicUsize>`) and snapshotted `(source_lang, target_lang)` to eliminate cross-patient contamination; replaced `Option<TranslationCapture>` with `TranslationCaptureSlot` (`Idle`/`Starting`/`Active`), added `translation_capture_cancel`, and exposed active capture status in `translation_get_session` for reload recovery; fixed BCP-47 subtag-boundary voice matching (`ko`≠`kok-IN`, `es`≠`est-EE`, `ar`≠`arn-CL`); initialized `LocalTtsProvider::try_new()` on the dedicated OS TTS thread under `catch_unwind` with voice caching, `TtsProvider::stop()`, and strict voice-error reporting (no sticky-voice fallback); wired Whisper hallucination filtering, `CaptureHealth` checks, `6,000`-char / `500`-entry bounds, local/remote Cohere parity, `delete_local_model` cache eviction, and `default_translation_model`/`translation_model` across sharing pairing, provider switching, unpair, and capability filtering.
+- **Frontend cross-tab safety, state races, RTL/a11y & clinical UX (`src/lib/pages/TranslateTab.svelte`, `RecordTab.svelte`, `StatusBar.svelte`, `EndpointOfflineDialog.svelte`, `AiRemoteSection.svelte`, `src/lib/stores/translation.svelte.ts`, `src/lib/api/translation.ts`, `src/App.svelte`):**
+  Switched `captureStop` to raw `invoke` (preventing non-idempotent offline Retry loss) and made `EndpointOfflineDialog` copy context-aware for ephemeral utterances; guarded `RecordTab` / Spacebar against active translation capture so patient context is never wiped and added live translation indicators to `StatusBar`; fixed equal-language/unmount select desync via local drafts, reactive `_busy` with typed-input preservation, `clear()` calling `captureCancel()`, `initPromise`/waveform/progress lifecycle guards, `App.svelte` teardown, wall-clock elapsed timing, RTL `dir="auto"`/`lang`, narrow-viewport wrapping, Cohere upfront warning, Swap Languages, Cancel Capture, language-labeled talk buttons, `AiRemoteSection` `translation_model` warnings, and new `TranslateTab.test.ts` + `RecordingHeader.test.ts` suites.
+
 ## [0.96.0] — 2026-12-22 — Desktop document export, cancellable generation, hybrid OCR, Chart Review RAG, & security/architecture hardening
 
 Delivers three coordinated engineering sprints plus an adversarial bug-review
