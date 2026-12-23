@@ -295,6 +295,7 @@ impl Database {
             let conn = pool.get().map_err(DbError::Pool)?;
             migrations::MigrationEngine::migrate(&conn)?;
             vectors::VectorsRepo::ensure_fts_repaired_once(&conn)?;
+            vectors::VectorsRepo::ensure_fts_update_trigger_scoped(&conn)?;
         }
         Ok(Self { pool })
     }
@@ -314,6 +315,7 @@ impl Database {
             let conn = pool.get().map_err(DbError::Pool)?;
             migrations::MigrationEngine::migrate(&conn)?;
             vectors::VectorsRepo::ensure_fts_repaired_once(&conn)?;
+            vectors::VectorsRepo::ensure_fts_update_trigger_scoped(&conn)?;
         }
         Ok(Self { pool })
     }
