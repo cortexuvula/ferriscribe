@@ -28,6 +28,43 @@ use super::wire::{
 /// consumer-side idle timeout (no data for N seconds), not this cap.
 const STREAM_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// Whether a JSON error identifier (`error.type` / `error.code`) is safe to
+/// include in an `AppError`: short, single-token ASCII identifier only.
+/// Never admits free-form prose (`error.message`) or echoed prompt fragments.
+fn is_safe_error_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+}
+
+/// Format a non-2xx HTTP error without echoing raw response body text (PHI
+/// defense-in-depth: a local inference server can echo malformed prompt
+/// snippets inside `error.message` or plain-text error bodies). Extracts only
+/// validated structured `error.type` / `error.code` identifiers when present.
+async fn format_http_error(status: reqwest::StatusCode, response: reqwest::Response) -> String {
+    let body = medical_core::http_error_body::read_error_body(response, 4096).await;
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
+        && let Some(err_obj) = json.get("error").and_then(|v| v.as_object())
+    {
+        let err_type = err_obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .filter(|s| is_safe_error_token(s));
+        let err_code = err_obj
+            .get("code")
+            .and_then(|v| v.as_str())
+            .filter(|s| is_safe_error_token(s));
+        return match (err_type, err_code) {
+            (Some(t), Some(c)) => format!("HTTP {status} (type={t}, code={c})"),
+            (Some(t), None) => format!("HTTP {status} (type={t})"),
+            (None, Some(c)) => format!("HTTP {status} (code={c})"),
+            (None, None) => format!("HTTP {status}"),
+        };
+    }
+    format!("HTTP {status}")
+}
+
 impl OpenAiCompatibleClient {
     /// Fetch the list of model IDs from the `/models` endpoint.
     ///
@@ -52,8 +89,8 @@ impl OpenAiCompatibleClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = medical_core::http_error_body::read_error_body(response, 200).await;
-            return Err(AppError::ai_provider(format!("HTTP {status}: {text}")));
+            let msg = format_http_error(status, response).await;
+            return Err(AppError::ai_provider(msg));
         }
 
         let resp: ModelsListResponse = response
@@ -93,15 +130,16 @@ impl OpenAiCompatibleClient {
         let url = format!("{}/chat/completions", self.base_url);
         let body = self.build_request(request);
 
-        let response =
-            crate::http_client::send_with_retry(&self.policy, || self.post_json(&url, &body))
-                .await
-                .map_err(|e| self.classify_send_error(e))?;
+        let response = crate::http_client::send_with_retry(&self.policy, || {
+            self.post_json_opt_timeout(&url, &body, request.timeout)
+        })
+        .await
+        .map_err(|e| self.classify_send_error(e))?;
 
         let status = response.status();
         if !status.is_success() {
-            let text = medical_core::http_error_body::read_error_body(response, 200).await;
-            return Err(AppError::ai_provider(format!("HTTP {status}: {text}")));
+            let msg = format_http_error(status, response).await;
+            return Err(AppError::ai_provider(msg));
         }
 
         // Read the full body on 2xx. Propagate body-read errors (e.g., total
@@ -128,29 +166,47 @@ impl OpenAiCompatibleClient {
             "AI completion response received"
         );
 
-        let finish_reason = resp
-            .choices
-            .first()
-            .and_then(|c| c.finish_reason.as_deref())
-            .unwrap_or("unknown");
-        let has_content = resp
+        let raw_had_content = resp
             .choices
             .first()
             .and_then(|c| c.message.as_ref())
-            .and_then(|m| m.content.as_ref())
-            .map(|c| !c.is_empty())
-            .unwrap_or(false);
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| !c.trim().is_empty());
+        let reasoning_len = resp
+            .choices
+            .first()
+            .and_then(|c| c.message.as_ref())
+            .map(|m| m.reasoning_len())
+            .unwrap_or(0);
 
-        if !has_content && finish_reason == "length" {
+        let parsed = self.parse_response(resp, &request.model);
+
+        if parsed.content.trim().is_empty() && parsed.finish_reason.as_deref() == Some("length") {
+            let provider_label = if self.provider_name.is_empty() {
+                "your AI provider"
+            } else {
+                &self.provider_name
+            };
+            // Either the server populated a separate reasoning field OR
+            // `raw_had_content` was non-empty before `strip_leading_think_block`
+            // discarded an unclosed inlined `<think>` / `<thought>` block.
+            if reasoning_len > 0 || raw_had_content {
+                return Err(AppError::ai_provider(format!(
+                    "Model '{}' exhausted its output token limit while reasoning (thinking) \
+                     and produced no final answer. Disable reasoning for this model in {}, \
+                     or choose a non-reasoning model.",
+                    request.model, provider_label,
+                )));
+            }
             return Err(AppError::ai_provider(format!(
                 "Model '{}' context window exceeded: the prompt is too long for the model, \
                  leaving no room for output. Try a model with a larger context window, \
-                 reduce the prompt size, or increase the model's context length in LM Studio.",
-                request.model,
+                 reduce the prompt size, or increase the model's context length in {}.",
+                request.model, provider_label,
             )));
         }
 
-        Ok(self.parse_response(resp, &request.model))
+        Ok(parsed)
     }
 
     /// Send a streaming chat completion request and return an SSE-backed stream.
@@ -195,8 +251,8 @@ impl OpenAiCompatibleClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = medical_core::http_error_body::read_error_body(response, 200).await;
-            return Err(AppError::ai_provider(format!("HTTP {status}: {text}")));
+            let msg = format_http_error(status, response).await;
+            return Err(AppError::ai_provider(msg));
         }
 
         let sse = parse_sse_response(response);
@@ -272,15 +328,16 @@ impl OpenAiCompatibleClient {
                 .collect(),
         );
 
-        let response =
-            crate::http_client::send_with_retry(&self.policy, || self.post_json(&url, &body))
-                .await
-                .map_err(|e| self.classify_send_error(e))?;
+        let response = crate::http_client::send_with_retry(&self.policy, || {
+            self.post_json_opt_timeout(&url, &body, request.timeout)
+        })
+        .await
+        .map_err(|e| self.classify_send_error(e))?;
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = medical_core::http_error_body::read_error_body(response, 200).await;
-            return Err(AppError::ai_provider(format!("HTTP {status}: {text}")));
+            let msg = format_http_error(status, response).await;
+            return Err(AppError::ai_provider(msg));
         }
 
         let resp: ChatResponse = response
@@ -431,6 +488,7 @@ mod tests {
             max_tokens: None,
             system_prompt: None,
             reasoning_effort: None,
+            timeout: None,
         }
     }
 
@@ -697,5 +755,172 @@ mod tests {
             "body-read timeout must not be masked as JSON parse error: {msg}"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_error_redacts_raw_body_and_extracts_only_safe_error_identifiers() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                    "message": "Patient Jane Doe metformin 500mg prompt echo"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = OpenAiCompatibleClient::new(
+            build_test_client(),
+            format!("{}/v1", server.uri()),
+            fast_policy(0),
+        );
+        let err = client
+            .complete(&make_retry_request())
+            .await
+            .expect_err("400 must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("400"), "{msg}");
+        assert!(msg.contains("type=invalid_request_error"), "{msg}");
+        assert!(msg.contains("code=model_not_found"), "{msg}");
+        assert!(!msg.contains("Jane Doe"), "PHI message leaked: {msg}");
+        assert!(!msg.contains("metformin"), "PHI message leaked: {msg}");
+    }
+
+    #[tokio::test]
+    async fn complete_distinguishes_reasoning_exhaustion_from_context_window_and_uses_provider_name()
+     {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Case 1: separate `reasoning_content` field exhausted `max_tokens`.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "qwen3:8b",
+                "choices": [{
+                    "message": {
+                        "content": "",
+                        "reasoning_content": "secret clinical thinking that hit the cap"
+                    },
+                    "finish_reason": "length"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = OpenAiCompatibleClient::new_with_bearer_and_name(
+            build_test_client(),
+            format!("{}/v1", server.uri()),
+            fast_policy(0),
+            None,
+            "Ollama",
+        );
+        let err = client
+            .complete(&make_retry_request())
+            .await
+            .expect_err("reasoning exhaustion must error");
+        let msg = err.to_string();
+        assert!(msg.contains("reasoning"), "{msg}");
+        assert!(msg.contains("Ollama"), "{msg}");
+        assert!(!msg.contains("LM Studio"), "{msg}");
+        assert!(!msg.contains("secret clinical"), "reasoning leaked: {msg}");
+
+        // Case 2: unclosed inlined `<think>` stripped to empty with `finish_reason: "length"`.
+        let server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "qwen3:8b",
+                "choices": [{
+                    "message": { "content": "<think>still reasoning when cut off" },
+                    "finish_reason": "length"
+                }]
+            })))
+            .mount(&server2)
+            .await;
+        let client2 = OpenAiCompatibleClient::new_with_bearer_and_name(
+            build_test_client(),
+            format!("{}/v1", server2.uri()),
+            fast_policy(0),
+            None,
+            "oMLX",
+        );
+        let err2 = client2
+            .complete(&make_retry_request())
+            .await
+            .expect_err("unclosed think hitting length must error");
+        let msg2 = err2.to_string();
+        assert!(msg2.contains("reasoning"), "{msg2}");
+        assert!(msg2.contains("oMLX"), "{msg2}");
+
+        // Case 3: genuinely empty content + no reasoning + `finish_reason: "length"` -> context window.
+        let server3 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "llama3:8b",
+                "choices": [{
+                    "message": { "content": "" },
+                    "finish_reason": "length"
+                }]
+            })))
+            .mount(&server3)
+            .await;
+        let client3 = OpenAiCompatibleClient::new_with_bearer_and_name(
+            build_test_client(),
+            format!("{}/v1", server3.uri()),
+            fast_policy(0),
+            None,
+            "Ollama",
+        );
+        let err3 = client3
+            .complete(&make_retry_request())
+            .await
+            .expect_err("context window exhaustion must error");
+        let msg3 = err3.to_string();
+        assert!(msg3.contains("context window exceeded"), "{msg3}");
+        assert!(msg3.contains("Ollama"), "{msg3}");
+        assert!(!msg3.contains("LM Studio"), "{msg3}");
+    }
+
+    #[tokio::test]
+    async fn complete_honors_per_request_timeout_override() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&server)
+            .await;
+
+        let client = OpenAiCompatibleClient::new(
+            build_test_client(), // client-level timeout is 5 s
+            format!("{}/v1", server.uri()),
+            fast_policy(0),
+        );
+        let mut req = make_retry_request();
+        req.timeout = Some(Duration::from_millis(150));
+
+        let started = std::time::Instant::now();
+        let err = client
+            .complete(&req)
+            .await
+            .expect_err("per-request timeout must trigger before client timeout");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "per-request timeout did not override client timeout: {:?}",
+            started.elapsed()
+        );
     }
 }

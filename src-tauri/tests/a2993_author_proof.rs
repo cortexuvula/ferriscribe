@@ -108,6 +108,7 @@ impl medical_core::traits::AiProvider for InputEditingProvider {
                 decode_tokens_per_second: None,
             },
             tool_calls: vec![],
+            finish_reason: None,
         })
     }
     async fn complete_stream(

@@ -207,6 +207,7 @@ fn build_image_ocr_request(image_data_url: &str, model: &str) -> CompletionReque
         // prevents reasoning VLMs from burning OCR_MAX_TOKENS or hitting the
         // 120 s per-file timeout on thinking tokens.
         reasoning_effort: Some(REASONING_EFFORT_DISABLE.to_string()),
+        timeout: None,
     }
 }
 
@@ -3390,6 +3391,7 @@ mod tests {
                 model: "mock-vision".to_string(),
                 usage: medical_core::types::ai::UsageInfo::default(),
                 tool_calls: vec![],
+                finish_reason: None,
             })
         }
         async fn complete_stream(

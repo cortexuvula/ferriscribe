@@ -517,7 +517,10 @@ fn assemble_capabilities(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .filter(|m| active_models.is_some_and(|models| models.iter().any(|entry| entry.id == *m)))
+        .filter(|m| {
+            active_models
+                .is_some_and(|models| models.iter().any(|entry| entry.id == *m && entry.clinical))
+        })
         .unwrap_or("")
         .to_string();
 
@@ -526,7 +529,10 @@ fn assemble_capabilities(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .filter(|m| active_models.is_some_and(|models| models.iter().any(|entry| entry.id == *m)))
+        .filter(|m| {
+            active_models
+                .is_some_and(|models| models.iter().any(|entry| entry.id == *m && entry.clinical))
+        })
         .map(str::to_string);
 
     let ocr = compute_ocr_capabilities(&providers, configured_ocr_model);
@@ -817,6 +823,54 @@ mod tests {
                 configured_on_server: true,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn specialized_models_are_never_advertised_as_default_or_translation_model() {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    { "id": "GLM-OCR-bf16", "model_type": "vlm" },
+                    { "id": "nomic-embed-text:latest" },
+                    { "id": "qwen3:4b", "model_type": "llm" }
+                ]
+            })))
+            .mount(&srv)
+            .await;
+
+        let defaults = Arc::new(tokio::sync::RwLock::new(ServerDefaults {
+            default_ai_provider: Some("omlx".into()),
+            default_ai_model: Some("GLM-OCR-bf16".into()),
+            default_ocr_model: Some("GLM-OCR-bf16".into()),
+            default_translation_model: Some("nomic-embed-text:latest".into()),
+        }));
+
+        let svc = AiCapabilitiesService::new(
+            readiness_with(&[UpstreamKind::Omlx]),
+            defaults,
+            AiUpstreamEndpoints {
+                ollama: AiUpstreamEndpoint::default(),
+                lmstudio: AiUpstreamEndpoint::default(),
+                omlx: AiUpstreamEndpoint {
+                    internal_port: Some(srv.address().port()),
+                    proxy_port: Some(8001),
+                },
+            },
+        );
+
+        let caps = svc.snapshot().await;
+        assert_eq!(
+            caps.default_model, "",
+            "specialized OCR model must not be advertised as default_model"
+        );
+        assert_eq!(
+            caps.default_translation_model, None,
+            "specialized embedding model must not be advertised as default_translation_model"
+        );
+        // OCR model is still legitimately advertised for OCR!
+        assert_eq!(caps.ocr.default_model.as_deref(), Some("GLM-OCR-bf16"));
     }
 
     #[tokio::test]

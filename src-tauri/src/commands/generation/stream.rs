@@ -188,6 +188,7 @@ pub(super) async fn stream_with_timeouts_and_cancel(
             model,
             usage,
             tool_calls: vec![],
+            finish_reason: None,
         },
         final_progress,
     ))
@@ -217,6 +218,7 @@ mod tests {
             max_tokens: None,
             system_prompt: None,
             reasoning_effort: None,
+            timeout: None,
         }
     }
 

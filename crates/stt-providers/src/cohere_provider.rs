@@ -43,23 +43,18 @@ impl CohereLocalSttProvider {
 }
 
 fn language_code(language: Option<&str>) -> AppResult<String> {
-    let code = language
-        .unwrap_or("")
-        .trim()
+    let raw = language.unwrap_or("").trim();
+    if !medical_core::types::settings::cohere_supports_language(raw) {
+        return Err(AppError::stt_provider(
+            "Cohere requires a supported explicit two-letter transcription language",
+        ));
+    }
+    let code = raw
         .split(['-', '_'])
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if ![
-        "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
-    ]
-    .contains(&code.as_str())
-    {
-        return Err(AppError::stt_provider(
-            "Cohere requires a supported explicit two-letter transcription language",
-        ));
-    }
     Ok(code)
 }
 

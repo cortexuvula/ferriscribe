@@ -60,8 +60,9 @@ impl LocalSttEngine {
     }
 }
 
-/// Languages Cohere Transcribe 2.0 accepts. Auto-detect and Hindi are not
-/// among them. Mirrors `COHERE_LANGUAGE_CODES` in `src/lib/types/index.ts`.
+/// Languages Cohere Transcribe 2.0 accepts. Auto-detect, Hindi (`hi`), and
+/// Russian (`ru`) are not among them. Mirrors `COHERE_LANGUAGE_CODES` in
+/// `src/lib/types/index.ts`.
 pub const COHERE_LANGUAGE_CODES: [&str; 14] = [
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
 ];

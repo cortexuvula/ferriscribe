@@ -95,17 +95,24 @@ impl TranslationSession {
 
     /// Adds a translated entry to the session history.
     ///
+    /// Under [`TranslationMode::Bidirectional`]:
     /// - `Provider` utterances are translated from `source_lang` → `target_lang`.
     /// - `Patient` utterances are translated from `target_lang` → `source_lang`.
+    ///
+    /// Under [`TranslationMode::OneWay`], all entries flow `source_lang` → `target_lang`.
     pub fn add_entry(
         &mut self,
         original: impl Into<String>,
         translated: impl Into<String>,
         speaker: Speaker,
     ) {
-        let (entry_source, entry_target) = match speaker {
-            Speaker::Provider => (self.source_lang.clone(), self.target_lang.clone()),
-            Speaker::Patient => (self.target_lang.clone(), self.source_lang.clone()),
+        let (entry_source, entry_target) = match (&self.mode, &speaker) {
+            (TranslationMode::OneWay, _) | (TranslationMode::Bidirectional, Speaker::Provider) => {
+                (self.source_lang.clone(), self.target_lang.clone())
+            }
+            (TranslationMode::Bidirectional, Speaker::Patient) => {
+                (self.target_lang.clone(), self.source_lang.clone())
+            }
         };
 
         self.history.push(TranslationEntry {
@@ -184,6 +191,18 @@ mod tests {
         assert_eq!(patient_entry.target_lang, "en");
         assert_eq!(patient_entry.original, "Me duele la cabeza");
         assert_eq!(patient_entry.translated, "My head hurts");
+    }
+
+    #[test]
+    fn one_way_mode_keeps_source_to_target_direction_for_all_speakers() {
+        let mut session = TranslationSession::new("en", "es", TranslationMode::OneWay);
+        session.add_entry("Hello", "Hola", Speaker::Provider);
+        session.add_entry("Follow up", "Seguimiento", Speaker::Patient);
+
+        assert_eq!(session.history[0].source_lang, "en");
+        assert_eq!(session.history[0].target_lang, "es");
+        assert_eq!(session.history[1].source_lang, "en");
+        assert_eq!(session.history[1].target_lang, "es");
     }
 
     #[test]

@@ -4382,6 +4382,7 @@ mod cohere_persistence_tests {
                 model: "qwen3:8b".into(),
                 usage: medical_core::types::UsageInfo::default(),
                 tool_calls: Vec::new(),
+                finish_reason: None,
             })
         }
 

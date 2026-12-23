@@ -169,6 +169,21 @@ impl UrlCache {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         *self.slot.lock().await = None;
     }
+
+    /// Evict the cached URL if it still matches `failed_url` (e.g. after an
+    /// `EndpointOffline` transport error when roaming off clinic LAN), so the
+    /// next call re-probes LAN → Tailscale immediately instead of hitting the
+    /// dead address for the rest of the 30 s TTL.
+    async fn invalidate_url(&self, failed_url: &str) {
+        let mut guard = self.slot.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|(_, entry)| entry.url == failed_url)
+        {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+            *guard = None;
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -263,26 +278,60 @@ pub struct ProviderMeta {
 /// Apply [`ThinkingControl`] to an outgoing request when the route disables
 /// thinking, or when the request itself opts out by carrying
 /// `reasoning_effort: "none"`.
+///
+/// Returns `true` iff an assistant `<think>`-prefill message was appended
+/// (used by [`BoundAiProvider`] to fall back cleanly without prefill if a
+/// non-thinking model's chat template rejects the trailing assistant turn or
+/// emits an empty completion).
 fn apply_thinking_control_for(
     strategy: ThinkingControl,
     thinking_disabled: bool,
     request: &mut CompletionRequest,
-) {
+) -> bool {
     let request_opts_out = request.reasoning_effort.as_deref() == Some(REASONING_EFFORT_DISABLE);
     if !thinking_disabled && !request_opts_out {
-        return;
+        return false;
     }
     match strategy {
         ThinkingControl::ReasoningEffortNone => {
             request.reasoning_effort = Some(REASONING_EFFORT_DISABLE.into());
+            false
         }
         ThinkingControl::AssistantPrefill => {
+            // Clear `reasoning_effort` on prefill-strategy servers so strict
+            // OpenAI-compatible proxies/templates never 400 on the parameter.
+            if request_opts_out {
+                request.reasoning_effort = None;
+            }
+            // Never append a second trailing assistant turn (violates strict
+            // user/assistant role alternation).
+            if matches!(
+                request.messages.last().map(|m| &m.role),
+                Some(Role::Assistant)
+            ) {
+                return false;
+            }
             request.messages.push(Message {
                 role: Role::Assistant,
                 content: MessageContent::Text(THINKING_PREFILL.into()),
                 tool_calls: vec![],
             });
+            true
         }
+    }
+}
+
+/// Whether an `AppError::AiProvider` indicates a chat-template / bad-request
+/// rejection (HTTP 400/422/500) that could stem from an injected assistant
+/// prefill on a non-thinking model.
+fn is_prefill_rejection_error(err: &AppError) -> bool {
+    match err {
+        AppError::AiProvider { message, .. } => {
+            message.starts_with("HTTP 400")
+                || message.starts_with("HTTP 422")
+                || message.starts_with("HTTP 500")
+        }
+        _ => false,
     }
 }
 
@@ -432,13 +481,13 @@ impl LocalOpenAiProvider {
     }
 
     #[cfg(test)]
-    fn apply_thinking_control(&self, request: &mut CompletionRequest) {
+    fn apply_thinking_control(&self, request: &mut CompletionRequest) -> bool {
         let disabled = self
             .route
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .thinking_disabled;
-        apply_thinking_control_for(self.meta.thinking, disabled, request);
+        apply_thinking_control_for(self.meta.thinking, disabled, request)
     }
 
     /// Override the remote endpoint used for LAN/Tailscale resolution.
@@ -602,8 +651,19 @@ impl BoundAiProvider {
         ))
     }
 
-    fn apply_thinking_control(&self, request: &mut CompletionRequest) {
-        apply_thinking_control_for(self.meta.thinking, self.route.thinking_disabled, request);
+    fn apply_thinking_control(&self, request: &mut CompletionRequest) -> bool {
+        apply_thinking_control_for(self.meta.thinking, self.route.thinking_disabled, request)
+    }
+
+    async fn invalidate_on_offline<T>(
+        &self,
+        resolved_url: &str,
+        result: AppResult<T>,
+    ) -> AppResult<T> {
+        if matches!(result, Err(AppError::EndpointOffline { .. })) {
+            self.url_cache.invalidate_url(resolved_url).await;
+        }
+        result
     }
 }
 
@@ -634,12 +694,15 @@ impl AiProvider for BoundAiProvider {
 
     async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
         let client = self.client_for_call().await?;
+        let resolved_url = client.base_url.clone();
         // Errors propagate instead of substituting a placeholder list:
         // callers (Settings → Models, the pair flow) must be able to tell
         // "server unreachable" apart from a real list, and the offline
         // error already carries the endpoint URL so the UI can tell the
         // user exactly what isn't running.
-        let ids = client.list_models().await?;
+        let ids = self
+            .invalidate_on_offline(&resolved_url, client.list_models().await)
+            .await?;
         let mut models: Vec<ModelInfo> = ids
             .into_iter()
             .map(|id| ModelInfo {
@@ -660,8 +723,30 @@ impl AiProvider for BoundAiProvider {
 
     async fn complete(&self, mut request: CompletionRequest) -> AppResult<CompletionResponse> {
         let client = self.client_for_call().await?;
-        self.apply_thinking_control(&mut request);
-        client.complete(&request).await
+        let resolved_url = client.base_url.clone();
+        let prefill_injected = self.apply_thinking_control(&mut request);
+        let first = self
+            .invalidate_on_offline(&resolved_url, client.complete(&request).await)
+            .await;
+        if prefill_injected {
+            let should_retry_plain = match &first {
+                Err(e) => is_prefill_rejection_error(e),
+                Ok(resp) => resp.content.trim().is_empty() && resp.tool_calls.is_empty(),
+            };
+            if should_retry_plain {
+                tracing::debug!(
+                    provider = self.meta.id,
+                    model = %request.model,
+                    "Assistant prefill rejected or produced empty content; retrying once without prefill"
+                );
+                request.messages.pop();
+                request.reasoning_effort = None;
+                return self
+                    .invalidate_on_offline(&resolved_url, client.complete(&request).await)
+                    .await;
+            }
+        }
+        first
     }
 
     async fn complete_stream(
@@ -669,8 +754,25 @@ impl AiProvider for BoundAiProvider {
         mut request: CompletionRequest,
     ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>> {
         let client = self.client_for_call().await?;
-        self.apply_thinking_control(&mut request);
-        let pinned = client.complete_stream(&request).await?;
+        let resolved_url = client.base_url.clone();
+        let prefill_injected = self.apply_thinking_control(&mut request);
+        let first = self
+            .invalidate_on_offline(&resolved_url, client.complete_stream(&request).await)
+            .await;
+        let pinned = match first {
+            Err(ref e) if prefill_injected && is_prefill_rejection_error(e) => {
+                tracing::debug!(
+                    provider = self.meta.id,
+                    model = %request.model,
+                    "Assistant prefill rejected on stream; retrying once without prefill"
+                );
+                request.messages.pop();
+                request.reasoning_effort = None;
+                self.invalidate_on_offline(&resolved_url, client.complete_stream(&request).await)
+                    .await?
+            }
+            other => other?,
+        };
         Ok(Box::new(pinned))
     }
 
@@ -680,11 +782,34 @@ impl AiProvider for BoundAiProvider {
         tools: Vec<ToolDef>,
     ) -> AppResult<ToolCompletionResponse> {
         let client = self.client_for_call().await?;
+        let resolved_url = client.base_url.clone();
         // Same thinking control as complete/complete_stream — the agent
         // orchestrator's tool loop goes through this method, and a thinking
         // model would burn minutes of reasoning on every iteration.
-        self.apply_thinking_control(&mut request);
-        client.complete_with_tools(&request, tools).await
+        let prefill_injected = self.apply_thinking_control(&mut request);
+        let first = self
+            .invalidate_on_offline(
+                &resolved_url,
+                client.complete_with_tools(&request, tools.clone()).await,
+            )
+            .await;
+        match first {
+            Err(ref e) if prefill_injected && is_prefill_rejection_error(e) => {
+                tracing::debug!(
+                    provider = self.meta.id,
+                    model = %request.model,
+                    "Assistant prefill rejected on tool call; retrying once without prefill"
+                );
+                request.messages.pop();
+                request.reasoning_effort = None;
+                self.invalidate_on_offline(
+                    &resolved_url,
+                    client.complete_with_tools(&request, tools).await,
+                )
+                .await
+            }
+            other => other,
+        }
     }
 }
 
@@ -1068,7 +1193,175 @@ mod tests {
         );
         let prefill = req.messages.last().expect("prefill present");
         assert!(matches!(prefill.role, Role::Assistant));
-        assert_eq!(req.reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(
+            req.reasoning_effort, None,
+            "AssistantPrefill must clear reasoning_effort so strict servers do not 400"
+        );
+    }
+
+    #[test]
+    fn prefill_strategy_skips_when_last_message_is_already_assistant() {
+        let p =
+            LocalOpenAiProvider::new(&lmstudio::META, None, false, None, RetryConfig::default())
+                .expect("build");
+        p.set_thinking_disabled(true);
+        let mut req = offline_tests::minimal_request("gemma-3-4b");
+        req.messages.push(Message {
+            role: Role::Assistant,
+            content: MessageContent::Text("existing".into()),
+            tool_calls: vec![],
+        });
+        req.reasoning_effort = Some(REASONING_EFFORT_DISABLE.into());
+        assert!(!p.apply_thinking_control(&mut req));
+        assert_eq!(req.messages.len(), 2, "must not duplicate assistant turn");
+        assert_eq!(req.reasoning_effort, None);
+    }
+
+    #[tokio::test]
+    async fn prefill_strategy_retries_without_prefill_on_400_and_empty_content() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        // Case 1: strict chat template rejects trailing assistant message with 400.
+        let server = MockServer::start().await;
+        struct RejectPrefill;
+        impl Respond for RejectPrefill {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let msgs = body["messages"].as_array().unwrap();
+                if msgs.last().and_then(|m| m["role"].as_str()) == Some("assistant") {
+                    ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "error": { "type": "invalid_request_error", "code": "template_error" }
+                    }))
+                } else {
+                    assert!(
+                        body.get("reasoning_effort").is_none(),
+                        "fallback request must not send reasoning_effort"
+                    );
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "model": "llama-3.2-3b",
+                        "choices": [{"message": {"content": "Hola"}, "finish_reason": "stop"}]
+                    }))
+                }
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(RejectPrefill)
+            .mount(&server)
+            .await;
+
+        let policy = RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        };
+        let p = LocalOpenAiProvider::new(&lmstudio::META, Some(&server.uri()), false, None, policy)
+            .expect("build");
+        let mut req = offline_tests::minimal_request("llama-3.2-3b");
+        req.reasoning_effort = Some(REASONING_EFFORT_DISABLE.into());
+        let resp = p
+            .complete(req)
+            .await
+            .expect("should recover by retrying without prefill");
+        assert_eq!(resp.content, "Hola");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        // Case 2: non-thinking model returns empty content after prefill.
+        let server2 = MockServer::start().await;
+        struct EmptyOnPrefill;
+        impl Respond for EmptyOnPrefill {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let msgs = body["messages"].as_array().unwrap();
+                let content = if msgs.last().and_then(|m| m["role"].as_str()) == Some("assistant") {
+                    ""
+                } else {
+                    "Bonjour"
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "model": "gemma-3-4b",
+                    "choices": [{"message": {"content": content}, "finish_reason": "stop"}]
+                }))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(EmptyOnPrefill)
+            .mount(&server2)
+            .await;
+
+        let p2 = LocalOpenAiProvider::new(
+            &crate::omlx::META,
+            Some(&server2.uri()),
+            false,
+            None,
+            RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            },
+        )
+        .expect("build");
+        let mut req2 = offline_tests::minimal_request("gemma-3-4b");
+        req2.reasoning_effort = Some(REASONING_EFFORT_DISABLE.into());
+        let resp2 = p2
+            .complete(req2)
+            .await
+            .expect("should recover on empty prefill response");
+        assert_eq!(resp2.content, "Bonjour");
+        assert_eq!(server2.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn endpoint_offline_invalidates_cached_url_so_next_call_reprobes() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let p = LocalOpenAiProvider::new(
+            &ollama::META,
+            None,
+            false,
+            None,
+            RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            },
+        )
+        .expect("build");
+        p.set_endpoint(
+            Some(RemoteEndpoint {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                port,
+                bearer: None,
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Warm the 30 s URL cache while the port is open.
+        let cached_url = p.current_base_url().await.expect("initial resolve");
+        assert!(cached_url.contains(&port.to_string()));
+        assert!(p.url_cache.slot.lock().await.is_some());
+
+        // Close the listener so the cached URL becomes dead.
+        drop(listener);
+
+        let err = p
+            .complete(offline_tests::minimal_request("llama3:8b"))
+            .await
+            .expect_err("dead cached endpoint must fail with EndpointOffline");
+        assert!(
+            matches!(err, AppError::EndpointOffline { .. }),
+            "expected EndpointOffline, got {err:?}"
+        );
+        // The dead URL must have been evicted immediately (not held for 30 s).
+        assert!(
+            p.url_cache.slot.lock().await.is_none(),
+            "EndpointOffline must evict the cached dead URL"
+        );
     }
 
     /// Regression (request-level opt-out): the same opt-out on the
@@ -1575,6 +1868,7 @@ mod offline_tests {
             max_tokens: Some(10),
             system_prompt: None,
             reasoning_effort: None,
+            timeout: None,
         }
     }
 

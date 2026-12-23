@@ -203,6 +203,7 @@ async fn llm_keepalive_ping(provider: Arc<dyn AiProvider>, model: String) -> App
         max_tokens: Some(1),
         system_prompt: None,
         reasoning_effort: Some(medical_core::types::REASONING_EFFORT_DISABLE.to_string()),
+        timeout: None,
     };
     provider.complete(request).await.map(|_| ())
 }
@@ -997,6 +998,7 @@ mod tests {
                     decode_tokens_per_second: None,
                 },
                 tool_calls: Vec::new(),
+                finish_reason: None,
             })
         }
 
