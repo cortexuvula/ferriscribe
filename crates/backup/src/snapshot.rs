@@ -2052,18 +2052,21 @@ fn build_snapshot_v4(
             stage_root.display()
         ))
     })?;
-    let check_capacity = |db_size: u64, audio_estimate: u64| -> BackupResult<()> {
+    let capacity_overflow = || {
+        BackupError::Setup(format!(
+            "insufficient space on {}: capacity estimate overflow",
+            stage_root.display()
+        ))
+    };
+    let check_space = |bytes: Option<u64>| -> BackupResult<()> {
         let headroom = 64 * 1024 * 1024;
-        let estimated_peak = db_size
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(audio_estimate))
-            .and_then(|v| v.checked_mul(2))
+        let estimated_peak = bytes
             .and_then(|v| v.checked_add(headroom))
-            .ok_or_else(|| BackupError::Setup("capacity estimate overflow".into()))?;
+            .ok_or_else(capacity_overflow)?;
         if available < estimated_peak {
             return Err(BackupError::Setup(format!(
-                "insufficient space on {}: estimated peak need ~{} bytes (db copy + private audio \
-                 copies + re-pull pass + headroom), available {} — refusing before allocating; \
+                "insufficient space on {}: estimated peak need ~{} bytes including headroom, \
+                 available {} — refusing to continue; \
                  existing recovery points are untouched",
                 stage_root.display(),
                 estimated_peak,
@@ -2071,6 +2074,14 @@ fn build_snapshot_v4(
             )));
         }
         Ok(())
+    };
+    let check_capacity = |db_size: u64, audio_estimate: u64| {
+        check_space(
+            db_size
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(audio_estimate))
+                .and_then(|v| v.checked_mul(2)),
+        )
     };
     let src_db_len = fs::metadata(&opts.db_path)?.len();
     check_capacity(src_db_len, 0)?;
@@ -2117,7 +2128,8 @@ fn build_snapshot_v4(
     }
 
     // 4. DB-derived per-row coverage + private copies.
-    let mut capture_size = AudioEstimate::default();
+    let mut staged_audio_bytes = 0u64;
+    let mut staged_paths = std::collections::HashMap::<PathBuf, u64>::new();
     let mut coverage_entries: Vec<AudioCoverageEntry> = Vec::new();
     let mut staged_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in rows {
@@ -2150,10 +2162,17 @@ fn build_snapshot_v4(
                     safe_recording_id_prefix(&row.recording_uuid)
                 )));
             }
-            // A filesystem outside the app's mutation guard can expose a
-            // previously unavailable or larger file between the two passes.
-            capture_size.include(&canonical_file)?;
-            check_capacity(db_size, capture_size.bytes)?;
+            // The source can change between rows. A matching path and length
+            // only justify deferring the re-pull charge until we know the hash.
+            let next_len = fs::metadata(&canonical_file)?.len();
+            let with_tmp = staged_audio_bytes
+                .checked_add(next_len)
+                .ok_or_else(capacity_overflow)?;
+            if staged_paths.get(&canonical_file) == Some(&next_len) {
+                check_space(db_size.checked_mul(2).and_then(|v| v.checked_add(with_tmp)))?;
+            } else {
+                check_capacity(db_size, with_tmp)?;
+            }
             // Private inode copy + identity validation + hash.
             let tmp = payload_dir.join(format!(".audio-{}", uuid::Uuid::new_v4().simple()));
             let (hash, len) = copy_private_hashchecked(&canonical_file, &tmp, &row.recording_uuid)?;
@@ -2161,18 +2180,30 @@ fn build_snapshot_v4(
             if staged_hashes.contains(&hash) {
                 // Shared bytes across rows: one CAS blob, several
                 // logical mappings — dedup is not destructive.
-                let _ = fs::remove_file(&tmp);
+                fs::remove_file(&tmp)?;
             } else {
+                // Charge the actual copied length before retaining a new blob,
+                // including same-length replacements at a shared path.
+                let Some(next_staged) = staged_audio_bytes.checked_add(len) else {
+                    fs::remove_file(&tmp)?;
+                    return Err(capacity_overflow());
+                };
+                if let Err(err) = check_capacity(db_size, next_staged) {
+                    fs::remove_file(&tmp)?;
+                    return Err(err);
+                }
                 fs::rename(&tmp, &dest)?;
                 // Full AEAD authentication of THIS staged copy.
                 authenticate_staged_copy(&dest, &wav_key)?;
                 staged_hashes.insert(hash.clone());
+                staged_audio_bytes = next_staged;
             }
             let rel = canonical_file
                 .strip_prefix(&canonical_root)
                 .unwrap_or_else(|_| Path::new(""))
                 .to_string_lossy()
                 .into_owned();
+            staged_paths.insert(canonical_file, len);
             let restored = format!("recordings/{}.enc", row.recording_uuid);
             entry.disposition = RowDisposition::Captured.as_wire().into();
             entry.restored_path = Some(restored.clone());
@@ -5271,6 +5302,122 @@ mod stage03_tests {
         assert!(
             matches!(&err, BackupError::Setup(msg) if msg.contains("insufficient space")),
             "{err}"
+        );
+    }
+
+    const SHARED_AUDIO_LEN: usize = 1024 * 1024;
+
+    fn shared_path_fixture(dest: &Path) -> (Source, BuildOptions, PathBuf) {
+        let data = tempfile::tempdir().unwrap();
+        let src = Source {
+            db_path: data.path().join("medical.db"),
+            recordings: data.path().join("recordings"),
+            db_key: [0x5A; 32],
+            data,
+        };
+        fs::create_dir(&src.recordings).unwrap();
+        let path = src.recordings.join("shared.enc");
+        let key = file_crypto::derive_file_key(&src.db_key);
+        let blob = file_crypto::encrypt_bytes_with_key(&key, &vec![1; SHARED_AUDIO_LEN]).unwrap();
+        fs::write(&path, &blob).unwrap();
+        {
+            let database = medical_db::Database::open(&src.db_path, Some(src.db_key)).unwrap();
+            let conn = database.conn().unwrap();
+            for name in ["first.enc", "second.enc"] {
+                RecordingsRepo::insert(&conn, &Recording::new(name, path.clone())).unwrap();
+            }
+        }
+        let db = fs::metadata(&src.db_path).unwrap().len();
+        let audio = blob.len() as u64;
+        let headroom = 64 * 1024 * 1024;
+        let available = 4 * db + 2 * audio + headroom + 1024;
+        // One retained blob plus its temporary duplicate fits; two retained
+        // blobs and the same-volume reassembly pass do not.
+        assert!(2 * db + 2 * audio + headroom <= available);
+        assert!(available < 4 * db + 4 * audio + headroom);
+        let mut opts = v4_opts(&src, dest, BackupScope::Device);
+        opts.capacity_probe = Some(std::sync::Arc::new(FixedCapacity(Some(available))));
+        (src, opts, path)
+    }
+
+    fn assert_shared_path_replacement_refused(replacement_len: usize) {
+        struct ReplaceAfterFirstCopy {
+            path: PathBuf,
+            replacement: Vec<u8>,
+            once: std::sync::Once,
+        }
+        impl CaptureObserver for ReplaceAfterFirstCopy {
+            fn file_copied(&self, _: &str) {
+                self.once
+                    .call_once(|| fs::write(&self.path, &self.replacement).unwrap());
+            }
+        }
+
+        let dest = tempfile::tempdir().unwrap();
+        let (src, mut opts, path) = shared_path_fixture(dest.path());
+        let (prior, lease) = build_v4(&src, dest.path());
+        let prior_dir = dest.path().join(prior.snapshot_id);
+        let key = file_crypto::derive_file_key(&src.db_key);
+        let replacement =
+            file_crypto::encrypt_bytes_with_key(&key, &vec![2; replacement_len]).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert_ne!(sha256_hex(&replacement), sha256_hex(&original));
+        assert_eq!(
+            replacement.len() - original.len(),
+            replacement_len - SHARED_AUDIO_LEN
+        );
+        let observer = std::sync::Arc::new(ReplaceAfterFirstCopy {
+            path,
+            replacement,
+            once: std::sync::Once::new(),
+        });
+        opts.capture_observer = Some(observer.clone());
+        let result = build_snapshot(&opts, &lease);
+        assert!(observer.once.is_completed(), "first copy must fit");
+        let err = result.expect_err("a second distinct blob exceeds the budget");
+        assert!(
+            matches!(&err, BackupError::Setup(msg) if msg.contains("insufficient space on")),
+            "{err}"
+        );
+        let remaining: Vec<_> = fs::read_dir(dest.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            remaining.as_slice(),
+            std::slice::from_ref(&prior_dir),
+            "no partial snapshot or .tmp-* left behind"
+        );
+        verify_snapshot(&prior_dir, &opts.wrapping_key).expect("prior snapshot intact");
+    }
+
+    #[test]
+    fn g4_capacity_shared_path_refuses_growth_between_rows() {
+        assert_shared_path_replacement_refused(3 * SHARED_AUDIO_LEN);
+    }
+
+    #[test]
+    fn g4_capacity_shared_path_refuses_same_length_replacement_between_rows() {
+        assert_shared_path_replacement_refused(SHARED_AUDIO_LEN);
+    }
+
+    #[test]
+    fn g4_capacity_shared_path_deduplicates_unchanged_audio_with_one_blob_budget() {
+        let dest = tempfile::tempdir().unwrap();
+        let (src, opts, _) = shared_path_fixture(dest.path());
+        let lease = source_lease(src.data.path());
+        let receipt = build_snapshot(&opts, &lease).expect("one shared blob fits");
+        assert_eq!(receipt.coverage_summary.unwrap().captured, 2);
+        let snapshot = dest.path().join(receipt.snapshot_id);
+        verify_snapshot(&snapshot, &opts.wrapping_key).unwrap();
+        let coverage = load_manifest(&snapshot, &opts.wrapping_key)
+            .unwrap()
+            .coverage
+            .unwrap();
+        assert_eq!(coverage.entries.len(), 2);
+        assert_eq!(
+            coverage.entries[0].payload_sha256,
+            coverage.entries[1].payload_sha256
         );
     }
 
