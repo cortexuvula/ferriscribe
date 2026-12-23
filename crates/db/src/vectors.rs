@@ -101,6 +101,107 @@ impl VectorsRepo {
         Ok(())
     }
 
+    /// Ensure the `chunks_fts_update` trigger is scoped to `AFTER UPDATE OF content`
+    /// so embedding-only backfills (`UPDATE document_chunks SET embedding = ...`)
+    /// do not unnecessarily delete and re-index every FTS5 row.
+    ///
+    /// Safe to call repeatedly: becomes a fast read-only check once scoped.
+    pub fn ensure_fts_update_trigger_scoped(conn: &Connection) -> DbResult<()> {
+        let existing_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'chunks_fts_update'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+
+        let Some(sql) = existing_sql else {
+            return Ok(());
+        };
+        if sql.to_ascii_lowercase().contains("update of content") {
+            return Ok(());
+        }
+
+        let rescore_sql = "DROP TRIGGER IF EXISTS chunks_fts_update;
+            CREATE TRIGGER chunks_fts_update
+            AFTER UPDATE OF content ON document_chunks BEGIN
+                INSERT INTO chunks_fts(chunks_fts, rowid, content)
+                VALUES ('delete', old.rowid, old.content);
+                INSERT INTO chunks_fts(rowid, content)
+                VALUES (new.rowid, new.content);
+            END;";
+
+        if conn.is_autocommit() {
+            let tx = crate::unchecked_transaction_immediate(conn)?;
+            tx.execute_batch(rescore_sql)?;
+            tx.commit()?;
+        } else {
+            conn.execute_batch(rescore_sql)?;
+        }
+        Ok(())
+    }
+
+    /// Update only the `embedding` BLOB column for existing chunks without
+    /// rewriting `content` or re-firing `chunks_fts_update`.
+    ///
+    /// Ensures `chunks_fts_update` is scoped to `UPDATE OF content` first so
+    /// FTS5 postings remain completely untouched. Runs in an `IMMEDIATE`
+    /// transaction when `conn` is in autocommit mode, or joins the caller's
+    /// active transaction. Returns the number of rows updated.
+    pub fn update_embeddings<S, E>(conn: &Connection, updates: &[(S, E)]) -> DbResult<usize>
+    where
+        S: AsRef<str>,
+        E: AsRef<[f32]>,
+    {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        Self::ensure_fts_update_trigger_scoped(conn)?;
+
+        let apply = |c: &Connection| -> DbResult<usize> {
+            let mut stmt =
+                c.prepare_cached("UPDATE document_chunks SET embedding = ?1 WHERE id = ?2")?;
+            let mut updated = 0usize;
+            for (id, emb) in updates {
+                let slice = emb.as_ref();
+                let blob: Option<&[u8]> = if slice.is_empty() {
+                    None
+                } else {
+                    Some(bytemuck::cast_slice(slice))
+                };
+                updated += stmt.execute(params![blob, id.as_ref()])?;
+            }
+            Ok(updated)
+        };
+
+        if conn.is_autocommit() {
+            let tx = crate::unchecked_transaction_immediate(conn)?;
+            let count = apply(&tx)?;
+            tx.commit()?;
+            Ok(count)
+        } else {
+            apply(conn)
+        }
+    }
+
+    /// Return `(id, content)` for all chunks whose `embedding` is currently
+    /// `NULL`, ordered by `rowid ASC`. Used for in-place vector backfills
+    /// without retaining a duplicate in-memory copy of chunk texts.
+    pub fn get_unembedded_chunks(conn: &Connection) -> DbResult<Vec<(String, String)>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, content
+             FROM document_chunks
+             WHERE embedding IS NULL
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Transactionally rebuild `chunks_fts` from authoritative `document_chunks`
     /// rows to repair any historical FTS5 index drift.
     pub fn rebuild_fts(conn: &Connection) -> DbResult<()> {
@@ -843,5 +944,101 @@ mod tests {
         );
         // Second call is a no-op because durable completion marker is set.
         assert!(!VectorsRepo::ensure_fts_repaired_once(&conn).unwrap());
+    }
+
+    #[test]
+    fn update_embeddings_skips_fts_trigger_while_content_updates_still_sync_fts() {
+        let conn = migrated_conn();
+        VectorsRepo::insert_chunk(
+            &conn,
+            "c-emb-1",
+            "doc1",
+            "baseline endocrine tsh 6.8",
+            None,
+            0,
+            "{}",
+        )
+        .unwrap();
+        VectorsRepo::insert_chunk(
+            &conn,
+            "c-emb-2",
+            "doc1",
+            "baseline cardiology ef 45",
+            None,
+            1,
+            "{}",
+        )
+        .unwrap();
+
+        // Deliberately remove c-emb-1's FTS entry to prove that
+        // `update_embeddings` does NOT fire `chunks_fts_update` (if the
+        // trigger fired, external-content FTS5 would reject the `'delete'`
+        // command with SQLITE_CORRUPT).
+        conn.execute(
+            "INSERT INTO chunks_fts(chunks_fts, rowid, content)
+             SELECT 'delete', rowid, content FROM document_chunks WHERE id = 'c-emb-1'",
+            [],
+        )
+        .expect("de-index c-emb-1");
+
+        let unembedded = VectorsRepo::get_unembedded_chunks(&conn).unwrap();
+        assert_eq!(unembedded.len(), 2);
+        assert_eq!(unembedded[0].0, "c-emb-1");
+        assert_eq!(unembedded[1].0, "c-emb-2");
+
+        let updated = VectorsRepo::update_embeddings(
+            &conn,
+            &[
+                ("c-emb-1", vec![1.0_f32, 0.0]),
+                ("c-emb-2", vec![0.0_f32, 1.0]),
+            ],
+        )
+        .expect("embedding-only update must not fire chunks_fts_update");
+        assert_eq!(updated, 2);
+
+        // Trigger SQL is now scoped to `AFTER UPDATE OF content`.
+        let trigger_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'chunks_fts_update'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            trigger_sql
+                .to_ascii_lowercase()
+                .contains("update of content"),
+            "trigger must be scoped to content updates: {trigger_sql}"
+        );
+
+        // Embeddings are persisted and unembedded list is now empty.
+        assert!(
+            VectorsRepo::get_unembedded_chunks(&conn)
+                .unwrap()
+                .is_empty()
+        );
+        let all = VectorsRepo::get_all_embedding_vectors(&conn).unwrap();
+        assert_eq!(all.len(), 2);
+
+        // Content updates MUST still keep FTS5 in sync.
+        VectorsRepo::insert_chunk(
+            &conn,
+            "c-emb-2",
+            "doc1",
+            "updated cardiology atrial flutter",
+            Some(&[0.5_f32, 0.5]),
+            1,
+            "{}",
+        )
+        .unwrap();
+        assert!(
+            VectorsRepo::search_fts(&conn, "ef", 10).unwrap().is_empty(),
+            "old content term must be removed from FTS on content update"
+        );
+        assert_eq!(
+            VectorsRepo::search_fts(&conn, "flutter", 10).unwrap().len(),
+            1,
+            "new content term must be indexed in FTS on content update"
+        );
     }
 }

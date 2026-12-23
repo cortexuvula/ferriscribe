@@ -35,6 +35,46 @@ pub fn reciprocal_rank_fusion(result_sets: &[Vec<RagResult>], k: f32) -> Vec<Rag
     results
 }
 
+/// Combine multiple ranked result sets using Weighted Reciprocal Rank Fusion.
+///
+/// Each set `(results, weight)` contributes `weight / (k + rank + 1)` to its
+/// members' scores. Allows primary query terms to strictly dominate
+/// tie-breaking context terms (e.g. Turn 2+ clinical topic switches).
+pub fn weighted_reciprocal_rank_fusion(
+    weighted_sets: &[(&[RagResult], f32)],
+    k: f32,
+) -> Vec<RagResult> {
+    let mut scores: HashMap<Uuid, f32> = HashMap::new();
+    let mut by_id: HashMap<Uuid, RagResult> = HashMap::new();
+
+    for &(set, weight) in weighted_sets {
+        if weight <= 0.0 {
+            continue;
+        }
+        for (rank, result) in set.iter().enumerate() {
+            let id = result.chunk_id;
+            let rrf_score = weight / (k + rank as f32 + 1.0);
+            *scores.entry(id).or_insert(0.0) += rrf_score;
+            by_id.entry(id).or_insert_with(|| result.clone());
+        }
+    }
+
+    let mut results: Vec<RagResult> = by_id
+        .into_iter()
+        .map(|(id, mut r)| {
+            r.score = scores[&id];
+            r
+        })
+        .collect();
+
+    results.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    results
+}
+
 /// Combine vector, BM25, and graph result sets using explicit weights.
 ///
 /// For each document the combined score is the sum of `score * weight` across
@@ -150,5 +190,27 @@ mod tests {
         assert_eq!(fused[0].chunk_id, Uuid::from_u128(1));
         let score_1 = fused[0].score;
         assert!((score_1 - 0.7).abs() < 1e-5, "score was {}", score_1);
+    }
+
+    #[test]
+    fn weighted_rrf_lets_primary_term_beat_many_low_weight_prior_terms() {
+        // Primary hit matches 1 list at weight 1.0; prior-only hit matches 15 lists
+        // sharing a total weight budget of 0.25 (0.25 / 15 each).
+        let primary = vec![make_result(1, 0.8, "endocrine TSH 6.8")];
+        let prior_hit = vec![make_result(2, 0.9, "cardiology echo")];
+        let prior_weight = 0.25_f32 / 15.0;
+
+        let mut weighted_sets: Vec<(&[RagResult], f32)> = vec![(primary.as_slice(), 1.0)];
+        for _ in 0..15 {
+            weighted_sets.push((prior_hit.as_slice(), prior_weight));
+        }
+
+        let fused = weighted_reciprocal_rank_fusion(&weighted_sets, 60.0);
+        assert_eq!(fused.len(), 2);
+        assert_eq!(
+            fused[0].chunk_id,
+            Uuid::from_u128(1),
+            "single primary term must outrank 15 bounded prior-turn terms"
+        );
     }
 }
