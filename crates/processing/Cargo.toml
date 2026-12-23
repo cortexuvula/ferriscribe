@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 medical-core = { path = "../core" }
 medical-db = { path = "../db" }
+medical-security = { path = "../security" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
