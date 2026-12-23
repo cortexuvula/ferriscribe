@@ -1,7 +1,9 @@
 //! Tauri command for OCR document processing.
 
+use std::collections::HashMap;
+
 use medical_core::error::{AppError, AppResult};
-use medical_processing::ocr::{self, OcrPageResult};
+use medical_processing::ocr::{self, OcrError, OcrPageResult};
 
 use crate::state::AppState;
 
@@ -9,9 +11,26 @@ use crate::state::AppState;
 /// unbounded processing time from accidental large drops.
 const MAX_BATCH_FILES: usize = 25;
 
+/// Validated `(original_trimmed_path, canonical_path)` pairs.
+///
+/// The OCR pipeline reads from `canonical_path` (validated via
+/// [`crate::commands::validate_user_path`]), while `ocr_documents` maps
+/// `OcrPageResult.path` back to `original_trimmed_path` so frontend callers on
+/// macOS (`/tmp` → `/private/tmp`) and Windows (`C:\...` → `\\?\C:\...`) match
+/// results directly against the path string they supplied.
+struct ValidatedOcrPath {
+    original: String,
+    canonical: String,
+}
+
 /// Normalize, bound, and validate IPC-supplied file paths for OCR via
 /// [`crate::commands::validate_user_path`] (P1-20).
-fn validate_ocr_file_paths(file_paths: Vec<String>) -> AppResult<Vec<String>> {
+///
+/// Synchronous filesystem validation (`symlink_metadata`, `canonicalize`) —
+/// callers in async commands must run this inside `tokio::task::spawn_blocking`.
+fn validate_ocr_file_paths_with_originals(
+    file_paths: Vec<String>,
+) -> AppResult<Vec<ValidatedOcrPath>> {
     let trimmed: Vec<String> = file_paths
         .into_iter()
         .map(|s| s.trim().to_string())
@@ -26,15 +45,37 @@ fn validate_ocr_file_paths(file_paths: Vec<String>) -> AppResult<Vec<String>> {
     let mut validated = Vec::with_capacity(trimmed.len());
     for raw in trimmed {
         let canonical = crate::commands::validate_user_path(&raw)?;
-        validated.push(canonical.to_string_lossy().into_owned());
+        validated.push(ValidatedOcrPath {
+            original: raw,
+            canonical: canonical.to_string_lossy().into_owned(),
+        });
     }
     Ok(validated)
 }
 
-/// Extract text from document files (PDFs, images, text files).
+#[cfg(test)]
+fn validate_ocr_file_paths(file_paths: Vec<String>) -> AppResult<Vec<String>> {
+    Ok(validate_ocr_file_paths_with_originals(file_paths)?
+        .into_iter()
+        .map(|p| p.canonical)
+        .collect())
+}
+
+/// Convert an [`OcrError`] returned by `ocr::extract_text` into an [`AppError`],
+/// propagating [`AppError::EndpointOffline`] unchanged so the frontend offline
+/// recovery dialog fires cleanly.
+fn map_ocr_error(err: OcrError) -> AppError {
+    match err {
+        OcrError::EndpointOffline(app_err) => app_err,
+        other => AppError::Other(format!("OCR failed: {other}")),
+    }
+}
+
+/// Extract text from document files (PDFs, images, text files, Office docs).
 ///
 /// Files are classified by extension: text files are read directly, images
-/// are sent to the configured vision model, PDFs are text-extracted.
+/// are sent to the configured vision model, PDFs are text-extracted (with
+/// selective pdfium rasterization for sparse/scanned pages).
 ///
 /// The OCR model is taken from `config.ocr_model`, falling back to `ai_model`.
 #[tauri::command]
@@ -43,10 +84,23 @@ pub async fn ocr_documents(
     file_paths: Vec<String>,
 ) -> AppResult<Vec<OcrPageResult>> {
     // Filter empty/whitespace paths, enforce batch limit, and confine every
-    // IPC-supplied path through `validate_user_path` (P1-20).
-    let file_paths = validate_ocr_file_paths(file_paths)?;
-    if file_paths.is_empty() {
+    // IPC-supplied path through `validate_user_path` off the async executor.
+    let validated =
+        tokio::task::spawn_blocking(move || validate_ocr_file_paths_with_originals(file_paths))
+            .await
+            .map_err(crate::commands::join_err)??;
+    if validated.is_empty() {
         return Ok(vec![]);
+    }
+
+    let mut canonical_to_original: HashMap<String, String> =
+        HashMap::with_capacity(validated.len());
+    let mut canonical_paths: Vec<String> = Vec::with_capacity(validated.len());
+    for entry in validated {
+        canonical_to_original
+            .entry(entry.canonical.clone())
+            .or_insert(entry.original);
+        canonical_paths.push(entry.canonical);
     }
 
     // Load config to get the OCR model name.
@@ -59,9 +113,9 @@ pub async fn ocr_documents(
     // Preflight the frozen target when any file unconditionally requires the
     // vision model (images). Plain text, Office docs (.docx/.xlsx), and
     // text-selectable PDFs extract locally without contacting the AI server
-    // (scanned PDFs still call the frozen `BoundAiProvider` and surface
-    // `EndpointOffline` if unreachable).
-    let needs_vision = file_paths.iter().any(|p| {
+    // (scanned PDFs still call the frozen `BoundAiProvider` and propagate
+    // `AppError::EndpointOffline` on the first unreachable page).
+    let needs_vision = canonical_paths.iter().any(|p| {
         std::path::Path::new(p)
             .extension()
             .and_then(|e| e.to_str())
@@ -87,22 +141,38 @@ pub async fn ocr_documents(
     // OCR scanned/image-only PDFs) is downloaded + bound. This is lazy + cached:
     // the ~7 MB library is fetched into the app data dir on first use and reused
     // thereafter. Non-PDF batches skip this entirely.
-    if file_paths
+    if canonical_paths
         .iter()
         .any(|p| p.to_lowercase().ends_with(".pdf"))
-        && let Err(e) = ocr::ensure_pdfium_initialized(&state.data_dir).await
+        && ocr::ensure_pdfium_initialized(&state.data_dir)
+            .await
+            .is_err()
     {
-        tracing::warn!(error = %e, "pdfium ensure failed; scanned-PDF OCR will report unavailable");
+        tracing::warn!(
+            error_kind = "pdfium_init_failed",
+            "pdfium ensure failed; scanned-PDF OCR will report unavailable"
+        );
         // Proceed — each scanned PDF will surface PDFIUM_UNAVAILABLE_MSG.
     }
 
-    let results = ocr::extract_text(&file_paths, &ocr_model, provider)
+    let mut results = ocr::extract_text(&canonical_paths, &ocr_model, provider)
         .await
-        .map_err(|e| AppError::Other(format!("OCR failed: {e}")))?;
+        .map_err(map_ocr_error)?;
 
+    // Restore caller-supplied path strings so frontend chips match by exact path
+    // across macOS (`/tmp` -> `/private/tmp`) and Windows (`\\?\` prefix).
+    for result in &mut results {
+        if let Some(original) = canonical_to_original.get(&result.path) {
+            result.path = original.clone();
+        }
+    }
+
+    let success_count = results.iter().filter(|r| r.error.is_none()).count();
+    let error_count = results.len().saturating_sub(success_count);
     tracing::info!(
-        file_count = file_paths.len(),
-        success_count = results.len(),
+        file_count = canonical_paths.len(),
+        success_count,
+        error_count,
         "ocr_documents complete"
     );
 
@@ -112,6 +182,7 @@ pub async fn ocr_documents(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use medical_core::error::{OfflineReason, ServiceKind};
 
     /// P1-20 regression: `ocr_documents` must validate every IPC-supplied path
     /// via `validate_user_path`, rejecting relative paths, blocked system
@@ -156,5 +227,30 @@ mod tests {
             validate_ocr_file_paths(vec!["  ".into(), good.to_string_lossy().into_owned()])
                 .expect("valid file should pass");
         assert_eq!(validated.len(), 1);
+    }
+
+    #[test]
+    fn map_ocr_error_preserves_endpoint_offline_unchanged() {
+        let offline = AppError::EndpointOffline {
+            service: ServiceKind::AiProvider,
+            endpoint: "http://192.168.1.50:11434".into(),
+            reason: OfflineReason::ConnectionRefused,
+            provider_name: "Ollama".into(),
+        };
+        let mapped = map_ocr_error(OcrError::EndpointOffline(offline));
+        assert!(
+            matches!(
+                mapped,
+                AppError::EndpointOffline {
+                    service: ServiceKind::AiProvider,
+                    reason: OfflineReason::ConnectionRefused,
+                    ..
+                }
+            ),
+            "EndpointOffline must propagate unchanged, got: {mapped:?}"
+        );
+
+        let other = map_ocr_error(OcrError::ModelError("bad gateway".into()));
+        assert!(matches!(other, AppError::Other(_)));
     }
 }

@@ -3901,6 +3901,7 @@ dependencies = [
  "lopdf 0.47.0",
  "medical-core",
  "medical-db",
+ "medical-security",
  "pdf-extract",
  "pdfium-render",
  "quick-xml 0.42.0",

@@ -32,6 +32,7 @@ const MAX_TIFF_FRAME_PIXELS: u64 = 100_000_000;
 const MAX_COUNTED_IFDS: usize = 10_000;
 
 /// Result of decoding a single- or multi-page TIFF into in-memory PNG frames.
+#[cfg(test)]
 pub(super) struct DecodedTiffPages {
     /// `(1-based page number, PNG bytes)` for up to `max_pages` decoded frames.
     pub pages: Vec<(usize, Vec<u8>)>,
@@ -40,68 +41,130 @@ pub(super) struct DecodedTiffPages {
     pub total_pages: usize,
 }
 
-/// Decode up to `max_pages` frames of a TIFF byte slice into RGB/RGBA PNGs.
+/// Lazy, frame-by-frame multi-page TIFF decoder.
 ///
-/// Frames beyond `max_pages` are NOT pixel-decoded — only their IFD headers
-/// are traversed so `total_pages` can be reported accurately in a truncation
-/// notice without wasting memory or CPU.
-pub(super) fn decode_tiff_pages(
-    raw: &[u8],
+/// Decodes at most one frame's PNG bytes into RAM at a time so callers can OCR
+/// each frame and drop its PNG before decoding the next, and abort immediately
+/// on offline errors without decoding trailing frames.
+pub(super) struct TiffPageDecoder {
+    decoder: Decoder<Cursor<Vec<u8>>>,
     max_pages: usize,
-) -> Result<DecodedTiffPages, OcrError> {
-    let mut limits = Limits::default();
-    limits.decoding_buffer_size = MAX_TIFF_DECODING_BUFFER_BYTES;
-    limits.intermediate_buffer_size = MAX_TIFF_INTERMEDIATE_BUFFER_BYTES;
-    limits.ifd_value_size = MAX_TIFF_IFD_VALUE_BYTES;
+    decoded_pages: usize,
+    total_pages: usize,
+    current_ready: bool,
+}
 
-    let mut decoder = Decoder::new(Cursor::new(raw))
-        .map_err(|e| OcrError::ReadError(format!("TIFF decode: {e}")))?
-        .with_limits(limits);
+impl TiffPageDecoder {
+    /// Open a TIFF buffer for lazy frame-by-frame decoding with strict memory
+    /// limits.
+    pub(super) fn open(raw: Vec<u8>, max_pages: usize) -> Result<Self, OcrError> {
+        let mut limits = Limits::default();
+        limits.decoding_buffer_size = MAX_TIFF_DECODING_BUFFER_BYTES;
+        limits.intermediate_buffer_size = MAX_TIFF_INTERMEDIATE_BUFFER_BYTES;
+        limits.ifd_value_size = MAX_TIFF_IFD_VALUE_BYTES;
 
-    let mut pages = Vec::new();
-    let mut total_pages: usize = 0;
+        let decoder = Decoder::new(Cursor::new(raw))
+            .map_err(|e| OcrError::ReadError(format!("TIFF decode: {e}")))?
+            .with_limits(limits);
 
-    loop {
-        total_pages += 1;
-        let page_num = total_pages;
+        Ok(Self {
+            decoder,
+            max_pages,
+            decoded_pages: 0,
+            total_pages: 0,
+            current_ready: true,
+        })
+    }
 
-        if pages.len() < max_pages {
-            let png_bytes = decode_current_frame_to_png(&mut decoder, page_num)?;
-            pages.push((page_num, png_bytes));
+    /// True if this TIFF contains more than one IFD frame (known immediately
+    /// after opening frame 1).
+    pub(super) fn is_multipage(&self) -> bool {
+        self.decoder.more_images()
+    }
+
+    /// Decode the next TIFF frame (up to `max_pages`) into an in-memory PNG.
+    /// Returns `Ok(None)` once all frames (or `max_pages`) have been decoded.
+    pub(super) fn next_page(&mut self) -> Result<Option<(usize, Vec<u8>)>, OcrError> {
+        if !self.current_ready || self.decoded_pages >= self.max_pages {
+            return Ok(None);
         }
 
-        if !decoder.more_images() || total_pages >= MAX_COUNTED_IFDS {
-            break;
+        if self.decoded_pages > 0 {
+            if !self.decoder.more_images() || self.total_pages >= MAX_COUNTED_IFDS {
+                self.current_ready = false;
+                return Ok(None);
+            }
+            if let Err(e) = self.decoder.next_image() {
+                self.current_ready = false;
+                return Err(OcrError::ReadError(format!(
+                    "TIFF frame {}: {e}",
+                    self.total_pages + 1
+                )));
+            }
         }
-        if let Err(e) = decoder.next_image() {
-            if pages.len() >= max_pages {
-                // Already decoded `max_pages` frames; a corrupt trailing IFD
-                // past the cap must not discard the valid pages already read.
+
+        let page_num = self.total_pages + 1;
+        let png_bytes = decode_current_frame_to_png(&mut self.decoder, page_num)?;
+        self.total_pages = page_num;
+        self.decoded_pages += 1;
+
+        if self.decoded_pages >= self.max_pages
+            || !self.decoder.more_images()
+            || self.total_pages >= MAX_COUNTED_IFDS
+        {
+            self.current_ready = false;
+        }
+
+        Ok(Some((page_num, png_bytes)))
+    }
+
+    /// Count any remaining trailing IFD headers past `max_pages` without
+    /// pixel-decoding them, returning the true total frame count for truncation
+    /// notices. A corrupt trailing IFD past `max_pages` does not discard the
+    /// frames already decoded (#87.10).
+    pub(super) fn finish_total_pages(&mut self) -> usize {
+        while self.decoder.more_images() && self.total_pages < MAX_COUNTED_IFDS {
+            if self.decoder.next_image().is_err() {
                 tracing::warn!(
-                    decoded_pages = pages.len(),
-                    counted_pages = total_pages,
-                    failed_frame = page_num + 1,
+                    decoded_pages = self.decoded_pages,
+                    counted_pages = self.total_pages,
+                    failed_frame = self.total_pages + 1,
                     "OCR: corrupt trailing TIFF IFD past page cap; keeping decoded pages"
                 );
                 // `more_images()` was true, so at least one additional frame
                 // existed past `total_pages`; record it so callers still emit
                 // the truncation notice when `total_pages == max_pages`.
-                total_pages += 1;
+                self.total_pages += 1;
                 break;
             }
-            return Err(OcrError::ReadError(format!(
-                "TIFF frame {}: {e}",
-                page_num + 1
-            )));
+            self.total_pages += 1;
         }
+        self.total_pages
     }
+}
 
+/// Decode up to `max_pages` frames of a TIFF byte slice into RGB/RGBA PNGs.
+///
+/// Frames beyond `max_pages` are NOT pixel-decoded — only their IFD headers
+/// are traversed so `total_pages` can be reported accurately in a truncation
+/// notice without wasting memory or CPU.
+#[cfg(test)]
+pub(super) fn decode_tiff_pages(
+    raw: &[u8],
+    max_pages: usize,
+) -> Result<DecodedTiffPages, OcrError> {
+    let mut stream = TiffPageDecoder::open(raw.to_vec(), max_pages)?;
+    let mut pages = Vec::new();
+    while let Some(page) = stream.next_page()? {
+        pages.push(page);
+    }
+    let total_pages = stream.finish_total_pages();
     Ok(DecodedTiffPages { pages, total_pages })
 }
 
 /// Decode the decoder's current TIFF frame into an 8-bit RGB or RGBA PNG.
-fn decode_current_frame_to_png(
-    decoder: &mut Decoder<Cursor<&[u8]>>,
+fn decode_current_frame_to_png<R: std::io::Read + std::io::Seek>(
+    decoder: &mut Decoder<R>,
     page_num: usize,
 ) -> Result<Vec<u8>, OcrError> {
     let (width, height) = decoder
