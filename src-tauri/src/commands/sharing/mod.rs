@@ -1161,8 +1161,16 @@ pub async fn use_paired_ai_provider(
     provider: AiProviderId,
     model: Option<String>,
     ocr_model: OptionalStringPatch,
+    translation_model: OptionalStringPatch,
 ) -> AppResult<AppConfig> {
-    use_paired_ai_provider_inner(&state, provider, model, ocr_model.into_option()).await
+    use_paired_ai_provider_inner(
+        &state,
+        provider,
+        model,
+        ocr_model.into_option(),
+        translation_model.into_option(),
+    )
+    .await
 }
 
 /// Testable core of [`use_paired_ai_provider`]: takes `&AppState`.
@@ -1171,6 +1179,7 @@ pub(crate) async fn use_paired_ai_provider_inner(
     provider: AiProviderId,
     model: Option<String>,
     ocr_model: Option<Option<String>>,
+    translation_model: Option<Option<String>>,
 ) -> AppResult<AppConfig> {
     // Phase 1: snapshot pairing identity under the settings lock (no network I/O).
     let (original, token, config) = {
@@ -1340,6 +1349,12 @@ pub(crate) async fn use_paired_ai_provider_inner(
         }
         if let Some(ocr_opt) = ocr_model {
             cfg.ocr_model = ocr_opt.and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            });
+        }
+        if let Some(tr_opt) = translation_model {
+            cfg.translation_model = tr_opt.and_then(|s| {
                 let trimmed = s.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             });
@@ -2572,17 +2587,18 @@ mod remote_ai_capabilities_tests {
             .load(std::sync::atomic::Ordering::SeqCst);
 
         // Unserved provider is rejected cleanly without mutating config.
-        let err = use_paired_ai_provider_inner(&state, AiProviderId::LmStudio, None, None)
+        let err = use_paired_ai_provider_inner(&state, AiProviderId::LmStudio, None, None, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("LM Studio"), "{err}");
 
-        // Adopt late-arriving oMLX atomically with model + ocr_model.
+        // Adopt late-arriving oMLX atomically with model + ocr_model + translation_model.
         let updated = use_paired_ai_provider_inner(
             &state,
             AiProviderId::Omlx,
             Some("Qwen3-32B".into()),
             Some(Some("GLM-OCR-bf16".into())),
+            Some(Some("Qwen3-4B".into())),
         )
         .await
         .expect("adopt omlx");
@@ -2592,6 +2608,7 @@ mod remote_ai_capabilities_tests {
         assert_eq!(updated.omlx_port, omlx_port);
         assert_eq!(updated.ai_model, "Qwen3-32B");
         assert_eq!(updated.ocr_model.as_deref(), Some("GLM-OCR-bf16"));
+        assert_eq!(updated.translation_model.as_deref(), Some("Qwen3-4B"));
         assert_eq!(
             state.keys.get_key("omlx_api_key").unwrap().as_deref(),
             Some(BEARER)
@@ -2618,11 +2635,13 @@ mod remote_ai_capabilities_tests {
         assert_eq!(models[0].id, "Qwen3-32B");
         omlx_proxy.verify().await;
 
-        // Clearing ocr_model via Some(None) persists None cleanly.
-        let cleared = use_paired_ai_provider_inner(&state, AiProviderId::Omlx, None, Some(None))
-            .await
-            .expect("clear ocr_model");
+        // Clearing ocr_model & translation_model via Some(None) persists None cleanly.
+        let cleared =
+            use_paired_ai_provider_inner(&state, AiProviderId::Omlx, None, Some(None), Some(None))
+                .await
+                .expect("clear ocr_model and translation_model");
         assert_eq!(cleared.ocr_model, None);
+        assert_eq!(cleared.translation_model, None);
         assert_eq!(cleared.ai_model, "Qwen3-32B");
 
         test_unpair();
@@ -2678,6 +2697,7 @@ mod remote_ai_capabilities_tests {
             &state,
             AiProviderId::Omlx,
             Some("Qwen3-32B".into()),
+            None,
             None,
         )
         .await

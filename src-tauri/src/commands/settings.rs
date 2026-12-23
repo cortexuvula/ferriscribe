@@ -104,6 +104,7 @@ pub(crate) fn start_post_consent_subsystems_once(app: &tauri::AppHandle, config:
             Some(Arc::clone(&state.pending_edit)),
             Some(Arc::clone(&state.http_client)),
             Some(Arc::clone(&state.file_sweep_lock)),
+            Some(Arc::clone(&state.active_translation_wav)),
         );
     }
 }

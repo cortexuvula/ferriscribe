@@ -112,6 +112,37 @@ pub(crate) fn log_dir() -> PathBuf {
     dir
 }
 
+const DEFAULT_LOG_FILTER: &str = "rust_medical_assistant=debug,\
+     medical_stt_providers=debug,\
+     medical_ai_providers=info,\
+     medical_audio=info,\
+     medical_processing=debug,\
+     info";
+
+/// Build the tracing `EnvFilter`, falling back to [`DEFAULT_LOG_FILTER`] when
+/// `raw` is absent or invalid, and **unconditionally** stripping any `tts` /
+/// `tts::*` overrides before appending `tts=off` so upstream `tts-0.26.3`'s
+/// `log::trace!("speak({}, {})", ...)` can never emit raw spoken PHI into
+/// console or rolling logs even when `RUST_LOG=trace`, `RUST_LOG=tts=trace`,
+/// or `RUST_LOG=tts::backends::av_foundation=trace`.
+pub(crate) fn build_env_filter_from(raw: Option<&str>) -> EnvFilter {
+    let sanitized = raw.map(|spec| {
+        spec.split(',')
+            .filter(|part| {
+                let target = part.trim().split(['=', '[']).next().unwrap_or("").trim();
+                target != "tts" && !target.starts_with("tts::")
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let base = sanitized
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|spec| EnvFilter::try_new(spec).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER));
+    base.add_directive("tts=off".parse().expect("valid static tts=off directive"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // FIRST, before anything else: the exit guard (see
@@ -137,16 +168,7 @@ pub fn run() {
     //
     // Controlled via RUST_LOG env var; defaults shown below.
 
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(
-            "rust_medical_assistant=debug,\
-             medical_stt_providers=debug,\
-             medical_ai_providers=info,\
-             medical_audio=info,\
-             medical_processing=debug,\
-             info",
-        )
-    });
+    let env_filter = build_env_filter_from(std::env::var("RUST_LOG").ok().as_deref());
 
     let log_directory = log_dir();
 
@@ -420,6 +442,7 @@ pub fn run() {
                 Arc::clone(&state.db),
                 state.data_dir.clone(),
                 Arc::clone(&state.file_sweep_lock),
+                Some(Arc::clone(&state.active_translation_wav)),
             );
         }
 
@@ -854,6 +877,7 @@ pub fn run() {
             commands::translation::translation_export_session,
             commands::translation::translation_capture_start,
             commands::translation::translation_capture_stop,
+            commands::translation::translation_capture_cancel,
             commands::translation::translation_text_utterance,
             commands::translation::translation_speak,
             commands::pipeline::process_recording,
@@ -1327,5 +1351,62 @@ mod cleanup_old_logs_tests {
         );
         assert!(new_rolled.exists(), "recent rolled log should remain");
         assert!(unrelated.exists(), "unrelated files must not be touched");
+    }
+
+    /// HIPAA regression: upstream `tts-0.26.3` logs raw spoken text via
+    /// `log::trace!("speak({}, {})", ...)`, which `tracing-log` bridges into
+    /// tracing. Even under `RUST_LOG=trace` or `RUST_LOG=tts=trace`, the app's
+    /// `EnvFilter` must unconditionally suppress all `tts` events.
+    #[test]
+    fn env_filter_suppresses_tts_trace_even_under_rust_log_trace() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct CaptureLayer(Arc<Mutex<Vec<String>>>);
+
+        impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(event.metadata().target().to_string());
+            }
+        }
+
+        for rust_log in [
+            None,
+            Some("trace"),
+            Some("tts=trace"),
+            Some("tts::backends::av_foundation=trace,trace"),
+        ] {
+            let captured = CaptureLayer::default();
+            let filter = super::build_env_filter_from(rust_log);
+            let subscriber = tracing_subscriber::registry()
+                .with(filter)
+                .with(captured.clone());
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::trace!(target: "tts", "synthetic-phi-must-not-log");
+                tracing::trace!(target: "tts::backends::av_foundation", "synthetic-phi-must-not-log");
+                tracing::info!(target: "tts::backends::appkit", "synthetic-phi-must-not-log");
+                tracing::trace!(target: "rust_medical_assistant", "non-tts-event");
+            });
+            let targets = captured.0.lock().unwrap().clone();
+            assert!(
+                !targets.iter().any(|t| t == "tts" || t.starts_with("tts::")),
+                "RUST_LOG={rust_log:?} must filter out all tts targets; captured={targets:?}"
+            );
+            if rust_log == Some("trace") {
+                assert!(
+                    targets.iter().any(|t| t == "rust_medical_assistant"),
+                    "non-tts trace events should still work under RUST_LOG=trace"
+                );
+            }
+        }
     }
 }

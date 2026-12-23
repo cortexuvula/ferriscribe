@@ -268,10 +268,23 @@ fn verify_and_ensure_evidence(conn: &medical_db::Connection, id: &Uuid, path: &P
 /// row, no transcript, and no recovery value, so they are shredded and
 /// unlinked (plaintext PHI — never a plain remove_file).
 ///
-/// Age guard: files modified in the last 10 minutes are skipped — they may
-/// belong to an in-progress capture on a very fast app restart. They'll be
-/// picked up on the NEXT boot. PHI-safe: logs carry counts only.
+/// Standalone calls use a 10-minute age guard; boot and periodic sweeps that
+/// supply `active_translation_wav` (protected by the process's exclusive
+/// `AppOwner` lease) can pass `min_age = None` so crash leftovers from <10 min
+/// ago are shredded immediately while any currently active capture is skipped.
+/// PHI-safe: logs carry counts only.
+#[allow(dead_code)]
 pub fn translation_wav_sweep(translation_dir: &Path) {
+    translation_wav_sweep_with_policy(translation_dir, Some(Duration::from_secs(600)), None);
+}
+
+/// Core implementation of [`translation_wav_sweep`] with configurable minimum
+/// age guard and optional live-capture exclusion slot.
+pub fn translation_wav_sweep_with_policy(
+    translation_dir: &Path,
+    min_age: Option<Duration>,
+    active_translation_wav: Option<&std::sync::Mutex<Option<PathBuf>>>,
+) {
     // Reject a symlinked translation directory before scanning (#4).
     match std::fs::symlink_metadata(translation_dir) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -302,6 +315,17 @@ pub fn translation_wav_sweep(translation_dir: &Path) {
         {
             continue;
         }
+        // Never shred the WAV belonging to an active in-process capture.
+        if let Some(slot) = active_translation_wav {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .is_some_and(|active_name| active_name.to_string_lossy() == name)
+            {
+                continue;
+            }
+        }
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(_) => continue,
@@ -310,11 +334,13 @@ pub fn translation_wav_sweep(translation_dir: &Path) {
             tracing::warn!("translation wav sweep: skipping symlink or non-regular entry");
             continue;
         }
-        let mtime = meta.modified().ok();
-        if let Some(t) = mtime
-            && now.duration_since(t).unwrap_or(Duration::ZERO) < Duration::from_secs(600)
-        {
-            continue;
+        if let Some(guard_age) = min_age {
+            let mtime = meta.modified().ok();
+            if let Some(t) = mtime
+                && now.duration_since(t).unwrap_or(Duration::ZERO) < guard_age
+            {
+                continue;
+            }
         }
         // Plaintext PHI — shred before unlink (a plain remove_file leaves
         // the audio recoverable on disk); a file raced away between the
@@ -715,9 +741,32 @@ pub fn retention_sweep_tick_with_hooks<R: tauri::Runtime>(
     app_handle: Option<&tauri::AppHandle<R>>,
     edit_coordinator: Option<&crate::edit_coordinator::EditCoordinator>,
 ) -> RetentionSweepOutcome {
+    retention_sweep_tick_full(db, data_dir, app_handle, edit_coordinator, None)
+}
+
+/// Full core of [`retention_sweep_tick`] including optional live translation
+/// WAV exclusion so periodic ticks shred orphaned plaintext utterance WAVs
+/// without ever racing an active capture.
+pub fn retention_sweep_tick_full<R: tauri::Runtime>(
+    db: &Database,
+    data_dir: &Path,
+    app_handle: Option<&tauri::AppHandle<R>>,
+    edit_coordinator: Option<&crate::edit_coordinator::EditCoordinator>,
+    active_translation_wav: Option<&std::sync::Mutex<Option<PathBuf>>>,
+) -> RetentionSweepOutcome {
     // Neither crash recovery nor committed removals need retention policy
     // authorization. Run recovery before checking out the tick's connection.
     encryption_pending_sweep(db, data_dir);
+    let min_age = if active_translation_wav.is_some() {
+        None
+    } else {
+        Some(Duration::from_secs(600))
+    };
+    translation_wav_sweep_with_policy(
+        &data_dir.join("translation"),
+        min_age,
+        active_translation_wav,
+    );
     let mut tick_outcome = RetentionSweepOutcome::default();
     let Ok(conn) = db.conn() else {
         return tick_outcome;
@@ -1458,7 +1507,21 @@ pub fn spawn_backup_sidecar_refresh(data_dir: PathBuf) {
 /// Preserve recovery order: drain authorized removals before scanning for
 /// orphans, and leave deferred WAVs untouched by the orphan encryptor.
 /// Returns the busy count from encryption recovery for bounded retries.
+#[allow(dead_code)]
 pub fn run_boot_file_sweeps(db: &Database, data_dir: &Path) -> usize {
+    run_boot_file_sweeps_with_active_wav(db, data_dir, None)
+}
+
+/// Boot file sweep core that accepts the process's live translation-WAV slot.
+/// Because `lib.rs` holds the exclusive `AppOwner` data-dir lease before boot
+/// sweeps run, no other FerriScribe process can hold an active capture — every
+/// `utterance-*.wav` other than the active slot is a crash leftover and is
+/// shredded immediately (no 10-minute blind spot).
+pub fn run_boot_file_sweeps_with_active_wav(
+    db: &Database,
+    data_dir: &Path,
+    active_translation_wav: Option<&std::sync::Mutex<Option<PathBuf>>>,
+) -> usize {
     let busy = encryption_pending_sweep(db, data_dir);
     if let Ok(conn) = db.conn() {
         pending_file_removals_sweep(&conn, data_dir);
@@ -1467,7 +1530,7 @@ pub fn run_boot_file_sweeps(db: &Database, data_dir: &Path) -> usize {
         orphaned_wav_sweep(db, &dir, data_dir);
         orphaned_enc_sweep(db, &dir, data_dir);
     }
-    translation_wav_sweep(&data_dir.join("translation"));
+    translation_wav_sweep_with_policy(&data_dir.join("translation"), None, active_translation_wav);
     capture_tmp_sweep(data_dir);
     orphaned_transcripts_sweep(db, data_dir);
     busy
@@ -1484,11 +1547,13 @@ pub fn spawn_boot_file_sweeps(
     db: Arc<Database>,
     data_dir: PathBuf,
     sweep_lock: Arc<std::sync::Mutex<()>>,
+    active_translation_wav: Option<Arc<std::sync::Mutex<Option<PathBuf>>>>,
 ) {
     tauri::async_runtime::spawn(spawn_boot_file_sweeps_with_retry_delay(
         db,
         data_dir,
         sweep_lock,
+        active_translation_wav,
         tokio::time::sleep,
     ));
 }
@@ -1497,6 +1562,7 @@ async fn spawn_boot_file_sweeps_with_retry_delay<F: std::future::Future<Output =
     db: Arc<Database>,
     data_dir: PathBuf,
     sweep_lock: Arc<std::sync::Mutex<()>>,
+    active_translation_wav: Option<Arc<std::sync::Mutex<Option<PathBuf>>>>,
     mut sleep: impl FnMut(Duration) -> F,
 ) {
     // Only the first pass scans directories. Retry contended encryption
@@ -1508,11 +1574,13 @@ async fn spawn_boot_file_sweeps_with_retry_delay<F: std::future::Future<Output =
         let db = Arc::clone(&db);
         let data_dir = data_dir.clone();
         let lock = Arc::clone(&sweep_lock);
+        let active_wav = active_translation_wav.clone();
         let result = tokio::task::spawn_blocking(move || {
             with_file_sweep_lock(Some(&lock), || {
                 if delay_secs == 0 {
                     info!("boot file sweeps started");
-                    let busy = run_boot_file_sweeps(&db, &data_dir);
+                    let busy =
+                        run_boot_file_sweeps_with_active_wav(&db, &data_dir, active_wav.as_deref());
                     info!(busy, "boot file sweeps completed");
                     busy
                 } else {
@@ -1541,6 +1609,7 @@ async fn spawn_boot_file_sweeps_with_retry_delay<F: std::future::Future<Output =
 /// accumulate 24h of uptime, so sleeping a full day BEFORE the first tick
 /// meant the retention sweep never fired on them at all; the short initial
 /// delay catches every launch while keeping the daily cadence afterwards.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_retention_sweeper(
     db: Arc<Database>,
     data_dir: PathBuf,
@@ -1549,6 +1618,7 @@ pub fn spawn_retention_sweeper(
     pending_edit: Option<Arc<tokio::sync::Mutex<Option<crate::state::PendingEdit>>>>,
     http_client: Option<Arc<reqwest::Client>>,
     file_sweep_lock: Option<Arc<std::sync::Mutex<()>>>,
+    active_translation_wav: Option<Arc<std::sync::Mutex<Option<PathBuf>>>>,
 ) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(300)).await;
@@ -1561,13 +1631,15 @@ pub fn spawn_retention_sweeper(
             let tick_app = app_handle.clone();
             let tick_co = edit_coordinator.clone();
             let tick_lock = file_sweep_lock.clone();
+            let tick_active_wav = active_translation_wav.clone();
             match tokio::task::spawn_blocking(move || {
                 with_file_sweep_lock(tick_lock.as_deref(), || {
-                    retention_sweep_tick_with_hooks(
+                    retention_sweep_tick_full(
                         &tick_db,
                         &tick_dir,
                         tick_app.as_ref(),
                         tick_co.as_deref(),
+                        tick_active_wav.as_deref(),
                     )
                 })
             })
@@ -2289,6 +2361,7 @@ mod tests {
             Arc::clone(&db),
             tmp.path().to_owned(),
             Arc::clone(&lock),
+            None,
             |delay| {
                 // The injected timer is the exact boundary after the first worker joins.
                 assert_eq!(delay, Duration::from_secs(15));
@@ -2317,6 +2390,7 @@ mod tests {
             Arc::clone(&db),
             tmp.path().to_owned(),
             Arc::default(),
+            None,
             |delay| {
                 delays.push(delay.as_secs());
                 assert!(delays.len() <= 3);
@@ -2478,6 +2552,51 @@ mod tests {
 
         // Missing directory is a no-op, not an error (nothing ever captured).
         translation_wav_sweep(&tmp.path().join("does-not-exist"));
+    }
+
+    #[test]
+    fn boot_and_retention_sweeps_shred_recent_crash_utterances_while_preserving_active_capture() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::open_in_memory().expect("db");
+        let tr_dir = tmp.path().join("translation");
+        std::fs::create_dir_all(&tr_dir).expect("create translation dir");
+
+        // Fresh (0 s old) crash leftover + live active capture.
+        let crashed = tr_dir.join("utterance-crashed.wav");
+        let active = tr_dir.join("utterance-active.wav");
+        let foreign = tr_dir.join("notes.wav");
+        std::fs::write(&crashed, b"RIFF crashed phi").expect("write crashed");
+        std::fs::write(&active, b"RIFF live capture").expect("write active");
+        std::fs::write(&foreign, b"RIFF foreign").expect("write foreign");
+
+        let active_slot = std::sync::Mutex::new(Some(active.clone()));
+
+        // Boot sweep shreds even a brand-new crash leftover immediately, while
+        // keeping the live capture and foreign files intact.
+        run_boot_file_sweeps_with_active_wav(&db, tmp.path(), Some(&active_slot));
+        assert!(
+            !crashed.exists(),
+            "recent crash leftover must be shredded on boot without a 10-minute blind spot"
+        );
+        assert!(active.exists(), "active capture WAV must be preserved");
+        assert!(foreign.exists(), "foreign files must never be touched");
+
+        // Periodic retention tick also shreds any later orphaned utterance WAV
+        // while still protecting the active capture.
+        let later_orphan = tr_dir.join("utterance-later-orphan.wav");
+        std::fs::write(&later_orphan, b"RIFF later orphan").expect("write later orphan");
+        retention_sweep_tick_full::<tauri::Wry>(&db, tmp.path(), None, None, Some(&active_slot));
+        assert!(
+            !later_orphan.exists(),
+            "periodic retention sweep must shred orphaned translation WAVs in-session"
+        );
+        assert!(active.exists(), "active capture WAV must still survive");
+
+        // Once the capture finishes (slot cleared), the next sweep cleans it if
+        // anything was left behind.
+        *active_slot.lock().unwrap() = None;
+        retention_sweep_tick_full::<tauri::Wry>(&db, tmp.path(), None, None, Some(&active_slot));
+        assert!(!active.exists(), "unowned utterance WAV must be shredded");
     }
 
     /// Screenshot-OCR capture leftovers (macOS is the one platform where

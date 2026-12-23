@@ -264,47 +264,103 @@ pub struct TranslationCapture {
     /// Who is speaking for this utterance — determines the STT language hint
     /// and the translation direction.
     pub speaker: medical_translation::session::Speaker,
-    /// When capture started (for a max-duration safety check).
+    /// When capture started (for a short-tap / duration safety check).
     pub started_at: Instant,
+    /// Wall-clock epoch milliseconds when capture started (for webview-reload
+    /// elapsed recovery and speech-capture entry timestamps).
+    pub started_at_ms: i64,
+}
+
+/// Lifecycle state of the Translate tab's utterance capture slot.
+///
+/// Tracking `Starting` explicitly closes the race where `translation_capture_stop`,
+/// `translation_capture_cancel`, or medical `stop_recording` arrives while
+/// `translation_capture_start` is still opening the cpal input device on its
+/// background thread.
+#[derive(Default)]
+pub enum TranslationCaptureSlot {
+    #[default]
+    Idle,
+    /// `translation_capture_start` has claimed `recording_active` and is
+    /// initializing the audio device on a dedicated thread.
+    Starting {
+        speaker: medical_translation::session::Speaker,
+        started_at_ms: i64,
+        cancel_requested: bool,
+    },
+    /// Live audio stream is capturing to [`TranslationCapture::wav_path`].
+    Active(TranslationCapture),
+}
+
+impl TranslationCaptureSlot {
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    pub fn ui_snapshot(
+        &self,
+    ) -> (
+        bool,
+        Option<medical_translation::session::Speaker>,
+        Option<i64>,
+    ) {
+        match self {
+            Self::Idle => (false, None, None),
+            Self::Starting {
+                cancel_requested: true,
+                ..
+            } => (false, None, None),
+            Self::Starting {
+                speaker,
+                started_at_ms,
+                cancel_requested: false,
+            } => (true, Some(speaker.clone()), Some(*started_at_ms)),
+            Self::Active(capture) => (
+                true,
+                Some(capture.speaker.clone()),
+                Some(capture.started_at_ms),
+            ),
+        }
+    }
 }
 
 /// State for the Translate tab: the ephemeral conversation session plus the
 /// in-flight utterance capture, if any. Guarded by a tokio Mutex on
 /// `AppState::translation`.
-#[derive(Default)]
 pub struct TranslationState {
     /// Active conversation session. `None` until the tab starts one; reset by
     /// `translation_start_session` / `translation_clear_session`.
     pub session: Option<medical_translation::session::TranslationSession>,
-    /// The utterance capture currently in progress, if any.
-    pub capture: Option<TranslationCapture>,
-    /// Number of utterance translations currently between "language pair
-    /// read" and "entry pushed" (the LLM call spans seconds with no lock
-    /// held). While > 0, `translation_clear_session` and
-    /// `translation_start_session` reject — otherwise a clear mid-translation
-    /// silently drops the completed entry, and a restart pushes it into the
-    /// new session with the wrong language pair.
-    pub in_flight: usize,
-    /// When the translation model was last used (keep-alive ping or a real
-    /// translation). Debounces the capture-time ping: rapid tap cycles
-    /// don't re-page an already-warm model. Timestamp only — never content.
-    pub last_llm_activity: Option<Instant>,
+    /// The utterance capture currently starting or in progress.
+    pub capture: TranslationCaptureSlot,
+    /// Number of utterance pipelines currently in flight (from capture stop
+    /// through WAV load/shred, STT, LLM, and history push — plus typed text
+    /// translations). Backed by `Arc<AtomicUsize>` with an RAII `Drop` guard so
+    /// panics or future cancellation can never wedge the session. While > 0,
+    /// `translation_clear_session` and `translation_start_session` reject.
+    pub in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    /// Last successful LLM activity for translation: `(provider_name, model,
+    /// instant)`. Keyed by provider+model so switching `translation_model` or
+    /// `ai_provider` immediately warms the newly selected model instead of
+    /// reusing a stale debounce window.
+    pub last_llm_activity: Option<(String, String, Instant)>,
+}
+
+impl Default for TranslationState {
+    fn default() -> Self {
+        Self {
+            session: None,
+            capture: TranslationCaptureSlot::Idle,
+            in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            last_llm_activity: None,
+        }
+    }
 }
 
 impl TranslationState {
-    /// The language the given speaker is expected to speak, from the active
-    /// session's language pair (provider = source, patient = target).
-    pub fn speaker_language(
-        &self,
-        speaker: medical_translation::session::Speaker,
-    ) -> Option<String> {
-        self.session.as_ref().map(|s| {
-            match speaker {
-                medical_translation::session::Speaker::Provider => &s.source_lang,
-                medical_translation::session::Speaker::Patient => &s.target_lang,
-            }
-            .clone()
-        })
+    /// Current count of in-flight utterance pipelines.
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -437,9 +493,16 @@ pub struct AppState {
     /// `recording_active` flag with medical recordings so the two can never
     /// run concurrently.
     pub translation: Arc<Mutex<TranslationState>>,
+    /// Currently live Translate-tab utterance WAV path (set before creation,
+    /// cleared after shred) so boot and periodic `translation_wav_sweep` can
+    /// shred every stale `utterance-*.wav` immediately while never racing an
+    /// active capture on blocking threads.
+    pub active_translation_wav: Arc<std::sync::Mutex<Option<PathBuf>>>,
     /// Lazily-initialized local OS text-to-speech provider (Translate tab's
-    /// speak-aloud). `None` until the first `translation_speak` call.
-    pub tts: Arc<std::sync::Mutex<Option<Arc<medical_tts_providers::local_tts::LocalTtsProvider>>>>,
+    /// speak-aloud). `None` until the first successful `translation_speak`
+    /// init; serialized with a tokio Mutex so `spawn_blocking(try_new)` never
+    /// blocks an async worker or races double initialization.
+    pub tts: Arc<Mutex<Option<Arc<medical_tts_providers::local_tts::LocalTtsProvider>>>>,
     /// Cancel tokens for in-flight pipelines, keyed by recording id. The
     /// pipeline inserts its own token on entry and removes it on exit;
     /// `cancel_pipeline` calls `.cancel()` to signal in-flight tasks and
@@ -1602,7 +1665,8 @@ impl AppState {
             capture_handle: Arc::new(std::sync::Mutex::new(SendCaptureHandle(None, None))),
             current_recording: Arc::new(std::sync::Mutex::new(None)),
             translation: Arc::new(Mutex::new(TranslationState::default())),
-            tts: Arc::new(std::sync::Mutex::new(None)),
+            active_translation_wav: Arc::new(std::sync::Mutex::new(None)),
+            tts: Arc::new(Mutex::new(None)),
             pipeline_cancels: Arc::new(std::sync::Mutex::new(HashMap::new())),
             generation_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sharing: Arc::new(RwLock::new(None)),

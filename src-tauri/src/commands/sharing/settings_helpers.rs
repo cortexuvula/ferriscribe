@@ -100,7 +100,8 @@ pub(super) fn refresh_paired_settings(
 }
 
 /// Reset the AppConfig fields the pair flow populated, back to local defaults.
-/// Preserves `cfg.ai_provider`.
+/// Preserves `cfg.ai_provider`. Clears `translation_model` so an office-server
+/// override adopted during pairing does not 404 against localhost after unpair.
 pub fn reset_paired_settings(cfg: &mut AppConfig) {
     cfg.stt_mode = SttMode::Local;
     cfg.stt_remote_host = String::new();
@@ -111,6 +112,7 @@ pub fn reset_paired_settings(cfg: &mut AppConfig) {
     cfg.lmstudio_port = 1234;
     cfg.omlx_host = "localhost".into();
     cfg.omlx_port = 8000;
+    cfg.translation_model = None;
 }
 
 #[cfg(test)]
@@ -272,6 +274,7 @@ mod tests {
     fn reset_paired_settings_returns_to_local_defaults() {
         let mut cfg = AppConfig::default();
         cfg.ai_provider = "ollama".into();
+        cfg.translation_model = Some("Qwen3-4B".into());
         apply_paired_settings(&mut cfg, "192.168.4.37", &ports(Some(1235)));
         assert_eq!(cfg.stt_mode, SttMode::Remote);
 
@@ -286,6 +289,7 @@ mod tests {
         assert_eq!(cfg.lmstudio_port, 1234);
         assert_eq!(cfg.omlx_host, "localhost");
         assert_eq!(cfg.omlx_port, 8000);
+        assert_eq!(cfg.translation_model, None);
         assert_eq!(cfg.ai_provider, "ollama", "ai_provider must be preserved");
     }
 }

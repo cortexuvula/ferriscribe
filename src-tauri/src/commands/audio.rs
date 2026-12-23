@@ -390,11 +390,11 @@ async fn take_capture_handle_for_stop(state: &AppState) -> AppResult<Option<Send
             return Ok(Some(wrapper));
         }
         // A Translate-tab capture shares `recording_active` but stores its
-        // handle in `state.translation.capture`, not `state.capture_handle`.
-        // Return `Ok(None)` immediately without waiting out the startup
-        // window or clearing the shared flag while a translation capture is
-        // live (P2-19).
-        if state.translation.lock().await.capture.is_some() {
+        // lifecycle in `state.translation.capture` (`Starting` or `Active`),
+        // not `state.capture_handle`. Return `Ok(None)` immediately without
+        // waiting out the startup window or clearing the shared flag while a
+        // translation capture is starting or live (P2-19).
+        if !state.translation.lock().await.capture.is_idle() {
             return Ok(None);
         }
         // No handle: nothing running at all, or a start still in flight?
@@ -1305,10 +1305,17 @@ pub async fn run_microphone_probe(
     device: Option<String>,
     duration_ms: Option<u64>,
 ) -> AppResult<MicrophoneProbeResult> {
-    if *state.recording_active.lock().await {
-        return Err(AppError::audio(
-            "Stop the recording before testing the microphone".to_string(),
-        ));
+    // Atomically claim the shared capture slot so neither a medical recording
+    // nor a Translate-tab capture can open a concurrent stream while probing
+    // (which fails on exclusive ALSA/WASAPI hardware).
+    {
+        let mut active = state.recording_active.lock().await;
+        if *active {
+            return Err(AppError::audio(
+                "Stop the recording before testing the microphone".to_string(),
+            ));
+        }
+        *active = true;
     }
     let duration = Duration::from_millis(duration_ms.unwrap_or(1_200).clamp(300, 3_000));
 
@@ -1325,14 +1332,20 @@ pub async fn run_microphone_probe(
         let _ = tx.send(result);
     });
 
-    let probe = tokio::task::spawn_blocking(move || {
+    // Never short-circuit before releasing `recording_active` so errors or
+    // thread panics can never leak the shared capture slot.
+    let probe_res = tokio::task::spawn_blocking(move || {
         rx.recv()
             .map_err(|_| AppError::audio("Microphone probe thread panicked".to_string()))
             .and_then(|r| r)
     })
     .await
-    .map_err(super::join_err)??;
+    .map_err(super::join_err)
+    .and_then(|r| r);
 
+    *state.recording_active.lock().await = false;
+
+    let probe = probe_res?;
     Ok(MicrophoneProbeResult {
         is_silent: probe.rms < 0.001,
         peak: probe.peak,
@@ -1794,12 +1807,14 @@ mod tests {
             )
             .await;
         *state.recording_active.lock().await = true;
-        state.translation.lock().await.capture = Some(crate::state::TranslationCapture {
-            handle: SendCaptureHandle(None, None),
-            wav_path: tmp.path().join("utterance.wav"),
-            speaker: medical_translation::session::Speaker::Patient,
-            started_at: Instant::now(),
-        });
+        state.translation.lock().await.capture =
+            crate::state::TranslationCaptureSlot::Active(crate::state::TranslationCapture {
+                handle: SendCaptureHandle(None, None),
+                wav_path: tmp.path().join("utterance.wav"),
+                speaker: medical_translation::session::Speaker::Patient,
+                started_at: Instant::now(),
+                started_at_ms: chrono::Utc::now().timestamp_millis(),
+            });
 
         let start = Instant::now();
         let taken = take_capture_handle_for_stop(&state)
@@ -1817,6 +1832,21 @@ mod tests {
             *state.recording_active.lock().await,
             "shared recording_active flag must remain true while translation capture is live"
         );
+
+        // Also cover the `Starting` phase (device init in flight): medical stop
+        // must still return immediately without waiting out the 15 s poll.
+        state.translation.lock().await.capture = crate::state::TranslationCaptureSlot::Starting {
+            speaker: medical_translation::session::Speaker::Provider,
+            started_at_ms: chrono::Utc::now().timestamp_millis(),
+            cancel_requested: false,
+        };
+        let start = Instant::now();
+        let taken = take_capture_handle_for_stop(&state)
+            .await
+            .expect("must not time out during translation startup");
+        assert!(taken.is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(*state.recording_active.lock().await);
     }
 
     /// P0-4 regression: `verify_and_finalize_local` must log `recording_id` and
