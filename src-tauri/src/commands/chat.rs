@@ -268,6 +268,7 @@ async fn chat_send_inner(
         max_tokens: Some(4096),
         system_prompt: resolve_system_prompt(system_prompt),
         reasoning_effort: None,
+        timeout: None,
     };
 
     debug!("chat_send: calling provider '{}'", provider.name());
@@ -461,6 +462,7 @@ pub async fn chat_stream(
         max_tokens: Some(4096),
         system_prompt: Some(resolved_system),
         reasoning_effort: None,
+        timeout: None,
     };
 
     debug!("chat_stream: calling provider '{}'", provider.name());

@@ -271,6 +271,7 @@ impl medical_core::traits::AiProvider for MockCompletionProvider {
             model: request.model.clone(),
             usage: self.usage.clone(),
             tool_calls: Vec::new(),
+            finish_reason: None,
         })
     }
 

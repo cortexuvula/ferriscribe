@@ -552,6 +552,7 @@ pub async fn refine_turn_seams(
             max_tokens: Some(MAX_REFINE_TOKENS),
             system_prompt: Some(system_prompt.clone()),
             reasoning_effort: Some(REASONING_EFFORT_DISABLE.to_owned()),
+            timeout: None,
         };
 
         let response = match provider.complete(req).await {
@@ -881,6 +882,7 @@ pub async fn infer_clinical_roles(
         max_tokens: Some(MAX_REFINE_TOKENS),
         system_prompt: Some(system_prompt),
         reasoning_effort: Some(REASONING_EFFORT_DISABLE.to_owned()),
+        timeout: None,
     };
 
     let response = match provider.complete(req).await {
@@ -1238,6 +1240,7 @@ mod tests {
                     model: request.model,
                     usage: UsageInfo::default(),
                     tool_calls: Vec::new(),
+                    finish_reason: None,
                 }),
                 Err(e) => Err(AppError::ai_provider(e.clone())),
             }
@@ -1650,6 +1653,7 @@ mod tests {
                     model: request.model,
                     usage: UsageInfo::default(),
                     tool_calls: Vec::new(),
+                    finish_reason: None,
                 })
             }
 

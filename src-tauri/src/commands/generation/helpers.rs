@@ -817,6 +817,7 @@ pub(super) fn build_completion_request(
         // reasoning_effort; LM Studio injects a think-block prefill), so the
         // generation layer always leaves the request neutral here.
         reasoning_effort: None,
+        timeout: None,
     }
 }
 

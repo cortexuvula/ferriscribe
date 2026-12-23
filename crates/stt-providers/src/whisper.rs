@@ -323,9 +323,10 @@ impl<C> WhisperContextCache<C> {
     /// next transcription pays one model load). Returns whether a context
     /// was evicted; an empty cache is a no-op.
     ///
-    /// Safe against in-flight users: a transcription that raced this call
-    /// holds its own `Arc`, so the weights are freed only after the last
-    /// decode using them finishes.
+    /// Never evicts while an in-flight decode still holds an `Arc` to the
+    /// cached context (`Arc::strong_count > 1`): refreshes `last_used` instead
+    /// so a long CPU decode isn't evicted mid-flight (which would otherwise
+    /// cause an overlapping or follow-up decode to load a second 1.6 GB copy).
     pub fn evict_if_idle(&self, max_idle: Duration) -> bool {
         let mut guard = self
             .inner
@@ -334,10 +335,80 @@ impl<C> WhisperContextCache<C> {
         // Idleness is measured through the injected clock so both timestamps
         // come from the same source (the production clock IS Instant::now,
         // making this equivalent to last_used.elapsed()).
-        match guard.as_ref() {
+        match guard.as_mut() {
+            Some(cached) if Arc::strong_count(&cached.context) > 1 => {
+                cached.last_used = (self.clock)();
+                false
+            }
             Some(cached) if (self.clock)().duration_since(cached.last_used) < max_idle => false,
             _ => guard.take().is_some(),
         }
+    }
+
+    /// Immediately evict the cached context if it matches `model_path` (e.g.
+    /// after deleting or replacing a downloaded Whisper model file). Returns
+    /// `true` if an entry was removed. Any in-flight decode keeps its own `Arc`
+    /// alive until completion.
+    pub fn evict_path(&self, model_path: &Path) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cached| cached.model_path == model_path)
+        {
+            guard.take();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Immediately drop any cached context regardless of path or idleness.
+    pub fn clear(&self) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take().is_some()
+    }
+}
+
+/// Complete set of language codes accepted by `whisper.cpp`'s `g_lang` table
+/// (97 ISO-639-1 codes plus `"haw"` and `"yue"`). Forwarding any other tag
+/// causes `whisper_lang_id` to return `-1` (local error; remote `whisper-server`
+/// crash/502).
+const WHISPER_SUPPORTED_LANGUAGES: &[&str] = &[
+    "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it",
+    "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no", "th", "ur",
+    "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk", "te", "fa", "lv", "bn", "sr", "az", "sl", "kn",
+    "et", "mk", "br", "eu", "is", "hy", "ne", "mn", "bs", "kk", "sq", "sw", "gl", "mr", "pa", "si",
+    "km", "sn", "yo", "so", "af", "oc", "ka", "be", "tg", "sd", "gu", "am", "yi", "lo", "uz", "fo",
+    "ht", "ps", "tk", "nn", "mt", "sa", "lb", "my", "bo", "tl", "mg", "as", "tt", "haw", "ln",
+    "ha", "ba", "jw", "su", "yue",
+];
+
+/// Map common ISO-639-2/3 aliases onto their `whisper.cpp` code.
+fn map_iso639_alias(code: &str) -> &str {
+    match code {
+        "eng" => "en",
+        "spa" => "es",
+        "fra" | "fre" => "fr",
+        "deu" | "ger" => "de",
+        "zho" | "chi" | "cmn" => "zh",
+        "jpn" => "ja",
+        "kor" => "ko",
+        "por" => "pt",
+        "ara" => "ar",
+        "hin" => "hi",
+        "rus" => "ru",
+        "ita" => "it",
+        "ell" | "gre" => "el",
+        "nld" | "dut" => "nl",
+        "pol" => "pl",
+        "vie" => "vi",
+        other => other,
     }
 }
 
@@ -348,8 +419,10 @@ impl<C> WhisperContextCache<C> {
 ///   (Whisper auto-detect).
 /// - Splits BCP-47 / POSIX tags on `'-'` or `'_'` and keeps the primary
 ///   language subtag, lowercased (e.g. `"EN-US"` → `"en"`, `"fr_CA"` → `"fr"`).
-/// - Preserves 3-letter ISO-639-2/3 codes supported by Whisper such as `"yue"`
-///   (Cantonese) and `"haw"` (Hawaiian) instead of truncating to 2 chars.
+/// - Maps common ISO-639-2/3 aliases (e.g. `"zho"` / `"cmn"` → `"zh"`) and
+///   preserves whisper.cpp's supported 3-letter codes (`"yue"`, `"haw"`).
+/// - Rejects unknown/unsupported tags to `None` (auto-detect) so an invalid
+///   tag can never crash `whisper-server` (`whisper_lang_id == -1`).
 pub(crate) fn normalize_whisper_language(language: Option<&str>) -> Option<String> {
     let trimmed = language?.trim();
     if trimmed.is_empty() {
@@ -364,7 +437,12 @@ pub(crate) fn normalize_whisper_language(language: Option<&str>) -> Option<Strin
     if primary.is_empty() || primary == "auto" {
         return None;
     }
-    Some(primary)
+    let mapped = map_iso639_alias(&primary);
+    if WHISPER_SUPPORTED_LANGUAGES.contains(&mapped) {
+        Some(mapped.to_string())
+    } else {
+        None
+    }
 }
 
 /// Resolve the sampling strategy for a decode attempt.
@@ -782,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn evicted_context_stays_alive_for_its_holder() {
+    fn active_holder_prevents_idle_eviction_until_released() {
         let loader = Arc::new(FakeLoader::default());
         let (now, clock) = fake_clock();
         let cache = WhisperContextCache::<DummyCtx>::with_clock(
@@ -791,10 +869,34 @@ mod tests {
         );
         let held = cache.get(Path::new("/models/ggml-base.bin")).expect("load");
         advance(&now, Duration::from_secs(120));
-        assert!(cache.evict_if_idle(Duration::from_secs(60)));
-        // The Arc holder keeps the (dummy) context usable — eviction only
-        // drops the CACHE's reference.
+        // While `held` is alive (`strong_count > 1`), idle eviction skips and
+        // refreshes `last_used` so an active decode never triggers a duplicate load.
+        assert!(!cache.evict_if_idle(Duration::from_secs(60)));
         assert_eq!(held.0, 0);
+
+        drop(held);
+        // Freshly refreshed on the previous check -> still kept for another 60 s.
+        assert!(!cache.evict_if_idle(Duration::from_secs(60)));
+        advance(&now, Duration::from_secs(61));
+        assert!(cache.evict_if_idle(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn evict_path_drops_cache_entry_while_existing_holder_stays_alive() {
+        let loader = Arc::new(FakeLoader::default());
+        let cache = fake_cache(&loader);
+        let path = Path::new("/models/ggml-base.bin");
+        let held = cache.get(path).expect("load");
+
+        assert!(!cache.evict_path(Path::new("/models/other.bin")));
+        assert!(cache.evict_path(path));
+        assert!(!cache.evict_path(path));
+        // Existing holder stays usable even after explicit eviction.
+        assert_eq!(held.0, 0);
+        // Next get reloads fresh weights.
+        let reloaded = cache.get(path).expect("reload");
+        assert!(!Arc::ptr_eq(&held, &reloaded));
+        assert_eq!(loader.calls(), 2);
     }
 
     #[test]
@@ -869,6 +971,28 @@ mod tests {
             normalize_whisper_language(Some("haw")).as_deref(),
             Some("haw")
         );
+        // ISO-639-2/3 aliases map cleanly to whisper.cpp codes.
+        assert_eq!(
+            normalize_whisper_language(Some("zho")).as_deref(),
+            Some("zh")
+        );
+        assert_eq!(
+            normalize_whisper_language(Some("cmn-CN")).as_deref(),
+            Some("zh")
+        );
+        assert_eq!(
+            normalize_whisper_language(Some("eng")).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            normalize_whisper_language(Some("ell")).as_deref(),
+            Some("el")
+        );
+        // Unsupported / invalid tags fall back to None (auto-detect) instead of
+        // crashing whisper.cpp (`whisper_lang_id == -1`).
+        assert_eq!(normalize_whisper_language(Some("xyz")), None);
+        assert_eq!(normalize_whisper_language(Some("invalid")), None);
+        assert_eq!(normalize_whisper_language(Some("tlh")), None);
     }
 
     fn raw_tok(text: &str, start: f64, end: f64) -> RawWhisperToken {

@@ -230,6 +230,7 @@ impl AgentOrchestrator {
                 max_tokens: Some(4096),
                 system_prompt: Some(effective_system_prompt.clone()),
                 reasoning_effort: None,
+                timeout: None,
             };
 
             debug!(

@@ -48,6 +48,7 @@ pub mod whisper;
 pub mod cohere_provider;
 pub use cohere_provider::CohereLocalSttProvider;
 pub use local_provider::LocalSttProvider;
+pub use medical_core::types::settings::{COHERE_LANGUAGE_CODES, cohere_supports_language};
 
 /// Process-global ONNX Runtime environment shared across `ort = "=2.0.0-rc.15"`
 /// modules with telemetry explicitly disabled.

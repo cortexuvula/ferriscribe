@@ -82,6 +82,7 @@ impl medical_core::traits::AiProvider for EditingProvider {
                 decode_tokens_per_second: None,
             },
             tool_calls: Vec::new(),
+            finish_reason: None,
         })
     }
 
