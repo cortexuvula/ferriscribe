@@ -15,9 +15,11 @@ use tauri::Emitter;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(super) use medical_processing::transcript_post::collapse_repetition_loops;
+pub(crate) use medical_processing::transcript_post::{
+    filter_cross_segment_repetitions, filter_segment_repetitions, is_repeated_phrase_hallucination,
+};
 pub(super) use medical_processing::transcript_post::{
-    filter_cross_segment_repetitions, filter_segment_repetitions, format_transcript_with_speakers,
-    is_cohere_transcript, is_repeated_phrase_hallucination,
+    format_transcript_with_speakers, is_cohere_transcript,
 };
 
 /// Write an orphaned transcript (one whose DB persistence failed despite
