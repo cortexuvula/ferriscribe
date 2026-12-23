@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte';
   import { chat, isStreaming, CHAT_DOC_BUDGET_TOKENS, estimateTokens } from '../stores/chat.svelte';
+  import { anyOverlayOpen } from '../stores/overlay';
   import ChatMessage from '../components/ChatMessage.svelte';
   import OcrDropZone from '../components/OcrDropZone.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
@@ -79,14 +80,14 @@
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendMessage();
-    } else if (e.key === 'Escape' && isStreaming.value && !clearDialogOpen) {
+    } else if (e.key === 'Escape' && isStreaming.value && !clearDialogOpen && !anyOverlayOpen()) {
       e.preventDefault();
       chat.cancel();
     }
   }
 
   function handleWindowKeyDown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && isStreaming.value && !clearDialogOpen) {
+    if (e.key === 'Escape' && isStreaming.value && !clearDialogOpen && !anyOverlayOpen()) {
       e.preventDefault();
       chat.cancel();
     }

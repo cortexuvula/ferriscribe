@@ -6,6 +6,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/svelte';
 import ChatTab from './ChatTab.svelte';
+import { pushOverlay } from '../stores/overlay';
 
 vi.mock('../api/chat', () => ({
   chatStream: vi.fn().mockResolvedValue(undefined),
@@ -296,5 +297,31 @@ describe('ChatTab', () => {
     render(ChatTab);
     const log = screen.getByRole('log', { name: 'Chat messages' });
     expect(log.getAttribute('aria-busy')).toBe('false');
+  });
+
+  it('Escape stands down when any modal/overlay is open via pushOverlay', async () => {
+    vi.mocked(chatStream).mockImplementation(() => new Promise<void>(() => {}));
+    render(ChatTab);
+
+    const textarea = screen.getByLabelText('Chat message');
+    await fireEvent.input(textarea, { target: { value: 'Stream while modal opens' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(isStreaming.value).toBe(true));
+
+    const overlayEl = document.createElement('div');
+    const popOverlay = pushOverlay(overlayEl);
+    try {
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      await fireEvent.keyDown(textarea, { key: 'Escape' });
+      expect(isStreaming.value).toBe(true);
+      expect(chatCancelStream).not.toHaveBeenCalled();
+    } finally {
+      popOverlay();
+    }
+
+    // Once the overlay closes, Escape cancels the stream cleanly.
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(isStreaming.value).toBe(false);
+    expect(chatCancelStream).toHaveBeenCalledTimes(1);
   });
 });

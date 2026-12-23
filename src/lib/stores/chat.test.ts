@@ -268,6 +268,32 @@ describe('ChatStore', () => {
     expect(chat.messages[chat.messages.length - 1].content).toContain('No response generated');
   });
 
+  it('backend-initiated finish_reason === "cancelled" pops empty placeholder or marks partial reply', async () => {
+    const { chatStream, chatCancelStream } = await import('../api/chat');
+    vi.mocked(chatStream).mockResolvedValue(undefined);
+
+    // 1. Empty placeholder popped on backend cancel (e.g. removeDocument -> chat_clear_documents)
+    await chat.sendMessage('cancelled before first token');
+    const sid1 = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+    expect(chat.messages).toHaveLength(2);
+    emit('chat-done', { stream_id: sid1, finish_reason: 'cancelled' });
+
+    expect(isStreaming.value).toBe(false);
+    expect(chat.messages).toHaveLength(1);
+    expect(chat.messages[0].role).toBe('user');
+    expect(chatCancelStream).not.toHaveBeenCalled();
+
+    // 2. Partial reply annotated with (Cancelled)
+    await chat.sendMessage('cancelled mid-stream');
+    const sid2 = vi.mocked(chatStream).mock.calls[1]?.[1]?.streamId;
+    emit('chat-token', { stream_id: sid2, content: 'Partial answer' });
+    emit('chat-done', { stream_id: sid2, finish_reason: 'cancelled' });
+
+    expect(isStreaming.value).toBe(false);
+    expect(chat.messages[chat.messages.length - 1].content).toBe('Partial answer\n\n(Cancelled)');
+    expect(chatCancelStream).not.toHaveBeenCalled();
+  });
+
   it('handles chat-error events (filtering stale stream_ids) without firing chatCancelStream', async () => {
     const { chatStream, chatCancelStream } = await import('../api/chat');
     vi.mocked(chatStream).mockResolvedValue(undefined);

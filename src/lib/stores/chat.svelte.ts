@@ -502,11 +502,19 @@ class ChatStore {
         if (!isMine(event.payload)) return;
         const last = this.messages[this.messages.length - 1];
         if (last && last.role === 'assistant') {
-          if (event.payload.finish_reason === 'length') {
-            last.truncated = true;
-          }
-          if (last.content === '' && event.payload.finish_reason !== 'cancelled') {
-            last.content = '(No response generated — the model returned an empty reply)';
+          if (event.payload.finish_reason === 'cancelled') {
+            if (last.content === '') {
+              this.messages.pop();
+            } else if (!last.content.endsWith('(Cancelled)')) {
+              this.appendOrOverwriteLast('(Cancelled)');
+            }
+          } else {
+            if (event.payload.finish_reason === 'length') {
+              last.truncated = true;
+            }
+            if (last.content === '') {
+              last.content = '(No response generated — the model returned an empty reply)';
+            }
           }
         }
         teardown();
