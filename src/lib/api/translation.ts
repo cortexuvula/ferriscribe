@@ -23,13 +23,20 @@ export interface TranslationEntry {
   speaker: TranslationSpeaker;
 }
 
-/** The active conversation session (mirrors `TranslationSession`). */
+/** The active conversation session (mirrors `TranslationSessionSnapshot`). */
 export interface TranslationSessionInfo {
   source_lang: string;
   target_lang: string;
   history: TranslationEntry[];
   mode: 'bidirectional' | 'one_way';
   created_at: string;
+  /** True when an utterance capture is still running on the backend (e.g.
+   *  after a webview reload mid-capture). */
+  capture_active?: boolean;
+  /** Speaker of the active capture, when `capture_active` is true. */
+  capture_speaker?: TranslationSpeaker | null;
+  /** Epoch-ms timestamp when the active capture began, for elapsed recovery. */
+  capture_started_at_ms?: number | null;
 }
 
 /** Result of stopping an utterance capture (mirrors `CaptureStopResult` in
@@ -68,18 +75,37 @@ export function exportSession(): Promise<string> {
 }
 
 export function captureStart(speaker: TranslationSpeaker): Promise<void> {
-  return invokeWithOfflineHandling('translation_capture_start', { speaker });
+  return invokeWithOfflineHandling(
+    'translation_capture_start',
+    { speaker },
+    { recordingSaved: false }
+  );
 }
 
+/** Stop the active utterance capture, transcribe, and translate it.
+ *  Invoked directly (NOT via `invokeWithOfflineHandling`) because stopping
+ *  takes and shreds the throwaway WAV before STT/LLM runs — retrying a
+ *  non-idempotent stop would always fail with "No translation capture is in
+ *  progress" and mislead the clinician that the utterance was saved. */
 export function captureStop(): Promise<CaptureStopResult> {
-  return invokeWithOfflineHandling('translation_capture_stop');
+  return invoke('translation_capture_stop');
+}
+
+/** Cancel an active or starting translation capture without running STT/LLM.
+ *  Safe no-op if idle. */
+export function captureCancel(): Promise<void> {
+  return invoke('translation_capture_cancel');
 }
 
 export function textUtterance(
   speaker: TranslationSpeaker,
   text: string
 ): Promise<TranslationEntry> {
-  return invokeWithOfflineHandling('translation_text_utterance', { speaker, text });
+  return invokeWithOfflineHandling(
+    'translation_text_utterance',
+    { speaker, text },
+    { recordingSaved: false }
+  );
 }
 
 /** Speak text aloud via the local OS speech engine in the given language. */

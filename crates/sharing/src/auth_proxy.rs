@@ -251,6 +251,8 @@ struct AppState {
     store: Arc<TokenStore>,
     /// Pre-validation admission guard over failed bearer validations.
     fail_limiter: Arc<AuthAdmissionGuard>,
+    /// Bounds concurrent blocking SQLCipher token validations off Tokio workers.
+    validators: Arc<tokio::sync::Semaphore>,
 }
 
 fn new_fail_limiter() -> Arc<AuthAdmissionGuard> {
@@ -344,6 +346,7 @@ pub async fn spawn_auth_proxy_on_listener_with_tls(
         client,
         store,
         fail_limiter: new_fail_limiter(),
+        validators: Arc::new(tokio::sync::Semaphore::new(8)),
     };
     let app = Router::new().fallback(handler).with_state(state);
     match tls {
@@ -441,7 +444,32 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
         return Err(too_many_attempts());
     }
 
-    let row = match state.store.validate(&token) {
+    let permit = state
+        .validators
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "").into_response())?;
+    let store = Arc::clone(&state.store);
+    let token_for_worker = token.clone();
+    let validated = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match store.validate(&token_for_worker) {
+            Ok(Some(row)) => {
+                let _ = store.touch(row.id);
+                Ok(Some(row))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
+    })
+    .await
+    .map_err(|_| {
+        warn!("proxy: 500 token store validation task failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, "").into_response()
+    })?;
+
+    let row = match validated {
         Ok(Some(row)) => {
             state.fail_limiter.record_valid(&token);
             row
@@ -466,7 +494,6 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
     };
     let client_id = row.id;
     debug!(client_id, "proxy: validated bearer");
-    let _ = state.store.touch(client_id);
 
     let (parts, body) = req.into_parts();
 

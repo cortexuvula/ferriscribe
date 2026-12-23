@@ -822,10 +822,10 @@ pub(crate) async fn capture_dispatch(state: &AppState) -> Dispatch {
     }
 }
 
-const COHERE_LANGUAGE_ERROR: &str = "Cohere cannot transcribe this language. \
+pub(crate) const COHERE_LANGUAGE_ERROR: &str = "Cohere cannot transcribe this language. \
      Choose a supported explicit transcription language under \
-     Settings \u{2192} Audio (Auto-detect and Hindi are not \
-     available), or switch the remote engine.";
+     Settings \u{2192} Audio (Auto-detect, Hindi, and Russian are not \
+     available), or switch the STT engine.";
 
 const COHERE_LANGUAGE_UNRESOLVED: &str = "Cohere cannot transcribe this language, and FerriScribe \
      could not confirm which engine the office server uses ({why}). Choose \

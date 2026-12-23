@@ -167,6 +167,12 @@ pub struct CompletionRequest {
     /// 0.4.16+) silently drop it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Optional per-request wall-clock timeout override (not serialized on the
+    /// wire). When `None`, the provider's default HTTP client timeout applies
+    /// (900 s for long clinical/reasoning generations). Interactive callers
+    /// such as live translation set a tighter cap (e.g. 60 s).
+    #[serde(skip)]
+    pub timeout: Option<std::time::Duration>,
 }
 
 /// A single message in a conversation.
@@ -256,6 +262,10 @@ pub struct CompletionResponse {
     pub usage: UsageInfo,
     /// Tool calls requested by the model.
     pub tool_calls: Vec<ToolCall>,
+    /// Server-reported stop reason (e.g. `"stop"`, `"length"`, `"tool_calls"`).
+    /// `None` when omitted by the provider or in synthetic stream summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
 }
 
 /// A tool invocation requested by the model.
@@ -397,6 +407,7 @@ mod tests {
                 decode_tokens_per_second: None,
             },
             tool_calls: vec![],
+            finish_reason: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let back: CompletionResponse = serde_json::from_str(&json).unwrap();
@@ -457,6 +468,7 @@ mod tests {
             max_tokens: None,
             system_prompt: None,
             reasoning_effort: Some("none".into()),
+            timeout: None,
         };
         let json = serde_json::to_value(&req).expect("serialize");
         assert_eq!(json["reasoning_effort"], "none");

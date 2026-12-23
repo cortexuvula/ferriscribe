@@ -275,6 +275,7 @@ impl OpenAiCompatibleClient {
             model,
             usage,
             tool_calls,
+            finish_reason,
         }
     }
 
@@ -329,6 +330,19 @@ impl OpenAiCompatibleClient {
             req = req.bearer_auth(b);
         }
         req
+    }
+
+    /// Like [`Self::post_json`], but applies `timeout` when `Some`.
+    pub(super) fn post_json_opt_timeout<T: serde::Serialize>(
+        &self,
+        url: &str,
+        body: &T,
+        timeout: Option<std::time::Duration>,
+    ) -> reqwest::RequestBuilder {
+        match timeout {
+            Some(dur) => self.post_json_with_timeout(url, body, dur),
+            None => self.post_json(url, body),
+        }
     }
 
     /// Like [`Self::post_json`], but overrides the client-level total
@@ -407,6 +421,7 @@ mod tests {
             max_tokens: None,
             system_prompt: Some("You are a helpful assistant.".into()),
             reasoning_effort: None,
+            timeout: None,
         }
     }
 
@@ -462,6 +477,9 @@ mod tests {
             choices: vec![ChatChoice {
                 message: Some(ChatResponseMessage {
                     content: Some("The answer is 42.".into()),
+                    reasoning_content: None,
+                    reasoning: None,
+                    thinking: None,
                     tool_calls: None,
                 }),
                 delta: None,
@@ -479,6 +497,7 @@ mod tests {
         assert_eq!(completion.model, "gpt-4o");
         assert_eq!(completion.usage.total_tokens, 15);
         assert!(completion.tool_calls.is_empty());
+        assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
     }
 
     #[test]

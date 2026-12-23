@@ -268,6 +268,7 @@ async fn chat_send_inner(
         max_tokens: Some(4096),
         system_prompt: resolve_system_prompt(system_prompt),
         reasoning_effort: None,
+        timeout: None,
     };
 
     debug!("chat_send: calling provider '{}'", provider.name());
@@ -461,6 +462,7 @@ pub async fn chat_stream(
         max_tokens: Some(4096),
         system_prompt: Some(resolved_system),
         reasoning_effort: None,
+        timeout: None,
     };
 
     debug!("chat_stream: calling provider '{}'", provider.name());
@@ -999,7 +1001,8 @@ mod preflight_tests {
             ))),
             current_recording: Arc::new(std::sync::Mutex::new(None)),
             translation: Arc::new(Mutex::new(crate::state::TranslationState::default())),
-            tts: Arc::new(std::sync::Mutex::new(None)),
+            active_translation_wav: Arc::new(std::sync::Mutex::new(None)),
+            tts: Arc::new(Mutex::new(None)),
             pipeline_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             generation_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             sharing: Arc::new(RwLock::new(None)),

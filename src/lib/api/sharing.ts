@@ -137,10 +137,12 @@ export async function usePairedAiProvider(
   provider: AiProviderId,
   model?: string | null,
   ocrModel?: string | null,
+  translationModel?: string | null,
 ): Promise<AppConfig> {
   return await invoke<AppConfig>('use_paired_ai_provider', {
     provider,
     model: model ?? null,
     ...(ocrModel === undefined ? {} : { ocrModel }),
+    ...(translationModel === undefined ? {} : { translationModel }),
   });
 }

@@ -380,12 +380,18 @@ pub(crate) async fn delete_local_model(state: &AppState, model_id: &str) -> AppR
     let all_whisper = stt_models::available_whisper_models(&data_dir);
     let all_pyannote = stt_models::available_pyannote_models(&data_dir);
 
-    let path = if let Some(m) = all_whisper.iter().find(|m| m.id == model_id) {
-        stt_models::whisper_model_path(&data_dir, &m.filename)
+    let (path, is_whisper) = if let Some(m) = all_whisper.iter().find(|m| m.id == model_id) {
+        (stt_models::whisper_model_path(&data_dir, &m.filename), true)
     } else if let Some(m) = all_pyannote.iter().find(|m| m.id == model_id) {
-        stt_models::pyannote_model_path(&data_dir, &m.filename)
+        (
+            stt_models::pyannote_model_path(&data_dir, &m.filename),
+            false,
+        )
     } else if let Some(entry) = stt_models::community1_catalog_entry(model_id) {
-        stt_models::community1_model_path(&data_dir, entry.filename)
+        (
+            stt_models::community1_model_path(&data_dir, entry.filename),
+            false,
+        )
     } else {
         return Err(AppError::stt_provider(format!(
             "Unknown model ID: {model_id}"
@@ -407,6 +413,14 @@ pub(crate) async fn delete_local_model(state: &AppState, model_id: &str) -> AppR
     stt_models::delete_model(&path)
         .await
         .map_err(|e| AppError::stt_provider_with_source(e.to_string(), e))?;
+
+    // Evict any cached Whisper weights for this deleted model file so RAM is
+    // reclaimed immediately and subsequent calls fail cleanly instead of
+    // silently transcribing from a deleted file's resident context.
+    if is_whisper && let Some(local) = state.local_stt_provider.read().await.clone() {
+        let evict_path = path.clone();
+        let _ = tokio::task::spawn_blocking(move || local.evict_path(&evict_path)).await;
+    }
 
     Ok(())
 }

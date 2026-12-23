@@ -143,7 +143,8 @@ async fn build_test_state_inner(
         ))),
         current_recording: Arc::new(std::sync::Mutex::new(None)),
         translation: Arc::new(Mutex::new(crate::state::TranslationState::default())),
-        tts: Arc::new(std::sync::Mutex::new(None)),
+        active_translation_wav: Arc::new(std::sync::Mutex::new(None)),
+        tts: Arc::new(Mutex::new(None)),
         pipeline_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         generation_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         sharing: Arc::new(RwLock::new(None)),
@@ -271,6 +272,7 @@ impl medical_core::traits::AiProvider for MockCompletionProvider {
             model: request.model.clone(),
             usage: self.usage.clone(),
             tool_calls: Vec::new(),
+            finish_reason: None,
         })
     }
 

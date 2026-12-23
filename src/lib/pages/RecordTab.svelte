@@ -1,5 +1,6 @@
 <script lang="ts">
   import { audio } from '../stores/audio.svelte';
+  import { translation } from '../stores/translation.svelte';
   import { settings } from '../stores/settings.svelte';
   import { pipeline } from '../stores/pipeline.svelte';
   import { recordings } from '../stores/recordings.svelte';
@@ -286,8 +287,9 @@
   }
 
   function handleStartRecording() {
-    // Do not wipe patient context/OCR if an audio transition is already in flight.
-    if (audio.busy) return;
+    // Do not wipe patient context/OCR if an audio transition or Translate-tab
+    // microphone capture is already in flight (shared capture slot).
+    if (audio.busy || translation.captureActive) return;
     encounterEpoch += 1;
     clearAllContextFields();
     importedRecordingId = null;

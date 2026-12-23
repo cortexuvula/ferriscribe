@@ -1,5 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
-import { endpointOfflineStore } from '../stores/endpointOffline.svelte';
+import {
+  endpointOfflineStore,
+  type EndpointOfflineDialogOptions,
+} from '../stores/endpointOffline.svelte';
 
 /** Discriminant strings emitted by AppError::EndpointOffline. */
 export type ServiceKind = 'AiProvider' | 'RemoteStt';
@@ -63,6 +66,7 @@ const MAX_OFFLINE_RETRIES = 3;
 export async function invokeWithOfflineHandling<T>(
   cmd: string,
   args: Record<string, unknown> = {},
+  options?: EndpointOfflineDialogOptions,
 ): Promise<T> {
   let consecutiveOfflineFailures = 0;
   for (;;) {
@@ -77,7 +81,7 @@ export async function invokeWithOfflineHandling<T>(
         // Give up — the endpoint is persistently unreachable.
         throw err;
       }
-      const decision = await endpointOfflineStore.openAndWait(err);
+      const decision = await endpointOfflineStore.openAndWait(err, options);
       if (decision === 'retry') {
         continue;
       }

@@ -1,12 +1,22 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
-  import { translation, decideLanguageChange } from '../stores/translation.svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import {
+    translation,
+    decideLanguageChange,
+    MAX_UTTERANCE_SECS,
+  } from '../stores/translation.svelte';
   import { settings } from '../stores/settings.svelte';
   import { audio } from '../stores/audio.svelte';
+  import { remoteStt } from '../stores/remoteStt.svelte';
   import { toasts } from '../stores/toasts.svelte';
+  import { anyOverlayOpen } from '../stores/overlay';
+  import { cohereSupportsLanguage } from '../types';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import { copyToClipboard } from '../utils/clipboard';
   import { formatMinsSecs, formatTimestamp } from '../utils/format';
+
+  const isLinux =
+    typeof navigator !== 'undefined' && /linux/i.test(navigator.userAgent);
 
   let messagesEl: HTMLDivElement | undefined = $state();
   let userNearBottom = $state(true);
@@ -14,37 +24,109 @@
   let typedSpeaker: 'provider' | 'patient' = $state('provider');
   let clearDialogOpen = $state(false);
   let langDialogOpen = $state(false);
-  let pendingLangChange: {
-    provider: string;
-    patient: string;
-    /** Store values before the change — restored when the user cancels the
-     *  confirm dialog, so the selects snap back to the session's pair. */
-    previous: { provider: string; patient: string };
-  } | null = null;
+
+  /** Local select values kept in sync with the store when committed; unconfirmed
+   *  or invalid picks never corrupt the singleton store or active backend session. */
+  let draftProviderLang = $state('');
+  let draftPatientLang = $state('');
+  let pendingLangChange: { provider: string; patient: string } | null = null;
 
   // Medical recording and translation capture share one microphone slot —
-  // disable tap-to-talk while a recording runs elsewhere in the app.
+  // disable tap-to-talk while a recording runs or is transitioning elsewhere.
   const medicalRecordingActive = $derived(
-    audio.state.state === 'recording' || audio.state.state === 'paused'
+    audio.state.state === 'recording' ||
+      audio.state.state === 'paused' ||
+      audio.busy
   );
+
+  // Any async IPC or non-idle translation phase locks session controls.
+  const controlsBusy = $derived(translation.busy || translation.phase !== 'idle');
+
+  const patientTalkDisabled = $derived(
+    translation.busy ||
+      medicalRecordingActive ||
+      (translation.phase !== 'idle' &&
+        !(translation.phase === 'recording' && translation.activeSpeaker === 'patient'))
+  );
+
+  const providerTalkDisabled = $derived(
+    translation.busy ||
+      medicalRecordingActive ||
+      (translation.phase !== 'idle' &&
+        !(translation.phase === 'recording' && translation.activeSpeaker === 'provider'))
+  );
+
+  const canSwapLanguages = $derived(
+    !controlsBusy &&
+      Boolean(draftProviderLang) &&
+      Boolean(draftPatientLang) &&
+      draftProviderLang !== draftPatientLang
+  );
+
+  // Upfront Cohere STT language compatibility hint (Hindi / Russian are valid
+  // translation languages but unsupported by Cohere speech transcription).
+  const cohereActive = $derived(
+    (settings.state.stt_mode === 'local' && settings.state.local_stt_engine === 'cohere') ||
+      (settings.state.stt_mode === 'remote' &&
+        (settings.state.stt_remote_engine === 'cohere' ||
+          (settings.state.stt_remote_engine == null && remoteStt.effectiveEngine === 'cohere')))
+  );
+
+  const cohereUnsupportedLangs = $derived.by(() => {
+    if (!cohereActive) return [] as string[];
+    const unsupported: string[] = [];
+    if (draftProviderLang && !cohereSupportsLanguage(draftProviderLang)) {
+      unsupported.push(languageName(draftProviderLang));
+    }
+    if (draftPatientLang && !cohereSupportsLanguage(draftPatientLang)) {
+      unsupported.push(languageName(draftPatientLang));
+    }
+    return unsupported;
+  });
+
+  // Keep draft select values synchronized with committed store values whenever
+  // the confirmation dialog is not open.
+  $effect(() => {
+    const storeProvider = translation.providerLang;
+    const storePatient = translation.patientLang;
+    if (!untrack(() => langDialogOpen)) {
+      draftProviderLang = storeProvider;
+      draftPatientLang = storePatient;
+    }
+  });
+
+  // Never keep typedSpeaker pointed at an unset patient language.
+  $effect(() => {
+    if (!draftPatientLang && typedSpeaker === 'patient') {
+      typedSpeaker = 'provider';
+    }
+  });
 
   onMount(() => {
     // Seed the language pair from persisted settings BEFORE rehydration —
     // without this, the physician <select> renders its first option while
-    // the store value stays '' (looks selected, isn't), and picking just
-    // the patient language early-returns on the empty provider value. A
-    // live backend session (if any) then wins in rehydrate().
+    // the store value stays '' (looks selected, isn't). A live backend
+    // session (if any) then wins in rehydrate() inside init().
     if (!translation.providerLang) {
       translation.providerLang = settings.state.translation_provider_language || 'en';
     }
     if (!translation.patientLang) {
       translation.patientLang = settings.state.translation_patient_language || '';
     }
+    draftProviderLang = translation.providerLang;
+    draftPatientLang = translation.patientLang;
     void translation.init();
+
+    window.addEventListener('keydown', handleGlobalKeydown);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalKeydown);
+    };
   });
 
   // The store is a singleton, so an in-flight utterance keeps completing
-  // across tab switches — nothing to tear down on unmount.
+  // across tab switches — nothing to tear down on unmount (and because
+  // unconfirmed language edits stay in local draft state, unmounting mid-
+  // confirm never corrupts the singleton store).
 
   async function scrollToBottom() {
     await tick();
@@ -58,10 +140,13 @@
     userNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
   }
 
+  // Only trigger auto-scroll on new entries or phase changes; read
+  // `userNearBottom` untracked so gently scrolling back within 100px never
+  // snaps the viewport to the bottom mid-scroll.
   $effect(() => {
-    translation.entries.length;
-    translation.phase;
-    if (userNearBottom) {
+    void translation.entries.length;
+    void translation.phase;
+    if (untrack(() => userNearBottom)) {
       void scrollToBottom();
     }
   });
@@ -75,44 +160,79 @@
     return match ? match.name : code;
   }
 
-  /** Handle a language-select change. The selects' visible choices are
-   *  recorded in the store FIRST (the UI is the source of truth — the old
-   *  silent-return guards left the store holding '' while the selects
-   *  showed real languages, wedging the tab in "Pick both languages");
-   *  then the session side-effect runs per decideLanguageChange. */
-  function onLanguageChange(provider: string, patient: string) {
-    const previous = {
-      provider: translation.providerLang,
-      patient: translation.patientLang,
-    };
-    translation.providerLang = provider;
-    translation.patientLang = patient;
-
+  /** Handle a language-select change without corrupting the singleton store on
+   *  invalid (equal) or unconfirmed picks. */
+  function onLanguageChange(
+    provider: string,
+    patient: string,
+    selectEl?: HTMLSelectElement,
+    which?: 'provider' | 'patient'
+  ) {
     const decision = decideLanguageChange(provider, patient, translation.entries.length);
-    if (decision.action === 'none') return;
+    if (decision.action === 'none') {
+      draftProviderLang = provider;
+      draftPatientLang = patient;
+      translation.providerLang = provider;
+      translation.patientLang = patient;
+      return;
+    }
     if (decision.action === 'invalid') {
       translation.setNotice(decision.reason);
+      // Immediately revert the select DOM + local draft to the committed store pair
+      // so the UI never displays an invalid `en ⇄ en` pair over an active session.
+      draftProviderLang = translation.providerLang;
+      draftPatientLang = translation.patientLang;
+      if (selectEl && which) {
+        selectEl.value =
+          which === 'provider' ? translation.providerLang : translation.patientLang;
+      }
       return;
     }
     if (decision.action === 'confirm') {
-      pendingLangChange = { provider, patient, previous };
+      draftProviderLang = provider;
+      draftPatientLang = patient;
+      pendingLangChange = { provider, patient };
       langDialogOpen = true;
       return;
     }
+    draftProviderLang = provider;
+    draftPatientLang = patient;
     void applyLanguageChange(provider, patient);
   }
 
   async function applyLanguageChange(provider: string, patient: string) {
-    settings.updateField('translation_provider_language', provider);
-    settings.updateField('translation_patient_language', patient);
-    await translation.restartSession(provider, patient);
+    const ok = await translation.restartSession(provider, patient);
+    if (!ok) {
+      draftProviderLang = translation.providerLang;
+      draftPatientLang = translation.patientLang;
+      return;
+    }
+    draftProviderLang = provider;
+    draftPatientLang = patient;
+    typedInput = '';
+    try {
+      await settings.save({
+        ...settings.state,
+        translation_provider_language: provider,
+        translation_patient_language: patient,
+      });
+    } catch {
+      // SettingsStore rolls back and records saveError; session itself succeeded.
+    }
+  }
+
+  function swapLanguages() {
+    if (!canSwapLanguages) return;
+    onLanguageChange(draftPatientLang, draftProviderLang);
   }
 
   async function submitTyped() {
     const text = typedInput.trim();
-    if (!text || translation.phase !== 'idle') return;
-    typedInput = '';
-    await translation.submitText(typedSpeaker, text);
+    if (!text || controlsBusy) return;
+    const ok = await translation.submitText(typedSpeaker, text);
+    if (ok) {
+      typedInput = '';
+    }
   }
 
   function handleKeyDown(e: KeyboardEvent) {
@@ -122,13 +242,56 @@
     }
   }
 
-  function requestClear() {
-    if (translation.entries.length === 0 && translation.phase === 'idle') return;
-    if (translation.entries.length > 0) {
-      clearDialogOpen = true;
-    } else {
-      void translation.clear();
+  /** Guarded keyboard shortcuts for hands-on clinical turns:
+   *  - Escape: cancel an active capture without running STT/LLM
+   *  - Space: stop an active capture (when not focused in an interactive element)
+   *  - Alt+1 / Alt+2: start/stop Patient or Physician capture */
+  function handleGlobalKeydown(e: KeyboardEvent) {
+    if (anyOverlayOpen()) return;
+
+    if (e.key === 'Escape' && translation.phase === 'recording' && !translation.busy) {
+      e.preventDefault();
+      void translation.cancelCapture();
+      return;
     }
+
+    const target = e.target as HTMLElement | null;
+    const inInteractive =
+      target !== null &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'BUTTON' ||
+        target.tagName === 'SELECT' ||
+        target.tagName === 'SUMMARY' ||
+        target.isContentEditable);
+
+    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      if (e.code === 'Digit1' && !patientTalkDisabled) {
+        e.preventDefault();
+        void translation.capture('patient');
+        return;
+      }
+      if (e.code === 'Digit2' && !providerTalkDisabled) {
+        e.preventDefault();
+        void translation.capture('provider');
+        return;
+      }
+    }
+
+    if (
+      !inInteractive &&
+      e.code === 'Space' &&
+      translation.phase === 'recording' &&
+      !translation.busy
+    ) {
+      e.preventDefault();
+      void translation.capture(translation.activeSpeaker ?? 'provider');
+    }
+  }
+
+  function requestClear() {
+    if (translation.entries.length === 0 || controlsBusy) return;
+    clearDialogOpen = true;
   }
 
   async function copyTranscript() {
@@ -160,6 +323,10 @@
         ? 'Transcribing…'
         : 'Translating…'
   );
+
+  const nearCaptureCap = $derived(
+    translation.phase === 'recording' && translation.elapsed >= MAX_UTTERANCE_SECS - 15
+  );
 </script>
 
 <div class="translate-tab">
@@ -168,30 +335,55 @@
       <label class="lang-select">
         <span class="lang-label">Physician</span>
         <select
-          value={translation.providerLang}
+          value={draftProviderLang}
           onchange={(e) =>
-            onLanguageChange(e.currentTarget.value, translation.patientLang)}
-          disabled={translation.phase !== 'idle'}
+            onLanguageChange(
+              e.currentTarget.value,
+              draftPatientLang,
+              e.currentTarget,
+              'provider'
+            )}
+          disabled={controlsBusy}
         >
-          {#if !translation.providerLang}
+          {#if !draftProviderLang}
             <option value="" disabled hidden>Pick a language…</option>
+          {/if}
+          {#if draftProviderLang && !translation.languages.some((l) => l.code === draftProviderLang)}
+            <option value={draftProviderLang}>{draftProviderLang}</option>
           {/if}
           {#each translation.languages as lang (lang.code)}
             <option value={lang.code}>{lang.name}</option>
           {/each}
         </select>
       </label>
-      <span class="lang-arrow" aria-hidden="true">⇄</span>
+      <button
+        type="button"
+        class="lang-swap-btn"
+        onclick={swapLanguages}
+        disabled={!canSwapLanguages}
+        title="Swap physician and patient languages"
+        aria-label="Swap physician and patient languages"
+      >
+        ⇄
+      </button>
       <label class="lang-select">
         <span class="lang-label">Patient</span>
         <select
-          value={translation.patientLang}
+          value={draftPatientLang}
           onchange={(e) =>
-            onLanguageChange(translation.providerLang, e.currentTarget.value)}
-          disabled={translation.phase !== 'idle'}
+            onLanguageChange(
+              draftProviderLang,
+              e.currentTarget.value,
+              e.currentTarget,
+              'patient'
+            )}
+          disabled={controlsBusy}
         >
-          {#if !translation.patientLang}
+          {#if !draftPatientLang}
             <option value="" disabled hidden>Pick a language…</option>
+          {/if}
+          {#if draftPatientLang && !translation.languages.some((l) => l.code === draftPatientLang)}
+            <option value={draftPatientLang}>{draftPatientLang}</option>
           {/if}
           {#each translation.languages as lang (lang.code)}
             <option value={lang.code}>{lang.name}</option>
@@ -201,6 +393,7 @@
     </div>
     <div class="header-actions">
       <button
+        type="button"
         class="header-btn"
         onclick={copyTranscript}
         disabled={translation.entries.length === 0}
@@ -209,9 +402,10 @@
         Copy transcript
       </button>
       <button
+        type="button"
         class="header-btn"
         onclick={requestClear}
-        disabled={translation.entries.length === 0 && translation.phase === 'idle'}
+        disabled={translation.entries.length === 0 || controlsBusy}
         title="Clear the conversation"
       >
         Clear
@@ -219,18 +413,31 @@
     </div>
   </div>
 
-  <div class="messages-area" bind:this={messagesEl} onscroll={onScroll}>
+  {#if cohereUnsupportedLangs.length > 0}
+    <div class="cohere-hint-banner" role="status">
+      Cohere Transcribe cannot capture speech in {cohereUnsupportedLangs.join(' or ')}. You can
+      still type utterances below, or switch the STT engine in Settings → Audio.
+    </div>
+  {/if}
+
+  <div
+    class="messages-area"
+    bind:this={messagesEl}
+    onscroll={onScroll}
+    aria-live="polite"
+    aria-relevant="additions text"
+  >
     {#if translation.entries.length === 0 && translation.phase === 'idle'}
       <div class="welcome">
-        <div class="welcome-icon">🌐</div>
+        <div class="welcome-icon" aria-hidden="true">🌐</div>
         <h2>Conversation Translation</h2>
         <p>
           Talk with a patient who speaks another language: tap who is
           speaking, and their words are transcribed and translated for the
-          other person to read (or hear, with 🔊). Nothing is saved — the
+          other person to read{isLinux ? '' : ' (or hear, with 🔊)'}. Nothing is saved — the
           conversation lives only in this session.
         </p>
-        {#if !translation.patientLang}
+        {#if !draftPatientLang}
           <p class="welcome-hint">Pick the patient's language above to begin.</p>
         {/if}
       </div>
@@ -246,16 +453,20 @@
               <span class="role">{speakerLabel(entry.speaker)}</span>
               <span class="time">{formatTimestamp(entry.timestamp)}</span>
               <button
+                type="button"
                 class="meta-btn"
-                onclick={() => translation.speak(entry)}
-                title="Read the translation aloud ({languageName(entry.target_lang)})"
-                aria-label="Read translation aloud"
+                onclick={() => void translation.speak(entry)}
+                disabled={translation.phase === 'recording' || medicalRecordingActive || translation.speaking}
+                title={translation.phase === 'recording' || medicalRecordingActive
+                  ? 'Stop recording before playing audio'
+                  : `Read the translation aloud (${languageName(entry.target_lang)})`}
+                aria-label={`Read ${languageName(entry.target_lang)} translation aloud`}
               >
                 🔊
               </button>
             </div>
-            <div class="original">{entry.original}</div>
-            <div class="translated">{entry.translated}</div>
+            <div class="original" dir="auto" lang={entry.source_lang}>{entry.original}</div>
+            <div class="translated" dir="auto" lang={entry.target_lang}>{entry.translated}</div>
           </div>
         </div>
       {/each}
@@ -274,9 +485,12 @@
                   : 'Processing'}
               </span>
               {#if translation.phase === 'recording'}
-                <span class="time">{formatMinsSecs(translation.elapsed)}</span>
+                <span class="time" class:near-cap={nearCaptureCap}>
+                  {formatMinsSecs(translation.elapsed)} / {formatMinsSecs(MAX_UTTERANCE_SECS)}
+                </span>
               {/if}
             </div>
+            <div class="phase-label">{phaseLabel}</div>
             {#if translation.phase === 'recording'}
               <div class="meter" aria-hidden="true">
                 {#each meterBars as bar, i (i)}
@@ -284,7 +498,6 @@
                 {/each}
               </div>
             {:else}
-              <div class="phase-label">{phaseLabel}</div>
               <div class="dots" aria-hidden="true">
                 <span class="dot"></span>
                 <span class="dot"></span>
@@ -297,10 +510,23 @@
     {/if}
   </div>
 
-  {#if translation.notice}
+  {#if translation.error}
+    <div class="error-banner" role="alert">
+      {translation.error}
+      <button
+        type="button"
+        class="error-dismiss"
+        onclick={() => (translation.error = null)}
+        aria-label="Dismiss error"
+      >
+        ✕
+      </button>
+    </div>
+  {:else if translation.notice}
     <div class="notice-banner" role="status">
       {translation.notice}
       <button
+        type="button"
         class="notice-dismiss"
         onclick={() => translation.dismissNotice()}
         aria-label="Dismiss notice"
@@ -308,70 +534,92 @@
         ✕
       </button>
     </div>
-  {:else if translation.error}
-    <div class="error-banner" role="alert">
-      {translation.error}
-      <button class="error-dismiss" onclick={() => (translation.error = null)}>✕</button>
-    </div>
   {/if}
 
   <div class="input-area">
     <div class="talk-row">
       <button
+        type="button"
         class="talk-btn patient"
         class:active-capture={translation.phase === 'recording' && translation.activeSpeaker === 'patient'}
-        onclick={() => translation.capture('patient')}
-        disabled={(translation.phase !== 'idle' && translation.activeSpeaker !== 'patient') || medicalRecordingActive}
-        title={medicalRecordingActive ? 'A medical recording is in progress' : undefined}
+        aria-pressed={translation.phase === 'recording' && translation.activeSpeaker === 'patient'}
+        onclick={() => void translation.capture('patient')}
+        disabled={patientTalkDisabled}
+        title={medicalRecordingActive
+          ? 'A medical recording is in progress'
+          : 'Tap to capture Patient speech (Alt+1)'}
       >
         {#if translation.phase === 'recording' && translation.activeSpeaker === 'patient'}
           ⏹ Stop
         {:else}
-          🎤 Patient
+          🎤 Patient{draftPatientLang ? ` (${languageName(draftPatientLang)})` : ''}
         {/if}
       </button>
       <button
+        type="button"
         class="talk-btn provider"
         class:active-capture={translation.phase === 'recording' && translation.activeSpeaker === 'provider'}
-        onclick={() => translation.capture('provider')}
-        disabled={(translation.phase !== 'idle' && translation.activeSpeaker !== 'provider') || medicalRecordingActive}
-        title={medicalRecordingActive ? 'A medical recording is in progress' : undefined}
+        aria-pressed={translation.phase === 'recording' && translation.activeSpeaker === 'provider'}
+        onclick={() => void translation.capture('provider')}
+        disabled={providerTalkDisabled}
+        title={medicalRecordingActive
+          ? 'A medical recording is in progress'
+          : 'Tap to capture Physician speech (Alt+2)'}
       >
         {#if translation.phase === 'recording' && translation.activeSpeaker === 'provider'}
           ⏹ Stop
         {:else}
-          🎤 Physician
+          🎤 Physician{draftProviderLang ? ` (${languageName(draftProviderLang)})` : ''}
         {/if}
       </button>
+      {#if translation.phase === 'recording'}
+        <button
+          type="button"
+          class="talk-btn cancel-capture"
+          onclick={() => void translation.cancelCapture()}
+          disabled={translation.busy}
+          title="Discard this capture without transcribing (Esc)"
+        >
+          ✕ Cancel
+        </button>
+      {/if}
     </div>
     <div class="typed-row">
       <div class="speaker-toggle" role="group" aria-label="Typed text speaker">
         <button
-          class:sel={typedSpeaker === 'provider'}
-          onclick={() => (typedSpeaker = 'provider')}
           type="button"
+          class:sel={typedSpeaker === 'provider'}
+          aria-pressed={typedSpeaker === 'provider'}
+          onclick={() => (typedSpeaker = 'provider')}
+          disabled={controlsBusy}
         >
-          {languageName(translation.providerLang || 'en')}
+          {languageName(draftProviderLang || 'en')}
         </button>
         <button
-          class:sel={typedSpeaker === 'patient'}
-          onclick={() => (typedSpeaker = 'patient')}
           type="button"
+          class:sel={typedSpeaker === 'patient'}
+          aria-pressed={typedSpeaker === 'patient'}
+          onclick={() => (typedSpeaker = 'patient')}
+          disabled={controlsBusy || !draftPatientLang}
         >
-          {languageName(translation.patientLang || '…')}
+          {languageName(draftPatientLang || '…')}
         </button>
       </div>
       <input
+        type="text"
+        dir="auto"
         class="typed-input"
+        aria-label="Type what was said"
         placeholder="…or type what was said"
         bind:value={typedInput}
         onkeydown={handleKeyDown}
-        disabled={translation.phase !== 'idle'}
+        disabled={controlsBusy}
       />
       <button
+        type="button"
         class="send-btn"
-        onclick={submitTyped}
-        disabled={!typedInput.trim() || translation.phase !== 'idle'}
+        onclick={() => void submitTyped()}
+        disabled={!typedInput.trim() || controlsBusy}
       >
         Translate
       </button>
@@ -388,6 +636,7 @@
   danger
   onConfirm={() => {
     clearDialogOpen = false;
+    typedInput = '';
     void translation.clear();
   }}
   onCancel={() => (clearDialogOpen = false)}
@@ -403,24 +652,25 @@
   onConfirm={() => {
     langDialogOpen = false;
     if (pendingLangChange) {
-      void applyLanguageChange(pendingLangChange.provider, pendingLangChange.patient);
+      const next = pendingLangChange;
       pendingLangChange = null;
+      typedInput = '';
+      void applyLanguageChange(next.provider, next.patient);
     }
   }}
   onCancel={() => {
     langDialogOpen = false;
-    if (pendingLangChange) {
-      // Snap the selects back to the session's language pair.
-      translation.providerLang = pendingLangChange.previous.provider;
-      translation.patientLang = pendingLangChange.previous.patient;
-      pendingLangChange = null;
-    }
+    pendingLangChange = null;
+    // Snap the local selects back to the committed session's language pair.
+    draftProviderLang = translation.providerLang;
+    draftPatientLang = translation.patientLang;
   }}
 />
 
 <style>
   .translate-tab {
     flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -438,14 +688,17 @@
 
   .lang-pair {
     display: flex;
-    align-items: center;
-    gap: 10px;
+    align-items: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
   }
 
   .lang-select {
     display: flex;
     flex-direction: column;
     gap: 2px;
+    min-width: 0;
   }
 
   .lang-label {
@@ -463,18 +716,37 @@
     background-color: var(--bg-card);
     color: var(--text-primary);
     border: 1px solid var(--border);
-    min-width: 140px;
+    min-width: 130px;
+    max-width: 100%;
   }
 
-  .lang-arrow {
-    font-size: 16px;
-    color: var(--text-muted);
-    margin-top: 12px;
+  .lang-swap-btn {
+    font-size: 15px;
+    padding: 3px 8px;
+    line-height: 1.2;
+    color: var(--text-secondary);
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .lang-swap-btn:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--accent);
+  }
+
+  .lang-swap-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .header-actions {
     display: flex;
     gap: 8px;
+    flex-wrap: wrap;
   }
 
   .header-btn {
@@ -494,6 +766,17 @@
   .header-btn:disabled {
     opacity: 0.5;
     cursor: not-allowed;
+  }
+
+  .cohere-hint-banner {
+    margin: 8px 12px 0;
+    padding: 8px 12px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    background-color: var(--warning-bg);
+    border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent);
+    border-radius: var(--radius-sm);
   }
 
   .messages-area {
@@ -587,6 +870,11 @@
     font-size: 10px;
   }
 
+  .time.near-cap {
+    font-weight: 700;
+    text-decoration: underline;
+  }
+
   .provider .role,
   .provider .time,
   .provider .original {
@@ -604,8 +892,13 @@
     opacity: 0.9;
   }
 
-  .meta-btn:hover {
+  .meta-btn:hover:not(:disabled) {
     opacity: 1;
+  }
+
+  .meta-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
   }
 
   .original {
@@ -626,6 +919,7 @@
     align-items: center;
     gap: 2px;
     height: 32px;
+    margin-top: 4px;
   }
 
   .bar {
@@ -730,10 +1024,11 @@
   .talk-row {
     display: flex;
     gap: 8px;
+    flex-wrap: wrap;
   }
 
   .talk-btn {
-    flex: 1;
+    flex: 1 1 140px;
     padding: 12px 16px;
     font-size: 14px;
     font-weight: 500;
@@ -766,10 +1061,23 @@
     border-color: var(--danger-solid-hover);
   }
 
+  .talk-btn.cancel-capture {
+    flex: 0 1 auto;
+    color: var(--danger-text);
+    border-color: var(--danger);
+    background-color: transparent;
+  }
+
+  .talk-btn.cancel-capture:hover:not(:disabled) {
+    background-color: var(--danger-bg);
+    border-color: var(--danger);
+  }
+
   .typed-row {
     display: flex;
     gap: 8px;
     align-items: center;
+    flex-wrap: wrap;
   }
 
   .speaker-toggle {
@@ -790,13 +1098,19 @@
     white-space: nowrap;
   }
 
+  .speaker-toggle button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
   .speaker-toggle button.sel {
     background-color: var(--accent-solid);
     color: var(--text-inverse);
   }
 
   .typed-input {
-    flex: 1;
+    flex: 1 1 160px;
+    min-width: 0;
     font-size: 13px;
     border-radius: var(--radius-md);
   }

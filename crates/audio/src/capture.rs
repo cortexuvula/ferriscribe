@@ -712,6 +712,61 @@ fn build_probe_stream(
     }
 }
 
+/// Open a brand-new private WAV file (`0600` on Unix, `O_CREAT | O_EXCL` so
+/// existing files and symlinks — including dangling symlinks — are rejected).
+fn create_private_wav_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        // Enforce 0600 on the descriptor regardless of umask and verify it is
+        // a regular file.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing non-regular audio output file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlink audio output path",
+                ));
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "audio output file already exists",
+            ));
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}
+
+fn create_wav_writer(
+    output_path: &Path,
+    wav_spec: hound::WavSpec,
+    private_file: bool,
+) -> Result<hound::WavWriter<std::io::BufWriter<std::fs::File>>, hound::Error> {
+    if !private_file {
+        return hound::WavWriter::create(output_path, wav_spec);
+    }
+    let file = create_private_wav_file(output_path)?;
+    hound::WavWriter::new(std::io::BufWriter::new(file), wav_spec)
+}
+
 /// Start an audio capture session.
 ///
 /// Returns a `(CaptureHandle, Receiver<Vec<f32>>)`.  The receiver delivers
@@ -725,6 +780,17 @@ pub fn start_capture(
     output_path: &Path,
 ) -> AudioResult<(CaptureHandle, mpsc::Receiver<Vec<f32>>)> {
     start_capture_with_tap(device, config, output_path, None)
+}
+
+/// Start an audio capture session writing to a private (`0600` on Unix,
+/// `O_CREAT | O_EXCL` / symlink-refusing) WAV file. Used for ephemeral
+/// plaintext PHI captures (e.g. Translate-tab utterances).
+pub fn start_capture_private(
+    device: &cpal::Device,
+    config: CaptureConfig,
+    output_path: &Path,
+) -> AudioResult<(CaptureHandle, mpsc::Receiver<Vec<f32>>)> {
+    start_capture_inner(device, config, output_path, true, move |_, _| None)
 }
 
 /// Start an audio capture session with an optional non-blocking raw PCM tap.
@@ -752,6 +818,19 @@ pub fn start_capture_with_tap_factory<F>(
     device: &cpal::Device,
     config: CaptureConfig,
     output_path: &Path,
+    tap_factory: F,
+) -> AudioResult<(CaptureHandle, mpsc::Receiver<Vec<f32>>)>
+where
+    F: FnOnce(u32, u16) -> Option<mpsc::SyncSender<Vec<f32>>>,
+{
+    start_capture_inner(device, config, output_path, false, tap_factory)
+}
+
+fn start_capture_inner<F>(
+    device: &cpal::Device,
+    config: CaptureConfig,
+    output_path: &Path,
+    private_file: bool,
     tap_factory: F,
 ) -> AudioResult<(CaptureHandle, mpsc::Receiver<Vec<f32>>)>
 where
@@ -854,7 +933,7 @@ where
         // failure is flagged on the watchdog for live alerting. The old
         // behavior returned early on a create failure — the channel closed
         // instantly and the UI got NO signal at all until the stop dialog.
-        let mut writer = match hound::WavWriter::create(&output_path, wav_spec) {
+        let mut writer = match create_wav_writer(&output_path, wav_spec, private_file) {
             Ok(w) => Some(w),
             Err(e) => {
                 tracing::error!("failed to create WAV writer: {e}");
@@ -1362,5 +1441,59 @@ mod tests {
         forward_audio_tap(&tap_attached, &tap_slot, &dropped, &[0.5]);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
         drop(_held_guard);
+    }
+
+    #[test]
+    fn create_private_wav_writer_enforces_0600_and_refuses_existing_or_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("utterance.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+
+        let mut writer = create_wav_writer(&wav_path, spec, true).expect("private wav created");
+        writer.write_sample(0.25f32).expect("write sample");
+        writer.finalize().expect("finalize");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&wav_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "private utterance WAV must be owner-only 0600");
+        }
+
+        // Exclusive creation: overwriting an existing path must fail.
+        let err = create_private_wav_file(&wav_path).expect_err("existing path must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // Live and dangling symlinks must be rejected without following them.
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("target.wav");
+            std::fs::write(&target, b"untouched").expect("seed target");
+            let live_link = tmp.path().join("live-link.wav");
+            std::os::unix::fs::symlink(&target, &live_link).expect("live symlink");
+            assert!(
+                create_private_wav_file(&live_link).is_err(),
+                "live symlink must be rejected"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+
+            let dangling_link = tmp.path().join("dangling-link.wav");
+            let missing_target = tmp.path().join("never-created.wav");
+            std::os::unix::fs::symlink(&missing_target, &dangling_link).expect("dangling symlink");
+            assert!(
+                create_private_wav_file(&dangling_link).is_err(),
+                "dangling symlink must be rejected"
+            );
+            assert!(!missing_target.exists());
+        }
     }
 }

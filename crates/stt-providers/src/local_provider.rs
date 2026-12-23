@@ -111,6 +111,17 @@ impl LocalSttProvider {
         let diarizer_evicted = crate::diarization::evict_diarizer_cache_if_idle(max_idle);
         whisper_evicted || diarizer_evicted
     }
+
+    /// Immediately evict the cached whisper context if it was loaded from
+    /// `model_path` (e.g. after deleting a Whisper model from disk).
+    pub fn evict_path(&self, model_path: &std::path::Path) -> bool {
+        self.whisper_cache.evict_path(model_path)
+    }
+
+    /// Immediately evict any cached whisper context regardless of idleness.
+    pub fn evict_now(&self) -> bool {
+        self.whisper_cache.clear()
+    }
 }
 
 /// Merge local Whisper output with diarization turns using upgraded v2 word-level
@@ -540,6 +551,13 @@ impl SttProvider for LocalSttProvider {
     /// advisory only — `transcribe` retries the load and reports the real
     /// error at the point it matters.
     async fn prewarm(&self) -> AppResult<()> {
+        if !self.whisper_model_path.exists() {
+            self.whisper_cache.evict_path(&self.whisper_model_path);
+            return Err(AppError::stt_provider(format!(
+                "Whisper model not found at {}. Download a model in Settings → Audio / STT.",
+                self.whisper_model_path.display()
+            )));
+        }
         let whisper_path = self.whisper_model_path.clone();
         let whisper_cache = Arc::clone(&self.whisper_cache);
         tokio::task::spawn_blocking(move || {

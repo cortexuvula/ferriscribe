@@ -23,36 +23,97 @@ use medical_core::{error::AppResult, types::StreamChunk};
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
+const THOUGHT_OPEN: &str = "<thought>";
+const THOUGHT_CLOSE: &str = "</thought>";
 
-/// Strip a leading `<think>…</think>` block from a complete response. If the
-/// block is never closed, everything is reasoning — return the empty
-/// remainder. Only a LEADING block (after optional whitespace) is stripped;
-/// mid-text blocks are left alone.
+/// Find the byte offset of the first ASCII case-insensitive occurrence of
+/// `needle` (which must be lowercase ASCII) in `haystack`.
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Strip an ASCII case-insensitive prefix (`needle` must be lowercase ASCII).
+fn strip_prefix_ascii_ci<'a>(s: &'a str, needle: &str) -> Option<&'a str> {
+    let n = needle.len();
+    if s.len() >= n
+        && s.is_char_boundary(n)
+        && s.as_bytes()[..n].eq_ignore_ascii_case(needle.as_bytes())
+    {
+        Some(&s[n..])
+    } else {
+        None
+    }
+}
+
+/// Whether `prefix` is an ASCII case-insensitive prefix of `tag`.
+fn is_prefix_ascii_ci(tag: &str, prefix: &str) -> bool {
+    let p = prefix.len();
+    p <= tag.len() && tag.as_bytes()[..p].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Strip a leading reasoning block (`<think>…</think>` or `<thought>…</thought>`,
+/// ASCII case-insensitive) from a complete response.
+///
+/// Handles three shapes:
+/// 1. Standard leading block (`<think>…</think>answer` or `<thought>…</thought>answer`).
+///    If never closed, everything is reasoning — returns `""`.
+/// 2. Prompt-injected opening tag: many local chat templates (Qwen3, DeepSeek-R1,
+///    Gemma thinking) append `<think>\n` or `<thought>\n` in the prompt itself so
+///    the model's completion begins directly with reasoning and contains only the
+///    closing `</think>` / `</thought>` tag. When a closing tag appears with NO
+///    preceding matching opening tag, everything through that closing tag is stripped.
+/// 3. Mid-text paired blocks (e.g. `"SOAP <think>late</think>"`) have an opening
+///    tag before the closing tag and are left untouched.
 pub fn strip_leading_think_block(content: &str) -> &str {
     let trimmed = content.trim_start();
-    let Some(rest) = trimmed.strip_prefix(THINK_OPEN) else {
-        return content;
-    };
-    match rest.find(THINK_CLOSE) {
-        Some(end) => rest[end + THINK_CLOSE.len()..].trim_start(),
-        None => "",
+    for (open, close) in [(THINK_OPEN, THINK_CLOSE), (THOUGHT_OPEN, THOUGHT_CLOSE)] {
+        if let Some(rest) = strip_prefix_ascii_ci(trimmed, open) {
+            return match find_ascii_ci(rest, close) {
+                Some(end) => rest[end + close.len()..].trim_start(),
+                None => "",
+            };
+        }
     }
+    // Prompt-injected opening tag: a closing tag with no matching opening tag
+    // anywhere before it means the opening tag lived in the prompt template.
+    let mut best_end: Option<usize> = None;
+    for (open, close) in [(THINK_OPEN, THINK_CLOSE), (THOUGHT_OPEN, THOUGHT_CLOSE)] {
+        if let Some(close_pos) = find_ascii_ci(trimmed, close) {
+            let open_before = find_ascii_ci(&trimmed[..close_pos], open).is_some();
+            if !open_before {
+                let candidate = close_pos + close.len();
+                best_end = Some(match best_end {
+                    Some(prev) => prev.min(candidate),
+                    None => candidate,
+                });
+            }
+        }
+    }
+    if let Some(end) = best_end {
+        return trimmed[end..].trim_start();
+    }
+    content
 }
 
 /// State of a [`ThinkFilter`].
 #[derive(Default)]
 enum ThinkState {
-    /// Still deciding whether the stream opens with a `<think>` block;
-    /// `buf` holds everything seen so far (bounded ambiguity — see
-    /// [`ThinkFilter::push`]).
+    /// Still deciding whether the stream opens with a `<think>` / `<thought>`
+    /// (or empty prompt-injected `</think>` / `</thought>`) tag; `buf` holds
+    /// everything seen so far (bounded ambiguity — at most 10 non-whitespace bytes).
     #[default]
     Undecided,
-    /// Inside a leading think block; `buf` holds the not-yet-searched tail
-    /// (kept to at most `THINK_CLOSE.len() - 1` bytes so a closing tag split
+    /// Inside a leading reasoning block; `buf` holds the not-yet-searched tail
+    /// (kept to at most `close_tag.len() - 1` bytes so a closing tag split
     /// across deltas is still matched). Discarded content — never emitted.
-    Thinking,
-    /// Think block closed; `buf` holds the whitespace run directly after
-    /// `</think>` until the first non-whitespace answer character arrives
+    Thinking { close_tag: &'static str },
+    /// Reasoning block closed; `buf` holds the whitespace run directly after
+    /// the closing tag until the first non-whitespace answer character arrives
     /// (mirrors the `trim_start` in [`strip_leading_think_block`]).
     AnswerWhitespace,
     /// Not a thinking stream, or stripping complete — everything passes.
@@ -99,22 +160,42 @@ impl ThinkFilter {
             match self.state {
                 ThinkState::Undecided => {
                     let trimmed = self.buf.trim_start();
-                    if let Some(rest) = trimmed.strip_prefix(THINK_OPEN) {
-                        // Leading think block confirmed — everything held so
-                        // far is reasoning and is discarded, never emitted.
+                    if let Some(rest) = strip_prefix_ascii_ci(trimmed, THINK_OPEN) {
                         self.buf = rest.to_string();
-                        self.state = ThinkState::Thinking;
+                        self.state = ThinkState::Thinking {
+                            close_tag: THINK_CLOSE,
+                        };
                         continue;
                     }
-                    if trimmed.is_empty() || THINK_OPEN.starts_with(trimmed) {
-                        // Whitespace or a partial `<think>` prefix — could
-                        // still become a think block, keep holding.
+                    if let Some(rest) = strip_prefix_ascii_ci(trimmed, THOUGHT_OPEN) {
+                        self.buf = rest.to_string();
+                        self.state = ThinkState::Thinking {
+                            close_tag: THOUGHT_CLOSE,
+                        };
+                        continue;
+                    }
+                    // Empty prompt-injected closing tag right at start of stream.
+                    if let Some(rest) = strip_prefix_ascii_ci(trimmed, THINK_CLOSE)
+                        .or_else(|| strip_prefix_ascii_ci(trimmed, THOUGHT_CLOSE))
+                    {
+                        self.buf = rest.to_string();
+                        self.state = ThinkState::AnswerWhitespace;
+                        continue;
+                    }
+                    let could_be_tag = trimmed.is_empty()
+                        || is_prefix_ascii_ci(THINK_OPEN, trimmed)
+                        || is_prefix_ascii_ci(THOUGHT_OPEN, trimmed)
+                        || is_prefix_ascii_ci(THINK_CLOSE, trimmed)
+                        || is_prefix_ascii_ci(THOUGHT_CLOSE, trimmed);
+                    if could_be_tag {
+                        // Whitespace or a partial opening/closing tag prefix —
+                        // could still become a reasoning tag, keep holding.
                         return ThinkFilterOutput {
                             text: String::new(),
                             reasoning_len,
                         };
                     }
-                    // Definitively not a think block — flush verbatim
+                    // Definitively not a leading tag — flush verbatim
                     // (leading whitespace included, like the strip helper).
                     self.state = ThinkState::Passthrough;
                     return ThinkFilterOutput {
@@ -122,16 +203,16 @@ impl ThinkFilter {
                         reasoning_len,
                     };
                 }
-                ThinkState::Thinking => {
-                    if let Some(pos) = self.buf.find(THINK_CLOSE) {
+                ThinkState::Thinking { close_tag } => {
+                    if let Some(pos) = find_ascii_ci(&self.buf, close_tag) {
                         reasoning_len += pos;
-                        self.buf.drain(..pos + THINK_CLOSE.len());
+                        self.buf.drain(..pos + close_tag.len());
                         self.state = ThinkState::AnswerWhitespace;
                         continue;
                     }
                     // No close tag yet — keep only a tag-length-minus-one
-                    // tail so a split `</think>` still matches later.
-                    let mut keep = self.buf.len().saturating_sub(THINK_CLOSE.len() - 1);
+                    // tail so a split closing tag still matches later.
+                    let mut keep = self.buf.len().saturating_sub(close_tag.len() - 1);
                     while keep < self.buf.len() && !self.buf.is_char_boundary(keep) {
                         keep += 1;
                     }
@@ -279,6 +360,48 @@ mod tests {
         );
         // Leading whitespace before the tag is part of the block.
         assert_eq!(strip_leading_think_block("\n<think>r</think>ok"), "ok");
+        // Prompt-injected `<think>` (no opening tag in completion): strip through `</think>`.
+        assert_eq!(
+            strip_leading_think_block("Let me translate this.\n</think>\nHola"),
+            "Hola"
+        );
+        assert_eq!(strip_leading_think_block("</think>\nHola"), "Hola");
+        // `<thought>...</thought>` and prompt-injected `</thought>` (Gemma/MedGemma).
+        assert_eq!(
+            strip_leading_think_block("<thought>plan</thought>\nBonjour"),
+            "Bonjour"
+        );
+        assert_eq!(
+            strip_leading_think_block("plan</thought>\nBonjour"),
+            "Bonjour"
+        );
+        // Case-insensitive tags.
+        assert_eq!(strip_leading_think_block("<THINK>r</THINK> ok"), "ok");
+        assert_eq!(strip_leading_think_block("<Thought>r</Thought>\nHi"), "Hi");
+        assert_eq!(
+            strip_leading_think_block("internal reasoning</THINK>\nHola"),
+            "Hola"
+        );
+        // Unclosed `<thought>` drops everything.
+        assert_eq!(strip_leading_think_block("<thought>never ends"), "");
+    }
+
+    #[test]
+    fn filter_strips_thought_uppercase_and_leading_close_tags() {
+        let mut f = ThinkFilter::new();
+        assert_eq!(f.push("<Thou").text, "");
+        let o2 = f.push("ght>plan</THOU");
+        assert_eq!(o2.text, "");
+        let o3 = f.push("GHT>\n\nAnswer");
+        assert_eq!(o3.text, "Answer");
+        assert_eq!(o2.reasoning_len + o3.reasoning_len, "plan".len());
+        assert_eq!(f.finish(), "");
+
+        // Immediate leading `</think>` (prompt-injected empty think block).
+        let mut f2 = ThinkFilter::new();
+        assert_eq!(f2.push("</th").text, "");
+        assert_eq!(f2.push("ink>\nHola").text, "Hola");
+        assert_eq!(f2.finish(), "");
     }
 
     #[test]

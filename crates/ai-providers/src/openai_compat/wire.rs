@@ -138,7 +138,33 @@ pub(super) struct ChatChoice {
 #[derive(Debug, Deserialize)]
 pub(super) struct ChatResponseMessage {
     pub content: Option<String>,
+    /// Reasoning/"thinking" content returned in a separate field on
+    /// non-streaming responses (LM Studio, vLLM, oMLX, llama.cpp). Used ONLY
+    /// to detect whether tokens were spent on reasoning — never logged or
+    /// returned (PHI constraint).
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+    /// Alternate non-streaming reasoning field (Ollama `/v1/chat/completions`).
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    /// Alternate non-streaming reasoning field (Ollama-compatible proxies).
+    #[serde(default)]
+    pub thinking: Option<String>,
     pub tool_calls: Option<Vec<ApiToolCall>>,
+}
+
+impl ChatResponseMessage {
+    /// Byte length of the first populated reasoning field (0 if none).
+    /// Reasoning text itself never leaves this module (PHI constraint).
+    pub(super) fn reasoning_len(&self) -> usize {
+        self.reasoning_content
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.reasoning.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| self.thinking.as_deref().filter(|s| !s.is_empty()))
+            .map(str::len)
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Deserialize)]

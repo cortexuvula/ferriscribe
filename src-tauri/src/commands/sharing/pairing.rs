@@ -331,13 +331,15 @@ pub(super) async fn pair_with_server_inner(
     let effective_provider = chosen_provider
         .clone()
         .or_else(|| current_answers.then(|| pair_cfg.ai_provider.clone()));
-    let (chosen_model, chosen_ocr_model) = refresh_model_choice(
+    let (chosen_model, chosen_ocr_model, chosen_translation_model) = refresh_model_choice(
         state,
         effective_provider.as_deref(),
         &pair_cfg.ai_model,
         pair_cfg.ocr_model.as_deref(),
+        pair_cfg.translation_model.as_deref(),
         server_defaults.default_ai_model.as_deref(),
         server_defaults.default_ocr_model.as_deref(),
+        server_defaults.default_translation_model.as_deref(),
     )
     .await;
 
@@ -351,6 +353,7 @@ pub(super) async fn pair_with_server_inner(
         chosen_provider.as_deref(),
         chosen_model.as_deref(),
         chosen_ocr_model.as_deref(),
+        chosen_translation_model,
     )
     .await
     {
@@ -830,30 +833,38 @@ async fn select_served_provider(
 /// the saved one isn't an offered general-chat model (see
 /// [`refreshed_model`]), preferring the clinical LLM the office server
 /// advertised on `/pair/enroll` (`server_default_model`).
+#[allow(clippy::too_many_arguments)]
 async fn refresh_model_choice(
     state: &AppState,
     effective_provider: Option<&str>,
     saved_model: &str,
     saved_ocr_model: Option<&str>,
+    saved_translation_model: Option<&str>,
     server_default_model: Option<&str>,
     server_default_ocr_model: Option<&str>,
-) -> (Option<String>, Option<String>) {
+    server_default_translation_model: Option<&str>,
+) -> (Option<String>, Option<String>, Option<Option<String>>) {
     let Some(provider_id) = effective_provider else {
-        return (None, None);
+        return (None, None, None);
     };
     let arc = {
         let registry = state.ai_providers.lock().await;
         registry.get_arc(provider_id)
     };
     let Some(provider) = arc else {
-        return (None, None);
+        return (None, None, None);
     };
     match provider.available_models().await {
         Ok(models) => {
             let ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
             let chosen_model = refreshed_model(saved_model, &ids, server_default_model);
             let chosen_ocr = refreshed_ocr_model(saved_ocr_model, &ids, server_default_ocr_model);
-            (chosen_model, chosen_ocr)
+            let chosen_translation = refreshed_translation_model(
+                saved_translation_model,
+                &ids,
+                server_default_translation_model,
+            );
+            (chosen_model, chosen_ocr, chosen_translation)
         }
         // The error carries the provider name and endpoint URL (no model
         // content) — worth a trace, since it means the model refresh was
@@ -864,7 +875,7 @@ async fn refresh_model_choice(
                 error = %e,
                 "pair: model list unavailable; kept the saved model"
             );
-            (None, None)
+            (None, None, None)
         }
     }
 }
@@ -886,6 +897,7 @@ async fn persist_pair_settings(
     chosen_provider: Option<&str>,
     chosen_model: Option<&str>,
     chosen_ocr_model: Option<&str>,
+    chosen_translation_model: Option<Option<String>>,
 ) -> AppResult<()> {
     use super::settings_helpers::apply_paired_settings;
 
@@ -905,6 +917,7 @@ async fn persist_pair_settings(
     let provider_for_db = chosen_provider.map(str::to_string);
     let model_for_db = chosen_model.map(str::to_string);
     let ocr_model_for_db = chosen_ocr_model.map(str::to_string);
+    let translation_model_for_db = chosen_translation_model;
     let worker_mutation = std::sync::Arc::clone(mutation);
     tokio::task::spawn_blocking(move || -> AppResult<()> {
         let _mutation = worker_mutation;
@@ -944,6 +957,23 @@ async fn persist_pair_settings(
                 "pair: adopting office server's configured OCR model"
             );
             cfg.ocr_model = Some(ocr);
+        }
+        if let Some(tr_patch) = translation_model_for_db {
+            match tr_patch {
+                Some(tr) => {
+                    tracing::info!(
+                        model = %tr,
+                        "pair: adopting office server's configured translation model"
+                    );
+                    cfg.translation_model = Some(tr);
+                }
+                None => {
+                    tracing::info!(
+                        "pair: clearing stale translation model override not offered by server"
+                    );
+                    cfg.translation_model = None;
+                }
+            }
         }
         let tx = medical_db::unchecked_transaction_immediate(&conn)
             .map_err(|e| AppError::Other(e.to_string()))?;
@@ -1128,6 +1158,42 @@ fn refreshed_ocr_model(
         return None;
     }
     Some(server_ocr.to_string())
+}
+
+/// Auto-adopt `server_default_translation` (or clear a stale override) during
+/// pairing:
+/// - If the client's current `translation_model` is non-empty, offered by the
+///   chosen provider, and not a specialized (OCR/embedding/speech) model, keep
+///   it (`None`).
+/// - Otherwise, if the office server configured a `default_translation_model`
+///   that is offered and non-specialized, adopt it (`Some(Some(model))`).
+/// - Otherwise, if the client had a stale/unoffered override set, clear it
+///   (`Some(None)`) so Translate falls back cleanly to `ai_model`.
+fn refreshed_translation_model(
+    saved_translation_model: Option<&str>,
+    offered: &[String],
+    server_default_translation: Option<&str>,
+) -> Option<Option<String>> {
+    use medical_core::types::ai::is_specialized_model;
+
+    let is_offered_chat = |id: &str| offered.iter().any(|o| o == id) && !is_specialized_model(id);
+    let saved_trimmed = saved_translation_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if saved_trimmed.is_some_and(is_offered_chat) {
+        return None;
+    }
+    if let Some(server_tr) = server_default_translation
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && is_offered_chat(server_tr)
+    {
+        return Some(Some(server_tr.to_string()));
+    }
+    if saved_trimmed.is_some() {
+        return Some(None);
+    }
+    None
 }
 
 /// Providers to probe when the client's current one doesn't answer, in probe
@@ -4100,6 +4166,110 @@ mod command_tests {
         assert_eq!(
             refreshed_ocr_model(None, &["Qwen3-32B".into()], Some("Missing-OCR")),
             None
+        );
+    }
+
+    /// `pair_with_server` auto-adopts `server_defaults.default_translation_model`
+    /// when offered & non-specialized and client's current override is unset or
+    /// stale; preserves a valid saved override, ignores specialized/unoffered
+    /// defaults, and clears a stale override when no server default applies.
+    #[tokio::test]
+    async fn pair_adopts_server_default_translation_model_and_clears_stale() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let (_server, srv_port) = office_server_advertising(
+            serde_json::json!([
+                { "id": "GLM-OCR-bf16", "model_type": "vlm" },
+                { "id": "Qwen3-4B", "model_type": "llm" },
+                { "id": "Alt-Chat-4B", "model_type": "llm" },
+                { "id": OMLX_CLINICAL_MODEL, "model_type": "llm" },
+            ]),
+            serde_json::json!({
+                "default_ai_provider": "omlx",
+                "default_ai_model": OMLX_CLINICAL_MODEL,
+                "default_translation_model": "Qwen3-4B",
+            }),
+        )
+        .await;
+
+        // 1. Unset translation_model -> adopts Qwen3-4B.
+        let state = client_state(srv_port, "omlx", OMLX_CLINICAL_MODEL).await;
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-7".into(),
+        )
+        .await
+        .expect("pair unset");
+        assert_eq!(
+            load_cfg(&state).await.translation_model.as_deref(),
+            Some("Qwen3-4B")
+        );
+
+        // 2. Stale translation_model (not offered) -> adopts Qwen3-4B.
+        {
+            let conn = state.db.conn().unwrap();
+            let mut cfg = SettingsRepo::load_config(&conn).unwrap();
+            cfg.translation_model = Some("old-missing-tr".into());
+            SettingsRepo::save_config(&conn, &cfg).unwrap();
+        }
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-7".into(),
+        )
+        .await
+        .expect("pair stale");
+        assert_eq!(
+            load_cfg(&state).await.translation_model.as_deref(),
+            Some("Qwen3-4B")
+        );
+
+        // 3. Valid offered non-specialized translation_model -> preserved!
+        {
+            let conn = state.db.conn().unwrap();
+            let mut cfg = SettingsRepo::load_config(&conn).unwrap();
+            cfg.translation_model = Some("Alt-Chat-4B".into());
+            SettingsRepo::save_config(&conn, &cfg).unwrap();
+        }
+        pair_with_server_inner(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports(srv_port, None, Some(srv_port)),
+            "123456".into(),
+            "Room-7".into(),
+        )
+        .await
+        .expect("pair valid saved");
+        assert_eq!(
+            load_cfg(&state).await.translation_model.as_deref(),
+            Some("Alt-Chat-4B")
+        );
+
+        // 4. Pure helper edge cases: unoffered/specialized server default ignored,
+        //    stale client override cleared when no valid server default exists.
+        assert_eq!(
+            refreshed_translation_model(None, &["Qwen3-32B".into()], Some("Missing-TR")),
+            None
+        );
+        assert_eq!(
+            refreshed_translation_model(
+                None,
+                &["GLM-OCR-bf16".into(), "Qwen3-32B".into()],
+                Some("GLM-OCR-bf16")
+            ),
+            None
+        );
+        assert_eq!(
+            refreshed_translation_model(Some("stale-local"), &["Qwen3-32B".into()], None),
+            Some(None)
         );
     }
 

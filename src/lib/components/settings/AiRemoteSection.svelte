@@ -183,6 +183,25 @@
       !pairedActiveModels.some((m) => m.id === settings.state.ocr_model),
   );
 
+  /** True when the client's saved `translation_model` is not offered by the
+   *  active paired provider while that provider is available. */
+  const savedTranslationModelUnavailable = $derived(
+    usesPairedServer &&
+      activeProviderCap !== null &&
+      activeProviderCap.available &&
+      settings.state.translation_model !== null &&
+      settings.state.translation_model !== '' &&
+      !pairedActiveModels.some((m) => m.id === settings.state.translation_model),
+  );
+
+  /** True when the saved `translation_model` names a specialized non-chat
+   *  model (e.g. OCR, embedding, speech) that cannot translate text. */
+  const translationModelIsSpecialized = $derived(
+    settings.state.translation_model !== null &&
+      settings.state.translation_model !== '' &&
+      isSpecializedModelId(settings.state.translation_model),
+  );
+
   /** Dedicated OCR default configured on the office server for the active
    *  provider, when it differs from an unset or stale client `ocr_model`. */
   const suggestedServerOcrModel = $derived<string | null>(
@@ -216,11 +235,15 @@
       : availableModels,
   );
 
-  /** Models presented to the Translation Model select. */
+  /** Models presented to the Translation Model select. Only annotate the
+   *  office server's default translation model when viewing the server's
+   *  active provider (avoids mislabeling another provider on id collision). */
   const translationSelectModels = $derived<Array<{ id: string; name: string }>>(
     usesPairedServer
       ? pairedActiveModels.map((model) => {
           if (
+            activeProviderCap?.active &&
+            pairedCapabilities?.active_provider === settings.state.ai_provider &&
             pairedCapabilities?.default_translation_model &&
             pairedCapabilities.default_translation_model === model.id
           ) {
@@ -541,20 +564,37 @@
           chosenModel = clinical?.id ?? pickDefaultGenerationModel(models);
         }
 
-        // Preserve a valid existing ocr_model; only clear if stale on the new
-        // paired provider (when models are known). Never touch an unset null.
+        // Preserve a valid existing ocr_model / translation_model; only clear if
+        // stale on the new paired provider (when models are known). Never touch
+        // an unset null.
         const currentOcr = settings.state.ocr_model;
         let ocrModelArg: string | null | undefined = undefined;
         if (currentOcr !== null && models.length > 0 && !models.some((m) => m.id === currentOcr)) {
           ocrModelArg = null;
         }
 
-        const updatedConfig = await usePairedAiProvider(newProvider, chosenModel, ocrModelArg);
+        const currentTranslation = settings.state.translation_model;
+        let translationModelArg: string | null | undefined = undefined;
+        if (
+          currentTranslation !== null &&
+          models.length > 0 &&
+          !models.some((m) => m.id === currentTranslation)
+        ) {
+          translationModelArg = null;
+        }
+
+        const updatedConfig = await usePairedAiProvider(
+          newProvider,
+          chosenModel,
+          ocrModelArg,
+          translationModelArg,
+        );
         if (superseded()) return;
         await applyCommittedConfig(updatedConfig);
         if (superseded()) return;
 
-        // Clear stale translation_model if the newly adopted provider doesn't offer it.
+        // Defense-in-depth: clear stale translation_model if an older server
+        // ignored the optional translationModel argument.
         if (
           models.length > 0 &&
           updatedConfig.translation_model !== null &&
@@ -660,7 +700,19 @@
         less model than note generation — a small (1-4 B) model here makes live
         utterance turnaround much faster. If not set, the generation model is used."
       models={translationSelectModels}
+      unavailableWarning={savedTranslationModelUnavailable
+        ? `The office server no longer offers ${settings.state.translation_model} on ${providerLabel(settings.state.ai_provider)}. Choose another translation model or inherit the generation model.`
+        : ''}
     />
+    {#if translationModelIsSpecialized}
+      <Callout kind="warning">
+        <p class="generation-model-warning">
+          <strong>{settings.state.translation_model}</strong> is a specialized (non-chat) model — it
+          cannot reliably translate clinical conversations. Choose a general chat model or select
+          <em>(use generation model)</em>.
+        </p>
+      </Callout>
+    {/if}
 
     <div class="form-group">
       <label for="temperature" class="form-label">
@@ -889,6 +941,14 @@
         The office server no longer offers your saved OCR model
         <strong>{settings.state.ocr_model}</strong> on {providerLabel(settings.state.ai_provider)}.
         Open Model options to choose an available OCR model.
+      </Callout>
+    {/if}
+
+    {#if savedTranslationModelUnavailable}
+      <Callout kind="warning">
+        The office server no longer offers your saved translation model
+        <strong>{settings.state.translation_model}</strong> on {providerLabel(settings.state.ai_provider)}.
+        Open Model options to choose an available translation model.
       </Callout>
     {/if}
 

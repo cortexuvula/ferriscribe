@@ -24,4 +24,12 @@ pub trait TtsProvider: Send + Sync {
     /// Returns [`AppError::TtsProvider`](crate::error::AppError::TtsProvider)
     /// on synthesis failure.
     async fn synthesize(&self, text: &str, config: TtsConfig) -> AppResult<Vec<u8>>;
+
+    /// Stop any currently playing or queued speech immediately.
+    ///
+    /// Default implementation is a no-op for providers/stubs that do not play
+    /// live audio.
+    async fn stop(&self) -> AppResult<()> {
+        Ok(())
+    }
 }

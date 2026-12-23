@@ -2,6 +2,7 @@
 export type TauriError = {
   kind:
     | "Database"
+    | "EndpointOffline"
     | "Security"
     | "Audio"
     | "AiProvider"
@@ -13,9 +14,13 @@ export type TauriError = {
     | "Export"
     | "Translation"
     | "Config"
+    | "InvalidInput"
+    | "InvalidEndpoint"
     | "Io"
     | "Serialization"
     | "Cancelled"
+    | "MutexPoisoned"
+    | "HttpClient"
     | "Other";
   message: string;
 };

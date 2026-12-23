@@ -6,7 +6,7 @@
 //!
 //! - **AI translation** ([`ai_translator::AiTranslationProvider`]) — wraps any
 //!   [`medical_core::traits::AiProvider`] to translate free-form medical text
-//!   via LLM prompts. Handles arbitrary text in 12 languages.
+//!   via LLM prompts. Handles arbitrary text in 16 languages.
 //!
 //! Session state is tracked via [`session::TranslationSession`], which records
 //! every translated utterance with speaker identity, timestamps, and automatic
@@ -80,9 +80,55 @@ pub fn supported_languages() -> Vec<medical_core::traits::translation::Language>
         },
         Language {
             code: "it".into(),
-            name: "Italian".into(),
+            name: "Italian (Italiano)".into(),
+        },
+        Language {
+            code: "el".into(),
+            name: "Greek (Ελληνικά)".into(),
+        },
+        Language {
+            code: "nl".into(),
+            name: "Dutch (Nederlands)".into(),
+        },
+        Language {
+            code: "pl".into(),
+            name: "Polish (Polski)".into(),
+        },
+        Language {
+            code: "vi".into(),
+            name: "Vietnamese (Tiếng Việt)".into(),
         },
     ]
+}
+
+/// Resolve a BCP-47 language code (e.g. `"hi"`, `"en-US"`, `"zh-CN"`) to a
+/// canonical English language name for unambiguous LLM prompts.
+pub fn language_english_name(code: &str) -> Option<&'static str> {
+    let primary = code
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "en" => Some("English"),
+        "es" => Some("Spanish"),
+        "fr" => Some("French"),
+        "de" => Some("German"),
+        "zh" => Some("Chinese"),
+        "ja" => Some("Japanese"),
+        "ko" => Some("Korean"),
+        "pt" => Some("Portuguese"),
+        "ar" => Some("Arabic"),
+        "hi" => Some("Hindi"),
+        "ru" => Some("Russian"),
+        "it" => Some("Italian"),
+        "el" => Some("Greek"),
+        "nl" => Some("Dutch"),
+        "pl" => Some("Polish"),
+        "vi" => Some("Vietnamese"),
+        _ => None,
+    }
 }
 
 /// Errors that can occur during translation operations.
@@ -119,7 +165,20 @@ mod tests {
             u
         };
         assert_eq!(codes.len(), unique.len(), "language codes must be unique");
-        assert!(codes.contains(&"en"));
-        assert!(codes.contains(&"zh"));
+        assert_eq!(
+            langs.len(),
+            16,
+            "expected 16 supported translation languages"
+        );
+        for expected in ["en", "zh", "el", "nl", "pl", "vi"] {
+            assert!(
+                codes.contains(&expected),
+                "missing expected language {expected}"
+            );
+            assert!(
+                super::language_english_name(expected).is_some(),
+                "missing English name for {expected}"
+            );
+        }
     }
 }

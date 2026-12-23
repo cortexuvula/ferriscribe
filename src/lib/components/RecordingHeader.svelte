@@ -1,5 +1,6 @@
 <script lang="ts">
   import { audio } from '../stores/audio.svelte';
+  import { translation } from '../stores/translation.svelte';
   import { formatDuration } from '../utils/format';
   import { audioHealthAlert } from '../utils/audioHealth';
   import Waveform from './Waveform.svelte';
@@ -13,7 +14,10 @@
   }
   const { onStart, onStop, onNewRecording, onopenSettings = () => {} }: Props = $props();
 
+  const translationCapturing = $derived(translation.captureActive);
+
   function handleStart() {
+    if (translationCapturing) return;
     if (onStart) {
       onStart();
     } else {
@@ -67,7 +71,14 @@
 
     <div class="controls">
       {#if audio.state.state === 'idle'}
-        <button class="btn btn-record" onclick={handleStart} title="Record (Space)">
+        <button
+          class="btn btn-record"
+          onclick={handleStart}
+          disabled={translationCapturing}
+          title={translationCapturing
+            ? 'A translation capture is in progress — stop it in the Translate tab first'
+            : 'Record (Space)'}
+        >
           <span class="btn-icon">●</span> Record
         </button>
       {:else if audio.state.state === 'recording'}
@@ -232,6 +243,11 @@
 
   .btn-record:hover:not(:disabled) {
     background-color: var(--danger-solid-hover);
+  }
+
+  .btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .btn-pause {
