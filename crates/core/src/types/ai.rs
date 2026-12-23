@@ -331,6 +331,8 @@ pub enum StreamChunk {
         /// JSON argument fragment to append.
         arguments_delta: String,
     },
+    /// Server-reported stop reason (e.g. `"stop"`, `"length"`, `"tool_calls"`).
+    FinishReason(String),
     /// Final usage statistics (sent just before `Done`).
     Usage(UsageInfo),
     /// Stream has ended.
