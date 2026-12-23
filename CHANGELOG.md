@@ -9,6 +9,14 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.96.2] — 2026-12-23 — Backup capacity probe on >4 TiB macOS SMB shares & DB-scoped audio sizing
+
+### Fixed
+- **macOS 64-bit free-space probe (`crates/backup/src/coverage.rs`, `src-tauri/src/commands/backup.rs`):**
+  Replaced `fs2::available_space()` (POSIX `statvfs`, whose 32-bit `f_bavail` on macOS silently wraps modulo 2^32 on >4 TiB SMB/NAS shares with 1 KiB block sizes) with `medical_backup::coverage::available_space()`, using 64-bit `libc::statfs` (`f_bavail * f_bsize` with checked arithmetic) on macOS and delegating to `fs2::available_space()` on other platforms. Wired both `FsCapacityProbe` and the Backup UI destination probe (`probe_destination_inner`) to the shared helper.
+- **DB-scoped audio capacity estimation & per-copy accounting (`crates/backup/src/snapshot.rs`):**
+  Kept fail-fast probe and DB-only capacity gating before `VACUUM INTO`, then scoped audio capacity estimation to DB-referenced `want_capture` rows via a shared `MembershipRow::capture_path` resolver instead of summing every unreferenced file in `recordings_dir`. Added retained-blob + next-copy capacity accounting inside the capture loop so externally grown or same-length replaced shared-path files cannot bypass the budget while preserving unchanged shared-path deduplication.
+
 ## [0.96.1] — 2026-12-23 — Translation pipeline hardening (PHI safety, clinical accuracy, capture lifecycle, sharing & UX)
 
 Addresses all verified findings from an end-to-end security, clinical-accuracy,
