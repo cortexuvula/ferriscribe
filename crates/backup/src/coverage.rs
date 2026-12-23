@@ -346,26 +346,82 @@ impl SnapshotCoverage {
     }
 }
 
+/// Bytes available to the caller on the filesystem containing `path`.
+/// On macOS, statvfs truncates free block counts to 32 bits on large
+/// volumes (notably SMB shares); statfs exposes the full 64-bit count.
+pub fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: Darwin's statfs consists only of integers and arrays of
+        // integers (including the filesystem ID), all valid when zeroed.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: the NUL-terminated path and exclusive output buffer both
+        // live through the call. Only use the returned fields on success.
+        if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        available_bytes_from_statfs_fields(stat.f_bavail, u64::from(stat.f_bsize))
+    }
+    #[cfg(not(target_os = "macos"))]
+    fs2::available_space(path)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn available_bytes_from_statfs_fields(bavail: u64, bsize: u64) -> std::io::Result<u64> {
+    bavail
+        .checked_mul(bsize)
+        .ok_or_else(|| std::io::Error::other("statfs available space overflow"))
+}
+
 /// Injectable capacity observation for deterministic synthetic tests.
-/// Production uses the real filesystem (fs2). A probe failure is a
+/// Production uses the real filesystem. A probe failure is a
 /// typed refusal, never a silent "assume infinite space".
 pub trait CapacityProbe: Send + Sync {
     fn available_space(&self, root: &std::path::Path) -> std::io::Result<u64>;
 }
 
-/// Production probe backed by fs2.
+/// Production probe backed by [`available_space`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FsCapacityProbe;
 
 impl CapacityProbe for FsCapacityProbe {
     fn available_space(&self, root: &std::path::Path) -> std::io::Result<u64> {
-        fs2::available_space(root)
+        available_space(root)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statfs_preserves_large_block_counts_and_rejects_overflow() {
+        assert_eq!(
+            available_bytes_from_statfs_fields(12_974_737_792, 1024).unwrap(),
+            13_286_131_499_008
+        );
+        let err = available_bytes_from_statfs_fields(u64::MAX, 4096).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(err.to_string().contains("overflow"));
+    }
+
+    #[test]
+    fn available_space_reports_free_bytes_and_path_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(available_space(dir.path()).unwrap() > 0);
+        assert!(available_space(&dir.path().join("missing")).is_err());
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            available_space(&dir.path().join("bad\0path"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
 
     fn summary(scope: &str) -> CoverageSummary {
         CoverageSummary {

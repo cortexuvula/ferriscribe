@@ -2548,7 +2548,7 @@ pub(crate) fn probe_destination_inner(
     let canon_dest = canonicalize_or_deepest_ancestor(&path).unwrap_or_else(|| path.clone());
     let is_inside_app_data = destination_overlaps_app_data(&canon_dest, data_dir, recordings_dir);
     let is_removable_volume = guess_removable_volume(&canon_dest);
-    let free_bytes = fs2::available_space(&canon_dest).ok();
+    let free_bytes = medical_backup::coverage::available_space(&canon_dest).ok();
     if is_inside_app_data {
         return Ok(DestinationProbe {
             writable: false,
