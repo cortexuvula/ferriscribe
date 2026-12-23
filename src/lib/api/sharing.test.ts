@@ -125,5 +125,23 @@ describe('sharing api', () => {
       model: null,
       ocrModel: null,
     });
+
+    // Passing translationModel forwards it; null explicitly clears translation_model.
+    invokeMock.mockResolvedValueOnce(updatedConfig);
+    await usePairedAiProvider('ollama', 'qwen3:8b', undefined, 'qwen3:1.7b');
+    expect(invokeMock).toHaveBeenLastCalledWith('use_paired_ai_provider', {
+      provider: 'ollama',
+      model: 'qwen3:8b',
+      translationModel: 'qwen3:1.7b',
+    });
+
+    invokeMock.mockResolvedValueOnce(updatedConfig);
+    await usePairedAiProvider('ollama', 'qwen3:8b', null, null);
+    expect(invokeMock).toHaveBeenLastCalledWith('use_paired_ai_provider', {
+      provider: 'ollama',
+      model: 'qwen3:8b',
+      ocrModel: null,
+      translationModel: null,
+    });
   });
 });

@@ -13,6 +13,7 @@ import { render, screen, fireEvent, cleanup } from '@testing-library/svelte';
 const h = vi.hoisted(() => ({
   audioState: { state: 'idle' as 'idle' | 'recording' | 'paused' | 'stopped', lastRecordingId: null as string | null, lastRecordingHealth: null },
   audioBusy: false,
+  translationCaptureActive: false,
   startRecording: vi.fn(),
   stop: vi.fn(async () => 'rec-1'),
   reset: vi.fn(),
@@ -55,6 +56,14 @@ vi.mock('../stores/audio.svelte', () => ({
     startRecording: (...args: unknown[]) => h.startRecording(...args),
     stop: () => h.stop(),
     reset: (...args: unknown[]) => h.reset(...args),
+  },
+}));
+
+vi.mock('../stores/translation.svelte', () => ({
+  translation: {
+    get captureActive() {
+      return h.translationCaptureActive;
+    },
   },
 }));
 
@@ -351,5 +360,26 @@ describe('RecordTab regressions (P1-34, P1-35)', () => {
     render(RecordTab);
     const btn = screen.getByRole('button', { name: /Saving recording/i }) as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
+  });
+
+  it('translation capture guard: pressing Space while Translate is capturing does not wipe context or start recording', async () => {
+    h.audioState = { state: 'idle', lastRecordingId: null, lastRecordingHealth: null };
+    h.audioBusy = false;
+    h.translationCaptureActive = true;
+
+    try {
+      render(RecordTab);
+      const conditions = document.querySelector('#rt-conditions') as HTMLTextAreaElement;
+      await fireEvent.input(conditions, { target: { value: 'Asthma' } });
+
+      // Spacebar must not wipe patient context or invoke audio.startRecording.
+      await fireEvent.keyDown(window, { code: 'Space' });
+      expect(h.startRecording).not.toHaveBeenCalled();
+      expect(h.pipelineClearCurrent).not.toHaveBeenCalled();
+      expect(h.clearOcr).not.toHaveBeenCalled();
+      expect(conditions.value).toBe('Asthma');
+    } finally {
+      h.translationCaptureActive = false;
+    }
   });
 });
