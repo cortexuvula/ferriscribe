@@ -219,6 +219,7 @@ impl OpenAiCompatibleClient {
     /// - `delta.content` → `StreamChunk::Delta { text }`
     /// - `delta.reasoning_content` / `delta.reasoning` / `delta.thinking` → `StreamChunk::ReasoningDelta { len }` (length only)
     /// - `delta.tool_calls` → `StreamChunk::ToolCallDelta { id, name, arguments_delta }`
+    /// - `choice.finish_reason` → `StreamChunk::FinishReason(reason)`
     /// - `usage` (separate event) → `StreamChunk::Usage(...)` followed by `StreamChunk::Done`
     ///
     /// Malformed JSON lines are propagated as stream errors (logged with
@@ -340,10 +341,21 @@ impl OpenAiCompatibleClient {
             return Err(AppError::ai_provider(msg));
         }
 
-        let resp: ChatResponse = response
-            .json()
-            .await
-            .map_err(|e| AppError::ai_provider_with_source(e.to_string(), e))?;
+        // Read the full body on 2xx and classify transport/timeout failures the
+        // same way `complete()` does so mid-body timeouts and disconnects keep
+        // actionable timeout / `EndpointOffline` errors.
+        let raw_body = response.text().await.map_err(|e| {
+            warn!(error = %e, "failed to read tool-completion response body");
+            self.classify_send_error(e)
+        })?;
+
+        let resp: ChatResponse = serde_json::from_str(&raw_body).map_err(|e| {
+            warn!(
+                body_len = raw_body.len(),
+                "Failed to parse AI tool-completion response JSON"
+            );
+            AppError::ai_provider(format!("JSON parse error: {e}"))
+        })?;
 
         let usage = resp
             .usage
@@ -356,6 +368,19 @@ impl OpenAiCompatibleClient {
             .unwrap_or_default();
 
         let first_choice = resp.choices.into_iter().next();
+        let finish_reason = first_choice
+            .as_ref()
+            .and_then(|c| c.finish_reason.as_deref());
+        let raw_had_content = first_choice
+            .as_ref()
+            .and_then(|c| c.message.as_ref())
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| !c.trim().is_empty());
+        let reasoning_len = first_choice
+            .as_ref()
+            .and_then(|c| c.message.as_ref())
+            .map(|m| m.reasoning_len())
+            .unwrap_or(0);
 
         let content = first_choice
             .as_ref()
@@ -371,15 +396,63 @@ impl OpenAiCompatibleClient {
             .and_then(|m| m.tool_calls.as_ref())
             .map(|tcs| {
                 tcs.iter()
-                    .map(|tc| ToolCall {
-                        id: tc.id.clone(),
-                        name: tc.function.name.clone(),
-                        arguments: serde_json::from_str(&tc.function.arguments)
-                            .unwrap_or(serde_json::Value::Null),
+                    .map(|tc| {
+                        let arguments =
+                            match serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                            {
+                                Ok(val) => val,
+                                Err(e) => {
+                                    // Never log raw tool arguments (may contain PHI);
+                                    // pass a structured parse-error sentinel so the
+                                    // orchestrator can tell the model to retry with
+                                    // valid JSON instead of silently passing `null`.
+                                    warn!(
+                                        tool = %tc.function.name,
+                                        args_len = tc.function.arguments.len(),
+                                        "malformed JSON in model tool-call arguments"
+                                    );
+                                    serde_json::json!({
+                                        "__malformed_json_error": format!(
+                                            "Invalid JSON in tool arguments ({} bytes): {e}",
+                                            tc.function.arguments.len()
+                                        )
+                                    })
+                                }
+                            };
+                        ToolCall {
+                            id: tc.id.clone(),
+                            name: tc.function.name.clone(),
+                            arguments,
+                        }
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+
+        if content.as_deref().unwrap_or("").trim().is_empty()
+            && tool_calls.is_empty()
+            && finish_reason == Some("length")
+        {
+            let provider_label = if self.provider_name.is_empty() {
+                "your AI provider"
+            } else {
+                &self.provider_name
+            };
+            if reasoning_len > 0 || raw_had_content {
+                return Err(AppError::ai_provider(format!(
+                    "Model '{}' exhausted its output token limit while reasoning (thinking) \
+                     and produced no final answer. Disable reasoning for this model in {}, \
+                     or choose a non-reasoning model.",
+                    request.model, provider_label,
+                )));
+            }
+            return Err(AppError::ai_provider(format!(
+                "Model '{}' context window exceeded: the prompt is too long for the model, \
+                 leaving no room for output. Try a model with a larger context window, \
+                 reduce the prompt size, or increase the model's context length in {}.",
+                request.model, provider_label,
+            )));
+        }
 
         Ok(ToolCompletionResponse {
             content,
@@ -395,48 +468,57 @@ impl OpenAiCompatibleClient {
 /// `complete_stream`'s closure (it needs the raw `data` for `data_len`).
 fn map_chat_event(resp: &ChatResponse) -> Vec<AppResult<StreamChunk>> {
     let mut out = Vec::new();
-    if let Some(choice) = resp.choices.first()
-        && let Some(delta) = &choice.delta
-    {
-        // Text delta
-        if let Some(text) = &delta.content
-            && !text.is_empty()
-        {
-            out.push(Ok(StreamChunk::Delta { text: text.clone() }));
-        }
-        // Reasoning/"thinking" delta — length only, never the text itself
-        // (PHI: reasoning can echo clinical content; lengths are safe to emit).
-        // Check `reasoning_content` (LM Studio/vLLM/oMLX), `reasoning` (Ollama
-        // `/v1/chat/completions` and newer OpenAI-compat servers), and `thinking`
-        // (Ollama-compatible proxies). Take the first populated field so servers
-        // that alias two fields in one delta are not double-counted.
-        let reasoning = delta
-            .reasoning_content
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| delta.reasoning.as_deref().filter(|s| !s.is_empty()))
-            .or_else(|| delta.thinking.as_deref().filter(|s| !s.is_empty()));
-        if let Some(reasoning) = reasoning {
-            out.push(Ok(StreamChunk::ReasoningDelta {
-                len: reasoning.len(),
-            }));
-        }
-        // Tool-call deltas
-        if let Some(tc_deltas) = &delta.tool_calls {
-            for tc in tc_deltas {
-                let id = tc.id.clone().unwrap_or_default();
-                let name = tc.function.as_ref().and_then(|f| f.name.clone());
-                let args_delta = tc
-                    .function
-                    .as_ref()
-                    .and_then(|f| f.arguments.clone())
-                    .unwrap_or_default();
-                out.push(Ok(StreamChunk::ToolCallDelta {
-                    id,
-                    name,
-                    arguments_delta: args_delta,
+    if let Some(choice) = resp.choices.first() {
+        if let Some(delta) = &choice.delta {
+            // Text delta
+            if let Some(text) = &delta.content
+                && !text.is_empty()
+            {
+                out.push(Ok(StreamChunk::Delta { text: text.clone() }));
+            }
+            // Reasoning/"thinking" delta — length only, never the text itself
+            // (PHI: reasoning can echo clinical content; lengths are safe to emit).
+            // Check `reasoning_content` (LM Studio/vLLM/oMLX), `reasoning` (Ollama
+            // `/v1/chat/completions` and newer OpenAI-compat servers), and `thinking`
+            // (Ollama-compatible proxies). Take the first populated field so servers
+            // that alias two fields in one delta are not double-counted.
+            let reasoning = delta
+                .reasoning_content
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| delta.reasoning.as_deref().filter(|s| !s.is_empty()))
+                .or_else(|| delta.thinking.as_deref().filter(|s| !s.is_empty()));
+            if let Some(reasoning) = reasoning {
+                out.push(Ok(StreamChunk::ReasoningDelta {
+                    len: reasoning.len(),
                 }));
             }
+            // Tool-call deltas
+            if let Some(tc_deltas) = &delta.tool_calls {
+                for tc in tc_deltas {
+                    let id = tc.id.clone().unwrap_or_default();
+                    let name = tc.function.as_ref().and_then(|f| f.name.clone());
+                    let args_delta = tc
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.arguments.clone())
+                        .unwrap_or_default();
+                    out.push(Ok(StreamChunk::ToolCallDelta {
+                        id,
+                        name,
+                        arguments_delta: args_delta,
+                    }));
+                }
+            }
+        }
+        // Propagate server-reported stop reason (e.g. `"stop"`, `"length"`).
+        if let Some(reason) = choice
+            .finish_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            out.push(Ok(StreamChunk::FinishReason(reason.to_string())));
         }
     }
     // Usage chunk (comes in a separate SSE event with usage data)
@@ -922,5 +1004,117 @@ mod tests {
             "per-request timeout did not override client timeout: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn maps_finish_reason_chunk_in_order() {
+        let raw = r#"{"choices":[{"delta":{"content":"tail"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":4096,"total_tokens":4106}}"#;
+        let resp: ChatResponse = serde_json::from_str(raw).unwrap();
+        let chunks = map_chat_event(&resp);
+        assert_eq!(chunks.len(), 4);
+        assert!(matches!(&chunks[0], Ok(StreamChunk::Delta { text }) if text == "tail"));
+        assert!(matches!(&chunks[1], Ok(StreamChunk::FinishReason(r)) if r == "length"));
+        assert!(matches!(&chunks[2], Ok(StreamChunk::Usage(u)) if u.completion_tokens == 4096));
+        assert!(matches!(chunks[3], Ok(StreamChunk::Done)));
+    }
+
+    #[tokio::test]
+    async fn complete_with_tools_classifies_mid_body_timeout_and_length_exhaustion_and_malformed_args()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // 1. Mid-body timeout surfaces actionable timeout message (not opaque json decode).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"id\":\"partial")
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(150))
+            .build()
+            .unwrap();
+        let client = OpenAiCompatibleClient::new(http, format!("http://{addr}/v1"), fast_policy(0));
+        let err = client
+            .complete_with_tools(&make_retry_request(), vec![])
+            .await
+            .expect_err("mid-body timeout must fail");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        server_task.abort();
+
+        // 2. Empty content + no tool calls + finish_reason="length" errors cleanly.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "qwen3:8b",
+                "choices": [{
+                    "message": { "content": "", "reasoning_content": "thinking..." },
+                    "finish_reason": "length"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let client2 = OpenAiCompatibleClient::new_with_bearer_and_name(
+            build_test_client(),
+            format!("{}/v1", server.uri()),
+            fast_policy(0),
+            None,
+            "Ollama",
+        );
+        let err2 = client2
+            .complete_with_tools(&make_retry_request(), vec![])
+            .await
+            .expect_err("reasoning exhaustion must error");
+        assert!(err2.to_string().contains("reasoning"), "{err2}");
+
+        // 3. Malformed tool-call JSON produces structured sentinel without echoing raw args.
+        let server3 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "llama3",
+                "choices": [{
+                    "message": {
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_bad_1",
+                            "type": "function",
+                            "function": {
+                                "name": "search_icd_codes",
+                                "arguments": "{\"query\": \"Patient Jane Doe"
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })))
+            .mount(&server3)
+            .await;
+        let client3 = OpenAiCompatibleClient::new(
+            build_test_client(),
+            format!("{}/v1", server3.uri()),
+            fast_policy(0),
+        );
+        let resp3 = client3
+            .complete_with_tools(&make_retry_request(), vec![])
+            .await
+            .expect("response parses with sentinel");
+        assert_eq!(resp3.tool_calls.len(), 1);
+        let err_msg = resp3.tool_calls[0]
+            .arguments
+            .get("__malformed_json_error")
+            .and_then(|v| v.as_str())
+            .expect("malformed JSON sentinel present");
+        assert!(err_msg.contains("Invalid JSON"), "{err_msg}");
+        assert!(!err_msg.contains("Jane Doe"), "raw PHI leaked: {err_msg}");
     }
 }

@@ -93,6 +93,7 @@ pub(super) async fn stream_with_timeouts_and_cancel(
 
     let mut content = String::new();
     let mut usage = UsageInfo::default();
+    let mut finish_reason: Option<String> = None;
     let mut est_content_tokens: f64 = 0.0;
     let mut est_thinking_tokens: f64 = 0.0;
     let mut exact_tokens: Option<u64> = None;
@@ -154,6 +155,9 @@ pub(super) async fn stream_with_timeouts_and_cancel(
                 }
                 usage = u;
             }
+            StreamChunk::FinishReason(reason) => {
+                finish_reason = Some(reason);
+            }
             StreamChunk::Done => break,
             StreamChunk::ToolCallDelta { .. } => {}
         }
@@ -188,7 +192,7 @@ pub(super) async fn stream_with_timeouts_and_cancel(
             model,
             usage,
             tool_calls: vec![],
-            finish_reason: None,
+            finish_reason,
         },
         final_progress,
     ))

@@ -158,6 +158,7 @@ async fn build_test_state_inner(
         http_client,
         content_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         chat_stream_cancel: Arc::new(tokio::sync::Mutex::new(None)),
+        chat_agent_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         letter_writer_cancel: Arc::new(std::sync::Mutex::new(None)),
         content_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
         condition_sse_cancel: Arc::new(std::sync::Mutex::new(None)),

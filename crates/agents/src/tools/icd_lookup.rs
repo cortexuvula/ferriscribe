@@ -210,10 +210,21 @@ impl Tool for IcdLookupTool {
             _ => (raw_version, &[]),
         };
 
-        let mut results = Vec::new();
-        for &system in systems {
-            results.extend(search_catalog(system, &query));
-        }
+        // Offload catalog initialization and scans (~75k ICD-10 / ~35k ICD-11
+        // entries) onto the blocking pool so async runtime workers never stall.
+        let systems_vec = systems.to_vec();
+        let query_owned = query.clone();
+        let results = tokio::task::spawn_blocking(move || {
+            let mut results = Vec::new();
+            for system in systems_vec {
+                results.extend(search_catalog(system, &query_owned));
+            }
+            results
+        })
+        .await
+        .map_err(|e| {
+            medical_core::error::AppError::agent(format!("ICD lookup task failed: {e}"))
+        })?;
 
         if results.is_empty() {
             Ok(ToolOutput::success(format!(

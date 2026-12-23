@@ -327,7 +327,11 @@ where
                                 .push_back(Ok(StreamChunk::Delta { text: out.text }));
                         }
                     }
-                    Ok(marker @ (StreamChunk::Usage(_) | StreamChunk::Done)) => {
+                    Ok(
+                        marker @ (StreamChunk::FinishReason(_)
+                        | StreamChunk::Usage(_)
+                        | StreamChunk::Done),
+                    ) => {
                         // Terminal marker: any still-ambiguous held text is
                         // real content and must precede the marker.
                         let held = this.filter.finish();
@@ -613,5 +617,25 @@ mod tests {
             .await;
         assert_eq!(out.len(), 1);
         assert!(matches!(out[0], Ok(StreamChunk::Done)));
+    }
+
+    #[tokio::test]
+    async fn stream_adapter_flushes_held_text_before_finish_reason_and_forwards_it() {
+        use futures_util::StreamExt;
+
+        let chunks: Vec<AppResult<StreamChunk>> = vec![
+            Ok(StreamChunk::Delta {
+                text: "  <thi".into(),
+            }),
+            Ok(StreamChunk::FinishReason("length".into())),
+            Ok(StreamChunk::Done),
+        ];
+        let out: Vec<AppResult<StreamChunk>> = ThinkStripStream::new(tokio_stream::iter(chunks))
+            .collect()
+            .await;
+        assert_eq!(out.len(), 3);
+        assert!(matches!(&out[0], Ok(StreamChunk::Delta { text }) if text == "  <thi"));
+        assert!(matches!(&out[1], Ok(StreamChunk::FinishReason(r)) if r == "length"));
+        assert!(matches!(out[2], Ok(StreamChunk::Done)));
     }
 }

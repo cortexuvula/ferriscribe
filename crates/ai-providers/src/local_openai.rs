@@ -793,23 +793,31 @@ impl AiProvider for BoundAiProvider {
                 client.complete_with_tools(&request, tools.clone()).await,
             )
             .await;
-        match first {
-            Err(ref e) if prefill_injected && is_prefill_rejection_error(e) => {
+        if prefill_injected {
+            let should_retry_plain = match &first {
+                Err(e) => is_prefill_rejection_error(e),
+                Ok(resp) => {
+                    resp.content.as_deref().unwrap_or("").trim().is_empty()
+                        && resp.tool_calls.is_empty()
+                }
+            };
+            if should_retry_plain {
                 tracing::debug!(
                     provider = self.meta.id,
                     model = %request.model,
-                    "Assistant prefill rejected on tool call; retrying once without prefill"
+                    "Assistant prefill rejected or produced empty tool-call response; retrying once without prefill"
                 );
                 request.messages.pop();
                 request.reasoning_effort = None;
-                self.invalidate_on_offline(
-                    &resolved_url,
-                    client.complete_with_tools(&request, tools).await,
-                )
-                .await
+                return self
+                    .invalidate_on_offline(
+                        &resolved_url,
+                        client.complete_with_tools(&request, tools).await,
+                    )
+                    .await;
             }
-            other => other,
         }
+        first
     }
 }
 
@@ -2198,5 +2206,68 @@ mod offline_tests {
             origin.verify().await;
             redirect_target.verify().await;
         }
+    }
+
+    #[tokio::test]
+    async fn complete_with_tools_retries_without_prefill_on_empty_response() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct EmptyThenValidResponder(AtomicUsize);
+        impl Respond for EmptyThenValidResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let attempt = self.0.fetch_add(1, AtomicOrdering::SeqCst);
+                let body: serde_json::Value = req.body_json().expect("json body");
+                let msgs = body["messages"].as_array().expect("messages");
+                if attempt == 0 {
+                    assert_eq!(msgs.last().unwrap()["role"], "assistant");
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "model": "test-model",
+                        "choices": [{
+                            "message": { "content": "" },
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                } else {
+                    assert_eq!(msgs.last().unwrap()["role"], "user");
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "model": "test-model",
+                        "choices": [{
+                            "message": { "content": "Recovered answer" },
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(EmptyThenValidResponder(AtomicUsize::new(0)))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let p = LocalOpenAiProvider::new(
+            &crate::lmstudio::META,
+            Some(server.uri().as_str()),
+            false,
+            None,
+            RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            },
+        )
+        .expect("build");
+        p.set_thinking_disabled(true);
+
+        let resp = p
+            .complete_with_tools(minimal_request("test-model"), vec![])
+            .await
+            .expect("retry without prefill must succeed");
+        assert_eq!(resp.content.as_deref(), Some("Recovered answer"));
+        server.verify().await;
     }
 }

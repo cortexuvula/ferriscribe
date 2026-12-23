@@ -116,6 +116,25 @@ fn prepare_tool_arguments(
 /// [`AppError::Agent`] with a "max iterations" message.
 const MAX_ITERATIONS: u32 = 10;
 
+/// Maximum byte length of a single tool output appended back into the
+/// conversation history (~8k tokens). Prevents a verbose tool result across
+/// multiple iterations from blowing the model's context window.
+const MAX_TOOL_OUTPUT_BYTES: usize = 32_000;
+
+/// Truncate an oversized tool output at a valid UTF-8 character boundary.
+fn truncate_tool_output(content: String) -> String {
+    if content.len() <= MAX_TOOL_OUTPUT_BYTES {
+        return content;
+    }
+    let mut end = MAX_TOOL_OUTPUT_BYTES;
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = content[..end].to_string();
+    truncated.push_str("\n[Tool output truncated to fit context budget]");
+    truncated
+}
+
 /// Drives an [`Agent`] through a reasoning + tool-use loop, delegating
 /// AI completions to an [`AiProvider`] and tool execution to a [`ToolRegistry`].
 ///
@@ -240,9 +259,11 @@ impl AgentOrchestrator {
                 available_tool_defs.len()
             );
 
-            let response = provider
-                .complete_with_tools(request, available_tool_defs.clone())
-                .await?;
+            let response = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                res = provider.complete_with_tools(request, available_tool_defs.clone()) => res?,
+            };
 
             // Accumulate token usage (saturating to avoid overflow on long sessions)
             total_usage.prompt_tokens = total_usage
@@ -278,6 +299,10 @@ impl AgentOrchestrator {
 
             // Execute each requested tool call
             for tool_call in &response.tool_calls {
+                if cancel.is_cancelled() {
+                    return Err(AppError::Cancelled);
+                }
+
                 let start = Instant::now();
                 let effective_args = prepare_tool_arguments(
                     &tool_call.name,
@@ -285,15 +310,29 @@ impl AgentOrchestrator {
                     &context.icd_version,
                 );
 
-                let tool_result = match self.tool_registry.get(&tool_call.name) {
-                    Some(tool) => tool
-                        .execute(effective_args.clone())
-                        .await
-                        .unwrap_or_else(|e| medical_core::types::ToolOutput::error(e.to_string())),
-                    None => medical_core::types::ToolOutput::error(format!(
-                        "Tool '{}' not found in registry",
-                        tool_call.name
-                    )),
+                let tool_result = if let Some(parse_err) = effective_args
+                    .get("__malformed_json_error")
+                    .and_then(|v| v.as_str())
+                {
+                    medical_core::types::ToolOutput::error(format!(
+                        "{parse_err}. Retry the tool call with valid JSON arguments."
+                    ))
+                } else {
+                    match self.tool_registry.get(&tool_call.name) {
+                        Some(tool) => tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                            res = tool.execute(effective_args.clone()) => {
+                                res.unwrap_or_else(|e| {
+                                    medical_core::types::ToolOutput::error(e.to_string())
+                                })
+                            }
+                        },
+                        None => medical_core::types::ToolOutput::error(format!(
+                            "Tool '{}' not found in registry",
+                            tool_call.name
+                        )),
+                    }
                 };
 
                 let duration_ms = start.elapsed().as_millis() as u64;
@@ -311,12 +350,12 @@ impl AgentOrchestrator {
                     duration_ms,
                 });
 
-                // Append tool result as a tool message
+                // Append bounded tool result as a tool message
                 messages.push(Message {
                     role: Role::Tool,
                     content: MessageContent::ToolResult {
                         tool_call_id: tool_call.id.clone(),
-                        content: tool_result.content,
+                        content: truncate_tool_output(tool_result.content),
                     },
                     tool_calls: vec![],
                 });
@@ -332,19 +371,18 @@ impl AgentOrchestrator {
 
 /// Build the initial message list from the agent context.
 ///
-/// Assembles messages in this order:
-/// 1. Conversation history (verbatim)
-/// 2. Patient context as a `System` message (medications, conditions, allergies,
+/// Assembles messages in this order (keeping all `System` context strictly
+/// before conversational turns so strict Jinja templates never reject
+/// mid-conversation `system` roles):
+/// 1. Patient context as a `System` message (medications, conditions, allergies,
 ///    prior SOAP note count) — only if present
-/// 3. RAG context as a `System` message with scored excerpts — only if non-empty
+/// 2. RAG context as a `System` message with scored excerpts — only if non-empty
+/// 3. Conversation history (verbatim)
 /// 4. The current user message as a `User` message
 fn build_messages(context: &AgentContext) -> Vec<Message> {
     let mut messages: Vec<Message> = Vec::new();
 
-    // Include conversation history
-    messages.extend(context.conversation_history.clone());
-
-    // Add patient context if present
+    // Add patient context BEFORE conversation history
     if let Some(patient) = &context.patient_context {
         let mut patient_text = String::from("Patient Context:\n");
 
@@ -380,7 +418,7 @@ fn build_messages(context: &AgentContext) -> Vec<Message> {
         });
     }
 
-    // Add RAG context if present
+    // Add RAG context BEFORE conversation history
     if !context.rag_context.is_empty() {
         let rag_text = context
             .rag_context
@@ -398,6 +436,9 @@ fn build_messages(context: &AgentContext) -> Vec<Message> {
             tool_calls: vec![],
         });
     }
+
+    // Include conversation history after all system context messages
+    messages.extend(context.conversation_history.clone());
 
     // Add the current user message
     messages.push(Message {
@@ -836,6 +877,315 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|r| r["version"] == "ICD-9")
+        );
+    }
+
+    #[test]
+    fn build_messages_places_system_context_before_conversation_history() {
+        use medical_core::types::{PatientContext, RagChunkMetadata, RagResult, SearchSource};
+
+        let context = AgentContext {
+            user_message: "Follow-up question".into(),
+            conversation_history: vec![
+                Message {
+                    role: Role::User,
+                    content: MessageContent::Text("First question".into()),
+                    tool_calls: vec![],
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: MessageContent::Text("First answer".into()),
+                    tool_calls: vec![],
+                },
+            ],
+            patient_context: Some(PatientContext {
+                patient_name: None,
+                prior_soap_notes: vec![],
+                medications: vec!["lisinopril".into()],
+                conditions: vec!["hypertension".into()],
+                allergies: vec![],
+            }),
+            rag_context: vec![RagResult {
+                chunk_id: Default::default(),
+                document_id: Default::default(),
+                content: "Guideline excerpt".into(),
+                score: 0.9,
+                source: SearchSource::Fused,
+                metadata: RagChunkMetadata {
+                    document_title: None,
+                    chunk_index: 0,
+                    total_chunks: 1,
+                    page_number: None,
+                },
+            }],
+            recording: None,
+            icd_version: IcdVersion::default(),
+        };
+
+        let messages = build_messages(&context);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(messages[1].role, Role::System);
+        assert_eq!(messages[2].role, Role::User);
+        assert_eq!(messages[3].role, Role::Assistant);
+        assert_eq!(messages[4].role, Role::User);
+    }
+
+    #[tokio::test]
+    async fn execute_cancels_while_provider_is_in_flight() {
+        use crate::agents::ChatAgent;
+
+        struct HangingProvider;
+        #[async_trait]
+        impl AiProvider for HangingProvider {
+            fn name(&self) -> &str {
+                "hanging"
+            }
+            async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+                Ok(vec![])
+            }
+            async fn complete(&self, _req: CompletionRequest) -> AppResult<CompletionResponse> {
+                unreachable!()
+            }
+            async fn complete_stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>>
+            {
+                unreachable!()
+            }
+            async fn complete_with_tools(
+                &self,
+                _request: CompletionRequest,
+                _tools: Vec<ToolDef>,
+            ) -> AppResult<ToolCompletionResponse> {
+                std::future::pending().await
+            }
+        }
+
+        let orchestrator = AgentOrchestrator::new(ToolRegistry::new());
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            cancel_trigger.cancel();
+        });
+
+        let err = orchestrator
+            .execute(
+                &ChatAgent,
+                AgentContext {
+                    user_message: "hi".into(),
+                    conversation_history: vec![],
+                    patient_context: None,
+                    rag_context: vec![],
+                    recording: None,
+                    icd_version: IcdVersion::default(),
+                },
+                &HangingProvider,
+                "local",
+                0.2,
+                cancel,
+            )
+            .await
+            .expect_err("cancelled call must return Err");
+        assert!(matches!(err, AppError::Cancelled), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn execute_cancels_while_tool_is_in_flight_and_truncates_oversized_tool_output() {
+        use crate::agents::ChatAgent;
+        use medical_core::traits::Tool;
+        use medical_core::types::ToolOutput;
+        use std::sync::Arc;
+
+        struct SlowTool;
+        #[async_trait]
+        impl Tool for SlowTool {
+            fn definition(&self) -> ToolDef {
+                ToolDef {
+                    name: "extract_vitals".into(),
+                    description: "slow".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            async fn execute(&self, _args: serde_json::Value) -> AppResult<ToolOutput> {
+                std::future::pending().await
+            }
+        }
+
+        struct SingleToolProvider {
+            tool_name: &'static str,
+            args: serde_json::Value,
+            calls: Mutex<u32>,
+            seen_tool_results: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl AiProvider for SingleToolProvider {
+            fn name(&self) -> &str {
+                "single-tool"
+            }
+            async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+                Ok(vec![])
+            }
+            async fn complete(&self, _req: CompletionRequest) -> AppResult<CompletionResponse> {
+                unreachable!()
+            }
+            async fn complete_stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>>
+            {
+                unreachable!()
+            }
+            async fn complete_with_tools(
+                &self,
+                request: CompletionRequest,
+                _tools: Vec<ToolDef>,
+            ) -> AppResult<ToolCompletionResponse> {
+                for m in &request.messages {
+                    if let MessageContent::ToolResult { content, .. } = &m.content {
+                        self.seen_tool_results.lock().unwrap().push(content.clone());
+                    }
+                }
+                let mut count = self.calls.lock().unwrap();
+                *count += 1;
+                if *count == 1 {
+                    Ok(ToolCompletionResponse {
+                        content: None,
+                        tool_calls: vec![medical_core::types::ToolCall {
+                            id: "call_1".into(),
+                            name: self.tool_name.into(),
+                            arguments: self.args.clone(),
+                        }],
+                        usage: UsageInfo::default(),
+                    })
+                } else {
+                    Ok(ToolCompletionResponse {
+                        content: Some("ok".into()),
+                        tool_calls: vec![],
+                        usage: UsageInfo::default(),
+                    })
+                }
+            }
+        }
+
+        // 1. Cancellation during tool execution
+        let mut slow_reg = ToolRegistry::new();
+        slow_reg.register(Arc::new(SlowTool));
+        let slow_orch = AgentOrchestrator::new(slow_reg);
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+        let p_slow = SingleToolProvider {
+            tool_name: "extract_vitals",
+            args: serde_json::json!({"text": "BP 120/80"}),
+            calls: Mutex::new(0),
+            seen_tool_results: Mutex::new(vec![]),
+        };
+        let err = slow_orch
+            .execute(
+                &ChatAgent,
+                AgentContext {
+                    user_message: "check".into(),
+                    conversation_history: vec![],
+                    patient_context: None,
+                    rag_context: vec![],
+                    recording: None,
+                    icd_version: IcdVersion::default(),
+                },
+                &p_slow,
+                "local",
+                0.2,
+                cancel,
+            )
+            .await
+            .expect_err("tool cancel must abort");
+        assert!(matches!(err, AppError::Cancelled), "got {err:?}");
+
+        // 2. Oversized tool output truncation (with multi-byte UTF-8 boundary)
+        struct HugeTool;
+        #[async_trait]
+        impl Tool for HugeTool {
+            fn definition(&self) -> ToolDef {
+                ToolDef {
+                    name: "extract_vitals".into(),
+                    description: "huge".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            async fn execute(&self, _args: serde_json::Value) -> AppResult<ToolOutput> {
+                Ok(ToolOutput::success("é".repeat(MAX_TOOL_OUTPUT_BYTES)))
+            }
+        }
+        let mut huge_reg = ToolRegistry::new();
+        huge_reg.register(Arc::new(HugeTool));
+        let huge_orch = AgentOrchestrator::new(huge_reg);
+        let p_huge = SingleToolProvider {
+            tool_name: "extract_vitals",
+            args: serde_json::json!({"text": "x"}),
+            calls: Mutex::new(0),
+            seen_tool_results: Mutex::new(vec![]),
+        };
+        let _ = huge_orch
+            .execute(
+                &ChatAgent,
+                AgentContext {
+                    user_message: "check".into(),
+                    conversation_history: vec![],
+                    patient_context: None,
+                    rag_context: vec![],
+                    recording: None,
+                    icd_version: IcdVersion::default(),
+                },
+                &p_huge,
+                "local",
+                0.2,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("completes");
+        {
+            let results = p_huge.seen_tool_results.lock().unwrap();
+            assert_eq!(results.len(), 1);
+            assert!(results[0].contains("[Tool output truncated"));
+            assert!(results[0].len() <= MAX_TOOL_OUTPUT_BYTES + 64);
+        }
+
+        // 3. Malformed JSON sentinel turns into actionable ToolOutput::error
+        let p_bad_json = SingleToolProvider {
+            tool_name: "extract_vitals",
+            args: serde_json::json!({"__malformed_json_error": "Invalid JSON in tool arguments"}),
+            calls: Mutex::new(0),
+            seen_tool_results: Mutex::new(vec![]),
+        };
+        let resp = huge_orch
+            .execute(
+                &ChatAgent,
+                AgentContext {
+                    user_message: "check".into(),
+                    conversation_history: vec![],
+                    patient_context: None,
+                    rag_context: vec![],
+                    recording: None,
+                    icd_version: IcdVersion::default(),
+                },
+                &p_bad_json,
+                "local",
+                0.2,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("recovers");
+        assert!(resp.tool_calls_made[0].result.is_error);
+        assert!(
+            resp.tool_calls_made[0]
+                .result
+                .content
+                .contains("valid JSON arguments")
         );
     }
 }

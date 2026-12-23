@@ -796,17 +796,36 @@ fn cancelled_pipeline_count(state: &AppState) -> usize {
         .unwrap_or(0)
 }
 
-/// Cancel the active chat stream, if any (same mechanism as
-/// `chat_cancel_stream`). Returns whether one was active.
+/// Cancel the active chat stream and any in-flight agent runs (same mechanism
+/// as `chat_cancel_stream`). Returns whether any chat work was active.
 async fn cancel_active_chat_stream(state: &AppState) -> bool {
-    let slot = state.chat_stream_cancel.lock().await;
-    match slot.as_ref() {
-        Some((_id, token)) => {
-            token.cancel();
-            true
+    let stream_cancelled = {
+        let slot = state.chat_stream_cancel.lock().await;
+        match slot.as_ref() {
+            Some((_slot_id, _stream_id, token)) => {
+                token.cancel();
+                true
+            }
+            None => false,
         }
-        None => false,
-    }
+    };
+    let agent_cancelled = match state.chat_agent_cancels.lock() {
+        Ok(tokens) => {
+            let any = !tokens.is_empty();
+            for token in tokens.values() {
+                token.cancel();
+            }
+            any
+        }
+        Err(_) => {
+            tracing::warn!(
+                poisoned = true,
+                "chat agent cancel registry poisoned at quit"
+            );
+            false
+        }
+    };
+    stream_cancelled || agent_cancelled
 }
 
 /// Step 6 + termination: final log line, then flush the non-blocking
@@ -1016,6 +1035,7 @@ mod tests {
             http_client: std::sync::Arc::new(reqwest::Client::new()),
             content_sync_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             chat_stream_cancel: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            chat_agent_cancels: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
             letter_writer_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             content_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1052,12 +1072,18 @@ mod tests {
         let state = quit_test_state().await;
         let pipeline_token = CancellationToken::new();
         let chat_token = CancellationToken::new();
+        let agent_token = CancellationToken::new();
         state
             .pipeline_cancels
             .lock()
             .unwrap()
             .insert("r1".to_string(), pipeline_token.clone());
-        *state.chat_stream_cancel.lock().await = Some(("s1".to_string(), chat_token.clone()));
+        *state.chat_stream_cancel.lock().await = Some((1, "s1".to_string(), chat_token.clone()));
+        state
+            .chat_agent_cancels
+            .lock()
+            .unwrap()
+            .insert(1, agent_token.clone());
 
         // Empty sharing slot + no pending edit: the settle runs to Ok and
         // `stop_sharing_inner` completes (writes to the cfg(test) app-data
@@ -1067,6 +1093,7 @@ mod tests {
             .expect("idle state must settle cleanly");
         assert!(pipeline_token.is_cancelled());
         assert!(chat_token.is_cancelled());
+        assert!(agent_token.is_cancelled());
     }
 
     #[tokio::test]

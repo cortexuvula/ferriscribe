@@ -673,6 +673,25 @@ async fn bind_registry_provider(
     }
 }
 
+/// Capture a named AI provider WITHOUT falling back to the active provider.
+///
+/// Used when the caller targets an explicit provider (e.g. `list_models(Some(name))`
+/// or chat commands dispatching against `cfg.ai_provider`) so an unregistered or
+/// misconfigured provider returns a clear error instead of silently routing to
+/// a different provider.
+pub(crate) async fn capture_exact_ai_dispatch(
+    state: &AppState,
+    provider_name: &str,
+) -> AppResult<AiDispatch> {
+    let registry = state.ai_providers.lock().await;
+    let arc = registry.get_arc(provider_name).ok_or_else(|| {
+        AppError::ai_provider(format!(
+            "AI provider '{provider_name}' is not configured or not available."
+        ))
+    })?;
+    Ok(bind_registry_provider(state, arc).await)
+}
+
 /// Capture a named AI provider (falling back to the active provider) as a
 /// frozen [`AiDispatch`].
 pub(crate) async fn capture_ai_dispatch(
