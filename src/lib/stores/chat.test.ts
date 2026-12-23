@@ -1,10 +1,7 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 // Mock the Tauri event + API modules. The event mock CAPTURES registered
-// handlers so tests can fire them with realistic payload SHAPES — the
-// previous inert mock (listen: vi.fn()) hid the chat-token payload bug
-// where the backend's { content } object was concatenated as
-// "[object Object]".
+// handlers so tests can fire them with realistic payload SHAPES.
 type CapturedHandler = (event: { event: string; payload: unknown }) => void;
 const listeners = vi.hoisted(() => new Map<string, CapturedHandler[]>());
 vi.mock('@tauri-apps/api/event', () => ({
@@ -12,7 +9,10 @@ vi.mock('@tauri-apps/api/event', () => ({
     if (!listeners.has(name)) listeners.set(name, []);
     listeners.get(name)!.push(handler);
     return Promise.resolve(() => {
-      listeners.set(name, (listeners.get(name) || []).filter((h) => h !== handler));
+      listeners.set(
+        name,
+        (listeners.get(name) || []).filter((h) => h !== handler),
+      );
     });
   }),
 }));
@@ -27,6 +27,7 @@ vi.mock('../api/ocr', () => ({
 vi.mock('../api/chat', () => ({
   chatSend: vi.fn(),
   chatStream: vi.fn(),
+  chatCancelStream: vi.fn().mockResolvedValue(undefined),
   chatClearDocuments: vi.fn().mockResolvedValue(undefined),
   chatWithAgent: vi.fn(),
   listAiProviders: vi.fn(),
@@ -41,23 +42,43 @@ vi.mock('../api/invokeWithOfflineHandling', () => ({
   invokeWithOfflineHandling: vi.fn(),
 }));
 vi.mock('../types/errors', () => ({
-  formatError: vi.fn((e: unknown) => String(e)),
+  formatError: vi.fn((e: unknown) =>
+    e && typeof e === 'object' && 'message' in e
+      ? String((e as { message: unknown }).message)
+      : String(e),
+  ),
 }));
 
-const { chat, isStreaming } = await import('./chat.svelte');
+const {
+  chat,
+  isStreaming,
+  estimateTokens,
+  CHAT_DOC_BUDGET_TOKENS,
+  CHAT_DOC_STUFFING_BYTES,
+  CHAT_DOC_MAX_BYTES,
+  CHAT_HISTORY_MAX_BYTES,
+  trimApiMessages,
+  parseEditedDocuments,
+} = await import('./chat.svelte');
 
 describe('ChatStore', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     listeners.clear();
-    chat.cancel();
+    chat.cancel({ silent: true });
     chat.messages = [];
     chat.ocr.clearOcr();
+    chat.bm25OnlyMode = false;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('starts with no messages', () => {
     expect(chat.messages).toHaveLength(0);
     expect(isStreaming.value).toBe(false);
+    expect(chat.isStreaming).toBe(false);
   });
 
   it('addUserMessage adds a user-role message', () => {
@@ -75,7 +96,7 @@ describe('ChatStore', () => {
     expect(chat.messages[0].agent).toBe('chat');
   });
 
-  it('appendToLast appends to the last message content', () => {
+  it('appendToLast appends in place to the last message content', () => {
     chat.addAssistantMessage('Hello');
     chat.appendToLast(' world');
     expect(chat.messages[0].content).toBe('Hello world');
@@ -84,6 +105,15 @@ describe('ChatStore', () => {
   it('appendToLast does nothing when messages is empty', () => {
     chat.appendToLast('test');
     expect(chat.messages).toHaveLength(0);
+  });
+
+  it('L1: appendOrOverwriteLast strips leading newlines on empty placeholder and separates with \\n\\n on non-empty', () => {
+    chat.startStreaming();
+    chat.appendOrOverwriteLast('\n\nError: boom');
+    expect(chat.messages[0].content).toBe('Error: boom');
+
+    chat.appendOrOverwriteLast('\n\n(Stream timed out)');
+    expect(chat.messages[0].content).toBe('Error: boom\n\n(Stream timed out)');
   });
 
   it('startStreaming adds an empty assistant message and sets streaming flag', () => {
@@ -106,27 +136,21 @@ describe('ChatStore', () => {
     expect(isStreaming.value).toBe(false);
   });
 
-  // ── sendMessage: the streaming engine (first real coverage) ────────────
+  // ── sendMessage: streaming engine & event contracts ────────────────────
 
-  it('sendMessage streams tokens as text — never "[object Object]"', async () => {
-    // chatStream resolves when we say so; meanwhile we fire events.
+  it('sendMessage streams tokens as text and NEVER calls chatCancelStream on normal chat-done (H4)', async () => {
     let releaseStream: (() => void) | undefined;
-    const { chatStream } = await import('../api/chat');
+    const { chatStream, chatCancelStream } = await import('../api/chat');
     vi.mocked(chatStream).mockImplementation(
-      (_msgs, _opts) => new Promise<void>((res) => (releaseStream = res))
+      (_msgs, _opts) => new Promise<void>((res) => (releaseStream = res)),
     );
 
     const sending = chat.sendMessage('summarize the lipid trend');
-    // Listeners register before the stream call, so wait for the CALL.
     await vi.waitFor(() => expect(releaseStream).toBeInstanceOf(Function));
 
-    // The store generated a stream id and handed it to chatStream; events
-    // carry it back and stale-id events are discarded (stream filter).
     const streamId = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
     expect(streamId).toBeTruthy();
 
-    // REALISTIC payloads: the backend emits TokenPayload objects with the
-    // stream_id echoed.
     emit('chat-token', { stream_id: streamId, content: 'Lipids improved ' });
     emit('chat-token', { stream_id: streamId, content: 'since 2024.' });
     // A stale event from a previous stream must be ignored entirely.
@@ -138,9 +162,180 @@ describe('ChatStore', () => {
     const last = chat.messages[chat.messages.length - 1];
     expect(last.role).toBe('assistant');
     expect(last.content).toBe('Lipids improved since 2024.');
-    expect(last.content).not.toContain('[object Object]');
-    expect(last.content).not.toContain('GARBAGE');
+    expect(last.truncated).toBeUndefined();
     expect(isStreaming.value).toBe(false);
+    expect(chatCancelStream).not.toHaveBeenCalled();
+  });
+
+  it('explicit cancel() sends chatCancelStream with streamId, pops empty placeholder, or annotates partial reply (H4 & M11)', async () => {
+    const { chatStream, chatCancelStream } = await import('../api/chat');
+    let release1!: () => void;
+    let release2!: () => void;
+    vi.mocked(chatStream)
+      .mockImplementationOnce(() => new Promise<void>((res) => (release1 = res)))
+      .mockImplementationOnce(() => new Promise<void>((res) => (release2 = res)));
+
+    // Case 1: cancel before first token -> pops empty assistant placeholder
+    const s1 = chat.sendMessage('empty cancel test');
+    await vi.waitFor(() => expect(release1).toBeInstanceOf(Function));
+    const sid1 = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+    chat.cancel();
+    release1();
+    await s1;
+
+    expect(chatCancelStream).toHaveBeenCalledWith(sid1);
+    expect(chat.messages).toHaveLength(1);
+    expect(chat.messages[0].role).toBe('user');
+
+    // Case 2: cancel after partial tokens -> appends (Cancelled)
+    const s2 = chat.sendMessage('partial cancel test');
+    await vi.waitFor(() => expect(release2).toBeInstanceOf(Function));
+    const sid2 = vi.mocked(chatStream).mock.calls[1]?.[1]?.streamId;
+    emit('chat-token', { stream_id: sid2, content: 'Partial reply' });
+    chat.cancel();
+    release2();
+    await s2;
+
+    expect(chatCancelStream).toHaveBeenCalledWith(sid2);
+    const last = chat.messages[chat.messages.length - 1];
+    expect(last.role).toBe('assistant');
+    expect(last.content).toBe('Partial reply\n\n(Cancelled)');
+  });
+
+  it('H5, H6, Imp #15: handles chat-thinking, chat-indexing, and chat-retrieval-mode events and resets timeout', async () => {
+    vi.useFakeTimers();
+    const { chatStream, chatCancelStream } = await import('../api/chat');
+    let release!: () => void;
+    vi.mocked(chatStream).mockImplementation(() => new Promise<void>((res) => (release = res)));
+
+    const sending = chat.sendMessage('review chart');
+    await vi.waitFor(() => expect(release).toBeInstanceOf(Function));
+    const streamId = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+
+    // Advance 4 min, receive chat-indexing -> resets 5 min timer
+    vi.advanceTimersByTime(4 * 60 * 1000);
+    emit('chat-indexing', { stream_id: streamId, done: 12, total: 50 });
+    expect(chat.streamStatus).toBe('indexing');
+    expect(chat.indexingProgress).toEqual({ done: 12, total: 50 });
+
+    // Advance another 4 min (8 min total > 5 min), receive chat-thinking -> still alive!
+    vi.advanceTimersByTime(4 * 60 * 1000);
+    emit('chat-thinking', { stream_id: streamId, chars: 320 });
+    expect(chat.streamStatus).toBe('thinking');
+    expect(isStreaming.value).toBe(true);
+    expect(chatCancelStream).not.toHaveBeenCalled();
+
+    // Receive retrieval-mode bm25_only
+    emit('chat-retrieval-mode', { stream_id: streamId, mode: 'retrieval', bm25_only: true });
+    expect(chat.bm25OnlyMode).toBe(true);
+
+    // Stale retrieval-mode event must be ignored
+    emit('chat-retrieval-mode', { stream_id: 'other', mode: 'stuffing', bm25_only: false });
+    expect(chat.bm25OnlyMode).toBe(true);
+
+    // Token arrives -> switches to streaming and clears indexingProgress
+    emit('chat-token', { stream_id: streamId, content: 'Done.' });
+    expect(chat.streamStatus).toBe('streaming');
+    expect(chat.indexingProgress).toBeNull();
+
+    emit('chat-done', { stream_id: streamId, finish_reason: 'stop' });
+    release();
+    await sending;
+
+    expect(chat.streamStatus).toBe('idle');
+    expect(isStreaming.value).toBe(false);
+    expect(chatCancelStream).not.toHaveBeenCalled();
+  });
+
+  it('Imp #4: marks assistant message truncated on finish_reason === "length" and flags empty completions', async () => {
+    const { chatStream } = await import('../api/chat');
+    vi.mocked(chatStream).mockResolvedValue(undefined);
+
+    // Truncated reply
+    await chat.sendMessage('long question');
+    const sid1 = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+    emit('chat-token', { stream_id: sid1, content: 'Cut off text' });
+    emit('chat-done', { stream_id: sid1, finish_reason: 'length' });
+
+    expect(chat.messages[chat.messages.length - 1].truncated).toBe(true);
+    expect(chat.messages[chat.messages.length - 1].content).toBe('Cut off text');
+
+    // Empty non-cancelled completion
+    await chat.sendMessage('empty reply question');
+    const sid2 = vi.mocked(chatStream).mock.calls[1]?.[1]?.streamId;
+    emit('chat-done', { stream_id: sid2, finish_reason: 'stop' });
+
+    expect(chat.messages[chat.messages.length - 1].content).toContain('No response generated');
+  });
+
+  it('handles chat-error events (filtering stale stream_ids) without firing chatCancelStream', async () => {
+    const { chatStream, chatCancelStream } = await import('../api/chat');
+    vi.mocked(chatStream).mockResolvedValue(undefined);
+
+    await chat.sendMessage('will fail');
+    const sid = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+
+    // Stale error ignored
+    emit('chat-error', { stream_id: 'stale-id', message: 'ignore me' });
+    expect(isStreaming.value).toBe(true);
+
+    // Active stream error surfaced cleanly with no leading blank lines
+    emit('chat-error', { stream_id: sid, message: 'backend exploded' });
+    expect(isStreaming.value).toBe(false);
+    expect(chat.messages[chat.messages.length - 1].content).toBe('Error: backend exploded');
+    expect(chatCancelStream).not.toHaveBeenCalled();
+  });
+
+  it('5-minute safety timeout appends timeout notice, calls chatCancelStream, and aborts offline signal', async () => {
+    vi.useFakeTimers();
+    const { chatStream, chatCancelStream } = await import('../api/chat');
+    let capturedSignal: AbortSignal | undefined;
+    vi.mocked(chatStream).mockImplementation((_msgs, opts) => {
+      capturedSignal = opts?.signal;
+      return new Promise<void>(() => {});
+    });
+
+    void chat.sendMessage('hangs forever');
+    await vi.waitFor(() => expect(capturedSignal).toBeDefined());
+    const sid = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+
+    vi.advanceTimersByTime(5 * 60 * 1000);
+
+    expect(isStreaming.value).toBe(false);
+    expect(chat.messages[chat.messages.length - 1].content).toBe(
+      '(Stream timed out — no response received)',
+    );
+    expect(chatCancelStream).toHaveBeenCalledWith(sid);
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it('M9: pauses safety timeout during EndpointOfflineDialog wait and resumes after', async () => {
+    vi.useFakeTimers();
+    const { chatStream, chatCancelStream } = await import('../api/chat');
+    let capturedOpts: Parameters<typeof chatStream>[1];
+    let release!: () => void;
+    vi.mocked(chatStream).mockImplementation((_msgs, opts) => {
+      capturedOpts = opts;
+      return new Promise<void>((res) => (release = res));
+    });
+
+    const sending = chat.sendMessage('offline wait');
+    await vi.waitFor(() => expect(capturedOpts).toBeDefined());
+
+    // Enter offline dialog wait -> timeout pauses
+    capturedOpts?.onOfflineWaitStart?.();
+    vi.advanceTimersByTime(10 * 60 * 1000); // 10 minutes while user is away
+    expect(isStreaming.value).toBe(true);
+    expect(chatCancelStream).not.toHaveBeenCalled();
+
+    // User clicks retry -> timeout resumes
+    capturedOpts?.onOfflineWaitEnd?.();
+    vi.advanceTimersByTime(5 * 60 * 1000);
+    expect(isStreaming.value).toBe(false);
+    expect(chatCancelStream).toHaveBeenCalledTimes(1);
+
+    release();
+    await sending;
   });
 
   it('sendMessage sends only user and non-empty assistant history', async () => {
@@ -155,13 +350,57 @@ describe('ChatStore', () => {
     chat.addAssistantMessage('first answer');
     await chat.sendMessage('second question');
 
-    // The empty streaming placeholder is excluded; history is included.
     expect(captured.map((m) => m.content)).toEqual([
       'first question',
       'first answer',
       'second question',
     ]);
     expect(captured.every((m) => m.role === 'user' || m.role === 'assistant')).toBe(true);
+  });
+
+  it('M14: trimApiMessages applies newest-first <=195k byte sliding window and never starts with assistant', () => {
+    const big = 'a'.repeat(80_000);
+    const history = [
+      { role: 'user', content: `old-user-${big}` },
+      { role: 'assistant', content: `old-asst-${big}` },
+      { role: 'user', content: `mid-user-${big}` },
+      { role: 'assistant', content: 'short-asst' },
+      { role: 'user', content: 'latest-question' },
+    ];
+    const trimmed = trimApiMessages(history, CHAT_HISTORY_MAX_BYTES);
+    expect(trimmed[0].role).toBe('user');
+    expect(trimmed[trimmed.length - 1].content).toBe('latest-question');
+    const totalBytes = trimmed.reduce((n, m) => n + new TextEncoder().encode(m.content).length, 0);
+    expect(totalBytes).toBeLessThanOrEqual(CHAT_HISTORY_MAX_BYTES);
+    expect(trimmed.map((m) => m.content)).toEqual([
+      `mid-user-${big}`,
+      'short-asst',
+      'latest-question',
+    ]);
+  });
+
+  it('M14: sendMessage trims IPC history >200k bytes while preserving full UI scrollback', async () => {
+    const { chatStream } = await import('../api/chat');
+    let captured: Array<{ role: string; content: string }> = [];
+    vi.mocked(chatStream).mockImplementation((msgs) => {
+      captured = msgs;
+      return Promise.resolve();
+    });
+
+    const chunk = 'x'.repeat(70_000);
+    chat.addUserMessage(`u1-${chunk}`);
+    chat.addAssistantMessage(`a1-${chunk}`);
+    chat.addUserMessage(`u2-${chunk}`);
+    chat.addAssistantMessage(`a2-${chunk}`);
+    await chat.sendMessage('latest');
+
+    // UI keeps all 5 + streaming placeholder = 6 messages
+    expect(chat.messages).toHaveLength(6);
+    // IPC payload stays <= 195k bytes and starts with user
+    expect(captured[0].role).toBe('user');
+    expect(captured[captured.length - 1].content).toBe('latest');
+    const sentBytes = captured.reduce((n, m) => n + new TextEncoder().encode(m.content).length, 0);
+    expect(sentBytes).toBeLessThanOrEqual(CHAT_HISTORY_MAX_BYTES);
   });
 
   it('sendMessage removes the placeholder on OfflineCancelled and stays silent', async () => {
@@ -172,13 +411,12 @@ describe('ChatStore', () => {
     const before = chat.messages.length;
     await chat.sendMessage('hello');
 
-    // User message only — no placeholder, no error text.
     expect(chat.messages.length).toBe(before + 1);
     expect(chat.messages[chat.messages.length - 1].content).toBe('hello');
     expect(isStreaming.value).toBe(false);
   });
 
-  it('sendMessage surfaces stream errors into the assistant message', async () => {
+  it('sendMessage surfaces stream errors into the assistant message without leading blank lines', async () => {
     const { chatStream } = await import('../api/chat');
     vi.mocked(chatStream).mockRejectedValue(new Error('provider exploded'));
 
@@ -186,14 +424,13 @@ describe('ChatStore', () => {
 
     const last = chat.messages[chat.messages.length - 1];
     expect(last.role).toBe('assistant');
-    expect(last.content).toContain('provider exploded');
+    expect(last.content).toBe('Error: provider exploded');
     expect(isStreaming.value).toBe(false);
   });
 
-  // ── Documents (drop → OCR → attached to the request) ───────────────────
+  // ── Documents (drop → OCR → editable preview → attached to request) ────
 
-  it('estimateTokens is a conservative chars/4 rounding up', async () => {
-    const { estimateTokens, CHAT_DOC_BUDGET_TOKENS } = await import('./chat.svelte');
+  it('estimateTokens is a conservative chars/4 rounding up', () => {
     expect(estimateTokens(0)).toBe(0);
     expect(estimateTokens(1)).toBe(1);
     expect(estimateTokens(80)).toBe(20);
@@ -221,8 +458,77 @@ describe('ChatStore', () => {
     });
     await chat.sendMessage('what does the consult say?');
 
-    expect(capturedDocs).toEqual([
-      { name: 'consult.pdf', content: 'Cardiology consult text' },
+    expect(capturedDocs).toEqual([{ name: 'consult.pdf', content: 'Cardiology consult text' }]);
+  });
+
+  it('H1: manual edits in ocrTextOverride propagate to chat.documents and chatStream (single & multi-file)', async () => {
+    const { ocrDocuments } = await import('../api/ocr');
+    const { chatStream } = await import('../api/chat');
+    let capturedDocs: Array<{ name: string; content: string }> | undefined;
+    vi.mocked(chatStream).mockImplementation((_msgs, opts) => {
+      capturedDocs = opts?.documents;
+      return Promise.resolve();
+    });
+
+    // Single file dosage correction & PHI redaction
+    vi.mocked(ocrDocuments).mockResolvedValueOnce([
+      { filename: 'rx.pdf', page_count: 1, text: 'John Doe - Metformin 1000 mg' },
+    ]);
+    await chat.ocr.handleOcrFilesSelected(['/tmp/rx.pdf']);
+    await new Promise((r) => setTimeout(r, 0));
+
+    chat.ocr.handleOcrTextChange('--- rx.pdf ---\n[REDACTED] - Metformin 500 mg');
+    await chat.sendMessage('check dose');
+    expect(capturedDocs).toEqual([{ name: 'rx.pdf', content: '[REDACTED] - Metformin 500 mg' }]);
+
+    // Multi-file edited preview parsed back into per-file documents
+    const multi = parseEditedDocuments('--- a.pdf ---\nEdited A\n\n--- b.pdf ---\nEdited B', [
+      { id: 'id-a', filename: 'a.pdf' },
+      { id: 'id-b', filename: 'b.pdf' },
+    ]);
+    expect(multi).toEqual([
+      { id: 'id-a', name: 'a.pdf', content: 'Edited A' },
+      { id: 'id-b', name: 'b.pdf', content: 'Edited B' },
+    ]);
+
+    // Multi-file fallback when user deleted all headers
+    const fallback = parseEditedDocuments('Combined redacted notes', [
+      { id: 'id-a', filename: 'a.pdf' },
+      { id: 'id-b', filename: 'b.pdf' },
+    ]);
+    expect(fallback).toEqual([
+      { id: 'id-a', name: 'a.pdf, b.pdf', content: 'Combined redacted notes' },
+    ]);
+  });
+
+  it('H3: removeDocument removes the OCR chip and calls chatClearDocuments', async () => {
+    const { ocrDocuments } = await import('../api/ocr');
+    const { chatClearDocuments } = await import('../api/chat');
+    vi.mocked(ocrDocuments).mockResolvedValue([
+      { filename: 'chart.pdf', page_count: 2, text: 'Chart text' },
+    ]);
+    await chat.ocr.handleOcrFilesSelected(['/tmp/chart.pdf']);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(chat.documents).toHaveLength(1);
+
+    const id = chat.documents[0].id;
+    chat.removeDocument(id);
+
+    expect(chat.documents).toHaveLength(0);
+    expect(chatClearDocuments).toHaveBeenCalledTimes(1);
+  });
+
+  it('M1: errored OCR files are excluded from chat.documents', async () => {
+    const { ocrDocuments } = await import('../api/ocr');
+    vi.mocked(ocrDocuments).mockResolvedValue([
+      { filename: 'broken.pdf', page_count: 0, text: '', error: 'Corrupt PDF' },
+      { filename: 'ok.pdf', page_count: 1, text: 'Valid content', error: null },
+    ]);
+    await chat.ocr.handleOcrFilesSelected(['/tmp/broken.pdf', '/tmp/ok.pdf']);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(chat.documents).toEqual([
+      { id: expect.any(String), name: 'ok.pdf', content: 'Valid content' },
     ]);
   });
 
@@ -237,8 +543,9 @@ describe('ChatStore', () => {
     expect(capturedDocs).toBeUndefined();
   });
 
-  it('clear() wipes documents along with the conversation', async () => {
+  it('clear() wipes documents, cancels active stream, and calls chatClearDocuments', async () => {
     const { ocrDocuments } = await import('../api/ocr');
+    const { chatClearDocuments } = await import('../api/chat');
     vi.mocked(ocrDocuments).mockResolvedValue([
       { filename: 'labs.pdf', page_count: 1, text: 'LDL 3.2' },
     ]);
@@ -250,20 +557,31 @@ describe('ChatStore', () => {
     expect(chat.messages).toHaveLength(0);
     expect(chat.documents).toHaveLength(0);
     expect(chat.ocr.ocrFiles).toHaveLength(0);
+    expect(chatClearDocuments).toHaveBeenCalled();
   });
 
-  it('chart-review mode flips when documents exceed the stuffing budget', async () => {
-    const { CHAT_DOC_BUDGET_TOKENS } = await import('./chat.svelte');
+  it('M8: chart-review mode and 5 MB hard limit use UTF-8 byte length of name + content', async () => {
     const { ocrDocuments } = await import('../api/ocr');
-    vi.mocked(ocrDocuments).mockResolvedValue([
-      // ~30k tokens of text — over the 24k budget.
-      { filename: 'chart.pdf', page_count: 300, text: 'x'.repeat(CHAT_DOC_BUDGET_TOKENS * 4 + 100) },
+    // 35,000 CJK chars = 35,000 UTF-16 code units (< 96k chars),
+    // but 105,000 UTF-8 bytes (> 96,000 stuffing limit)!
+    vi.mocked(ocrDocuments).mockResolvedValueOnce([
+      { filename: 'chart.pdf', page_count: 50, text: '病'.repeat(35_000) },
     ]);
     await chat.ocr.handleOcrFilesSelected(['/tmp/chart.pdf']);
     await new Promise((r) => setTimeout(r, 0));
 
+    expect(chat.documentsBytes).toBeGreaterThan(CHAT_DOC_STUFFING_BYTES);
     expect(chat.chartReviewMode).toBe(true);
-    expect(chat.documents).toHaveLength(1);
+    expect(chat.isOverDocumentLimit).toBe(false);
+
+    chat.ocr.clearOcr();
+    vi.mocked(ocrDocuments).mockResolvedValueOnce([
+      { filename: 'massive.pdf', page_count: 1000, text: 'a'.repeat(CHAT_DOC_MAX_BYTES + 10) },
+    ]);
+    await chat.ocr.handleOcrFilesSelected(['/tmp/massive.pdf']);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(chat.isOverDocumentLimit).toBe(true);
   });
 
   it('chart-review mode stays off within the budget', async () => {
@@ -274,6 +592,7 @@ describe('ChatStore', () => {
     await chat.ocr.handleOcrFilesSelected(['/tmp/note.pdf']);
     await new Promise((r) => setTimeout(r, 0));
     expect(chat.chartReviewMode).toBe(false);
+    expect(chat.isOverDocumentLimit).toBe(false);
   });
 
   // ── P1-39: async cancellation / superseding stream races ───────────────
@@ -291,7 +610,6 @@ describe('ChatStore', () => {
     );
 
     const pending = chat.sendMessage('first question');
-    // Cancel before the first `await listen(...)` resolves (e.g. tab unmount).
     chat.cancel();
     resolveTokenListen(lateUnlisten);
     await pending;
@@ -323,22 +641,18 @@ describe('ChatStore', () => {
     const first = chat.sendMessage('question 1');
     await vi.waitFor(() => expect(rejectFirst).toBeInstanceOf(Function));
 
-    // User switches away (cancel) and returns to send question 2 before #1 rejects.
     chat.cancel();
     const second = chat.sendMessage('question 2');
     await vi.waitFor(() => expect(resolveSecond).toBeInstanceOf(Function));
     const streamId2 = vi.mocked(chatStream).mock.calls[1]?.[1]?.streamId;
     expect(streamId2).toBeTruthy();
 
-    // Now stream #1 rejects with OfflineCancelled.
     rejectFirst(new OfflineCancelled('cancel'));
     await first;
 
-    // Stream #2 must still be streaming with its assistant bubble intact.
     expect(isStreaming.value).toBe(true);
     expect(chat.messages[chat.messages.length - 1].role).toBe('assistant');
 
-    // Stream #2 still receives tokens and completes cleanly.
     emit('chat-token', { stream_id: streamId2, content: 'Answer 2' });
     emit('chat-done', { stream_id: streamId2 });
     resolveSecond();
@@ -375,11 +689,9 @@ describe('ChatStore', () => {
 
     emit('chat-token', { stream_id: streamId2, content: 'Live reply ' });
 
-    // Stale stream #1 fails late.
     rejectFirst(new Error('stale indexing error'));
     await first;
 
-    // Stream #2's reply must NOT have stream #1's error appended, and listeners must survive.
     expect(isStreaming.value).toBe(true);
     expect(chat.messages[chat.messages.length - 1].content).toBe('Live reply ');
 

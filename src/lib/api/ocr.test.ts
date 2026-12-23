@@ -14,16 +14,24 @@ beforeEach(() => {
 });
 
 describe('ocr api', () => {
-  it('passes filePaths to ocr_documents command', async () => {
+  it('passes filePaths and recordingSaved: false to ocr_documents command', async () => {
     mockInvokeWithOfflineHandling.mockResolvedValue([
-      { filename: 'test.pdf', text: 'extracted text', page_count: 1 },
+      {
+        filename: 'test.pdf',
+        path: '/path/to/test.pdf',
+        text: 'extracted text',
+        page_count: 1,
+        error: null,
+      },
     ]);
 
     const results = await ocrDocuments(['/path/to/test.pdf']);
 
-    expect(mockInvokeWithOfflineHandling).toHaveBeenCalledWith('ocr_documents', {
-      filePaths: ['/path/to/test.pdf'],
-    });
+    expect(mockInvokeWithOfflineHandling).toHaveBeenCalledWith(
+      'ocr_documents',
+      { filePaths: ['/path/to/test.pdf'] },
+      { recordingSaved: false },
+    );
     expect(results).toHaveLength(1);
     expect(results[0].filename).toBe('test.pdf');
   });

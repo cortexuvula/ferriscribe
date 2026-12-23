@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
+  import { sanitizedErr } from '../utils/sanitizedErr';
 
   /** Status of a single OCR-processed document chip. */
   export interface OcrFileStatus {
@@ -9,6 +11,7 @@
     pageCount: number;
     text?: string;
     path?: string;
+    error?: string | null;
   }
 
   type Props = {
@@ -32,36 +35,94 @@
   }: Props = $props();
 
   let isDragging = $state(false);
+  let browsing = false;
+  let unsupportedNotice = $state<string | null>(null);
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onDestroy(() => {
+    if (noticeTimer !== null) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+  });
 
   /// Allowed extensions for drop-path filtering (must match the browse dialog).
   const SUPPORTED_EXTENSIONS = new Set([
-    'pdf', 'png', 'jpg', 'jpeg', 'bmp', 'webp', 'tiff', 'tif',
-    'txt', 'md', 'csv', 'docx', 'xlsx',
+    'pdf',
+    'png',
+    'jpg',
+    'jpeg',
+    'bmp',
+    'webp',
+    'tiff',
+    'tif',
+    'txt',
+    'md',
+    'csv',
+    'docx',
+    'xlsx',
   ]);
 
-  /// Filter dropped/browsed paths to only supported extensions.
-  /// Returns only paths whose extension is in the allow-list.
-  function filterSupported(paths: string[]): string[] {
-    return paths.filter((p) => {
-      const ext = p.split('.').pop()?.toLowerCase() ?? '';
-      return SUPPORTED_EXTENSIONS.has(ext);
-    });
+  function getExtension(path: string): string {
+    const base = path.split(/[/\\]/).pop() ?? path;
+    const dot = base.lastIndexOf('.');
+    if (dot <= 0 || dot === base.length - 1) return '';
+    return base.slice(dot + 1).toLowerCase();
+  }
+
+  /// Partition dropped paths into supported and unsupported lists.
+  function partitionSupported(paths: string[]): {
+    supported: string[];
+    unsupportedExts: string[];
+  } {
+    const supported: string[] = [];
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient dedup Set, not reactive state
+    const unsupportedSet = new Set<string>();
+    for (const p of paths) {
+      const ext = getExtension(p);
+      if (ext && SUPPORTED_EXTENSIONS.has(ext)) {
+        supported.push(p);
+      } else {
+        unsupportedSet.add(ext ? `.${ext}` : 'no extension');
+      }
+    }
+    return { supported, unsupportedExts: [...unsupportedSet] };
+  }
+
+  function showUnsupportedNotice(exts: string[], count: number) {
+    if (noticeTimer !== null) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    const label = count === 1 ? '1 unsupported file skipped' : `${count} unsupported files skipped`;
+    unsupportedNotice = `${label} (${exts.join(', ')})`;
+    noticeTimer = setTimeout(() => {
+      unsupportedNotice = null;
+      noticeTimer = null;
+    }, 6000);
   }
 
   async function handleBrowse() {
-    if (disabled) return;
-    const selected = await open({
-      multiple: true,
-      filters: [
-        {
-          name: 'Documents',
-          extensions: [...SUPPORTED_EXTENSIONS],
-        },
-      ],
-    });
-    if (!selected || disabled) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
-    onOcrFilesSelected(paths);
+    if (disabled || browsing) return;
+    browsing = true;
+    try {
+      const selected = await open({
+        multiple: true,
+        filters: [
+          {
+            name: 'Documents',
+            extensions: [...SUPPORTED_EXTENSIONS],
+          },
+        ],
+      });
+      if (!selected || disabled) return;
+      const paths = Array.isArray(selected) ? selected : [selected];
+      onOcrFilesSelected(paths);
+    } catch (e) {
+      console.error('File picker failed:', sanitizedErr(e));
+    } finally {
+      browsing = false;
+    }
   }
 
   $effect(() => {
@@ -76,28 +137,40 @@
     let cleanup = false;
 
     (async () => {
-      const { getCurrentWebview } = await import('@tauri-apps/api/webview');
-      unlisten = await getCurrentWebview().onDragDropEvent((event) => {
-        if (disabled) {
-          isDragging = false;
-          return;
-        }
-        if (event.payload.type === 'over' || event.payload.type === 'enter') {
-          isDragging = true;
-        } else if (event.payload.type === 'leave') {
-          isDragging = false;
-        } else if (event.payload.type === 'drop') {
-          isDragging = false;
-          const paths = event.payload.paths;
-          if (paths && paths.length > 0) {
-            const supported = filterSupported(paths);
-            if (supported.length > 0) {
-              onOcrFilesSelected(supported);
+      try {
+        const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+          if (disabled) {
+            isDragging = false;
+            return;
+          }
+          if (event.payload.type === 'over' || event.payload.type === 'enter') {
+            isDragging = true;
+          } else if (event.payload.type === 'leave') {
+            isDragging = false;
+          } else if (event.payload.type === 'drop') {
+            isDragging = false;
+            const paths = event.payload.paths;
+            if (paths && paths.length > 0) {
+              const { supported, unsupportedExts } = partitionSupported(paths);
+              const skippedCount = paths.length - supported.length;
+              if (skippedCount > 0) {
+                showUnsupportedNotice(unsupportedExts, skippedCount);
+              } else {
+                unsupportedNotice = null;
+              }
+              if (supported.length > 0) {
+                onOcrFilesSelected(supported);
+              }
             }
           }
+        });
+        if (cleanup) unlisten?.();
+      } catch (e) {
+        if (!cleanup) {
+          console.error('Drag-drop listener failed:', sanitizedErr(e));
         }
-      });
-      if (cleanup) unlisten?.();
+      }
     })();
 
     return () => {
@@ -105,6 +178,8 @@
       unlisten?.();
     };
   });
+
+  const errorFiles = $derived(ocrFiles.filter((f) => f.status === 'error' && f.error));
 </script>
 
 <div class="ocr-section">
@@ -124,36 +199,60 @@
       }
     }}
   >
-    <span class="dropzone-icon">📎</span>
+    <span class="dropzone-icon" aria-hidden="true">📎</span>
     <span class="dropzone-text">Drop documents here</span>
-    <span class="dropzone-hint">or click to browse — PDF, PNG, JPG, DOCX, XLSX, TIFF, TXT — max 100 MB per file</span>
+    <span class="dropzone-hint">
+      or click to browse — PDF, PNG, JPG, DOCX, XLSX, TIFF, TXT — max 100 MB per file
+    </span>
   </div>
+
+  {#if unsupportedNotice}
+    <div class="ocr-notice" role="status" aria-live="polite">{unsupportedNotice}</div>
+  {/if}
 
   {#if ocrFiles.length > 0}
     <div class="ocr-files">
       {#each ocrFiles as file (file.id)}
-        <span class="ocr-file-chip" class:chip-error={file.status === 'error'}>
+        <span
+          class="ocr-file-chip"
+          class:chip-error={file.status === 'error'}
+          title={file.status === 'error' ? (file.error ?? 'Extraction failed') : undefined}
+        >
           <span class="chip-name">{file.filename}</span>
           {#if file.status === 'done'}
-            <span class="chip-status">✓ {file.pageCount}p</span>
+            <span class="chip-status" aria-hidden="true">✓ {file.pageCount}p</span>
           {:else if file.status === 'loading'}
-            <span class="chip-status">⏳</span>
+            <span class="chip-status" aria-hidden="true">⏳</span>
           {:else}
-            <span class="chip-status">⚠</span>
+            <span class="chip-status" aria-hidden="true">⚠</span>
           {/if}
           <button
+            type="button"
             class="chip-remove"
-            onclick={(e) => { e.stopPropagation(); onRemoveOcrFile(file.id); }}
+            onclick={(e) => {
+              e.stopPropagation();
+              onRemoveOcrFile(file.id);
+            }}
             {disabled}
-            aria-label="Remove file"
-          >×</button>
+            aria-label={`Remove ${file.filename}`}
+          >
+            ×
+          </button>
         </span>
       {/each}
     </div>
   {/if}
 
+  {#if errorFiles.length > 0}
+    <div class="ocr-errors" role="alert">
+      {#each errorFiles as ef (ef.id)}
+        <div class="ocr-error-line">{ef.filename}: {ef.error}</div>
+      {/each}
+    </div>
+  {/if}
+
   {#if ocrLoading}
-    <div class="ocr-status">Extracting text…</div>
+    <div class="ocr-status" role="status" aria-live="polite">Extracting text…</div>
   {/if}
 
   {#if ocrText || ocrLoading}
@@ -166,8 +265,7 @@
         value={ocrText}
         oninput={(e) => onOcrTextChange((e.currentTarget as HTMLTextAreaElement).value)}
         {disabled}
-        rows="6"
-      ></textarea>
+        rows="6"></textarea>
     </details>
   {/if}
 </div>
@@ -192,7 +290,9 @@
     border: 2px dashed var(--border);
     border-radius: var(--radius-md);
     cursor: pointer;
-    transition: border-color 0.15s ease, background-color 0.15s ease;
+    transition:
+      border-color 0.15s ease,
+      background-color 0.15s ease;
     text-align: center;
   }
 
@@ -231,6 +331,14 @@
     color: var(--text-secondary);
   }
 
+  .ocr-notice {
+    font-size: 12px;
+    color: var(--warning-text);
+    background-color: var(--warning-bg);
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+  }
+
   .ocr-files {
     display: flex;
     flex-wrap: wrap;
@@ -250,6 +358,14 @@
 
   .ocr-file-chip.chip-error {
     background-color: var(--danger-bg);
+    color: var(--danger-text);
+  }
+
+  .ocr-errors {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12px;
     color: var(--danger-text);
   }
 

@@ -63,16 +63,69 @@ const MAX_OFFLINE_RETRIES = 3;
  *  Successful retry resumes the original `await` with the new result —
  *  callers don't need to re-trigger their action.
  */
+/** Options controlling offline dialog behavior and caller cancellation. */
+export interface InvokeWithOfflineOptions extends EndpointOfflineDialogOptions {
+  /** Optional signal that aborts waiting on the offline dialog (and prevents
+   *  subsequent retry attempts) when the caller is cancelled or timed out. */
+  signal?: AbortSignal;
+  /** Called right before awaiting the offline dialog (e.g. to pause a stream
+   *  safety timeout while the user decides). */
+  onOfflineWaitStart?: () => void;
+  /** Called immediately after the offline dialog wait finishes (retry, cancel,
+   *  or abort). */
+  onOfflineWaitEnd?: () => void;
+}
+
+function waitForDecisionWithAbort(
+  decisionPromise: Promise<EndpointOfflineDecision>,
+  payload: EndpointOfflinePayload,
+  signal?: AbortSignal,
+): Promise<EndpointOfflineDecision> {
+  if (!signal) return decisionPromise;
+  if (signal.aborted) {
+    if (endpointOfflineStore.state?.payload === payload) {
+      endpointOfflineStore.close();
+    }
+    return Promise.reject(new OfflineCancelled('cancel'));
+  }
+  return new Promise<EndpointOfflineDecision>((resolve, reject) => {
+    const onAbort = () => {
+      if (endpointOfflineStore.state?.payload === payload) {
+        endpointOfflineStore.close();
+      }
+      reject(new OfflineCancelled('cancel'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    decisionPromise.then(
+      (decision) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(decision);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function invokeWithOfflineHandling<T>(
   cmd: string,
   args: Record<string, unknown> = {},
-  options?: EndpointOfflineDialogOptions,
+  options?: InvokeWithOfflineOptions,
 ): Promise<T> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new OfflineCancelled('cancel');
+  }
   let consecutiveOfflineFailures = 0;
   for (;;) {
     try {
       return await invoke<T>(cmd, args);
     } catch (err) {
+      if (signal?.aborted) {
+        throw new OfflineCancelled('cancel');
+      }
       if (!isEndpointOffline(err)) {
         throw err;
       }
@@ -81,7 +134,20 @@ export async function invokeWithOfflineHandling<T>(
         // Give up — the endpoint is persistently unreachable.
         throw err;
       }
-      const decision = await endpointOfflineStore.openAndWait(err, options);
+      options?.onOfflineWaitStart?.();
+      let decision: EndpointOfflineDecision;
+      try {
+        decision = await waitForDecisionWithAbort(
+          endpointOfflineStore.openAndWait(err, options),
+          err,
+          signal,
+        );
+      } finally {
+        options?.onOfflineWaitEnd?.();
+      }
+      if (signal?.aborted) {
+        throw new OfflineCancelled('cancel');
+      }
       if (decision === 'retry') {
         continue;
       }

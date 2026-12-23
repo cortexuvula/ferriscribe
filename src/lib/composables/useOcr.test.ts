@@ -232,4 +232,90 @@ describe('useOcr', () => {
     expect(ocr.ocrLoading).toBe(false);
     expect(ocr.ocrText).toBe('--- patient-b.pdf ---\nPATIENT B TEXT');
   });
+
+  it('M2: same-basename files in one batch match by path without colliding (even out of order)', async () => {
+    mockOcrDocuments.mockResolvedValue([
+      { filename: 'labs.pdf', path: '/dirB/labs.pdf', text: 'Folder B labs', page_count: 2 },
+      { filename: 'labs.pdf', path: '/dirA/labs.pdf', text: 'Folder A labs', page_count: 1 },
+    ]);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/dirA/labs.pdf', '/dirB/labs.pdf']);
+    await flush();
+
+    expect(ocr.ocrFiles).toHaveLength(2);
+    const chipA = ocr.ocrFiles.find((f) => f.path === '/dirA/labs.pdf');
+    const chipB = ocr.ocrFiles.find((f) => f.path === '/dirB/labs.pdf');
+    expect(chipA?.text).toBe('Folder A labs');
+    expect(chipB?.text).toBe('Folder B labs');
+  });
+
+  it('M2: same-basename files in one batch fall back to FIFO queue when paths are omitted or canonicalized', async () => {
+    mockOcrDocuments.mockResolvedValue([
+      {
+        filename: 'labs.pdf',
+        path: '/private/var/dirA/labs.pdf',
+        text: 'First labs',
+        page_count: 1,
+      },
+      {
+        filename: 'labs.pdf',
+        path: '/private/var/dirB/labs.pdf',
+        text: 'Second labs',
+        page_count: 3,
+      },
+    ]);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/var/dirA/labs.pdf', '/var/dirB/labs.pdf']);
+    await flush();
+
+    expect(ocr.ocrFiles[0].text).toBe('First labs');
+    expect(ocr.ocrFiles[1].text).toBe('Second labs');
+  });
+
+  it('M1: OcrPageResult with error marks chip as error and excludes it from ocrText', async () => {
+    mockOcrDocuments.mockResolvedValue([
+      {
+        filename: 'good.pdf',
+        path: '/tmp/good.pdf',
+        text: 'Valid labs',
+        page_count: 2,
+        error: null,
+      },
+      {
+        filename: 'huge.pdf',
+        path: '/tmp/huge.pdf',
+        text: '',
+        page_count: 0,
+        error: 'File too large (120 MB)',
+      },
+    ]);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/tmp/good.pdf', '/tmp/huge.pdf']);
+    await flush();
+
+    const good = ocr.ocrFiles.find((f) => f.filename === 'good.pdf');
+    const huge = ocr.ocrFiles.find((f) => f.filename === 'huge.pdf');
+    expect(good?.status).toBe('done');
+    expect(huge?.status).toBe('error');
+    expect(huge?.error).toBe('File too large (120 MB)');
+    expect(ocr.ocrText).toBe('--- good.pdf ---\nValid labs');
+  });
+
+  it('exposes ocrTextOverride getter for edited preview propagation', async () => {
+    mockOcrDocuments.mockResolvedValue([result('note.pdf', '100 mg')]);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/tmp/note.pdf']);
+    await flush();
+    expect(ocr.ocrTextOverride).toBeNull();
+
+    ocr.handleOcrTextChange('--- note.pdf ---\n10 mg');
+    expect(ocr.ocrTextOverride).toBe('--- note.pdf ---\n10 mg');
+
+    ocr.clearOcr();
+    expect(ocr.ocrTextOverride).toBeNull();
+  });
 });

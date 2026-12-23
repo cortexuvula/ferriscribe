@@ -10,13 +10,17 @@ export interface ChatMessageInput {
 export async function chatSend(
   messages: ChatMessageInput[],
   model?: string,
-  systemPrompt?: string
+  systemPrompt?: string,
 ): Promise<string> {
-  return invokeWithOfflineHandling('chat_send', {
-    messages,
-    model: model ?? null,
-    systemPrompt: systemPrompt ?? null,
-  });
+  return invokeWithOfflineHandling(
+    'chat_send',
+    {
+      messages,
+      model: model ?? null,
+      systemPrompt: systemPrompt ?? null,
+    },
+    { recordingSaved: false },
+  );
 }
 
 /** A document attached to the chat conversation (OCR'd on the frontend). */
@@ -33,19 +37,39 @@ export interface ChatStreamOptions {
   /** Caller-generated stream id, echoed in every chat event payload so the
    * store can discard events from a previous, still-draining stream. */
   streamId?: string;
+  /** Optional abort signal to cancel pending offline-dialog retries. */
+  signal?: AbortSignal;
+  /** Pause stream safety timeout while EndpointOfflineDialog awaits user input. */
+  onOfflineWaitStart?: () => void;
+  /** Resume stream safety timeout after EndpointOfflineDialog resolves. */
+  onOfflineWaitEnd?: () => void;
 }
 
 export async function chatStream(
   messages: ChatMessageInput[],
-  opts: ChatStreamOptions = {}
+  opts: ChatStreamOptions = {},
 ): Promise<void> {
-  return invokeWithOfflineHandling('chat_stream', {
-    messages,
-    model: opts.model ?? null,
-    systemPrompt: opts.systemPrompt ?? null,
-    documents: opts.documents && opts.documents.length > 0 ? opts.documents : null,
-    streamId: opts.streamId ?? null,
-  });
+  return invokeWithOfflineHandling(
+    'chat_stream',
+    {
+      messages,
+      model: opts.model ?? null,
+      systemPrompt: opts.systemPrompt ?? null,
+      documents: opts.documents && opts.documents.length > 0 ? opts.documents : null,
+      streamId: opts.streamId ?? null,
+    },
+    {
+      recordingSaved: false,
+      signal: opts.signal,
+      onOfflineWaitStart: opts.onOfflineWaitStart,
+      onOfflineWaitEnd: opts.onOfflineWaitEnd,
+    },
+  );
+}
+
+/** Cancel the active chat stream (scoped to `streamId` when provided). */
+export async function chatCancelStream(streamId?: string | null): Promise<void> {
+  return invoke('chat_cancel_stream', { streamId: streamId ?? null });
 }
 
 /** Drop the backend's conversation document index (chart-review mode). */
@@ -56,13 +80,17 @@ export async function chatClearDocuments(): Promise<void> {
 export async function chatWithAgent(
   message: string,
   agentName: string,
-  conversationHistory?: ChatMessageInput[]
+  conversationHistory?: ChatMessageInput[],
 ): Promise<AgentResponse> {
-  return invokeWithOfflineHandling('chat_with_agent', {
-    message,
-    agentName,
-    conversationHistory: conversationHistory ?? null,
-  });
+  return invokeWithOfflineHandling(
+    'chat_with_agent',
+    {
+      message,
+      agentName,
+      conversationHistory: conversationHistory ?? null,
+    },
+    { recordingSaved: false },
+  );
 }
 
 export async function listAiProviders(): Promise<string[]> {

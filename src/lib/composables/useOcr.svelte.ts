@@ -84,27 +84,91 @@ export function useOcr() {
     try {
       const results = await ocrDocuments(uniquePaths);
       if (myToken !== ocrBatchToken) return; // Stale — context was cleared.
-      // Match results to THIS invocation's chips by filename within our batch.
-      // The backend returns { filename, text, page_count } per processed file.
-      // Filename collisions (same basename from different folders) are a known
-      // edge case — the first match wins.
+      // Match results to THIS invocation's chips: prefer exact `result.path`
+      // match, falling back to a per-filename FIFO queue so same-basename
+      // files from different directories in one batch never collide.
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient lookup maps, not reactive state
+      const byPath = new Map<string, number>();
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient lookup maps, not reactive state
+      const byFilename = new Map<string, number[]>();
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient lookup set, not reactive state
+      const usedIndices = new Set<number>();
+
+      results.forEach((r, idx) => {
+        if (r.path && !byPath.has(r.path)) {
+          byPath.set(r.path, idx);
+        }
+        const queue = byFilename.get(r.filename);
+        if (queue) {
+          queue.push(idx);
+        } else {
+          byFilename.set(r.filename, [idx]);
+        }
+      });
+
+      // Pass 1: exact path matches first so canonical path matches claim their
+      // slot before any filename-queue fallback runs.
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient lookup map, not reactive state
+      const matchedByChipId = new Map<string, number>();
+      for (const f of ocrFiles) {
+        if (!idSet.has(f.id) || !f.path) continue;
+        const idx = byPath.get(f.path);
+        if (idx !== undefined && !usedIndices.has(idx)) {
+          usedIndices.add(idx);
+          matchedByChipId.set(f.id, idx);
+        }
+      }
+
+      // Pass 2: FIFO filename fallback for remaining batch chips (e.g. macOS
+      // /var -> /private/var canonicalization or results without `path`).
+      for (const f of ocrFiles) {
+        if (!idSet.has(f.id) || matchedByChipId.has(f.id)) continue;
+        const queue = byFilename.get(f.filename);
+        if (!queue) continue;
+        while (queue.length > 0) {
+          const idx = queue.shift()!;
+          if (!usedIndices.has(idx)) {
+            usedIndices.add(idx);
+            matchedByChipId.set(f.id, idx);
+            break;
+          }
+        }
+      }
+
       ocrFiles = ocrFiles.map((f) => {
         if (!idSet.has(f.id)) return f; // not our chip
-        const result = results.find((r) => r.filename === f.filename);
+        const idx = matchedByChipId.get(f.id);
+        const result = idx !== undefined ? results[idx] : undefined;
         if (result) {
+          if (result.error) {
+            return {
+              ...f,
+              status: 'error' as const,
+              pageCount: result.page_count,
+              text: '',
+              error: result.error,
+            };
+          }
           return {
             ...f,
             status: 'done' as const,
             pageCount: result.page_count,
             text: result.text,
+            error: null,
           };
         }
-        return { ...f, status: 'error' as const };
+        return { ...f, status: 'error' as const, error: 'Extraction failed' };
       });
     } catch (e) {
       if (myToken !== ocrBatchToken) return; // Stale — context was cleared.
       ocrFiles = ocrFiles.map((f) =>
-        idSet.has(f.id) ? { ...f, status: 'error' as const } : f,
+        idSet.has(f.id)
+          ? {
+              ...f,
+              status: 'error' as const,
+              error: e instanceof OfflineCancelled ? null : 'OCR failed',
+            }
+          : f,
       );
       if (!(e instanceof OfflineCancelled)) {
         console.error('OCR failed:', sanitizedErr(e));
@@ -151,6 +215,9 @@ export function useOcr() {
     },
     get ocrTextDisplay() {
       return ocrTextDisplay;
+    },
+    get ocrTextOverride() {
+      return ocrTextOverride;
     },
     handleOcrFilesSelected,
     handleOcrTextChange,
