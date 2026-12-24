@@ -9,7 +9,7 @@ synthetic-native = []
 
 [dependencies]
 medical-core = { path = "../core" }
-aes = { version = "0.8", features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 pbkdf2 = { version = "0.12", features = ["simple"] }
 sha2 = { workspace = true }
