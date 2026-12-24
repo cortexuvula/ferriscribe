@@ -6,8 +6,10 @@
 //! [`MAX_PDF_RENDER_DIM`] and [`MAX_PDF_RENDER_PIXELS`] to prevent single-page
 //! OOM crashes on malformed or wide-format PDF MediaBoxes.
 
+use std::future::Future;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
 
 use pdfium_render::prelude::{PdfRenderConfig, Pdfium};
@@ -21,8 +23,10 @@ pub(super) const PDF_OCR_DPI: u32 = 150;
 /// Bounds memory against oversized or malformed MediaBoxes (e.g. 200×200 in).
 pub(super) const MAX_PDF_RENDER_DIM: i32 = 4096;
 
-/// Maximum total pixel area for a single rendered PDF page (~20 MP ≈ 80 MiB RGBA).
-pub(super) const MAX_PDF_RENDER_PIXELS: u64 = 20_000_000;
+/// Maximum total pixel area for a single rendered PDF page (~12 MP ≈ 48 MiB RGBA),
+/// strictly below `MAX_PDF_RENDER_DIM²` (~16.8 MP) so square wide-format pages
+/// are capped by pixel budget while tall/wide strips can still reach 4096 px.
+pub(super) const MAX_PDF_RENDER_PIXELS: u64 = 12_000_000;
 
 /// Message shown when a scanned PDF is detected but the pdfium renderer isn't
 /// available (it couldn't be downloaded or loaded). The library is fetched into
@@ -65,6 +69,15 @@ pub(super) fn pdfium_target() -> (&'static str, &'static str, &'static str) {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
         ("pdfium-win-x64.tgz", "bin/pdfium.dll", "pdfium.dll")
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+    )))]
+    {
+        ("", "", "")
     }
 }
 
@@ -361,18 +374,10 @@ fn check_cached_pdfium_verified_blocking(
     Ok(None)
 }
 
-async fn ensure_pdfium_available_verified(data_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let data_dir_fast = data_dir.to_path_buf();
-    if let Some(hit) = tokio::task::spawn_blocking(move || {
-        check_cached_pdfium_verified_blocking(&data_dir_fast, false)
-    })
-    .await
-    .map_err(|e| format!("pdfium cache check task failed: {e}"))??
-    {
-        return Ok(hit);
-    }
-
-    let _guard = PDFIUM_ENSURE_LOCK.lock().await;
+async fn ensure_pdfium_available_verified_locked(
+    data_dir: &Path,
+    _guard: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<(PathBuf, PathBuf), String> {
     let data_dir_locked = data_dir.to_path_buf();
     if let Some(hit) = tokio::task::spawn_blocking(move || {
         check_cached_pdfium_verified_blocking(&data_dir_locked, true)
@@ -421,6 +426,21 @@ async fn ensure_pdfium_available_verified(data_dir: &Path) -> Result<(PathBuf, P
     Ok((bin_dir, verified_lib_path))
 }
 
+async fn ensure_pdfium_available_verified(data_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let data_dir_fast = data_dir.to_path_buf();
+    if let Some(hit) = tokio::task::spawn_blocking(move || {
+        check_cached_pdfium_verified_blocking(&data_dir_fast, false)
+    })
+    .await
+    .map_err(|e| format!("pdfium cache check task failed: {e}"))??
+    {
+        return Ok(hit);
+    }
+
+    let guard = PDFIUM_ENSURE_LOCK.lock().await;
+    ensure_pdfium_available_verified_locked(data_dir, &guard).await
+}
+
 /// Ensure the pdfium library is present and integrity-verified in
 /// `{data_dir}/pdfium/` (`0700` on Unix), downloading + extracting it (and
 /// ad-hoc signing on macOS) if missing, stale, or tampered.
@@ -438,12 +458,21 @@ pub(super) fn cached_pdfium_dir(data_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Idempotently ensure pdfium is downloaded (if needed), verified, and bound.
+///
+/// Holds [`PDFIUM_ENSURE_LOCK`] across the entire ensure + bind + error-cleanup
+/// sequence so concurrent callers can never race into `bind_to_library`, hit
+/// `PdfiumLibraryBindingsAlreadyInitialized`, and delete valid cache receipts.
 pub async fn ensure_pdfium_initialized(data_dir: &Path) -> Result<(), String> {
     if PDFIUM.get().is_some() {
         return Ok(());
     }
-    let (lib_dir, verified_lib_path) = ensure_pdfium_available_verified(data_dir).await?;
-    tokio::task::spawn_blocking(move || {
+    let guard = PDFIUM_ENSURE_LOCK.lock().await;
+    if PDFIUM.get().is_some() {
+        return Ok(());
+    }
+    let (lib_dir, verified_lib_path) =
+        ensure_pdfium_available_verified_locked(data_dir, &guard).await?;
+    let res = tokio::task::spawn_blocking(move || {
         if let Err(e) = bind_verified_pdfium(&lib_dir, &verified_lib_path) {
             let _ = std::fs::remove_file(lib_dir.join(PDFIUM_VERSION_FILE));
             let _ = std::fs::remove_file(lib_dir.join(PDFIUM_INTEGRITY_FILE));
@@ -453,7 +482,9 @@ pub async fn ensure_pdfium_initialized(data_dir: &Path) -> Result<(), String> {
         }
     })
     .await
-    .map_err(|e| format!("pdfium init task failed: {e}"))?
+    .map_err(|e| format!("pdfium init task failed: {e}"))?;
+    drop(guard);
+    res
 }
 
 /// Extract a single `member` from in-memory `.tgz` bytes to a new file `dest`.
@@ -527,7 +558,17 @@ fn ad_hoc_sign(lib: &Path) -> Result<(), String> {
 /// concurrent calls from multiple threads.
 static PDFIUM: OnceLock<Mutex<Pdfium>> = OnceLock::new();
 
+/// Serializes synchronous `dlopen` / `PDFIUM.set` across `init_pdfium` and
+/// `ensure_pdfium_initialized`.
+static PDFIUM_BIND_LOCK: Mutex<()> = Mutex::new(());
+
 fn bind_verified_pdfium(lib_dir: &Path, verified_lib_path: &Path) -> Result<(), String> {
+    if PDFIUM.get().is_some() {
+        return Ok(());
+    }
+    let _bind_guard = PDFIUM_BIND_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if PDFIUM.get().is_some() {
         return Ok(());
     }
@@ -593,23 +634,56 @@ pub(super) fn compute_bounded_pdf_render_dims(
 /// Abstract page-by-page PDF renderer (implemented by [`PdfiumRenderer`] in
 /// production and mock renderers in unit tests).
 pub(super) trait PdfPageRenderer: Send + Sync {
-    /// Return the PDF's total page count, or `Err(user_facing_reason)` if the
-    /// renderer is unavailable or cannot load the document.
-    fn page_count(&self, pdf_path: &Path) -> Result<usize, String>;
+    /// Lazily initialize the underlying renderer (e.g., download/verify/bind
+    /// pdfium) ONLY when a PDF actually has sparse/scanned pages needing
+    /// rasterization. Digital-only PDFs never invoke this hook.
+    fn ensure_ready(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
 
-    /// Render a single 1-based page number to in-memory PNG bytes. Returns
-    /// `Ok(None)` if `page_num` is out of range for the loaded PDF.
-    fn render_page(&self, pdf_path: &Path, page_num: usize) -> Result<Option<Vec<u8>>, String>;
+    /// Return the PDF's total page count from already-read in-memory PDF bytes,
+    /// or `Err(user_facing_reason)` if unavailable or unparseable.
+    fn page_count(&self, pdf_bytes: &[u8]) -> Result<usize, String>;
+
+    /// Render a single 1-based page number from in-memory PDF bytes to
+    /// in-memory PNG bytes. Returns `Ok(None)` if `page_num` is out of range.
+    fn render_page(&self, pdf_bytes: &[u8], page_num: usize) -> Result<Option<Vec<u8>>, String>;
 }
 
 /// Production lazy page-by-page renderer backed by the bundled/runtime-fetched
-/// pdfium library. Acquires the global `PDFIUM` lock only for the duration of
-/// one page render (never across network OCR calls) and never writes rendered
-/// pixels to disk.
-pub(super) struct PdfiumRenderer;
+/// pdfium library. Operates on shared in-memory `pdf_bytes` (read once per PDF),
+/// acquires the global `PDFIUM` lock only for the duration of one page's
+/// rasterization (dropping both `PdfDocument` and the lock BEFORE PNG encoding
+/// and never across network OCR calls), and never writes rendered pixels to disk.
+pub(super) struct PdfiumRenderer {
+    data_dir: Option<PathBuf>,
+}
+
+impl PdfiumRenderer {
+    pub(super) fn new(data_dir: Option<PathBuf>) -> Self {
+        Self { data_dir }
+    }
+}
 
 impl PdfPageRenderer for PdfiumRenderer {
-    fn page_count(&self, pdf_path: &Path) -> Result<usize, String> {
+    fn ensure_ready(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            if PDFIUM.get().is_some() {
+                return Ok(());
+            }
+            if let Some(dir) = &self.data_dir
+                && ensure_pdfium_initialized(dir).await.is_err()
+            {
+                tracing::warn!(
+                    error_kind = "pdfium_init_failed",
+                    "pdfium ensure failed; scanned-PDF OCR will report unavailable"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn page_count(&self, pdf_bytes: &[u8]) -> Result<usize, String> {
         let pdfium = PDFIUM
             .get()
             .ok_or_else(|| PDFIUM_UNAVAILABLE_MSG.to_string())?;
@@ -617,51 +691,50 @@ impl PdfPageRenderer for PdfiumRenderer {
             .lock()
             .map_err(|_| "pdfium mutex poisoned".to_string())?;
 
-        // Read bounded bytes via O_NOFOLLOW so symlinks and oversized files
-        // cannot slip past validation between check and pdfium load.
-        let pdf_bytes = super::read_file_bounded_nofollow(pdf_path, super::MAX_OCR_FILE_BYTES)
-            .map_err(|_| "failed to read PDF for rendering".to_string())?;
         let document = pdfium
-            .load_pdf_from_byte_slice(&pdf_bytes, None)
+            .load_pdf_from_byte_slice(pdf_bytes, None)
             .map_err(|_| "pdfium failed to load PDF".to_string())?;
         Ok(document.pages().len() as usize)
     }
 
-    fn render_page(&self, pdf_path: &Path, page_num: usize) -> Result<Option<Vec<u8>>, String> {
-        let pdfium = PDFIUM
-            .get()
-            .ok_or_else(|| PDFIUM_UNAVAILABLE_MSG.to_string())?;
-        let pdfium = pdfium
-            .lock()
-            .map_err(|_| "pdfium mutex poisoned".to_string())?;
+    fn render_page(&self, pdf_bytes: &[u8], page_num: usize) -> Result<Option<Vec<u8>>, String> {
+        let img = {
+            let pdfium = PDFIUM
+                .get()
+                .ok_or_else(|| PDFIUM_UNAVAILABLE_MSG.to_string())?;
+            let pdfium = pdfium
+                .lock()
+                .map_err(|_| "pdfium mutex poisoned".to_string())?;
 
-        let pdf_bytes = super::read_file_bounded_nofollow(pdf_path, super::MAX_OCR_FILE_BYTES)
-            .map_err(|_| "failed to read PDF for rendering".to_string())?;
-        let document = pdfium
-            .load_pdf_from_byte_slice(&pdf_bytes, None)
-            .map_err(|_| "pdfium failed to load PDF".to_string())?;
-        let total_pages = document.pages().len() as usize;
-        if page_num < 1 || page_num > total_pages {
-            return Ok(None);
-        }
-        let Ok(page_idx) = i32::try_from(page_num - 1) else {
-            return Ok(None);
+            let document = pdfium
+                .load_pdf_from_byte_slice(pdf_bytes, None)
+                .map_err(|_| "pdfium failed to load PDF".to_string())?;
+            let total_pages = document.pages().len() as usize;
+            if page_num < 1 || page_num > total_pages {
+                return Ok(None);
+            }
+            let Ok(page_idx) = i32::try_from(page_num - 1) else {
+                return Ok(None);
+            };
+            let page = document
+                .pages()
+                .get(page_idx)
+                .map_err(|_| format!("pdfium failed to load page {page_num}"))?;
+            let (target_w, target_h) = compute_bounded_pdf_render_dims(
+                page.width().value,
+                page.height().value,
+                PDF_OCR_DPI,
+            );
+            let config = PdfRenderConfig::new()
+                .set_target_width(target_w)
+                .set_maximum_width(target_w.min(MAX_PDF_RENDER_DIM))
+                .set_maximum_height(target_h.min(MAX_PDF_RENDER_DIM));
+            page.render_with_config(&config)
+                .map_err(|_| format!("pdfium failed to render page {page_num}"))?
+                .as_image()
+                .map_err(|_| format!("pdfium image conversion failed on page {page_num}"))?
         };
-        let page = document
-            .pages()
-            .get(page_idx)
-            .map_err(|_| format!("pdfium failed to load page {page_num}"))?;
-        let (target_w, _target_h) =
-            compute_bounded_pdf_render_dims(page.width().value, page.height().value, PDF_OCR_DPI);
-        let config = PdfRenderConfig::new()
-            .set_target_width(target_w)
-            .set_maximum_width(MAX_PDF_RENDER_DIM)
-            .set_maximum_height(MAX_PDF_RENDER_DIM);
-        let img = page
-            .render_with_config(&config)
-            .map_err(|_| format!("pdfium failed to render page {page_num}"))?
-            .as_image()
-            .map_err(|_| format!("pdfium image conversion failed on page {page_num}"))?;
+        // `document` and global `PDFIUM` mutex guard are released before PNG compression.
         let mut png = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
             .map_err(|_| format!("PNG encode failed on page {page_num}"))?;
@@ -677,12 +750,14 @@ pub(super) struct RenderedPdfPages {
 
 #[cfg(test)]
 pub(super) fn render_pdf_pages(pdf_path: &Path) -> Result<RenderedPdfPages, String> {
-    let renderer = PdfiumRenderer;
-    let total_pages = renderer.page_count(pdf_path)?;
+    let pdf_bytes = super::read_file_bounded_nofollow(pdf_path, super::MAX_OCR_FILE_BYTES)
+        .map_err(|_| "failed to read PDF for rendering".to_string())?;
+    let renderer = PdfiumRenderer::new(None);
+    let total_pages = renderer.page_count(&pdf_bytes)?;
     let cap = total_pages.min(super::MAX_PDF_OCR_PAGES);
     let mut pages = Vec::with_capacity(cap);
     for page_num in 1..=cap {
-        if let Some(png) = renderer.render_page(pdf_path, page_num)? {
+        if let Some(png) = renderer.render_page(&pdf_bytes, page_num)? {
             pages.push((page_num, png));
         }
     }

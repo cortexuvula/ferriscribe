@@ -33,10 +33,12 @@ use medical_core::types::ai::{
     CompletionRequest, ContentPart, ImageUrlData, Message, MessageContent,
     REASONING_EFFORT_DISABLE, Role,
 };
+use tokio_util::sync::CancellationToken;
 
 use office::{OfficeLabels, extract_docx_text, extract_xlsx_text, run_extractor_blocking};
-use pdf::process_pdf_file;
+use pdf::{format_ocr_truncation_notice, process_pdf_file_cancellable};
 use pdfium::PdfiumRenderer;
+use tiff_pages::TiffPageStep;
 
 /// Result of extracting text from one file.
 ///
@@ -97,6 +99,8 @@ pub enum OcrError {
     FileTooLarge(u64, u64),
     #[error("{0}")]
     EndpointOffline(#[source] AppError),
+    #[error("OCR cancelled")]
+    Cancelled,
 }
 
 /// Supported file extensions for OCR.
@@ -117,19 +121,22 @@ const OCR_PER_FILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// TIFF. Bounds work and RAM usage for very large documents.
 pub(super) const MAX_PDF_OCR_PAGES: usize = 50;
 
-/// Maximum pixel dimension on either axis for non-TIFF images sent to the
-/// vision model; larger images are downscaled cleanly in memory.
-const MAX_IMAGE_OCR_DIM: u32 = 4096;
+/// Maximum pixel dimension on either axis for images sent to the vision model
+/// (both non-TIFF images and TIFF frames); larger images are downscaled cleanly
+/// in memory.
+pub(super) const MAX_IMAGE_OCR_DIM: u32 = 4096;
 
-/// Maximum pixel area for non-TIFF images (100 MP, matching `tiff_pages.rs`).
-const MAX_IMAGE_PIXELS: u64 = 100_000_000;
+/// Maximum pixel area for non-TIFF images (50 MP — covers 48 MP phone photos
+/// while fitting cleanly inside [`MAX_IMAGE_DECODE_ALLOC_BYTES`] at 4 B/px RGBA).
+const MAX_IMAGE_PIXELS: u64 = 50_000_000;
 
-/// Raw image size above which we re-encode/downscale to PNG before base64
-/// encoding (e.g. uncompressed BMPs), keeping request payloads bounded.
+/// Raw image size above which uncompressed formats (e.g. BMP) are re-encoded
+/// to PNG before base64 encoding, keeping request payloads bounded.
 const MAX_UNSCALED_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Maximum decoded image allocation when downscaling a non-TIFF image (128 MiB).
-const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum decoded image allocation when downscaling a non-TIFF image (256 MiB,
+/// aligned with [`MAX_IMAGE_PIXELS`] so valid 48 MP photos never fail as corrupt).
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Closed allowlist of safe file-type labels for OCR logs (#11 / R2-10).
 /// Arbitrary or patient-derived filename suffixes (e.g. `scan.Jane-Smith`)
@@ -168,6 +175,7 @@ pub(super) fn ocr_error_category(err: &OcrError) -> &'static str {
         OcrError::ModelError(_) => "model_error",
         OcrError::FileTooLarge(_, _) => "file_too_large",
         OcrError::EndpointOffline(_) => "endpoint_offline",
+        OcrError::Cancelled => "cancelled",
     }
 }
 
@@ -281,20 +289,20 @@ fn inspect_file_blocking(path: &Path) -> FilePreflight {
 
 /// Validate a non-TIFF image file's magic header and pixel dimensions before
 /// base64-encoding, rejecting corrupt/non-image payloads early and downscaling
-/// oversized images in RAM.
+/// oversized images in RAM without cloning on the pass-through path.
 fn prepare_non_tiff_image_for_ocr(path: &Path) -> Result<(Vec<u8>, &'static str), OcrError> {
     let raw = read_file_bounded_nofollow(path, MAX_OCR_FILE_BYTES)?;
-    prepare_non_tiff_image_bytes(&raw, MAX_IMAGE_OCR_DIM, MAX_UNSCALED_IMAGE_BYTES)
+    prepare_non_tiff_image_bytes(raw, MAX_IMAGE_OCR_DIM, MAX_UNSCALED_IMAGE_BYTES)
 }
 
 fn prepare_non_tiff_image_bytes(
-    raw: &[u8],
+    raw: Vec<u8>,
     max_dim: u32,
     max_unscaled_bytes: usize,
 ) -> Result<(Vec<u8>, &'static str), OcrError> {
-    use image::{ImageFormat, ImageReader, Limits};
+    use image::{ImageError, ImageFormat, ImageReader, Limits};
 
-    let reader = ImageReader::new(Cursor::new(raw))
+    let reader = ImageReader::new(Cursor::new(raw.as_slice()))
         .with_guessed_format()
         .map_err(|_| {
             OcrError::ReadError("File is not a valid image (failed to read header)".into())
@@ -330,23 +338,31 @@ fn prepare_non_tiff_image_bytes(
     let pixels = u64::from(width).saturating_mul(u64::from(height));
     if pixels > MAX_IMAGE_PIXELS {
         return Err(OcrError::ReadError(format!(
-            "Image dimensions ({width}x{height}) exceed the 100 MP safety limit"
+            "Image dimensions ({width}x{height}) exceed the 50 MP safety limit"
         )));
     }
 
     let needs_resize = width > max_dim || height > max_dim;
-    let needs_reencode = needs_resize || raw.len() > max_unscaled_bytes;
+    // Only re-encode unresized images when the source format is uncompressed
+    // (BMP): re-encoding an already-compressed >10 MB JPEG/WebP into lossless
+    // PNG inflates the payload 2–4× instead of shrinking it.
+    let needs_reencode =
+        needs_resize || (format == ImageFormat::Bmp && raw.len() > max_unscaled_bytes);
     if !needs_reencode {
-        return Ok((raw.to_vec(), mime_subtype));
+        return Ok((raw, mime_subtype));
     }
 
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
-    let mut decode_reader = ImageReader::with_format(Cursor::new(raw), format);
+    let mut decode_reader = ImageReader::with_format(Cursor::new(raw.as_slice()), format);
     decode_reader.limits(limits);
-    let img = decode_reader.decode().map_err(|_| {
-        OcrError::ReadError("Image data is corrupt and could not be decoded".into())
+    let img = decode_reader.decode().map_err(|e| match e {
+        ImageError::Limits(_) => {
+            OcrError::ReadError("Image exceeds memory safety limit and could not be decoded".into())
+        }
+        _ => OcrError::ReadError("Image data is corrupt and could not be decoded".into()),
     })?;
+    drop(raw);
     let resized = if needs_resize {
         img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
     } else {
@@ -359,7 +375,7 @@ fn prepare_non_tiff_image_bytes(
     Ok((png_bytes, "png"))
 }
 
-/// Encode raw image bytes as a base64 data URL.
+/// Encode raw image bytes as a base64 data URL in a single pre-sized buffer.
 /// Normalizes the format to a valid MIME subtype (jpg → jpeg).
 fn encode_image_as_data_url(data: &[u8], format: &str) -> String {
     use base64::{Engine, engine::general_purpose};
@@ -370,8 +386,12 @@ fn encode_image_as_data_url(data: &[u8], format: &str) -> String {
         "webp" => "webp",
         _ => "png", // safe fallback
     };
-    let b64 = general_purpose::STANDARD.encode(data);
-    format!("data:image/{mime};base64,{b64}")
+    let prefix = format!("data:image/{mime};base64,");
+    let encoded_len = base64::encoded_len(data.len(), true).unwrap_or(0);
+    let mut out = String::with_capacity(prefix.len().saturating_add(encoded_len));
+    out.push_str(&prefix);
+    general_purpose::STANDARD.encode_string(data, &mut out);
+    out
 }
 
 /// The OCR system prompt instructing the model to extract text. The
@@ -391,8 +411,9 @@ const OCR_SYSTEM_PROMPT: &str = "Extract all text from this document image. \
 /// local-GPU time per capture.
 const OCR_MAX_TOKENS: u32 = 4096;
 
-/// Build a CompletionRequest for a single image OCR call.
-fn build_image_ocr_request(image_data_url: &str, model: &str) -> CompletionRequest {
+/// Build a CompletionRequest for a single image OCR call. Takes `image_data_url`
+/// via `Into<String>` so callers with an owned URL move it without cloning.
+fn build_image_ocr_request(image_data_url: impl Into<String>, model: &str) -> CompletionRequest {
     CompletionRequest {
         model: model.to_string(),
         messages: vec![Message {
@@ -403,7 +424,7 @@ fn build_image_ocr_request(image_data_url: &str, model: &str) -> CompletionReque
                 },
                 ContentPart::ImageUrl {
                     image_url: ImageUrlData {
-                        url: image_data_url.to_string(),
+                        url: image_data_url.into(),
                     },
                 },
             ]),
@@ -435,9 +456,34 @@ pub async fn ocr_image_bytes(
     ocr_model: &str,
     provider: &Arc<dyn AiProvider>,
 ) -> Result<String, OcrError> {
+    ocr_image_bytes_cancellable(image_bytes, format, ocr_model, provider, None).await
+}
+
+/// Cancellable variant of [`ocr_image_bytes`]. Returns [`OcrError::Cancelled`]
+/// immediately if `cancel` is already cancelled or fires while awaiting the
+/// vision model.
+pub async fn ocr_image_bytes_cancellable(
+    image_bytes: &[u8],
+    format: &str,
+    ocr_model: &str,
+    provider: &Arc<dyn AiProvider>,
+    cancel: Option<&CancellationToken>,
+) -> Result<String, OcrError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(OcrError::Cancelled);
+    }
     let data_url = encode_image_as_data_url(image_bytes, format);
-    let request = build_image_ocr_request(&data_url, ocr_model);
-    match tokio::time::timeout(OCR_PER_FILE_TIMEOUT, provider.complete(request)).await {
+    let request = build_image_ocr_request(data_url, ocr_model);
+    let timed = tokio::time::timeout(OCR_PER_FILE_TIMEOUT, provider.complete(request));
+    let outcome = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(OcrError::Cancelled),
+            res = timed => res,
+        },
+        None => timed.await,
+    };
+    match outcome {
         Ok(Ok(response)) => Ok(clean_ocr_text(response.content.trim())),
         Ok(Err(e @ AppError::EndpointOffline { .. })) => Err(OcrError::EndpointOffline(e)),
         Ok(Err(e)) => Err(OcrError::ModelError(e.to_string())),
@@ -449,7 +495,10 @@ pub async fn ocr_image_bytes(
 
 /// Lazily decode and OCR a single- or multi-page TIFF file one frame at a time.
 /// Drops each frame's PNG immediately after OCR, short-circuits on
-/// `EndpointOffline`, and does not count failed frames in `page_count`.
+/// `EndpointOffline` or `Cancelled`, emits inline notices for mid-document
+/// frame decode failures instead of silently dropping trailing frames, and does
+/// not count failed frames in `page_count`.
+#[allow(clippy::too_many_arguments)]
 async fn process_tiff_file(
     path: PathBuf,
     filename: String,
@@ -458,7 +507,11 @@ async fn process_tiff_file(
     ocr_model: &str,
     provider: &Arc<dyn AiProvider>,
     max_pages: usize,
+    cancel: Option<&CancellationToken>,
 ) -> Result<OcrPageResult, OcrError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(OcrError::Cancelled);
+    }
     let open_res = tokio::task::spawn_blocking(move || {
         let raw = read_file_bounded_nofollow(&path, MAX_OCR_FILE_BYTES)?;
         tiff_pages::TiffPageDecoder::open(raw, max_pages)
@@ -492,6 +545,10 @@ async fn process_tiff_file(
             ));
         }
     };
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(OcrError::Cancelled);
+    }
 
     let is_multipage = decoder.is_multipage();
     if !is_multipage {
@@ -536,7 +593,8 @@ async fn process_tiff_file(
             bytes = png_bytes.len(),
             "OCR: sending single-frame TIFF to vision model"
         );
-        let ocr_res = ocr_image_bytes(&png_bytes, "png", ocr_model, provider).await;
+        let ocr_res =
+            ocr_image_bytes_cancellable(&png_bytes, "png", ocr_model, provider, cancel).await;
         drop(png_bytes);
         return match ocr_res {
             Ok(text) if !text.is_empty() => Ok(OcrPageResult::ok(filename, path_str, text, 1)),
@@ -551,6 +609,7 @@ async fn process_tiff_file(
                     "No text detected in this image. The model may not have recognized any text, or the image quality may be too low.",
                 ))
             }
+            Err(OcrError::Cancelled) => Err(OcrError::Cancelled),
             Err(OcrError::EndpointOffline(app_err)) => Err(OcrError::EndpointOffline(app_err)),
             Err(e) => {
                 tracing::warn!(
@@ -570,17 +629,20 @@ async fn process_tiff_file(
     // Multi-page TIFF: lazily decode one frame → OCR → drop PNG before next.
     let mut pages: Vec<String> = Vec::new();
     let mut ocr_done: usize = 0;
-    let mut decoded_count: usize = 0;
+    let mut attempted_count: usize = 0;
     let mut decode_failed: Option<OcrError> = None;
 
     loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(OcrError::Cancelled);
+        }
         let step = tokio::task::spawn_blocking(move || {
-            let res = decoder.next_page();
+            let res = decoder.next_page_step();
             (decoder, res)
         })
         .await;
 
-        let (next_decoder, frame_res) = match step {
+        let (next_decoder, frame_step) = match step {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::warn!(
@@ -597,22 +659,36 @@ async fn process_tiff_file(
         };
         decoder = next_decoder;
 
-        let (page_num, png_bytes) = match frame_res {
-            Ok(Some(pair)) => pair,
-            Ok(None) => break,
-            Err(e) => {
+        let (page_num, png_bytes) = match frame_step {
+            TiffPageStep::Page(page_num, png_bytes) => (page_num, png_bytes),
+            TiffPageStep::Done => break,
+            TiffPageStep::FrameDecodeError {
+                page_num,
+                error,
+                can_continue,
+            } => {
                 tracing::warn!(
                     file_ext = %file_ext,
-                    error_kind = ocr_error_category(&e),
+                    page = page_num,
+                    error_kind = ocr_error_category(&error),
+                    can_continue,
                     "OCR: multi-page TIFF frame decode failed"
                 );
-                decode_failed = Some(e);
+                attempted_count += 1;
+                pages.push(format!(
+                    "--- Page {page_num} ---\n[Page could not be decoded for OCR.]"
+                ));
+                decode_failed.get_or_insert(error);
+                if can_continue {
+                    continue;
+                }
                 break;
             }
         };
 
-        decoded_count += 1;
-        let ocr_res = ocr_image_bytes(&png_bytes, "png", ocr_model, provider).await;
+        attempted_count += 1;
+        let ocr_res =
+            ocr_image_bytes_cancellable(&png_bytes, "png", ocr_model, provider, cancel).await;
         drop(png_bytes);
 
         match ocr_res {
@@ -626,6 +702,7 @@ async fn process_tiff_file(
                 ));
                 ocr_done += 1;
             }
+            Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
             Err(OcrError::EndpointOffline(app_err)) => {
                 return Err(OcrError::EndpointOffline(app_err));
             }
@@ -661,11 +738,14 @@ async fn process_tiff_file(
 
     let total_pages = tokio::task::spawn_blocking(move || decoder.finish_total_pages())
         .await
-        .unwrap_or(decoded_count);
+        .unwrap_or(attempted_count);
 
-    if total_pages > decoded_count {
-        pages.push(format!(
-            "[Truncated: only the first {ocr_done} of {total_pages} pages were OCR'd.]"
+    if total_pages > attempted_count {
+        pages.push(format_ocr_truncation_notice(
+            ocr_done,
+            attempted_count,
+            total_pages,
+            false,
         ));
     }
 
@@ -689,7 +769,7 @@ async fn process_tiff_file(
 /// - PDFs: native per-page extraction via `pdf-extract`; sparse/scanned pages
 ///   are rendered lazily via pdfium and OCR'd through the vision model
 /// - DOCX: extract text from `word/document.xml` via ZIP + quick-xml
-/// - XLSX: bounded ZIP pre-check + cell extraction via calamine
+/// - XLSX: bounded ZIP pre-check + streaming cell extraction via calamine
 ///
 /// Per-file extraction errors produce an [`OcrPageResult`] with `error: Some(...)`
 /// and `page_count: 0` so one bad file does not abort the rest of the batch.
@@ -700,10 +780,27 @@ pub async fn extract_text(
     ocr_model: &str,
     provider: Arc<dyn AiProvider>,
 ) -> Result<Vec<OcrPageResult>, OcrError> {
+    extract_text_cancellable(file_paths, ocr_model, provider, None, None).await
+}
+
+/// Cancellable variant of [`extract_text`] that also supports lazy on-demand
+/// pdfium initialization (using `pdfium_data_dir` ONLY when a PDF actually
+/// requires rasterization) and aborts promptly with [`OcrError::Cancelled`]
+/// whenever `cancel` fires at file/page boundaries or during VLM calls.
+pub async fn extract_text_cancellable(
+    file_paths: &[String],
+    ocr_model: &str,
+    provider: Arc<dyn AiProvider>,
+    pdfium_data_dir: Option<PathBuf>,
+    cancel: Option<CancellationToken>,
+) -> Result<Vec<OcrPageResult>, OcrError> {
     let mut results = Vec::with_capacity(file_paths.len());
     let mut seen = std::collections::HashSet::new();
 
     for path_str in file_paths {
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(OcrError::Cancelled);
+        }
         if !seen.insert(path_str.clone()) {
             continue;
         }
@@ -863,14 +960,15 @@ pub async fn extract_text(
                 }
             }
             OcrStrategy::Pdf => {
-                let res = process_pdf_file(
+                let res = process_pdf_file_cancellable(
                     &path,
                     filename,
                     path_str.clone(),
                     ocr_model,
                     &provider,
                     MAX_PDF_OCR_PAGES,
-                    Arc::new(PdfiumRenderer),
+                    Arc::new(PdfiumRenderer::new(pdfium_data_dir.clone())),
+                    cancel.as_ref(),
                 )
                 .await?;
                 results.push(res);
@@ -924,6 +1022,7 @@ pub async fn extract_text(
                         ocr_model,
                         &provider,
                         MAX_PDF_OCR_PAGES,
+                        cancel.as_ref(),
                     )
                     .await?;
                     results.push(res);
@@ -972,7 +1071,15 @@ pub async fn extract_text(
                     bytes = image_data.len(),
                     "OCR: sending image to vision model"
                 );
-                match ocr_image_bytes(&image_data, format_str, ocr_model, &provider).await {
+                match ocr_image_bytes_cancellable(
+                    &image_data,
+                    format_str,
+                    ocr_model,
+                    &provider,
+                    cancel.as_ref(),
+                )
+                .await
+                {
                     Ok(text) if !text.is_empty() => {
                         results.push(OcrPageResult::ok(filename, path_str.clone(), text, 1));
                     }
@@ -986,6 +1093,9 @@ pub async fn extract_text(
                             path_str.clone(),
                             "No text detected in this image. The model may not have recognized any text, or the image quality may be too low.",
                         ));
+                    }
+                    Err(OcrError::Cancelled) => {
+                        return Err(OcrError::Cancelled);
                     }
                     Err(OcrError::EndpointOffline(app_err)) => {
                         return Err(OcrError::EndpointOffline(app_err));
@@ -1024,11 +1134,17 @@ mod tests {
         CompletionRequest, CompletionResponse, ModelInfo, StreamChunk, ToolCompletionResponse,
     };
 
-    use office::{XLSX_TRUNCATION_NOTICE, extract_xlsx_text_with_limits, resolve_xml_entity};
-    use pdf::{MIN_NATIVE_PDF_PAGE_CHARS, extract_pdf_text, page_needs_ocr};
+    use office::{
+        DOCX_TRUNCATION_NOTICE, XLSX_TRUNCATION_NOTICE, extract_docx_text_with_limits,
+        extract_xlsx_text_with_limits, resolve_xml_entity,
+    };
+    use pdf::{
+        MIN_NATIVE_PDF_PAGE_CHARS, extract_native_pdf_pages_from_bytes, extract_pdf_text,
+        page_needs_ocr, process_pdf_file, validate_pdf_page_for_extract,
+    };
     use pdfium::{
         MAX_PDF_RENDER_DIM, MAX_PDF_RENDER_PIXELS, PDFIUM_INTEGRITY_FILE, PDFIUM_UNAVAILABLE_MSG,
-        PdfPageRenderer, PdfiumIntegrityReceipt, cached_pdfium_dir,
+        PDFIUM_VERSION_FILE, PdfPageRenderer, PdfiumIntegrityReceipt, cached_pdfium_dir,
         compute_bounded_pdf_render_dims, ensure_private_pdfium_dir, install_pdfium_from_tgz_bytes,
         pdfium_sha256, pdfium_target, render_pdf_pages, verify_pdfium_dir,
     };
@@ -1036,9 +1152,10 @@ mod tests {
     type MockPageRenderFn = Box<dyn Fn(usize) -> Result<Option<Vec<u8>>, String> + Send + Sync>;
 
     /// Configurable mock [`PdfPageRenderer`] for unit testing lazy page-by-page
-    /// rendering, partial failures, and offline short-circuiting.
+    /// rendering, lazy pdfium init, partial failures, and offline short-circuiting.
     struct MockPdfRenderer {
         count_result: Result<usize, String>,
+        ensure_ready_calls: std::sync::atomic::AtomicUsize,
         rendered_pages: Mutex<Vec<usize>>,
         page_fn: MockPageRenderFn,
     }
@@ -1047,6 +1164,7 @@ mod tests {
         fn fixed(total_pages: usize) -> Arc<Self> {
             Arc::new(Self {
                 count_result: Ok(total_pages),
+                ensure_ready_calls: std::sync::atomic::AtomicUsize::new(0),
                 rendered_pages: Mutex::new(Vec::new()),
                 page_fn: Box::new(move |p| {
                     if p >= 1 && p <= total_pages {
@@ -1061,6 +1179,7 @@ mod tests {
         fn unavailable() -> Arc<Self> {
             Arc::new(Self {
                 count_result: Err(PDFIUM_UNAVAILABLE_MSG.to_string()),
+                ensure_ready_calls: std::sync::atomic::AtomicUsize::new(0),
                 rendered_pages: Mutex::new(Vec::new()),
                 page_fn: Box::new(|_| Err(PDFIUM_UNAVAILABLE_MSG.to_string())),
             })
@@ -1072,6 +1191,7 @@ mod tests {
         ) -> Arc<Self> {
             Arc::new(Self {
                 count_result: Ok(total_pages),
+                ensure_ready_calls: std::sync::atomic::AtomicUsize::new(0),
                 rendered_pages: Mutex::new(Vec::new()),
                 page_fn: Box::new(page_fn),
             })
@@ -1080,16 +1200,30 @@ mod tests {
         fn rendered(&self) -> Vec<usize> {
             self.rendered_pages.lock().unwrap().clone()
         }
+
+        fn ensure_ready_count(&self) -> usize {
+            self.ensure_ready_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     impl PdfPageRenderer for MockPdfRenderer {
-        fn page_count(&self, _pdf_path: &Path) -> Result<usize, String> {
+        fn ensure_ready(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>>
+        {
+            self.ensure_ready_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn page_count(&self, _pdf_bytes: &[u8]) -> Result<usize, String> {
             self.count_result.clone()
         }
 
         fn render_page(
             &self,
-            _pdf_path: &Path,
+            _pdf_bytes: &[u8],
             page_num: usize,
         ) -> Result<Option<Vec<u8>>, String> {
             self.rendered_pages.lock().unwrap().push(page_num);
@@ -1561,13 +1695,14 @@ mod tests {
     #[test]
     fn non_tiff_image_validation_rejects_corrupt_and_downscales_oversized() {
         // Corrupt / text payload disguised as PNG is rejected before base64.
-        let err = prepare_non_tiff_image_bytes(b"this is not an image", 4096, 10 * 1024 * 1024)
-            .expect_err("corrupt non-image bytes must be rejected");
+        let err =
+            prepare_non_tiff_image_bytes(b"this is not an image".to_vec(), 4096, 10 * 1024 * 1024)
+                .expect_err("corrupt non-image bytes must be rejected");
         assert!(err.to_string().contains("not a valid image"), "got: {err}");
 
         // Valid small PNG passes through unchanged.
         let png = tiny_png_bytes();
-        let (out, fmt) = prepare_non_tiff_image_bytes(&png, 4096, 10 * 1024 * 1024)
+        let (out, fmt) = prepare_non_tiff_image_bytes(png.clone(), 4096, 10 * 1024 * 1024)
             .expect("valid png should pass");
         assert_eq!(fmt, "png");
         assert_eq!(out, png);
@@ -1579,11 +1714,32 @@ mod tests {
             .write_to(&mut Cursor::new(&mut wide_png), image::ImageFormat::Png)
             .unwrap();
         let (scaled_bytes, scaled_fmt) =
-            prepare_non_tiff_image_bytes(&wide_png, 4, 10 * 1024 * 1024)
+            prepare_non_tiff_image_bytes(wide_png, 4, 10 * 1024 * 1024)
                 .expect("oversized image should downscale");
         assert_eq!(scaled_fmt, "png");
         let decoded = image::load_from_memory(&scaled_bytes).expect("valid scaled png");
         assert!(decoded.width() <= 4 && decoded.height() <= 4);
+
+        // Already-compressed JPEG exceeding `max_unscaled_bytes` (with dims <= max_dim)
+        // must NOT be inflated into a lossless PNG; uncompressed BMP MUST re-encode to PNG.
+        let sample = image::RgbImage::from_pixel(8, 8, image::Rgb([120, 80, 40]));
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(sample.clone())
+            .write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+        let (jpeg_out, jpeg_fmt) = prepare_non_tiff_image_bytes(jpeg_bytes.clone(), 4096, 1)
+            .expect("jpeg within dim limit passes through");
+        assert_eq!(jpeg_fmt, "jpeg");
+        assert_eq!(jpeg_out, jpeg_bytes);
+
+        let mut bmp_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(sample)
+            .write_to(&mut Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+            .unwrap();
+        let (bmp_out, bmp_fmt) = prepare_non_tiff_image_bytes(bmp_bytes, 4096, 1)
+            .expect("oversized bmp re-encodes to png");
+        assert_eq!(bmp_fmt, "png");
+        assert_eq!(&bmp_out[..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]
@@ -2122,6 +2278,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let garbage = dir.path().join("garbage-xobject.pdf");
         write_garbage_xobject_pdf(&garbage);
+        let missing_mediabox = dir.path().join("missing-mediabox.pdf");
+        write_missing_mediabox_pdf(&missing_mediabox);
         let encrypted = dir.path().join("encrypted.pdf");
         write_encrypted_hello_pdf(&encrypted);
         let cycle = dir.path().join("cycle.pdf");
@@ -2131,7 +2289,7 @@ mod tests {
         let next = dir.path().join("next.txt");
         std::fs::write(&next, "synthetic next document").unwrap();
 
-        let batch: Vec<PathBuf> = vec![garbage, encrypted, cycle, broken, next];
+        let batch: Vec<PathBuf> = vec![garbage, missing_mediabox, encrypted, cycle, broken, next];
 
         let mut child = std::process::Command::new(&bin)
             .arg("--show-text")
@@ -3225,5 +3383,549 @@ mod tests {
                 .text
                 .contains("--- Page 2 ---\nFAX STAMP P.2\n[Page could not be rendered for OCR.]")
         );
+    }
+
+    /// Build a PDF whose page 2 lacks an inherited `MediaBox` (the exact shape
+    /// that panics `pdf-extract`'s `output_doc_inner` under `panic = "abort"`).
+    fn write_missing_mediabox_pdf(path: &Path) {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let media_box = Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(612),
+            Object::Integer(792),
+        ]);
+        let p1_content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![72.into(), 720.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Page one digital clinical summary with well over fifty characters of native text.",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let p1_stream = doc.add_object(Stream::new(dictionary! {}, p1_content.encode().unwrap()));
+        let p1_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => media_box,
+            "Resources" => resources_id,
+            "Contents" => p1_stream,
+        });
+        // Page 2 has NO MediaBox and parent /Pages has NO MediaBox.
+        let p2_stream = doc.add_object(Stream::new(dictionary! {}, vec![]));
+        let p2_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => p2_stream,
+        });
+
+        let pages = Dictionary::from_iter([
+            ("Type", Object::Name(b"Pages".to_vec())),
+            (
+                "Kids",
+                Object::Array(vec![Object::Reference(p1_id), Object::Reference(p2_id)]),
+            ),
+            ("Count", Object::Integer(2)),
+        ]);
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(path).unwrap();
+    }
+
+    #[test]
+    fn validate_pdf_page_rejects_malformed_mediabox_artbox_dangling_refs_and_cycles() {
+        use pdf_extract::{Dictionary, Document, Object};
+
+        // 1. Missing MediaBox on page 2 -> pre-validator returns false before pdf-extract is called.
+        let dir = tempfile::tempdir().unwrap();
+        let missing_mb = dir.path().join("missing-mb.pdf");
+        write_missing_mediabox_pdf(&missing_mb);
+        let bytes = std::fs::read(&missing_mb).unwrap();
+        let doc = Document::load_mem(&bytes).unwrap();
+        let pages = doc.get_pages();
+        assert!(validate_pdf_page_for_extract(&doc, pages[&1]));
+        assert!(!validate_pdf_page_for_extract(&doc, pages[&2]));
+
+        // 2. Short MediaBox (< 4 elements), non-numeric MediaBox, dangling MediaBox ref,
+        //    malformed ArtBox, and `/Parent` cycle are all rejected without panicking.
+        let mut crafted = Document::with_version("1.5");
+        let short_mb = crafted.add_object(Object::Dictionary(Dictionary::from_iter([(
+            "MediaBox",
+            Object::Array(vec![Object::Integer(0), Object::Integer(0)]),
+        )])));
+        assert!(!validate_pdf_page_for_extract(&crafted, short_mb));
+
+        let bad_type_mb = crafted.add_object(Object::Dictionary(Dictionary::from_iter([(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Name(b"oops".to_vec()),
+                Object::Integer(792),
+            ]),
+        )])));
+        assert!(!validate_pdf_page_for_extract(&crafted, bad_type_mb));
+
+        let dangling_mb = crafted.add_object(Object::Dictionary(Dictionary::from_iter([(
+            "MediaBox",
+            Object::Reference((999, 0)),
+        )])));
+        assert!(!validate_pdf_page_for_extract(&crafted, dangling_mb));
+
+        let bad_artbox = crafted.add_object(Object::Dictionary(Dictionary::from_iter([
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            ),
+            ("ArtBox", Object::Array(vec![Object::Integer(10)])),
+        ])));
+        assert!(!validate_pdf_page_for_extract(&crafted, bad_artbox));
+
+        let cyc_a = crafted.new_object_id();
+        let cyc_b = crafted.new_object_id();
+        crafted.objects.insert(
+            cyc_a,
+            Object::Dictionary(Dictionary::from_iter([(
+                "Parent",
+                Object::Reference(cyc_b),
+            )])),
+        );
+        crafted.objects.insert(
+            cyc_b,
+            Object::Dictionary(Dictionary::from_iter([(
+                "Parent",
+                Object::Reference(cyc_a),
+            )])),
+        );
+        assert!(!validate_pdf_page_for_extract(&crafted, cyc_a));
+    }
+
+    #[test]
+    fn native_pdf_extraction_enforces_page_and_byte_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many-pages.pdf");
+        let body =
+            "Clinical note body exceeding fifty non-whitespace characters easily for page testing.";
+        write_multipage_text_pdf(&path, &[body, body, body, body, body]);
+        let bytes = std::fs::read(&path).unwrap();
+
+        let page_capped =
+            extract_native_pdf_pages_from_bytes(&bytes, "pdf", 2, 1024 * 1024).expect("page cap");
+        assert_eq!(page_capped.pages.len(), 2);
+        assert_eq!(page_capped.real_total_pages, 5);
+        assert!(page_capped.truncated_pages);
+        assert!(!page_capped.truncated_bytes);
+
+        let byte_capped =
+            extract_native_pdf_pages_from_bytes(&bytes, "pdf", 50, 120).expect("byte cap");
+        assert!(byte_capped.truncated_bytes);
+        let total_chars: usize = byte_capped.pages.iter().map(String::len).sum();
+        assert!(
+            total_chars <= 120,
+            "extracted bytes must respect cap: {total_chars}"
+        );
+    }
+
+    #[test]
+    fn xlsx_rejects_spoofed_zip_header_bomb_streams_sparse_sheets_and_reports_sheet_errors() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Spoofed ZIP header bomb: claim uncompressed_size = 10 bytes in both
+        //    Local File Header and Central Directory while DEFLATE expands to 128 KB.
+        let spoofed = dir.path().join("spoofed-bomb.xlsx");
+        let mut zip_buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zip.write_all(&vec![b'A'; 128 * 1024]).unwrap();
+            zip.finish().unwrap();
+        }
+        // Patch the 4-byte uncompressed_size field in LFH (offset 22) and CDH (offset +24 from PK\x01\x02).
+        let orig_size = (128u32 * 1024).to_le_bytes();
+        let fake_size = 10u32.to_le_bytes();
+        assert_eq!(&zip_buf[22..26], &orig_size);
+        zip_buf[22..26].copy_from_slice(&fake_size);
+        let cd_pos = zip_buf
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header");
+        assert_eq!(&zip_buf[cd_pos + 24..cd_pos + 28], &orig_size);
+        zip_buf[cd_pos + 24..cd_pos + 28].copy_from_slice(&fake_size);
+        std::fs::write(&spoofed, &zip_buf).unwrap();
+
+        let spoof_err = extract_xlsx_text_with_limits(&spoofed, 32 * 1024, 1024 * 1024)
+            .expect_err("spoofed-header DEFLATE bomb must be rejected by stream verification");
+        let spoof_msg = spoof_err.to_string();
+        assert!(
+            spoof_msg.contains("uncompressed size exceeds")
+                || spoof_msg.contains("larger than its declared uncompressed size"),
+            "got: {spoof_msg}"
+        );
+
+        // 2. Sparse-coordinate sheet (A1 + CR1000000 + XFD1048576 — up to 17B dense
+        //    cells if materialized!) streams cleanly in O(1) memory via `worksheet_cells_reader`.
+        let sparse = dir.path().join("sparse.xlsx");
+        {
+            let f = std::fs::File::create(&sparse).unwrap();
+            let mut zip = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+            zip.start_file("_rels/.rels", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zip.start_file("xl/workbook.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sparse" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            )
+            .unwrap();
+            zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1"><c r="A1" t="inlineStr"><is><t>StartCell</t></is></c></row>
+  <row r="1000000"><c r="CR1000000" t="inlineStr"><is><t>MidSparseCell</t></is></c></row>
+  <row r="1048576"><c r="XFD1048576" t="inlineStr"><is><t>FarCornerCell</t></is></c></row>
+</sheetData></worksheet>"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let sparse_text = extract_xlsx_text(&sparse).expect("sparse sheet must stream without OOM");
+        assert!(sparse_text.contains("StartCell"), "got: {sparse_text}");
+        assert!(sparse_text.contains("MidSparseCell"), "got: {sparse_text}");
+        assert!(sparse_text.contains("FarCornerCell"), "got: {sparse_text}");
+
+        // 3. Corrupt worksheet XML surfaces an explicit notice instead of silent drop.
+        let corrupt_sheet = dir.path().join("corrupt-sheet.xlsx");
+        {
+            let f = std::fs::File::create(&corrupt_sheet).unwrap();
+            let mut zip = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+            zip.start_file("_rels/.rels", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zip.start_file("xl/workbook.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Broken" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            )
+            .unwrap();
+            zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zip.write_all(b"<worksheet><sheetData><row><c r=\"A1\"><v>1</v></c><unclosed")
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let corrupt_text = extract_xlsx_text(&corrupt_sheet).expect("corrupt sheet returns notice");
+        assert!(
+            corrupt_text.contains("[Worksheet could not be"),
+            "corrupt worksheet must emit explicit notice, got: {corrupt_text}"
+        );
+    }
+
+    #[test]
+    fn docx_handles_multibyte_utf8_xml_cutoff_and_nested_paragraphs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Multi-byte UTF-8 character (`°` = 2 bytes, `😀` = 4 bytes) straddling max_xml_bytes
+        //    must truncate cleanly with DOCX_TRUNCATION_NOTICE instead of failing UTF-8 decoding.
+        let utf8_doc = dir.path().join("utf8-cutoff.docx");
+        let xml = "<w:document><w:body><w:p><w:r><w:t>Temp 38.5°C 😀 follow-up required</w:t></w:r></w:p></w:body></w:document>";
+        let degree_offset = xml.find('°').expect("degree symbol") as u64;
+        write_synthetic_docx(&utf8_doc, xml.as_bytes());
+
+        // Cut right in the middle of the 2-byte `°` sequence (degree_offset + 1).
+        let extracted = extract_docx_text_with_limits(&utf8_doc, degree_offset + 1, 1024 * 1024)
+            .expect("mid-codepoint cutoff must NOT fail UTF-8 decoding");
+        assert!(extracted.contains("Temp 38.5"), "got: {extracted:?}");
+        assert!(
+            extracted.contains(DOCX_TRUNCATION_NOTICE),
+            "expected truncation notice, got: {extracted:?}"
+        );
+
+        // 2. Nested `<w:p>` (Word text box inside outer paragraph) must NOT drop
+        //    outer paragraph tabs/breaks/trailing newline.
+        let nested_doc = dir.path().join("nested-p.docx");
+        write_synthetic_docx(
+            &nested_doc,
+            b"<w:document><w:body>\
+              <w:p><w:r><w:t>OuterStart</w:t></w:r>\
+              <w:txbxContent><w:p><w:r><w:t>BoxText</w:t></w:r></w:p></w:txbxContent>\
+              <w:r><w:tab/><w:t>OuterAfterTab</w:t><w:br/><w:t>OuterAfterBr</w:t></w:r></w:p>\
+              <w:p><w:r><w:t>NextPara</w:t></w:r></w:p>\
+              </w:body></w:document>",
+        );
+        let nested = extract_docx_text(&nested_doc).expect("nested paragraphs");
+        assert!(
+            nested.contains("\tOuterAfterTab\nOuterAfterBr\nNextPara"),
+            "nested </w:p> must not clear outer paragraph depth, got: {nested:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multipage_tiff_mid_document_decode_failure_emits_inline_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mid-corrupt.tiff");
+        let mut raw = tiff_pages::tests::build_synthetic_multipage_rgb_tiff(3);
+        raw.truncate(raw.len() / 2);
+        std::fs::write(&path, raw).unwrap();
+
+        let mock = ScriptedVisionProvider::ok_responses(["Fax page 1 ok"]);
+        let provider: Arc<dyn AiProvider> = mock.clone();
+        let results = extract_text(&[path.to_string_lossy().into_owned()], "glm-ocr", provider)
+            .await
+            .expect("mid-corrupt TIFF returns partial result with inline notice");
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].error.is_none());
+        assert_eq!(results[0].page_count, 1);
+        assert!(results[0].text.contains("--- Page 1 ---\nFax page 1 ok"));
+        assert!(
+            results[0]
+                .text
+                .contains("--- Page 2 ---\n[Page could not be decoded for OCR.]"),
+            "mid-document decode failure must surface inline notice, got: {}",
+            results[0].text
+        );
+    }
+
+    #[tokio::test]
+    async fn digital_pdf_skips_lazy_pdfium_init_while_scanned_pdf_invokes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let digital = dir.path().join("digital.pdf");
+        write_multipage_text_pdf(
+            &digital,
+            &[
+                "Complete digital lab summary with plenty of clinical text exceeding fifty characters.",
+            ],
+        );
+        let scanned = dir.path().join("scanned.pdf");
+        write_multipage_text_pdf(&scanned, &[""]);
+
+        let digital_renderer = MockPdfRenderer::fixed(1);
+        let res_digital = process_pdf_file(
+            &digital,
+            "digital.pdf".into(),
+            digital.to_string_lossy().into_owned(),
+            "unused",
+            &(Arc::new(NullProvider) as Arc<dyn AiProvider>),
+            MAX_PDF_OCR_PAGES,
+            digital_renderer.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(res_digital.error.is_none());
+        assert_eq!(
+            digital_renderer.ensure_ready_count(),
+            0,
+            "digital-only PDF must NEVER trigger pdfium init/download"
+        );
+
+        let scanned_renderer = MockPdfRenderer::fixed(1);
+        let mock = ScriptedVisionProvider::ok_responses(["Scanned body"]);
+        let res_scanned = process_pdf_file(
+            &scanned,
+            "scanned.pdf".into(),
+            scanned.to_string_lossy().into_owned(),
+            "glm-ocr",
+            &(mock as Arc<dyn AiProvider>),
+            MAX_PDF_OCR_PAGES,
+            scanned_renderer.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(res_scanned.error.is_none());
+        assert_eq!(
+            scanned_renderer.ensure_ready_count(),
+            1,
+            "scanned PDF must lazily invoke pdfium init once"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_pdfium_cache_verification_preserves_receipts() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let pdfium_dir = install_synthetic_pdfium(data_dir.path(), b"authentic-pdfium-library");
+
+        let d1 = data_dir.path().to_path_buf();
+        let d2 = data_dir.path().to_path_buf();
+        let (r1, r2) = tokio::join!(ensure_pdfium_available(&d1), ensure_pdfium_available(&d2));
+        assert_eq!(r1.expect("caller 1 ok"), pdfium_dir);
+        assert_eq!(r2.expect("caller 2 ok"), pdfium_dir);
+        assert!(pdfium_dir.join(PDFIUM_VERSION_FILE).exists());
+        assert!(pdfium_dir.join(PDFIUM_INTEGRITY_FILE).exists());
+        assert!(verify_pdfium_dir(&pdfium_dir).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancellation_aborts_ocr_batch_and_multipage_pdf_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        std::fs::write(&f1, "Note A").unwrap();
+        std::fs::write(&f2, "Note B").unwrap();
+
+        // 1. Pre-cancelled token short-circuits before reading any file.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = extract_text_cancellable(
+            &[
+                f1.to_string_lossy().into_owned(),
+                f2.to_string_lossy().into_owned(),
+            ],
+            "glm-ocr",
+            Arc::new(NullProvider),
+            None,
+            Some(cancel),
+        )
+        .await
+        .expect_err("pre-cancelled batch must return OcrError::Cancelled");
+        assert!(matches!(err, OcrError::Cancelled), "got: {err:?}");
+
+        // 2. Multi-page scanned PDF cancelled after page 1 stops before rendering page 2.
+        struct CancellingProvider {
+            token: CancellationToken,
+            calls: Mutex<usize>,
+        }
+        #[async_trait::async_trait]
+        impl AiProvider for CancellingProvider {
+            fn name(&self) -> &str {
+                "cancelling-mock"
+            }
+            async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+                Ok(vec![])
+            }
+            async fn complete(&self, _req: CompletionRequest) -> AppResult<CompletionResponse> {
+                *self.calls.lock().unwrap() += 1;
+                self.token.cancel();
+                Ok(CompletionResponse {
+                    content: "Page 1 OCR".into(),
+                    model: "mock".into(),
+                    usage: medical_core::types::ai::UsageInfo::default(),
+                    tool_calls: vec![],
+                    finish_reason: None,
+                })
+            }
+            async fn complete_stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>>
+            {
+                Err(AppError::Other("unused".into()))
+            }
+            async fn complete_with_tools(
+                &self,
+                _req: CompletionRequest,
+                _tools: Vec<ToolDef>,
+            ) -> AppResult<ToolCompletionResponse> {
+                Err(AppError::Other("unused".into()))
+            }
+        }
+
+        let pdf_path = dir.path().join("five-scanned.pdf");
+        write_multipage_text_pdf(&pdf_path, &["", "", "", "", ""]);
+        let mid_cancel = CancellationToken::new();
+        let cancelling_provider = Arc::new(CancellingProvider {
+            token: mid_cancel.clone(),
+            calls: Mutex::new(0),
+        });
+        let renderer = MockPdfRenderer::fixed(5);
+        let pdf_err = process_pdf_file_cancellable(
+            &pdf_path,
+            "five-scanned.pdf".into(),
+            pdf_path.to_string_lossy().into_owned(),
+            "glm-ocr",
+            &(cancelling_provider.clone() as Arc<dyn AiProvider>),
+            MAX_PDF_OCR_PAGES,
+            renderer.clone(),
+            Some(&mid_cancel),
+        )
+        .await
+        .expect_err("cancelled scanned PDF must return OcrError::Cancelled");
+        assert!(matches!(pdf_err, OcrError::Cancelled), "got: {pdf_err:?}");
+        assert_eq!(
+            renderer.rendered(),
+            vec![1],
+            "must not render page 2 after cancel"
+        );
+        assert_eq!(*cancelling_provider.calls.lock().unwrap(), 1);
     }
 }

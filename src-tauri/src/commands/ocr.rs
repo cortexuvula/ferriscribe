@@ -1,15 +1,65 @@
 //! Tauri command for OCR document processing.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use medical_core::error::{AppError, AppResult};
 use medical_processing::ocr::{self, OcrError, OcrPageResult};
+use tokio_util::sync::CancellationToken;
 
 use crate::state::AppState;
 
 /// Maximum number of files accepted in a single OCR batch. Guards against
 /// unbounded processing time from accidental large drops.
 const MAX_BATCH_FILES: usize = 25;
+
+/// Active OCR batch cancellation registry so shutdown or future UI cancel
+/// triggers can abort in-flight multi-file / multi-page OCR batches cleanly.
+static NEXT_OCR_BATCH_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_OCR_BATCHES: LazyLock<Mutex<HashMap<u64, CancellationToken>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct ActiveOcrBatchGuard {
+    id: u64,
+}
+
+impl ActiveOcrBatchGuard {
+    fn register(token: CancellationToken) -> Self {
+        let id = NEXT_OCR_BATCH_ID.fetch_add(1, Ordering::Relaxed);
+        let mut map = ACTIVE_OCR_BATCHES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(id, token);
+        Self { id }
+    }
+}
+
+impl Drop for ActiveOcrBatchGuard {
+    fn drop(&mut self) {
+        let mut map = ACTIVE_OCR_BATCHES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&self.id);
+    }
+}
+
+/// Cancel all currently running OCR document batches, returning how many
+/// active batches were signalled.
+#[allow(dead_code)]
+pub fn cancel_active_ocr_batches() -> usize {
+    let tokens: Vec<CancellationToken> = {
+        let map = ACTIVE_OCR_BATCHES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.values().cloned().collect()
+    };
+    let count = tokens.len();
+    for token in tokens {
+        token.cancel();
+    }
+    count
+}
 
 /// Validated `(original_trimmed_path, canonical_path)` pairs.
 ///
@@ -61,12 +111,13 @@ fn validate_ocr_file_paths(file_paths: Vec<String>) -> AppResult<Vec<String>> {
         .collect())
 }
 
-/// Convert an [`OcrError`] returned by `ocr::extract_text` into an [`AppError`],
-/// propagating [`AppError::EndpointOffline`] unchanged so the frontend offline
-/// recovery dialog fires cleanly.
+/// Convert an [`OcrError`] returned by `ocr::extract_text_cancellable` into an
+/// [`AppError`], propagating [`AppError::EndpointOffline`] and
+/// [`AppError::Cancelled`] cleanly.
 fn map_ocr_error(err: OcrError) -> AppError {
     match err {
         OcrError::EndpointOffline(app_err) => app_err,
+        OcrError::Cancelled => AppError::Cancelled,
         other => AppError::Other(format!("OCR failed: {other}")),
     }
 }
@@ -137,27 +188,21 @@ pub async fn ocr_documents(
     }
     let provider = dispatch.provider;
 
-    // If the batch contains any PDFs, make sure the pdfium renderer (used to
-    // OCR scanned/image-only PDFs) is downloaded + bound. This is lazy + cached:
-    // the ~7 MB library is fetched into the app data dir on first use and reused
-    // thereafter. Non-PDF batches skip this entirely.
-    if canonical_paths
-        .iter()
-        .any(|p| p.to_lowercase().ends_with(".pdf"))
-        && ocr::ensure_pdfium_initialized(&state.data_dir)
-            .await
-            .is_err()
-    {
-        tracing::warn!(
-            error_kind = "pdfium_init_failed",
-            "pdfium ensure failed; scanned-PDF OCR will report unavailable"
-        );
-        // Proceed — each scanned PDF will surface PDFIUM_UNAVAILABLE_MSG.
-    }
+    // PDFium is initialized lazily inside `process_pdf_file` ONLY when a PDF
+    // actually has sparse/scanned pages needing rasterization — digital-only
+    // PDFs extract native text without touching the network or dlopen'ing pdfium.
+    let cancel = CancellationToken::new();
+    let _batch_guard = ActiveOcrBatchGuard::register(cancel.clone());
 
-    let mut results = ocr::extract_text(&canonical_paths, &ocr_model, provider)
-        .await
-        .map_err(map_ocr_error)?;
+    let mut results = ocr::extract_text_cancellable(
+        &canonical_paths,
+        &ocr_model,
+        provider,
+        Some(state.data_dir.clone()),
+        Some(cancel),
+    )
+    .await
+    .map_err(map_ocr_error)?;
 
     // Restore caller-supplied path strings so frontend chips match by exact path
     // across macOS (`/tmp` -> `/private/tmp`) and Windows (`\\?\` prefix).
@@ -252,5 +297,18 @@ mod tests {
 
         let other = map_ocr_error(OcrError::ModelError("bad gateway".into()));
         assert!(matches!(other, AppError::Other(_)));
+
+        let cancelled = map_ocr_error(OcrError::Cancelled);
+        assert!(matches!(cancelled, AppError::Cancelled));
+    }
+
+    #[test]
+    fn active_ocr_batch_registry_tracks_and_cancels_tokens() {
+        let token = CancellationToken::new();
+        let guard = ActiveOcrBatchGuard::register(token.clone());
+        assert!(!token.is_cancelled());
+        assert!(cancel_active_ocr_batches() >= 1);
+        assert!(token.is_cancelled());
+        drop(guard);
     }
 }
