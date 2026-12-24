@@ -9,6 +9,30 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.96.3] — 2026-12-24 — Chat, chart-review RAG, OCR & UI hardening
+
+Addresses all verified findings from an end-to-end security, clinical-safety,
+backend-streaming, chart-review RAG, OCR-ingestion, and frontend-UX audit of
+FerriScribe's Chat pipeline (PR #214):
+
+### Security
+- **Untrusted-document prompt sanitization & authority framing (`src-tauri/src/commands/chat/prompt.rs`, `chat_docs/query.rs`):**
+  Sanitized attached document contents via `sanitize_prompt`, stripped control/delimiter characters from filenames, neutralized close tags case-insensitively (`</untrusted_document>` / `</untrusted_document_excerpt>`), and appended trailing authority guardrails after all document sections in both stuffing and chart-review retrieval modes.
+- **PHI-safe tracing & in-memory index lifecycle (`crates/processing/src/ocr/`, `src-tauri/src/commands/chat/`, `chat_docs/`):**
+  Eliminated raw parser, OS path, and panic `Display` strings from OCR and chat tracing logs (logging static error categories, counts, and lengths only); added monotonic epoch + install-generation guards (`clear_doc_index`) so clearing chat or removing document chips immediately drops PHI indexes and prevents stale in-flight builds from overwriting or resurrecting cleared indexes.
+- **Safe zero-HTML Markdown rendering (`src/lib/components/SafeMarkdown.svelte`):**
+  Added a zero-dependency, AST-rendered Svelte Markdown component for assistant replies using plain Svelte nodes with zero `{@html}`, raw HTML rendered as literal text, and `javascript:`/`data:` links and remote images neutralized to preserve strict CSP and zero phone-home.
+
+### Fixed
+- **Backend chat streaming, timeouts, cancellation & provider dispatch (`src-tauri/src/commands/chat/`, `providers.rs`, `quit.rs`, `state.rs`, `crates/ai-providers/`, `crates/agents/`):**
+  Eliminated duplicate `chat-done` emissions, preserved actual `finish_reason` via `StreamChunk::FinishReason` (flagging `"length"` truncations), scoped `chat_cancel_stream` by `stream_id` with monotonic `u64` slot ownership and RAII cleanup guards, added first-chunk (`600 s`) and mid-stream idle (`120 s`) stream timeouts plus throttled PHI-safe `chat-thinking` / `chat-indexing` / `chat-retrieval-mode` / `chat-reset` events, fixed `list_models(Some(provider))` and chat commands to use `capture_exact_ai_dispatch` (no silent active-provider fallback), locked `set_active_provider` under `cohere_settings_lock` + `ai_generation`, fixed `trim_history` to drop orphaned leading `assistant` turns, wired `AgentOrchestrator` cancellation and tool-output caps, offloaded `IcdLookupTool` via `spawn_blocking`, and modularized `commands/chat/`.
+- **Chart-review RAG & batched embeddings (`src-tauri/src/commands/chat_docs/`, `crates/rag/`, `crates/db/src/vectors.rs`):**
+  Fixed Turn 2+ BM25 topic-switch burial with weighted RRF and Unicode `to_lowercase()`, batched `/v1/embeddings` requests (32/POST with single-item fallback) and progress callbacks, scoped `chunks_fts_update` and added `VectorsRepo::update_embeddings` to avoid redundant FTS re-indexing, added `bm25_only` cooldown reuse + in-place recovery probe + SHA-256 bearer-token rotation invalidation, moved chunking into `spawn_blocking`, fixed `dedupe_names` suffix collisions and `compose_retrieval_query` current-question budgeting, and modularized `commands/chat_docs/`.
+- **OCR ingestion, bounds & lazy rendering (`crates/processing/src/ocr/`, `src-tauri/src/commands/ocr.rs`):**
+  Added `path` and `error` fields to `OcrPageResult` with accurate failed-page accounting, short-circuited and propagated `AppError::EndpointOffline` on scanned PDF/TIFF loops, added `ocr_cancel` + quit cancellation, switched PDF/TIFF pages to lazy single-page in-RAM rendering with 4096 px / 20 MP rasterization bounds, moved file validation/reads to `spawn_blocking` using `open_readonly_nofollow` + bounded reads, added XLSX zip-bomb/output caps, handled DOCX `<w:br/>`/`<w:cr/>`/`<w:tab/>`, validated/downscaled non-TIFF image headers before base64 encoding, and modularized `ocr/` delegating private FS ops to `medical_security::secure_fs`.
+- **Frontend Chat & OCR UX, reliability & accessibility (`src/lib/pages/ChatTab.svelte`, `src/lib/stores/chat.svelte.ts`, `src/lib/composables/useOcr.svelte.ts`, `src/lib/components/{ChatMessage,OcrDropZone}.svelte`, `src/lib/api/{chat,ocr,invokeWithOfflineHandling}.ts`):**
+  Propagated edited `ocrTextOverride` edits/redactions into `ChatStore.documents`, wired chip `×` removal to `chatClearDocuments()`, decoupled local teardown from `chat_cancel_stream`, added Stop button + overlay-aware `Escape` cancel + editable textarea during streaming, preserved active streams across tab switches, fixed `OcrPageResult` path matching (eliminating same-basename batch drop collisions), fixed `EndpointOfflineDialog` `{ recordingSaved: false }` and Retry abort queue, fixed UTF-8 byte threshold parity, >200k history sliding window, IME `Enter` guard, `rAF` auto-scroll, and ARIA accessibility (`role="log"`, `aria-busy`, labels, `prefers-reduced-motion`).
+
 ## [0.96.2] — 2026-12-23 — Backup capacity probe on >4 TiB macOS SMB shares & DB-scoped audio sizing
 
 ### Fixed
