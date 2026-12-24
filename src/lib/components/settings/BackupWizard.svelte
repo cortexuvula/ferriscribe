@@ -147,6 +147,7 @@
       document.body.classList.remove('printing-recovery-sheet');
     }
     printSheetText = null;
+    printBusy = false;
   }
 
   async function handlePrintRecoverySheet() {
@@ -296,12 +297,20 @@
   let statusRefreshing = $state(false);
   let refreshError = $state<string | null>(null);
   let wizardDisposed = false;
+  let backupEventUnlisten: (() => void) | null = null;
+
+  function detachBackupEventListener() {
+    const fn = backupEventUnlisten;
+    backupEventUnlisten = null;
+    fn?.();
+  }
 
   onMount(() => {
     return () => {
       wizardDisposed = true;
       printSeq++;
       clearPrintSheet();
+      detachBackupEventListener();
     };
   });
 
@@ -775,6 +784,7 @@
   }
 
   async function runFirstBackup() {
+    if (jobRunning || wizardDisposed) return;
     jobLines = [];
     jobRunning = true;
     jobResult = null;
@@ -782,8 +792,10 @@
     refreshSeq++;
     statusRefresh = null;
     refreshError = null;
-    let unlisten: (() => void) | null = null;
+    detachBackupEventListener();
+    let startedBackup = false;
     try {
+      let unlisten: (() => void) | null = null;
       try {
         unlisten = await onBackupJobEvent((e) => {
           if (!wizardDisposed) jobLines.push(e);
@@ -791,6 +803,12 @@
       } catch {
         // Non-fatal
       }
+      if (wizardDisposed) {
+        unlisten?.();
+        return;
+      }
+      backupEventUnlisten = unlisten;
+      startedBackup = true;
       const res = await runBackupNow();
       if (!wizardDisposed) jobResult = res;
     } catch (e) {
@@ -799,9 +817,9 @@
         jobResult = { outcome: 'failed', statusWriteFailed: false };
       }
     } finally {
-      unlisten?.();
+      detachBackupEventListener();
       if (!wizardDisposed) jobRunning = false;
-      void backupStatusStore.refresh();
+      if (startedBackup) void backupStatusStore.refresh();
     }
   }
 

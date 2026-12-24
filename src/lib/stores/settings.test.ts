@@ -175,6 +175,28 @@ describe('SettingsStore — load error handling', () => {
     expect(settings.loadError).toBe(false);
     expect(settings.loaded).toBe(true);
   });
+
+  it('post-boot load() failure preserves loaded=true, loadError=false, and existing state/serverState (#2)', async () => {
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      mockGetSettings.mockResolvedValueOnce(sampleConfig);
+      expect(await settings.load()).toBe(true);
+      expect(settings.loaded).toBe(true);
+      expect(settings.loadError).toBe(false);
+      const prevState = settings.state;
+      const prevCommitted = settings.committedState;
+
+      mockGetSettings.mockRejectedValueOnce(new Error('transient DB busy'));
+      const ok = await settings.load();
+      expect(ok).toBe(false);
+      expect(settings.loaded).toBe(true);
+      expect(settings.loadError).toBe(false);
+      expect(settings.state).toBe(prevState);
+      expect(settings.committedState).toBe(prevCommitted);
+    } finally {
+      consoleSpy.mockRestore();
+    }
+  });
 });
 
 describe('SettingsStore — save guard', () => {
@@ -473,24 +495,98 @@ describe('SettingsStore — rollback and commit reconciliation', () => {
     expect(settings.state.stt_remote_host).toBe(sampleConfig.stt_remote_host);
   });
 
-  it('a reload that lands while a save is in flight does not hide the value once the save succeeds', async () => {
+  it('a reload that lands while a save is in flight preserves queued edits on state and keeps them after commit (#20)', async () => {
     mockGetSettings.mockResolvedValue(sampleConfig);
     await settings.load();
-    let release!: () => void;
-    mockSaveSettings.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+    const release = holdNextSave();
     const saving = settings.updateField('stt_remote_engine', 'cohere' as never);
     await Promise.resolve();
-    // Meanwhile the store is reloaded from the server, which has not seen
-    // the save yet: the optimistic edit is off show.
+    // Meanwhile the store is reloaded from the server, which has a fresher
+    // omlx_port but has not seen the in-flight stt_remote_engine write yet.
+    mockGetSettings.mockResolvedValueOnce({ ...sampleConfig, omlx_port: 8099 });
     await settings.load();
-    expect(settings.state.stt_remote_engine).toBe(sampleConfig.stt_remote_engine);
+    // Queued optimistic edit stays on show while committedState reflects disk.
+    expect(settings.state.stt_remote_engine).toBe('cohere');
+    expect(settings.state.omlx_port).toBe(8099);
+    expect(settings.committedState?.stt_remote_engine).toBe(sampleConfig.stt_remote_engine);
+    expect(settings.committedState?.omlx_port).toBe(8099);
 
     release();
     await saving;
 
-    // The commit puts the saved value back on show.
+    // The commit keeps the saved value on show and updates committedState.
     expect(settings.state.stt_remote_engine).toBe('cohere');
     expect(settings.committedState?.stt_remote_engine).toBe('cohere');
+  });
+
+  it('invalidates an in-flight load() when committed() lands so stale disk state cannot clobber serverState (#20)', async () => {
+    mockGetSettings.mockResolvedValueOnce(sampleConfig);
+    await settings.load();
+
+    const releaseSave = holdNextSave();
+    const saving = settings.updateField('ollama_host', '10.10.10.10');
+    await Promise.resolve();
+
+    // Start a load() while the save is in flight (mirrors endpointHealth's
+    // shouldApply: settings.state === previous, which stays true across
+    // confirmed() when optimistic state already matches).
+    let resolveLoad!: (cfg: AppConfig) => void;
+    mockGetSettings.mockReturnValueOnce(new Promise<AppConfig>((resolve) => { resolveLoad = resolve; }));
+    const previous = settings.state;
+    const staleLoad = settings.load(() => settings.state === previous);
+
+    // Save commits BEFORE staleLoad resolves.
+    releaseSave();
+    await saving;
+    expect(settings.state.ollama_host).toBe('10.10.10.10');
+    expect(settings.committedState?.ollama_host).toBe('10.10.10.10');
+
+    // Stale pre-save snapshot resolves now — must be discarded.
+    resolveLoad(sampleConfig);
+    expect(await staleLoad).toBe(false);
+    expect(settings.state.ollama_host).toBe('10.10.10.10');
+    expect(settings.committedState?.ollama_host).toBe('10.10.10.10');
+
+    // A subsequent write derives from the committed serverState, not the stale load.
+    mockSaveSettings.mockResolvedValueOnce(undefined);
+    await settings.updateField('lmstudio_host', '10.10.10.20');
+    const payload = mockSaveSettings.mock.calls[1][0] as AppConfig;
+    expect(payload.ollama_host).toBe('10.10.10.10');
+    expect(payload.lmstudio_host).toBe('10.10.10.20');
+  });
+
+  it('invalidates an in-flight load() started before updateField() or save() (#20)', async () => {
+    mockGetSettings.mockResolvedValueOnce(sampleConfig);
+    await settings.load();
+
+    let resolveLoad!: (cfg: AppConfig) => void;
+    mockGetSettings.mockReturnValueOnce(new Promise<AppConfig>((resolve) => { resolveLoad = resolve; }));
+    const inflightLoad = settings.load();
+
+    mockSaveSettings.mockResolvedValueOnce(undefined);
+    await settings.updateField('theme', 'light');
+
+    resolveLoad({ ...sampleConfig, theme: 'dark' });
+    expect(await inflightLoad).toBe(false);
+    expect(settings.state.theme).toBe('light');
+    expect(settings.committedState?.theme).toBe('light');
+  });
+
+  it('applyCommitted() preserves queued optimistic edits on state while updating committedState (#20)', async () => {
+    mockGetSettings.mockResolvedValueOnce(sampleConfig);
+    await settings.load();
+
+    const release = holdNextSave();
+    const saving = settings.updateField('theme', 'light');
+    await Promise.resolve();
+
+    settings.applyCommitted({ ...sampleConfig, backup_dest_path: '/Volumes/Backup' });
+    expect(settings.committedState?.backup_dest_path).toBe('/Volumes/Backup');
+    expect(settings.state.backup_dest_path).toBe('/Volumes/Backup');
+    expect(settings.state.theme).toBe('light');
+
+    release();
+    await saving;
   });
 
   it('committedState is the last PERSISTED configuration, never the optimistic edit', async () => {

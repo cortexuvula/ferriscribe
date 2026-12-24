@@ -584,3 +584,53 @@ describe('ConditionChips — collapsible tray', () => {
     expect(screen.queryByRole('button', { name: /show less/i })).toBeNull();
   });
 });
+
+describe('ConditionChips — async race & unmount guards (#40)', () => {
+  it('does not call listen or subscribe_condition_chips if unmounted during initial refresh', async () => {
+    let resolveList!: (list: ReturnType<typeof chip>[]) => void;
+    mockListConditionChips.mockReturnValueOnce(
+      new Promise((resolve) => { resolveList = resolve; }),
+    );
+
+    const view = render(ConditionChips, { onAdd: () => {} });
+    view.unmount();
+    resolveList([chip('Hypertension')]);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(mockListen).not.toHaveBeenCalled();
+    expect(mockInvoke).not.toHaveBeenCalledWith('subscribe_condition_chips');
+  });
+
+  it('discards a stale refresh resolving after a local addNewCondition mutation', async () => {
+    let capturedHandler: ((e: unknown) => void) | null = null;
+    mockListen.mockImplementation(async (_eventName: string, handler: (e: unknown) => void) => {
+      capturedHandler = handler;
+      return async () => {};
+    });
+    mockListConditionChips.mockResolvedValueOnce([chip('Hypertension')]);
+    mockAddConditionChip.mockResolvedValueOnce([chip('Hypertension'), chip('Gout')]);
+
+    render(ConditionChips, { onAdd: () => {} });
+    await waitFor(() => expect(capturedHandler).not.toBeNull());
+
+    // Start an SSE-triggered refresh that will resolve slowly with stale data.
+    let resolveStaleRefresh!: (list: ReturnType<typeof chip>[]) => void;
+    mockListConditionChips.mockReturnValueOnce(
+      new Promise((resolve) => { resolveStaleRefresh = resolve; }),
+    );
+    capturedHandler!({ payload: null });
+
+    // User adds "Gout" while the refresh is still in flight.
+    await fireEvent.click(screen.getByRole('button', { name: '+' }));
+    await tick();
+    const input = await screen.findByPlaceholderText('Condition name…');
+    await fireEvent.input(input, { target: { value: 'Gout' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Gout' })).toBeTruthy());
+
+    // Stale refresh resolves now — must NOT clobber "Gout".
+    resolveStaleRefresh([chip('Hypertension')]);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.getByRole('button', { name: 'Gout' })).toBeTruthy();
+  });
+});

@@ -235,6 +235,18 @@ class SettingsStore {
     })();
     return this.saveQueue;
   }
+  /** Apply any still-queued write deltas on top of a freshly loaded or
+   *  externally committed server config so pending user actions stay on show
+   *  while `serverState` reflects what is persisted. */
+  private withQueuedDeltas(base: AppConfig): AppConfig {
+    if (this.queue.length === 0) return base;
+    let next = { ...base };
+    for (const queued of this.queue) {
+      next = { ...next, ...queued.delta };
+    }
+    return next;
+  }
+
   /** Apply a backend-committed AppConfig returned directly by a command
    *  (such as `use_paired_ai_provider`) without an extra `get_settings`
    *  round-trip, while invalidating any older in-flight `load()`. */
@@ -243,8 +255,8 @@ class SettingsStore {
     const wasUnverified = this.unverified;
     this.unverified = false;
     if (wasUnverified) this.saveError = null;
-    this.state = config;
     this.serverState = config;
+    this.state = this.withQueuedDeltas(config);
     this.loaded = true;
     this.loadError = false;
     this.notify();
@@ -260,8 +272,8 @@ class SettingsStore {
       const wasUnverified = this.unverified;
       this.unverified = false;
       if (wasUnverified) this.saveError = null;
-      this.state = config;
       this.serverState = config;
+      this.state = this.withQueuedDeltas(config);
       this.loaded = true;
       this.loadError = false;
       onApplied?.();
@@ -270,10 +282,13 @@ class SettingsStore {
     } catch (err) {
       if (epoch !== this.loadEpoch || !shouldApply()) return false;
       console.error('Failed to load settings:', err);
-      // Mark the failure so the UI can surface a retryable error instead of
-      // rendering a permanent blank screen. `loaded` stays false — the real
-      // config never arrived, so gating on it still withholds the app shell.
-      this.loadError = true;
+      // Only set fatal boot `loadError` before initial load succeeds. On a
+      // post-boot reload failure, preserve `this.loaded = true` and the
+      // existing `state`/`serverState` so transient IPC/DB errors never tear
+      // down the live app shell and active clinical encounter.
+      if (!this.loaded) {
+        this.loadError = true;
+      }
       return false;
     }
   }
@@ -283,6 +298,7 @@ class SettingsStore {
       console.warn('Settings not loaded yet, refusing to save');
       return;
     }
+    ++this.loadEpoch;
     // Snapshot the pre-change state so the queue can diff this call's
     // INTENDED changes at drain time.
     const base = this.state;
@@ -323,9 +339,11 @@ class SettingsStore {
   /** A write failed: reload what is persisted, put the public state back in
    * step with it (keeping newer queued edits), and rethrow. */
   async rollbackFrom(write: QueuedWrite, err: unknown): Promise<never> {
+    ++this.loadEpoch;
     console.error('Failed to save settings:', err);
     try {
       const latest = await getSettings();
+      ++this.loadEpoch;
       this.serverState = latest;
       this.unverified = false;
       this.show(this.rolledBack(latest, write));
@@ -335,6 +353,7 @@ class SettingsStore {
       // certainly not one to keep showing as saved. The public state goes
       // back to the last known saved configuration plus the user's newer
       // edits, and the warning says that this is unconfirmed.
+      ++this.loadEpoch;
       this.unverified = true;
       if (this.serverState) this.show(this.rolledBack(this.serverState, write));
       this.saveError =
@@ -346,6 +365,7 @@ class SettingsStore {
   /** A write landed: what it saved is what is persisted, which settles any
    * earlier uncertainty about that. */
   private committed(write: QueuedWrite, payload: AppConfig): void {
+    ++this.loadEpoch;
     this.serverState = payload;
     this.unverified = false;
     this.saveError = null;
@@ -361,6 +381,7 @@ class SettingsStore {
       console.warn('Settings not loaded yet, refusing to save');
       return;
     }
+    ++this.loadEpoch;
     const write: QueuedWrite = { seq: ++this.writeSeq, delta: { [key]: value } as Partial<AppConfig> };
     this.queue.push(write);
     this.pendingSaves += 1;

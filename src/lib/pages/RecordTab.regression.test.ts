@@ -43,6 +43,12 @@ const h = vi.hoisted(() => ({
     metadata: null,
   })),
   retrySaveRecording: vi.fn(),
+  autoGenerateSoap: false,
+  generateSoap: vi.fn(async () => ({ outcome: 'applied' as const })),
+  genStartGenerating: vi.fn(() => 42),
+  genFinish: vi.fn(),
+  genSetError: vi.fn(),
+  genGenerating: false as false | 'soap',
 }));
 
 vi.mock('../stores/audio.svelte', () => ({
@@ -110,11 +116,17 @@ vi.mock('../api/audio', () => ({
 vi.mock('../stores/settings.svelte', () => ({
   settings: {
     state: {
-      auto_generate_soap: false,
+      get auto_generate_soap() {
+        return h.autoGenerateSoap;
+      },
       icd_version: 'icd9',
       soap_notification_sound: false,
     },
   },
+}));
+
+vi.mock('../api/generation', () => ({
+  generateSoap: (...args: unknown[]) => h.generateSoap(...(args as [])),
 }));
 
 vi.mock('../stores/icd9.svelte', () => ({
@@ -128,10 +140,15 @@ vi.mock('../stores/icd9.svelte', () => ({
 
 vi.mock('../stores/generation.svelte', () => ({
   generation: {
-    state: { generating: false, progress: null },
-    startGenerating: vi.fn(),
-    finish: vi.fn(),
-    setError: vi.fn(),
+    state: {
+      get generating() {
+        return h.genGenerating;
+      },
+      progress: null,
+    },
+    startGenerating: (...args: unknown[]) => h.genStartGenerating(...(args as [])),
+    finish: (...args: unknown[]) => h.genFinish(...(args as [])),
+    setError: (...args: unknown[]) => h.genSetError(...(args as [])),
   },
 }));
 
@@ -214,6 +231,10 @@ beforeEach(() => {
   h.selectedRecording = null;
   h.ocrLoading = false;
   h.ocrTextDisplay = '';
+  h.autoGenerateSoap = false;
+  h.genGenerating = false;
+  h.genStartGenerating.mockReturnValue(42);
+  h.generateSoap.mockResolvedValue({ outcome: 'applied' });
   h.dialogOpen.mockResolvedValue(null);
   h.importAudioFile.mockResolvedValue('rec-uploaded-99');
 });
@@ -381,5 +402,96 @@ describe('RecordTab regressions (P1-34, P1-35)', () => {
     } finally {
       h.translationCaptureActive = false;
     }
+  });
+
+  it('#22: handleRegenerateSoap passes runId/rid, handles Cancelled cleanly, and isolates getRecording errors', async () => {
+    h.pipelineCurrent = {
+      recordingId: 'rec-regen-1',
+      stage: 'completed',
+      startedAt: Date.now() - 1000,
+      finishedAt: Date.now(),
+    };
+    h.genStartGenerating.mockReturnValueOnce(77);
+    h.generateSoap.mockRejectedValueOnce({ kind: 'Cancelled', message: 'User cancelled' });
+
+    render(RecordTab);
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: /Regenerate/i })).toBeTruthy());
+
+    // 1. Cancelled error finishes cleanly with runId — never sets red error.
+    await fireEvent.click(screen.getByRole('button', { name: /Regenerate/i }));
+    await vi.waitFor(() => expect(h.genFinish).toHaveBeenCalledWith(77));
+    expect(h.genSetError).not.toHaveBeenCalled();
+
+    // 2. Real error passes (message, rid, runId).
+    h.genFinish.mockClear();
+    h.genStartGenerating.mockReturnValueOnce(88);
+    h.generateSoap.mockRejectedValueOnce(new Error('LLM crashed'));
+    await fireEvent.click(screen.getByRole('button', { name: /Regenerate/i }));
+    await vi.waitFor(() =>
+      expect(h.genSetError).toHaveBeenCalledWith(expect.any(String), 'rec-regen-1', 88),
+    );
+
+    // 3. getRecording failure after applied SOAP does NOT call generation.setError.
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      h.genSetError.mockClear();
+      h.genFinish.mockClear();
+      h.genStartGenerating.mockReturnValueOnce(99);
+      h.generateSoap.mockResolvedValueOnce({ outcome: 'applied' });
+      h.getRecording.mockRejectedValueOnce(new Error('transient read error'));
+      await fireEvent.click(screen.getByRole('button', { name: /Regenerate/i }));
+      await vi.waitFor(() => expect(h.genFinish).toHaveBeenCalledWith(99));
+      expect(h.genSetError).not.toHaveBeenCalled();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('#23: auto-SOAP stop sets processLaunching so Process Recording during OCR wait does not double-launch', async () => {
+    h.autoGenerateSoap = true;
+    h.ocrLoading = true;
+    h.audioState = { state: 'recording', lastRecordingId: 'rec-auto-1', lastRecordingHealth: null };
+    h.stop.mockResolvedValueOnce('rec-auto-1');
+
+    render(RecordTab);
+    // Stop via Spacebar — auto_generate_soap kicks off maybeLaunchPipeline parked in waitForOcrSettled.
+    await fireEvent.keyDown(window, { code: 'Space' });
+    await vi.waitFor(() => expect(h.stop).toHaveBeenCalledTimes(1));
+
+    // Switch audio state to stopped so Process Recording button is visible and click it mid-OCR wait.
+    h.audioState = { state: 'stopped', lastRecordingId: 'rec-auto-1', lastRecordingHealth: null };
+    await new Promise((r) => setTimeout(r, 20));
+    const processBtn = screen.queryByRole('button', { name: /Process Recording/i });
+    if (processBtn) {
+      await fireEvent.click(processBtn);
+    }
+
+    // Finish OCR and let pipeline launch settle.
+    h.ocrLoading = false;
+    await vi.waitFor(() => expect(h.pipelineLaunch).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 250));
+    expect(h.pipelineLaunch).toHaveBeenCalledTimes(1);
+  });
+
+  it('#23: handleUploadAudio blocks re-entry across open() and bails if live recording starts mid-picker', async () => {
+    let resolvePicker!: (path: string | null) => void;
+    h.dialogOpen.mockImplementationOnce(
+      () => new Promise<string | null>((resolve) => { resolvePicker = resolve; }),
+    );
+
+    render(RecordTab);
+    const uploadBtn = screen.getByRole('button', { name: /Upload Audio File/i });
+    await fireEvent.click(uploadBtn);
+    // Second click while picker is open must not open a second dialog.
+    await fireEvent.click(uploadBtn);
+    expect(h.dialogOpen).toHaveBeenCalledTimes(1);
+
+    // Live recording starts while the OS file picker is open.
+    h.audioState = { state: 'recording', lastRecordingId: null, lastRecordingHealth: null };
+    resolvePicker('/tmp/late_upload.wav');
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(h.importAudioFile).not.toHaveBeenCalled();
+    expect(h.pipelineLaunch).not.toHaveBeenCalled();
   });
 });

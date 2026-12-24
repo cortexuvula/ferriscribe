@@ -119,4 +119,31 @@ describe('ClientPair.svelte', () => {
       ),
     );
   });
+
+  it('does not leak window ferriscribe-pair-url listener or start discovery on early unmount (#39)', async () => {
+    let resolvePaired!: (v: unknown) => void;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'paired_endpoint') {
+        return new Promise((resolve) => { resolvePaired = resolve; });
+      }
+      return Promise.resolve(null);
+    });
+
+    const view = render(ClientPair);
+    // Unmount before paired_endpoint resolves.
+    view.unmount();
+    resolvePaired(null);
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Dispatching ferriscribe-pair-url after unmount must NOT invoke pair_with_server.
+    window.dispatchEvent(
+      new CustomEvent('ferriscribe-pair-url', {
+        detail: 'ferriscribe://pair?lan=10.0.0.5&code=777888&pp=11436&op=11435&wp=8081',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(mockInvoke).not.toHaveBeenCalledWith('pair_with_server', expect.anything());
+    expect(mockInvoke).not.toHaveBeenCalledWith('discover_servers', expect.anything());
+  });
 });

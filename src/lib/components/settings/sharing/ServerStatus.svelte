@@ -38,22 +38,74 @@
   let editError = $state<string | null>(null);
   let editInputEl = $state<HTMLInputElement | null>(null);
 
+  let disposed = false;
+  let refreshSeq = 0;
+  let qrSeq = 0;
+  let qrBusy = $state(false);
+  let revokingId = $state<number | null>(null);
+  let stopping = $state(false);
+  let actionError = $state<string | null>(null);
+
   async function refresh() {
-    status = await invoke<SharingStatus>('sharing_status');
-    // Don't clobber the input the user is typing in.
-    if (editingId === null) {
-      clients = await invoke('list_paired_clients');
+    if (disposed) return;
+    const seq = ++refreshSeq;
+    try {
+      const nextStatus = await invoke<SharingStatus>('sharing_status');
+      if (disposed || seq !== refreshSeq) return;
+      status = nextStatus;
+      // Don't clobber the input the user is typing in.
+      if (editingId === null) {
+        const nextClients = await invoke<{ id: number; label: string }[]>('list_paired_clients');
+        if (disposed || seq !== refreshSeq) return;
+        if (editingId === null) {
+          clients = nextClients;
+        }
+      }
+    } catch (e) {
+      if (!disposed && seq === refreshSeq) {
+        console.error('Failed to refresh sharing status:', e);
+      }
     }
   }
 
   async function regenQr() {
-    qrPayload = await invoke('pairing_qr');
+    if (disposed || qrBusy) return;
+    const seq = ++qrSeq;
+    qrBusy = true;
+    actionError = null;
+    try {
+      const nextQr = await invoke<string>('pairing_qr');
+      if (disposed || seq !== qrSeq) return;
+      qrPayload = nextQr;
+    } catch (e) {
+      if (!disposed && seq === qrSeq) {
+        actionError = formatError(e) || 'Could not generate a new pairing code.';
+      }
+    } finally {
+      if (!disposed && seq === qrSeq) {
+        qrBusy = false;
+      }
+    }
   }
 
   async function revoke(id: number) {
+    if (disposed || revokingId !== null || stopping) return;
     if (editingId === id) cancelEdit();
-    await invoke('revoke_client', { id });
-    await refresh();
+    revokingId = id;
+    actionError = null;
+    try {
+      await invoke('revoke_client', { id });
+      if (disposed) return;
+      await refresh();
+    } catch (e) {
+      if (!disposed) {
+        actionError = formatError(e) || 'Could not revoke client.';
+      }
+    } finally {
+      if (!disposed) {
+        revokingId = null;
+      }
+    }
   }
 
   async function startEdit(c: { id: number; label: string }) {
@@ -61,6 +113,7 @@
     draftLabel = c.label;
     editError = null;
     await tick();
+    if (disposed) return;
     editInputEl?.focus();
     editInputEl?.select();
   }
@@ -72,7 +125,7 @@
   }
 
   async function commitEdit() {
-    if (editingId === null) return;
+    if (editingId === null || disposed) return;
     const trimmed = draftLabel.trim();
     if (!trimmed) {
       editError = 'Label cannot be empty.';
@@ -81,11 +134,14 @@
     editError = null;
     try {
       await renameClient(editingId, trimmed);
+      if (disposed) return;
       editingId = null;
       draftLabel = '';
       await refresh();
     } catch (e) {
-      editError = formatError(e);
+      if (!disposed) {
+        editError = formatError(e);
+      }
     }
   }
 
@@ -100,6 +156,7 @@
   }
 
   async function stop() {
+    if (disposed || stopping) return;
     const ok = await confirmDialog({
       title: 'Stop sharing?',
       message:
@@ -107,14 +164,33 @@
       confirmLabel: 'Stop sharing',
       danger: true,
     });
-    if (!ok) return;
-    await invoke('stop_sharing');
-    onstopped?.();
+    if (!ok || disposed) return;
+    stopping = true;
+    actionError = null;
+    try {
+      await invoke('stop_sharing');
+      if (!disposed) {
+        onstopped?.();
+      }
+    } catch (e) {
+      if (!disposed) {
+        actionError = formatError(e) || 'Could not stop sharing.';
+      }
+    } finally {
+      if (!disposed) {
+        stopping = false;
+      }
+    }
   }
 
   onMount(() => {
-    refresh().then(() => regenQr());
-    pollHandle = setInterval(refresh, 5000);
+    disposed = false;
+    void refresh().then(() => {
+      if (!disposed) void regenQr();
+    });
+    pollHandle = setInterval(() => {
+      void refresh();
+    }, 5000);
 
     // When the ReadinessWatcher brings a late-arriving upstream online (e.g.
     // LM Studio finishing its boot after a login launch), invalidate the
@@ -124,20 +200,27 @@
     // cleanup below runs with unlistenFn still undefined and the listener
     // would leak (calling refresh() on a dead component forever). Track a
     // `disposed` flag so a late resolution unregisters immediately.
-    let disposed = false;
     let unlistenFn: (() => void) | undefined;
     listen('sharing-readiness-changed', () => {
-      if (!disposed) refresh();
-    }).then((un) => {
-      if (disposed) {
-        un(); // already unmounted — unregister now
-      } else {
-        unlistenFn = un;
-      }
-    });
+      if (!disposed) void refresh();
+    })
+      .then((un) => {
+        if (disposed) {
+          un(); // already unmounted — unregister now
+        } else {
+          unlistenFn = un;
+        }
+      })
+      .catch((e) => {
+        if (!disposed) {
+          console.error('Failed to listen for sharing readiness changes:', e);
+        }
+      });
 
     return () => {
       disposed = true;
+      refreshSeq += 1;
+      qrSeq += 1;
       clearInterval(pollHandle);
       unlistenFn?.();
     };
@@ -179,7 +262,9 @@
     <div>
       <h4>Pairing</h4>
       <PairingQr payload={qrPayload} />
-      <button class="btn" onclick={regenQr}>New code</button>
+      <button class="btn" disabled={qrBusy || stopping} onclick={regenQr}>
+        {qrBusy ? 'Generating…' : 'New code'}
+      </button>
     </div>
     <div>
       <h4>Connected clients ({clients.length})</h4>
@@ -217,7 +302,13 @@
                   aria-label="Rename {c.label}"
                   onclick={() => startEdit(c)}>✎</button>
               {/if}
-              <button class="btn btn-revoke" onclick={() => revoke(c.id)}>Revoke</button>
+              <button
+                class="btn btn-revoke"
+                disabled={revokingId !== null || stopping}
+                onclick={() => revoke(c.id)}
+              >
+                {revokingId === c.id ? 'Revoking…' : 'Revoke'}
+              </button>
             </li>
             {#if editingId === c.id && editError}
               <li class="edit-error">{editError}</li>
@@ -227,7 +318,12 @@
       {/if}
     </div>
   </div>
-  <button class="btn btn-danger" onclick={stop}>Stop sharing</button>
+  {#if actionError}
+    <p class="action-error" role="alert">{actionError}</p>
+  {/if}
+  <button class="btn btn-danger" disabled={stopping} onclick={stop}>
+    {stopping ? 'Stopping…' : 'Stop sharing'}
+  </button>
 </section>
 
 <style>
@@ -315,5 +411,10 @@
     color: var(--danger-text);
     font-size: 0.85rem;
     padding-left: 0.25rem;
+  }
+  .action-error {
+    color: var(--danger-text);
+    font-size: 0.9rem;
+    margin: 0.75rem 0 0;
   }
 </style>

@@ -25,6 +25,8 @@
   /** Inline port-validation message — an invalid port is never persisted,
    *  so the field is reverted and told why instead of silently lying. */
   let portError = $state('');
+  /** Non-fatal provider-reload error after saving a manual host/port/model field. */
+  let manualReinitError = $state('');
 
   /** Opaque credential identity token — never contains the key plaintext.
    *  Advances only when `setApiKey` persists a genuinely different value than
@@ -386,10 +388,21 @@
       placeholder="computer-a.tailnet.ts.net"
       value={settings.state.stt_remote_host ?? ''}
       onchange={async (e) => {
-        await settings.updateField('stt_remote_host', (e.target as HTMLInputElement).value);
+        const input = e.target as HTMLInputElement;
+        manualReinitError = '';
+        try {
+          await settings.updateField('stt_remote_host', input.value);
+        } catch {
+          input.value = settings.state.stt_remote_host ?? '';
+          return;
+        }
         statusFromProbe = false;
         test.reset();
-        await reinitProviders();
+        try {
+          await reinitProviders();
+        } catch (err) {
+          manualReinitError = `Saved, but could not reload transcription provider: ${formatError(err)}`;
+        }
       }}
       class="text-input"
     />
@@ -413,10 +426,20 @@
         const value = parseInt(input.value, 10);
         if (value >= 1 && value <= 65535) {
           portError = '';
-          await settings.updateField('stt_remote_port', value);
+          manualReinitError = '';
+          try {
+            await settings.updateField('stt_remote_port', value);
+          } catch {
+            input.value = String(settings.state.stt_remote_port ?? 8080);
+            return;
+          }
           statusFromProbe = false;
           test.reset();
-          await reinitProviders();
+          try {
+            await reinitProviders();
+          } catch (err) {
+            manualReinitError = `Saved, but could not reload transcription provider: ${formatError(err)}`;
+          }
         } else {
           portError = 'Port must be between 1 and 65535.';
           input.value = String(settings.state.stt_remote_port ?? 8080);
@@ -436,12 +459,26 @@
       type="text"
       value={settings.state.stt_remote_model ?? ''}
       onchange={async (e) => {
-        await settings.updateField('stt_remote_model', (e.target as HTMLInputElement).value);
-        await reinitProviders();
+        const input = e.target as HTMLInputElement;
+        manualReinitError = '';
+        try {
+          await settings.updateField('stt_remote_model', input.value);
+        } catch {
+          input.value = settings.state.stt_remote_model ?? '';
+          return;
+        }
+        try {
+          await reinitProviders();
+        } catch (err) {
+          manualReinitError = `Saved, but could not reload transcription provider: ${formatError(err)}`;
+        }
       }}
       class="text-input"
     />
     <span class="form-hint">Model name as served by your Whisper server (e.g. <code>whisper-1</code>).</span>
+    {#if manualReinitError}
+      <span class="field-error" role="alert">{manualReinitError}</span>
+    {/if}
   </div>
   <div class="form-group">
     <label for="stt-remote-key" class="form-label">API key (optional)</label>

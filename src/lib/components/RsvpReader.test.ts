@@ -4,17 +4,17 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const mockState = vi.hoisted(() => ({
-  rsvp: {
-    state: {
-      reader: { open: true, text: 'Patient presents with mild cough.', source: 'soap' as const },
-      picker: { open: false, text: '', sections: [] },
-    },
-    closeAll: vi.fn(),
+  rsvpData: {
+    reader: { open: true, text: 'Patient presents with mild cough.', source: 'soap' as const },
+    picker: { open: false, text: '', sections: [] as unknown[] },
   },
+  setRsvpOpen: (_open: boolean) => {},
+  closeAll: vi.fn(),
   settings: {
     state: {
       rsvp_dark_theme: true,
@@ -27,9 +27,26 @@ const mockState = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../stores/rsvp.svelte', () => ({
-  rsvp: mockState.rsvp,
-}));
+vi.mock('../stores/rsvp.svelte', async () => {
+  const { writable, fromStore } = await import('svelte/store');
+  const source = writable(mockState.rsvpData);
+  const live = fromStore(source);
+  mockState.setRsvpOpen = (open: boolean) => {
+    mockState.rsvpData = {
+      ...mockState.rsvpData,
+      reader: { ...mockState.rsvpData.reader, open },
+    };
+    source.set(mockState.rsvpData);
+  };
+  return {
+    rsvp: {
+      get state() {
+        return live.current;
+      },
+      closeAll: (...args: unknown[]) => mockState.closeAll(...args),
+    },
+  };
+});
 
 vi.mock('../stores/settings.svelte', () => ({
   settings: mockState.settings,
@@ -39,9 +56,14 @@ import RsvpReader from './RsvpReader.svelte';
 
 describe('RsvpReader theme isolation', () => {
   beforeEach(() => {
-    mockState.rsvp.state.reader.open = true;
+    mockState.setRsvpOpen(true);
     mockState.settings.state.rsvp_dark_theme = true;
-    mockState.settings.updateField.mockClear();
+    mockState.settings.state.rsvp_wpm = 300;
+    mockState.settings.state.rsvp_font_size = 48;
+    mockState.settings.state.rsvp_auto_start = false;
+    mockState.settings.updateField.mockReset();
+    mockState.settings.updateField.mockResolvedValue(undefined);
+    mockState.closeAll.mockClear();
   });
 
   afterEach(cleanup);
@@ -87,5 +109,46 @@ describe('RsvpReader theme isolation', () => {
     // Range slider clears global input box chrome
     expect(src).toMatch(/input\[type="range"\][\s\S]*border:\s*none/);
     expect(src).toMatch(/input\[type="range"\][\s\S]*background:\s*transparent/);
+  });
+
+  it('clears playback and auto-start timers when closed externally via rsvp.closeAll() (#41)', async () => {
+    vi.useFakeTimers();
+    try {
+      mockState.settings.state.rsvp_auto_start = true;
+      render(RsvpReader);
+      await tick();
+
+      // Auto-start timer is scheduled; advance past 500ms so playback timer is running.
+      vi.advanceTimersByTime(600);
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+      // External close bypasses local close() — $effect cleanup must clear all timers.
+      mockState.setRsvpOpen(false);
+      await tick();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('catches rejected settings.updateField() and reverts range sliders on failure (#41)', async () => {
+    mockState.settings.updateField.mockRejectedValue(new Error('disk full'));
+    render(RsvpReader);
+
+    const wpmSlider = screen.getByLabelText(/WPM/i) as HTMLInputElement;
+    wpmSlider.value = '600';
+    await fireEvent.change(wpmSlider);
+    await tick();
+    expect(wpmSlider.value).toBe('300');
+
+    const fontSlider = screen.getByLabelText(/Font/i) as HTMLInputElement;
+    fontSlider.value = '72';
+    await fireEvent.change(fontSlider);
+    await tick();
+    expect(fontSlider.value).toBe('48');
+
+    // Buttons must also swallow rejected updateField without unhandled rejection.
+    await fireEvent.click(screen.getByRole('button', { name: 'Switch reader to light theme' }));
+    await tick();
   });
 });

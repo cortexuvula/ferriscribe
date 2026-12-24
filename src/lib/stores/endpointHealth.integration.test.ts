@@ -25,6 +25,8 @@ describe('Round 2: real stores retry a failed refresh-triggered reload', () => {
     await settings.load();
     await endpointHealth.probeNow();
     expect(settings.state.omlx_port).toBe(8001);
+    expect(settings.loaded).toBe(true);
+    expect(settings.loadError).toBe(false);
     await endpointHealth.probeNow();
     expect(getCount).toBe(3);
     expect(settings.state.omlx_port).toBe(8002);

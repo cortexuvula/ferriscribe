@@ -12,12 +12,14 @@
   // paired-connection display.
   let pairedConn = $state<PairedConnection | null>(null);
   let unpairBusy = $state(false);
+  let disposed = false;
 
   async function loadPaired() {
     try {
-      pairedConn = await invoke<PairedConnection | null>('paired_endpoint');
+      const conn = await invoke<PairedConnection | null>('paired_endpoint');
+      if (!disposed) pairedConn = conn;
     } catch {
-      pairedConn = null;
+      if (!disposed) pairedConn = null;
     }
   }
 
@@ -30,24 +32,26 @@
       confirmLabel: 'Unpair',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || disposed) return;
     unpairBusy = true;
     pairing.error = null;
     try {
       await invoke('unpair');
       await settings.load();
       remoteAi.reset();
+      if (disposed) return;
       pairedConn = null;
       // Repopulate the discovery list so the connect form is immediately useful.
       pairing.rescan();
     } catch (e) {
-      pairing.error = formatError(e);
+      if (!disposed) pairing.error = formatError(e);
     } finally {
-      unpairBusy = false;
+      if (!disposed) unpairBusy = false;
     }
   }
 
   function onPairUrlEvent(e: Event) {
+    if (disposed) return;
     const detail = (e as CustomEvent<string>).detail;
     if (typeof detail === 'string' && detail.trim().startsWith('ferriscribe://pair?')) {
       pairing.pasteUrl = detail.trim();
@@ -55,18 +59,23 @@
     }
   }
 
-  onMount(async () => {
-    await loadPaired();
-    if (!pairedConn) {
-      // Pre-fill the label from the OS hostname so the office server
-      // always sees a meaningful computer name.
-      await pairing.prefillLabel();
-      pairing.rescan();
-    }
+  onMount(() => {
     window.addEventListener('ferriscribe-pair-url', onPairUrlEvent);
+    void (async () => {
+      await loadPaired();
+      if (disposed) return;
+      if (!pairedConn) {
+        // Pre-fill the label from the OS hostname so the office server
+        // always sees a meaningful computer name.
+        await pairing.prefillLabel();
+        if (disposed) return;
+        pairing.rescan();
+      }
+    })();
   });
 
   onDestroy(() => {
+    disposed = true;
     window.removeEventListener('ferriscribe-pair-url', onPairUrlEvent);
     pairing.dispose();
   });
