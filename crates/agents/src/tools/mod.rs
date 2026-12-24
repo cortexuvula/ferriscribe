@@ -90,11 +90,24 @@ impl ToolRegistry {
     /// (`RagSearchTool::new()`), so it returns a "not connected" message
     /// until the caller replaces it with a `with_rag(...)` instance.
     pub fn with_defaults() -> Self {
+        let mut registry = Self::with_offline_clinical_tools();
+        registry.register(Arc::new(RagSearchTool::new()));
+        registry
+    }
+
+    /// Create a registry containing ONLY the four genuinely wired offline
+    /// clinical tools (`IcdLookupTool`, `DrugInteractionTool`,
+    /// `VitalsExtractorTool`, `ChecklistTool`), omitting the unconfigured
+    /// [`RagSearchTool`] stub so agents never advertise a disconnected
+    /// knowledge-base tool to the LLM.
+    ///
+    /// Shared between production startup (`AppState::initialize`) and test
+    /// harnesses so both exercise the exact same registered tool set.
+    pub fn with_offline_clinical_tools() -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(IcdLookupTool));
         registry.register(Arc::new(DrugInteractionTool));
         registry.register(Arc::new(VitalsExtractorTool));
-        registry.register(Arc::new(RagSearchTool::new()));
         registry.register(Arc::new(ChecklistTool));
         registry
     }
@@ -142,6 +155,17 @@ mod tests {
     fn registry_default_same_as_with_defaults() {
         let registry = ToolRegistry::default();
         assert_eq!(registry.list_definitions().len(), 5);
+    }
+
+    #[test]
+    fn registry_with_offline_clinical_tools_omits_rag_stub() {
+        let registry = ToolRegistry::with_offline_clinical_tools();
+        assert_eq!(registry.list_definitions().len(), 4);
+        assert!(registry.get("search_icd_codes").is_some());
+        assert!(registry.get("lookup_drug_interactions").is_some());
+        assert!(registry.get("extract_vitals").is_some());
+        assert!(registry.get("generate_checklist").is_some());
+        assert!(registry.get("search_knowledge_base").is_none());
     }
 
     #[test]

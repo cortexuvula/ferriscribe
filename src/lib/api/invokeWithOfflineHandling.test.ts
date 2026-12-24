@@ -32,9 +32,9 @@ describe('invokeWithOfflineHandling', () => {
 
   it('resolves normally on first-attempt success', async () => {
     invokeMock.mockResolvedValueOnce('the result');
-    await expect(
-      invokeWithOfflineHandling<string>('do_thing', { x: 1 }),
-    ).resolves.toBe('the result');
+    await expect(invokeWithOfflineHandling<string>('do_thing', { x: 1 })).resolves.toBe(
+      'the result',
+    );
     expect(invokeMock).toHaveBeenCalledTimes(1);
     expect(invokeMock).toHaveBeenCalledWith('do_thing', { x: 1 });
   });
@@ -46,9 +46,7 @@ describe('invokeWithOfflineHandling', () => {
   });
 
   it('opens dialog on EndpointOffline and resolves with the retry result on success', async () => {
-    invokeMock
-      .mockRejectedValueOnce(offlinePayload())
-      .mockResolvedValueOnce('after retry');
+    invokeMock.mockRejectedValueOnce(offlinePayload()).mockResolvedValueOnce('after retry');
 
     const pending = invokeWithOfflineHandling<string>('do_thing', { y: 2 });
     // Let the microtask queue drain so the helper has opened the dialog.
@@ -62,9 +60,7 @@ describe('invokeWithOfflineHandling', () => {
   });
 
   it('re-opens dialog if retry fails again, then cancels', async () => {
-    invokeMock
-      .mockRejectedValueOnce(offlinePayload())
-      .mockRejectedValueOnce(offlinePayload());
+    invokeMock.mockRejectedValueOnce(offlinePayload()).mockRejectedValueOnce(offlinePayload());
 
     const pending = invokeWithOfflineHandling<string>('do_thing', {});
     await new Promise((r) => setTimeout(r, 0));
@@ -127,5 +123,133 @@ describe('invokeWithOfflineHandling', () => {
     });
     endpointOfflineStore._resolve('cancel');
     await expect(pending).rejects.toBeInstanceOf(OfflineCancelled);
+  });
+
+  it('rejects immediately without invoking when signal is pre-aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      invokeWithOfflineHandling('do_thing', {}, { signal: controller.signal }),
+    ).rejects.toBeInstanceOf(OfflineCancelled);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('aborts waiting on offline dialog, closes it, and blocks retry when signal aborts', async () => {
+    invokeMock.mockRejectedValueOnce(offlinePayload());
+    const controller = new AbortController();
+    const onOfflineWaitStart = vi.fn();
+    const onOfflineWaitEnd = vi.fn();
+
+    const pending = invokeWithOfflineHandling(
+      'chat_stream',
+      { streamId: 's1' },
+      {
+        recordingSaved: false,
+        signal: controller.signal,
+        onOfflineWaitStart,
+        onOfflineWaitEnd,
+      },
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(endpointOfflineStore.state).not.toBeNull();
+    expect(onOfflineWaitStart).toHaveBeenCalledTimes(1);
+
+    controller.abort();
+
+    await expect(pending).rejects.toBeInstanceOf(OfflineCancelled);
+    expect(endpointOfflineStore.state).toBeNull();
+    expect(onOfflineWaitEnd).toHaveBeenCalledTimes(1);
+    // Clicking retry later must not re-invoke chat_stream.
+    endpointOfflineStore._resolve('retry');
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('invokes onOfflineWaitStart and onOfflineWaitEnd around retry wait', async () => {
+    invokeMock.mockRejectedValueOnce(offlinePayload()).mockResolvedValueOnce('recovered');
+    const onOfflineWaitStart = vi.fn();
+    const onOfflineWaitEnd = vi.fn();
+
+    const pending = invokeWithOfflineHandling(
+      'chat_stream',
+      {},
+      { onOfflineWaitStart, onOfflineWaitEnd },
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(onOfflineWaitStart).toHaveBeenCalledTimes(1);
+    expect(onOfflineWaitEnd).not.toHaveBeenCalled();
+
+    endpointOfflineStore._resolve('retry');
+    await expect(pending).resolves.toBe('recovered');
+    expect(onOfflineWaitEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborting a second concurrent caller restores the first caller dialog without deadlocking it', async () => {
+    const payloadA = offlinePayload({ provider_name: 'Ollama' });
+    const payloadB = offlinePayload({ provider_name: 'LM Studio' });
+    invokeMock
+      .mockRejectedValueOnce(payloadA)
+      .mockRejectedValueOnce(payloadB)
+      .mockResolvedValueOnce('caller-a-recovered');
+
+    const pendingA = invokeWithOfflineHandling<string>('ocr_documents', { filePaths: ['/a.pdf'] });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(endpointOfflineStore.state?.payload.provider_name).toBe('Ollama');
+
+    const controllerB = new AbortController();
+    const pendingB = invokeWithOfflineHandling<string>(
+      'chat_stream',
+      { streamId: 's1' },
+      { signal: controllerB.signal },
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(endpointOfflineStore.state?.payload.provider_name).toBe('LM Studio');
+
+    // Aborting caller B must close only B's waiter and restore caller A's dialog.
+    controllerB.abort();
+    await expect(pendingB).rejects.toBeInstanceOf(OfflineCancelled);
+    expect(endpointOfflineStore.state?.payload.provider_name).toBe('Ollama');
+
+    // Caller A still settles cleanly on Retry.
+    endpointOfflineStore._resolve('retry');
+    await expect(pendingA).resolves.toBe('caller-a-recovered');
+    expect(endpointOfflineStore.state).toBeNull();
+  });
+
+  it('gives up after MAX_OFFLINE_RETRIES (3) and throws the raw EndpointOffline error', async () => {
+    const err = offlinePayload();
+    invokeMock
+      .mockRejectedValueOnce(err)
+      .mockRejectedValueOnce(err)
+      .mockRejectedValueOnce(err)
+      .mockRejectedValueOnce(err);
+
+    const pending = invokeWithOfflineHandling('do_thing', {});
+    for (let i = 0; i < 3; i++) {
+      await new Promise((r) => setTimeout(r, 0));
+      expect(endpointOfflineStore.state).not.toBeNull();
+      endpointOfflineStore._resolve('retry');
+    }
+
+    await expect(pending).rejects.toBe(err);
+    expect(invokeMock).toHaveBeenCalledTimes(4);
+    expect(endpointOfflineStore.state).toBeNull();
+  });
+
+  it('rejects with OfflineCancelled if signal aborts while invoke() is in flight', async () => {
+    let rejectInvoke!: (err: unknown) => void;
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise((_res, rej) => {
+          rejectInvoke = rej;
+        }),
+    );
+
+    const controller = new AbortController();
+    const pending = invokeWithOfflineHandling('do_thing', {}, { signal: controller.signal });
+    controller.abort();
+    rejectInvoke(offlinePayload());
+
+    await expect(pending).rejects.toBeInstanceOf(OfflineCancelled);
+    expect(endpointOfflineStore.state).toBeNull();
   });
 });

@@ -904,6 +904,7 @@ pub fn run() {
             commands::models::cancel_model_download,
             commands::models::delete_model,
             commands::ocr::ocr_documents,
+            commands::ocr::ocr_cancel,
             commands::screenshot_ocr::capture_region_ocr,
             screen_capture::screen_region_submit,
             commands::logging::get_log_path,

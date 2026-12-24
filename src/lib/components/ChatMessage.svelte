@@ -1,22 +1,55 @@
 <script lang="ts">
-  import type { ChatMessage } from '../types';
+  import { onDestroy } from 'svelte';
+  import type { ChatMessageEntry } from '../stores/chat.svelte';
   import { formatTimestamp } from '../utils/format';
   import { copyWithStatus, type CopyStatus } from '../utils/clipboard';
+  import SafeMarkdown from './SafeMarkdown.svelte';
 
-  const { message }: { message: ChatMessage } = $props();
+  const { message }: { message: ChatMessageEntry } = $props();
 
   const isUser = $derived(message.role === 'user');
-  const roleName = $derived(
-    isUser ? 'You' : message.agent ? message.agent : 'Assistant'
-  );
+  const roleName = $derived(isUser ? 'You' : message.agent ? message.agent : 'Assistant');
+  const formattedTime = $derived(formatTimestamp(message.timestamp));
 
   let copyStatus = $state<CopyStatus>('idle');
+  let copyFailed = $state(false);
+  let copyAbort: AbortController | null = null;
+  let errorResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onDestroy(() => {
+    copyAbort?.abort();
+    copyAbort = null;
+    if (errorResetTimer !== null) {
+      clearTimeout(errorResetTimer);
+      errorResetTimer = null;
+    }
+  });
 
   async function copyResponse() {
     if (copyStatus !== 'idle') return;
+    copyFailed = false;
+    if (errorResetTimer !== null) {
+      clearTimeout(errorResetTimer);
+      errorResetTimer = null;
+    }
+    copyAbort?.abort();
+    const controller = new AbortController();
+    copyAbort = controller;
+
     await copyWithStatus({
       setStatus: (s) => (copyStatus = s),
       getText: () => message.content,
+      signal: controller.signal,
+      onError: () => {
+        if (controller.signal.aborted) return;
+        copyFailed = true;
+        errorResetTimer = setTimeout(() => {
+          if (!controller.signal.aborted) {
+            copyFailed = false;
+          }
+          errorResetTimer = null;
+        }, 3000);
+      },
     });
   }
 </script>
@@ -25,25 +58,45 @@
   <div class="bubble">
     <div class="meta">
       <span class="role">{roleName}</span>
-      <span class="time">{formatTimestamp(message.timestamp)}</span>
+      <span class="time">{formattedTime}</span>
       {#if !isUser && message.content}
         <button
+          type="button"
           class="copy-btn"
+          class:copy-failed={copyFailed}
           onclick={copyResponse}
           disabled={copyStatus !== 'idle'}
           aria-label="Copy response"
         >
-          {#if copyStatus === 'copied'}Copied ✓{:else if copyStatus === 'copying'}Copying…{:else}Copy{/if}
+          {#if copyStatus === 'copied'}Copied ✓{:else if copyStatus === 'copying'}Copying…{:else if copyFailed}Copy
+            failed{:else}Copy{/if}
         </button>
+        <span class="sr-only" aria-live="polite">
+          {#if copyStatus === 'copied'}Response copied to clipboard{:else if copyFailed}Failed to
+            copy response{/if}
+        </span>
       {/if}
     </div>
-    <div class="content">{message.content}</div>
+    {#if isUser}
+      <div class="content">{message.content}</div>
+    {:else}
+      <div class="content assistant-content">
+        <SafeMarkdown content={message.content} />
+      </div>
+    {/if}
+
+    {#if !isUser && message.truncated}
+      <div class="truncated-notice" role="status">
+        Response reached the length limit and may be truncated.
+      </div>
+    {/if}
 
     {#if message.tool_calls && message.tool_calls.length > 0}
       <div class="tool-calls">
         {#each message.tool_calls as tc, i (i)}
           <span class="tool-badge" title="Duration: {tc.duration_ms}ms">
-            ⚙ {tc.tool_name}
+            <span aria-hidden="true">⚙</span>
+            {tc.tool_name}
           </span>
         {/each}
       </div>
@@ -119,7 +172,14 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-sm, 4px);
     cursor: pointer;
-    transition: color 0.15s ease, border-color 0.15s ease;
+    transition:
+      color 0.15s ease,
+      border-color 0.15s ease;
+  }
+
+  .copy-btn.copy-failed {
+    color: var(--danger-text);
+    border-color: var(--danger);
   }
 
   .copy-btn:hover:not(:disabled) {
@@ -135,6 +195,19 @@
   .content {
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  .assistant-content {
+    white-space: normal;
+  }
+
+  .truncated-notice {
+    margin-top: 8px;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    background-color: var(--warning-bg);
+    color: var(--warning-text);
+    font-size: 11px;
   }
 
   .tool-calls {

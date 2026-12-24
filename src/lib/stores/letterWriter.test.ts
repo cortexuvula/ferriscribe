@@ -28,6 +28,7 @@ vi.mock('../api/generation', () => ({
 
 vi.mock('../api/ocr', () => ({
   ocrDocuments: (...args: unknown[]) => mockOcrDocuments(...args),
+  cancelOcrDocuments: vi.fn().mockResolvedValue(undefined),
 }));
 
 const { letterWriter } = await import('./letterWriter.svelte');

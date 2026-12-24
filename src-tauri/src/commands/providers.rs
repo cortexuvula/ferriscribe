@@ -673,6 +673,25 @@ async fn bind_registry_provider(
     }
 }
 
+/// Capture a named AI provider WITHOUT falling back to the active provider.
+///
+/// Used when the caller targets an explicit provider (e.g. `list_models(Some(name))`
+/// or chat commands dispatching against `cfg.ai_provider`) so an unregistered or
+/// misconfigured provider returns a clear error instead of silently routing to
+/// a different provider.
+pub(crate) async fn capture_exact_ai_dispatch(
+    state: &AppState,
+    provider_name: &str,
+) -> AppResult<AiDispatch> {
+    let registry = state.ai_providers.lock().await;
+    let arc = registry.get_arc(provider_name).ok_or_else(|| {
+        AppError::ai_provider(format!(
+            "AI provider '{provider_name}' is not configured or not available."
+        ))
+    })?;
+    Ok(bind_registry_provider(state, arc).await)
+}
+
 /// Capture a named AI provider (falling back to the active provider) as a
 /// frozen [`AiDispatch`].
 pub(crate) async fn capture_ai_dispatch(
@@ -705,10 +724,30 @@ fn is_loopback_origin_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    matches!(stripped, "" | "localhost" | "127.0.0.1" | "::1")
+    matches!(stripped, "localhost" | "127.0.0.1" | "::1")
         || stripped
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Extract the host from an origin URL, failing closed when the URL is
+/// malformed or has no host (never falling back to `""` / loopback).
+fn extract_origin_host(origin: &str) -> AppResult<String> {
+    let invalid = || {
+        AppError::invalid_endpoint_for(
+            medical_core::endpoint_policy::EndpointPolicyError::Blocked {
+                host: String::new(),
+                kind: medical_core::endpoint_policy::EndpointKind::Unknown,
+            },
+            "ai_provider",
+        )
+    };
+    let parsed = reqwest::Url::parse(origin).map_err(|_| invalid())?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(invalid)?;
+    Ok(host.to_string())
 }
 
 /// Bound-target preflight for an already-captured [`AiDispatch`].
@@ -732,10 +771,7 @@ pub(crate) async fn preflight_ai_dispatch(
     } else {
         bound.static_origin_url().to_string()
     };
-    let host = reqwest::Url::parse(&origin)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_default();
+    let host = extract_origin_host(&origin)?;
     if is_loopback_origin_host(&host) {
         return Ok(());
     }
@@ -1817,6 +1853,33 @@ pub(crate) mod tests {
             state.pairing_cache.paired_miss_count(),
             2,
             "unpair must invalidate pairing_cache and trigger a fresh metadata read"
+        );
+    }
+
+    #[test]
+    fn origin_host_extraction_fails_closed_on_malformed_or_hostless_urls() {
+        assert!(!super::is_loopback_origin_host(""));
+        assert!(super::is_loopback_origin_host("localhost"));
+        assert!(super::is_loopback_origin_host("127.0.0.1"));
+        assert!(super::is_loopback_origin_host("[::1]"));
+        assert!(!super::is_loopback_origin_host("192.168.1.10"));
+
+        for bad in [
+            "",
+            "not-a-url",
+            "://missing-scheme",
+            "mailto:user@example.com",
+        ] {
+            let err = super::extract_origin_host(bad).expect_err("must fail closed");
+            assert!(matches!(err, AppError::InvalidEndpoint { .. }), "{err:?}");
+        }
+        assert_eq!(
+            super::extract_origin_host("http://192.168.1.50:11434").unwrap(),
+            "192.168.1.50"
+        );
+        assert_eq!(
+            super::extract_origin_host("http://[::1]:11434").unwrap(),
+            "[::1]"
         );
     }
 }

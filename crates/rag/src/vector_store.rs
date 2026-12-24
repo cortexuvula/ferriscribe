@@ -96,6 +96,41 @@ impl VectorStore {
         Ok(())
     }
 
+    /// Update only the `embedding` BLOB column for existing chunks in a single
+    /// transaction without touching `content` or re-firing `chunks_fts_update`.
+    pub fn update_embeddings(&self, updates: &[(Uuid, Vec<f32>)]) -> Result<usize, RagError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let conn = self
+            .db
+            .conn()
+            .map_err(|e| RagError::Database(e.to_string()))?;
+        let pairs: Vec<(String, &[f32])> = updates
+            .iter()
+            .map(|(id, emb)| (id.to_string(), emb.as_slice()))
+            .collect();
+        VectorsRepo::update_embeddings(&conn, &pairs).map_err(|e| RagError::Database(e.to_string()))
+    }
+
+    /// Load `(chunk_id, content)` for chunks that currently have no embedding,
+    /// enabling in-place vector backfill without retaining duplicate text copies.
+    pub fn get_unembedded_chunks(&self) -> Result<Vec<(Uuid, String)>, RagError> {
+        let conn = self
+            .db
+            .conn()
+            .map_err(|e| RagError::Database(e.to_string()))?;
+        let rows = VectorsRepo::get_unembedded_chunks(&conn)
+            .map_err(|e| RagError::Database(e.to_string()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id_str, content) in rows {
+            let id = Uuid::parse_str(&id_str)
+                .map_err(|e| RagError::Database(format!("invalid chunk uuid: {e}")))?;
+            out.push((id, content));
+        }
+        Ok(out)
+    }
+
     /// Search for the closest chunks to a query embedding vector.
     ///
     /// Loads embedding vectors (no content) from the database, computes
@@ -109,6 +144,10 @@ impl VectorStore {
         top_k: usize,
         threshold: f32,
     ) -> Result<Vec<RagResult>, RagError> {
+        if top_k == 0 || query_embedding.is_empty() {
+            return Ok(vec![]);
+        }
+
         let conn = self
             .db
             .conn()
@@ -125,12 +164,20 @@ impl VectorStore {
                 let sim = cosine_similarity(query_embedding, &rec.embedding);
                 (sim, rec)
             })
-            .filter(|(sim, _)| *sim >= threshold)
+            .filter(|(sim, _)| sim.is_finite() && *sim >= threshold)
             .collect();
 
-        // Sort by score descending and take top_k.
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k);
+        // Bounded O(N + k log k) top-k selection with deterministic tie-breaking.
+        let cmp_scored =
+            |a: &(f32, &medical_db::vectors::EmbeddingVectorRecord),
+             b: &(f32, &medical_db::vectors::EmbeddingVectorRecord)| {
+                b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id))
+            };
+        if scored.len() > top_k {
+            scored.select_nth_unstable_by(top_k, cmp_scored);
+            scored.truncate(top_k);
+        }
+        scored.sort_by(cmp_scored);
 
         if scored.is_empty() {
             return Ok(vec![]);
@@ -335,8 +382,8 @@ mod tests {
         let bm25 = crate::bm25::Bm25Search::new(Arc::clone(&db));
 
         // Phase 1: insert text-only chunks (no embeddings) to populate FTS5 first.
-        let mut c1 = make_chunk(10, 500, "patient creatinine 112", vec![], 0);
-        let mut c2 = make_chunk(11, 500, "patient hemoglobin 140", vec![], 1);
+        let c1 = make_chunk(10, 500, "patient creatinine 112", vec![], 0);
+        let c2 = make_chunk(11, 500, "patient hemoglobin 140", vec![], 1);
         store
             .store_chunks(&[c1.clone(), c2.clone()])
             .expect("phase 1");
@@ -345,20 +392,57 @@ mod tests {
         assert_eq!(bm25.search("creatinine", 5).expect("bm25").len(), 1);
         assert!(store.search(&[1.0, 0.0], 5, 0.0).expect("vec").is_empty());
 
-        // Phase 2: upsert embeddings onto the same chunk IDs.
-        c1.embedding = vec![1.0, 0.0];
-        c2.embedding = vec![0.0, 1.0];
-        store.store_chunks(&[c1, c2]).expect("phase 2");
+        // Phase 2: backfill embeddings in place without touching content or FTS5.
+        let unembedded = store.get_unembedded_chunks().expect("unembedded");
+        assert_eq!(unembedded.len(), 2);
+        let updated = store
+            .update_embeddings(&[(c1.id, vec![1.0, 0.0]), (c2.id, vec![0.0, 1.0])])
+            .expect("phase 2 embedding-only update");
+        assert_eq!(updated, 2);
+        assert!(store.get_unembedded_chunks().expect("none left").is_empty());
 
         // Both vector and FTS5 searches work with no duplicate rows.
-        let vec_hits = store.search(&[1.0, 0.0], 5, 0.5).expect("vec after upsert");
+        let vec_hits = store.search(&[1.0, 0.0], 5, 0.5).expect("vec after update");
         assert_eq!(vec_hits.len(), 1);
         assert_eq!(vec_hits[0].chunk_id, Uuid::from_u128(10));
         assert_eq!(
             bm25.search("creatinine", 5)
-                .expect("bm25 after upsert")
+                .expect("bm25 after update")
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn search_short_circuits_empty_or_zero_k_and_tie_breaks_deterministically() {
+        let db = make_db();
+        let store = VectorStore::new(db);
+
+        // Insert tied chunks in reverse UUID order to exercise `select_nth_unstable_by`
+        // + deterministic `id` tie-breaking.
+        for id in [50_u128, 10, 40, 20, 30] {
+            let chunk = make_chunk(id, 100, &format!("chunk {id}"), vec![1.0, 0.0], 0);
+            store.store_chunk(&chunk).expect("store");
+        }
+
+        assert!(
+            store
+                .search(&[1.0, 0.0], 0, 0.0)
+                .expect("zero k")
+                .is_empty()
+        );
+        assert!(store.search(&[], 5, 0.0).expect("empty query").is_empty());
+
+        let top3 = store.search(&[1.0, 0.0], 3, 0.5).expect("top 3");
+        let ids: Vec<Uuid> = top3.iter().map(|r| r.chunk_id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                Uuid::from_u128(10),
+                Uuid::from_u128(20),
+                Uuid::from_u128(30)
+            ],
+            "equal-score ties must select and order deterministically by id"
         );
     }
 }

@@ -100,6 +100,31 @@ pub fn strip_leading_think_block(content: &str) -> &str {
     content
 }
 
+/// Return the byte offset in `s` where a trailing partial ASCII case-insensitive
+/// prefix of any reasoning open/close tag begins, or `s.len()` if none.
+///
+/// Only triggers when `s` literally ends with `<` followed by a valid tag
+/// prefix (at most 9 bytes, e.g. `</thought` minus `>`), so normal text
+/// flushes immediately with zero latency.
+fn trailing_tag_prefix_start(s: &str) -> usize {
+    const TAGS: [&str; 4] = [THINK_OPEN, THINK_CLOSE, THOUGHT_OPEN, THOUGHT_CLOSE];
+    let max_prefix = TAGS.iter().map(|t| t.len() - 1).max().unwrap_or(0);
+    let search_from = s.len().saturating_sub(max_prefix);
+    let bytes = s.as_bytes();
+    for i in search_from..bytes.len() {
+        if bytes[i] == b'<' {
+            let tail = &s[i..];
+            if TAGS
+                .iter()
+                .any(|tag| tail.len() < tag.len() && is_prefix_ascii_ci(tag, tail))
+            {
+                return i;
+            }
+        }
+    }
+    s.len()
+}
+
 /// State of a [`ThinkFilter`].
 #[derive(Default)]
 enum ThinkState {
@@ -112,12 +137,22 @@ enum ThinkState {
     /// (kept to at most `close_tag.len() - 1` bytes so a closing tag split
     /// across deltas is still matched). Discarded content — never emitted.
     Thinking { close_tag: &'static str },
-    /// Reasoning block closed; `buf` holds the whitespace run directly after
-    /// the closing tag until the first non-whitespace answer character arrives
-    /// (mirrors the `trim_start` in [`strip_leading_think_block`]).
+    /// Reasoning block closed; `buf` holds any not-yet-scanned remainder until
+    /// the first non-whitespace answer character arrives (mirrors `trim_start`
+    /// in [`strip_leading_think_block`]). Whitespace-only buffers are cleared
+    /// immediately so memory stays O(1).
     AnswerWhitespace,
-    /// Not a thinking stream, or stripping complete — everything passes.
-    Passthrough,
+    /// Not a leading-tag stream, or stripping complete — text flows immediately.
+    /// When `watch_stray_close` is `true` (we entered Passthrough directly from
+    /// `Undecided`), we watch for an unpaired closing `</think>` / `</thought>`
+    /// (prompt-injected opening tag) without buffering ordinary text: only a
+    /// trailing `<` prefix of a reasoning tag (≤9 bytes) is ever held across
+    /// deltas. Paired mid-text `<think>...</think>` blocks are preserved.
+    Passthrough {
+        watch_stray_close: bool,
+        seen_think_open: bool,
+        seen_thought_open: bool,
+    },
 }
 
 /// Streaming counterpart of [`strip_leading_think_block`]: feed it every
@@ -144,6 +179,10 @@ pub(super) struct ThinkFilter {
 pub(super) struct ThinkFilterOutput {
     pub(super) text: String,
     pub(super) reasoning_len: usize,
+    /// `true` when an unpaired closing `</think>` / `</thought>` was detected
+    /// in `Passthrough` (prompt-injected opening tag), signaling that any
+    /// previously emitted deltas were reasoning and should be discarded.
+    pub(super) discard_prior: bool,
 }
 
 impl ThinkFilter {
@@ -156,6 +195,7 @@ impl ThinkFilter {
     pub(super) fn push(&mut self, text: &str) -> ThinkFilterOutput {
         self.buf.push_str(text);
         let mut reasoning_len = 0usize;
+        let mut discard_prior = false;
         loop {
             match self.state {
                 ThinkState::Undecided => {
@@ -193,15 +233,18 @@ impl ThinkFilter {
                         return ThinkFilterOutput {
                             text: String::new(),
                             reasoning_len,
+                            discard_prior,
                         };
                     }
-                    // Definitively not a leading tag — flush verbatim
-                    // (leading whitespace included, like the strip helper).
-                    self.state = ThinkState::Passthrough;
-                    return ThinkFilterOutput {
-                        text: std::mem::take(&mut self.buf),
-                        reasoning_len,
+                    // Definitively not a leading tag — switch to Passthrough
+                    // while still watching for a stray prompt-injected closing
+                    // tag (`</think>` / `</thought>` without a prior opening).
+                    self.state = ThinkState::Passthrough {
+                        watch_stray_close: true,
+                        seen_think_open: false,
+                        seen_thought_open: false,
                     };
+                    continue;
                 }
                 ThinkState::Thinking { close_tag } => {
                     if let Some(pos) = find_ascii_ci(&self.buf, close_tag) {
@@ -221,31 +264,105 @@ impl ThinkFilter {
                     return ThinkFilterOutput {
                         text: String::new(),
                         reasoning_len,
+                        discard_prior,
                     };
                 }
                 ThinkState::AnswerWhitespace => match self.buf.find(|c: char| !c.is_whitespace()) {
                     Some(i) => {
                         self.buf.drain(..i);
-                        self.state = ThinkState::Passthrough;
+                        self.state = ThinkState::Passthrough {
+                            watch_stray_close: false,
+                            seen_think_open: false,
+                            seen_thought_open: false,
+                        };
                         return ThinkFilterOutput {
                             text: std::mem::take(&mut self.buf),
                             reasoning_len,
+                            discard_prior,
                         };
                     }
-                    // Whitespace-only so far — hold until the answer starts
-                    // (a pure-whitespace remainder is dropped, like the
-                    // strip helper's trim_start).
+                    // Whitespace-only so far — all of it is discarded once the
+                    // answer starts (or on finish), so clear immediately to keep
+                    // buffer memory O(1).
                     None => {
+                        self.buf.clear();
                         return ThinkFilterOutput {
                             text: String::new(),
                             reasoning_len,
+                            discard_prior,
                         };
                     }
                 },
-                ThinkState::Passthrough => {
+                ThinkState::Passthrough {
+                    watch_stray_close: false,
+                    ..
+                } => {
                     return ThinkFilterOutput {
                         text: std::mem::take(&mut self.buf),
                         reasoning_len,
+                        discard_prior,
+                    };
+                }
+                ThinkState::Passthrough {
+                    watch_stray_close: true,
+                    ref mut seen_think_open,
+                    ref mut seen_thought_open,
+                } => {
+                    // Check for an earliest unpaired closing tag (`</think>` or
+                    // `</thought>`) that is NOT preceded by a matching opening tag.
+                    let mut stray: Option<(usize, usize)> = None;
+                    for (open, close, seen_open) in [
+                        (THINK_OPEN, THINK_CLOSE, *seen_think_open),
+                        (THOUGHT_OPEN, THOUGHT_CLOSE, *seen_thought_open),
+                    ] {
+                        if !seen_open
+                            && let Some(close_pos) = find_ascii_ci(&self.buf, close)
+                            && find_ascii_ci(&self.buf[..close_pos], open).is_none()
+                        {
+                            let end = close_pos + close.len();
+                            stray = Some(match stray {
+                                Some((prev_pos, prev_end)) if prev_pos <= close_pos => {
+                                    (prev_pos, prev_end)
+                                }
+                                _ => (close_pos, end),
+                            });
+                        }
+                    }
+
+                    if let Some((close_pos, end)) = stray {
+                        reasoning_len += close_pos;
+                        discard_prior = true;
+                        self.buf.drain(..end);
+                        self.state = ThinkState::AnswerWhitespace;
+                        continue;
+                    }
+
+                    // Flush everything up to any trailing partial `<...` prefix
+                    // of a reasoning tag (zero buffering for ordinary text).
+                    let flush_end = trailing_tag_prefix_start(&self.buf);
+                    if flush_end == 0 {
+                        return ThinkFilterOutput {
+                            text: String::new(),
+                            reasoning_len,
+                            discard_prior,
+                        };
+                    }
+                    let flushed = &self.buf[..flush_end];
+                    if !*seen_think_open && find_ascii_ci(flushed, THINK_OPEN).is_some() {
+                        *seen_think_open = true;
+                    }
+                    if !*seen_thought_open && find_ascii_ci(flushed, THOUGHT_OPEN).is_some() {
+                        *seen_thought_open = true;
+                    }
+                    let out = if flush_end == self.buf.len() {
+                        std::mem::take(&mut self.buf)
+                    } else {
+                        self.buf.drain(..flush_end).collect()
+                    };
+                    return ThinkFilterOutput {
+                        text: out,
+                        reasoning_len,
+                        discard_prior,
                     };
                 }
             }
@@ -257,9 +374,16 @@ impl ThinkFilter {
     /// whitespace-only answer remainder are discarded — matching
     /// [`strip_leading_think_block`]. Afterwards the filter passes through.
     pub(super) fn finish(&mut self) -> String {
-        let was_undecided = matches!(self.state, ThinkState::Undecided);
-        self.state = ThinkState::Passthrough;
-        if was_undecided {
+        let should_flush = matches!(
+            self.state,
+            ThinkState::Undecided | ThinkState::Passthrough { .. }
+        );
+        self.state = ThinkState::Passthrough {
+            watch_stray_close: false,
+            seen_think_open: false,
+            seen_thought_open: false,
+        };
+        if should_flush {
             std::mem::take(&mut self.buf)
         } else {
             self.buf.clear();
@@ -322,12 +446,19 @@ where
                                 len: out.reasoning_len,
                             }));
                         }
+                        if out.discard_prior {
+                            this.queue.push_back(Ok(StreamChunk::ResetContent));
+                        }
                         if !out.text.is_empty() {
                             this.queue
                                 .push_back(Ok(StreamChunk::Delta { text: out.text }));
                         }
                     }
-                    Ok(marker @ (StreamChunk::Usage(_) | StreamChunk::Done)) => {
+                    Ok(
+                        marker @ (StreamChunk::FinishReason { .. }
+                        | StreamChunk::Usage(_)
+                        | StreamChunk::Done),
+                    ) => {
                         // Terminal marker: any still-ambiguous held text is
                         // real content and must precede the marker.
                         let held = this.filter.finish();
@@ -434,6 +565,7 @@ mod tests {
             ThinkFilterOutput {
                 text: "Dear Dr. Smith,".into(),
                 reasoning_len: 0,
+                discard_prior: false,
             }
         );
         assert_eq!(
@@ -441,6 +573,7 @@ mod tests {
             ThinkFilterOutput {
                 text: " hi".into(),
                 reasoning_len: 0,
+                discard_prior: false,
             }
         );
         assert_eq!(f.finish(), "");
@@ -477,7 +610,8 @@ mod tests {
     #[test]
     fn filter_flushes_undecided_buffer_at_finish() {
         let mut f = ThinkFilter::new();
-        assert_eq!(f.push("hi <th").text, "hi <th"); // not a leading tag — immediate
+        assert_eq!(f.push("hi <th").text, "hi "); // holds only the partial tag tail
+        assert_eq!(f.finish(), "<th"); // flushes cleanly at end of stream
         let mut f2 = ThinkFilter::new();
         assert_eq!(f2.push("  <thi").text, ""); // still ambiguous at end of stream
         assert_eq!(f2.finish(), "  <thi");
@@ -613,5 +747,81 @@ mod tests {
             .await;
         assert_eq!(out.len(), 1);
         assert!(matches!(out[0], Ok(StreamChunk::Done)));
+    }
+
+    #[tokio::test]
+    async fn stream_adapter_flushes_held_text_before_finish_reason_and_forwards_it() {
+        use futures_util::StreamExt;
+
+        let chunks: Vec<AppResult<StreamChunk>> = vec![
+            Ok(StreamChunk::Delta {
+                text: "  <thi".into(),
+            }),
+            Ok(StreamChunk::FinishReason {
+                reason: "length".into(),
+            }),
+            Ok(StreamChunk::Done),
+        ];
+        let out: Vec<AppResult<StreamChunk>> = ThinkStripStream::new(tokio_stream::iter(chunks))
+            .collect()
+            .await;
+        assert_eq!(out.len(), 3);
+        assert!(matches!(&out[0], Ok(StreamChunk::Delta { text }) if text == "  <thi"));
+        assert!(matches!(&out[1], Ok(StreamChunk::FinishReason { reason }) if reason == "length"));
+        assert!(matches!(out[2], Ok(StreamChunk::Done)));
+    }
+
+    #[test]
+    fn filter_clears_answer_whitespace_buffer_on_repeated_whitespace_chunks() {
+        let mut f = ThinkFilter::new();
+        assert_eq!(f.push("<think>r</think>").text, "");
+        for _ in 0..100 {
+            assert_eq!(f.push("   \n\t  ").text, "");
+            assert!(
+                f.buf.is_empty(),
+                "AnswerWhitespace must clear whitespace-only buffer to stay O(1)"
+            );
+        }
+        assert_eq!(f.push("  Answer").text, "Answer");
+        assert_eq!(f.finish(), "");
+    }
+
+    #[tokio::test]
+    async fn stream_adapter_handles_stray_prompt_injected_close_tag_with_reset_and_strips_tag() {
+        use futures_util::StreamExt;
+
+        // Prompt-injected `<think>` (model starts directly with reasoning and
+        // later emits a split `</think>` closing tag).
+        let chunks: Vec<AppResult<StreamChunk>> = vec![
+            Ok(StreamChunk::Delta {
+                text: "Let me plan </th".into(),
+            }),
+            Ok(StreamChunk::Delta {
+                text: "ink>\n\nFinal answer".into(),
+            }),
+            Ok(StreamChunk::Done),
+        ];
+        let out: Vec<AppResult<StreamChunk>> = ThinkStripStream::new(tokio_stream::iter(chunks))
+            .collect()
+            .await;
+
+        assert!(
+            out.iter()
+                .any(|c| matches!(c, Ok(StreamChunk::ResetContent))),
+            "stray closing tag must emit ResetContent: {out:?}"
+        );
+        // After ResetContent, only the clean answer follows (no raw `</think>`).
+        let reset_pos = out
+            .iter()
+            .position(|c| matches!(c, Ok(StreamChunk::ResetContent)))
+            .unwrap();
+        let after: String = out[reset_pos + 1..]
+            .iter()
+            .filter_map(|c| match c {
+                Ok(StreamChunk::Delta { text }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(after, "Final answer");
     }
 }

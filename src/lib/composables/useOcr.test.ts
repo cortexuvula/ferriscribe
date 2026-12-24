@@ -5,9 +5,11 @@ import type { OcrFileStatus } from '../components/OcrDropZone.svelte';
 // ── Mocks ───────────────────────────────────────────────────────────────────
 
 const mockOcrDocuments = vi.fn();
+const mockCancelOcrDocuments = vi.fn().mockResolvedValue(undefined);
 
 vi.mock('../api/ocr', () => ({
   ocrDocuments: (...args: unknown[]) => mockOcrDocuments(...args),
+  cancelOcrDocuments: (...args: unknown[]) => mockCancelOcrDocuments(...args),
 }));
 
 vi.mock('../api/invokeWithOfflineHandling', () => ({
@@ -161,7 +163,7 @@ describe('useOcr', () => {
     expect(console.error).toHaveBeenCalled();
   });
 
-  it('an OfflineCancelled rejection is not logged as an error', async () => {
+  it('an OfflineCancelled rejection is not logged as an error and explains cancellation', async () => {
     const { OfflineCancelled } = await import('../api/invokeWithOfflineHandling');
     mockOcrDocuments.mockRejectedValue(new OfflineCancelled('cancel'));
     const ocr = useOcr();
@@ -170,6 +172,7 @@ describe('useOcr', () => {
     await flush();
 
     expect(ocr.ocrFiles[0].status).toBe('error');
+    expect(ocr.ocrFiles[0].error).toBe('Cancelled (server offline)');
     expect(console.error).not.toHaveBeenCalled();
   });
 
@@ -231,5 +234,195 @@ describe('useOcr', () => {
     await flush();
     expect(ocr.ocrLoading).toBe(false);
     expect(ocr.ocrText).toBe('--- patient-b.pdf ---\nPATIENT B TEXT');
+  });
+
+  it('M2: same-basename files in one batch match by path without colliding (even out of order)', async () => {
+    mockOcrDocuments.mockResolvedValue([
+      { filename: 'labs.pdf', path: '/dirB/labs.pdf', text: 'Folder B labs', page_count: 2 },
+      { filename: 'labs.pdf', path: '/dirA/labs.pdf', text: 'Folder A labs', page_count: 1 },
+    ]);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/dirA/labs.pdf', '/dirB/labs.pdf']);
+    await flush();
+
+    expect(ocr.ocrFiles).toHaveLength(2);
+    const chipA = ocr.ocrFiles.find((f) => f.path === '/dirA/labs.pdf');
+    const chipB = ocr.ocrFiles.find((f) => f.path === '/dirB/labs.pdf');
+    expect(chipA?.text).toBe('Folder A labs');
+    expect(chipB?.text).toBe('Folder B labs');
+  });
+
+  it('M2: same-basename files in one batch fall back to FIFO queue when paths are omitted or canonicalized', async () => {
+    mockOcrDocuments.mockResolvedValue([
+      {
+        filename: 'labs.pdf',
+        path: '/private/var/dirA/labs.pdf',
+        text: 'First labs',
+        page_count: 1,
+      },
+      {
+        filename: 'labs.pdf',
+        path: '/private/var/dirB/labs.pdf',
+        text: 'Second labs',
+        page_count: 3,
+      },
+    ]);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/var/dirA/labs.pdf', '/var/dirB/labs.pdf']);
+    await flush();
+
+    expect(ocr.ocrFiles[0].text).toBe('First labs');
+    expect(ocr.ocrFiles[1].text).toBe('Second labs');
+  });
+
+  it('M1: OcrPageResult with error marks chip as error and excludes it from ocrText', async () => {
+    mockOcrDocuments.mockResolvedValue([
+      {
+        filename: 'good.pdf',
+        path: '/tmp/good.pdf',
+        text: 'Valid labs',
+        page_count: 2,
+        error: null,
+      },
+      {
+        filename: 'huge.pdf',
+        path: '/tmp/huge.pdf',
+        text: '',
+        page_count: 0,
+        error: 'File too large (120 MB)',
+      },
+    ]);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/tmp/good.pdf', '/tmp/huge.pdf']);
+    await flush();
+
+    const good = ocr.ocrFiles.find((f) => f.filename === 'good.pdf');
+    const huge = ocr.ocrFiles.find((f) => f.filename === 'huge.pdf');
+    expect(good?.status).toBe('done');
+    expect(huge?.status).toBe('error');
+    expect(huge?.error).toBe('File too large (120 MB)');
+    expect(ocr.ocrText).toBe('--- good.pdf ---\nValid labs');
+  });
+
+  it('exposes ocrTextOverride getter for edited preview propagation', async () => {
+    mockOcrDocuments.mockResolvedValue([result('note.pdf', '100 mg')]);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/tmp/note.pdf']);
+    await flush();
+    expect(ocr.ocrTextOverride).toBeNull();
+
+    ocr.handleOcrTextChange('--- note.pdf ---\n10 mg');
+    expect(ocr.ocrTextOverride).toBe('--- note.pdf ---\n10 mg');
+
+    ocr.clearOcr();
+    expect(ocr.ocrTextOverride).toBeNull();
+  });
+
+  it('preserves manual PHI redactions when dismissing an unrelated error chip', async () => {
+    mockOcrDocuments.mockResolvedValue([
+      { filename: 'consult.pdf', path: '/tmp/consult.pdf', text: 'John Doe - Metformin 1000 mg', page_count: 1, error: null },
+      { filename: 'bad.pdf', path: '/tmp/bad.pdf', text: '', page_count: 0, error: 'Corrupt PDF' },
+    ]);
+    const ocr = useOcr();
+    ocr.handleOcrFilesSelected(['/tmp/consult.pdf', '/tmp/bad.pdf']);
+    await flush();
+
+    ocr.handleOcrTextChange('--- consult.pdf ---\n[REDACTED] - Metformin 500 mg');
+    const badId = ocr.ocrFiles.find((f) => f.filename === 'bad.pdf')!.id;
+    ocr.handleRemoveOcrFile(badId);
+
+    expect(ocr.ocrTextOverride).toBe('--- consult.pdf ---\n[REDACTED] - Metformin 500 mg');
+    expect(ocr.ocrTextDisplay).toBe('--- consult.pdf ---\n[REDACTED] - Metformin 500 mg');
+  });
+
+  it('reconciles manual PHI redactions into done chips when adding a new file or removing another done file', async () => {
+    mockOcrDocuments
+      .mockResolvedValueOnce([
+        result('consult.pdf', '--- Page 1 ---\nJohn Doe - Metformin 1000 mg\n\n--- Page 2 ---\nFollow up'),
+      ])
+      .mockResolvedValueOnce([result('labs.pdf', 'CBC normal')]);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/tmp/consult.pdf']);
+    await flush();
+
+    // Redact patient name and correct dosage in consult.pdf.
+    ocr.handleOcrTextChange(
+      '--- consult.pdf ---\n--- Page 1 ---\n[REDACTED] - Metformin 500 mg\n\n--- Page 2 ---\nFollow up',
+    );
+
+    // Dropping labs.pdf must preserve consult.pdf's redaction & Page markers.
+    ocr.handleOcrFilesSelected(['/tmp/labs.pdf']);
+    await flush();
+
+    expect(ocr.ocrTextDisplay).toContain('[REDACTED] - Metformin 500 mg');
+    expect(ocr.ocrTextDisplay).not.toContain('John Doe');
+    expect(ocr.ocrTextDisplay).toContain('--- Page 1 ---');
+    expect(ocr.ocrTextDisplay).toContain('--- labs.pdf ---\nCBC normal');
+
+    // Editing structured multi-file preview and removing labs.pdf keeps consult.pdf's edit.
+    ocr.handleOcrTextChange(
+      '--- consult.pdf ---\n--- Page 1 ---\n[REDACTED] - Metformin 250 mg\n\n--- labs.pdf ---\nCBC normal',
+    );
+    const labsId = ocr.ocrFiles.find((f) => f.filename === 'labs.pdf')!.id;
+    ocr.handleRemoveOcrFile(labsId);
+    expect(ocr.ocrTextDisplay).toBe('--- consult.pdf ---\n--- Page 1 ---\n[REDACTED] - Metformin 250 mg');
+  });
+
+  it('clearOcr() aborts the epoch AbortSignal forwarded to ocrDocuments', async () => {
+    const d = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    let capturedSignal: AbortSignal | undefined;
+    mockOcrDocuments.mockImplementation((_paths: string[], opts?: { signal?: AbortSignal }) => {
+      capturedSignal = opts?.signal;
+      return d.promise;
+    });
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/tmp/patient-a.pdf']);
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    ocr.clearOcr();
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // A subsequent batch receives a fresh non-aborted signal.
+    let secondSignal: AbortSignal | undefined;
+    mockOcrDocuments.mockImplementation((_paths: string[], opts?: { signal?: AbortSignal }) => {
+      secondSignal = opts?.signal;
+      return Promise.resolve([result('patient-b.pdf', 'ok')]);
+    });
+    ocr.handleOcrFilesSelected(['/tmp/patient-b.pdf']);
+    expect(secondSignal?.aborted).toBe(false);
+    await flush();
+  });
+
+  it('clearOcr() invokes cancelOcrDocuments only when an OCR batch is in flight', async () => {
+    const ocr = useOcr();
+
+    // Idle clear does not spam ocr_cancel IPC.
+    ocr.clearOcr();
+    expect(mockCancelOcrDocuments).not.toHaveBeenCalled();
+
+    // In-flight batch clear signals backend cancellation.
+    const d = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    mockOcrDocuments.mockReturnValueOnce(d.promise);
+    ocr.handleOcrFilesSelected(['/tmp/large-scan.pdf']);
+    expect(ocr.ocrLoading).toBe(true);
+
+    ocr.clearOcr();
+    expect(mockCancelOcrDocuments).toHaveBeenCalledTimes(1);
+
+    // Completed batch clear does not re-trigger ocr_cancel.
+    mockOcrDocuments.mockResolvedValueOnce([result('done.pdf', 'ok')]);
+    ocr.handleOcrFilesSelected(['/tmp/done.pdf']);
+    await flush();
+    expect(ocr.ocrLoading).toBe(false);
+
+    ocr.clearOcr();
+    expect(mockCancelOcrDocuments).toHaveBeenCalledTimes(1);
   });
 });

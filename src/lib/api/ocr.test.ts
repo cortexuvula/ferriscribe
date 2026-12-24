@@ -1,29 +1,43 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// Mock the offline-handling wrapper so we control the invoke result.
+// Mock the Tauri core invoke and offline-handling wrapper.
+const mockInvoke = vi.fn();
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
 const mockInvokeWithOfflineHandling = vi.fn();
 vi.mock('./invokeWithOfflineHandling', () => ({
   invokeWithOfflineHandling: (...args: unknown[]) => mockInvokeWithOfflineHandling(...args),
   OfflineCancelled: class OfflineCancelled extends Error {},
 }));
 
-import { ocrDocuments } from './ocr';
+import { ocrDocuments, cancelOcrDocuments } from './ocr';
 
 beforeEach(() => {
+  mockInvoke.mockReset();
   mockInvokeWithOfflineHandling.mockReset();
 });
 
 describe('ocr api', () => {
-  it('passes filePaths to ocr_documents command', async () => {
+  it('passes filePaths and recordingSaved: false to ocr_documents command', async () => {
     mockInvokeWithOfflineHandling.mockResolvedValue([
-      { filename: 'test.pdf', text: 'extracted text', page_count: 1 },
+      {
+        filename: 'test.pdf',
+        path: '/path/to/test.pdf',
+        text: 'extracted text',
+        page_count: 1,
+        error: null,
+      },
     ]);
 
     const results = await ocrDocuments(['/path/to/test.pdf']);
 
-    expect(mockInvokeWithOfflineHandling).toHaveBeenCalledWith('ocr_documents', {
-      filePaths: ['/path/to/test.pdf'],
-    });
+    expect(mockInvokeWithOfflineHandling).toHaveBeenCalledWith(
+      'ocr_documents',
+      { filePaths: ['/path/to/test.pdf'] },
+      { recordingSaved: false },
+    );
     expect(results).toHaveLength(1);
     expect(results[0].filename).toBe('test.pdf');
   });
@@ -37,5 +51,36 @@ describe('ocr api', () => {
   it('propagates errors from invokeWithOfflineHandling', async () => {
     mockInvokeWithOfflineHandling.mockRejectedValue(new Error('model not loaded'));
     await expect(ocrDocuments(['/path/to/img.png'])).rejects.toThrow('model not loaded');
+  });
+
+  it('forwards optional AbortSignal to invokeWithOfflineHandling', async () => {
+    mockInvokeWithOfflineHandling.mockResolvedValue([]);
+    const controller = new AbortController();
+
+    await ocrDocuments(['/path/to/scan.pdf'], { signal: controller.signal });
+
+    expect(mockInvokeWithOfflineHandling).toHaveBeenCalledWith(
+      'ocr_documents',
+      { filePaths: ['/path/to/scan.pdf'] },
+      { recordingSaved: false, signal: controller.signal },
+    );
+  });
+
+  it('cancelOcrDocuments invokes ocr_cancel', async () => {
+    mockInvoke.mockResolvedValue(1);
+
+    await cancelOcrDocuments();
+
+    expect(mockInvoke).toHaveBeenCalledWith('ocr_cancel');
+  });
+
+  it('cancelOcrDocuments swallows invoke errors cleanly with sanitizedErr', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockInvoke.mockRejectedValue(new Error('/Users/doc/JohnDoe_labs.pdf failed'));
+
+    await expect(cancelOcrDocuments()).resolves.toBeUndefined();
+
+    expect(warnSpy).toHaveBeenCalledWith('ocr_cancel failed:', 'unexpected error');
+    warnSpy.mockRestore();
   });
 });

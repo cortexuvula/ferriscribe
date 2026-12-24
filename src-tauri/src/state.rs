@@ -559,11 +559,18 @@ pub struct AppState {
     /// Mutex serializing content sync rounds (`run_sync`). Prevents
     /// concurrent pulls from racing on the cursor or interleaving merges.
     pub content_sync_lock: Arc<tokio::sync::Mutex<()>>,
-    /// The active chat stream: its id (echoed in every `chat-token` /
-    /// `chat-done` / `chat-error` payload so the frontend can filter stale
-    /// streams) and its cancellation token. Starting a new stream cancels
-    /// the previous worker; `chat_cancel_stream` cancels the current one.
-    pub chat_stream_cancel: Arc<tokio::sync::Mutex<Option<(String, CancellationToken)>>>,
+    /// The active chat stream: a backend-generated monotonic ownership id
+    /// (prevents a duplicate caller-supplied `stream_id` from clearing a
+    /// superseding stream's slot), the caller's `stream_id` (matched by
+    /// `chat_cancel_stream(Some(id))`), and its cancellation token. Starting a
+    /// new stream cancels the previous worker; `chat_cancel_stream` cancels
+    /// the current one. Uses `std::sync::Mutex` (never held across `.await`)
+    /// so RAII `Drop` cleanup is synchronous and deterministic.
+    pub chat_stream_cancel: Arc<std::sync::Mutex<Option<(u64, String, CancellationToken)>>>,
+    /// Active `chat_with_agent` cancellation tokens keyed by a backend-generated
+    /// monotonic id. Entries are removed on exit/drop via an RAII guard;
+    /// `chat_cancel_stream(None)` and coordinated quit cancel every active run.
+    pub chat_agent_cancels: Arc<std::sync::Mutex<HashMap<u64, CancellationToken>>>,
     /// Cancellation token for the active standalone Letter Writer generation
     /// (`generate_letter_from_document`). Also serves as the backend concurrency
     /// guard: `Some(token)` while a run is in flight (rejecting overlapping
@@ -1637,10 +1644,10 @@ impl AppState {
             }
         });
 
-        // Initialize the agent orchestrator. RAG tools (RagSearchTool) are
-        // instantiated lazily by chat.rs when the user invokes a RAG-dependent
-        // agent flow — no eager RAG subsystem initialization needed here.
-        let tool_registry = ToolRegistry::with_defaults();
+        // Initialize the agent orchestrator with the four genuinely wired
+        // offline clinical tools (omitting the unconfigured `RagSearchTool`
+        // stub; attached chat documents use `state.chat_doc_index` instead).
+        let tool_registry = ToolRegistry::with_offline_clinical_tools();
         let orchestrator = AgentOrchestrator::new(tool_registry);
 
         let edit_coordinator = Arc::new(crate::edit_coordinator::EditCoordinator::new(Arc::clone(
@@ -1679,7 +1686,8 @@ impl AppState {
             local_stt_provider,
             http_client,
             content_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
-            chat_stream_cancel: Arc::new(tokio::sync::Mutex::new(None)),
+            chat_stream_cancel: Arc::new(std::sync::Mutex::new(None)),
+            chat_agent_cancels: Arc::new(std::sync::Mutex::new(HashMap::new())),
             letter_writer_cancel: Arc::new(std::sync::Mutex::new(None)),
             content_sse_cancel: Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: Arc::new(std::sync::Mutex::new(None)),

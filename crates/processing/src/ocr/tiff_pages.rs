@@ -16,7 +16,7 @@ use tiff::ColorType as TiffColorType;
 use tiff::decoder::{BufferLayoutPreference, Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
 
-use super::OcrError;
+use super::{MAX_IMAGE_OCR_DIM, OcrError};
 
 /// Maximum decoded pixel buffer size per TIFF frame (128 MiB).
 const MAX_TIFF_DECODING_BUFFER_BYTES: usize = 128 * 1024 * 1024;
@@ -24,14 +24,34 @@ const MAX_TIFF_DECODING_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TIFF_INTERMEDIATE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum single IFD tag value size (1 MiB).
 const MAX_TIFF_IFD_VALUE_BYTES: usize = 1024 * 1024;
-/// Maximum pixel count per frame (100 megapixels) to prevent OOM during RGB/PNG
-/// expansion on malicious or corrupt dimensions.
+/// Maximum pixel count per frame (100 megapixels for 1-channel bilevel/gray
+/// faxes; palette RGB expansion is further bounded to fit 128 MiB).
 const MAX_TIFF_FRAME_PIXELS: u64 = 100_000_000;
+/// Maximum pixel count for palette-indexed frames expanded to 24-bit RGB
+/// (≤ 128 MiB decoded RGB output).
+const MAX_TIFF_PALETTE_PIXELS: u64 = (MAX_TIFF_DECODING_BUFFER_BYTES / 3) as u64;
 /// Hard ceiling when counting trailing IFDs past `max_pages` so a malformed
 /// file cannot spin indefinitely (on top of `tiff`'s IFD cycle detector).
 const MAX_COUNTED_IFDS: usize = 10_000;
 
+/// Outcome of advancing [`TiffPageDecoder::next_page_step`] by one frame.
+pub(super) enum TiffPageStep {
+    /// Successfully decoded 1-based page `page_num` into PNG bytes.
+    Page(usize, Vec<u8>),
+    /// Frame `page_num` failed to decode. `can_continue` is `true` when the
+    /// IFD chain is still intact (only pixel/color decode failed) and further
+    /// frames may still be readable.
+    FrameDecodeError {
+        page_num: usize,
+        error: OcrError,
+        can_continue: bool,
+    },
+    /// No further frames within `max_pages`.
+    Done,
+}
+
 /// Result of decoding a single- or multi-page TIFF into in-memory PNG frames.
+#[cfg(test)]
 pub(super) struct DecodedTiffPages {
     /// `(1-based page number, PNG bytes)` for up to `max_pages` decoded frames.
     pub pages: Vec<(usize, Vec<u8>)>,
@@ -40,68 +60,147 @@ pub(super) struct DecodedTiffPages {
     pub total_pages: usize,
 }
 
-/// Decode up to `max_pages` frames of a TIFF byte slice into RGB/RGBA PNGs.
+/// Lazy, frame-by-frame multi-page TIFF decoder.
 ///
-/// Frames beyond `max_pages` are NOT pixel-decoded — only their IFD headers
-/// are traversed so `total_pages` can be reported accurately in a truncation
-/// notice without wasting memory or CPU.
-pub(super) fn decode_tiff_pages(
-    raw: &[u8],
+/// Decodes at most one frame's PNG bytes into RAM at a time so callers can OCR
+/// each frame and drop its PNG before decoding the next, and abort immediately
+/// on offline errors without decoding trailing frames.
+pub(super) struct TiffPageDecoder {
+    decoder: Decoder<Cursor<Vec<u8>>>,
     max_pages: usize,
-) -> Result<DecodedTiffPages, OcrError> {
-    let mut limits = Limits::default();
-    limits.decoding_buffer_size = MAX_TIFF_DECODING_BUFFER_BYTES;
-    limits.intermediate_buffer_size = MAX_TIFF_INTERMEDIATE_BUFFER_BYTES;
-    limits.ifd_value_size = MAX_TIFF_IFD_VALUE_BYTES;
+    decoded_pages: usize,
+    total_pages: usize,
+    current_ready: bool,
+}
 
-    let mut decoder = Decoder::new(Cursor::new(raw))
-        .map_err(|e| OcrError::ReadError(format!("TIFF decode: {e}")))?
-        .with_limits(limits);
+impl TiffPageDecoder {
+    /// Open a TIFF buffer for lazy frame-by-frame decoding with strict memory
+    /// limits.
+    pub(super) fn open(raw: Vec<u8>, max_pages: usize) -> Result<Self, OcrError> {
+        let mut limits = Limits::default();
+        limits.decoding_buffer_size = MAX_TIFF_DECODING_BUFFER_BYTES;
+        limits.intermediate_buffer_size = MAX_TIFF_INTERMEDIATE_BUFFER_BYTES;
+        limits.ifd_value_size = MAX_TIFF_IFD_VALUE_BYTES;
 
-    let mut pages = Vec::new();
-    let mut total_pages: usize = 0;
+        let decoder = Decoder::new(Cursor::new(raw))
+            .map_err(|e| OcrError::ReadError(format!("TIFF decode: {e}")))?
+            .with_limits(limits);
 
-    loop {
-        total_pages += 1;
-        let page_num = total_pages;
+        Ok(Self {
+            decoder,
+            max_pages,
+            decoded_pages: 0,
+            total_pages: 0,
+            current_ready: true,
+        })
+    }
 
-        if pages.len() < max_pages {
-            let png_bytes = decode_current_frame_to_png(&mut decoder, page_num)?;
-            pages.push((page_num, png_bytes));
+    /// True if this TIFF contains more than one IFD frame (known immediately
+    /// after opening frame 1).
+    pub(super) fn is_multipage(&self) -> bool {
+        self.decoder.more_images()
+    }
+
+    /// Decode the next TIFF frame (up to `max_pages`) into an in-memory PNG,
+    /// always accounting for the frame in `total_pages` even when pixel decode
+    /// or `next_image()` fails so mid-document failures never vanish silently.
+    pub(super) fn next_page_step(&mut self) -> TiffPageStep {
+        if !self.current_ready || self.decoded_pages >= self.max_pages {
+            return TiffPageStep::Done;
         }
 
-        if !decoder.more_images() || total_pages >= MAX_COUNTED_IFDS {
-            break;
+        if self.decoded_pages > 0 {
+            if !self.decoder.more_images() || self.total_pages >= MAX_COUNTED_IFDS {
+                self.current_ready = false;
+                return TiffPageStep::Done;
+            }
+            if let Err(e) = self.decoder.next_image() {
+                self.current_ready = false;
+                let failed_page = self.total_pages + 1;
+                self.total_pages = failed_page;
+                return TiffPageStep::FrameDecodeError {
+                    page_num: failed_page,
+                    error: OcrError::ReadError(format!("TIFF frame {failed_page}: {e}")),
+                    can_continue: false,
+                };
+            }
         }
-        if let Err(e) = decoder.next_image() {
-            if pages.len() >= max_pages {
-                // Already decoded `max_pages` frames; a corrupt trailing IFD
-                // past the cap must not discard the valid pages already read.
+
+        let page_num = self.total_pages + 1;
+        self.total_pages = page_num;
+        self.decoded_pages += 1;
+
+        let can_continue = self.decoded_pages < self.max_pages
+            && self.decoder.more_images()
+            && self.total_pages < MAX_COUNTED_IFDS;
+        self.current_ready = can_continue;
+
+        match decode_current_frame_to_png(&mut self.decoder, page_num) {
+            Ok(png_bytes) => TiffPageStep::Page(page_num, png_bytes),
+            Err(error) => TiffPageStep::FrameDecodeError {
+                page_num,
+                error,
+                can_continue,
+            },
+        }
+    }
+
+    /// Convenience wrapper used by single-frame callers and unit tests.
+    pub(super) fn next_page(&mut self) -> Result<Option<(usize, Vec<u8>)>, OcrError> {
+        match self.next_page_step() {
+            TiffPageStep::Page(page_num, png) => Ok(Some((page_num, png))),
+            TiffPageStep::FrameDecodeError { error, .. } => Err(error),
+            TiffPageStep::Done => Ok(None),
+        }
+    }
+
+    /// Count any remaining trailing IFD headers past `max_pages` without
+    /// pixel-decoding them, returning the true total frame count for truncation
+    /// notices. A corrupt trailing IFD past `max_pages` does not discard the
+    /// frames already decoded (#87.10).
+    pub(super) fn finish_total_pages(&mut self) -> usize {
+        while self.decoder.more_images() && self.total_pages < MAX_COUNTED_IFDS {
+            if self.decoder.next_image().is_err() {
                 tracing::warn!(
-                    decoded_pages = pages.len(),
-                    counted_pages = total_pages,
-                    failed_frame = page_num + 1,
+                    decoded_pages = self.decoded_pages,
+                    counted_pages = self.total_pages,
+                    failed_frame = self.total_pages + 1,
                     "OCR: corrupt trailing TIFF IFD past page cap; keeping decoded pages"
                 );
                 // `more_images()` was true, so at least one additional frame
                 // existed past `total_pages`; record it so callers still emit
                 // the truncation notice when `total_pages == max_pages`.
-                total_pages += 1;
+                self.total_pages += 1;
                 break;
             }
-            return Err(OcrError::ReadError(format!(
-                "TIFF frame {}: {e}",
-                page_num + 1
-            )));
+            self.total_pages += 1;
         }
+        self.total_pages
     }
+}
 
+/// Decode up to `max_pages` frames of a TIFF byte slice into RGB/RGBA PNGs.
+///
+/// Frames beyond `max_pages` are NOT pixel-decoded — only their IFD headers
+/// are traversed so `total_pages` can be reported accurately in a truncation
+/// notice without wasting memory or CPU.
+#[cfg(test)]
+pub(super) fn decode_tiff_pages(
+    raw: &[u8],
+    max_pages: usize,
+) -> Result<DecodedTiffPages, OcrError> {
+    let mut stream = TiffPageDecoder::open(raw.to_vec(), max_pages)?;
+    let mut pages = Vec::new();
+    while let Some(page) = stream.next_page()? {
+        pages.push(page);
+    }
+    let total_pages = stream.finish_total_pages();
     Ok(DecodedTiffPages { pages, total_pages })
 }
 
 /// Decode the decoder's current TIFF frame into an 8-bit RGB or RGBA PNG.
-fn decode_current_frame_to_png(
-    decoder: &mut Decoder<Cursor<&[u8]>>,
+fn decode_current_frame_to_png<R: std::io::Read + std::io::Seek>(
+    decoder: &mut Decoder<R>,
     page_num: usize,
 ) -> Result<Vec<u8>, OcrError> {
     let (width, height) = decoder
@@ -145,7 +244,7 @@ fn decode_current_frame_to_png(
         )));
     }
 
-    let dynamic = decoding_result_to_rgb_or_rgba(
+    let dynamic = decoding_result_to_ocr_image(
         buffer,
         color_type,
         width,
@@ -155,6 +254,18 @@ fn decode_current_frame_to_png(
         page_num,
     )?;
 
+    // Downscale oversized TIFF frames (matching non-TIFF MAX_IMAGE_OCR_DIM)
+    // before PNG encoding to bound RAM and VLM request payloads.
+    let dynamic = if dynamic.width() > MAX_IMAGE_OCR_DIM || dynamic.height() > MAX_IMAGE_OCR_DIM {
+        dynamic.resize(
+            MAX_IMAGE_OCR_DIM,
+            MAX_IMAGE_OCR_DIM,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        dynamic
+    };
+
     let mut png_bytes = Vec::new();
     dynamic
         .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
@@ -162,9 +273,10 @@ fn decode_current_frame_to_png(
     Ok(png_bytes)
 }
 
-/// Convert a decoded TIFF buffer + color type into an 8-bit RGB or RGBA
-/// `DynamicImage` suitable for PNG encoding and vision-model ingestion.
-fn decoding_result_to_rgb_or_rgba(
+/// Convert a decoded TIFF buffer + color type into an 8-bit grayscale, RGB, or
+/// RGBA `DynamicImage` suitable for PNG encoding and vision-model ingestion.
+/// Grayscale frames stay 8-bit `ImageLuma8` (3× less RAM and smaller PNGs).
+fn decoding_result_to_ocr_image(
     result: DecodingResult,
     color_type: TiffColorType,
     width: u32,
@@ -181,27 +293,24 @@ fn decoding_result_to_rgb_or_rgba(
     match (color_type, result) {
         // 1-, 2-, and 4-bit grayscale (1-bit bilevel is the dominant fax format).
         // `tiff` already inverts `PhotometricInterpretation::WhiteIsZero`.
+        // Keep as 8-bit Luma8 (valid grayscale PNG) to avoid a 3× RGB expansion.
         (TiffColorType::Gray(bits @ (1 | 2 | 4)), DecodingResult::U8(buf)) => {
             let expanded = expand_sub_byte_gray(bits, width, height, &buf)
                 .ok_or_else(|| frame_err("truncated sub-byte grayscale data"))?;
             let gray = GrayImage::from_raw(width, height, expanded)
                 .ok_or_else(|| frame_err("invalid expanded gray buffer size"))?;
-            Ok(DynamicImage::ImageRgb8(
-                DynamicImage::ImageLuma8(gray).to_rgb8(),
-            ))
+            Ok(DynamicImage::ImageLuma8(gray))
         }
         (TiffColorType::Gray(8), DecodingResult::U8(buf)) => {
             let gray = GrayImage::from_raw(width, height, buf)
                 .ok_or_else(|| frame_err("invalid 8-bit gray buffer size"))?;
-            Ok(DynamicImage::ImageRgb8(
-                DynamicImage::ImageLuma8(gray).to_rgb8(),
-            ))
+            Ok(DynamicImage::ImageLuma8(gray))
         }
         (TiffColorType::Gray(16), DecodingResult::U16(buf)) => {
             let gray16 = ImageBuffer::<Luma<u16>, Vec<u16>>::from_raw(width, height, buf)
                 .ok_or_else(|| frame_err("invalid 16-bit gray buffer size"))?;
-            Ok(DynamicImage::ImageRgb8(
-                DynamicImage::ImageLuma16(gray16).to_rgb8(),
+            Ok(DynamicImage::ImageLuma8(
+                DynamicImage::ImageLuma16(gray16).into_luma8(),
             ))
         }
         (TiffColorType::GrayA(8), DecodingResult::U8(buf)) => {
@@ -312,6 +421,11 @@ fn decode_palette_frame(
     let pixel_count = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| frame_err("dimensions overflow"))?;
+    if (pixel_count as u64) > MAX_TIFF_PALETTE_PIXELS {
+        return Err(frame_err(
+            "palette frame dimensions exceed RGB memory limit",
+        ));
+    }
     if !cmap.len().is_multiple_of(3) || cmap.is_empty() {
         return Err(frame_err("invalid ColorMap tag length"));
     }
@@ -578,5 +692,57 @@ pub(super) mod tests {
         assert_eq!(img.get_pixel(1, 0).0, [0x00, 0xFF, 0x00]);
         assert_eq!(img.get_pixel(2, 0).0, [0x00, 0x00, 0xFF]);
         assert_eq!(img.get_pixel(3, 0).0, [0x80, 0x80, 0x80]);
+    }
+
+    #[test]
+    fn oversized_grayscale_tiff_stays_luma8_and_downscales_to_max_dim() {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut cursor).expect("create tiff encoder");
+            let w = MAX_IMAGE_OCR_DIM + 200; // 4296 > 4096
+            let h = 4u32;
+            let pixels = vec![128u8; (w * h) as usize];
+            encoder
+                .write_image::<Gray8>(w, h, &pixels)
+                .expect("write oversized gray8 tiff");
+        }
+        let decoded = decode_tiff_pages(&cursor.into_inner(), 10).expect("decode oversized gray");
+        assert_eq!(decoded.pages.len(), 1);
+        let img = image::load_from_memory_with_format(&decoded.pages[0].1, image::ImageFormat::Png)
+            .expect("valid PNG");
+        assert!(
+            matches!(img, DynamicImage::ImageLuma8(_)),
+            "grayscale TIFF must encode as 8-bit Luma8 PNG without 3x RGB expansion"
+        );
+        assert!(
+            img.width() <= MAX_IMAGE_OCR_DIM && img.height() <= MAX_IMAGE_OCR_DIM,
+            "oversized TIFF must downscale to <= {MAX_IMAGE_OCR_DIM}, got {}x{}",
+            img.width(),
+            img.height()
+        );
+    }
+
+    #[test]
+    fn next_page_step_accounts_for_corrupt_mid_document_ifd() {
+        let mut raw = build_synthetic_multipage_rgb_tiff(3);
+        // Truncate inside frame 2/3 so frame 1 decodes cleanly and frame 2 fails.
+        let keep = raw.len() / 2;
+        raw.truncate(keep);
+
+        let mut decoder = TiffPageDecoder::open(raw, 10).expect("open truncated 3-frame tiff");
+        assert!(decoder.is_multipage());
+
+        let first = decoder.next_page_step();
+        assert!(matches!(first, TiffPageStep::Page(1, _)));
+
+        let second = decoder.next_page_step();
+        assert!(
+            matches!(second, TiffPageStep::FrameDecodeError { page_num: 2, .. }),
+            "corrupt frame 2 must surface FrameDecodeError with page_num == 2"
+        );
+        assert!(
+            decoder.finish_total_pages() >= 2,
+            "total_pages must include the failed frame 2"
+        );
     }
 }

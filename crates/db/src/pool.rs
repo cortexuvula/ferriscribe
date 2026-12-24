@@ -28,7 +28,8 @@ fn apply_pragmas(conn: &Connection, policy: DurabilityPolicy) -> Result<(), rusq
         "PRAGMA journal_mode=WAL;
          PRAGMA foreign_keys=ON;
          PRAGMA busy_timeout=5000;
-         PRAGMA secure_delete=ON;",
+         PRAGMA secure_delete=ON;
+         PRAGMA temp_store=MEMORY;",
     )?;
     conn.pragma_update(None, "synchronous", policy.synchronous())
 }
@@ -243,5 +244,25 @@ mod tests {
             .query_row("PRAGMA secure_delete", [], |r| r.get(0))
             .expect("pragma secure_delete");
         assert_eq!(file_sd, 1, "secure_delete must be ON for file pools");
+    }
+
+    #[test]
+    fn temp_store_is_memory() {
+        // SQLite PRAGMA temp_store values: 0 = DEFAULT, 1 = FILE, 2 = MEMORY.
+        let mem_pool = create_memory_pool().expect("memory pool");
+        let mem_conn = mem_pool.get().expect("mem conn");
+        let mem_ts: i64 = mem_conn
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .expect("pragma temp_store");
+        assert_eq!(mem_ts, 2, "temp_store must be MEMORY for memory pools");
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("ts.db");
+        let file_pool = create_pool(&db_path, None).expect("file pool");
+        let file_conn = file_pool.get().expect("file conn");
+        let file_ts: i64 = file_conn
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .expect("pragma temp_store");
+        assert_eq!(file_ts, 2, "temp_store must be MEMORY for file pools");
     }
 }

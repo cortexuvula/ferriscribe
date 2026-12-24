@@ -700,18 +700,20 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
         return Err(QuitRefusal::ExportInFlight);
     }
 
-    // Step 3b — CANCEL pipelines, standalone generations, and the chat stream
-    // (accept-and-recover: fail_stuck_processing_sweep /
+    // Step 3b — CANCEL pipelines, standalone generations, chat streams, and
+    // active OCR batches (accept-and-recover: fail_stuck_processing_sweep /
     // encryption_pending_sweep / orphaned_wav_sweep pick the pieces up on next
     // boot).
     let pipelines = cancel_inflight_pipelines(state);
     let generations = cancel_inflight_generations(state);
-    let chat = cancel_active_chat_stream(state).await;
-    if pipelines > 0 || generations > 0 || chat {
+    let chat = cancel_active_chat_stream(state);
+    let ocr_batches = super::ocr::cancel_active_ocr_batches();
+    if pipelines > 0 || generations > 0 || chat || ocr_batches > 0 {
         tracing::info!(
             pipelines_cancelled = pipelines,
             generations_cancelled = generations,
             chat_cancelled = chat,
+            ocr_batches_cancelled = ocr_batches,
             "cancelled in-flight work before quit"
         );
     }
@@ -796,17 +798,39 @@ fn cancelled_pipeline_count(state: &AppState) -> usize {
         .unwrap_or(0)
 }
 
-/// Cancel the active chat stream, if any (same mechanism as
-/// `chat_cancel_stream`). Returns whether one was active.
-async fn cancel_active_chat_stream(state: &AppState) -> bool {
-    let slot = state.chat_stream_cancel.lock().await;
-    match slot.as_ref() {
-        Some((_id, token)) => {
-            token.cancel();
-            true
+/// Cancel the active chat stream and any in-flight agent runs (same mechanism
+/// as `chat_cancel_stream`). Returns whether any chat work was active.
+/// Recovers from poisoned cancel mutexes so cancellation still propagates
+/// after an unrelated panic.
+fn cancel_active_chat_stream(state: &AppState) -> bool {
+    let stream_cancelled = {
+        let slot = state.chat_stream_cancel.lock().unwrap_or_else(|e| {
+            tracing::warn!(poisoned = true, "chat stream cancel slot poisoned at quit");
+            e.into_inner()
+        });
+        match slot.as_ref() {
+            Some((_slot_id, _stream_id, token)) => {
+                token.cancel();
+                true
+            }
+            None => false,
         }
-        None => false,
-    }
+    };
+    let agent_cancelled = {
+        let tokens = state.chat_agent_cancels.lock().unwrap_or_else(|e| {
+            tracing::warn!(
+                poisoned = true,
+                "chat agent cancel registry poisoned at quit"
+            );
+            e.into_inner()
+        });
+        let any = !tokens.is_empty();
+        for token in tokens.values() {
+            token.cancel();
+        }
+        any
+    };
+    stream_cancelled || agent_cancelled
 }
 
 /// Step 6 + termination: final log line, then flush the non-blocking
@@ -969,7 +993,7 @@ mod tests {
         // provider registry stays empty: the settle path never resolves
         // a provider (sharing stop with an empty slot is a no-op).
         let db = std::sync::Arc::new(medical_db::Database::open_in_memory().expect("db"));
-        let tool_registry = medical_agents::tools::ToolRegistry::with_defaults();
+        let tool_registry = medical_agents::tools::ToolRegistry::with_offline_clinical_tools();
         let orchestrator = std::sync::Arc::new(
             medical_agents::orchestrator::AgentOrchestrator::new(tool_registry),
         );
@@ -1015,7 +1039,8 @@ mod tests {
             local_stt_provider: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             http_client: std::sync::Arc::new(reqwest::Client::new()),
             content_sync_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            chat_stream_cancel: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            chat_stream_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            chat_agent_cancels: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
             letter_writer_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             content_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
             condition_sse_cancel: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1052,12 +1077,20 @@ mod tests {
         let state = quit_test_state().await;
         let pipeline_token = CancellationToken::new();
         let chat_token = CancellationToken::new();
+        let agent_token = CancellationToken::new();
+        let ocr_token = CancellationToken::new();
+        let _ocr_guard = super::super::ocr::register_test_ocr_batch(ocr_token.clone());
         state
             .pipeline_cancels
             .lock()
             .unwrap()
             .insert("r1".to_string(), pipeline_token.clone());
-        *state.chat_stream_cancel.lock().await = Some(("s1".to_string(), chat_token.clone()));
+        *state.chat_stream_cancel.lock().unwrap() = Some((1, "s1".to_string(), chat_token.clone()));
+        state
+            .chat_agent_cancels
+            .lock()
+            .unwrap()
+            .insert(1, agent_token.clone());
 
         // Empty sharing slot + no pending edit: the settle runs to Ok and
         // `stop_sharing_inner` completes (writes to the cfg(test) app-data
@@ -1067,6 +1100,8 @@ mod tests {
             .expect("idle state must settle cleanly");
         assert!(pipeline_token.is_cancelled());
         assert!(chat_token.is_cancelled());
+        assert!(agent_token.is_cancelled());
+        assert!(ocr_token.is_cancelled());
     }
 
     #[tokio::test]
