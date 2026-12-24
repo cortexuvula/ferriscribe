@@ -6,20 +6,23 @@ use reqwest::Response;
 use std::pin::Pin;
 use tokio_stream::StreamExt;
 
+/// A parsed Server-Sent Events item from a streaming AI provider response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseEvent {
+    /// A non-empty JSON payload line from `data: ...`.
+    Data(String),
+    /// The explicit SSE stream terminator `data: [DONE]`.
+    Done,
+}
+
 /// Parse a streaming HTTP response as Server-Sent Events (SSE), yielding
-/// non-empty, non-`[DONE]` data lines.
+/// non-empty data lines as [`SseEvent::Data`] and the `[DONE]` sentinel as
+/// [`SseEvent::Done`].
 ///
-/// Each SSE `data:` field from the response body is emitted as a `String`.
-/// The SSE terminator `data: [DONE]` and empty data lines are silently
-/// filtered out. Transport-level SSE parse errors are emitted as
-/// `Err(String)` items.
-///
-/// # Provider quirks handled
-///
-/// - Both Ollama and LM Studio send `data: [DONE]` as the final event;
-///   this is filtered here rather than in callers.
-/// - Some providers emit blank `data:` lines between events as keep-alives;
-///   these are dropped by the empty-check filter.
+/// Blank `data:` keep-alive lines are silently filtered out. Surfacing
+/// `data: [DONE]` explicitly lets callers distinguish a clean server-terminated
+/// stream from an unexpected mid-stream TCP EOF, without synthesizing `Done`
+/// prematurely on intermediate `usage` frames.
 ///
 /// # Errors
 ///
@@ -29,7 +32,7 @@ use tokio_stream::StreamExt;
 /// only; callers are responsible for deserializing each line.
 pub fn parse_sse_response(
     response: Response,
-) -> Pin<Box<dyn Stream<Item = Result<String, String>> + Send>> {
+) -> Pin<Box<dyn Stream<Item = Result<SseEvent, String>> + Send>> {
     let stream =
         response
             .bytes_stream()
@@ -37,11 +40,13 @@ pub fn parse_sse_response(
             .filter_map(|event_result| match event_result {
                 Err(e) => Some(Err(e.to_string())),
                 Ok(event) => {
-                    let data = event.data;
-                    if data.is_empty() || data == "[DONE]" {
+                    let trimmed = event.data.trim();
+                    if trimmed.is_empty() {
                         None
+                    } else if trimmed == "[DONE]" {
+                        Some(Ok(SseEvent::Done))
                     } else {
-                        Some(Ok(data))
+                        Some(Ok(SseEvent::Data(event.data)))
                     }
                 }
             });

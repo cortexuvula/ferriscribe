@@ -66,9 +66,7 @@ fn search_catalog(system: IcdCodeSystem, query: &str) -> Vec<serde_json::Value> 
 
     // Fallback prefix/substring scan if query is a short prefix or code stem
     // that did not produce 3+-char description tokens (e.g. "I10", "BA00", "401").
-    let mut used_fallback = false;
     if candidate_indices.is_empty() {
-        used_fallback = true;
         for (idx, entry) in entries.iter().enumerate() {
             if entry.code.starts_with(&query_upper)
                 || qualified[idx].to_lowercase().contains(&query_lower)
@@ -87,7 +85,6 @@ fn search_catalog(system: IcdCodeSystem, query: &str) -> Vec<serde_json::Value> 
             }
         }
     }
-    let _ = used_fallback;
 
     let querying_extension = system == IcdCodeSystem::Icd11 && query_upper.starts_with('X');
     let normalized_set: HashSet<String> = icd::normalized_forms(system, query_trimmed)
@@ -209,6 +206,12 @@ impl Tool for IcdLookupTool {
             ),
             _ => (raw_version, &[]),
         };
+
+        if systems.is_empty() {
+            return Ok(ToolOutput::error(format!(
+                "Unsupported ICD version '{raw_version}'. Valid values are 'ICD-9', 'ICD-10', 'ICD-11', 'both', or 'all'."
+            )));
+        }
 
         // Offload catalog initialization and scans (~75k ICD-10 / ~35k ICD-11
         // entries) onto the blocking pool so async runtime workers never stall.
@@ -351,6 +354,18 @@ mod tests {
         let tool = IcdLookupTool;
         let result = tool.execute(json!({"query": ""})).await.unwrap();
         assert!(result.is_error);
+    }
+
+    #[tokio::test]
+    async fn lookup_invalid_version_returns_actionable_error() {
+        let tool = IcdLookupTool;
+        let result = tool
+            .execute(json!({"query": "hypertension", "version": "SNOMED"}))
+            .await
+            .unwrap();
+        assert!(result.is_error, "invalid version must return error");
+        assert!(result.content.contains("Unsupported ICD version"));
+        assert!(result.content.contains("ICD-9"));
     }
 
     #[tokio::test]

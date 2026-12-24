@@ -112,7 +112,7 @@ async fn build_test_state_inner(
     std::mem::forget(tmp);
 
     // ── Agent orchestrator ────────────────────────────────────────────────────
-    let tool_registry = medical_agents::tools::ToolRegistry::with_defaults();
+    let tool_registry = medical_agents::tools::ToolRegistry::with_offline_clinical_tools();
     let orchestrator = Arc::new(medical_agents::orchestrator::AgentOrchestrator::new(
         tool_registry,
     ));
@@ -157,7 +157,7 @@ async fn build_test_state_inner(
         local_stt_provider: Arc::new(RwLock::new(None)),
         http_client,
         content_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
-        chat_stream_cancel: Arc::new(tokio::sync::Mutex::new(None)),
+        chat_stream_cancel: Arc::new(std::sync::Mutex::new(None)),
         chat_agent_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         letter_writer_cancel: Arc::new(std::sync::Mutex::new(None)),
         content_sse_cancel: Arc::new(std::sync::Mutex::new(None)),

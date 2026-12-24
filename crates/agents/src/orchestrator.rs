@@ -209,13 +209,12 @@ impl AgentOrchestrator {
             &context.icd_version,
         );
 
-        let effective_system_prompt = format!(
-            "{}\n\n{}",
-            agent.system_prompt(),
-            icd_version_system_directive(&context.icd_version)
-        );
+        // Fold agent prompt, ICD directive, patient context, and RAG excerpts
+        // into ONE leading system prompt so strict local Jinja templates that
+        // reject multiple `system` messages accept every agent turn.
+        let effective_system_prompt = build_system_prompt(agent.system_prompt(), &context);
 
-        // Build the initial message list
+        // Build the initial conversational message list (history + user turn)
         let mut messages = build_messages(&context);
 
         let mut tool_calls_made: Vec<AgentToolCallRecord> = Vec::new();
@@ -304,21 +303,24 @@ impl AgentOrchestrator {
                 }
 
                 let start = Instant::now();
-                let effective_args = prepare_tool_arguments(
-                    &tool_call.name,
-                    tool_call.arguments.clone(),
-                    &context.icd_version,
-                );
-
-                let tool_result = if let Some(parse_err) = effective_args
+                let (effective_args, tool_result) = if let Some(parse_err) = tool_call
+                    .arguments
                     .get("__malformed_json_error")
                     .and_then(|v| v.as_str())
                 {
-                    medical_core::types::ToolOutput::error(format!(
-                        "{parse_err}. Retry the tool call with valid JSON arguments."
-                    ))
+                    (
+                        tool_call.arguments.clone(),
+                        medical_core::types::ToolOutput::error(format!(
+                            "{parse_err}. Retry the tool call with valid JSON arguments."
+                        )),
+                    )
                 } else {
-                    match self.tool_registry.get(&tool_call.name) {
+                    let effective_args = prepare_tool_arguments(
+                        &tool_call.name,
+                        tool_call.arguments.clone(),
+                        &context.icd_version,
+                    );
+                    let result = match self.tool_registry.get(&tool_call.name) {
                         Some(tool) => tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(AppError::Cancelled),
@@ -332,7 +334,8 @@ impl AgentOrchestrator {
                             "Tool '{}' not found in registry",
                             tool_call.name
                         )),
-                    }
+                    };
+                    (effective_args, result)
                 };
 
                 let duration_ms = start.elapsed().as_millis() as u64;
@@ -369,56 +372,45 @@ impl AgentOrchestrator {
     }
 }
 
-/// Build the initial message list from the agent context.
-///
-/// Assembles messages in this order (keeping all `System` context strictly
-/// before conversational turns so strict Jinja templates never reject
-/// mid-conversation `system` roles):
-/// 1. Patient context as a `System` message (medications, conditions, allergies,
-///    prior SOAP note count) — only if present
-/// 2. RAG context as a `System` message with scored excerpts — only if non-empty
-/// 3. Conversation history (verbatim)
-/// 4. The current user message as a `User` message
-fn build_messages(context: &AgentContext) -> Vec<Message> {
-    let mut messages: Vec<Message> = Vec::new();
+/// Assemble the single leading system prompt for an agent turn:
+/// base agent instructions + ICD coding standard directive + optional patient
+/// context + optional RAG excerpts. Keeping all system context inside one
+/// `system_prompt` guarantees strict Jinja chat templates (which often reject
+/// multiple `Role::System` messages) never fail with HTTP 400.
+fn build_system_prompt(base_prompt: &str, context: &AgentContext) -> String {
+    let mut prompt = format!(
+        "{base_prompt}\n\n{}",
+        icd_version_system_directive(&context.icd_version)
+    );
 
-    // Add patient context BEFORE conversation history
     if let Some(patient) = &context.patient_context {
-        let mut patient_text = String::from("Patient Context:\n");
-
+        prompt.push_str("\n\nPatient Context:\n");
         if let Some(name) = &patient.patient_name {
-            patient_text.push_str(&format!("- Name: {}\n", name));
+            prompt.push_str(&format!("- Name: {name}\n"));
         }
         if !patient.medications.is_empty() {
-            patient_text.push_str(&format!(
+            prompt.push_str(&format!(
                 "- Current medications: {}\n",
                 patient.medications.join(", ")
             ));
         }
         if !patient.conditions.is_empty() {
-            patient_text.push_str(&format!(
+            prompt.push_str(&format!(
                 "- Known conditions: {}\n",
                 patient.conditions.join(", ")
             ));
         }
         if !patient.allergies.is_empty() {
-            patient_text.push_str(&format!("- Allergies: {}\n", patient.allergies.join(", ")));
+            prompt.push_str(&format!("- Allergies: {}\n", patient.allergies.join(", ")));
         }
         if !patient.prior_soap_notes.is_empty() {
-            patient_text.push_str(&format!(
+            prompt.push_str(&format!(
                 "- Prior SOAP notes available: {}\n",
                 patient.prior_soap_notes.len()
             ));
         }
-
-        messages.push(Message {
-            role: Role::System,
-            content: MessageContent::Text(patient_text),
-            tool_calls: vec![],
-        });
     }
 
-    // Add RAG context BEFORE conversation history
     if !context.rag_context.is_empty() {
         let rag_text = context
             .rag_context
@@ -426,27 +418,28 @@ fn build_messages(context: &AgentContext) -> Vec<Message> {
             .map(|r| format!("[Source: score={:.2}]\n{}", r.score, r.content))
             .collect::<Vec<_>>()
             .join("\n\n");
-
-        messages.push(Message {
-            role: Role::System,
-            content: MessageContent::Text(format!(
-                "Relevant knowledge base excerpts:\n\n{}",
-                rag_text
-            )),
-            tool_calls: vec![],
-        });
+        prompt.push_str(&format!(
+            "\n\nRelevant knowledge base excerpts:\n\n{rag_text}"
+        ));
     }
 
-    // Include conversation history after all system context messages
-    messages.extend(context.conversation_history.clone());
+    prompt
+}
 
-    // Add the current user message
+/// Build the conversational message list from the agent context:
+/// 1. Conversation history (verbatim)
+/// 2. The current user message as a `User` message
+///
+/// Patient and RAG context are folded into [`build_system_prompt`] so only one
+/// leading `system` message is ever sent on the wire.
+fn build_messages(context: &AgentContext) -> Vec<Message> {
+    let mut messages: Vec<Message> = Vec::with_capacity(context.conversation_history.len() + 1);
+    messages.extend(context.conversation_history.clone());
     messages.push(Message {
         role: Role::User,
         content: MessageContent::Text(context.user_message.clone()),
         tool_calls: vec![],
     });
-
     messages
 }
 
@@ -505,16 +498,14 @@ mod tests {
             recording: None,
             icd_version: IcdVersion::default(),
         };
+        let sys = build_system_prompt("base", &context);
+        assert!(sys.contains("warfarin"));
+        assert!(sys.contains("atrial fibrillation"));
         let messages = build_messages(&context);
-        // Should have patient context system message + user message
-        assert_eq!(messages.len(), 2);
-        assert!(matches!(messages[0].role, Role::System));
-        if let MessageContent::Text(ref text) = messages[0].content {
-            assert!(text.contains("warfarin"));
-            assert!(text.contains("atrial fibrillation"));
-        } else {
-            panic!("Expected text content");
-        }
+        // Patient context lives in the single leading system_prompt, not an
+        // extra Role::System message.
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, Role::User);
     }
 
     use async_trait::async_trait;
@@ -922,13 +913,19 @@ mod tests {
             icd_version: IcdVersion::default(),
         };
 
+        let sys = build_system_prompt("base", &context);
+        assert!(sys.contains("lisinopril"));
+        assert!(sys.contains("Guideline excerpt"));
+
         let messages = build_messages(&context);
-        assert_eq!(messages.len(), 5);
-        assert_eq!(messages[0].role, Role::System);
-        assert_eq!(messages[1].role, Role::System);
+        assert_eq!(messages.len(), 3);
+        assert!(
+            messages.iter().all(|m| m.role != Role::System),
+            "patient/RAG context must be folded into the single leading system_prompt"
+        );
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[1].role, Role::Assistant);
         assert_eq!(messages[2].role, Role::User);
-        assert_eq!(messages[3].role, Role::Assistant);
-        assert_eq!(messages[4].role, Role::User);
     }
 
     #[tokio::test]
@@ -1156,8 +1153,9 @@ mod tests {
         }
 
         // 3. Malformed JSON sentinel turns into actionable ToolOutput::error
+        //    WITHOUT mutating the sentinel object with a synthetic `version` key.
         let p_bad_json = SingleToolProvider {
-            tool_name: "extract_vitals",
+            tool_name: "search_icd_codes",
             args: serde_json::json!({"__malformed_json_error": "Invalid JSON in tool arguments"}),
             calls: Mutex::new(0),
             seen_tool_results: Mutex::new(vec![]),
@@ -1171,7 +1169,7 @@ mod tests {
                     patient_context: None,
                     rag_context: vec![],
                     recording: None,
-                    icd_version: IcdVersion::default(),
+                    icd_version: IcdVersion::Icd10,
                 },
                 &p_bad_json,
                 "local",
@@ -1187,5 +1185,81 @@ mod tests {
                 .content
                 .contains("valid JSON arguments")
         );
+        assert!(
+            resp.tool_calls_made[0].arguments.get("version").is_none(),
+            "malformed JSON sentinel must not be mutated with synthetic version: {:?}",
+            resp.tool_calls_made[0].arguments
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_aborts_when_max_iterations_reached() {
+        use crate::agents::ChatAgent;
+
+        struct InfiniteToolProvider {
+            calls: Mutex<u32>,
+        }
+        #[async_trait]
+        impl AiProvider for InfiniteToolProvider {
+            fn name(&self) -> &str {
+                "infinite-tool"
+            }
+            async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+                Ok(vec![])
+            }
+            async fn complete(&self, _req: CompletionRequest) -> AppResult<CompletionResponse> {
+                unreachable!()
+            }
+            async fn complete_stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>>
+            {
+                unreachable!()
+            }
+            async fn complete_with_tools(
+                &self,
+                _request: CompletionRequest,
+                _tools: Vec<ToolDef>,
+            ) -> AppResult<ToolCompletionResponse> {
+                let mut n = self.calls.lock().unwrap();
+                *n += 1;
+                Ok(ToolCompletionResponse {
+                    content: None,
+                    tool_calls: vec![medical_core::types::ToolCall {
+                        id: format!("call_{}", *n),
+                        name: "extract_vitals".into(),
+                        arguments: serde_json::json!({"text": "BP 120/80"}),
+                    }],
+                    usage: UsageInfo::default(),
+                })
+            }
+        }
+
+        let orchestrator = AgentOrchestrator::new(ToolRegistry::with_offline_clinical_tools());
+        let provider = InfiniteToolProvider {
+            calls: Mutex::new(0),
+        };
+        let err = orchestrator
+            .execute(
+                &ChatAgent,
+                AgentContext {
+                    user_message: "loop forever".into(),
+                    conversation_history: vec![],
+                    patient_context: None,
+                    rag_context: vec![],
+                    recording: None,
+                    icd_version: IcdVersion::default(),
+                },
+                &provider,
+                "local",
+                0.2,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("must abort at MAX_ITERATIONS");
+        assert!(matches!(err, AppError::Agent { .. }), "got {err:?}");
+        assert!(err.to_string().contains("max iterations"), "{err}");
+        assert_eq!(*provider.calls.lock().unwrap(), MAX_ITERATIONS);
     }
 }

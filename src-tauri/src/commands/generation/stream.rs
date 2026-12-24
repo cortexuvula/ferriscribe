@@ -155,8 +155,15 @@ pub(super) async fn stream_with_timeouts_and_cancel(
                 }
                 usage = u;
             }
-            StreamChunk::FinishReason(reason) => {
+            StreamChunk::FinishReason { reason } => {
                 finish_reason = Some(reason);
+            }
+            StreamChunk::ResetContent => {
+                // Preceding deltas were a prompt-injected reasoning block
+                // closed by a stray `</think>` / `</thought>`; discard them so
+                // only the final clinical answer is assembled.
+                content.clear();
+                est_content_tokens = 0.0;
             }
             StreamChunk::Done => break,
             StreamChunk::ToolCallDelta { .. } => {}

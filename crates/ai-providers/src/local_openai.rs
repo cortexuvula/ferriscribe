@@ -33,8 +33,12 @@
 //! [`set_endpoint`]: LocalOpenAiProvider::set_endpoint
 //! [`AiProvider`]: medical_core::traits::AiProvider
 
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures_core::Stream;
@@ -759,7 +763,7 @@ impl AiProvider for BoundAiProvider {
         let first = self
             .invalidate_on_offline(&resolved_url, client.complete_stream(&request).await)
             .await;
-        let pinned = match first {
+        let (pinned, still_prefilled) = match first {
             Err(ref e) if prefill_injected && is_prefill_rejection_error(e) => {
                 tracing::debug!(
                     provider = self.meta.id,
@@ -768,11 +772,29 @@ impl AiProvider for BoundAiProvider {
                 );
                 request.messages.pop();
                 request.reasoning_effort = None;
-                self.invalidate_on_offline(&resolved_url, client.complete_stream(&request).await)
-                    .await?
+                let stream = self
+                    .invalidate_on_offline(&resolved_url, client.complete_stream(&request).await)
+                    .await?;
+                (stream, false)
             }
-            other => other?,
+            other => (other?, prefill_injected),
         };
+        if still_prefilled {
+            // Mirror `complete` / `complete_with_tools`: if a non-thinking model
+            // accepts HTTP 200 SSE with the injected `<think></think>` assistant
+            // turn and immediately emits EOS with zero content, retry once
+            // without the prefill turn inside this stream wrapper (preserving
+            // immediate return so caller timeouts & cancellation stay active).
+            let mut retry_request = request;
+            retry_request.messages.pop();
+            retry_request.reasoning_effort = None;
+            return Ok(Box::new(PrefillRetryStream::new(
+                pinned,
+                self.clone(),
+                resolved_url,
+                retry_request,
+            )));
+        }
         Ok(Box::new(pinned))
     }
 
@@ -818,6 +840,157 @@ impl AiProvider for BoundAiProvider {
             }
         }
         first
+    }
+}
+
+type BoxedChunkStream = Pin<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send>>;
+type RetryStreamFuture = Pin<Box<dyn Future<Output = AppResult<BoxedChunkStream>> + Send>>;
+
+/// Stream wrapper for [`ThinkingControl::AssistantPrefill`] streaming calls:
+/// buffers only leading metadata/whitespace chunks until the first meaningful
+/// delta arrives; if the prefilled stream finishes with zero content,
+/// reasoning, or tool calls (immediate EOS from a non-thinking model), it
+/// discards the empty prefill response and transparently retries once without
+/// the trailing assistant prefill message.
+struct PrefillRetryStream {
+    state: PrefillRetryState,
+    buffered: VecDeque<AppResult<StreamChunk>>,
+}
+
+struct PrefillRetryContext {
+    bound: BoundAiProvider,
+    resolved_url: String,
+    retry_request: CompletionRequest,
+}
+
+enum PrefillRetryState {
+    Inspecting {
+        first: BoxedChunkStream,
+        retry: Option<Box<PrefillRetryContext>>,
+    },
+    Retrying {
+        fut: RetryStreamFuture,
+    },
+    Passthrough(BoxedChunkStream),
+    Done,
+}
+
+impl PrefillRetryStream {
+    fn new(
+        first: BoxedChunkStream,
+        bound: BoundAiProvider,
+        resolved_url: String,
+        retry_request: CompletionRequest,
+    ) -> Self {
+        Self {
+            state: PrefillRetryState::Inspecting {
+                first,
+                retry: Some(Box::new(PrefillRetryContext {
+                    bound,
+                    resolved_url,
+                    retry_request,
+                })),
+            },
+            buffered: VecDeque::new(),
+        }
+    }
+
+    fn is_meaningful_chunk(chunk: &StreamChunk) -> bool {
+        match chunk {
+            StreamChunk::Delta { text } => !text.trim().is_empty(),
+            StreamChunk::ReasoningDelta { len } => *len > 0,
+            StreamChunk::ToolCallDelta { .. } => true,
+            StreamChunk::FinishReason { .. }
+            | StreamChunk::ResetContent
+            | StreamChunk::Usage(_)
+            | StreamChunk::Done => false,
+        }
+    }
+}
+
+impl Stream for PrefillRetryStream {
+    type Item = AppResult<StreamChunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let PrefillRetryState::Passthrough(_) | PrefillRetryState::Done = this.state
+                && let Some(item) = this.buffered.pop_front()
+            {
+                return Poll::Ready(Some(item));
+            }
+
+            match &mut this.state {
+                PrefillRetryState::Inspecting { first, retry } => {
+                    match first.as_mut().poll_next(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Some(Ok(StreamChunk::Done))) | Poll::Ready(None) => {
+                            // Prefilled stream ended with zero meaningful content:
+                            // discard empty-response metadata and retry once plain.
+                            this.buffered.clear();
+                            let ctx = retry.take().expect("retry context consumed once");
+                            let PrefillRetryContext {
+                                bound,
+                                resolved_url,
+                                retry_request: req,
+                            } = *ctx;
+                            tracing::debug!(
+                                provider = bound.meta.id,
+                                model = %req.model,
+                                "Assistant prefill produced empty stream; retrying once without prefill"
+                            );
+                            let fut: RetryStreamFuture = Box::pin(async move {
+                                let client = OpenAiCompatibleClient::new_with_bearer_and_name(
+                                    bound.http.clone(),
+                                    resolved_url.clone(),
+                                    bound.policy.clone(),
+                                    bound.route.bearer.clone(),
+                                    bound.meta.display,
+                                );
+                                bound
+                                    .invalidate_on_offline(
+                                        &resolved_url,
+                                        client.complete_stream(&req).await,
+                                    )
+                                    .await
+                            });
+                            this.state = PrefillRetryState::Retrying { fut };
+                        }
+                        Poll::Ready(Some(Ok(chunk))) if !Self::is_meaningful_chunk(&chunk) => {
+                            this.buffered.push_back(Ok(chunk));
+                        }
+                        Poll::Ready(Some(item)) => {
+                            // First meaningful chunk (or stream error) arrived:
+                            // flush any buffered leading items and pass through.
+                            this.buffered.push_back(item);
+                            let prev = std::mem::replace(&mut this.state, PrefillRetryState::Done);
+                            if let PrefillRetryState::Inspecting { first, .. } = prev {
+                                this.state = PrefillRetryState::Passthrough(first);
+                            }
+                        }
+                    }
+                }
+                PrefillRetryState::Retrying { fut } => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(stream)) => {
+                        this.state = PrefillRetryState::Passthrough(stream);
+                    }
+                    Poll::Ready(Err(e)) => {
+                        this.state = PrefillRetryState::Done;
+                        return Poll::Ready(Some(Err(e)));
+                    }
+                },
+                PrefillRetryState::Passthrough(stream) => match stream.as_mut().poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+                    Poll::Ready(None) => {
+                        this.state = PrefillRetryState::Done;
+                        return Poll::Ready(None);
+                    }
+                },
+                PrefillRetryState::Done => return Poll::Ready(None),
+            }
+        }
     }
 }
 
@@ -2268,6 +2441,78 @@ mod offline_tests {
             .await
             .expect("retry without prefill must succeed");
         assert_eq!(resp.content.as_deref(), Some("Recovered answer"));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn complete_stream_retries_without_prefill_on_empty_stream() {
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct EmptyStreamThenValidResponder(AtomicUsize);
+        impl Respond for EmptyStreamThenValidResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let attempt = self.0.fetch_add(1, AtomicOrdering::SeqCst);
+                let body: serde_json::Value = req.body_json().expect("json body");
+                let msgs = body["messages"].as_array().expect("messages");
+                if attempt == 0 {
+                    assert_eq!(msgs.last().unwrap()["role"], "assistant");
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(sse)
+                } else {
+                    assert_eq!(msgs.last().unwrap()["role"], "user");
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered stream\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(sse)
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(EmptyStreamThenValidResponder(AtomicUsize::new(0)))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let p = LocalOpenAiProvider::new(
+            &crate::lmstudio::META,
+            Some(server.uri().as_str()),
+            false,
+            None,
+            RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            },
+        )
+        .expect("build");
+        p.set_thinking_disabled(true);
+
+        let stream = p
+            .complete_stream(minimal_request("test-model"))
+            .await
+            .expect("stream establishes");
+        let chunks: Vec<StreamChunk> = stream
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.expect("ok chunk"))
+            .collect();
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                StreamChunk::Delta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Recovered stream");
+        assert!(chunks.iter().any(|c| matches!(c, StreamChunk::Done)));
         server.verify().await;
     }
 }

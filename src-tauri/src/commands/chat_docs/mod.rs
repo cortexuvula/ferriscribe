@@ -50,7 +50,13 @@ const _: () = assert!(STUFFING_CHAR_LIMIT < MAX_RETRIEVAL_CHAR_LIMIT);
 /// index with a monotonic epoch bump.
 pub(crate) async fn chat_clear_documents_inner(state: &crate::state::AppState) {
     {
-        let slot = state.chat_stream_cancel.lock().await;
+        let slot = state.chat_stream_cancel.lock().unwrap_or_else(|e| {
+            tracing::warn!(
+                poisoned = true,
+                "chat_clear_documents: chat_stream_cancel poisoned"
+            );
+            e.into_inner()
+        });
         if let Some((_, id, token)) = slot.as_ref() {
             tracing::info!(stream_id = %id, "chat_clear_documents: cancelling active stream");
             token.cancel();

@@ -332,7 +332,14 @@ pub enum StreamChunk {
         arguments_delta: String,
     },
     /// Server-reported stop reason (e.g. `"stop"`, `"length"`, `"tool_calls"`).
-    FinishReason(String),
+    FinishReason {
+        /// The stop reason reported by the server.
+        reason: String,
+    },
+    /// Signals that preceding streamed deltas belonged to a prompt-injected
+    /// reasoning block (closed by a stray `</think>` / `</thought>`) and should
+    /// be discarded in favor of subsequent answer deltas.
+    ResetContent,
     /// Final usage statistics (sent just before `Done`).
     Usage(UsageInfo),
     /// Stream has ended.
@@ -381,10 +388,66 @@ mod tests {
         let json = serde_json::to_value(&delta).unwrap();
         assert_eq!(json["type"], "delta");
         assert_eq!(json["text"], "Hi");
+        let back: StreamChunk = serde_json::from_value(json).unwrap();
+        assert!(matches!(back, StreamChunk::Delta { text } if text == "Hi"));
+
+        let reasoning = StreamChunk::ReasoningDelta { len: 42 };
+        let json = serde_json::to_value(&reasoning).unwrap();
+        assert_eq!(json["type"], "reasoning_delta");
+        assert_eq!(json["len"], 42);
+        let back: StreamChunk = serde_json::from_value(json).unwrap();
+        assert!(matches!(back, StreamChunk::ReasoningDelta { len: 42 }));
+
+        let tc = StreamChunk::ToolCallDelta {
+            id: "call_1".into(),
+            name: Some("search_icd_codes".into()),
+            arguments_delta: "{\"q\":".into(),
+        };
+        let json = serde_json::to_value(&tc).unwrap();
+        assert_eq!(json["type"], "tool_call_delta");
+        assert_eq!(json["id"], "call_1");
+        let back: StreamChunk = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            back,
+            StreamChunk::ToolCallDelta { id, name: Some(n), arguments_delta }
+                if id == "call_1" && n == "search_icd_codes" && arguments_delta == "{\"q\":"
+        ));
+
+        let finish = StreamChunk::FinishReason {
+            reason: "length".into(),
+        };
+        let json = serde_json::to_value(&finish).unwrap();
+        assert_eq!(json["type"], "finish_reason");
+        assert_eq!(json["reason"], "length");
+        let back: StreamChunk = serde_json::from_value(json).unwrap();
+        assert!(matches!(back, StreamChunk::FinishReason { reason } if reason == "length"));
+
+        let reset = StreamChunk::ResetContent;
+        let json = serde_json::to_value(&reset).unwrap();
+        assert_eq!(json["type"], "reset_content");
+        let back: StreamChunk = serde_json::from_value(json).unwrap();
+        assert!(matches!(back, StreamChunk::ResetContent));
+
+        let usage = StreamChunk::Usage(UsageInfo {
+            prompt_tokens: 10,
+            completion_tokens: 20,
+            total_tokens: 30,
+            decode_tokens_per_second: Some(55.5),
+        });
+        let json = serde_json::to_value(&usage).unwrap();
+        assert_eq!(json["type"], "usage");
+        assert_eq!(json["completion_tokens"], 20);
+        let back: StreamChunk = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            back,
+            StreamChunk::Usage(u) if u.total_tokens == 30 && u.decode_tokens_per_second == Some(55.5)
+        ));
 
         let done = StreamChunk::Done;
         let json = serde_json::to_value(&done).unwrap();
         assert_eq!(json["type"], "done");
+        let back: StreamChunk = serde_json::from_value(json).unwrap();
+        assert!(matches!(back, StreamChunk::Done));
     }
 
     #[test]
