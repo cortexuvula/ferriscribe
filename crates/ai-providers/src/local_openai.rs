@@ -684,8 +684,11 @@ fn build_http_client(display: &str) -> AppResult<Client> {
         // Generous budget: reasoning ("thinking") models can spend many minutes
         // generating before producing output. Timeouts are NOT retried
         // (http_client::classify_error), so this is the single wall-clock
-        // ceiling per attempt.
+        // ceiling per attempt. `read_timeout` matches this ceiling so streamed
+        // requests (which raise total timeout to 1h) still cannot hang forever
+        // on a blackholed socket without breaking long non-streaming calls.
         .timeout(std::time::Duration::from_secs(900))
+        .read_timeout(std::time::Duration::from_secs(900))
         .build()
         .map_err(|e| AppError::ai_provider(format!("Failed to build {display} HTTP client: {e}")))
 }
@@ -846,15 +849,28 @@ impl AiProvider for BoundAiProvider {
 type BoxedChunkStream = Pin<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send>>;
 type RetryStreamFuture = Pin<Box<dyn Future<Output = AppResult<BoxedChunkStream>> + Send>>;
 
+/// Maximum number of leading non-meaningful chunks [`PrefillRetryStream`]
+/// buffers while waiting to see whether an assistant-prefilled stream ends
+/// immediately with zero content. Once exceeded, the stream transitions to
+/// `Passthrough` so degenerate whitespace streams cannot grow RAM unboundedly
+/// or starve consumer idle timeouts.
+const PREFILL_RETRY_MAX_BUFFERED_CHUNKS: usize = 64;
+
+/// Maximum aggregate bytes of leading whitespace/metadata deltas buffered by
+/// [`PrefillRetryStream`] before transitioning to `Passthrough`.
+const PREFILL_RETRY_MAX_BUFFERED_BYTES: usize = 4 * 1024;
+
 /// Stream wrapper for [`ThinkingControl::AssistantPrefill`] streaming calls:
-/// buffers only leading metadata/whitespace chunks until the first meaningful
-/// delta arrives; if the prefilled stream finishes with zero content,
-/// reasoning, or tool calls (immediate EOS from a non-thinking model), it
-/// discards the empty prefill response and transparently retries once without
-/// the trailing assistant prefill message.
+/// buffers only leading metadata/whitespace chunks (bounded by
+/// [`PREFILL_RETRY_MAX_BUFFERED_CHUNKS`] / [`PREFILL_RETRY_MAX_BUFFERED_BYTES`])
+/// until the first meaningful delta arrives; if the prefilled stream finishes
+/// with zero content, reasoning, or tool calls (immediate EOS from a
+/// non-thinking model), it discards the empty prefill response and transparently
+/// retries once without the trailing assistant prefill message.
 struct PrefillRetryStream {
     state: PrefillRetryState,
     buffered: VecDeque<AppResult<StreamChunk>>,
+    buffered_bytes: usize,
 }
 
 struct PrefillRetryContext {
@@ -892,6 +908,7 @@ impl PrefillRetryStream {
                 })),
             },
             buffered: VecDeque::new(),
+            buffered_bytes: 0,
         }
     }
 
@@ -904,6 +921,21 @@ impl PrefillRetryStream {
             | StreamChunk::ResetContent
             | StreamChunk::Usage(_)
             | StreamChunk::Done => false,
+        }
+    }
+
+    fn chunk_buffered_bytes(chunk: &StreamChunk) -> usize {
+        match chunk {
+            StreamChunk::Delta { text } => text.len(),
+            StreamChunk::FinishReason { reason } => reason.len(),
+            _ => 0,
+        }
+    }
+
+    fn transition_inspecting_to_passthrough(&mut self) {
+        let prev = std::mem::replace(&mut self.state, PrefillRetryState::Done);
+        if let PrefillRetryState::Inspecting { first, .. } = prev {
+            self.state = PrefillRetryState::Passthrough(first);
         }
     }
 }
@@ -928,6 +960,7 @@ impl Stream for PrefillRetryStream {
                             // Prefilled stream ended with zero meaningful content:
                             // discard empty-response metadata and retry once plain.
                             this.buffered.clear();
+                            this.buffered_bytes = 0;
                             let ctx = retry.take().expect("retry context consumed once");
                             let PrefillRetryContext {
                                 bound,
@@ -957,16 +990,21 @@ impl Stream for PrefillRetryStream {
                             this.state = PrefillRetryState::Retrying { fut };
                         }
                         Poll::Ready(Some(Ok(chunk))) if !Self::is_meaningful_chunk(&chunk) => {
+                            this.buffered_bytes = this
+                                .buffered_bytes
+                                .saturating_add(Self::chunk_buffered_bytes(&chunk));
                             this.buffered.push_back(Ok(chunk));
+                            if this.buffered.len() >= PREFILL_RETRY_MAX_BUFFERED_CHUNKS
+                                || this.buffered_bytes >= PREFILL_RETRY_MAX_BUFFERED_BYTES
+                            {
+                                this.transition_inspecting_to_passthrough();
+                            }
                         }
                         Poll::Ready(Some(item)) => {
                             // First meaningful chunk (or stream error) arrived:
                             // flush any buffered leading items and pass through.
                             this.buffered.push_back(item);
-                            let prev = std::mem::replace(&mut this.state, PrefillRetryState::Done);
-                            if let PrefillRetryState::Inspecting { first, .. } = prev {
-                                this.state = PrefillRetryState::Passthrough(first);
-                            }
+                            this.transition_inspecting_to_passthrough();
                         }
                     }
                 }
@@ -2514,5 +2552,83 @@ mod offline_tests {
         assert_eq!(text, "Recovered stream");
         assert!(chunks.iter().any(|c| matches!(c, StreamChunk::Done)));
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn prefill_retry_stream_transitions_to_passthrough_on_chunk_and_byte_limits() {
+        use futures_util::StreamExt;
+
+        let provider = LocalOpenAiProvider::new(
+            &crate::lmstudio::META,
+            Some("http://127.0.0.1:9"),
+            false,
+            None,
+            RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            },
+        )
+        .expect("build");
+        let bound = provider.bound().await;
+
+        // 1. Exceeding the chunk limit (64 non-meaningful chunks) transitions
+        //    to Passthrough without buffering further or triggering a retry
+        //    against the unreachable URL.
+        let many_ws: Vec<AppResult<StreamChunk>> = (0..(PREFILL_RETRY_MAX_BUFFERED_CHUNKS + 10))
+            .map(|_| Ok(StreamChunk::Delta { text: " ".into() }))
+            .chain(std::iter::once(Ok(StreamChunk::Done)))
+            .collect();
+        let mut s_chunks = PrefillRetryStream::new(
+            Box::pin(tokio_stream::iter(many_ws)),
+            bound.clone(),
+            "http://127.0.0.1:9/v1".into(),
+            minimal_request("test-model"),
+        );
+        let first_chunk = s_chunks
+            .next()
+            .await
+            .expect("must yield once cap is hit")
+            .expect("no retry error");
+        assert!(matches!(first_chunk, StreamChunk::Delta { ref text } if text == " "));
+        assert!(
+            matches!(s_chunks.state, PrefillRetryState::Passthrough(_)),
+            "must transition to Passthrough at chunk cap"
+        );
+        assert!(
+            s_chunks.buffered.len() < PREFILL_RETRY_MAX_BUFFERED_CHUNKS,
+            "buffer must drain immediately after cap"
+        );
+        let rest: Vec<_> = s_chunks.collect().await;
+        assert!(rest.iter().all(|r| r.is_ok()));
+
+        // 2. Exceeding the byte limit (4 KiB of whitespace in 2 chunks) also
+        //    transitions immediately to Passthrough.
+        let big_ws = vec![
+            Ok(StreamChunk::Delta {
+                text: " ".repeat(PREFILL_RETRY_MAX_BUFFERED_BYTES / 2),
+            }),
+            Ok(StreamChunk::Delta {
+                text: " ".repeat(PREFILL_RETRY_MAX_BUFFERED_BYTES / 2),
+            }),
+            Ok(StreamChunk::Done),
+        ];
+        let mut s_bytes = PrefillRetryStream::new(
+            Box::pin(tokio_stream::iter(big_ws)),
+            bound,
+            "http://127.0.0.1:9/v1".into(),
+            minimal_request("test-model"),
+        );
+        let first_big = s_bytes
+            .next()
+            .await
+            .expect("must yield at byte cap")
+            .expect("no retry error");
+        assert!(
+            matches!(first_big, StreamChunk::Delta { ref text } if text.len() == PREFILL_RETRY_MAX_BUFFERED_BYTES / 2)
+        );
+        assert!(
+            matches!(s_bytes.state, PrefillRetryState::Passthrough(_)),
+            "must transition to Passthrough at byte cap"
+        );
     }
 }

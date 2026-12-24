@@ -296,14 +296,22 @@ impl<P> DiarizerSessionCache<P> {
     }
 
     /// Drop the cached session pool if it has been idle for at least `max_idle`.
-    /// Returns `true` if a pool was evicted. In-flight diarizations holding an
-    /// `Arc<P>` remain valid until they finish.
+    /// Returns `true` if a pool was evicted.
+    ///
+    /// Mirrors [`crate::whisper::WhisperContextCache::evict_if_idle`]: never
+    /// evicts while an in-flight diarization holds an `Arc<P>` (`strong_count > 1`),
+    /// refreshing `last_used` instead so long runs do not trigger duplicate
+    /// multi-hundred-MB reloads.
     pub fn evict_if_idle(&self, max_idle: Duration) -> bool {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.as_ref() {
+        match guard.as_mut() {
+            Some(cached) if Arc::strong_count(&cached.pool) > 1 => {
+                cached.last_used = (self.clock)();
+                false
+            }
             Some(cached) if (self.clock)().duration_since(cached.last_used) < max_idle => false,
             _ => guard.take().is_some(),
         }
@@ -3982,15 +3990,24 @@ mod tests {
         assert!(!Arc::ptr_eq(&p4, &p6));
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
 
-        // Idle check before 30 min keeps the pool; after 30 min evicts it.
+        // While `p6` is still checked out (in-flight, strong_count > 1),
+        // `evict_if_idle` must NOT evict it and must refresh `last_used`.
+        *now.lock().unwrap() += Duration::from_secs(31 * 60);
+        assert!(
+            !cache.evict_if_idle(DIARIZER_CACHE_IDLE_TIMEOUT),
+            "in-flight pool must not be evicted while held"
+        );
+        assert_eq!(p6.0, 6);
+
+        // Drop the in-flight handle; since `last_used` was refreshed above,
+        // the pool stays cached until a full `DIARIZER_CACHE_IDLE_TIMEOUT`
+        // elapses with no active holders.
+        drop(p6);
         *now.lock().unwrap() += Duration::from_secs(29 * 60);
         assert!(!cache.evict_if_idle(DIARIZER_CACHE_IDLE_TIMEOUT));
         *now.lock().unwrap() += Duration::from_secs(2 * 60);
         assert!(cache.evict_if_idle(DIARIZER_CACHE_IDLE_TIMEOUT));
         assert!(!cache.evict_if_idle(DIARIZER_CACHE_IDLE_TIMEOUT));
-
-        // Held Arc remains alive after eviction.
-        assert_eq!(p6.0, 6);
 
         // Next get reloads.
         let _reloaded = cache.get(seg, emb, 4).expect("reload");

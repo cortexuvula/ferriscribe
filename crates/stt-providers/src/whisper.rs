@@ -614,7 +614,8 @@ impl WhisperTranscriber {
             .map_err(|e| AppError::stt_provider(format!("Whisper inference failed: {e}")))?;
 
         let num_segments = state.full_n_segments();
-        let mut segments = Vec::with_capacity(num_segments as usize);
+        let segment_capacity = validate_segment_count(num_segments)?;
+        let mut segments = Vec::with_capacity(segment_capacity);
         let mut words = Vec::new();
         let eot_id = if token_timestamps {
             Some(ctx.token_eot())
@@ -686,6 +687,17 @@ impl WhisperTranscriber {
         );
         Ok(WhisperTranscriptWithWords { segments, words })
     }
+}
+
+/// Validate the signed segment count returned by `whisper_full_n_segments`.
+/// Negative values indicate an FFI/state error and must never be cast directly
+/// to `usize` (which would pass `usize::MAX` into `Vec::with_capacity` and abort).
+fn validate_segment_count(num_segments: std::ffi::c_int) -> AppResult<usize> {
+    usize::try_from(num_segments).map_err(|_| {
+        AppError::stt_provider(format!(
+            "Whisper returned negative segment count ({num_segments})"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -1181,5 +1193,14 @@ mod tests {
         assert_eq!(seg.text, "good");
         assert_eq!(seg.start, words[0].start);
         assert_eq!(seg.end, words[0].end);
+    }
+
+    #[test]
+    fn validate_segment_count_rejects_negative_values() {
+        assert_eq!(validate_segment_count(0).unwrap(), 0);
+        assert_eq!(validate_segment_count(42).unwrap(), 42);
+        let err = validate_segment_count(-1).expect_err("-1 must return Err");
+        assert!(err.to_string().contains("negative segment count"));
+        assert!(validate_segment_count(std::ffi::c_int::MIN).is_err());
     }
 }

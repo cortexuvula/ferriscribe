@@ -26,6 +26,12 @@ const THINK_CLOSE: &str = "</think>";
 const THOUGHT_OPEN: &str = "<thought>";
 const THOUGHT_CLOSE: &str = "</thought>";
 
+/// Maximum bytes of leading whitespace retained in `ThinkState::Undecided`.
+/// Bounds memory to O(1) on degenerate whitespace-flood streams while
+/// preserving normal leading indentation and still stripping a subsequent
+/// `<think>` / `<thought>` tag.
+const MAX_UNDECIDED_WHITESPACE_BYTES: usize = 1024;
+
 /// Find the byte offset of the first ASCII case-insensitive occurrence of
 /// `needle` (which must be lowercase ASCII) in `haystack`.
 fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
@@ -229,7 +235,20 @@ impl ThinkFilter {
                         || is_prefix_ascii_ci(THOUGHT_CLOSE, trimmed);
                     if could_be_tag {
                         // Whitespace or a partial opening/closing tag prefix —
-                        // could still become a reasoning tag, keep holding.
+                        // could still become a reasoning tag, keep holding,
+                        // but cap retained leading whitespace to O(1) bytes so
+                        // a degenerate whitespace flood cannot grow `buf`
+                        // unboundedly.
+                        let leading_ws_len = self.buf.len() - trimmed.len();
+                        if leading_ws_len > MAX_UNDECIDED_WHITESPACE_BYTES {
+                            let mut drain_end = leading_ws_len - MAX_UNDECIDED_WHITESPACE_BYTES;
+                            while drain_end < leading_ws_len
+                                && !self.buf.is_char_boundary(drain_end)
+                            {
+                                drain_end += 1;
+                            }
+                            self.buf.drain(..drain_end);
+                        }
                         return ThinkFilterOutput {
                             text: String::new(),
                             reasoning_len,
@@ -395,10 +414,13 @@ impl ThinkFilter {
 /// Stream adapter that runs every `Delta` through a [`ThinkFilter`] so an
 /// inlined leading think block never reaches the consumer as text.
 ///
-/// `Usage`/`Done` markers are forwarded only after any still-held text is
-/// flushed — the generation driver stops at `Done`, so a flush emitted
-/// after it would be lost. The filter's `finish` runs when the inner stream
-/// ends (or a marker arrives, whichever comes first).
+/// `FinishReason`/`Done` terminal markers are forwarded only after any
+/// still-held text is flushed — the generation driver stops at `Done`, so a
+/// flush emitted after it would be lost. `Usage` frames may arrive mid-stream
+/// (running token counts) and are forwarded transparently without finishing
+/// the filter so `<think>` stripping stays active. The filter's `finish` runs
+/// when the inner stream ends or a terminal marker arrives, whichever comes
+/// first.
 pub(super) struct ThinkStripStream<S> {
     inner: S,
     filter: ThinkFilter,
@@ -454,11 +476,14 @@ where
                                 .push_back(Ok(StreamChunk::Delta { text: out.text }));
                         }
                     }
-                    Ok(
-                        marker @ (StreamChunk::FinishReason { .. }
-                        | StreamChunk::Usage(_)
-                        | StreamChunk::Done),
-                    ) => {
+                    Ok(usage @ StreamChunk::Usage(_)) => {
+                        // Usage frames may arrive mid-stream (running token
+                        // counts) — forward transparently without calling
+                        // `finish()`, which would disable `<think>` stripping
+                        // for subsequent deltas.
+                        this.queue.push_back(Ok(usage));
+                    }
+                    Ok(marker @ (StreamChunk::FinishReason { .. } | StreamChunk::Done)) => {
                         // Terminal marker: any still-ambiguous held text is
                         // real content and must precede the marker.
                         let held = this.filter.finish();
@@ -823,5 +848,128 @@ mod tests {
             })
             .collect();
         assert_eq!(after, "Final answer");
+    }
+
+    #[tokio::test]
+    async fn stream_adapter_intermediate_usage_does_not_disable_think_stripping() {
+        use futures_util::StreamExt;
+        use medical_core::types::UsageInfo;
+
+        let mid_usage = || {
+            Ok(StreamChunk::Usage(UsageInfo {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+                decode_tokens_per_second: None,
+            }))
+        };
+
+        // Case 1: Usage arrives mid-`<think>` block; remaining reasoning must
+        // stay stripped and never leak as Delta text.
+        let chunks: Vec<AppResult<StreamChunk>> = vec![
+            Ok(StreamChunk::Delta {
+                text: "<think>secret part 1 ".into(),
+            }),
+            mid_usage(),
+            Ok(StreamChunk::Delta {
+                text: "secret part 2</think>\nClean answer".into(),
+            }),
+            Ok(StreamChunk::Done),
+        ];
+        let out: Vec<AppResult<StreamChunk>> = ThinkStripStream::new(tokio_stream::iter(chunks))
+            .collect()
+            .await;
+        let deltas: String = out
+            .iter()
+            .filter_map(|c| match c {
+                Ok(StreamChunk::Delta { text }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, "Clean answer");
+        assert!(
+            out.iter().any(|c| matches!(c, Ok(StreamChunk::Usage(_)))),
+            "intermediate Usage must still be forwarded"
+        );
+
+        // Case 2: Usage arrives while Undecided on a split opening tag `"<th"`.
+        let chunks_split: Vec<AppResult<StreamChunk>> = vec![
+            Ok(StreamChunk::Delta {
+                text: "  <th".into(),
+            }),
+            mid_usage(),
+            Ok(StreamChunk::Delta {
+                text: "ink>private reasoning</think>Visible".into(),
+            }),
+            Ok(StreamChunk::Done),
+        ];
+        let out_split: Vec<AppResult<StreamChunk>> =
+            ThinkStripStream::new(tokio_stream::iter(chunks_split))
+                .collect()
+                .await;
+        let deltas_split: String = out_split
+            .iter()
+            .filter_map(|c| match c {
+                Ok(StreamChunk::Delta { text }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas_split, "Visible");
+
+        // Case 3: Usage arrives in Passthrough before a prompt-injected `</think>`.
+        let chunks_stray: Vec<AppResult<StreamChunk>> = vec![
+            Ok(StreamChunk::Delta {
+                text: "hidden chain of thought".into(),
+            }),
+            mid_usage(),
+            Ok(StreamChunk::Delta {
+                text: "</think>\nActual reply".into(),
+            }),
+            Ok(StreamChunk::Done),
+        ];
+        let out_stray: Vec<AppResult<StreamChunk>> =
+            ThinkStripStream::new(tokio_stream::iter(chunks_stray))
+                .collect()
+                .await;
+        let reset_pos = out_stray
+            .iter()
+            .position(|c| matches!(c, Ok(StreamChunk::ResetContent)))
+            .expect("stray </think> after intermediate Usage must still emit ResetContent");
+        let after_reset: String = out_stray[reset_pos + 1..]
+            .iter()
+            .filter_map(|c| match c {
+                Ok(StreamChunk::Delta { text }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(after_reset, "Actual reply");
+    }
+
+    #[test]
+    fn filter_caps_undecided_leading_whitespace_buffer_and_still_strips_think() {
+        let mut f = ThinkFilter::new();
+        for _ in 0..500 {
+            assert_eq!(f.push("        \n\t").text, "");
+            assert!(
+                f.buf.len() <= MAX_UNDECIDED_WHITESPACE_BYTES,
+                "Undecided whitespace buffer exceeded cap: {}",
+                f.buf.len()
+            );
+        }
+        // Even after a whitespace flood, a subsequent `<think>` block is stripped.
+        assert_eq!(f.push("<think>secret</think>\nFinal").text, "Final");
+        assert_eq!(f.finish(), "");
+
+        // Single huge whitespace chunk + partial opening tag prefix also stays bounded.
+        let mut f2 = ThinkFilter::new();
+        let huge = format!("{}<th", " ".repeat(MAX_UNDECIDED_WHITESPACE_BYTES * 4));
+        assert_eq!(f2.push(&huge).text, "");
+        assert!(
+            f2.buf.len() <= MAX_UNDECIDED_WHITESPACE_BYTES + THINK_OPEN.len(),
+            "Undecided buffer with partial tag exceeded cap: {}",
+            f2.buf.len()
+        );
+        assert_eq!(f2.push("ink>secret</think>Done").text, "Done");
+        assert_eq!(f2.finish(), "");
     }
 }

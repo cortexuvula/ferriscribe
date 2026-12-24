@@ -45,7 +45,7 @@
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use medical_core::error::{AppError, AppResult};
@@ -273,33 +273,231 @@ struct SessionPool {
     workers: Vec<Mutex<Session>>,
 }
 
-struct CachedPool {
-    pool: Arc<SessionPool>,
+struct CachedPool<P> {
+    pool: Arc<P>,
     last_used: Instant,
 }
 
-fn session_cache() -> &'static Mutex<HashMap<PoolKey, CachedPool>> {
-    static CACHE: OnceLock<Mutex<HashMap<PoolKey, CachedPool>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+type PoolCacheClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+struct InFlightLoad<P> {
+    result: Mutex<Option<Result<Arc<P>, String>>>,
+    condvar: Condvar,
+}
+
+impl<P> InFlightLoad<P> {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, outcome: Result<Arc<P>, String>) {
+        let mut guard = self
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(outcome);
+        self.condvar.notify_all();
+    }
+
+    fn wait(&self) -> Result<Arc<P>, String> {
+        let mut guard = self
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(res) = guard.as_ref() {
+                return res.clone();
+            }
+            guard = self
+                .condvar
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+struct PoolCacheState<P> {
+    entries: HashMap<PoolKey, CachedPool<P>>,
+    in_flight: HashMap<PoolKey, Arc<InFlightLoad<P>>>,
+    generation: u64,
+}
+
+/// Multi-key ONNX session pool cache with:
+/// - `Arc::strong_count > 1` protection against evicting in-flight pools
+///   (mirroring [`crate::whisper::WhisperContextCache::evict_if_idle`]),
+/// - Per-`PoolKey` single-flight coalescing so concurrent cold loads share one
+///   multi-hundred-MB build instead of duplicating weights in RAM.
+struct Community1PoolCache<P> {
+    clock: PoolCacheClock,
+    state: Mutex<PoolCacheState<P>>,
+}
+
+struct InFlightPanicGuard<'a, P> {
+    cache: &'a Community1PoolCache<P>,
+    key: PoolKey,
+    flight: Arc<InFlightLoad<P>>,
+    armed: bool,
+}
+
+impl<P> Drop for InFlightPanicGuard<'_, P> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self
+                .cache
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.in_flight.remove(&self.key);
+            drop(state);
+            self.flight
+                .complete(Err("community-1 session pool loader panicked".to_string()));
+        }
+    }
+}
+
+impl<P> Community1PoolCache<P> {
+    fn new() -> Self {
+        Self::with_clock(Arc::new(Instant::now))
+    }
+
+    fn with_clock(clock: PoolCacheClock) -> Self {
+        Self {
+            clock,
+            state: Mutex::new(PoolCacheState {
+                entries: HashMap::new(),
+                in_flight: HashMap::new(),
+                generation: 0,
+            }),
+        }
+    }
+
+    fn get_or_load<F>(&self, key: PoolKey, idle_ttl: Duration, loader: F) -> AppResult<Arc<P>>
+    where
+        F: FnOnce() -> AppResult<Arc<P>>,
+    {
+        let (waiter, leader) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = (self.clock)();
+            // Evict stale sibling entries, but never evict a sibling that is
+            // still checked out (`Arc::strong_count > 1`) — refresh its
+            // `last_used` timestamp instead.
+            state.entries.retain(|k, entry| {
+                if k == &key {
+                    return true;
+                }
+                if Arc::strong_count(&entry.pool) > 1 {
+                    entry.last_used = now;
+                    true
+                } else {
+                    now.duration_since(entry.last_used) <= idle_ttl
+                }
+            });
+            if let Some(entry) = state.entries.get_mut(&key) {
+                entry.last_used = now;
+                return Ok(Arc::clone(&entry.pool));
+            }
+            if let Some(existing) = state.in_flight.get(&key) {
+                (Some(Arc::clone(existing)), None)
+            } else {
+                let flight = Arc::new(InFlightLoad::new());
+                state.in_flight.insert(key.clone(), Arc::clone(&flight));
+                (None, Some((flight, state.generation)))
+            }
+        };
+
+        if let Some(flight) = waiter {
+            return flight.wait().map_err(AppError::stt_provider);
+        }
+
+        let (flight, start_generation) = leader.expect("either waiter or leader is set");
+        let mut panic_guard = InFlightPanicGuard {
+            cache: self,
+            key: key.clone(),
+            flight: Arc::clone(&flight),
+            armed: true,
+        };
+
+        // Run the expensive ONNX session build outside the cache lock so
+        // distinct `PoolKey`s and cache queries never block on I/O.
+        let result = loader();
+        panic_guard.armed = false;
+
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.in_flight.remove(&key);
+            if let Ok(ref pool) = result
+                && state.generation == start_generation
+            {
+                state.entries.insert(
+                    key,
+                    CachedPool {
+                        pool: Arc::clone(pool),
+                        last_used: (self.clock)(),
+                    },
+                );
+            }
+        }
+
+        match &result {
+            Ok(pool) => flight.complete(Ok(Arc::clone(pool))),
+            Err(err) => flight.complete(Err(err.to_string())),
+        }
+
+        result
+    }
+
+    fn evict_idle(&self, idle_ttl: Duration) -> usize {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = (self.clock)();
+        let before = state.entries.len();
+        state.entries.retain(|_, entry| {
+            if Arc::strong_count(&entry.pool) > 1 {
+                entry.last_used = now;
+                true
+            } else {
+                now.duration_since(entry.last_used) <= idle_ttl
+            }
+        });
+        before.saturating_sub(state.entries.len())
+    }
+
+    fn clear(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.entries.clear();
+    }
+}
+
+fn session_cache() -> &'static Community1PoolCache<SessionPool> {
+    static CACHE: OnceLock<Community1PoolCache<SessionPool>> = OnceLock::new();
+    CACHE.get_or_init(Community1PoolCache::new)
 }
 
 /// Evict any cached `community-1` ONNX session pools that have been idle for
-/// longer than `idle_ttl`. Returns the number of pools evicted.
+/// longer than `idle_ttl` and have no in-flight holders (`Arc::strong_count == 1`).
+/// Returns the number of pools evicted.
 pub fn evict_idle_sessions(idle_ttl: Duration) -> usize {
-    let mut cache = session_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let before = cache.len();
-    cache.retain(|_, entry| entry.last_used.elapsed() <= idle_ttl);
-    before.saturating_sub(cache.len())
+    session_cache().evict_idle(idle_ttl)
 }
 
 /// Immediately drop all cached `community-1` ONNX session pools to release RAM.
 pub fn clear_session_cache() {
-    let mut cache = session_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.clear();
+    session_cache().clear();
 }
 
 fn file_fingerprint(path: &Path) -> AppResult<(u64, u128)> {
@@ -351,67 +549,49 @@ fn get_or_build_session_pool(
         file_mtime_nanos,
     };
 
-    // Fast path: cache hit + evict stale sibling entries.
-    {
-        let mut cache = session_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.retain(|k, entry| k == &key || entry.last_used.elapsed() <= idle_ttl);
-        if let Some(entry) = cache.get_mut(&key) {
-            entry.last_used = Instant::now();
-            return Ok(Arc::clone(&entry.pool));
+    session_cache().get_or_load(key, idle_ttl, || {
+        // Build shared PrepackedWeights container and `num_workers` sessions outside lock.
+        let env = crate::shared_ort_environment()?;
+        let prepacked = PrepackedWeights::new();
+        let mut workers = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
+            let session = Session::builder(env)
+                .map_err(|e| {
+                    AppError::stt_provider(format!(
+                        "Failed to create community-1 session builder: {e}"
+                    ))
+                })?
+                .with_optimization_level(opt_level)
+                .map_err(|e| {
+                    AppError::stt_provider(format!(
+                        "Failed to set community-1 graph optimization level: {e}"
+                    ))
+                })?
+                .with_intra_threads(1)
+                .map_err(|e| {
+                    AppError::stt_provider(format!("Failed to set community-1 intra threads: {e}"))
+                })?
+                .with_prepacked_weights(&prepacked)
+                .map_err(|e| {
+                    AppError::stt_provider(format!(
+                        "Failed to attach PrepackedWeights container: {e}"
+                    ))
+                })?
+                .commit_from_file(model_path)
+                .map_err(|e| {
+                    AppError::stt_provider(format!(
+                        "Failed to load community-1 ONNX model {}: {e}",
+                        model_path.display()
+                    ))
+                })?;
+            workers.push(Mutex::new(session));
         }
-    }
 
-    // Build shared PrepackedWeights container and `num_workers` sessions outside lock.
-    let env = crate::shared_ort_environment()?;
-    let prepacked = PrepackedWeights::new();
-    let mut workers = Vec::with_capacity(num_workers);
-    for _ in 0..num_workers {
-        let session = Session::builder(env)
-            .map_err(|e| {
-                AppError::stt_provider(format!("Failed to create community-1 session builder: {e}"))
-            })?
-            .with_optimization_level(opt_level)
-            .map_err(|e| {
-                AppError::stt_provider(format!(
-                    "Failed to set community-1 graph optimization level: {e}"
-                ))
-            })?
-            .with_intra_threads(1)
-            .map_err(|e| {
-                AppError::stt_provider(format!("Failed to set community-1 intra threads: {e}"))
-            })?
-            .with_prepacked_weights(&prepacked)
-            .map_err(|e| {
-                AppError::stt_provider(format!("Failed to attach PrepackedWeights container: {e}"))
-            })?
-            .commit_from_file(model_path)
-            .map_err(|e| {
-                AppError::stt_provider(format!(
-                    "Failed to load community-1 ONNX model {}: {e}",
-                    model_path.display()
-                ))
-            })?;
-        workers.push(Mutex::new(session));
-    }
-
-    let pool = Arc::new(SessionPool {
-        _prepacked: prepacked,
-        workers,
-    });
-
-    let mut cache = session_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert(
-        key,
-        CachedPool {
-            pool: Arc::clone(&pool),
-            last_used: Instant::now(),
-        },
-    );
-    Ok(pool)
+        Ok(Arc::new(SessionPool {
+            _prepacked: prepacked,
+            workers,
+        }))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2114,5 +2294,100 @@ mod tests {
             body.contains(".with_telemetry(false)"),
             "shared_ort_environment() must disable ONNX Runtime telemetry"
         );
+    }
+
+    #[test]
+    fn pool_cache_protects_in_flight_pools_and_coalesces_concurrent_cold_loads() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct DummyPool(usize);
+
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let clock: PoolCacheClock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || *now.lock().unwrap())
+        };
+        let cache = Arc::new(Community1PoolCache::<DummyPool>::with_clock(clock));
+        let ttl = Duration::from_secs(300);
+
+        let key_a = PoolKey {
+            path: PathBuf::from("/models/seg.onnx"),
+            num_workers: 2,
+            opt_level: 3,
+            file_len: 100,
+            file_mtime_nanos: 1,
+        };
+        let key_b = PoolKey {
+            path: PathBuf::from("/models/emb.onnx"),
+            num_workers: 2,
+            opt_level: 3,
+            file_len: 200,
+            file_mtime_nanos: 2,
+        };
+
+        // 1. Concurrent cold loads for the same PoolKey coalesce into a single build.
+        let loads = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = Arc::clone(&cache);
+            let key = key_a.clone();
+            let loads = Arc::clone(&loads);
+            let barrier = Arc::clone(&start_barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                cache
+                    .get_or_load(key, ttl, || {
+                        let id = loads.fetch_add(1, Ordering::SeqCst) + 1;
+                        std::thread::sleep(Duration::from_millis(40));
+                        Ok(Arc::new(DummyPool(id)))
+                    })
+                    .expect("coalesced load succeeds")
+            }));
+        }
+        let pools: Vec<Arc<DummyPool>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            1,
+            "concurrent cold loads for the same PoolKey must coalesce to 1 build"
+        );
+        for p in &pools[1..] {
+            assert!(
+                Arc::ptr_eq(&pools[0], p),
+                "all coalesced callers must receive the exact same Arc<Pool>"
+            );
+        }
+
+        // Keep one in-flight reference to `key_a`.
+        let held_a = pools.into_iter().next().unwrap();
+
+        // 2. Idle eviction AND sibling eviction during `get_or_load(key_b)` must
+        //    NOT evict `key_a` while `held_a` is alive (`strong_count > 1`).
+        *now.lock().unwrap() += Duration::from_secs(600);
+        assert_eq!(
+            cache.evict_idle(ttl),
+            0,
+            "in-flight pool must not be evicted"
+        );
+        let held_b = cache
+            .get_or_load(key_b.clone(), ttl, || Ok(Arc::new(DummyPool(2))))
+            .expect("load key_b");
+        assert_eq!(held_b.0, 2);
+        // `key_a` must still be a cache hit (no reload).
+        let hit_a = cache
+            .get_or_load(key_a.clone(), ttl, || {
+                panic!("in-flight sibling key_a must not have been evicted")
+            })
+            .expect("cache hit for key_a");
+        assert!(Arc::ptr_eq(&held_a, &hit_a));
+
+        // 3. Once all holders drop and TTL elapses, eviction reclaims both pools.
+        drop(hit_a);
+        drop(held_a);
+        drop(held_b);
+        *now.lock().unwrap() += Duration::from_secs(600);
+        assert_eq!(cache.evict_idle(ttl), 2);
     }
 }
