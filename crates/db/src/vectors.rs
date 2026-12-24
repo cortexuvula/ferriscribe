@@ -2,9 +2,20 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::DbResult;
+
+/// Decode a native-endian `f32` embedding BLOB directly from a byte slice
+/// without requiring 4-byte pointer alignment. Returns `None` when the byte
+/// length is not a multiple of `size_of::<f32>()`.
+fn decode_embedding_blob(blob: &[u8]) -> Option<Vec<f32>> {
+    let (chunks, remainder) = blob.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    Some(chunks.iter().copied().map(f32::from_ne_bytes).collect())
+}
 
 /// A single document chunk with its embedding vector.
 ///
@@ -113,7 +124,7 @@ impl VectorsRepo {
                 [],
                 |r| r.get(0),
             )
-            .ok();
+            .optional()?;
 
         let Some(sql) = existing_sql else {
             return Ok(());
@@ -185,14 +196,17 @@ impl VectorsRepo {
     }
 
     /// Return `(id, content)` for all chunks whose `embedding` is currently
-    /// `NULL`, ordered by `rowid ASC`. Used for in-place vector backfills
-    /// without retaining a duplicate in-memory copy of chunk texts.
+    /// `NULL` (excluding soft-deleted recordings), ordered by `rowid ASC`.
+    /// Used for in-place vector backfills without retaining a duplicate
+    /// in-memory copy of chunk texts.
     pub fn get_unembedded_chunks(conn: &Connection) -> DbResult<Vec<(String, String)>> {
         let mut stmt = conn.prepare(
-            "SELECT id, content
-             FROM document_chunks
-             WHERE embedding IS NULL
-             ORDER BY rowid ASC",
+            "SELECT dc.id, dc.content
+             FROM document_chunks dc
+             LEFT JOIN recordings r ON r.id = dc.document_id
+             WHERE dc.embedding IS NULL
+               AND r.deleted_at IS NULL
+             ORDER BY dc.rowid ASC",
         )?;
         let rows = stmt
             .query_map([], |row| {
@@ -248,35 +262,30 @@ impl VectorsRepo {
                AND r.deleted_at IS NULL",
         )?;
 
-        // Read the raw columns first (real DB errors propagate via `?`),
-        // then cast the BLOB outside the query_map closure so corrupt
-        // embeddings can be skipped individually instead of poisoning the
-        // whole result set with empty vectors.
-        let raw: Vec<(String, String, String, Vec<u8>)> = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        let mut rows = Vec::with_capacity(raw.len());
-        for (id, document_id, content, blob) in raw {
-            let embedding = match bytemuck::try_cast_slice::<u8, f32>(&blob) {
-                Ok(slice) => slice.to_vec(),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        doc_len = blob.len(),
-                        chunk_id = %id,
-                        "corrupt embedding blob, skipping"
-                    );
-                    continue;
-                }
+        // Stream directly from SQLite's row buffer without allocating an
+        // intermediate `Vec<u8>` per row, and decode via `chunks_exact(4)`
+        // (alignment-independent). Corrupt BLOBs are skipped individually.
+        let mut rows = Vec::new();
+        let mut query_rows = stmt.query([])?;
+        while let Some(row) = query_rows.next()? {
+            let id: String = row.get(0)?;
+            let document_id: String = row.get(1)?;
+            let blob = row.get_ref(3)?.as_blob().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Blob,
+                    Box::new(e),
+                )
+            })?;
+            let Some(embedding) = decode_embedding_blob(blob) else {
+                tracing::warn!(
+                    doc_len = blob.len(),
+                    chunk_id = %id,
+                    "corrupt embedding blob, skipping"
+                );
+                continue;
             };
+            let content: String = row.get(2)?;
             rows.push(EmbeddingRecord {
                 id,
                 document_id,
@@ -304,29 +313,28 @@ impl VectorsRepo {
                AND r.deleted_at IS NULL",
         )?;
 
-        let raw: Vec<(String, String, Vec<u8>)> = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        let mut rows = Vec::with_capacity(raw.len());
-        for (id, document_id, blob) in raw {
-            let embedding = match bytemuck::try_cast_slice::<u8, f32>(&blob) {
-                Ok(slice) => slice.to_vec(),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        doc_len = blob.len(),
-                        chunk_id = %id,
-                        "corrupt embedding blob, skipping"
-                    );
-                    continue;
-                }
+        // Decode directly from the SQLite row buffer (`as_blob()`) without
+        // allocating an intermediate `Vec<u8>` for every chunk, avoiding both
+        // 2x peak memory and `bytemuck::try_cast_slice` alignment requirements.
+        let mut rows = Vec::new();
+        let mut query_rows = stmt.query([])?;
+        while let Some(row) = query_rows.next()? {
+            let id: String = row.get(0)?;
+            let document_id: String = row.get(1)?;
+            let blob = row.get_ref(2)?.as_blob().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Blob,
+                    Box::new(e),
+                )
+            })?;
+            let Some(embedding) = decode_embedding_blob(blob) else {
+                tracing::warn!(
+                    doc_len = blob.len(),
+                    chunk_id = %id,
+                    "corrupt embedding blob, skipping"
+                );
+                continue;
             };
             rows.push(EmbeddingVectorRecord {
                 id,
@@ -384,22 +392,29 @@ impl VectorsRepo {
 
         let rows = stmt
             .query_map([document_id], |row| {
-                let blob: Option<Vec<u8>> = row.get(3)?;
-                let embedding = match blob {
-                    None => None,
-                    Some(b) => match bytemuck::try_cast_slice::<u8, f32>(&b) {
-                        Ok(slice) => Some(slice.to_vec()),
-                        Err(e) => {
-                            tracing::warn!(error = %e, doc_len = b.len(), "corrupt embedding blob");
+                let embedding = match row.get_ref(3)? {
+                    rusqlite::types::ValueRef::Null => None,
+                    rusqlite::types::ValueRef::Blob(b) => match decode_embedding_blob(b) {
+                        Some(vec) => Some(vec),
+                        None => {
+                            tracing::warn!(doc_len = b.len(), "corrupt embedding blob");
                             return Err(rusqlite::Error::FromSqlConversionFailure(
                                 3,
                                 rusqlite::types::Type::Blob,
                                 Box::<dyn std::error::Error + Send + Sync>::from(format!(
-                                    "corrupt embedding: {e}"
+                                    "corrupt embedding: byte length {} is not a multiple of 4",
+                                    b.len()
                                 )),
                             ));
                         }
                     },
+                    other => {
+                        return Err(rusqlite::Error::InvalidColumnType(
+                            3,
+                            "embedding".to_string(),
+                            other.data_type(),
+                        ));
+                    }
                 };
 
                 Ok(DocumentChunk {
@@ -439,7 +454,7 @@ impl VectorsRepo {
         let Some(fts_query) = crate::search::literal_phrase_match(&bounded) else {
             return Ok(Vec::new());
         };
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT dc.id, dc.document_id, dc.content, f.rank
              FROM chunks_fts f
              JOIN document_chunks dc ON dc.rowid = f.rowid
@@ -827,6 +842,66 @@ mod tests {
         RecordingsRepo::restore(&conn, &trashed_rec.id).unwrap();
         let fts_after = VectorsRepo::search_fts(&conn, "sharedclinicalterm", 10).unwrap();
         assert_eq!(fts_after.len(), 3);
+    }
+
+    #[test]
+    fn get_unembedded_chunks_excludes_soft_deleted_recordings() {
+        use crate::recordings::RecordingsRepo;
+        use medical_core::types::recording::Recording;
+        use std::path::PathBuf;
+
+        let conn = migrated_conn();
+        let active_rec = Recording::new("active.wav", PathBuf::from("/audio/active.wav"));
+        let trashed_rec = Recording::new("trashed.wav", PathBuf::from("/audio/trashed.wav"));
+        RecordingsRepo::insert(&conn, &active_rec).unwrap();
+        RecordingsRepo::insert(&conn, &trashed_rec).unwrap();
+
+        VectorsRepo::insert_chunk(
+            &conn,
+            "u-active",
+            &active_rec.id.to_string(),
+            "active unembedded chunk",
+            None,
+            0,
+            "{}",
+        )
+        .unwrap();
+        VectorsRepo::insert_chunk(
+            &conn,
+            "u-trashed",
+            &trashed_rec.id.to_string(),
+            "trashed unembedded chunk",
+            None,
+            0,
+            "{}",
+        )
+        .unwrap();
+        VectorsRepo::insert_chunk(
+            &conn,
+            "u-nonrec",
+            "standalone-doc",
+            "standalone unembedded chunk",
+            None,
+            0,
+            "{}",
+        )
+        .unwrap();
+
+        RecordingsRepo::soft_delete(&conn, &trashed_rec.id).unwrap();
+
+        let unembedded = VectorsRepo::get_unembedded_chunks(&conn).unwrap();
+        let ids: Vec<&str> = unembedded.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(ids.contains(&"u-active"));
+        assert!(ids.contains(&"u-nonrec"));
+        assert!(
+            !ids.contains(&"u-trashed"),
+            "soft-deleted recording chunks must be excluded from get_unembedded_chunks"
+        );
+
+        // Restoring makes it visible again.
+        RecordingsRepo::restore(&conn, &trashed_rec.id).unwrap();
+        let restored = VectorsRepo::get_unembedded_chunks(&conn).unwrap();
+        assert_eq!(restored.len(), 3);
     }
 
     #[test]

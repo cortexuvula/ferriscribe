@@ -144,6 +144,10 @@ impl VectorStore {
         top_k: usize,
         threshold: f32,
     ) -> Result<Vec<RagResult>, RagError> {
+        if top_k == 0 || query_embedding.is_empty() {
+            return Ok(vec![]);
+        }
+
         let conn = self
             .db
             .conn()
@@ -160,12 +164,20 @@ impl VectorStore {
                 let sim = cosine_similarity(query_embedding, &rec.embedding);
                 (sim, rec)
             })
-            .filter(|(sim, _)| *sim >= threshold)
+            .filter(|(sim, _)| sim.is_finite() && *sim >= threshold)
             .collect();
 
-        // Sort by score descending and take top_k.
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k);
+        // Bounded O(N + k log k) top-k selection with deterministic tie-breaking.
+        let cmp_scored =
+            |a: &(f32, &medical_db::vectors::EmbeddingVectorRecord),
+             b: &(f32, &medical_db::vectors::EmbeddingVectorRecord)| {
+                b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id))
+            };
+        if scored.len() > top_k {
+            scored.select_nth_unstable_by(top_k, cmp_scored);
+            scored.truncate(top_k);
+        }
+        scored.sort_by(cmp_scored);
 
         if scored.is_empty() {
             return Ok(vec![]);
@@ -398,6 +410,39 @@ mod tests {
                 .expect("bm25 after update")
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn search_short_circuits_empty_or_zero_k_and_tie_breaks_deterministically() {
+        let db = make_db();
+        let store = VectorStore::new(db);
+
+        // Insert tied chunks in reverse UUID order to exercise `select_nth_unstable_by`
+        // + deterministic `id` tie-breaking.
+        for id in [50_u128, 10, 40, 20, 30] {
+            let chunk = make_chunk(id, 100, &format!("chunk {id}"), vec![1.0, 0.0], 0);
+            store.store_chunk(&chunk).expect("store");
+        }
+
+        assert!(
+            store
+                .search(&[1.0, 0.0], 0, 0.0)
+                .expect("zero k")
+                .is_empty()
+        );
+        assert!(store.search(&[], 5, 0.0).expect("empty query").is_empty());
+
+        let top3 = store.search(&[1.0, 0.0], 3, 0.5).expect("top 3");
+        let ids: Vec<Uuid> = top3.iter().map(|r| r.chunk_id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                Uuid::from_u128(10),
+                Uuid::from_u128(20),
+                Uuid::from_u128(30)
+            ],
+            "equal-score ties must select and order deterministically by id"
         );
     }
 }

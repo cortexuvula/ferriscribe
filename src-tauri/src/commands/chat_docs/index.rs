@@ -22,7 +22,9 @@ use uuid::Uuid;
 use crate::commands::chat::ChatDocumentInput;
 
 use super::embeddings::classify_embedding_error;
-use super::query::{dedupe_names, search_bm25_with_term_fallback};
+use super::query::{
+    dedupe_names, extract_bm25_fallback_terms, search_bm25_with_term_fallback, split_query_lines,
+};
 
 /// Chunk shape — the rag crate's proven defaults (200 words, 50 overlap).
 const CHUNK_WORDS: usize = 200;
@@ -53,36 +55,56 @@ pub(crate) struct RetrievalResult {
 /// invoked during chunk embedding.
 pub(crate) type IndexingProgressCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
 
+struct ProgressState {
+    last_emit: Option<Instant>,
+    max_done: usize,
+    finished: bool,
+}
+
 /// Wrap a caller's progress callback so intermediate updates are throttled
-/// to `PROGRESS_THROTTLE`, while `done == 0` and `done == total` always emit.
+/// to `PROGRESS_THROTTLE`, progress is strictly monotonic (concurrent batches
+/// finishing out of order never move `done` backwards), and start `(0, total)`
+/// and completion `(total, total)` always fire exactly once.
 fn make_throttled_progress(
     cb: Option<IndexingProgressCallback>,
 ) -> impl Fn(usize, usize) + Send + Sync {
-    let last_emit = StdMutex::new(None::<Instant>);
+    let state = StdMutex::new(ProgressState {
+        last_emit: None,
+        max_done: 0,
+        finished: false,
+    });
     move |done: usize, total: usize| {
         let Some(ref cb) = cb else {
             return;
         };
-        let is_boundary = done == 0 || done >= total;
-        let should_emit = if is_boundary {
-            if let Ok(mut guard) = last_emit.lock() {
-                *guard = Some(Instant::now());
+        let clamped = done.min(total);
+        let emit_done = {
+            let Ok(mut guard) = state.lock() else {
+                return;
+            };
+            if guard.finished || clamped < guard.max_done {
+                return;
             }
-            true
-        } else if let Ok(mut guard) = last_emit.lock() {
-            match *guard {
-                Some(prev) if prev.elapsed() < PROGRESS_THROTTLE => false,
-                _ => {
-                    *guard = Some(Instant::now());
-                    true
-                }
+            let is_start = clamped == 0 && guard.last_emit.is_none();
+            let is_end = clamped >= total;
+            let should_emit = if is_start || is_end {
+                true
+            } else if clamped == guard.max_done {
+                false
+            } else {
+                !matches!(guard.last_emit, Some(prev) if prev.elapsed() < PROGRESS_THROTTLE)
+            };
+            if !should_emit {
+                return;
             }
-        } else {
-            false
+            guard.max_done = clamped;
+            guard.last_emit = Some(Instant::now());
+            if is_end {
+                guard.finished = true;
+            }
+            clamped
         };
-        if should_emit {
-            cb(done, total);
-        }
+        cb(emit_done, total);
     }
 }
 
@@ -99,7 +121,12 @@ fn make_throttled_progress(
 ///   resurrect cleared PHI after `chat_clear_documents` returns.
 #[derive(Clone)]
 pub(crate) struct ChatDocIndex {
+    /// Monotonic clear epoch bumped by [`clear_doc_index`] (0 until first clear).
     epoch: u64,
+    /// Monotonic mutation generation bumped on every cache install/replacement
+    /// AND on clear so a stale build racing a superseding install can never
+    /// overwrite a newer index even within the same clear epoch.
+    install_gen: u64,
     inner: Option<Arc<ChatDocIndexInner>>,
 }
 
@@ -128,13 +155,22 @@ fn slot_epoch(slot: &Option<ChatDocIndex>) -> u64 {
     slot.as_ref().map_or(0, |entry| entry.epoch)
 }
 
+fn slot_gen(slot: &Option<ChatDocIndex>) -> u64 {
+    slot.as_ref().map_or(0, |entry| entry.install_gen)
+}
+
 /// Drop any cached conversation document index immediately (zero PHI retained)
-/// and advance the monotonic epoch so any concurrent in-flight build discards
-/// its result instead of re-installing stale PHI.
+/// and advance the monotonic epoch + generation so any concurrent in-flight
+/// build discards its result instead of re-installing stale PHI.
 pub(crate) async fn clear_doc_index(slot: &tokio::sync::Mutex<Option<ChatDocIndex>>) {
     let mut guard = slot.lock().await;
     let next_epoch = slot_epoch(&guard).saturating_add(1);
-    *guard = Some(ChatDocIndex::cleared(next_epoch));
+    let next_gen = slot_gen(&guard).saturating_add(1);
+    *guard = Some(ChatDocIndex {
+        epoch: next_epoch,
+        install_gen: next_gen,
+        inner: None,
+    });
 }
 
 /// Deterministic key for a document set: same set → same key; any change
@@ -150,8 +186,13 @@ pub(crate) fn doc_set_key(documents: &[ChatDocumentInput]) -> u64 {
 
 impl ChatDocIndex {
     /// Construct a PHI-free tombstone carrying the bumped monotonic `epoch`.
+    #[allow(dead_code)]
     pub(crate) fn cleared(epoch: u64) -> Self {
-        Self { epoch, inner: None }
+        Self {
+            epoch,
+            install_gen: epoch,
+            inner: None,
+        }
     }
 
     /// True when this slot holds a cleared tombstone with no PHI attached.
@@ -193,10 +234,12 @@ impl ChatDocIndex {
         embeddings: EmbeddingGenerator,
         on_progress: Option<IndexingProgressCallback>,
     ) -> AppResult<Self> {
+        let docs_shared: Arc<[ChatDocumentInput]> = Arc::from(documents);
         let inner =
-            ChatDocIndexInner::build_with_progress(documents, embeddings, on_progress).await?;
+            ChatDocIndexInner::build_with_progress(docs_shared, embeddings, on_progress).await?;
         Ok(Self {
             epoch: 0,
+            install_gen: 0,
             inner: Some(Arc::new(inner)),
         })
     }
@@ -253,21 +296,21 @@ impl ChatDocIndex {
 
 impl ChatDocIndexInner {
     async fn build_with_progress(
-        documents: &[ChatDocumentInput],
+        documents: Arc<[ChatDocumentInput]>,
         embeddings: EmbeddingGenerator,
         on_progress: Option<IndexingProgressCallback>,
     ) -> AppResult<Self> {
         // Phase 1: hash, dedupe, chunk (up to 5 MB), open in-memory SQLite, and
-        // populate FTS5 entirely off the Tokio async runtime.
-        let docs_owned = documents.to_vec();
+        // populate FTS5 entirely off the Tokio async runtime (without re-cloning
+        // the shared `Arc<[ChatDocumentInput]>`).
         let (key, vector, bm25, names, chunk_texts) =
             tokio::task::spawn_blocking(move || -> AppResult<_> {
-                let key = doc_set_key(&docs_owned);
-                let display_names = dedupe_names(&docs_owned);
+                let key = doc_set_key(&documents);
+                let display_names = dedupe_names(&documents);
                 let mut names = HashMap::new();
                 let mut chunks: Vec<DocumentChunk> = Vec::new();
 
-                for (doc, doc_name) in docs_owned.iter().zip(&display_names) {
+                for (doc, doc_name) in documents.iter().zip(&display_names) {
                     let text_chunks = chunk_text(&doc.content, CHUNK_WORDS, CHUNK_OVERLAP);
                     if text_chunks.is_empty() {
                         continue;
@@ -329,13 +372,15 @@ impl ChatDocIndexInner {
         }
 
         // Phase 2: attempt batched embedding generation with throttled progress
-        // callbacks. Any failure degrades cleanly to BM25/FTS5-only retrieval.
+        // callbacks. Any failure degrades cleanly to BM25/FTS5-only retrieval
+        // and emits terminal `(total, total)` progress so the UI never stalls
+        // in `'indexing'` state.
         let progress_cb = make_throttled_progress(on_progress);
         progress_cb(0, total_chunks);
 
         let refs: Vec<&str> = chunk_texts.iter().map(|(_, t)| t.as_str()).collect();
         let bm25_only = match embeddings
-            .embed_batch_with_progress(&refs, progress_cb)
+            .embed_batch_with_progress(&refs, &progress_cb)
             .await
         {
             Ok(vectors) if vectors.len() == total_chunks && !vectors.iter().any(Vec::is_empty) => {
@@ -353,9 +398,11 @@ impl ChatDocIndexInner {
                 })
                 .await
                 .map_err(crate::commands::join_err)??;
+                progress_cb(total_chunks, total_chunks);
                 false
             }
             Ok(_) => {
+                progress_cb(total_chunks, total_chunks);
                 tracing::warn!(
                     host = %embeddings.host(),
                     model = %embeddings.model(),
@@ -366,6 +413,7 @@ impl ChatDocIndexInner {
                 true
             }
             Err(err) => {
+                progress_cb(total_chunks, total_chunks);
                 tracing::warn!(
                     host = %embeddings.host(),
                     model = %embeddings.model(),
@@ -403,6 +451,12 @@ impl ChatDocIndexInner {
             && self.embeddings.bearer_fingerprint() == embeddings.bearer_fingerprint()
     }
 
+    fn stamp_recovery_probe(&self) {
+        if let Ok(mut guard) = self.last_recovery_probe.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+
     /// When degraded to `bm25_only`, keep the already-built FTS5 index intact
     /// and gate recovery on a cooldown-throttled single probe (`"probe"`, never
     /// PHI). If the probe succeeds, backfill embeddings in place without
@@ -433,6 +487,7 @@ impl ChatDocIndexInner {
         match self.embeddings.embed("probe").await {
             Ok(vec) if !vec.is_empty() => {}
             Ok(_) => {
+                self.stamp_recovery_probe();
                 tracing::debug!(
                     host = %self.embeddings.host(),
                     model = %self.embeddings.model(),
@@ -442,6 +497,7 @@ impl ChatDocIndexInner {
                 return;
             }
             Err(err) => {
+                self.stamp_recovery_probe();
                 tracing::debug!(
                     host = %self.embeddings.host(),
                     model = %self.embeddings.model(),
@@ -461,7 +517,10 @@ impl ChatDocIndexInner {
         .await
         {
             Ok(Ok(rows)) => rows,
-            Ok(Err(_)) | Err(_) => return,
+            Ok(Err(_)) | Err(_) => {
+                self.stamp_recovery_probe();
+                return;
+            }
         };
         if unembedded.is_empty() {
             self.bm25_only.store(false, Ordering::Release);
@@ -474,7 +533,7 @@ impl ChatDocIndexInner {
         let refs: Vec<&str> = unembedded.iter().map(|(_, t)| t.as_str()).collect();
         match self
             .embeddings
-            .embed_batch_with_progress(&refs, progress_cb)
+            .embed_batch_with_progress(&refs, &progress_cb)
             .await
         {
             Ok(vectors) if vectors.len() == total && !vectors.iter().any(Vec::is_empty) => {
@@ -491,6 +550,7 @@ impl ChatDocIndexInner {
                     .await,
                     Ok(Ok(_))
                 ) {
+                    progress_cb(total, total);
                     self.bm25_only.store(false, Ordering::Release);
                     tracing::info!(
                         host = %self.embeddings.host(),
@@ -498,9 +558,14 @@ impl ChatDocIndexInner {
                         chunk_count = total,
                         "Chart review embeddings recovered in place; switched back to hybrid retrieval"
                     );
+                } else {
+                    progress_cb(total, total);
+                    self.stamp_recovery_probe();
                 }
             }
             Ok(_) => {
+                progress_cb(total, total);
+                self.stamp_recovery_probe();
                 tracing::warn!(
                     host = %self.embeddings.host(),
                     model = %self.embeddings.model(),
@@ -510,6 +575,8 @@ impl ChatDocIndexInner {
                 );
             }
             Err(err) => {
+                progress_cb(total, total);
+                self.stamp_recovery_probe();
                 tracing::warn!(
                     host = %self.embeddings.host(),
                     model = %self.embeddings.model(),
@@ -539,19 +606,35 @@ impl ChatDocIndexInner {
     ///
     /// Runs hybrid (vector + BM25 + RRF) when embeddings are available, or
     /// BM25/FTS5-only when degraded at build time or query embedding fails.
-    /// Short-circuits with zero HTTP/DB work on empty/whitespace-only corpora.
+    /// Short-circuits with zero HTTP/DB work on empty/whitespace-only corpora
+    /// or empty/whitespace-only questions.
     async fn retrieve(&self, question: &str) -> AppResult<RetrievalResult> {
-        if self.chunk_count == 0 {
+        if self.chunk_count == 0 || question.trim().is_empty() {
             return Ok(RetrievalResult {
                 excerpts: Vec::new(),
-                bm25_only: false,
+                bm25_only: self.bm25_only.load(Ordering::Acquire),
             });
         }
+
+        // Embed the current-question text alone whenever the latest user turn
+        // carries substantive query terms so prior-turn `[user]`/`[assistant]`
+        // context never drowns out Turn 2+ topic switches in dense vector space.
+        // Purely anaphoric follow-ups (no non-stopword current terms) embed the
+        // full composed query to preserve conversational referents.
+        let (current_lines, _) = split_query_lines(question);
+        let fallback_terms = extract_bm25_fallback_terms(question);
+        let current_only_text = current_lines.join(" ");
+        let embed_query: &str =
+            if !fallback_terms.current.is_empty() && !current_only_text.is_empty() {
+                &current_only_text
+            } else {
+                question
+            };
 
         let query_vec = if self.bm25_only.load(Ordering::Acquire) {
             None
         } else {
-            match self.embeddings.embed(question).await {
+            match self.embeddings.embed(embed_query).await {
                 Ok(vec) if !vec.is_empty() => Some(vec),
                 Ok(_) => {
                     tracing::warn!(
@@ -680,8 +763,10 @@ where
         res = make_embeddings() => res?,
     };
 
-    // Hash the document set off the async worker when large.
-    let docs_for_key = documents.to_vec();
+    // Share a single Arc snapshot across off-thread hashing and (on cache miss)
+    // index building so multi-megabyte drops are never cloned twice.
+    let docs_shared: Arc<[ChatDocumentInput]> = Arc::from(documents);
+    let docs_for_key = Arc::clone(&docs_shared);
     let target_key = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(None),
@@ -690,25 +775,26 @@ where
         }
     };
 
-    // 2. Short lock: snapshot monotonic epoch and check for a matching cached
-    //    index (including degraded `bm25_only` indexes so we never rebuild
-    //    SQLite/FTS5 on every turn).
-    let (start_epoch, cached) = {
+    // 2. Short lock: snapshot monotonic epoch + install generation and check
+    //    for a matching cached index (including degraded `bm25_only` indexes so
+    //    we never rebuild SQLite/FTS5 on every turn).
+    let (start_epoch, start_gen, cached) = {
         let slot = cache.lock().await;
         let epoch = slot_epoch(&slot);
+        let generation = slot_gen(&slot);
         let matching = slot
             .as_ref()
             .and_then(|entry| entry.inner.as_ref())
             .filter(|inner| inner.matches_target_key(target_key, &embeddings))
             .cloned();
-        (epoch, matching)
+        (epoch, generation, matching)
     };
 
     // 3. On cache hit, reuse the existing FTS5 index (running a cooldown-gated
     //    single recovery probe if degraded). On cache miss, build WITHOUT
-    //    holding `cache`, racing cancellation and verifying the monotonic epoch
-    //    before installing into `cache`.
-    let inner = match cached {
+    //    holding `cache`, racing cancellation and verifying BOTH cancellation
+    //    and `(epoch, install_gen)` under `cache.lock()` before installing.
+    let (inner, expected_gen) = match cached {
         Some(existing) => {
             if existing.bm25_only.load(Ordering::Acquire) {
                 tokio::select! {
@@ -717,13 +803,13 @@ where
                     _ = existing.maybe_recover_bm25_in_place(on_progress) => {}
                 }
             }
-            existing
+            (existing, start_gen)
         }
         None => {
             let built = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok(None),
-                res = ChatDocIndexInner::build_with_progress(documents, embeddings, on_progress) => {
+                res = ChatDocIndexInner::build_with_progress(docs_shared, embeddings, on_progress) => {
                     Arc::new(res?)
                 }
             };
@@ -731,16 +817,25 @@ where
                 return Ok(None);
             }
             let mut slot = cache.lock().await;
-            if slot_epoch(&slot) != start_epoch {
-                // `clear_doc_index` bumped the epoch while we were building —
-                // discard `built` so cleared PHI is never installed.
+            // Re-check cancellation AFTER acquiring the lock to close the
+            // TOCTOU window where cancel/supersede fires while waiting on
+            // `cache.lock().await`.
+            if cancel.is_cancelled() {
                 return Ok(None);
             }
+            if slot_epoch(&slot) != start_epoch || slot_gen(&slot) != start_gen {
+                // `clear_doc_index` bumped the epoch OR a newer stream already
+                // installed a replacement index — discard `built` so stale or
+                // cleared PHI can never overwrite a newer index.
+                return Ok(None);
+            }
+            let next_gen = start_gen.saturating_add(1);
             *slot = Some(ChatDocIndex {
                 epoch: start_epoch,
+                install_gen: next_gen,
                 inner: Some(Arc::clone(&built)),
             });
-            built
+            (built, next_gen)
         }
     };
 
@@ -753,8 +848,11 @@ where
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    if slot_epoch(&*cache.lock().await) != start_epoch {
-        return Ok(None);
+    {
+        let slot = cache.lock().await;
+        if slot_epoch(&slot) != start_epoch || slot_gen(&slot) != expected_gen {
+            return Ok(None);
+        }
     }
     Ok(Some(retrieval))
 }
@@ -1473,5 +1571,299 @@ mod tests {
         let total = events.first().unwrap().1;
         assert!(total >= 2);
         assert_eq!(*events.last().unwrap(), (total, total));
+    }
+
+    /// Regression (#42 H1): Turn 2+ topic switch in **hybrid mode** (embeddings
+    /// succeed!) with 18 prior-topic cardiology chunks and 1 current-topic
+    /// endocrine chunk MUST embed the current question alone and exclude
+    /// prior-only BM25 hits so `endocrine.pdf` ranks #1 (not washed out below
+    /// `TOP_K = 12`).
+    #[tokio::test]
+    async fn hybrid_turn2_topic_switch_ranks_current_topic_top_above_many_prior_chunks() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let messages = vec![
+            msg(
+                "user",
+                "Summarize the cardiology workup including echocardiogram stress test holter monitor lipid panel blood pressure",
+            ),
+            msg(
+                "assistant",
+                "Cardiology summary:\nEjection fraction 45 percent, mild mitral regurgitation, normal sinus rhythm, elevated cholesterol, hyperlipidemia, hypertension managed with metoprolol, atorvastatin, and lisinopril.",
+            ),
+            msg("user", "What is his TSH?"),
+        ];
+        let query = compose_retrieval_query(&messages);
+
+        // Mock embedding server that produces distinct orthogonal vectors:
+        // texts dominated by cardiology -> [1.0, 0.0]; texts about TSH/endocrine
+        // -> [0.0, 1.0]. If `retrieve()` embedded the full 800-char cardiology
+        // prior context, the query would map to [1.0, 0.0] and flood vector_hits
+        // with all 18 cardiology chunks.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let inputs = body["input"].as_array().unwrap();
+                let data: Vec<_> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, val)| {
+                        let s = val.as_str().unwrap().to_ascii_lowercase();
+                        let vec = if s.contains("cardiology") || s.contains("echocardiogram") {
+                            [1.0_f32, 0.0_f32]
+                        } else if s.contains("tsh") || s.contains("endocrine") {
+                            [0.0_f32, 1.0_f32]
+                        } else {
+                            [0.5_f32, 0.5_f32]
+                        };
+                        serde_json::json!({ "index": idx, "embedding": vec })
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data }))
+            })
+            .mount(&server)
+            .await;
+
+        let mut docs = Vec::new();
+        for i in 0..18 {
+            docs.push(doc(
+                &format!("cardiology_{i:02}.pdf"),
+                &format!(
+                    "Cardiology visit {i}: echocardiogram ejection fraction 45 percent mild mitral regurgitation normal sinus rhythm elevated cholesterol hyperlipidemia hypertension metoprolol atorvastatin lisinopril holter monitor stress test lipid panel blood pressure"
+                ),
+            ));
+        }
+        docs.push(doc(
+            "endocrine.pdf",
+            "Endocrine follow-up note: TSH 6.8 mIU/L, adjust levothyroxine to 75 mcg daily.",
+        ));
+
+        let emb = EmbeddingGenerator::new_openai_compatible(Some(&server.uri()), None)
+            .expect("generator");
+        let index = ChatDocIndex::build(&docs, emb).await.expect("hybrid build");
+        assert!(!index.is_bm25_only(), "must run in hybrid mode");
+
+        let retrieval = index.retrieve(&query).await.expect("hybrid turn 2");
+        assert!(!retrieval.bm25_only);
+        assert!(!retrieval.excerpts.is_empty());
+        assert_eq!(
+            retrieval.excerpts[0].0,
+            "endocrine.pdf",
+            "hybrid Turn 2 topic switch must rank endocrine.pdf #1: {:?}",
+            retrieval
+                .excerpts
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !retrieval
+                .excerpts
+                .iter()
+                .any(|(name, _)| name.starts_with("cardiology_")),
+            "prior-topic cardiology chunks must not pollute Turn 2 TSH results: {:?}",
+            retrieval
+                .excerpts
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Regression (#42 H3): TOCTOU race where a superseding stream installs
+    /// index B while a slower stream A is waiting to acquire `cache.lock()`
+    /// (without `clear_doc_index` ever being called). Stream A MUST NOT
+    /// overwrite index B or install cancelled PHI.
+    #[tokio::test]
+    async fn cache_lock_toctou_prevents_stale_or_cancelled_build_from_overwriting_newer_index() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let inputs = body["input"].as_array().unwrap();
+                let is_patient_a = inputs
+                    .iter()
+                    .any(|v| v.as_str().unwrap_or("").contains("Patient A"));
+                let data: Vec<_> = (0..inputs.len())
+                    .map(|idx| serde_json::json!({ "index": idx, "embedding": [1.0, 0.0] }))
+                    .collect();
+                let resp =
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data }));
+                if is_patient_a {
+                    resp.set_delay(Duration::from_millis(200))
+                } else {
+                    resp
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(None::<ChatDocIndex>));
+        let cancel_a = tokio_util::sync::CancellationToken::new();
+        let cancel_b = tokio_util::sync::CancellationToken::new();
+        let docs_a = vec![doc("patient_a.pdf", "Patient A confidential cardiology")];
+        let docs_b = vec![doc("patient_b.pdf", "Patient B confidential endocrine")];
+
+        // Start slower build A (not yet cancelled).
+        let cache_a = Arc::clone(&cache);
+        let cancel_a_clone = cancel_a.clone();
+        let uri_a = server.uri();
+        let docs_a_clone = docs_a.clone();
+        let handle_a = tokio::spawn(async move {
+            retrieve_excerpts_cancellable(
+                &cache_a,
+                &docs_a_clone,
+                "cardiology",
+                move || async move { EmbeddingGenerator::new_openai_compatible(Some(&uri_a), None) },
+                &cancel_a_clone,
+            )
+            .await
+        });
+
+        // Wait until A has started its HTTP build, then run faster superseding
+        // build B to completion (WITHOUT calling `clear_doc_index`).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if server
+                .received_requests()
+                .await
+                .is_some_and(|r| !r.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let uri_b = server.uri();
+        let res_b = retrieve_excerpts_cancellable(
+            &cache,
+            &docs_b,
+            "endocrine",
+            move || async move { EmbeddingGenerator::new_openai_compatible(Some(&uri_b), None) },
+            &cancel_b,
+        )
+        .await
+        .expect("B ok")
+        .expect("B some");
+        assert_eq!(res_b.excerpts[0].0, "patient_b.pdf");
+
+        // Now A finishes building at the same `epoch == 0`, but `install_gen`
+        // moved from 0 -> 1 so A MUST discard its stale build and return None.
+        let res_a = handle_a.await.unwrap().expect("A ok");
+        assert!(
+            res_a.is_none(),
+            "stale build A racing superseding install B must be discarded"
+        );
+
+        // Cache MUST still hold Patient B's index, NOT Patient A's.
+        let emb_check =
+            EmbeddingGenerator::new_openai_compatible(Some(&server.uri()), None).expect("emb");
+        let guard = cache.lock().await;
+        let cached = guard.as_ref().expect("cache populated");
+        assert_eq!(cached.epoch(), 0, "clear epoch stays 0 without clear");
+        assert!(
+            cached.matches(&docs_b, &emb_check),
+            "Patient B must remain cached"
+        );
+        assert!(
+            !cached.matches(&docs_a, &emb_check),
+            "stale Patient A must NOT overwrite Patient B"
+        );
+    }
+
+    /// Regression (#42 M7 + M8):
+    /// 1. Empty/whitespace query short-circuits with ZERO embedding HTTP calls.
+    /// 2. `make_throttled_progress` is strictly monotonic (never regresses or
+    ///    emits after completion).
+    /// 3. BM25 fallback emits terminal `(total, total)` progress so UI never
+    ///    stalls in `'indexing'`.
+    #[tokio::test]
+    async fn empty_query_skips_http_and_progress_is_monotonic_with_terminal_bm25_fallback() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // 1. Monotonicity unit check on `make_throttled_progress`.
+        let recorded = Arc::new(StdMutex::new(Vec::<(usize, usize)>::new()));
+        let rec_cb = Arc::clone(&recorded);
+        let throttled = make_throttled_progress(Some(Arc::new(move |done, total| {
+            rec_cb.lock().unwrap().push((done, total));
+        })));
+        throttled(0, 100);
+        // Simulate out-of-order concurrent completions + duplicate completion.
+        throttled(100, 100);
+        throttled(64, 100);
+        throttled(100, 100);
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![(0, 100), (100, 100)],
+            "progress must never regress or re-emit after completion"
+        );
+
+        // 2. Empty/whitespace query skips HTTP calls on a populated hybrid index.
+        let ok_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "embedding": [1.0, 0.0] }]
+            })))
+            .mount(&ok_server)
+            .await;
+
+        let emb =
+            EmbeddingGenerator::new_openai_compatible(Some(&ok_server.uri()), None).expect("emb");
+        let idx = ChatDocIndex::build(&[doc("note.pdf", "creatinine 112")], emb)
+            .await
+            .expect("build");
+        let reqs_after_build = ok_server.received_requests().await.unwrap().len();
+        assert_eq!(reqs_after_build, 1);
+
+        let empty_res = idx.retrieve("   \n\t ").await.expect("empty query");
+        assert!(empty_res.excerpts.is_empty());
+        assert!(!empty_res.bm25_only);
+        assert_eq!(
+            ok_server.received_requests().await.unwrap().len(),
+            reqs_after_build,
+            "whitespace query must issue zero embedding HTTP requests"
+        );
+
+        // 3. BM25 fallback build emits both (0, total) and terminal (total, total).
+        let fail_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("model not found"))
+            .mount(&fail_server)
+            .await;
+
+        let fallback_progress = Arc::new(StdMutex::new(Vec::<(usize, usize)>::new()));
+        let fb_cb = Arc::clone(&fallback_progress);
+        let fail_emb =
+            EmbeddingGenerator::new_openai_compatible(Some(&fail_server.uri()), None).expect("emb");
+        let fail_idx = ChatDocIndex::build_with_progress(
+            &[doc("labs.pdf", &"clinical value ".repeat(250))],
+            fail_emb,
+            Some(Arc::new(move |done, total| {
+                fb_cb.lock().unwrap().push((done, total));
+            })),
+        )
+        .await
+        .expect("bm25 fallback build");
+        assert!(fail_idx.is_bm25_only());
+
+        let fb_events = fallback_progress.lock().unwrap();
+        assert!(fb_events.len() >= 2, "got {fb_events:?}");
+        let total = fb_events[0].1;
+        assert_eq!(fb_events[0], (0, total));
+        assert_eq!(
+            *fb_events.last().unwrap(),
+            (total, total),
+            "BM25 fallback must emit terminal (total, total) progress"
+        );
     }
 }

@@ -151,19 +151,20 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 }
 
 /// Whether a failed multi-item `/v1/embeddings` batch should fall back to
-/// single-item requests. Fatal endpoint/auth/missing-model/redirect errors
-/// fail fast instead of issuing N redundant doomed requests.
+/// single-item requests. Uses an explicit allowlist of batch-incompatibility
+/// responses (HTTP 400/422, parse errors, or mismatched/invalid vector counts)
+/// so transport/connect/timeout (`"request failed"`), auth (401/403), missing
+/// model (404), redirect, and 5xx server failures fail fast instead of
+/// multiplying doomed traffic.
 fn should_fallback_to_single_item(err: &AppError) -> bool {
     match err {
-        AppError::EndpointOffline { .. } | AppError::InvalidEndpoint { .. } => false,
         AppError::AiProvider { message, .. } => {
-            !(message.contains("refused HTTP redirect")
-                || message.contains("is not available")
-                || message.contains("404")
-                || message.contains("401")
-                || message.contains("403"))
+            message.starts_with("Embeddings API error 400")
+                || message.starts_with("Embeddings API error 422")
+                || message.starts_with("Embeddings response parse error:")
+                || message.starts_with("Embeddings API returned ")
         }
-        _ => true,
+        _ => false,
     }
 }
 
@@ -435,7 +436,8 @@ impl EmbeddingGenerator {
         F: Fn(usize, usize) + Send + Sync,
     {
         use futures_util::stream::{StreamExt, TryStreamExt};
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
 
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -448,40 +450,65 @@ impl EmbeddingGenerator {
         if self.openai_compat {
             // Up to 4 concurrent batches of 32 keeps local GPUs busy while
             // cutting HTTP round trips by ~32x on multi-hundred-page charts.
+            // If the server rejects multi-item payloads (400/422/parse mismatch),
+            // latch `single_item_only` for the rest of this call and bound all
+            // single-item fallback calls globally via a shared Semaphore(8)
+            // instead of nesting 4 x 8 = 32 concurrent requests.
             const BATCH_CONCURRENCY: usize = 4;
             const SINGLE_FALLBACK_CONCURRENCY: usize = 8;
 
             let batches: Vec<&[&str]> = texts.chunks(OPENAI_EMBED_BATCH_SIZE).collect();
             let completed_ref = &completed;
+            let single_item_only = AtomicBool::new(false);
+            let single_item_only_ref = &single_item_only;
+            let single_sem = Semaphore::new(SINGLE_FALLBACK_CONCURRENCY);
+            let single_sem_ref = &single_sem;
+
             let batch_futs: Vec<_> = batches
                 .into_iter()
                 .map(|batch| async move {
-                    match self.embed_openai_compat_batch(batch).await {
-                        Ok(vecs) => {
-                            let done =
-                                completed_ref.fetch_add(vecs.len(), Ordering::Relaxed) + vecs.len();
+                    let run_single = if batch.len() > 1
+                        && single_item_only_ref.load(Ordering::Acquire)
+                    {
+                        true
+                    } else {
+                        match self.embed_openai_compat_batch(batch).await {
+                            Ok(vecs) => {
+                                let done = completed_ref.fetch_add(vecs.len(), Ordering::Relaxed)
+                                    + vecs.len();
+                                on_progress(done.min(total), total);
+                                return Ok(vecs);
+                            }
+                            Err(err) if batch.len() > 1 && should_fallback_to_single_item(&err) => {
+                                // Server rejected multi-item input — latch single-item
+                                // mode so remaining batches skip doomed 32-item POSTs.
+                                single_item_only_ref.store(true, Ordering::Release);
+                                true
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    };
+                    debug_assert!(run_single);
+
+                    let single_futs: Vec<_> = batch
+                        .iter()
+                        .map(|&text| async move {
+                            let _permit = single_sem_ref.acquire().await.map_err(|_| {
+                                AppError::ai_provider(
+                                    "Embedding concurrency semaphore closed".to_string(),
+                                )
+                            })?;
+                            let vec = self.embed_openai_compat(text).await?;
+                            drop(_permit);
+                            let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
                             on_progress(done.min(total), total);
-                            Ok(vecs)
-                        }
-                        Err(err) if batch.len() > 1 && should_fallback_to_single_item(&err) => {
-                            // Server rejected multi-item input — fall back cleanly
-                            // to single-item calls for this batch.
-                            let single_futs: Vec<_> = batch
-                                .iter()
-                                .map(|&text| async move {
-                                    let vec = self.embed_openai_compat(text).await?;
-                                    let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                                    on_progress(done.min(total), total);
-                                    Ok::<Vec<f32>, AppError>(vec)
-                                })
-                                .collect();
-                            futures_util::stream::iter(single_futs)
-                                .buffered(SINGLE_FALLBACK_CONCURRENCY)
-                                .try_collect::<Vec<Vec<f32>>>()
-                                .await
-                        }
-                        Err(err) => Err(err),
-                    }
+                            Ok::<Vec<f32>, AppError>(vec)
+                        })
+                        .collect();
+                    futures_util::stream::iter(single_futs)
+                        .buffered(SINGLE_FALLBACK_CONCURRENCY)
+                        .try_collect::<Vec<Vec<f32>>>()
+                        .await
                 })
                 .collect();
 
@@ -931,5 +958,126 @@ mod tests {
         );
         // 1 failed batch + 3 single-item fallback requests = 4 total.
         assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn openai_compat_embed_batch_latches_single_item_mode_and_caps_global_concurrency() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let multi_item_calls = Arc::new(AtomicUsize::new(0));
+        let in_flight_single = Arc::new(AtomicUsize::new(0));
+        let max_in_flight_single = Arc::new(AtomicUsize::new(0));
+
+        let multi_ref = Arc::clone(&multi_item_calls);
+        let in_flight_ref = Arc::clone(&in_flight_single);
+        let max_ref = Arc::clone(&max_in_flight_single);
+
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let inputs = body["input"].as_array().unwrap();
+                if inputs.len() > 1 {
+                    multi_ref.fetch_add(1, Ordering::SeqCst);
+                    return ResponseTemplate::new(400).set_body_string("batch input not supported");
+                }
+                let active = in_flight_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                max_ref.fetch_max(active, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                in_flight_ref.fetch_sub(1, Ordering::SeqCst);
+                let text = inputs[0].as_str().unwrap();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{ "embedding": [text.len() as f32] }]
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let emb =
+            EmbeddingGenerator::new_openai_compatible(Some(&server.uri()), None).expect("build");
+        // 200 chunks = 7 batches (6 x 32 + 8). Once the initial concurrent wave
+        // (<= 4 batches) hits 400, `single_item_only` latches so batches 5..7
+        // never send doomed 32-item POSTs.
+        let owned: Vec<String> = (0..200).map(|i| format!("item-{i:03}")).collect();
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let vectors = emb.embed_batch(&refs).await.expect("sticky fallback");
+        assert_eq!(vectors.len(), 200);
+
+        let multi_count = multi_item_calls.load(Ordering::SeqCst);
+        assert!(
+            (1..=4).contains(&multi_count),
+            "sticky fallback must stop multi-item probes after initial wave (expected 1..=4, got {multi_count})"
+        );
+        assert!(
+            max_in_flight_single.load(Ordering::SeqCst) <= 8,
+            "global single-item fallback concurrency must stay <= 8, saw {}",
+            max_in_flight_single.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_compat_embed_batch_fails_fast_on_5xx_and_transport_errors() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // 1. HTTP 500/503 must NOT fall back to 32 single-item requests.
+        for status in [500_u16, 503_u16] {
+            let server = MockServer::start().await;
+            let single_calls = Arc::new(AtomicUsize::new(0));
+            let single_ref = Arc::clone(&single_calls);
+            Mock::given(method("POST"))
+                .and(path("/v1/embeddings"))
+                .respond_with(move |req: &wiremock::Request| {
+                    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    if body["input"].as_array().is_some_and(|a| a.len() == 1) {
+                        single_ref.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ResponseTemplate::new(status).set_body_string("backend overloaded")
+                })
+                .mount(&server)
+                .await;
+
+            let emb = EmbeddingGenerator::new_openai_compatible(Some(&server.uri()), None)
+                .expect("build");
+            let owned: Vec<String> = (0..40).map(|i| format!("chunk-{i}")).collect();
+            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+            let err = emb
+                .embed_batch(&refs)
+                .await
+                .expect_err("5xx must fail fast");
+            assert!(
+                format!("{err}").contains(&status.to_string()),
+                "unexpected error for {status}: {err}"
+            );
+            assert_eq!(
+                single_calls.load(Ordering::SeqCst),
+                0,
+                "HTTP {status} must NEVER trigger single-item fallback"
+            );
+        }
+
+        // 2. Transport / connection-refused errors must NOT trigger fallback.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dead_emb = EmbeddingGenerator::new_openai_compatible(
+            Some(&format!("http://127.0.0.1:{closed_port}")),
+            None,
+        )
+        .expect("build");
+        let err = dead_emb
+            .embed_batch(&["alpha", "beta", "gamma"])
+            .await
+            .expect_err("closed port must fail");
+        assert!(
+            !should_fallback_to_single_item(&err),
+            "transport errors must not trigger single-item fallback: {err}"
+        );
     }
 }
