@@ -78,4 +78,30 @@ describe('endpointOfflineStore', () => {
     endpointOfflineStore.close();
     expect(endpointOfflineStore.state).toBeNull();
   });
+
+  it('cancelWaiter removes only the aborted waiter and restores prior waiter dialog', async () => {
+    const first = endpointOfflineStore.openAndWaitWithToken(samplePayload);
+    const second = endpointOfflineStore.openAndWaitWithToken({
+      ...samplePayload,
+      provider_name: 'LM Studio',
+    });
+
+    expect(endpointOfflineStore.state?.payload.provider_name).toBe('LM Studio');
+
+    // Aborting the second waiter restores the first waiter's dialog instead of deadlocking it.
+    endpointOfflineStore.cancelWaiter(second.token);
+    expect(endpointOfflineStore.state?.payload.provider_name).toBe('Ollama');
+
+    endpointOfflineStore._resolve('retry');
+    await expect(first.promise).resolves.toBe('retry');
+    expect(endpointOfflineStore.state).toBeNull();
+  });
+
+  it('cancelWaiter closes the dialog when removing the sole waiter', () => {
+    const only = endpointOfflineStore.openAndWaitWithToken(samplePayload);
+    expect(endpointOfflineStore.state).not.toBeNull();
+
+    endpointOfflineStore.cancelWaiter(only.token);
+    expect(endpointOfflineStore.state).toBeNull();
+  });
 });

@@ -53,6 +53,7 @@ const {
   chat,
   isStreaming,
   estimateTokens,
+  utf8ByteLength,
   CHAT_DOC_BUDGET_TOKENS,
   CHAT_DOC_STUFFING_BYTES,
   CHAT_DOC_MAX_BYTES,
@@ -728,5 +729,189 @@ describe('ChatStore', () => {
 
     expect(chat.messages[chat.messages.length - 1].content).toBe('Live reply continues.');
     expect(isStreaming.value).toBe(false);
+  });
+
+  // ── Multi-page PDF/XLSX parseEditedDocuments, rAF coalescing, BM25 status, UTF-8 ──
+
+  it('parseEditedDocuments keeps --- Page N --- and --- Sheet: ... --- inside their real documents', () => {
+    const edited = [
+      '--- consult.pdf ---',
+      '--- Page 1 ---',
+      '[REDACTED] - Metformin 500 mg',
+      '',
+      '--- Page 2 ---',
+      'Follow up 2 weeks',
+      '',
+      '--- labs.xlsx ---',
+      '--- Sheet: CBC ---',
+      'WBC 6.4',
+      '',
+      '--- Sheet: Lipids ---',
+      'LDL 2.1',
+    ].join('\n');
+
+    const docs = parseEditedDocuments(edited, [
+      { id: 'id-consult', filename: 'consult.pdf' },
+      { id: 'id-labs', filename: 'labs.xlsx' },
+    ]);
+
+    expect(docs).toEqual([
+      {
+        id: 'id-consult',
+        name: 'consult.pdf',
+        content: '--- Page 1 ---\n[REDACTED] - Metformin 500 mg\n\n--- Page 2 ---\nFollow up 2 weeks',
+      },
+      {
+        id: 'id-labs',
+        name: 'labs.xlsx',
+        content: '--- Sheet: CBC ---\nWBC 6.4\n\n--- Sheet: Lipids ---\nLDL 2.1',
+      },
+    ]);
+
+    // Single-file CRLF normalization
+    const singleCrlf = parseEditedDocuments('--- note.pdf ---\r\nLine 1\r\nLine 2', [
+      { id: 'id-note', filename: 'note.pdf' },
+    ]);
+    expect(singleCrlf).toEqual([{ id: 'id-note', name: 'note.pdf', content: 'Line 1\nLine 2' }]);
+  });
+
+  it('utf8ByteLength matches TextEncoder and documentsTokenEstimate aligns with UTF-8 byte budget', async () => {
+    const samples = ['', 'ASCII 123', 'café naïve', '病历摘要', '🩺👍', '\ud800lone'];
+    const enc = new TextEncoder();
+    for (const s of samples) {
+      expect(utf8ByteLength(s)).toBe(enc.encode(s).length);
+    }
+
+    const { ocrDocuments } = await import('../api/ocr');
+    // 35,000 CJK chars = 105,000 UTF-8 bytes (> 96k stuffing budget) -> 26,250 tokens (> 24k)
+    vi.mocked(ocrDocuments).mockResolvedValueOnce([
+      { filename: 'cjk.pdf', page_count: 10, text: '病'.repeat(35_000) },
+    ]);
+    await chat.ocr.handleOcrFilesSelected(['/tmp/cjk.pdf']);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(chat.chartReviewMode).toBe(true);
+    expect(chat.documentsTokenEstimate).toBeGreaterThan(CHAT_DOC_BUDGET_TOKENS);
+  });
+
+  it('clears indexing streamStatus to thinking on chat-retrieval-mode (BM25 fallback)', async () => {
+    const { chatStream } = await import('../api/chat');
+    vi.mocked(chatStream).mockResolvedValue(undefined);
+
+    await chat.sendMessage('check TSH');
+    const sid = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+
+    emit('chat-indexing', { stream_id: sid, done: 0, total: 40 });
+    expect(chat.streamStatus).toBe('indexing');
+    expect(chat.indexingProgress).toEqual({ done: 0, total: 40 });
+
+    emit('chat-retrieval-mode', { stream_id: sid, mode: 'retrieval', bm25_only: true });
+    expect(chat.bm25OnlyMode).toBe(true);
+    expect(chat.streamStatus).toBe('thinking');
+    expect(chat.indexingProgress).toBeNull();
+
+    emit('chat-done', { stream_id: sid, finish_reason: 'stop' });
+    expect(isStreaming.value).toBe(false);
+  });
+
+  it('coalesces intra-frame chat-token deltas via requestAnimationFrame and flushes on chat-done / cancel', async () => {
+    const { chatStream } = await import('../api/chat');
+    vi.mocked(chatStream).mockResolvedValue(undefined);
+
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    });
+    globalThis.cancelAnimationFrame = vi.fn((id: number) => {
+      rafQueue.delete(id);
+    });
+
+    try {
+      await chat.sendMessage('stream with rAF');
+      const sid1 = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+
+      // First token flushes immediately for instant TTFT.
+      emit('chat-token', { stream_id: sid1, content: 'Hello' });
+      expect(chat.messages[chat.messages.length - 1].content).toBe('Hello');
+
+      // Subsequent tokens in the same frame buffer behind one rAF callback.
+      emit('chat-token', { stream_id: sid1, content: ' world' });
+      emit('chat-token', { stream_id: sid1, content: '!' });
+      expect(rafQueue.size).toBe(1);
+      expect(chat.messages[chat.messages.length - 1].content).toBe('Hello');
+
+      // Firing the single rAF flushes both buffered tokens at once.
+      const [[id, cb]] = [...rafQueue.entries()];
+      rafQueue.delete(id);
+      cb(16);
+      expect(chat.messages[chat.messages.length - 1].content).toBe('Hello world!');
+
+      // Buffered token right before chat-done is flushed synchronously without loss.
+      emit('chat-token', { stream_id: sid1, content: ' Fin.' });
+      emit('chat-done', { stream_id: sid1, finish_reason: 'stop' });
+      expect(chat.messages[chat.messages.length - 1].content).toBe('Hello world! Fin.');
+      expect(rafQueue.size).toBe(0);
+
+      // Buffered token right before cancel() is flushed before appending (Cancelled).
+      await chat.sendMessage('cancel with buffered token');
+      const sid2 = vi.mocked(chatStream).mock.calls[1]?.[1]?.streamId;
+      emit('chat-token', { stream_id: sid2, content: 'Part 1' });
+      emit('chat-token', { stream_id: sid2, content: ' Part 2' });
+      chat.cancel();
+      expect(chat.messages[chat.messages.length - 1].content).toBe('Part 1 Part 2\n\n(Cancelled)');
+      expect(rafQueue.size).toBe(0);
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancelRaf;
+    }
+  });
+
+  it('debounces large OCR preview edits during typing and flushes synchronously before sendMessage', async () => {
+    vi.useFakeTimers();
+    const { ocrDocuments } = await import('../api/ocr');
+    const { chatStream } = await import('../api/chat');
+    let capturedDocs: Array<{ name: string; content: string }> | undefined;
+    vi.mocked(chatStream).mockImplementation((_msgs, opts) => {
+      capturedDocs = opts?.documents;
+      return Promise.resolve();
+    });
+
+    const largeBody = 'A'.repeat(70_000);
+    vi.mocked(ocrDocuments).mockResolvedValueOnce([
+      { filename: 'chart.pdf', page_count: 50, text: largeBody },
+    ]);
+    await chat.ocr.handleOcrFilesSelected(['/tmp/chart.pdf']);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const edited = `--- chart.pdf ---\n[REDACTED] ${largeBody}`;
+    chat.handleOcrTextChange(edited);
+
+    // Live textarea display updates immediately, while heavy override commit is debounced.
+    expect(chat.ocrTextDisplay).toBe(edited);
+    expect(chat.ocr.ocrTextOverride).toBeNull();
+
+    // Sending immediately flushes the pending edit synchronously before building IPC payload.
+    await chat.sendMessage('summarize');
+    expect(capturedDocs?.[0].content.startsWith('[REDACTED] ')).toBe(true);
+  });
+
+  it('cleans up already-registered listeners when a subsequent listen() rejects', async () => {
+    const { listen } = await import('@tauri-apps/api/event');
+    const tokenUnlisten = vi.fn();
+    vi.mocked(listen)
+      .mockResolvedValueOnce(tokenUnlisten)
+      .mockRejectedValueOnce(new Error('event bus unavailable'));
+
+    await chat.sendMessage('will fail listener setup');
+
+    expect(tokenUnlisten).toHaveBeenCalledTimes(1);
+    expect(isStreaming.value).toBe(false);
+    expect(chat.messages[chat.messages.length - 1].content).toBe('Error: event bus unavailable');
   });
 });

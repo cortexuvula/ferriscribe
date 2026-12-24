@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/sv
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import OcrDropZone from './OcrDropZone.svelte';
 import { open } from '@tauri-apps/plugin-dialog';
+import { pushOverlay } from '../stores/overlay';
 
 type DragDropPayload = { type: 'enter' | 'over' | 'leave' } | { type: 'drop'; paths: string[] };
 type DragDropHandler = (event: { payload: DragDropPayload }) => void;
@@ -144,5 +145,101 @@ describe('OcrDropZone', () => {
     const removeBtn = screen.getByRole('button', { name: 'Remove labs.pdf' });
     await fireEvent.click(removeBtn);
     expect(onRemoveOcrFile).toHaveBeenCalledWith('1');
+  });
+
+  it('marks the OCR preview textarea readonly while ocrLoading is true', () => {
+    const { rerender } = render(OcrDropZone, {
+      props: {
+        ocrFiles: [{ id: '1', filename: 'scan.pdf', status: 'loading', pageCount: 0 }],
+        ocrText: '',
+        ocrLoading: true,
+        onOcrFilesSelected: vi.fn(),
+        onOcrTextChange: vi.fn(),
+        onRemoveOcrFile: vi.fn(),
+      },
+    });
+
+    const textarea = screen.getByLabelText('Extracted OCR text') as HTMLTextAreaElement;
+    expect(textarea.readOnly).toBe(true);
+
+    rerender({
+      ocrFiles: [{ id: '1', filename: 'scan.pdf', status: 'done', pageCount: 1, text: 'CBC' }],
+      ocrText: '--- scan.pdf ---\nCBC',
+      ocrLoading: false,
+      onOcrFilesSelected: vi.fn(),
+      onOcrTextChange: vi.fn(),
+      onRemoveOcrFile: vi.fn(),
+    });
+    expect(textarea.readOnly).toBe(false);
+  });
+
+  it('ignores native OS drops while disabled or while any modal overlay is open', async () => {
+    const onOcrFilesSelected = vi.fn();
+
+    const { rerender } = render(OcrDropZone, {
+      props: {
+        ocrFiles: [],
+        ocrText: '',
+        ocrLoading: false,
+        disabled: true,
+        onOcrFilesSelected,
+        onOcrTextChange: vi.fn(),
+        onRemoveOcrFile: vi.fn(),
+      },
+    });
+
+    await waitFor(() => expect(dragHandlers).toHaveLength(1));
+
+    // Disabled blocks drops.
+    dragHandlers[0]({ payload: { type: 'drop', paths: ['/tmp/blocked.pdf'] } });
+    expect(onOcrFilesSelected).not.toHaveBeenCalled();
+
+    // Enabled, but an overlay modal is open -> blocks drops.
+    await rerender({
+      ocrFiles: [],
+      ocrText: '',
+      ocrLoading: false,
+      disabled: false,
+      onOcrFilesSelected,
+      onOcrTextChange: vi.fn(),
+      onRemoveOcrFile: vi.fn(),
+    });
+    const overlayEl = document.createElement('div');
+    const popOverlay = pushOverlay(overlayEl);
+    try {
+      dragHandlers[0]({ payload: { type: 'drop', paths: ['/tmp/behind-modal.pdf'] } });
+      expect(onOcrFilesSelected).not.toHaveBeenCalled();
+    } finally {
+      popOverlay();
+    }
+
+    // Once overlay closes, drops proceed normally.
+    dragHandlers[0]({ payload: { type: 'drop', paths: ['/tmp/allowed.pdf'] } });
+    expect(onOcrFilesSelected).toHaveBeenCalledWith(['/tmp/allowed.pdf']);
+  });
+
+  it('does not fire onOcrFilesSelected if component unmounts while OS file picker is open', async () => {
+    let resolvePicker!: (v: string[] | null) => void;
+    vi.mocked(open).mockImplementation(() => new Promise((res) => (resolvePicker = res)));
+    const onOcrFilesSelected = vi.fn();
+
+    const { unmount } = render(OcrDropZone, {
+      props: {
+        ocrFiles: [],
+        ocrText: '',
+        ocrLoading: false,
+        onOcrFilesSelected,
+        onOcrTextChange: vi.fn(),
+        onRemoveOcrFile: vi.fn(),
+      },
+    });
+
+    const dropzone = screen.getByRole('button', { name: /Drop documents here/ });
+    await fireEvent.click(dropzone);
+    unmount();
+
+    resolvePicker(['/tmp/late.pdf']);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(onOcrFilesSelected).not.toHaveBeenCalled();
   });
 });

@@ -1,13 +1,11 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import type { ChatMessage } from '../types';
+  import type { ChatMessageEntry } from '../stores/chat.svelte';
   import { formatTimestamp } from '../utils/format';
   import { copyWithStatus, type CopyStatus } from '../utils/clipboard';
   import SafeMarkdown from './SafeMarkdown.svelte';
 
-  type ChatMessageProp = ChatMessage & { truncated?: boolean };
-
-  const { message }: { message: ChatMessageProp } = $props();
+  const { message }: { message: ChatMessageEntry } = $props();
 
   const isUser = $derived(message.role === 'user');
   const roleName = $derived(isUser ? 'You' : message.agent ? message.agent : 'Assistant');

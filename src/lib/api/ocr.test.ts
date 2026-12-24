@@ -46,4 +46,17 @@ describe('ocr api', () => {
     mockInvokeWithOfflineHandling.mockRejectedValue(new Error('model not loaded'));
     await expect(ocrDocuments(['/path/to/img.png'])).rejects.toThrow('model not loaded');
   });
+
+  it('forwards optional AbortSignal to invokeWithOfflineHandling', async () => {
+    mockInvokeWithOfflineHandling.mockResolvedValue([]);
+    const controller = new AbortController();
+
+    await ocrDocuments(['/path/to/scan.pdf'], { signal: controller.signal });
+
+    expect(mockInvokeWithOfflineHandling).toHaveBeenCalledWith(
+      'ocr_documents',
+      { filePaths: ['/path/to/scan.pdf'] },
+      { recordingSaved: false, signal: controller.signal },
+    );
+  });
 });

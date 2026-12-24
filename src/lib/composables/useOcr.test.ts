@@ -161,7 +161,7 @@ describe('useOcr', () => {
     expect(console.error).toHaveBeenCalled();
   });
 
-  it('an OfflineCancelled rejection is not logged as an error', async () => {
+  it('an OfflineCancelled rejection is not logged as an error and explains cancellation', async () => {
     const { OfflineCancelled } = await import('../api/invokeWithOfflineHandling');
     mockOcrDocuments.mockRejectedValue(new OfflineCancelled('cancel'));
     const ocr = useOcr();
@@ -170,6 +170,7 @@ describe('useOcr', () => {
     await flush();
 
     expect(ocr.ocrFiles[0].status).toBe('error');
+    expect(ocr.ocrFiles[0].error).toBe('Cancelled (server offline)');
     expect(console.error).not.toHaveBeenCalled();
   });
 
@@ -317,5 +318,83 @@ describe('useOcr', () => {
 
     ocr.clearOcr();
     expect(ocr.ocrTextOverride).toBeNull();
+  });
+
+  it('preserves manual PHI redactions when dismissing an unrelated error chip', async () => {
+    mockOcrDocuments.mockResolvedValue([
+      { filename: 'consult.pdf', path: '/tmp/consult.pdf', text: 'John Doe - Metformin 1000 mg', page_count: 1, error: null },
+      { filename: 'bad.pdf', path: '/tmp/bad.pdf', text: '', page_count: 0, error: 'Corrupt PDF' },
+    ]);
+    const ocr = useOcr();
+    ocr.handleOcrFilesSelected(['/tmp/consult.pdf', '/tmp/bad.pdf']);
+    await flush();
+
+    ocr.handleOcrTextChange('--- consult.pdf ---\n[REDACTED] - Metformin 500 mg');
+    const badId = ocr.ocrFiles.find((f) => f.filename === 'bad.pdf')!.id;
+    ocr.handleRemoveOcrFile(badId);
+
+    expect(ocr.ocrTextOverride).toBe('--- consult.pdf ---\n[REDACTED] - Metformin 500 mg');
+    expect(ocr.ocrTextDisplay).toBe('--- consult.pdf ---\n[REDACTED] - Metformin 500 mg');
+  });
+
+  it('reconciles manual PHI redactions into done chips when adding a new file or removing another done file', async () => {
+    mockOcrDocuments
+      .mockResolvedValueOnce([
+        result('consult.pdf', '--- Page 1 ---\nJohn Doe - Metformin 1000 mg\n\n--- Page 2 ---\nFollow up'),
+      ])
+      .mockResolvedValueOnce([result('labs.pdf', 'CBC normal')]);
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/tmp/consult.pdf']);
+    await flush();
+
+    // Redact patient name and correct dosage in consult.pdf.
+    ocr.handleOcrTextChange(
+      '--- consult.pdf ---\n--- Page 1 ---\n[REDACTED] - Metformin 500 mg\n\n--- Page 2 ---\nFollow up',
+    );
+
+    // Dropping labs.pdf must preserve consult.pdf's redaction & Page markers.
+    ocr.handleOcrFilesSelected(['/tmp/labs.pdf']);
+    await flush();
+
+    expect(ocr.ocrTextDisplay).toContain('[REDACTED] - Metformin 500 mg');
+    expect(ocr.ocrTextDisplay).not.toContain('John Doe');
+    expect(ocr.ocrTextDisplay).toContain('--- Page 1 ---');
+    expect(ocr.ocrTextDisplay).toContain('--- labs.pdf ---\nCBC normal');
+
+    // Editing structured multi-file preview and removing labs.pdf keeps consult.pdf's edit.
+    ocr.handleOcrTextChange(
+      '--- consult.pdf ---\n--- Page 1 ---\n[REDACTED] - Metformin 250 mg\n\n--- labs.pdf ---\nCBC normal',
+    );
+    const labsId = ocr.ocrFiles.find((f) => f.filename === 'labs.pdf')!.id;
+    ocr.handleRemoveOcrFile(labsId);
+    expect(ocr.ocrTextDisplay).toBe('--- consult.pdf ---\n--- Page 1 ---\n[REDACTED] - Metformin 250 mg');
+  });
+
+  it('clearOcr() aborts the epoch AbortSignal forwarded to ocrDocuments', async () => {
+    const d = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    let capturedSignal: AbortSignal | undefined;
+    mockOcrDocuments.mockImplementation((_paths: string[], opts?: { signal?: AbortSignal }) => {
+      capturedSignal = opts?.signal;
+      return d.promise;
+    });
+    const ocr = useOcr();
+
+    ocr.handleOcrFilesSelected(['/tmp/patient-a.pdf']);
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    ocr.clearOcr();
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // A subsequent batch receives a fresh non-aborted signal.
+    let secondSignal: AbortSignal | undefined;
+    mockOcrDocuments.mockImplementation((_paths: string[], opts?: { signal?: AbortSignal }) => {
+      secondSignal = opts?.signal;
+      return Promise.resolve([result('patient-b.pdf', 'ok')]);
+    });
+    ocr.handleOcrFilesSelected(['/tmp/patient-b.pdf']);
+    expect(secondSignal?.aborted).toBe(false);
+    await flush();
   });
 });

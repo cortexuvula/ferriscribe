@@ -77,26 +77,21 @@ export interface InvokeWithOfflineOptions extends EndpointOfflineDialogOptions {
 }
 
 function waitForDecisionWithAbort(
-  decisionPromise: Promise<EndpointOfflineDecision>,
-  payload: EndpointOfflinePayload,
+  waiter: { token: symbol; promise: Promise<EndpointOfflineDecision> },
   signal?: AbortSignal,
 ): Promise<EndpointOfflineDecision> {
-  if (!signal) return decisionPromise;
+  if (!signal) return waiter.promise;
   if (signal.aborted) {
-    if (endpointOfflineStore.state?.payload === payload) {
-      endpointOfflineStore.close();
-    }
+    endpointOfflineStore.cancelWaiter(waiter.token);
     return Promise.reject(new OfflineCancelled('cancel'));
   }
   return new Promise<EndpointOfflineDecision>((resolve, reject) => {
     const onAbort = () => {
-      if (endpointOfflineStore.state?.payload === payload) {
-        endpointOfflineStore.close();
-      }
+      endpointOfflineStore.cancelWaiter(waiter.token);
       reject(new OfflineCancelled('cancel'));
     };
     signal.addEventListener('abort', onAbort, { once: true });
-    decisionPromise.then(
+    waiter.promise.then(
       (decision) => {
         signal.removeEventListener('abort', onAbort);
         resolve(decision);
@@ -138,8 +133,7 @@ export async function invokeWithOfflineHandling<T>(
       let decision: EndpointOfflineDecision;
       try {
         decision = await waitForDecisionWithAbort(
-          endpointOfflineStore.openAndWait(err, options),
-          err,
+          endpointOfflineStore.openAndWaitWithToken(err, options),
           signal,
         );
       } finally {

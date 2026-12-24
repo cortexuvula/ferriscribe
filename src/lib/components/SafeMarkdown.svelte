@@ -14,10 +14,9 @@
   export type InlineToken =
     | { type: 'text'; text: string }
     | { type: 'code'; text: string }
-    | { type: 'boldItalic'; text: string }
-    | { type: 'bold'; text: string }
-    | { type: 'italic'; text: string }
-    | { type: 'br' };
+    | { type: 'boldItalic'; children: InlineToken[] }
+    | { type: 'bold'; children: InlineToken[] }
+    | { type: 'italic'; children: InlineToken[] };
 
   export type BlockNode =
     | { type: 'heading'; level: number; tokens: InlineToken[] }
@@ -29,7 +28,20 @@
     | { type: 'table'; headers: InlineToken[][]; rows: InlineToken[][][] }
     | { type: 'paragraph'; lines: InlineToken[][] };
 
-  const UNSAFE_SCHEME = /^\s*(?:javascript|data|vbscript)\s*:/i;
+  const SAFE_URL_SCHEME = /^(?:https?|mailto):/i;
+  const FENCE_OPEN_RE = /^```([^\s`]*)[^`]*$/;
+  const FENCE_CLOSE_RE = /^`{3,}\s*$/;
+  const MAX_INLINE_DEPTH = 4;
+
+  function sanitizeUrlForDisplay(rawUrl: string): string | null {
+    // Strip ASCII control characters (tabs, newlines, NULs) that bypass naive
+    // scheme filters (e.g. `java\tscript:alert(1)`), then enforce an explicit
+    // allowlist of non-executable clinical reference schemes.
+    // eslint-disable-next-line no-control-regex -- intentionally stripping ASCII control chars
+    const cleaned = rawUrl.replace(/[\u0000-\u001f\u007f]+/g, '').trim();
+    if (!cleaned) return null;
+    return SAFE_URL_SCHEME.test(cleaned) ? cleaned : null;
+  }
 
   function pushText(out: InlineToken[], text: string) {
     if (!text) return;
@@ -41,19 +53,81 @@
     }
   }
 
-  /** Parse inline markdown constructs without backtracking regexes. */
-  export function parseInline(src: string): InlineToken[] {
+  function parseNestedInline(inner: string, depth: number): InlineToken[] {
+    return depth < MAX_INLINE_DEPTH ? parseInline(inner, depth + 1) : [{ type: 'text', text: inner }];
+  }
+
+  function findClosingDouble(src: string, start: number, ch: string): number {
+    const delim = ch + ch;
+    let j = src.indexOf(delim, start);
+    while (j !== -1) {
+      // For `**Note: *follow up***`, take the trailing `**` of `***` so the
+      // inner `*follow up*` keeps its closing delimiter.
+      if (src[j + 2] === ch && src[j + 3] !== ch) {
+        j += 1;
+      }
+      if (j > start && src[j - 1] !== ' ') {
+        return j;
+      }
+      j = src.indexOf(delim, j + 2);
+    }
+    return -1;
+  }
+
+  function findClosingSingle(src: string, start: number, ch: string): number {
+    const n = src.length;
+    let j = start;
+    while (j < n) {
+      const idx = src.indexOf(ch, j);
+      if (idx === -1) return -1;
+      if (src[idx + 1] === ch) {
+        if (src[idx + 2] === ch && src[idx + 3] !== ch && idx > start && src[idx - 1] !== ' ') {
+          // `*see **labs***`: closing `**` + closing `*` at idx + 2.
+          const end = idx + 2;
+          const nextAfterEnd = src[end + 1] ?? '';
+          const closeBlocked = ch === '_' && /[a-zA-Z0-9]/.test(nextAfterEnd);
+          if (!closeBlocked) return end;
+        }
+        // Skip over inner `**` / `__` run.
+        j = idx + 2;
+        continue;
+      }
+      const nextAfterEnd = src[idx + 1] ?? '';
+      const closeBlocked = ch === '_' && /[a-zA-Z0-9]/.test(nextAfterEnd);
+      if (idx > start && !closeBlocked && src[idx - 1] !== ' ') {
+        return idx;
+      }
+      j = idx + 1;
+    }
+    return -1;
+  }
+
+  /** Parse inline markdown constructs in O(N) without backtracking regexes. */
+  export function parseInline(src: string, depth = 0): InlineToken[] {
     const out: InlineToken[] = [];
     let i = 0;
     const n = src.length;
+
+    // Cache failed forward scans to EOF so repeated unclosed delimiters
+    // (e.g. `"[".repeat(50_000)`) never degrade to O(N²).
+    let noMoreBacktick = false;
+    let noMoreCloseBracket = false;
+    let noMoreCloseParen = false;
+    let noMoreTripleStar = false;
+    let noMoreDoubleStar = false;
+    let noMoreDoubleUnderscore = false;
+    let noMoreStar = false;
+    let noMoreUnderscore = false;
 
     while (i < n) {
       const ch = src[i];
 
       // 1. Inline code: `...`
-      if (ch === '`') {
+      if (ch === '`' && !noMoreBacktick) {
         const end = src.indexOf('`', i + 1);
-        if (end !== -1 && end > i + 1) {
+        if (end === -1) {
+          noMoreBacktick = true;
+        } else if (end > i + 1) {
           out.push({ type: 'code', text: src.slice(i + 1, end) });
           i = end + 1;
           continue;
@@ -61,11 +135,15 @@
       }
 
       // 2. Neutralized image: ![alt](url) — never emit <img> or remote URL
-      if (ch === '!' && src[i + 1] === '[') {
+      if (ch === '!' && src[i + 1] === '[' && !noMoreCloseBracket && !noMoreCloseParen) {
         const closeBracket = src.indexOf(']', i + 2);
-        if (closeBracket !== -1 && src[closeBracket + 1] === '(') {
+        if (closeBracket === -1) {
+          noMoreCloseBracket = true;
+        } else if (src[closeBracket + 1] === '(') {
           const closeParen = src.indexOf(')', closeBracket + 2);
-          if (closeParen !== -1) {
+          if (closeParen === -1) {
+            noMoreCloseParen = true;
+          } else {
             const alt = src.slice(i + 2, closeBracket).trim();
             pushText(out, alt ? `[Image: ${alt}]` : '[Image]');
             i = closeParen + 1;
@@ -75,17 +153,21 @@
       }
 
       // 3. Neutralized link: [label](url) — never emit <a> or unsafe scheme
-      if (ch === '[') {
+      if (ch === '[' && !noMoreCloseBracket && !noMoreCloseParen) {
         const closeBracket = src.indexOf(']', i + 1);
-        if (closeBracket !== -1 && src[closeBracket + 1] === '(') {
+        if (closeBracket === -1) {
+          noMoreCloseBracket = true;
+        } else if (src[closeBracket + 1] === '(') {
           const closeParen = src.indexOf(')', closeBracket + 2);
-          if (closeParen !== -1) {
+          if (closeParen === -1) {
+            noMoreCloseParen = true;
+          } else {
             const label = src.slice(i + 1, closeBracket);
-            const url = src.slice(closeBracket + 2, closeParen).trim();
-            if (!url || UNSAFE_SCHEME.test(url)) {
+            const safeUrl = sanitizeUrlForDisplay(src.slice(closeBracket + 2, closeParen));
+            if (!safeUrl) {
               pushText(out, label);
             } else {
-              pushText(out, label ? `${label} (${url})` : url);
+              pushText(out, label ? `${label} (${safeUrl})` : safeUrl);
             }
             i = closeParen + 1;
             continue;
@@ -94,10 +176,12 @@
       }
 
       // 4. Bold + italic: ***...***
-      if (ch === '*' && src[i + 1] === '*' && src[i + 2] === '*') {
+      if (ch === '*' && src[i + 1] === '*' && src[i + 2] === '*' && !noMoreTripleStar) {
         const end = src.indexOf('***', i + 3);
-        if (end !== -1 && end > i + 3) {
-          out.push({ type: 'boldItalic', text: src.slice(i + 3, end) });
+        if (end === -1) {
+          noMoreTripleStar = true;
+        } else if (end > i + 3 && src[i + 3] !== ' ' && src[end - 1] !== ' ') {
+          out.push({ type: 'boldItalic', children: parseNestedInline(src.slice(i + 3, end), depth) });
           i = end + 3;
           continue;
         }
@@ -105,32 +189,32 @@
 
       // 5. Bold: **...** or __...__
       if ((ch === '*' && src[i + 1] === '*') || (ch === '_' && src[i + 1] === '_')) {
-        const delim = ch + ch;
-        const end = src.indexOf(delim, i + 2);
-        if (end !== -1 && end > i + 2 && src[i + 2] !== ' ' && src[end - 1] !== ' ') {
-          out.push({ type: 'bold', text: src.slice(i + 2, end) });
-          i = end + 2;
-          continue;
+        const blocked = ch === '*' ? noMoreDoubleStar : noMoreDoubleUnderscore;
+        if (!blocked && src[i + 2] !== ' ') {
+          const end = findClosingDouble(src, i + 2, ch);
+          if (end === -1) {
+            if (ch === '*') noMoreDoubleStar = true;
+            else noMoreDoubleUnderscore = true;
+          } else {
+            out.push({ type: 'bold', children: parseNestedInline(src.slice(i + 2, end), depth) });
+            i = end + 2;
+            continue;
+          }
         }
       }
 
       // 6. Italic: *...* or _..._ (word-boundary guarded for _ so snake_case stays literal)
       if (ch === '*' || ch === '_') {
+        const blocked = ch === '*' ? noMoreStar : noMoreUnderscore;
         const prevChar = i > 0 ? src[i - 1] : '';
         const underscoreBlocked = ch === '_' && /[a-zA-Z0-9]/.test(prevChar);
-        if (!underscoreBlocked) {
-          const end = src.indexOf(ch, i + 1);
-          const nextAfterEnd = end !== -1 ? (src[end + 1] ?? '') : '';
-          const closeBlocked = ch === '_' && /[a-zA-Z0-9]/.test(nextAfterEnd);
-          if (
-            end !== -1 &&
-            end > i + 1 &&
-            !closeBlocked &&
-            src[i + 1] !== ' ' &&
-            src[end - 1] !== ' ' &&
-            src[i + 1] !== ch
-          ) {
-            out.push({ type: 'italic', text: src.slice(i + 1, end) });
+        if (!blocked && !underscoreBlocked && src[i + 1] !== ' ' && src[i + 1] !== ch) {
+          const end = findClosingSingle(src, i + 1, ch);
+          if (end === -1) {
+            if (ch === '*') noMoreStar = true;
+            else noMoreUnderscore = true;
+          } else {
+            out.push({ type: 'italic', children: parseNestedInline(src.slice(i + 1, end), depth) });
             i = end + 1;
             continue;
           }
@@ -151,9 +235,9 @@
 
   function isTableSeparator(line: string): boolean {
     const trimmed = line.trim();
-    if (!trimmed.includes('-')) return false;
+    if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
     const cells = splitTableRow(trimmed);
-    return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c.trim()));
+    return cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c.trim()));
   }
 
   function splitTableRow(line: string): string[] {
@@ -167,7 +251,7 @@
     const line = lines[idx];
     const trimmed = line.trim();
     if (!trimmed) return true;
-    if (/^```/.test(trimmed)) return true;
+    if (FENCE_OPEN_RE.test(trimmed)) return true;
     if (/^#{1,6}\s+/.test(trimmed)) return true;
     if (isHrLine(trimmed)) return true;
     if (/^>\s?/.test(trimmed)) return true;
@@ -177,6 +261,19 @@
       return true;
     }
     return false;
+  }
+
+  /** Strip optional closing ATX `#` sequence linearly (O(N), zero backtracking). */
+  function stripClosingHeadingHashes(raw: string): string {
+    const trimmedEnd = raw.trimEnd();
+    let endIdx = trimmedEnd.length;
+    while (endIdx > 0 && trimmedEnd[endIdx - 1] === '#') {
+      endIdx--;
+    }
+    if (endIdx < trimmedEnd.length && (endIdx === 0 || /\s/.test(trimmedEnd[endIdx - 1]))) {
+      return trimmedEnd.slice(0, endIdx).trimEnd();
+    }
+    return trimmedEnd;
   }
 
   /** Parse markdown document into a safe block AST. */
@@ -197,12 +294,12 @@
       }
 
       // 1. Fenced code block (tolerates unclosed fence during streaming)
-      const fenceMatch = trimmed.match(/^```([a-zA-Z0-9_-]*)\s*$/);
+      const fenceMatch = trimmed.match(FENCE_OPEN_RE);
       if (fenceMatch) {
         const lang = fenceMatch[1] ?? '';
         const codeLines: string[] = [];
         i++;
-        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        while (i < lines.length && !FENCE_CLOSE_RE.test(lines[i].trim())) {
           codeLines.push(lines[i]);
           i++;
         }
@@ -211,13 +308,13 @@
         continue;
       }
 
-      // 2. ATX Heading (# .. ######)
-      const headingMatch = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+      // 2. ATX Heading (# .. ######) — linear match, no quadratic backtracking
+      const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
       if (headingMatch) {
         blocks.push({
           type: 'heading',
           level: headingMatch[1].length,
-          tokens: parseInline(headingMatch[2]),
+          tokens: parseInline(stripClosingHeadingHashes(headingMatch[2])),
         });
         i++;
         continue;
@@ -311,13 +408,11 @@
     {#if tok.type === 'code'}
       <code class="md-inline-code">{tok.text}</code>
     {:else if tok.type === 'boldItalic'}
-      <strong><em>{tok.text}</em></strong>
+      <strong><em>{@render renderInline(tok.children)}</em></strong>
     {:else if tok.type === 'bold'}
-      <strong>{tok.text}</strong>
+      <strong>{@render renderInline(tok.children)}</strong>
     {:else if tok.type === 'italic'}
-      <em>{tok.text}</em>
-    {:else if tok.type === 'br'}
-      <br />
+      <em>{@render renderInline(tok.children)}</em>
     {:else}
       {tok.text}
     {/if}

@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { sanitizedErr } from '../utils/sanitizedErr';
+  import { anyOverlayOpen } from '../stores/overlay';
 
   /** Status of a single OCR-processed document chip. */
   export interface OcrFileStatus {
@@ -36,10 +37,12 @@
 
   let isDragging = $state(false);
   let browsing = false;
+  let destroyed = false;
   let unsupportedNotice = $state<string | null>(null);
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
   onDestroy(() => {
+    destroyed = true;
     if (noticeTimer !== null) {
       clearTimeout(noticeTimer);
       noticeTimer = null;
@@ -115,7 +118,7 @@
           },
         ],
       });
-      if (!selected || disabled) return;
+      if (!selected || disabled || destroyed) return;
       const paths = Array.isArray(selected) ? selected : [selected];
       onOcrFilesSelected(paths);
     } catch (e) {
@@ -140,7 +143,7 @@
       try {
         const { getCurrentWebview } = await import('@tauri-apps/api/webview');
         unlisten = await getCurrentWebview().onDragDropEvent((event) => {
-          if (disabled) {
+          if (disabled || anyOverlayOpen()) {
             isDragging = false;
             return;
           }
@@ -264,6 +267,7 @@
         placeholder="Extracted text will appear here…"
         value={ocrText}
         oninput={(e) => onOcrTextChange((e.currentTarget as HTMLTextAreaElement).value)}
+        readonly={ocrLoading}
         {disabled}
         rows="6"></textarea>
     </details>

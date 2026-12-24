@@ -324,4 +324,44 @@ describe('ChatTab', () => {
     expect(isStreaming.value).toBe(false);
     expect(chatCancelStream).toHaveBeenCalledTimes(1);
   });
+
+  it('IME Escape (isComposing / keyCode 229) does not cancel an active stream', async () => {
+    vi.mocked(chatStream).mockImplementation(() => new Promise<void>(() => {}));
+    render(ChatTab);
+
+    const textarea = screen.getByLabelText('Chat message');
+    await fireEvent.input(textarea, { target: { value: 'Stream while IME active' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(isStreaming.value).toBe(true));
+
+    // IME composing Escape on textarea bubbles to window — must NOT cancel stream.
+    await fireEvent.keyDown(textarea, { key: 'Escape', isComposing: true });
+    await fireEvent.keyDown(window, { key: 'Escape', keyCode: 229 });
+    expect(isStreaming.value).toBe(true);
+    expect(chatCancelStream).not.toHaveBeenCalled();
+
+    // Non-composing Escape cancels cleanly.
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(isStreaming.value).toBe(false);
+    expect(chatCancelStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables OcrDropZone while streaming and renders indexing progress counts', async () => {
+    vi.mocked(chatStream).mockImplementation(() => new Promise<void>(() => {}));
+    render(ChatTab);
+
+    const textarea = screen.getByLabelText('Chat message');
+    await fireEvent.input(textarea, { target: { value: 'Index my chart' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(isStreaming.value).toBe(true));
+
+    const dropzone = screen.getByRole('button', { name: /Drop documents here/ });
+    expect(dropzone.getAttribute('aria-disabled')).toBe('true');
+
+    chat.streamStatus = 'indexing';
+    chat.indexingProgress = { done: 7, total: 20 };
+    await waitFor(() => {
+      expect(screen.getByText('Indexing chart (7/20)…')).toBeTruthy();
+    });
+  });
 });

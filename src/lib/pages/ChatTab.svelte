@@ -1,6 +1,12 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte';
-  import { chat, isStreaming, CHAT_DOC_BUDGET_TOKENS, estimateTokens } from '../stores/chat.svelte';
+  import {
+    chat,
+    isStreaming,
+    CHAT_DOC_BUDGET_TOKENS,
+    estimateTokens,
+    utf8ByteLength,
+  } from '../stores/chat.svelte';
   import { anyOverlayOpen } from '../stores/overlay';
   import ChatMessage from '../components/ChatMessage.svelte';
   import OcrDropZone from '../components/OcrDropZone.svelte';
@@ -80,13 +86,13 @@
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendMessage();
-    } else if (e.key === 'Escape' && isStreaming.value && !clearDialogOpen && !anyOverlayOpen()) {
-      e.preventDefault();
-      chat.cancel();
     }
   }
 
   function handleWindowKeyDown(e: KeyboardEvent) {
+    // Guard IME composition so Escape dismissing a CJK candidate popup never
+    // cancels an active AI stream.
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && isStreaming.value && !clearDialogOpen && !anyOverlayOpen()) {
       e.preventDefault();
       chat.cancel();
@@ -182,17 +188,18 @@
   <div class="documents-area">
     <OcrDropZone
       ocrFiles={chat.ocr.ocrFiles}
-      ocrText={chat.ocr.ocrTextDisplay}
+      ocrText={chat.ocrTextDisplay}
       ocrLoading={chat.ocr.ocrLoading}
-      onOcrFilesSelected={chat.ocr.handleOcrFilesSelected}
-      onOcrTextChange={chat.ocr.handleOcrTextChange}
+      disabled={isStreaming.value}
+      onOcrFilesSelected={(paths) => chat.handleOcrFilesSelected(paths)}
+      onOcrTextChange={(text) => chat.handleOcrTextChange(text)}
       onRemoveOcrFile={(id) => chat.removeDocument(id)}
     />
     {#if chat.documents.length > 0}
       <div class="doc-summary" class:over-budget={chat.isOverDocumentLimit}>
         {#each chat.documents as d (d.id)}
           <span class="doc-line">
-            • {d.name} (~{estimateTokens(d.content.length).toLocaleString()} tokens)
+            • {d.name} (~{estimateTokens(utf8ByteLength(d.content)).toLocaleString()} tokens)
           </span>
         {/each}
         <span class="doc-total">

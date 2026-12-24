@@ -8,11 +8,19 @@ export interface OcrPageResult {
   error?: string | null;
 }
 
+export interface OcrDocumentsOptions {
+  /** Optional abort signal to cancel pending offline-dialog retries on clear/switch. */
+  signal?: AbortSignal;
+}
+
 /** OCR document files and return extracted text. */
-export async function ocrDocuments(filePaths: string[]): Promise<OcrPageResult[]> {
+export async function ocrDocuments(
+  filePaths: string[],
+  options?: OcrDocumentsOptions,
+): Promise<OcrPageResult[]> {
   return invokeWithOfflineHandling<OcrPageResult[]>(
     'ocr_documents',
     { filePaths },
-    { recordingSaved: false },
+    options?.signal ? { recordingSaved: false, signal: options.signal } : { recordingSaved: false },
   );
 }

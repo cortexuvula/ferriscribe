@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, cleanup } from '@testing-library/svelte';
-import SafeMarkdown from './SafeMarkdown.svelte';
+import SafeMarkdown, { parseMarkdown, parseInline } from './SafeMarkdown.svelte';
 
 afterEach(cleanup);
 
@@ -104,5 +104,69 @@ describe('SafeMarkdown', () => {
     const { container } = render(SafeMarkdown, { props: { content: partial } });
     expect(container.textContent).toContain('Start **unclosed bold');
     expect(container.querySelector('pre code')?.textContent).toBe('{"partial": true');
+  });
+
+  it('strips control-character scheme evasions and non-allowlisted link schemes', () => {
+    const md = [
+      '[Tab JS](java\tscript:alert(1))',
+      '[Nul JS](\u0000javascript:alert(1))',
+      '[Local File](file:///etc/passwd)',
+      '[Deep Link](ferriscribe://pair?token=secret)',
+      '[Email](mailto:clinic@example.org)',
+    ].join('\n');
+
+    const { container } = render(SafeMarkdown, { props: { content: md } });
+
+    expect(container.querySelector('a')).toBeNull();
+    expect(container.textContent).toContain('Tab JS');
+    expect(container.textContent).not.toContain('alert(1)');
+    expect(container.textContent).toContain('Local File');
+    expect(container.textContent).not.toContain('/etc/passwd');
+    expect(container.textContent).toContain('Deep Link');
+    expect(container.textContent).not.toContain('ferriscribe://');
+    expect(container.textContent).toContain('Email (mailto:clinic@example.org)');
+  });
+
+  it('handles non-alphanumeric code fence info strings, short GFM table separators, and nested inline formatting', () => {
+    const md = [
+      '## C# & Assessment ##',
+      '**Medications (`PO`)**: *see **labs*** and **Note: *follow up***',
+      '',
+      '```c++',
+      'int x = 1;',
+      '```',
+      '',
+      '| Drug | Dose |',
+      '| - | -- |',
+      '| Aspirin | 81 mg |',
+      '',
+      'Option A | Option B',
+      '---',
+    ].join('\n');
+
+    const { container } = render(SafeMarkdown, { props: { content: md } });
+
+    expect(container.querySelector('h4')?.textContent).toBe('C# & Assessment');
+    expect(container.querySelector('strong code.md-inline-code')?.textContent).toBe('PO');
+    expect(container.querySelector('em strong')?.textContent).toBe('labs');
+    expect(container.querySelector('strong em')?.textContent).toBe('follow up');
+    expect(container.querySelector('pre code')?.textContent).toBe('int x = 1;');
+    expect(container.querySelectorAll('table')).toHaveLength(1);
+    expect(container.querySelectorAll('tbody tr')).toHaveLength(1);
+    expect(container.querySelector('hr')).not.toBeNull();
+  });
+
+  it('parses pathological heading and unclosed-bracket inputs in linear time (no ReDoS)', () => {
+    const t0 = performance.now();
+    const evilHeading = `# ${' '.repeat(20_000)}${'#'.repeat(20_000)}x`;
+    const blocks = parseMarkdown(evilHeading);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].type).toBe('heading');
+
+    const evilBrackets = '['.repeat(20_000);
+    const evilLinks = '[a]('.repeat(10_000);
+    expect(parseInline(evilBrackets)).toHaveLength(1);
+    expect(parseInline(evilLinks)).toHaveLength(1);
+    expect(performance.now() - t0).toBeLessThan(500);
   });
 });
