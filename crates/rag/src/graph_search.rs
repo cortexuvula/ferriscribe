@@ -16,7 +16,7 @@ use crate::RagError;
 /// retrieval within the RAG pipeline without a separate graph database.
 pub struct GraphSearch {
     db: Arc<Database>,
-    initialized: std::sync::OnceLock<Result<(), String>>,
+    initialized: std::sync::Mutex<bool>,
 }
 
 impl GraphSearch {
@@ -24,23 +24,26 @@ impl GraphSearch {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             db,
-            initialized: std::sync::OnceLock::new(),
+            initialized: std::sync::Mutex::new(false),
         }
     }
 
     /// Ensure the graph tables exist (created lazily on first use).
     ///
-    /// Uses `OnceLock` so that: if initialization fails, the error is cached
-    /// and consistently reported on every subsequent call (instead of silently
-    /// returning `Ok` like `std::sync::Once` would).
+    /// Uses a `Mutex<bool>` rather than `OnceLock` so transient SQLite errors
+    /// (e.g. `SQLITE_BUSY` or temporary pool contention) do not permanently
+    /// latch initialization failure for the lifetime of the instance.
     fn ensure_tables(&self) -> Result<(), RagError> {
-        let result = self
+        let mut initialized = self
             .initialized
-            .get_or_init(|| self.create_tables().map_err(|e| e.to_string()));
-        match result {
-            Ok(()) => Ok(()),
-            Err(msg) => Err(RagError::Database(msg.clone())),
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *initialized {
+            return Ok(());
         }
+        self.create_tables()?;
+        *initialized = true;
+        Ok(())
     }
 
     fn create_tables(&self) -> Result<(), RagError> {
@@ -717,5 +720,32 @@ mod tests {
             graph.search("Metformin", 10).unwrap().is_empty(),
             "soft-deleted recording's exclusive graph entities must be hidden from search"
         );
+    }
+
+    #[test]
+    fn transient_init_error_does_not_latch_permanently() {
+        let db = make_db();
+        let graph = GraphSearch::new(Arc::clone(&db));
+
+        // Simulate a transient SQLite failure on the first ensure_tables call.
+        {
+            let conn = db.conn().unwrap();
+            conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+        }
+        assert!(
+            graph.search("Aspirin", 10).is_err(),
+            "read-only DB must fail table creation"
+        );
+
+        // Once the transient condition clears, the same GraphSearch instance
+        // must retry table creation and succeed.
+        {
+            let conn = db.conn().unwrap();
+            conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
+        }
+        graph
+            .store_entity(&make_entity(30, "Aspirin", EntityType::Drug))
+            .expect("retry after transient failure must succeed");
+        assert_eq!(graph.search("Aspirin", 10).unwrap().len(), 1);
     }
 }

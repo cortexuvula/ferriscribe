@@ -219,30 +219,34 @@ impl CheckedSourceTransport {
                 "source-trust-root-{}.pem",
                 uuid::Uuid::new_v4().simple()
             ));
-            #[cfg(unix)]
+            let mut pem_guard = crate::agent::TempFileGuard::new(pem_path.clone());
             {
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&pem_path)?;
-                f.write_all(pem.as_bytes())?;
+                #[cfg(unix)]
+                {
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&pem_path)?;
+                    f.write_all(pem.as_bytes())?;
+                    f.flush()?;
+                }
+                #[cfg(not(unix))]
+                std::fs::write(&pem_path, pem.as_bytes())?;
             }
-            #[cfg(not(unix))]
-            std::fs::write(&pem_path, pem.as_bytes())?;
-            (
-                BackupClient::qualified_production_with_trust_root(url, append_token, &pem_path)?,
-                RemoteRetentionClient::production_with_trust_root(
-                    url,
-                    append_token,
-                    ClientRole::Append,
-                    &pem_path,
-                )?,
-                Some(pem_path),
-            )
+            let push =
+                BackupClient::qualified_production_with_trust_root(url, append_token, &pem_path)?;
+            let retention = RemoteRetentionClient::production_with_trust_root(
+                url,
+                append_token,
+                ClientRole::Append,
+                &pem_path,
+            )?;
+            pem_guard.disarm();
+            (push, retention, Some(pem_path))
         } else {
             (
                 BackupClient::qualified_production(url, append_token)?,
@@ -928,5 +932,33 @@ mod tests {
             }
         }
         assert_eq!(classify_candidate(None, Some(&facts)), None);
+    }
+
+    #[test]
+    fn checked_source_transport_build_cleans_up_pem_on_client_error() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["backup.example".into()]).unwrap();
+        let mut expect = valid_expect();
+        expect.trust_root_pem = Some(cert.cert.pem());
+
+        // Plaintext HTTP is rejected by qualified_production_with_trust_root;
+        // the temporary source-trust-root-*.pem file must be unlinked via RAII.
+        let res = CheckedSourceTransport::build(
+            "http://not-https.example",
+            "tok",
+            &expect,
+            false,
+            scratch.path(),
+        );
+        assert!(res.is_err(), "non-HTTPS URL must fail production build");
+
+        let leftovers: Vec<_> = std::fs::read_dir(scratch.path())
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed build must unlink source-trust-root-*.pem: {leftovers:?}"
+        );
     }
 }

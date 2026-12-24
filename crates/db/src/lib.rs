@@ -81,6 +81,68 @@ pub fn unchecked_transaction_immediate(
         .map_err(DbError::from)
 }
 
+/// RAII rollback guard for a nested `SAVEPOINT`: unless defused by a
+/// successful `RELEASE`, it issues a best-effort `ROLLBACK TO <name>; RELEASE <name>;`
+/// on scope exit — covering closure errors, release failures, AND panics — so
+/// an outer transaction never inherits an unreleased savepoint or half-applied
+/// mutations.
+struct SavepointRollbackGuard<'a> {
+    conn: &'a Connection,
+    name: &'static str,
+    defused: bool,
+}
+
+impl Drop for SavepointRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.defused
+            && let Err(e) = self.conn.execute_batch(&format!(
+                "ROLLBACK TO {name}; RELEASE {name};",
+                name = self.name
+            ))
+        {
+            tracing::warn!(
+                savepoint = self.name,
+                error_kind = sqlite_error_category(&e),
+                "savepoint rollback failed on drop"
+            );
+        }
+    }
+}
+
+/// Run `body` atomically on `conn` without risking pooled-connection poisoning
+/// or `SQLITE_BUSY_SNAPSHOT`:
+/// - When `conn.is_autocommit()`, starts a `BEGIN IMMEDIATE` transaction via
+///   [`unchecked_transaction_immediate`]. `rusqlite::Transaction`'s `Drop`
+///   guarantees `ROLLBACK` on body error, commit failure, or panic.
+/// - When already inside an outer transaction (`!conn.is_autocommit()`), wraps
+///   `body` in a named `SAVEPOINT` guarded by [`SavepointRollbackGuard`].
+pub(crate) fn with_immediate_tx_or_savepoint<T, F>(
+    conn: &Connection,
+    savepoint_name: &'static str,
+    body: F,
+) -> DbResult<T>
+where
+    F: FnOnce(&Connection) -> DbResult<T>,
+{
+    if conn.is_autocommit() {
+        let tx = unchecked_transaction_immediate(conn)?;
+        let out = body(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    } else {
+        conn.execute_batch(&format!("SAVEPOINT {savepoint_name}"))?;
+        let mut guard = SavepointRollbackGuard {
+            conn,
+            name: savepoint_name,
+            defused: false,
+        };
+        let out = body(conn)?;
+        conn.execute_batch(&format!("RELEASE {savepoint_name}"))?;
+        guard.defused = true;
+        Ok(out)
+    }
+}
+
 /// Errors produced by database operations.
 ///
 /// Every repository method returns [`DbResult<T>`] which is an alias for

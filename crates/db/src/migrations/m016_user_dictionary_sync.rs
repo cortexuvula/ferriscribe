@@ -90,12 +90,12 @@ fn backfill_existing_rows(conn: &Connection) -> DbResult<()> {
         // INSERT OR IGNORE: the PRIMARY KEY (sync_id) dedupes any case-variant
         // collisions. updated_at seeds from added_at so pre-existing words
         // take part in LWW merge without artificially recent timestamps.
-        let _ = conn.execute(
+        conn.execute(
             "INSERT OR IGNORE INTO user_dictionary_new
                  (sync_id, word, added_at, updated_at, deleted_at)
              VALUES (?1, ?2, ?3, ?3, NULL)",
             rusqlite::params![sync_id, word, added_at],
-        );
+        )?;
     }
     Ok(())
 }
@@ -216,5 +216,37 @@ mod tests {
         let conn = fresh();
         let again = MigrationEngine::migrate(&conn).expect("migrate again");
         assert_eq!(again, 0, "no migrations should be applied the second time");
+    }
+
+    #[test]
+    fn backfill_propagates_insert_errors_instead_of_swallowing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE user_dictionary (
+                id       INTEGER PRIMARY KEY,
+                word     TEXT NOT NULL,
+                added_at TEXT NOT NULL
+            );
+            CREATE TABLE user_dictionary_new (
+                sync_id     TEXT PRIMARY KEY,
+                word        TEXT NOT NULL,
+                added_at    TEXT NOT NULL,
+                updated_at  TEXT NOT NULL,
+                deleted_at  TEXT
+            );
+            INSERT INTO user_dictionary (word, added_at) VALUES ('Metformin', '2026-06-01');
+            CREATE TRIGGER fail_insert BEFORE INSERT ON user_dictionary_new
+            BEGIN
+                SELECT RAISE(FAIL, 'simulated disk full');
+            END;",
+        )
+        .unwrap();
+
+        let err = backfill_existing_rows(&conn)
+            .expect_err("backfill must propagate SQLite errors before DROP TABLE");
+        assert!(
+            err.to_string().contains("simulated disk full"),
+            "unexpected error: {err:?}"
+        );
     }
 }

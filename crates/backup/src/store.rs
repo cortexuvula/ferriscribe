@@ -175,9 +175,11 @@ pub fn push_to_folder(
         &serde_json::to_vec_pretty(&hashes)?,
     )?;
     write_synced_file(&tmp.join(COMMITTED_MARKER), b"1")?;
+    crate::retention::sync_dir(&tmp)?;
     set_readonly_tree_files(&tmp);
     std::fs::rename(&tmp, &snap_dir)?;
     tmp_guard.disarm();
+    crate::retention::sync_dir(store_root)?;
     Ok((receipt, stats))
 }
 
@@ -312,6 +314,7 @@ pub fn assemble_from_folder(
     let local_dir = out_dir.join(&receipt.snapshot_id);
     std::fs::rename(&tmp_dir, &local_dir)?;
     tmp_guard.disarm();
+    crate::retention::sync_dir(out_dir)?;
     Ok(local_dir)
 }
 
@@ -433,31 +436,37 @@ fn copy_blob_hashchecked(source: &Path, dest: &Path) -> BackupResult<()> {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = dest.with_file_name(format!(".tmp-{}", uuid::Uuid::new_v4().simple()));
-    let mut reader = BufReader::with_capacity(256 * 1024, std::fs::File::open(source)?);
-    let mut writer = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&tmp)?);
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let mut tmp_guard = agent::TempFileGuard::new(tmp.clone());
+    let hash = {
+        let mut reader = BufReader::with_capacity(256 * 1024, std::fs::File::open(source)?);
+        let mut writer = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&tmp)?);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
         }
-        hasher.update(&buf[..n]);
-        writer.write_all(&buf[..n])?;
-    }
-    writer.flush()?;
-    crate::retention::sync_file(writer.get_ref())?;
-    let hash = hex::encode(hasher.finalize());
+        writer.flush()?;
+        crate::retention::sync_file(writer.get_ref())?;
+        hex::encode(hasher.finalize())
+    };
     let claimed = dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if !hash.eq_ignore_ascii_case(claimed) {
-        let _ = std::fs::remove_file(&tmp);
         return Err(crate::BackupError::Verification(format!(
             "blob {} failed its content hash while copying",
             &claimed[..8.min(claimed.len())]
         )));
     }
     std::fs::rename(&tmp, dest)?;
+    tmp_guard.disarm();
     agent::set_readonly_file(dest);
+    if let Some(parent) = dest.parent() {
+        crate::retention::sync_dir(parent)?;
+    }
     Ok(())
 }
 
@@ -982,5 +991,43 @@ mod tests {
             "missing blobs.idx on v4 snapshot must abort GC"
         );
         assert!(blob.is_file(), "aged blob must still survive");
+    }
+
+    #[test]
+    fn copy_blob_hashchecked_cleans_up_temp_file_on_error() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let data = b"hello-blob-payload";
+        std::fs::write(&src, data).unwrap();
+        let real_hash = hex::encode(Sha256::digest(data));
+
+        // 1. Hash mismatch unlinks temp file.
+        let shard = dir.path().join("shard");
+        let wrong_dest = shard.join("0".repeat(64));
+        assert!(copy_blob_hashchecked(&src, &wrong_dest).is_err());
+        let temps: Vec<_> = std::fs::read_dir(&shard)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            .collect();
+        assert!(
+            temps.is_empty(),
+            "hash mismatch must unlink temp: {temps:?}"
+        );
+
+        // 2. Rename error (dest obstructed by a directory) also unlinks temp file.
+        let blocked_dest = shard.join(&real_hash);
+        std::fs::create_dir_all(&blocked_dest).unwrap();
+        assert!(copy_blob_hashchecked(&src, &blocked_dest).is_err());
+        let temps_after: Vec<_> = std::fs::read_dir(&shard)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            .collect();
+        assert!(
+            temps_after.is_empty(),
+            "rename error must unlink temp: {temps_after:?}"
+        );
     }
 }

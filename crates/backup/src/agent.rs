@@ -608,10 +608,9 @@ async fn put_file(
         // Overwriting within an uncommitted snapshot is allowed (retries),
         // but never after commit — handled above.
     }
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(internal)?;
-    }
-    tokio::fs::write(&dest, &body).await.map_err(internal)?;
+    write_file_atomic_synced_async(dest, body.to_vec())
+        .await
+        .map_err(internal)?;
     Ok(StatusCode::CREATED)
 }
 
@@ -912,22 +911,37 @@ async fn commit_snapshot(
             .map_err(route_err)?;
     }
 
-    // Write the receipt, then freeze: mark everything read-only and lay
-    // down the commit marker. Readers only ever list marker-bearing dirs.
-    tokio::fs::write(&snap_dir.join(RECEIPT_FILE), &receipt_bytes)
-        .await
-        .map_err(internal)?;
-    if let Some(idx) = &incoming_idx {
-        tokio::fs::write(snap_dir.join(BLOBS_IDX_FILE), idx)
-            .await
-            .map_err(internal)?;
-    }
-    freeze_tree(&snap_dir).map_err(internal)?;
-    tokio::fs::write(snap_dir.join(COMMITTED_MARKER), b"1")
-        .await
-        .map_err(internal)?;
-    set_readonly_file(&snap_dir.join(COMMITTED_MARKER));
-    set_readonly_dir(&snap_dir);
+    // Write receipt + optional blob index atomically via temp + sync_file +
+    // rename + dir sync, sync manifest/snap_dir/root BEFORE publishing
+    // `.committed`, then publish `.committed` atomically and freeze.
+    // Readers and GC only ever inspect marker-bearing dirs, so a crash at any
+    // point before `.committed` is renamed never produces a corrupt committed
+    // snapshot that wedges GC/pruning.
+    let snap_dir_commit = snap_dir.clone();
+    let root_commit = cfg.root.clone();
+    let receipt_bytes_commit = receipt_bytes.clone();
+    let incoming_idx_commit = incoming_idx.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        write_file_atomic_synced(&snap_dir_commit.join(RECEIPT_FILE), &receipt_bytes_commit)?;
+        if let Some(idx) = &incoming_idx_commit {
+            write_file_atomic_synced(&snap_dir_commit.join(BLOBS_IDX_FILE), idx)?;
+        }
+        let manifest_path = snap_dir_commit.join(MANIFEST_FILE);
+        if manifest_path.is_file() {
+            let mf = std::fs::File::open(&manifest_path)?;
+            crate::retention::sync_file(&mf)?;
+        }
+        freeze_tree(&snap_dir_commit)?;
+        crate::retention::sync_dir(&snap_dir_commit)?;
+        crate::retention::sync_dir(&root_commit)?;
+        write_file_atomic_synced(&snap_dir_commit.join(COMMITTED_MARKER), b"1")?;
+        set_readonly_file(&snap_dir_commit.join(COMMITTED_MARKER));
+        set_readonly_dir(&snap_dir_commit);
+        Ok(())
+    })
+    .await
+    .map_err(|e| internal(std::io::Error::other(e)))?
+    .map_err(internal)?;
     let _ = cas_blobs; // idx already written above
 
     if qualified_ctx.is_some() {
@@ -1070,17 +1084,17 @@ pub(crate) fn blob_path(root: &Path, hash: &str) -> PathBuf {
     root.join(BLOBS_DIR).join(&hash[..2]).join(hash)
 }
 
-/// RAII cleanup for a blob upload's `.tmp-*` file: unlinks the temp file on
-/// any failure, timeout, early return, or cancelled future unless disarmed
-/// after a successful atomic rename into the CAS store.
-struct TempFileGuard(Option<PathBuf>);
+/// RAII cleanup for a `.tmp-*` file: unlinks the temp file on any failure,
+/// timeout, early return, or cancelled future unless disarmed after a
+/// successful atomic rename.
+pub(crate) struct TempFileGuard(Option<PathBuf>);
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self(Some(path))
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
 }
@@ -1091,6 +1105,37 @@ impl Drop for TempFileGuard {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// Crash-safe atomic file write: write to a unique same-dir `.tmp-*` file
+/// guarded by [`TempFileGuard`], flush + `retention::sync_file` (`F_FULLFSYNC`
+/// -> `fsync(2)` fallback on Apple mounts), rename into place, disarm guard,
+/// and sync the parent directory (`retention::sync_dir`).
+fn write_file_atomic_synced(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = dest.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "dest has no parent dir")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let fname = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = parent.join(format!(".tmp-{fname}-{}", uuid::Uuid::new_v4().simple()));
+    let mut guard = TempFileGuard::new(tmp.clone());
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        crate::retention::sync_file(&f)?;
+    }
+    std::fs::rename(&tmp, dest)?;
+    guard.disarm();
+    crate::retention::sync_dir(parent)?;
+    Ok(())
+}
+
+async fn write_file_atomic_synced_async(dest: PathBuf, bytes: Vec<u8>) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || write_file_atomic_synced(&dest, &bytes))
+        .await
+        .map_err(|e| std::io::Error::other(format!("spawn_blocking join: {e}")))?
 }
 
 /// Idempotent blob upload. The body is STREAMED to a temp sibling and
@@ -1185,8 +1230,12 @@ async fn put_blob(
             hasher.update(&chunk);
             file.write_all(&chunk).await.map_err(internal)?;
         }
-        file.sync_all().await.map_err(internal)?;
-        drop(file);
+        file.flush().await.map_err(internal)?;
+        let std_file = file.into_std().await;
+        tokio::task::spawn_blocking(move || crate::retention::sync_file(&std_file))
+            .await
+            .map_err(|e| internal(std::io::Error::other(e)))?
+            .map_err(internal)?;
         let written = hex::encode(hasher.finalize());
         if written != hash {
             return Err(bad_request(
@@ -1220,6 +1269,11 @@ async fn put_blob(
         .map_err(internal)?;
     tmp_guard.disarm();
     set_readonly_file(&final_path);
+    let shard_buf = shard.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::retention::sync_dir(&shard_buf))
+        .await
+        .map_err(|e| internal(std::io::Error::other(e)))?
+        .map_err(internal)?;
     Ok(StatusCode::CREATED)
 }
 
@@ -2535,5 +2589,28 @@ mod tests {
                 "OS/dot directory {non_snap} must not be swept"
             );
         }
+    }
+
+    #[test]
+    fn write_file_atomic_synced_replaces_cleanly_and_unlinks_temp_on_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("manifest.json.enc");
+
+        write_file_atomic_synced(&target, b"first").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        write_file_atomic_synced(&target, b"second").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+
+        // Obstruct rename by placing a directory at the target path: temp must be unlinked.
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(write_file_atomic_synced(&blocked, b"payload").is_err());
+
+        let temps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            .collect();
+        assert!(temps.is_empty(), "must not leak .tmp-* files: {temps:?}");
     }
 }

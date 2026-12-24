@@ -236,33 +236,19 @@ impl MigrationEngine {
 
         for migration in all_migrations() {
             if migration.version > current {
-                // Wrap each migration in a transaction so a mid-batch
-                // failure (e.g. a trigger syntax error) rolls back cleanly.
-                // Without this, a failed migration leaves the DB half-
-                // applied and re-running compounds the damage — unacceptable
-                // for a medical DB holding the only copy of transcripts.
-                // Use manual BEGIN/COMMIT (not conn.transaction()) because
-                // transaction() needs &mut Connection and migrations get &.
-                conn.execute_batch("BEGIN")?;
-                let migrate_result = (migration.up)(conn).and_then(|()| {
-                    conn.execute(
+                // Wrap each migration in an RAII-guarded IMMEDIATE transaction
+                // (or nested SAVEPOINT when already inside an outer tx) so a
+                // mid-batch failure, commit failure, or panic rolls back
+                // cleanly without poisoning a pooled connection.
+                crate::with_immediate_tx_or_savepoint(conn, "fs_apply_migration", |tx_conn| {
+                    (migration.up)(tx_conn)?;
+                    tx_conn.execute(
                         "INSERT INTO schema_version (version, name) VALUES (?1, ?2)",
                         rusqlite::params![migration.version, migration.name],
                     )?;
                     Ok(())
-                });
-                match migrate_result {
-                    Ok(()) => {
-                        conn.execute_batch("COMMIT")?;
-                        applied += 1;
-                    }
-                    Err(e) => {
-                        // Best-effort rollback — ignore rollback errors so the
-                        // original migration error propagates cleanly.
-                        let _ = conn.execute_batch("ROLLBACK");
-                        return Err(e);
-                    }
-                }
+                })?;
+                applied += 1;
             }
         }
 
@@ -598,5 +584,35 @@ mod tests {
         );
         let v = MigrationEngine::current_version(&conn).expect("version");
         assert_eq!(v, all_migrations().last().unwrap().version);
+    }
+
+    #[test]
+    fn migrate_commit_failure_does_not_poison_connection() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Pre-create schema_version so the commit hook triggers on the first
+        // migration's COMMIT rather than on CREATE TABLE IF NOT EXISTS.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_version (
+                version     INTEGER NOT NULL,
+                name        TEXT NOT NULL,
+                applied_at  TEXT NOT NULL DEFAULT (datetime('now'))
+            );",
+        )
+        .unwrap();
+
+        conn.commit_hook(Some(|| true)).unwrap();
+        assert!(
+            MigrationEngine::migrate(&conn).is_err(),
+            "commit hook rejection must fail migrate"
+        );
+        assert!(
+            conn.is_autocommit(),
+            "failed migration commit must roll back and leave conn in autocommit mode"
+        );
+
+        // Clearing the hook and retrying on the same connection must succeed cleanly.
+        conn.commit_hook(None::<fn() -> bool>).unwrap();
+        let applied = MigrationEngine::migrate(&conn).expect("retry migrate succeeds");
+        assert_eq!(applied, all_migrations().len() as u32);
     }
 }

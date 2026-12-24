@@ -1098,6 +1098,7 @@ fn write_state_durably(
         "{REMOTE_STATE_FILE}.{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
+    let mut tmp_guard = crate::agent::TempFileGuard::new(tmp.clone());
     {
         #[cfg(unix)]
         let mut out = {
@@ -1110,10 +1111,11 @@ fn write_state_durably(
         let mut out = std::fs::File::create(&tmp)?;
         out.write_all(&bytes)?;
         out.flush()?;
-        out.sync_all()?;
+        crate::retention::sync_file(&out)?;
     }
     remote_sync_dir(canonical_root)?;
     std::fs::rename(&tmp, &final_path)?;
+    tmp_guard.disarm();
     remote_sync_dir(canonical_root)?;
     let reread = std::fs::read(&final_path)?;
     let parsed = parse_state_bytes(&reread, state_key)
@@ -1135,6 +1137,7 @@ fn write_marker_durably(canonical_root: &Path) -> Result<(), RemoteError> {
         "{REMOTE_MANAGED_MARKER}.{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
+    let mut tmp_guard = crate::agent::TempFileGuard::new(tmp.clone());
     {
         #[cfg(unix)]
         let mut out = {
@@ -1147,10 +1150,11 @@ fn write_marker_durably(canonical_root: &Path) -> Result<(), RemoteError> {
         let mut out = std::fs::File::create(&tmp)?;
         out.write_all(REMOTE_STATE_FILE.as_bytes())?;
         out.flush()?;
-        out.sync_all()?;
+        crate::retention::sync_file(&out)?;
     }
     remote_sync_dir(canonical_root)?;
     std::fs::rename(&tmp, &marker)?;
+    tmp_guard.disarm();
     remote_sync_dir(canonical_root)?;
     Ok(())
 }
@@ -3595,6 +3599,28 @@ mod tests {
                 .iter()
                 .any(|e| e.snapshot_id == e2.snapshot_id),
             "unremoved victim #2 must remain in durable state"
+        );
+    }
+
+    #[test]
+    fn write_state_durably_cleans_up_temp_file_on_rename_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        // Obstruct rename by placing a directory at REMOTE_STATE_FILE.
+        std::fs::create_dir_all(root.join(REMOTE_STATE_FILE)).unwrap();
+
+        let cfg = cfg_fixture();
+        let state = RemoteRetentionState::fresh(&cfg);
+        assert!(write_state_durably(root, &state, &cfg.state_key).is_err());
+
+        let temps: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            temps.is_empty(),
+            "write_state_durably must unlink .tmp on error: {temps:?}"
         );
     }
 }
