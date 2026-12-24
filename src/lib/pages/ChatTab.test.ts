@@ -20,6 +20,7 @@ vi.mock('../api/chat', () => ({
 }));
 vi.mock('../api/ocr', () => ({
   ocrDocuments: vi.fn(),
+  cancelOcrDocuments: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn().mockResolvedValue(() => {}),

@@ -700,18 +700,20 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
         return Err(QuitRefusal::ExportInFlight);
     }
 
-    // Step 3b — CANCEL pipelines, standalone generations, and the chat stream
-    // (accept-and-recover: fail_stuck_processing_sweep /
+    // Step 3b — CANCEL pipelines, standalone generations, chat streams, and
+    // active OCR batches (accept-and-recover: fail_stuck_processing_sweep /
     // encryption_pending_sweep / orphaned_wav_sweep pick the pieces up on next
     // boot).
     let pipelines = cancel_inflight_pipelines(state);
     let generations = cancel_inflight_generations(state);
     let chat = cancel_active_chat_stream(state);
-    if pipelines > 0 || generations > 0 || chat {
+    let ocr_batches = super::ocr::cancel_active_ocr_batches();
+    if pipelines > 0 || generations > 0 || chat || ocr_batches > 0 {
         tracing::info!(
             pipelines_cancelled = pipelines,
             generations_cancelled = generations,
             chat_cancelled = chat,
+            ocr_batches_cancelled = ocr_batches,
             "cancelled in-flight work before quit"
         );
     }
@@ -1076,6 +1078,8 @@ mod tests {
         let pipeline_token = CancellationToken::new();
         let chat_token = CancellationToken::new();
         let agent_token = CancellationToken::new();
+        let ocr_token = CancellationToken::new();
+        let _ocr_guard = super::super::ocr::register_test_ocr_batch(ocr_token.clone());
         state
             .pipeline_cancels
             .lock()
@@ -1097,6 +1101,7 @@ mod tests {
         assert!(pipeline_token.is_cancelled());
         assert!(chat_token.is_cancelled());
         assert!(agent_token.is_cancelled());
+        assert!(ocr_token.is_cancelled());
     }
 
     #[tokio::test]

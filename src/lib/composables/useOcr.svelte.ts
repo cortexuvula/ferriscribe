@@ -1,4 +1,4 @@
-import { ocrDocuments } from '../api/ocr';
+import { ocrDocuments, cancelOcrDocuments } from '../api/ocr';
 import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
 import type { OcrFileStatus } from '../components/OcrDropZone.svelte';
 import { sanitizedErr } from '../utils/sanitizedErr';
@@ -298,12 +298,16 @@ export function useOcr() {
    * change) so OCR text from one patient never leaks into another's context.
    */
   function clearOcr() {
+    const hadInFlight = ocrLoading || ocrFiles.some((f) => f.status === 'loading');
     ocrFiles = [];
     ocrLoading = false;
     ocrTextOverride = null;
     ocrBatchToken++; // Invalidate any in-flight OCR callbacks.
     epochAbortController.abort();
     epochAbortController = new AbortController();
+    if (hadInFlight) {
+      void cancelOcrDocuments();
+    }
   }
 
   return {

@@ -1679,31 +1679,45 @@ mod tests {
     /// overwrite index B or install cancelled PHI.
     #[tokio::test]
     async fn cache_lock_toctou_prevents_stale_or_cancelled_build_from_overwriting_newer_index() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use axum::{Json, Router, routing::post};
+        use tokio::sync::Notify;
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/embeddings"))
-            .respond_with(|req: &wiremock::Request| {
-                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-                let inputs = body["input"].as_array().unwrap();
-                let is_patient_a = inputs
-                    .iter()
-                    .any(|v| v.as_str().unwrap_or("").contains("Patient A"));
-                let data: Vec<_> = (0..inputs.len())
-                    .map(|idx| serde_json::json!({ "index": idx, "embedding": [1.0, 0.0] }))
-                    .collect();
-                let resp =
-                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data }));
-                if is_patient_a {
-                    resp.set_delay(Duration::from_millis(200))
-                } else {
-                    resp
+        // Deterministic rendezvous: Patient A's `/v1/embeddings` handler
+        // signals `a_entered` and awaits `a_release`; the test releases A ONLY
+        // after Patient B has completed its install. Zero wall-clock sleeps.
+        let a_entered = Arc::new(Notify::new());
+        let a_release = Arc::new(Notify::new());
+        let entered_for_handler = Arc::clone(&a_entered);
+        let release_for_handler = Arc::clone(&a_release);
+
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let entered = Arc::clone(&entered_for_handler);
+                let release = Arc::clone(&release_for_handler);
+                async move {
+                    let inputs = body["input"].as_array().unwrap();
+                    let is_patient_a = inputs
+                        .iter()
+                        .any(|v| v.as_str().unwrap_or("").contains("Patient A"));
+                    if is_patient_a {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    let data: Vec<_> = (0..inputs.len())
+                        .map(|idx| serde_json::json!({ "index": idx, "embedding": [1.0, 0.0] }))
+                        .collect();
+                    Json(serde_json::json!({ "data": data }))
                 }
-            })
-            .mount(&server)
-            .await;
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base_uri = format!("http://{}", listener.local_addr().expect("local addr"));
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
 
         let cache = Arc::new(tokio::sync::Mutex::new(None::<ChatDocIndex>));
         let cancel_a = tokio_util::sync::CancellationToken::new();
@@ -1711,10 +1725,10 @@ mod tests {
         let docs_a = vec![doc("patient_a.pdf", "Patient A confidential cardiology")];
         let docs_b = vec![doc("patient_b.pdf", "Patient B confidential endocrine")];
 
-        // Start slower build A (not yet cancelled).
+        // Start slower build A (not yet cancelled); it pauses inside `/v1/embeddings`.
         let cache_a = Arc::clone(&cache);
         let cancel_a_clone = cancel_a.clone();
-        let uri_a = server.uri();
+        let uri_a = base_uri.clone();
         let docs_a_clone = docs_a.clone();
         let handle_a = tokio::spawn(async move {
             retrieve_excerpts_cancellable(
@@ -1727,21 +1741,13 @@ mod tests {
             .await
         });
 
-        // Wait until A has started its HTTP build, then run faster superseding
-        // build B to completion (WITHOUT calling `clear_doc_index`).
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if server
-                .received_requests()
-                .await
-                .is_some_and(|r| !r.is_empty())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Deterministically wait until A has entered its HTTP embedding call,
+        // then run superseding build B to completion (WITHOUT `clear_doc_index`).
+        tokio::time::timeout(Duration::from_secs(5), a_entered.notified())
+            .await
+            .expect("Patient A must enter /v1/embeddings handler");
 
-        let uri_b = server.uri();
+        let uri_b = base_uri.clone();
         let res_b = retrieve_excerpts_cancellable(
             &cache,
             &docs_b,
@@ -1754,8 +1760,11 @@ mod tests {
         .expect("B some");
         assert_eq!(res_b.excerpts[0].0, "patient_b.pdf");
 
-        // Now A finishes building at the same `epoch == 0`, but `install_gen`
-        // moved from 0 -> 1 so A MUST discard its stale build and return None.
+        // Now release A. A finishes building at the same `epoch == 0`, but
+        // `install_gen` moved from 0 -> 1 so A MUST discard its stale build
+        // and return None.
+        a_release.notify_one();
+
         let res_a = handle_a.await.unwrap().expect("A ok");
         assert!(
             res_a.is_none(),
@@ -1764,7 +1773,7 @@ mod tests {
 
         // Cache MUST still hold Patient B's index, NOT Patient A's.
         let emb_check =
-            EmbeddingGenerator::new_openai_compatible(Some(&server.uri()), None).expect("emb");
+            EmbeddingGenerator::new_openai_compatible(Some(&base_uri), None).expect("emb");
         let guard = cache.lock().await;
         let cached = guard.as_ref().expect("cache populated");
         assert_eq!(cached.epoch(), 0, "clear epoch stays 0 without clear");
@@ -1776,6 +1785,8 @@ mod tests {
             !cached.matches(&docs_a, &emb_check),
             "stale Patient A must NOT overwrite Patient B"
         );
+
+        server_task.abort();
     }
 
     /// Regression (#42 M7 + M8):

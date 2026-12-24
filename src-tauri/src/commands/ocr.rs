@@ -20,7 +20,7 @@ static NEXT_OCR_BATCH_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_OCR_BATCHES: LazyLock<Mutex<HashMap<u64, CancellationToken>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-struct ActiveOcrBatchGuard {
+pub(crate) struct ActiveOcrBatchGuard {
     id: u64,
 }
 
@@ -46,7 +46,6 @@ impl Drop for ActiveOcrBatchGuard {
 
 /// Cancel all currently running OCR document batches, returning how many
 /// active batches were signalled.
-#[allow(dead_code)]
 pub fn cancel_active_ocr_batches() -> usize {
     let tokens: Vec<CancellationToken> = {
         let map = ACTIVE_OCR_BATCHES
@@ -59,6 +58,25 @@ pub fn cancel_active_ocr_batches() -> usize {
         token.cancel();
     }
     count
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_ocr_batch(token: CancellationToken) -> ActiveOcrBatchGuard {
+    ActiveOcrBatchGuard::register(token)
+}
+
+/// Cancel any currently running OCR document batches (e.g. when the user
+/// clears attachments or switches patients while OCR is still running).
+#[tauri::command]
+pub fn ocr_cancel() -> usize {
+    let cancelled = cancel_active_ocr_batches();
+    if cancelled > 0 {
+        tracing::info!(
+            cancelled_batches = cancelled,
+            "ocr_cancel: cancelled active OCR batches"
+        );
+    }
+    cancelled
 }
 
 /// Validated `(original_trimmed_path, canonical_path)` pairs.
@@ -305,9 +323,9 @@ mod tests {
     #[test]
     fn active_ocr_batch_registry_tracks_and_cancels_tokens() {
         let token = CancellationToken::new();
-        let guard = ActiveOcrBatchGuard::register(token.clone());
         assert!(!token.is_cancelled());
-        assert!(cancel_active_ocr_batches() >= 1);
+        let guard = ActiveOcrBatchGuard::register(token.clone());
+        assert!(ocr_cancel() >= 1);
         assert!(token.is_cancelled());
         drop(guard);
     }

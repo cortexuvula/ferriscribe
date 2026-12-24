@@ -5,9 +5,11 @@ import type { OcrFileStatus } from '../components/OcrDropZone.svelte';
 // ── Mocks ───────────────────────────────────────────────────────────────────
 
 const mockOcrDocuments = vi.fn();
+const mockCancelOcrDocuments = vi.fn().mockResolvedValue(undefined);
 
 vi.mock('../api/ocr', () => ({
   ocrDocuments: (...args: unknown[]) => mockOcrDocuments(...args),
+  cancelOcrDocuments: (...args: unknown[]) => mockCancelOcrDocuments(...args),
 }));
 
 vi.mock('../api/invokeWithOfflineHandling', () => ({
@@ -396,5 +398,31 @@ describe('useOcr', () => {
     ocr.handleOcrFilesSelected(['/tmp/patient-b.pdf']);
     expect(secondSignal?.aborted).toBe(false);
     await flush();
+  });
+
+  it('clearOcr() invokes cancelOcrDocuments only when an OCR batch is in flight', async () => {
+    const ocr = useOcr();
+
+    // Idle clear does not spam ocr_cancel IPC.
+    ocr.clearOcr();
+    expect(mockCancelOcrDocuments).not.toHaveBeenCalled();
+
+    // In-flight batch clear signals backend cancellation.
+    const d = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    mockOcrDocuments.mockReturnValueOnce(d.promise);
+    ocr.handleOcrFilesSelected(['/tmp/large-scan.pdf']);
+    expect(ocr.ocrLoading).toBe(true);
+
+    ocr.clearOcr();
+    expect(mockCancelOcrDocuments).toHaveBeenCalledTimes(1);
+
+    // Completed batch clear does not re-trigger ocr_cancel.
+    mockOcrDocuments.mockResolvedValueOnce([result('done.pdf', 'ok')]);
+    ocr.handleOcrFilesSelected(['/tmp/done.pdf']);
+    await flush();
+    expect(ocr.ocrLoading).toBe(false);
+
+    ocr.clearOcr();
+    expect(mockCancelOcrDocuments).toHaveBeenCalledTimes(1);
   });
 });

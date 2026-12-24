@@ -285,6 +285,7 @@ class ChatStore {
 
   // Active stream cleanup handles — set during sendMessage, cleared by teardown/cancel.
   private _tokenUnlisten: UnlistenFn | null = null;
+  private _resetUnlisten: UnlistenFn | null = null;
   private _doneUnlisten: UnlistenFn | null = null;
   private _errorUnlisten: UnlistenFn | null = null;
   private _thinkingUnlisten: UnlistenFn | null = null;
@@ -471,6 +472,8 @@ class ChatStore {
     this._abortController = null;
     this._tokenUnlisten?.();
     this._tokenUnlisten = null;
+    this._resetUnlisten?.();
+    this._resetUnlisten = null;
     this._doneUnlisten?.();
     this._doneUnlisten = null;
     this._errorUnlisten?.();
@@ -580,6 +583,22 @@ class ChatStore {
         return;
       }
       this._tokenUnlisten = tokenUnlisten;
+
+      const resetUnlisten = await listen<{ stream_id: string }>('chat-reset', (event) => {
+        if (!isMine(event.payload)) return;
+        this._clearTokenBuffer();
+        const last = this.messages[this.messages.length - 1];
+        if (last && last.role === 'assistant') {
+          last.content = '';
+        }
+        this.streamStatus = 'thinking';
+        armSafetyTimeout('(Stream timed out)');
+      });
+      if (isStale()) {
+        resetUnlisten();
+        return;
+      }
+      this._resetUnlisten = resetUnlisten;
 
       const thinkingUnlisten = await listen<{ stream_id: string; chars: number }>(
         'chat-thinking',

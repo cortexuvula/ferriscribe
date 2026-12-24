@@ -66,6 +66,11 @@ struct TokenPayload<'a> {
 }
 
 #[derive(Clone, Serialize)]
+struct ResetPayload<'a> {
+    stream_id: &'a str,
+}
+
+#[derive(Clone, Serialize)]
 struct ThinkingPayload<'a> {
     stream_id: &'a str,
     chars: usize,
@@ -103,6 +108,7 @@ struct ErrorPayload<'a> {
 /// or intermediate `serde_json::Value` allocations.
 pub(super) trait ChatStreamSink: Send + Sync {
     fn emit_token(&self, stream_id: &str, content: &str);
+    fn emit_reset(&self, stream_id: &str);
     fn emit_thinking(&self, stream_id: &str, chars: usize);
     fn emit_indexing(&self, stream_id: &str, done: usize, total: usize);
     fn emit_retrieval_mode(&self, stream_id: &str, mode: &'static str, bm25_only: bool);
@@ -117,6 +123,10 @@ impl ChatStreamSink for TauriChatSink {
         let _ = self
             .0
             .emit("chat-token", TokenPayload { stream_id, content });
+    }
+
+    fn emit_reset(&self, stream_id: &str) {
+        let _ = self.0.emit("chat-reset", ResetPayload { stream_id });
     }
 
     fn emit_thinking(&self, stream_id: &str, chars: usize) {
@@ -500,8 +510,10 @@ pub(super) async fn chat_stream_inner(
                         }
                         StreamChunk::ResetContent => {
                             // Stray `</think>` / `</thought>` closed a prompt-injected
-                            // reasoning prefix; require real answer deltas afterwards.
+                            // reasoning prefix; require real answer deltas afterwards
+                            // and tell the frontend to wipe any pre-`</think>` tokens.
                             saw_non_whitespace_delta = false;
+                            worker_sink.emit_reset(&worker_stream_id);
                         }
                         StreamChunk::Usage(u) => {
                             usage = Some(u);
@@ -677,6 +689,13 @@ mod tests {
             self.0.lock().unwrap().push((
                 "chat-token".to_string(),
                 serde_json::json!({ "stream_id": stream_id, "content": content }),
+            ));
+        }
+
+        fn emit_reset(&self, stream_id: &str) {
+            self.0.lock().unwrap().push((
+                "chat-reset".to_string(),
+                serde_json::json!({ "stream_id": stream_id }),
             ));
         }
 
@@ -1332,5 +1351,106 @@ mod tests {
             assert!(entry.is_empty());
             assert_eq!(entry.epoch(), epoch_after_non_retrieval + 1);
         }
+    }
+
+    #[tokio::test]
+    async fn chat_stream_emits_chat_reset_on_reset_content_and_clears_prior_deltas() {
+        // 1. Pre-`</think>` reasoning tokens -> ResetContent -> final answer tokens.
+        let provider = Arc::new(ScriptedChatProvider::ok_stream(
+            "ollama",
+            vec![
+                Ok(StreamChunk::Delta {
+                    text: "Internal reasoning step 1.".into(),
+                }),
+                Ok(StreamChunk::ResetContent),
+                Ok(StreamChunk::Delta {
+                    text: "Final clinical answer.".into(),
+                }),
+                Ok(StreamChunk::Done),
+            ],
+        ));
+        let state = build_state_with_custom_provider(provider).await;
+        let (sink, events) = event_collector();
+
+        let sup = chat_stream_inner(
+            &state,
+            sink,
+            vec![user_msg("Summarize")],
+            None,
+            None,
+            None,
+            Some("s-reset".into()),
+            ChatStreamTimeouts::default(),
+        )
+        .await
+        .expect("stream starts")
+        .expect("supervisor spawned");
+        sup.await.expect("supervisor finishes");
+
+        {
+            let captured = events.lock().unwrap();
+            let names: Vec<&str> = captured.iter().map(|(e, _)| e.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["chat-token", "chat-reset", "chat-token", "chat-done"],
+                "ResetContent must emit chat-reset between leaked reasoning and final answer"
+            );
+            assert_eq!(captured[0].1["content"], "Internal reasoning step 1.");
+            assert_eq!(captured[1].1["stream_id"], "s-reset");
+            assert_eq!(captured[2].1["content"], "Final clinical answer.");
+            assert_eq!(captured[3].1["finish_reason"], "stop");
+        }
+
+        // 2. If ResetContent is followed by finish_reason="length" with NO subsequent
+        // non-whitespace answer deltas, `saw_non_whitespace_delta = false` must still
+        // surface the exhaustion error instead of emitting a bogus chat-done.
+        let p_empty_after_reset = Arc::new(ScriptedChatProvider::ok_stream(
+            "ollama",
+            vec![
+                Ok(StreamChunk::ReasoningDelta { len: 100 }),
+                Ok(StreamChunk::Delta {
+                    text: "Leaked reasoning".into(),
+                }),
+                Ok(StreamChunk::ResetContent),
+                Ok(StreamChunk::FinishReason {
+                    reason: "length".into(),
+                }),
+                Ok(StreamChunk::Done),
+            ],
+        ));
+        let state2 = build_state_with_custom_provider(p_empty_after_reset).await;
+        let (sink2, events2) = event_collector();
+        let sup2 = chat_stream_inner(
+            &state2,
+            sink2,
+            vec![user_msg("Hard question")],
+            None,
+            None,
+            None,
+            Some("s-reset-len".into()),
+            ChatStreamTimeouts::default(),
+        )
+        .await
+        .expect("stream starts")
+        .expect("supervisor spawned");
+        sup2.await.expect("supervisor finishes");
+
+        let captured2 = events2.lock().unwrap();
+        assert!(
+            captured2
+                .iter()
+                .any(|(e, p)| e == "chat-reset" && p["stream_id"] == "s-reset-len"),
+            "must emit chat-reset before exhaustion error"
+        );
+        assert!(
+            captured2.iter().all(|(e, _)| e != "chat-done"),
+            "must not emit chat-done when no post-reset answer tokens arrived"
+        );
+        assert!(
+            captured2.iter().any(|(e, p)| {
+                e == "chat-error" && p["message"].as_str().unwrap_or("").contains("reasoning")
+            }),
+            "must emit reasoning exhaustion error, got {captured2:?}"
+        );
     }
 }

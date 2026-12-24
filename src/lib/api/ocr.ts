@@ -1,4 +1,6 @@
+import { invoke } from '@tauri-apps/api/core';
 import { invokeWithOfflineHandling } from './invokeWithOfflineHandling';
+import { sanitizedErr } from '../utils/sanitizedErr';
 
 export interface OcrPageResult {
   filename: string;
@@ -23,4 +25,13 @@ export async function ocrDocuments(
     { filePaths },
     options?.signal ? { recordingSaved: false, signal: options.signal } : { recordingSaved: false },
   );
+}
+
+/** Cancel any active backend OCR document batches (best-effort). */
+export async function cancelOcrDocuments(): Promise<void> {
+  try {
+    await invoke('ocr_cancel');
+  } catch (e) {
+    console.warn('ocr_cancel failed:', sanitizedErr(e));
+  }
 }

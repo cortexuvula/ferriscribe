@@ -23,6 +23,7 @@ function emit(name: string, payload: unknown) {
 }
 vi.mock('../api/ocr', () => ({
   ocrDocuments: vi.fn(),
+  cancelOcrDocuments: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('../api/chat', () => ({
   chatSend: vi.fn(),
@@ -913,5 +914,61 @@ describe('ChatStore', () => {
     expect(tokenUnlisten).toHaveBeenCalledTimes(1);
     expect(isStreaming.value).toBe(false);
     expect(chat.messages[chat.messages.length - 1].content).toBe('Error: event bus unavailable');
+  });
+
+  it('chat-reset wipes streamed and rAF-buffered pre-</think> tokens, resets streamStatus, ignores stale stream_ids, and cleans up on done', async () => {
+    const { chatStream } = await import('../api/chat');
+    vi.mocked(chatStream).mockResolvedValue(undefined);
+
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    });
+    globalThis.cancelAnimationFrame = vi.fn((id: number) => {
+      rafQueue.delete(id);
+    });
+
+    try {
+      await chat.sendMessage('reasoning leak check');
+      const sid = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+      expect(listeners.get('chat-reset')).toHaveLength(1);
+
+      // First token flushes immediately; second token queues in rAF buffer.
+      emit('chat-token', { stream_id: sid, content: 'Leaked thought step 1. ' });
+      emit('chat-token', { stream_id: sid, content: 'Buffered thought step 2.' });
+      expect(chat.streamStatus).toBe('streaming');
+      expect(chat.messages[chat.messages.length - 1].content).toBe('Leaked thought step 1. ');
+      expect(rafQueue.size).toBe(1);
+
+      // Stale chat-reset from another stream must be ignored.
+      emit('chat-reset', { stream_id: 'other-stream' });
+      expect(chat.messages[chat.messages.length - 1].content).toBe('Leaked thought step 1. ');
+      expect(chat.streamStatus).toBe('streaming');
+      expect(rafQueue.size).toBe(1);
+
+      // Matching chat-reset cancels the queued rAF delta, clears message content, and returns to 'thinking'.
+      emit('chat-reset', { stream_id: sid });
+      expect(rafQueue.size).toBe(0);
+      expect(chat.messages[chat.messages.length - 1].content).toBe('');
+      expect(chat.streamStatus).toBe('thinking');
+
+      // Subsequent post-</think> answer tokens render cleanly without any leaked prefix.
+      emit('chat-token', { stream_id: sid, content: 'Final answer' });
+      emit('chat-token', { stream_id: sid, content: ' for clinician.' });
+      expect(chat.streamStatus).toBe('streaming');
+      emit('chat-done', { stream_id: sid, finish_reason: 'stop' });
+
+      expect(chat.messages[chat.messages.length - 1].content).toBe('Final answer for clinician.');
+      expect(isStreaming.value).toBe(false);
+      expect(listeners.get('chat-reset')).toHaveLength(0);
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancelRaf;
+    }
   });
 });
