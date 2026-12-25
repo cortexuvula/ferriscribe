@@ -1266,7 +1266,7 @@ mod win_retire {
         GetFileInformationByHandle, SetFileInformationByHandle,
     };
 
-    use super::{PLAINTEXT_RETIRE_ORDER, RETIREMENT_PENDING_MARKER};
+    use super::RETIREMENT_PENDING_MARKER;
     use crate::{DbError, DbResult};
 
     const DIR_LOCK_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE; // no FILE_SHARE_DELETE

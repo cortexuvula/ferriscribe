@@ -579,8 +579,15 @@ mod tests {
         assert_eq!(result.total_replacements, 0);
     }
 
+    /// Serializes tests that assert on process-global `REGEX_CACHE` state so the
+    /// eviction test cannot clear entries mid-assertion in the cache-reuse test.
+    static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn regex_cache_reuses_arc_and_separates_case_sensitivity() {
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut cs = entry("CACHE_TEST_TOKEN", "Exact");
         cs.case_sensitive = true;
         let ci = entry("CACHE_TEST_TOKEN", "Insensitive");
@@ -661,6 +668,9 @@ mod tests {
 
     #[test]
     fn regex_cache_eviction_retains_working_set_above_cap() {
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Insert > REGEX_CACHE_CAP unique entries to exercise the HashSet-based
         // retain path and verify the active working set remains intact.
         let batch: Vec<VocabularyEntry> = (0..(REGEX_CACHE_CAP + 32))

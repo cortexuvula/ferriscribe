@@ -582,8 +582,7 @@ fn is_sync_unsupported(err: &std::io::Error) -> bool {
     )
 }
 
-#[cfg(any(target_vendor = "apple", test))]
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 fn posix_fsync(f: &std::fs::File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     loop {
