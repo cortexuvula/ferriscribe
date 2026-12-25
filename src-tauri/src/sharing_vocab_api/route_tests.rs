@@ -2088,6 +2088,74 @@ mod registry_internals_tests {
         );
         assert!(!second.contains("error"), "SSE never carries error text");
     }
+
+    /// Regression test (#14): when the shared 64-slot broadcast channel overflows
+    /// (`RecvError::Lagged`), `job_events_handler` must re-read `jobs.get(&rid)`
+    /// and emit the latest terminal state (never losing `completed`/`failed`),
+    /// while deduping lag caused purely by other recordings.
+    #[tokio::test]
+    async fn jobs_sse_recovers_terminal_state_on_broadcast_lag_and_dedups_unrelated_lag() {
+        let app = test_app().await;
+        let rid = Uuid::new_v4().to_string();
+
+        let mut request = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/jobs/{rid}/events"))
+            .header("authorization", format!("Bearer {}", app.token))
+            .body(Body::empty())
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_peer()));
+        let response = app
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("sse route");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut stream = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("initial frame")
+            .expect("frame present")
+            .expect("frame ok");
+        assert!(String::from_utf8_lossy(&first).contains("unknown"));
+
+        // Transition our recording to terminal `completed`, then flood 100
+        // unrelated updates to evict our event from the 64-slot broadcast ring.
+        app.state.jobs.mark(&rid, stage::COMPLETED, None);
+        for _ in 0..100 {
+            app.state
+                .jobs
+                .mark(&Uuid::new_v4().to_string(), stage::QUEUED, None);
+        }
+
+        let recovered = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("lagged stream must still emit terminal completed snapshot")
+            .expect("frame present")
+            .expect("frame ok");
+        let recovered = String::from_utf8_lossy(&recovered);
+        assert!(
+            recovered.contains(stage::COMPLETED),
+            "expected recovered completed stage, got: {recovered}"
+        );
+
+        // Another 100 unrelated updates cause another Lagged error, but our
+        // snapshot has NOT changed — no duplicate frame should be emitted.
+        for _ in 0..100 {
+            app.state
+                .jobs
+                .mark(&Uuid::new_v4().to_string(), stage::QUEUED, None);
+        }
+        let dup = tokio::time::timeout(std::time::Duration::from_millis(150), stream.next()).await;
+        assert!(
+            dup.is_err(),
+            "unrelated broadcast lag must not re-emit an already-delivered snapshot"
+        );
+    }
 }
 
 /// Audio byte round-trip through the real router — the cross-crate
@@ -2496,8 +2564,8 @@ mod audio_roundtrip_tests {
             .await;
             assert_eq!(
                 status,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "busy artifact guard must fail the competing PUT"
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy artifact guard must return 503 Service Unavailable for competing PUT"
             );
         }
 
@@ -2514,6 +2582,59 @@ mod audio_roundtrip_tests {
                 .is_empty(),
             "failed pre-publish PUT must cancel its reservation"
         );
+    }
+
+    /// Regression test (#12): `content_audio_get_handler` must resolve custom
+    /// `storage_path` via `&conn` (never checking out a second pooled DB
+    /// connection). Even when 7 of the 8 `r2d2` pool connections are held,
+    /// `GET /v1/content/audio/{id}` succeeds with 200 OK instead of deadlocking
+    /// or falling back to `data_dir/recordings` and returning a false 403.
+    #[tokio::test]
+    async fn content_audio_get_uses_single_pool_conn_with_custom_storage_path() {
+        let app = test_app().await;
+        let custom_dir = tempfile::tempdir().expect("custom storage dir");
+        let audio_path = custom_dir.path().join("custom-served.wav");
+        let expected = b"RIFF custom storage plaintext audio".to_vec();
+        std::fs::write(&audio_path, &expected).expect("write audio");
+
+        let rec_id = Uuid::new_v4();
+        {
+            let conn = app.db.conn().expect("conn");
+            let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn).expect("cfg");
+            cfg.storage_path = Some(custom_dir.path().to_string_lossy().into_owned());
+            medical_db::settings::SettingsRepo::save_config(&conn, &cfg).expect("save cfg");
+
+            let mut rec =
+                medical_core::types::recording::Recording::new("custom-served.wav", audio_path);
+            rec.id = rec_id;
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert");
+        }
+
+        // `test_app()` opens an in-memory SQLite pool with max_size = 1.
+        // Any re-entrant `db.conn()` checkout inside `content_audio_get_handler`
+        // (such as the old `resolve_recordings_dir(&db, &data_dir)` call) would
+        // deadlock the 1-slot pool until timeout and fall back to
+        // `data_dir/recordings`, returning a false 403 Forbidden for the custom
+        // `storage_path` file above.
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xBBu8; 32]);
+        let (status, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            req_raw(
+                &app,
+                "GET",
+                &format!("/v1/content/audio/{rec_id}"),
+                &app.token,
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("single-conn audio GET must not deadlock the r2d2 pool");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "custom storage_path audio GET must succeed on a single pool slot (no false 403)"
+        );
+        assert_eq!(body, expected);
     }
 
     /// Regression tests (P2-18b + P1-30):

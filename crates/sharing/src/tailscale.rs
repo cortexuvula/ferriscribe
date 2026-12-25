@@ -5,13 +5,20 @@
 //! name in the QR payload, and by the orchestrator to advertise it in
 //! `InfoSnapshot` and the mDNS TXT record so LAN-paired clients learn it.
 
+use std::time::Duration;
+
 use serde_json::Value;
+
+/// Upper bound on each `tailscale status --json` subprocess invocation.
+/// Prevents a wedged `tailscaled` daemon from stalling sharing startup,
+/// shutdown, pairing QR generation, or discovery.
+const TAILSCALE_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Parse the machine's Tailscale DNS name from `tailscale status --json` output.
 ///
 /// Returns `Self.DNSName` with the trailing dot stripped (Tailscale always
 /// appends one). Returns `None` for malformed JSON, missing `Self`, or
-/// missing `DNSName` fields.
+/// missing/empty `DNSName` fields.
 ///
 /// # Example
 ///
@@ -43,47 +50,61 @@ pub fn parse_self_dns_name(json: &[u8]) -> Option<String> {
 /// PATH, we probe known installation locations as a fallback.
 pub async fn self_dns_name() -> Option<String> {
     let output = run_tailscale_status_json().await?;
-    parse_self_dns_name(&output)
+    parse_self_dns_name(&output).filter(|s| !s.is_empty())
 }
 
 /// Run `tailscale status --json`, searching PATH first, then common known
 /// installation locations (Homebrew Apple Silicon + Intel, Linux/WSL).
 /// Returns the raw stdout bytes on success.
 ///
+/// Each subprocess is bounded by [`TAILSCALE_CMD_TIMEOUT`] and configured with
+/// `kill_on_drop(true)` so a hung `tailscaled` or cancelled caller never leaks
+/// child processes or stalls the runtime.
+///
 /// `pub` so the Tauri command layer (e.g. `tailscale_peers` in discovery.rs)
 /// can reuse the same location-fallback logic instead of duplicating it.
 pub async fn run_tailscale_status_json() -> Option<Vec<u8>> {
     // Candidate binaries in order: bare name (PATH), then known absolute
     // paths for macOS GUI apps and Linux.
-    let candidates: Vec<&str> = vec![
+    const CANDIDATES: &[&str] = &[
         "tailscale",                   // PATH lookup (works for CLI/terminal-launched apps)
         "/opt/homebrew/bin/tailscale", // macOS Homebrew (Apple Silicon)
         "/usr/local/bin/tailscale",    // macOS Homebrew (Intel) + Mac App Store CLI
         "/usr/bin/tailscale",          // Linux package manager
     ];
-    for candidate in candidates {
-        match tokio::process::Command::new(candidate)
-            .args(["status", "--json"])
-            .output()
-            .await
-        {
-            Ok(out) if out.status.success() => {
+    run_tailscale_status_json_with(CANDIDATES, TAILSCALE_CMD_TIMEOUT).await
+}
+
+async fn run_tailscale_status_json_with(candidates: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    for &candidate in candidates {
+        let mut cmd = tokio::process::Command::new(candidate);
+        cmd.args(["status", "--json"]).kill_on_drop(true);
+        match tokio::time::timeout(timeout, cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
                 tracing::debug!(binary = candidate, "tailscale status succeeded");
                 return Some(out.stdout);
             }
-            Ok(out) => {
+            Ok(Ok(out)) => {
                 tracing::debug!(
                     binary = candidate,
                     exit_code = out.status.code(),
                     "tailscale: non-zero exit, trying next candidate"
                 );
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::debug!(
                     binary = candidate,
                     kind = ?e.kind(),
                     "tailscale: spawn failed, trying next candidate"
                 );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    binary = candidate,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "tailscale: status timed out — aborting probe"
+                );
+                return None;
             }
         }
     }
@@ -132,5 +153,61 @@ mod tests {
     fn returns_none_for_malformed_json() {
         assert_eq!(parse_self_dns_name(b"not json at all"), None);
         assert_eq!(parse_self_dns_name(b"{\"Self\":"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_tailscale_status_json_times_out_and_kills_hung_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("child.pid");
+        let script = dir.path().join("hung-tailscale");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write script");
+        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+
+        let script_str = script.to_str().expect("utf8 path");
+        let started = std::time::Instant::now();
+        let out = run_tailscale_status_json_with(&[script_str], Duration::from_millis(200)).await;
+        let elapsed = started.elapsed();
+
+        assert!(out.is_none(), "hung subprocess must return None on timeout");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout must bound hung tailscale subprocess (elapsed {elapsed:?})"
+        );
+
+        // Give the kernel a brief moment to reap the killed child, then confirm it's dead.
+        if let Ok(pid_text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_text.trim().parse::<u32>()
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let alive = tokio::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success());
+                if !alive {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "hung tailscale subprocess (pid {pid}) was not killed on drop"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
     }
 }

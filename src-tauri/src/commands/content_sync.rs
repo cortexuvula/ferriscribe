@@ -193,18 +193,29 @@ fn parse_sync_cursor_timestamp(ts: &str) -> Option<chrono::DateTime<chrono::Utc>
         .map(|naive| naive.and_utc())
 }
 
-fn advance_cursor(ts: &str, last_id: &str) -> String {
+/// Defensive upper bound on pages processed per pull or push loop within a
+/// single `run_sync` round. Prevents unbounded livelocks even if a misbehaving
+/// peer or unexpected cursor edge case keeps reporting `has_more = true`.
+const MAX_SYNC_PAGES_PER_ROUND: usize = 500;
+
+/// Returns `(next_cursor, clamped)` where `clamped == true` indicates the
+/// batch timestamp was in the future relative to local `Utc::now()` and had
+/// to be clamped. Callers MUST stop paginating for the current round when
+/// `clamped` is true (or when `next_cursor == prev_cursor`), because another
+/// page request with the clamped cursor would re-fetch the same future-stamped
+/// rows in a tight infinite loop.
+fn advance_cursor(ts: &str, last_id: &str) -> (String, bool) {
     let Some(dt) = parse_sync_cursor_timestamp(ts) else {
-        return ts.to_string();
+        return (ts.to_string(), false);
     };
     let local_now = chrono::Utc::now();
     if dt > local_now {
         tracing::warn!(
             "sync cursor clamped to local now — server row carries a future timestamp (clock skew?)"
         );
-        return local_now.to_rfc3339();
+        return (local_now.to_rfc3339(), true);
     }
-    format!("{ts}|{last_id}")
+    (format!("{ts}|{last_id}"), false)
 }
 
 /// The batch boundary [`advance_cursor`] consumes: the maximum `updated_at`
@@ -461,10 +472,34 @@ fn merge_audio_queue(queue: &[String], pushed: &[String]) -> Vec<String> {
     out
 }
 
-/// Persist the audio upload queue (ids only). Best-effort: a failed persist
-/// means the queue re-drains from its last saved state — safe, because
-/// uploads are idempotent (the server's first-write-wins 409 is treated as
-/// success by `upload_audio`).
+/// Atomically persist the pending audio upload queue and (when present)
+/// advance the push cursor in a single `BEGIN IMMEDIATE` transaction.
+///
+/// Propagates any SQLite error so the push cursor can never advance past a
+/// pushed batch unless that batch's recording IDs are durably recorded in
+/// `pending_audio_uploads`.
+fn commit_push_cursor_and_audio_queue(
+    conn: &medical_db::Connection,
+    next_cursor: Option<&str>,
+    audio_queue: &[String],
+) -> AppResult<()> {
+    let tx = medical_db::unchecked_transaction_immediate(conn).map_err(AppError::from)?;
+    ContentSyncRepo::set_pending_audio_uploads(&tx, audio_queue).map_err(AppError::from)?;
+    if let Some(cursor) = next_cursor {
+        ContentSyncRepo::set_push_cursor(&tx, cursor).map_err(AppError::from)?;
+    }
+    tx.commit()
+        .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
+    Ok(())
+}
+
+/// Persist post-drain removals from the audio upload queue (ids only).
+/// Used only after `drain_audio_uploads` removes completed/gone IDs — a failed
+/// persist there means the next cycle re-checks those IDs, which is safe
+/// because audio upload is idempotent (server first-write-wins 409 counts as
+/// success). Enqueuing newly-pushed IDs MUST go through
+/// [`commit_push_cursor_and_audio_queue`] instead so it commits atomically
+/// with the push cursor.
 async fn persist_audio_queue(db: &Arc<Database>, ids: &[String]) {
     let db = Arc::clone(db);
     let ids = ids.to_vec();
@@ -697,9 +732,10 @@ async fn run_sync<R: tauri::Runtime>(
     }
 
     // ── Pull loop ───────────────────────────────────────────────────────
+    let mut pull_pages: usize = 0;
     loop {
         // Read cursor and pull a batch on the blocking pool, then merge.
-        let cursor = tokio::task::spawn_blocking({
+        let prev_cursor = tokio::task::spawn_blocking({
             let db = Arc::clone(&db);
             move || -> AppResult<Option<String>> {
                 let conn = db.conn()?;
@@ -711,7 +747,7 @@ async fn run_sync<R: tauri::Runtime>(
         .await
         .map_err(crate::commands::join_err)??;
 
-        let batch = remote.pull(cursor.as_deref()).await?;
+        let batch = remote.pull(prev_cursor.as_deref()).await?;
         let batch_count = batch.recordings.len();
         let has_more = batch.has_more;
 
@@ -795,10 +831,21 @@ async fn run_sync<R: tauri::Runtime>(
             break;
         }
 
-        // Advance the cursor if we made progress.
+        // Advance the cursor if we made progress. If clock skew clamped the
+        // cursor or the cursor did not advance, stop paginating this round so
+        // future-stamped batches cannot livelock `run_sync`.
+        let mut cursor_stalled = false;
         if let Some((nc_ts, nc_id)) = next_cursor {
+            let (nc, clamped) = advance_cursor(&nc_ts, &nc_id);
+            if clamped || prev_cursor.as_deref() == Some(nc.as_str()) {
+                cursor_stalled = true;
+                tracing::warn!(
+                    clamped,
+                    batch_count,
+                    "sync: pull cursor clamped or did not advance — stopping pull loop for this round"
+                );
+            }
             let cursor_db = Arc::clone(&db);
-            let nc = advance_cursor(&nc_ts, &nc_id);
             tokio::task::spawn_blocking(move || {
                 let conn = cursor_db.conn()?;
                 ContentSyncRepo::set_cursor(&conn, Some(&nc)).map_err(AppError::from)
@@ -807,7 +854,15 @@ async fn run_sync<R: tauri::Runtime>(
             .map_err(crate::commands::join_err)??;
         }
 
-        if !has_more || batch_count == 0 {
+        pull_pages += 1;
+        if !has_more || batch_count == 0 || cursor_stalled || pull_pages >= MAX_SYNC_PAGES_PER_ROUND
+        {
+            if pull_pages >= MAX_SYNC_PAGES_PER_ROUND && has_more && !cursor_stalled {
+                tracing::warn!(
+                    pages = pull_pages,
+                    "sync: pull loop reached max-pages cap for this round; remaining pages deferred"
+                );
+            }
             break;
         }
     }
@@ -853,6 +908,7 @@ async fn run_sync<R: tauri::Runtime>(
     // drain for the round (see the drain call after the loop). Assigned at
     // the top of every iteration, so it is always initialized when read.
     let mut last_batch_was_empty;
+    let mut push_pages: usize = 0;
     loop {
         let push_db = Arc::clone(&db);
         let push_result = tokio::task::spawn_blocking(move || {
@@ -896,16 +952,15 @@ async fn run_sync<R: tauri::Runtime>(
             } else {
                 None
             };
-            Ok::<_, AppError>((out, has_more, skip_cursor))
+            Ok::<_, AppError>((out, has_more, skip_cursor, push_cursor))
         })
         .await
         .map_err(crate::commands::join_err)??;
 
-        let has_more = push_result.1;
-        let batch = push_result.0;
-        let skip_cursor = push_result.2;
+        let (batch, has_more, skip_cursor, prev_push_cursor) = push_result;
         let batch_was_empty = batch.is_empty();
         last_batch_was_empty = batch_was_empty;
+        let mut cursor_stalled = false;
 
         if !batch_was_empty {
             let push_count = batch.len();
@@ -928,24 +983,41 @@ async fn run_sync<R: tauri::Runtime>(
             };
             summary.pushed += push_count;
             summary.push_conflicts += push_resp.conflicts.len();
-            // Advance the push cursor so we don't re-push these next time.
-            if let Some((ts, id)) = boundary {
+
+            let next_push_cursor = boundary.map(|(ts, id)| {
+                let (nc, clamped) = advance_cursor(&ts, &id);
+                if clamped || prev_push_cursor.as_deref() == Some(nc.as_str()) {
+                    cursor_stalled = true;
+                    tracing::warn!(
+                        clamped,
+                        batch_count = push_count,
+                        "sync: push cursor clamped or did not advance — stopping push loop for this round"
+                    );
+                }
+                nc
+            });
+
+            // Atomically enqueue EVERY pushed recording's audio AND advance
+            // the push cursor in a single BEGIN IMMEDIATE transaction. Any DB
+            // error propagates so the cursor never advances without durably
+            // enqueuing the batch's audio IDs.
+            let merged_queue = merge_audio_queue(&audio_queue, &pushed_ids);
+            {
                 let pc_db = Arc::clone(&db);
-                let ts = advance_cursor(&ts, &id);
+                let queue_for_tx = merged_queue.clone();
+                let cursor_for_tx = next_push_cursor.clone();
                 tokio::task::spawn_blocking(move || -> AppResult<()> {
                     let conn = pc_db.conn()?;
-                    ContentSyncRepo::set_push_cursor(&conn, &ts).map_err(AppError::from)
+                    commit_push_cursor_and_audio_queue(
+                        &conn,
+                        cursor_for_tx.as_deref(),
+                        &queue_for_tx,
+                    )
                 })
                 .await
                 .map_err(crate::commands::join_err)??;
             }
-            // Enqueue EVERY pushed recording's audio — the cursor is about
-            // to advance past the whole batch, so this is the only moment
-            // these ids enter the queue. Persist immediately: a crash
-            // between here and the uploads must not lose them (the push
-            // cursor has already moved).
-            audio_queue = merge_audio_queue(&audio_queue, &pushed_ids);
-            persist_audio_queue(&db, &audio_queue).await;
+            audio_queue = merged_queue;
 
             // Drain a bounded slice (oldest first) so one sync cycle can't
             // spend minutes uploading a catch-up backlog.
@@ -956,8 +1028,11 @@ async fn run_sync<R: tauri::Runtime>(
         } else if let Some((ts, id)) = skip_cursor {
             // All recordings in this page were unreadable — advance the push
             // cursor past them so they're not retried on every sync.
-            let cursor = advance_cursor(&ts, &id);
-            tracing::warn!(cursor = %cursor, "content sync push: advancing cursor past unreadable recordings");
+            let (cursor, clamped) = advance_cursor(&ts, &id);
+            if clamped || prev_push_cursor.as_deref() == Some(cursor.as_str()) {
+                cursor_stalled = true;
+            }
+            tracing::warn!(cursor = %cursor, clamped, "content sync push: advancing cursor past unreadable recordings");
             let pc_db = Arc::clone(&db);
             tokio::task::spawn_blocking(move || -> AppResult<()> {
                 let conn = pc_db.conn()?;
@@ -967,7 +1042,15 @@ async fn run_sync<R: tauri::Runtime>(
             .map_err(crate::commands::join_err)??;
         }
 
-        if !has_more || batch_was_empty {
+        push_pages += 1;
+        if !has_more || batch_was_empty || cursor_stalled || push_pages >= MAX_SYNC_PAGES_PER_ROUND
+        {
+            if push_pages >= MAX_SYNC_PAGES_PER_ROUND && has_more && !cursor_stalled {
+                tracing::warn!(
+                    pages = push_pages,
+                    "sync: push loop reached max-pages cap for this round; remaining pages deferred"
+                );
+            }
             break;
         }
     }
@@ -2921,16 +3004,18 @@ mod tests {
     /// appended after `|`.
     #[test]
     fn advance_cursor_preserves_ts_and_appends_last_id() {
-        let out = advance_cursor(
+        let (out, clamped) = advance_cursor(
             "2026-01-02T03:04:05.123456Z",
             "00000000-0000-0000-0000-0000000000ff",
         );
+        assert!(!clamped);
         assert_eq!(
             out,
             "2026-01-02T03:04:05.123456Z|00000000-0000-0000-0000-0000000000ff"
         );
         // A `+00:00`-format timestamp round-trips identically.
-        let out = advance_cursor("2026-01-02T03:04:05.123456+00:00", "aa");
+        let (out, clamped) = advance_cursor("2026-01-02T03:04:05.123456+00:00", "aa");
+        assert!(!clamped);
         assert_eq!(out, "2026-01-02T03:04:05.123456+00:00|aa");
     }
 
@@ -2941,7 +3026,7 @@ mod tests {
         // rather than empty or zeroed.
         assert_eq!(
             advance_cursor("not-a-timestamp", "some-id"),
-            "not-a-timestamp"
+            ("not-a-timestamp".to_string(), false)
         );
     }
 
@@ -2954,7 +3039,8 @@ mod tests {
     #[test]
     fn advance_cursor_clamps_future_timestamps_to_local_now() {
         let far_future = "2999-01-01T00:00:00Z";
-        let out = advance_cursor(far_future, "00000000-0000-0000-0000-0000000000ff");
+        let (out, clamped) = advance_cursor(far_future, "00000000-0000-0000-0000-0000000000ff");
+        assert!(clamped, "future timestamp must report clamped=true");
         assert!(
             !out.contains('|'),
             "a clamped cursor must carry no id component (got {out})"
@@ -2999,7 +3085,7 @@ mod tests {
         // The pull/push loop shape: select a batch, compute the batch
         // boundary (max ts + max id among rows carrying it), advance the
         // cursor, repeat until nothing new comes back.
-        let mut cursor = Some(advance_cursor("2025-12-31T00:00:00+00:00", ""));
+        let mut cursor = Some(advance_cursor("2025-12-31T00:00:00+00:00", "").0);
         let mut delivered: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut rounds = 0;
         loop {
@@ -3049,7 +3135,9 @@ mod tests {
                 );
             }
             let (ts, last_id) = batch_cursor_boundary(&batch).expect("non-empty batch boundary");
-            cursor = Some(advance_cursor(&ts, &last_id));
+            let (next, clamped) = advance_cursor(&ts, &last_id);
+            assert!(!clamped);
+            cursor = Some(next);
         }
 
         assert_eq!(
@@ -3447,7 +3535,9 @@ mod tests {
                 delivered.insert(r.id.clone());
             }
             let (ts, last_id) = batch_cursor_boundary(&batch).expect("boundary");
-            cursor = Some(advance_cursor(&ts, &last_id));
+            let (next, clamped) = advance_cursor(&ts, &last_id);
+            assert!(!clamped);
+            cursor = Some(next);
             assert!(
                 cursor.as_deref().unwrap().contains('|'),
                 "advance_cursor must emit composite keyset cursor for legacy space-format timestamp"
@@ -3554,6 +3644,243 @@ mod tests {
         assert!(
             rec.audio_path.as_os_str().is_empty(),
             "audio_path must remain empty when save fails"
+        );
+    }
+
+    /// Regression test (#1): when the server returns a future-stamped batch
+    /// with `has_more = true` (clock skew), `advance_cursor` clamps to local
+    /// now and `run_sync`'s pull loop MUST terminate after 1 page instead of
+    /// livelocking forever.
+    #[tokio::test]
+    async fn run_sync_pull_terminates_on_future_clock_skew_with_has_more() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let (host, port_str) = uri.trim_start_matches("http://").split_once(':').unwrap();
+        let paired = PairedConnection {
+            lan: None,
+            tailscale: Some(host.to_string()),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 0,
+                whisper: 0,
+                pairing: 0,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port_str.parse().unwrap()),
+            },
+            label: "skew-server".into(),
+        };
+        let remote = crate::content_remote::ContentRemote::from_test_loopback(
+            &paired,
+            Some("tok".into()),
+            Arc::new(reqwest::Client::new()),
+        )
+        .expect("remote");
+
+        let rec_id = uuid::Uuid::new_v4().to_string();
+        Mock::given(method("GET"))
+            .and(path("/v1/content/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "recordings": [{
+                    "id": rec_id,
+                    "filename": "future.wav",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2999-01-01T00:00:00Z",
+                    "deleted_at": null,
+                    "patient_name": null,
+                    "duration_seconds": null,
+                    "file_size_bytes": null,
+                    "stt_provider": null,
+                    "ai_provider": null,
+                    "fields": {}
+                }],
+                "server_time": "2999-01-01T00:00:01Z",
+                "has_more": true,
+                "purged": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Audio GET for the pulled row (404 -> skip).
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        // Push of the locally-merged future-stamped row (if any) succeeds once.
+        Mock::given(method("POST"))
+            .and(path("/v1/content/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "conflicts": [],
+                "server_time": "2999-01-01T00:00:02Z"
+            })))
+            .mount(&server)
+            .await;
+
+        let app = tauri::test::mock_app();
+        let summary = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_sync(Arc::clone(&db), tmp.path(), &remote, app.handle()),
+        )
+        .await
+        .expect("run_sync must not livelock on future-stamped pull batch")
+        .expect("run_sync ok");
+        assert_eq!(summary.pulled, 1);
+        server.verify().await;
+    }
+
+    /// Regression test (#1): when >200 local recordings carry future timestamps
+    /// (clock stepped backward or server-skewed rows merged locally),
+    /// `run_sync`'s push loop MUST break after the clamped batch instead of
+    /// pushing the same 200 rows in an infinite loop.
+    #[tokio::test]
+    async fn run_sync_push_terminates_on_future_clock_skew_over_200_rows() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        {
+            let conn = db.conn().expect("conn");
+            for i in 0..205 {
+                let id = format!("00000000-0000-0000-0000-{i:012x}");
+                conn.execute(
+                    "INSERT INTO recordings (id, filename, audio_path, created_at, updated_at)
+                     VALUES (?1, 'future.wav', '', '2026-01-01T00:00:00Z', '2999-01-01T00:00:00Z')",
+                    rusqlite::params![id],
+                )
+                .expect("insert future row");
+            }
+        }
+
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let (host, port_str) = uri.trim_start_matches("http://").split_once(':').unwrap();
+        let paired = PairedConnection {
+            lan: None,
+            tailscale: Some(host.to_string()),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 0,
+                whisper: 0,
+                pairing: 0,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port_str.parse().unwrap()),
+            },
+            label: "skew-server".into(),
+        };
+        let remote = crate::content_remote::ContentRemote::from_test_loopback(
+            &paired,
+            Some("tok".into()),
+            Arc::new(reqwest::Client::new()),
+        )
+        .expect("remote");
+
+        Mock::given(method("GET"))
+            .and(path("/v1/content/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "recordings": [],
+                "server_time": "2026-06-01T12:00:00Z",
+                "has_more": false,
+                "purged": []
+            })))
+            .mount(&server)
+            .await;
+
+        // Audio GETs for empty-audio rows return 404.
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        // Push MUST be called exactly ONCE (clamped batch breaks the push loop).
+        Mock::given(method("POST"))
+            .and(path("/v1/content/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "conflicts": [],
+                "server_time": "2026-06-01T12:00:01Z"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let app = tauri::test::mock_app();
+        let summary = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_sync(Arc::clone(&db), tmp.path(), &remote, app.handle()),
+        )
+        .await
+        .expect("run_sync must not livelock on >200 future-stamped push rows")
+        .expect("run_sync ok");
+        assert_eq!(summary.pushed, 200);
+        server.verify().await;
+    }
+
+    /// Regression test (#15): `commit_push_cursor_and_audio_queue` commits both
+    /// `pending_audio_uploads` and `content_sync_push_cursor` atomically in one
+    /// IMMEDIATE transaction — a failure on the second write MUST roll back the
+    /// first and propagate the DB error instead of letting cursor and queue diverge.
+    #[test]
+    fn commit_push_cursor_and_audio_queue_rolls_back_atomically_on_db_error() {
+        let db = Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+        // Prime the one-time v3 push-cursor reset sentinel (as `run_sync` does
+        // on its first `get_push_cursor` read before pushing).
+        assert_eq!(ContentSyncRepo::get_push_cursor(&conn).unwrap(), None);
+
+        // Seed initial state.
+        commit_push_cursor_and_audio_queue(
+            &conn,
+            Some("2026-06-01T00:00:00Z|rec-0"),
+            &["rec-0".to_string()],
+        )
+        .expect("initial atomic commit");
+        assert_eq!(
+            ContentSyncRepo::get_push_cursor(&conn).unwrap().as_deref(),
+            Some("2026-06-01T00:00:00Z|rec-0")
+        );
+        assert_eq!(
+            ContentSyncRepo::get_pending_audio_uploads(&conn).unwrap(),
+            vec!["rec-0".to_string()]
+        );
+
+        // Force `set_push_cursor`'s UPDATE to fail after `set_pending_audio_uploads`
+        // already executed inside the same transaction.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_push_cursor_update
+             BEFORE UPDATE ON sync_state
+             WHEN NEW.key = 'content_sync_push_cursor'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated push cursor failure');
+             END;",
+        )
+        .expect("install trigger");
+
+        let err = commit_push_cursor_and_audio_queue(
+            &conn,
+            Some("2026-06-01T01:00:00Z|rec-1"),
+            &["rec-0".to_string(), "rec-1".to_string()],
+        );
+        assert!(
+            err.is_err(),
+            "DB error must propagate rather than be swallowed"
+        );
+
+        // Both cursor AND queue must remain at their pre-transaction values.
+        assert_eq!(
+            ContentSyncRepo::get_push_cursor(&conn).unwrap().as_deref(),
+            Some("2026-06-01T00:00:00Z|rec-0"),
+            "push cursor must not advance on transaction failure"
+        );
+        assert_eq!(
+            ContentSyncRepo::get_pending_audio_uploads(&conn).unwrap(),
+            vec!["rec-0".to_string()],
+            "pending audio queue must roll back atomically with push cursor"
         );
     }
 }

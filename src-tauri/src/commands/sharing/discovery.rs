@@ -53,12 +53,21 @@ async fn probe_tailscale_peer(
 /// the same UI.
 #[tauri::command]
 pub async fn discover_via_tailscale(timeout_ms: u64) -> AppResult<Vec<DiscoveredServer>> {
-    let peers = tailscale_peers().await.unwrap_or_default();
+    let total_budget = std::time::Duration::from_millis(timeout_ms.max(1000));
+    let deadline = tokio::time::Instant::now() + total_budget;
+    let peers = tokio::time::timeout_at(deadline, tailscale_peers())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     if peers.is_empty() {
         return Ok(Vec::new());
     }
-    let probe_timeout = std::time::Duration::from_millis(timeout_ms.max(1000));
-    let client = match build_discovery_client(probe_timeout) {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Ok(Vec::new());
+    }
+    let client = match build_discovery_client(remaining) {
         Ok(c) => c,
         Err(_) => return Ok(Vec::new()),
     };
@@ -134,19 +143,27 @@ fn parse_tailscale_status_peers(stdout: &[u8]) -> Option<Vec<TailscalePeer>> {
             .and_then(|x| x.as_str())
             .unwrap_or("(unknown)")
             .to_string();
-        let dns = p.get("DNSName").and_then(|x| x.as_str()).map(|s| {
-            // tailscale's DNSName is like "host.tailnet.ts.net." — strip trailing dot.
-            s.trim_end_matches('.').to_string()
-        });
+        let dns = p
+            .get("DNSName")
+            .and_then(|x| x.as_str())
+            .map(|s| {
+                // tailscale's DNSName is like "host.tailnet.ts.net." — strip trailing dot.
+                s.trim_end_matches('.').to_string()
+            })
+            .filter(|s| !s.is_empty());
         let first_ip = p
             .get("TailscaleIPs")
             .and_then(|x| x.as_array())
             .and_then(|a| a.first())
             .and_then(|x| x.as_str())
-            .map(|s| s.to_string());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         // Prefer DNS name (works through Tailscale's name resolver and survives
-        // IP changes), fall back to first IP.
-        let dial = dns.clone().or(first_ip)?;
+        // IP changes), fall back to first IP. Skip peers that have neither
+        // rather than aborting the entire peer scan.
+        let Some(dial) = dns.or(first_ip) else {
+            continue;
+        };
         peers.push(TailscalePeer { dial, host });
     }
     Some(peers)
@@ -398,5 +415,66 @@ mod tests {
 
         // Missing required fields must fail deserialization.
         assert!(serde_json::from_str::<InfoSnapshotWire>(r#"{"ports":{}}"#).is_err());
+    }
+
+    /// Regression test (#35): empty/dot-only `DNSName` (e.g. MagicDNS disabled)
+    /// must fall back to `TailscaleIPs[0]`, and an online peer with neither DNS
+    /// nor IP must be skipped rather than aborting the entire peer scan.
+    #[test]
+    fn parse_tailscale_status_handles_empty_dnsname_and_skips_addressless_peers() {
+        let json = serde_json::json!({
+            "Peer": {
+                "peer-empty-dns": {
+                    "Online": true,
+                    "HostName": "no-magicdns",
+                    "DNSName": "",
+                    "TailscaleIPs": ["100.64.0.21"]
+                },
+                "peer-dot-dns": {
+                    "Online": true,
+                    "HostName": "dot-only-dns",
+                    "DNSName": ".",
+                    "TailscaleIPs": ["100.64.0.22"]
+                },
+                "peer-addressless": {
+                    "Online": true,
+                    "HostName": "mullvad-exit",
+                    "DNSName": "",
+                    "TailscaleIPs": []
+                },
+                "peer-missing-both": {
+                    "Online": true,
+                    "HostName": "half-enrolled"
+                },
+                "peer-normal": {
+                    "Online": true,
+                    "HostName": "clinic-office",
+                    "DNSName": "clinic-office.tailnet.ts.net.",
+                    "TailscaleIPs": ["100.64.0.10"]
+                }
+            }
+        });
+
+        let mut peers = parse_tailscale_status_peers(json.to_string().as_bytes())
+            .expect("address-less peers must not abort peer scan");
+        peers.sort_by(|a, b| a.host.cmp(&b.host));
+
+        assert_eq!(
+            peers,
+            vec![
+                TailscalePeer {
+                    dial: "clinic-office.tailnet.ts.net".into(),
+                    host: "clinic-office".into(),
+                },
+                TailscalePeer {
+                    dial: "100.64.0.22".into(),
+                    host: "dot-only-dns".into(),
+                },
+                TailscalePeer {
+                    dial: "100.64.0.21".into(),
+                    host: "no-magicdns".into(),
+                },
+            ]
+        );
     }
 }

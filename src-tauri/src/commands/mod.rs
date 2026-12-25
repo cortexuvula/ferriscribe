@@ -289,24 +289,37 @@ pub fn swap_sse_cancel_token(
     Ok(())
 }
 
+/// Resolve the recordings directory from settings using an already-checked-out
+/// SQLite connection, avoiding a re-entrant `r2d2` pool checkout.
+///
+/// If the user has configured a custom `storage_path`, use it.
+/// Otherwise fall back to `{data_dir}/recordings`.
+pub fn resolve_recordings_dir_with_conn(
+    conn: &medical_db::Connection,
+    data_dir: &Path,
+) -> AppResult<PathBuf> {
+    let dir = medical_db::settings::SettingsRepo::load_config(conn)
+        .ok()
+        .map(|mut c| {
+            c.migrate();
+            c
+        })
+        .and_then(|cfg| cfg.storage_path.filter(|s| !s.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("recordings"));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 /// Resolve the recordings directory from settings.
 ///
 /// If the user has configured a custom `storage_path`, use it.
 /// Otherwise fall back to `{data_dir}/recordings`.
 pub fn resolve_recordings_dir(db: &Database, data_dir: &Path) -> AppResult<PathBuf> {
-    let dir = if let Ok(conn) = db.conn() {
-        medical_db::settings::SettingsRepo::load_config(&conn)
-            .ok()
-            .map(|mut c| {
-                c.migrate();
-                c
-            })
-            .and_then(|cfg| cfg.storage_path.filter(|s| !s.is_empty()))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("recordings"))
-    } else {
-        data_dir.join("recordings")
-    };
+    if let Ok(conn) = db.conn() {
+        return resolve_recordings_dir_with_conn(&conn, data_dir);
+    }
+    let dir = data_dir.join("recordings");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }

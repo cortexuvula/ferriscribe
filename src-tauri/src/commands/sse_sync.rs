@@ -140,6 +140,7 @@ async fn run_sse_loop<ResolveFn, ResolveFut, ConnectFn, ConnectFut, OnChange>(
     OnChange: Fn() + Send + 'static,
 {
     let mut backoff = initial_backoff;
+    let mut needs_catchup = false;
     loop {
         if cancel_token.is_cancelled() {
             break;
@@ -169,6 +170,7 @@ async fn run_sse_loop<ResolveFn, ResolveFut, ConnectFn, ConnectFut, OnChange>(
         let connect_result = match connect_opt {
             Some(res) => res,
             None => {
+                needs_catchup = true;
                 tracing::warn!(
                     subscriber = label,
                     "SSE subscription target unavailable, retrying"
@@ -185,6 +187,12 @@ async fn run_sse_loop<ResolveFn, ResolveFut, ConnectFn, ConnectFut, OnChange>(
             Ok(mut stream) => {
                 tracing::info!(subscriber = label, "SSE subscription connected");
                 backoff = initial_backoff;
+                if needs_catchup {
+                    // Catch up on any notifications missed while disconnected
+                    // or during a failed connect/backoff window.
+                    on_change();
+                }
+                needs_catchup = true;
                 loop {
                     // Cancellation must interrupt a healthy stream too — an SSE
                     // connection stays open indefinitely via keep-alives.
@@ -198,11 +206,14 @@ async fn run_sse_loop<ResolveFn, ResolveFut, ConnectFn, ConnectFut, OnChange>(
                 }
                 tracing::info!(subscriber = label, "SSE stream ended, reconnecting");
             }
-            Err(e) => tracing::warn!(
-                subscriber = label,
-                error_kind = crate::phi_safe_log::app_error_kind(&e),
-                "SSE subscription failed, reconnecting"
-            ),
+            Err(e) => {
+                needs_catchup = true;
+                tracing::warn!(
+                    subscriber = label,
+                    error_kind = crate::phi_safe_log::app_error_kind(&e),
+                    "SSE subscription failed, reconnecting"
+                );
+            }
         }
         tokio::select! {
             _ = cancel_token.cancelled() => break,
@@ -303,8 +314,8 @@ mod tests {
         );
         assert_eq!(
             emitted.load(Ordering::SeqCst),
-            4,
-            "must emit every event across both stream generations"
+            5,
+            "must emit every event across both stream generations plus one reconnect catch-up"
         );
     }
 
@@ -408,5 +419,91 @@ mod tests {
             .await
             .expect("cancel must interrupt stalled resolve_target() promptly")
             .expect("task exited cleanly");
+    }
+
+    /// Regression test (#14): reconnecting after a dropped stream or an initial
+    /// connect error must trigger a catch-up `on_change()` even when the newly
+    /// opened stream yields zero events.
+    #[tokio::test]
+    async fn run_sse_loop_triggers_catchup_on_reconnect_and_after_connect_error() {
+        // Case 1: clean initial connect (no extra catch-up), then reconnect (1 catch-up).
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let emitted = Arc::new(AtomicUsize::new(0));
+        let resolve_c = Arc::clone(&resolve_calls);
+        let emitted_c = Arc::clone(&emitted);
+        run_sse_loop(
+            CancellationToken::new(),
+            "test-reconnect-catchup",
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            move || {
+                let n = resolve_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Some((paired_fixture(Some(11437)), "tok".into()))
+                    } else {
+                        None
+                    }
+                }
+            },
+            move |_conn, _bearer| async move {
+                let empty: SseEventStream = Box::pin(futures_util::stream::empty());
+                Some(Ok(empty))
+            },
+            move || {
+                emitted_c.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(
+            emitted.load(Ordering::SeqCst),
+            1,
+            "initial clean connect does not catch-up; reconnect fires one catch-up"
+        );
+
+        // Case 2: initial connect fails, recovery connect succeeds -> 1 catch-up.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let emitted2 = Arc::new(AtomicUsize::new(0));
+        let attempts_r = Arc::clone(&attempts);
+        let attempts_c = Arc::clone(&attempts);
+        let emitted2_c = Arc::clone(&emitted2);
+        run_sse_loop(
+            CancellationToken::new(),
+            "test-error-recovery-catchup",
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            move || {
+                let n = attempts_r.load(Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Some((paired_fixture(Some(11437)), "tok".into()))
+                    } else {
+                        None
+                    }
+                }
+            },
+            move |_conn, _bearer| {
+                let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Some(Err(medical_core::error::AppError::Other(
+                            "transient disconnect".into(),
+                        )))
+                    } else {
+                        let empty: SseEventStream = Box::pin(futures_util::stream::empty());
+                        Some(Ok(empty))
+                    }
+                }
+            },
+            move || {
+                emitted2_c.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(
+            emitted2.load(Ordering::SeqCst),
+            1,
+            "connecting after a prior connect error must fire one catch-up"
+        );
     }
 }
