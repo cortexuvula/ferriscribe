@@ -552,7 +552,7 @@ mod imp {
             if !is_regular_non_reparse(&other) || !same_object(&mine, &other) {
                 return Err(UnlinkError::IdentityChangedBeforeDelete);
             }
-            let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+            let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
             // SAFETY: `disp` is a valid `FILE_DISPOSITION_INFO` struct for the
             // duration of the call and `del_handle` is a live `File` handle
             // opened with `DELETE` access.
