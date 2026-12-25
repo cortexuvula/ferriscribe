@@ -591,9 +591,17 @@ describe('TranslationStore', () => {
     expect(translation.speaking).toBe(false);
     expect(translation.error).toBeNull();
 
-    vi.mocked(speak).mockRejectedValueOnce(new Error('no voice'));
+    vi.mocked(speak).mockRejectedValueOnce(
+      new Error('No local speech engine found on this Linux system.')
+    );
     await translation.speak(entry);
-    expect(translation.error).toContain('no voice');
+    expect(translation.error).toContain('No local speech engine found');
+    expect(translation.speaking).toBe(false);
+
+    // Retrying after a failed speak call is allowed and clears the error on success.
+    vi.mocked(speak).mockResolvedValueOnce(undefined);
+    await translation.speak(entry);
+    expect(translation.error).toBeNull();
     expect(translation.speaking).toBe(false);
   });
 

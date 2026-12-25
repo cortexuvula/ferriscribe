@@ -445,4 +445,76 @@ describe('TranslateTab', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Copy transcript' }));
     await waitFor(() => expect(h.toastError).toHaveBeenCalled());
   });
+
+  it('renders the welcome read-aloud hint and clickable speaker button on Linux userAgents', async () => {
+    const uaSpy = vi
+      .spyOn(window.navigator, 'userAgent', 'get')
+      .mockReturnValue('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15');
+    try {
+      const welcomeView = render(TranslateTab);
+      await waitFor(() => expect(h.supportedLanguages).toHaveBeenCalled());
+      expect(document.body.textContent).toContain('(or hear, with 🔊)');
+      welcomeView.unmount();
+
+      translation.destroy();
+      h.getSession.mockResolvedValueOnce({
+        source_lang: 'en',
+        target_lang: 'es',
+        history: [makeEntry('provider', 'Take two tablets', 'Tome dos tabletas', 'en', 'es')],
+        mode: 'bidirectional',
+        created_at: '2026-09-04T12:00:00Z',
+      });
+
+      render(TranslateTab);
+      await waitFor(() => expect(translation.entries).toHaveLength(1));
+
+      const speakBtn = screen.getByRole('button', {
+        name: /Read Spanish translation aloud/i,
+      }) as HTMLButtonElement;
+      expect(speakBtn.disabled).toBe(false);
+
+      await fireEvent.click(speakBtn);
+      await waitFor(() => expect(h.speak).toHaveBeenCalledWith('Tome dos tabletas', 'es'));
+    } finally {
+      uaSpy.mockRestore();
+    }
+  });
+
+  it('shows actionable missing-engine TTS error in error banner and re-enables speaker button for retry', async () => {
+    const missingEngineMsg =
+      'TTS provider error: No local speech engine found on this Linux system. ' +
+      'Install espeak-ng or speech-dispatcher (e.g. sudo apt install espeak-ng) to enable read-aloud.';
+    h.getSession.mockResolvedValue({
+      source_lang: 'en',
+      target_lang: 'es',
+      history: [makeEntry('provider', 'Hello', 'Hola', 'en', 'es')],
+      mode: 'bidirectional',
+      created_at: '2026-09-04T12:00:00Z',
+    });
+    h.speak.mockRejectedValueOnce({
+      kind: 'TtsProvider',
+      message: missingEngineMsg,
+    });
+
+    render(TranslateTab);
+    await waitFor(() => expect(translation.entries).toHaveLength(1));
+
+    const speakBtn = screen.getByRole('button', {
+      name: /Read Spanish translation aloud/i,
+    }) as HTMLButtonElement;
+
+    await fireEvent.click(speakBtn);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(missingEngineMsg);
+    expect(speakBtn.disabled).toBe(false);
+    expect(translation.speaking).toBe(false);
+
+    // Retry after installing an engine succeeds and clears the error banner.
+    h.speak.mockResolvedValueOnce(undefined);
+    await fireEvent.click(speakBtn);
+    await waitFor(() => expect(h.speak).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(speakBtn.disabled).toBe(false);
+  });
 });
