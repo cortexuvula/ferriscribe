@@ -1484,7 +1484,7 @@ mod win_retire {
                 "plaintext recovery member changed identity before delete".into(),
             ));
         }
-        let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: `del` is a valid handle opened with DELETE access and `disp` is live.
         let ok = unsafe {
             SetFileInformationByHandle(

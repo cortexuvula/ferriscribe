@@ -675,7 +675,7 @@ pub fn secure_shred_and_unlink(path: &Path) -> io::Result<()> {
                 "delete reopen resolved a different object than the verified pin",
             ));
         }
-        let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: `del` is a valid handle opened with DELETE access and `disp` is live.
         let ok = unsafe {
             SetFileInformationByHandle(
