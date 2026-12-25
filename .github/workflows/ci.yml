@@ -99,11 +99,13 @@ jobs:
         # aren't relevant to the workspace lint gate. `--all-targets` includes
         # tests/examples so we catch lint regressions in test code too.
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: cargo clippy local-tts feature (-D warnings)
-        # Keep both default (stub) and `local-tts` builds of `medical-tts-providers`
-        # lint-clean on Linux without requiring libspeechd-dev (Linux uses the
-        # zero-C-dependency runtime CLI backend in `linux_tts.rs`).
-        run: cargo clippy -p medical-tts-providers --all-targets --features local-tts -- -D warnings
+      - name: cargo clippy medical-tts-providers (stub + local-tts, -D warnings)
+        # Workspace-wide clippy unifies `local-tts` ON via `src-tauri`, so lint
+        # both the default (stub) build and the `local-tts` Linux CLI backend
+        # explicitly (zero libspeechd-dev needed).
+        run: |
+          cargo clippy -p medical-tts-providers --all-targets -- -D warnings
+          cargo clippy -p medical-tts-providers --all-targets --features local-tts -- -D warnings
 
   test:
     strategy:

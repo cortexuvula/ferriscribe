@@ -732,7 +732,7 @@ pub struct LocalTtsProvider;
 #[cfg(not(feature = "local-tts"))]
 impl LocalTtsProvider {
     /// Attempt to initialise the local TTS engine (always errors when the
-    /// `local-tts` feature is disabled, matching the Linux stub contract).
+    /// `local-tts` feature is disabled).
     pub fn try_new() -> medical_core::error::AppResult<Self> {
         Err(stub_unavailable())
     }

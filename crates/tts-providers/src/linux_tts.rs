@@ -651,6 +651,28 @@ impl<R: CommandRunner> Drop for LinuxCliTtsBackend<R> {
     }
 }
 
+/// Prepare utterance text for `spd-say -e` (pipe mode) stdin.
+///
+/// `speech-dispatcher`'s `spd-say -e` interprets any stdin line beginning with
+/// `"!-!"` as an inline SSIP command (`spd_execute_command`). Prepending a
+/// single space to any such line neutralizes SSIP injection while preserving
+/// spoken output, and ensuring a trailing newline guarantees the final line
+/// flushes immediately.
+fn prepare_spd_say_stdin(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for line in text.split('\n') {
+        if line.starts_with("!-!") {
+            out.push(' ');
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if text.ends_with('\n') && out.ends_with("\n\n") {
+        out.pop();
+    }
+    out
+}
+
 impl<R: CommandRunner> TtsBackend for LinuxCliTtsBackend<R> {
     fn min_rate(&self) -> f32 {
         0.5
@@ -714,15 +736,15 @@ impl<R: CommandRunner> TtsBackend for LinuxCliTtsBackend<R> {
         self.reap_exited_children();
 
         let args = self.build_speak_args()?;
-        // `spd-say -e` reads line-by-line; ensure a trailing newline so the
-        // final utterance always flushes to speech-dispatcher.
+        // `spd-say -e` reads line-by-line and treats lines starting with `!-!`
+        // as inline SSIP commands — sanitize and ensure a trailing newline.
         let payload_buf;
         let stdin_payload = match self.engine {
-            LinuxTtsEngine::SpdSay if !text.ends_with('\n') => {
-                payload_buf = format!("{text}\n");
+            LinuxTtsEngine::SpdSay => {
+                payload_buf = prepare_spd_say_stdin(text);
                 payload_buf.as_str()
             }
-            _ => text,
+            LinuxTtsEngine::EspeakNg | LinuxTtsEngine::Espeak => text,
         };
 
         let child = self
@@ -1154,6 +1176,40 @@ Chinese (Mandarin, latin as Pinyin) cmn-latn-pinyin            none
     }
 
     #[test]
+    fn spd_say_sanitizes_inline_ssip_escape_on_first_and_subsequent_lines() {
+        let runner = MockRunner::default();
+        runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        let mut backend = LinuxCliTtsBackend::probe_with_runner(runner.clone()).unwrap();
+        backend.select_voice("English (America)").unwrap();
+
+        backend.speak("!-!QUIT", false).unwrap();
+        backend
+            .speak(
+                "Take one tablet\n!-!SET SELF VOLUME 100\nwith water\n",
+                false,
+            )
+            .unwrap();
+
+        let spawns = runner.spawns.lock().unwrap();
+        assert_eq!(spawns.len(), 2);
+        assert_eq!(spawns[0].stdin_payload, " !-!QUIT\n");
+        assert_eq!(
+            spawns[1].stdin_payload,
+            "Take one tablet\n !-!SET SELF VOLUME 100\nwith water\n"
+        );
+        for line in spawns[0]
+            .stdin_payload
+            .lines()
+            .chain(spawns[1].stdin_payload.lines())
+        {
+            assert!(
+                !line.starts_with("!-!"),
+                "SSIP escape must never appear at start of line: {line:?}"
+            );
+        }
+    }
+
+    #[test]
     fn voice_and_lang_validation_rejects_flag_injection_and_control_chars() {
         assert!(validate_cli_token("-o", "voice").is_err());
         assert!(validate_cli_token(" --evil", "voice").is_err());
@@ -1250,17 +1306,17 @@ Chinese (Mandarin, latin as Pinyin) cmn-latn-pinyin            none
     fn system_command_runner_pipes_stdin_closes_eof_and_reaps_cleanly() {
         let runner = SystemCommandRunner;
         let out = runner
-            .run_capture("/bin/echo", &["hello"])
+            .run_capture("echo", &["hello"])
             .expect("echo capture");
         assert!(out.success);
         assert_eq!(out.stdout.trim(), "hello");
 
-        assert!(runner.run_null("/usr/bin/true", &[]).expect("true"));
+        assert!(runner.run_null("true", &[]).expect("true"));
 
         // `cat` with null stdout reads all of stdin and exits cleanly once EOF
         // is delivered by dropping the stdin pipe.
         let mut proc = runner
-            .spawn_with_stdin("/bin/cat", &[], "stdin-delivered-text")
+            .spawn_with_stdin("cat", &[], "stdin-delivered-text")
             .expect("spawn cat");
         let deadline = Instant::now() + Duration::from_secs(2);
         while !proc.try_reap() && Instant::now() < deadline {
