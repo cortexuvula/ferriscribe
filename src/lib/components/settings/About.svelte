@@ -17,8 +17,14 @@
   );
 
   async function toggleAutoUpdate(e: Event) {
-    const checked = (e.target as HTMLInputElement).checked;
-    await settings.updateField('auto_update_check', checked);
+    const input = e.target as HTMLInputElement;
+    const checked = input.checked;
+    try {
+      await settings.updateField('auto_update_check', checked);
+    } catch {
+      input.checked = settings.state.auto_update_check;
+      return;
+    }
     if (checked) {
       updater.startAutoCheck();
     } else {

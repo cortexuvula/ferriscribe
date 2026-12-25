@@ -29,6 +29,7 @@
 //! Tracing events carry only numeric counts and static outcome/error category tags.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 
 use medical_core::error::AppError;
 use medical_core::traits::ai_provider::AiProvider;
@@ -37,6 +38,7 @@ use medical_core::types::ai::{
 };
 use medical_core::types::stt::TranscriptSegment;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 /// Hard upper bound on how many words may be transferred across a single turn boundary.
@@ -57,6 +59,11 @@ pub const DEFAULT_MAX_EXCERPT_CHARS: usize = 4_000;
 
 /// Maximum tokens requested from the local LLM for structured JSON classification.
 const MAX_REFINE_TOKENS: u32 = 1024;
+
+/// Default per-request wall-clock timeout for each local LLM refinement call
+/// (bounded well below the 15-minute general completion budget so post-STT
+/// refinement cannot hang indefinitely).
+pub const DEFAULT_REFINE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Number of words shown on each side of a candidate turn seam in the LLM prompt.
 const SEAM_CONTEXT_WORDS: usize = 8;
@@ -87,7 +94,7 @@ pub fn verify_verbatim_text(before: &[TranscriptSegment], after: &[TranscriptSeg
 // Feature A: Deterministic TPST Seam Cleanup
 // ============================================================================
 
-/// Configuration for [`refine_turn_seams`].
+/// Configuration for [`refine_turn_seams`] / [`refine_turn_seams_cancellable`].
 #[derive(Debug, Clone)]
 pub struct SeamRefinementConfig {
     /// Local LLM model identifier (e.g. `"qwen3:8b"`). Must be non-empty.
@@ -98,6 +105,8 @@ pub struct SeamRefinementConfig {
     pub max_unassigned_span_words: usize,
     /// Maximum candidate seams/unassigned spans sent per local LLM call.
     pub max_boundaries_per_call: usize,
+    /// Explicit per-request timeout applied to each chunk LLM call.
+    pub request_timeout: Duration,
 }
 
 impl SeamRefinementConfig {
@@ -108,6 +117,7 @@ impl SeamRefinementConfig {
             max_shift_words: MAX_BOUNDARY_SHIFT_WORDS,
             max_unassigned_span_words: MAX_UNASSIGNED_SPAN_WORDS,
             max_boundaries_per_call: DEFAULT_MAX_BOUNDARIES_PER_CALL,
+            request_timeout: DEFAULT_REFINE_REQUEST_TIMEOUT,
         }
     }
 
@@ -117,6 +127,14 @@ impl SeamRefinementConfig {
 
     fn effective_chunk_size(&self) -> usize {
         self.max_boundaries_per_call.max(1)
+    }
+
+    fn effective_request_timeout(&self) -> Duration {
+        if self.request_timeout.is_zero() {
+            DEFAULT_REFINE_REQUEST_TIMEOUT
+        } else {
+            self.request_timeout
+        }
     }
 }
 
@@ -153,8 +171,10 @@ pub enum SeamRefinementOutcome {
     NoChanges,
     /// Skipped because the model ID was empty or no eligible seams/unassigned spans existed.
     Skipped,
-    /// Local LLM provider returned an error; original segments preserved unchanged.
+    /// Local LLM provider returned an error or timed out; original segments preserved unchanged.
     ProviderError,
+    /// Refinement was cancelled via `CancellationToken`; original segments preserved unchanged.
+    Cancelled,
     /// LLM output could not be parsed as valid structured JSON; original segments preserved.
     MalformedResponse,
     /// LLM returned an out-of-bounds index, duplicate index, or invalid speaker; original preserved.
@@ -451,14 +471,40 @@ pub fn apply_seam_decisions(
 /// Refine speaker turn seams and short `[Speaker unassigned]` spans using a local LLM
 /// under a hard TPST (Text-Preserving Speaker Transfer) verbatim guarantee.
 ///
-/// Never mutates or rewrites transcript words. On any LLM failure, malformed response,
-/// out-of-bounds index, or verbatim violation, returns the original `segments` untouched.
+/// Never mutates or rewrites transcript words. On any LLM failure, timeout, malformed
+/// response, out-of-bounds index, or verbatim violation, returns the original `segments`
+/// untouched.
 pub async fn refine_turn_seams(
     provider: &dyn AiProvider,
     segments: Vec<TranscriptSegment>,
     config: &SeamRefinementConfig,
 ) -> SeamRefinementResult {
+    refine_turn_seams_cancellable(provider, segments, config, &CancellationToken::new()).await
+}
+
+/// Cancellable variant of [`refine_turn_seams`]. Checks `cancel` before each chunk
+/// and races every local LLM call against both `cancel` and `config.request_timeout`.
+pub async fn refine_turn_seams_cancellable(
+    provider: &dyn AiProvider,
+    segments: Vec<TranscriptSegment>,
+    config: &SeamRefinementConfig,
+    cancel: &CancellationToken,
+) -> SeamRefinementResult {
     let segment_count = segments.len();
+    if cancel.is_cancelled() {
+        debug!(
+            segment_count,
+            outcome = "cancelled",
+            "TPST seam refinement cancelled before start"
+        );
+        return SeamRefinementResult {
+            segments,
+            shifts_applied: 0,
+            reassignments_applied: 0,
+            shifts_clamped: 0,
+            outcome: SeamRefinementOutcome::Cancelled,
+        };
+    }
     if config.model.trim().is_empty() || segment_count < 2 {
         debug!(
             segment_count,
@@ -538,7 +584,23 @@ pub async fn refine_turn_seams(
         call_chunks.push((b_slice, u_slice));
     }
 
+    let request_timeout = config.effective_request_timeout();
     for (chunk_idx, &(boundary_chunk, unassigned_slice)) in call_chunks.iter().enumerate() {
+        if cancel.is_cancelled() {
+            debug!(
+                segment_count,
+                chunk_idx,
+                outcome = "cancelled",
+                "TPST seam refinement cancelled; keeping original segments"
+            );
+            return SeamRefinementResult {
+                segments,
+                shifts_applied: 0,
+                reassignments_applied: 0,
+                shifts_clamped: 0,
+                outcome: SeamRefinementOutcome::Cancelled,
+            };
+        }
         let user_prompt = build_seam_user_prompt(&segments, boundary_chunk, unassigned_slice);
 
         let req = CompletionRequest {
@@ -552,17 +614,69 @@ pub async fn refine_turn_seams(
             max_tokens: Some(MAX_REFINE_TOKENS),
             system_prompt: Some(system_prompt.clone()),
             reasoning_effort: Some(REASONING_EFFORT_DISABLE.to_owned()),
-            timeout: None,
+            timeout: Some(request_timeout),
         };
 
-        let response = match provider.complete(req).await {
-            Ok(resp) => resp,
-            Err(err) => {
+        let call = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                debug!(
+                    segment_count,
+                    chunk_idx,
+                    outcome = "cancelled",
+                    "TPST seam refinement cancelled mid-request; keeping original segments"
+                );
+                return SeamRefinementResult {
+                    segments,
+                    shifts_applied: 0,
+                    reassignments_applied: 0,
+                    shifts_clamped: 0,
+                    outcome: SeamRefinementOutcome::Cancelled,
+                };
+            }
+            res = tokio::time::timeout(request_timeout, provider.complete(req)) => res,
+        };
+
+        let response = match call {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(AppError::Cancelled)) => {
+                debug!(
+                    segment_count,
+                    chunk_idx,
+                    outcome = "cancelled",
+                    "TPST seam refinement cancelled by provider; keeping original segments"
+                );
+                return SeamRefinementResult {
+                    segments,
+                    shifts_applied: 0,
+                    reassignments_applied: 0,
+                    shifts_clamped: 0,
+                    outcome: SeamRefinementOutcome::Cancelled,
+                };
+            }
+            Ok(Err(err)) => {
                 warn!(
                     segment_count,
+                    chunk_idx,
                     error_kind = ai_error_category(&err),
                     outcome = "provider_error",
                     "TPST seam refinement provider call failed; keeping original segments"
+                );
+                return SeamRefinementResult {
+                    segments,
+                    shifts_applied: 0,
+                    reassignments_applied: 0,
+                    shifts_clamped: 0,
+                    outcome: SeamRefinementOutcome::ProviderError,
+                };
+            }
+            Err(_) => {
+                warn!(
+                    segment_count,
+                    chunk_idx,
+                    timeout_ms = request_timeout.as_millis() as u64,
+                    outcome = "provider_error",
+                    "TPST seam refinement timed out; keeping original segments"
                 );
                 return SeamRefinementResult {
                     segments,
@@ -769,7 +883,7 @@ fn tail_words(text: &str, count: usize) -> String {
 // Feature B: Conservative Clinical Role Tagging
 // ============================================================================
 
-/// Configuration for [`infer_clinical_roles`].
+/// Configuration for [`infer_clinical_roles`] / [`infer_clinical_roles_cancellable`].
 #[derive(Debug, Clone)]
 pub struct RoleTaggingConfig {
     /// Local LLM model identifier (e.g. `"qwen3:8b"`). Must be non-empty.
@@ -778,6 +892,8 @@ pub struct RoleTaggingConfig {
     pub max_excerpt_segments: usize,
     /// Maximum characters of transcript excerpt sent to the local LLM.
     pub max_excerpt_chars: usize,
+    /// Explicit per-request timeout applied to the role-tagging LLM call.
+    pub request_timeout: Duration,
 }
 
 impl RoleTaggingConfig {
@@ -787,6 +903,15 @@ impl RoleTaggingConfig {
             model: model.into(),
             max_excerpt_segments: DEFAULT_MAX_EXCERPT_SEGMENTS,
             max_excerpt_chars: DEFAULT_MAX_EXCERPT_CHARS,
+            request_timeout: DEFAULT_REFINE_REQUEST_TIMEOUT,
+        }
+    }
+
+    fn effective_request_timeout(&self) -> Duration {
+        if self.request_timeout.is_zero() {
+            DEFAULT_REFINE_REQUEST_TIMEOUT
+        } else {
+            self.request_timeout
         }
     }
 }
@@ -806,8 +931,10 @@ pub enum RoleTaggingOutcome {
     InvalidResponse,
     /// LLM output could not be parsed as valid JSON; abstained.
     MalformedResponse,
-    /// Local LLM provider failed; abstained.
+    /// Local LLM provider failed or timed out; abstained.
     ProviderError,
+    /// Role tagging was cancelled via `CancellationToken`; neutral labels kept.
+    Cancelled,
 }
 
 /// Result of [`infer_clinical_roles`].
@@ -844,7 +971,30 @@ pub async fn infer_clinical_roles(
     segments: Vec<TranscriptSegment>,
     config: &RoleTaggingConfig,
 ) -> RoleTaggingResult {
+    infer_clinical_roles_cancellable(provider, segments, config, &CancellationToken::new()).await
+}
+
+/// Cancellable variant of [`infer_clinical_roles`]. Races the local LLM call
+/// against both `cancel` and `config.request_timeout`.
+pub async fn infer_clinical_roles_cancellable(
+    provider: &dyn AiProvider,
+    segments: Vec<TranscriptSegment>,
+    config: &RoleTaggingConfig,
+    cancel: &CancellationToken,
+) -> RoleTaggingResult {
     let segment_count = segments.len();
+    if cancel.is_cancelled() {
+        debug!(
+            segment_count,
+            outcome = "cancelled",
+            "Clinical role tagging cancelled before start"
+        );
+        return RoleTaggingResult {
+            segments,
+            role_map: HashMap::new(),
+            outcome: RoleTaggingOutcome::Cancelled,
+        };
+    }
     let distinct_speakers: BTreeSet<String> =
         segments.iter().filter_map(|s| s.speaker.clone()).collect();
     let speaker_count = distinct_speakers.len();
@@ -870,6 +1020,7 @@ pub async fn infer_clinical_roles(
     );
     let speakers_list: Vec<&str> = distinct_speakers.iter().map(String::as_str).collect();
     let system_prompt = build_role_system_prompt(&speakers_list);
+    let request_timeout = config.effective_request_timeout();
 
     let req = CompletionRequest {
         model: config.model.clone(),
@@ -882,18 +1033,63 @@ pub async fn infer_clinical_roles(
         max_tokens: Some(MAX_REFINE_TOKENS),
         system_prompt: Some(system_prompt),
         reasoning_effort: Some(REASONING_EFFORT_DISABLE.to_owned()),
-        timeout: None,
+        timeout: Some(request_timeout),
     };
 
-    let response = match provider.complete(req).await {
-        Ok(resp) => resp,
-        Err(err) => {
+    let call = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            debug!(
+                segment_count,
+                speaker_count,
+                outcome = "cancelled",
+                "Clinical role tagging cancelled mid-request; keeping neutral speaker labels"
+            );
+            return RoleTaggingResult {
+                segments,
+                role_map: HashMap::new(),
+                outcome: RoleTaggingOutcome::Cancelled,
+            };
+        }
+        res = tokio::time::timeout(request_timeout, provider.complete(req)) => res,
+    };
+
+    let response = match call {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(AppError::Cancelled)) => {
+            debug!(
+                segment_count,
+                speaker_count,
+                outcome = "cancelled",
+                "Clinical role tagging cancelled by provider; keeping neutral speaker labels"
+            );
+            return RoleTaggingResult {
+                segments,
+                role_map: HashMap::new(),
+                outcome: RoleTaggingOutcome::Cancelled,
+            };
+        }
+        Ok(Err(err)) => {
             warn!(
                 segment_count,
                 speaker_count,
                 error_kind = ai_error_category(&err),
                 outcome = "provider_error",
                 "Clinical role tagging provider call failed; keeping neutral speaker labels"
+            );
+            return RoleTaggingResult {
+                segments,
+                role_map: HashMap::new(),
+                outcome: RoleTaggingOutcome::ProviderError,
+            };
+        }
+        Err(_) => {
+            warn!(
+                segment_count,
+                speaker_count,
+                timeout_ms = request_timeout.as_millis() as u64,
+                outcome = "provider_error",
+                "Clinical role tagging timed out; keeping neutral speaker labels"
             );
             return RoleTaggingResult {
                 segments,
@@ -1156,6 +1352,7 @@ fn seam_outcome_label(outcome: SeamRefinementOutcome) -> &'static str {
         SeamRefinementOutcome::NoChanges => "no_changes",
         SeamRefinementOutcome::Skipped => "skipped",
         SeamRefinementOutcome::ProviderError => "provider_error",
+        SeamRefinementOutcome::Cancelled => "cancelled",
         SeamRefinementOutcome::MalformedResponse => "malformed_response",
         SeamRefinementOutcome::InvalidDecision => "invalid_decision",
         SeamRefinementOutcome::VerbatimViolation => "verbatim_violation",
@@ -1185,6 +1382,7 @@ fn role_outcome_label(outcome: RoleTaggingOutcome) -> &'static str {
         RoleTaggingOutcome::InvalidResponse => "invalid_response",
         RoleTaggingOutcome::MalformedResponse => "malformed_response",
         RoleTaggingOutcome::ProviderError => "provider_error",
+        RoleTaggingOutcome::Cancelled => "cancelled",
     }
 }
 
@@ -1730,5 +1928,108 @@ mod tests {
                 "chunk {i} exceeded max_boundaries_per_call=2 with {item_lines} items"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn refine_and_roles_enforce_request_timeout_and_cancellation() {
+        use std::sync::Mutex;
+
+        struct SlowProvider {
+            delay: Duration,
+            seen_timeouts: Mutex<Vec<Option<Duration>>>,
+        }
+
+        #[async_trait]
+        impl AiProvider for SlowProvider {
+            fn name(&self) -> &str {
+                "slow-mock"
+            }
+
+            async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+                Ok(Vec::new())
+            }
+
+            async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
+                self.seen_timeouts.lock().unwrap().push(request.timeout);
+                tokio::time::sleep(self.delay).await;
+                Ok(CompletionResponse {
+                    content: "[]".into(),
+                    model: request.model,
+                    usage: UsageInfo::default(),
+                    tool_calls: Vec::new(),
+                    finish_reason: None,
+                })
+            }
+
+            async fn complete_stream(
+                &self,
+                _request: CompletionRequest,
+            ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>>
+            {
+                Err(AppError::ai_provider("unused"))
+            }
+
+            async fn complete_with_tools(
+                &self,
+                _request: CompletionRequest,
+                _tools: Vec<ToolDef>,
+            ) -> AppResult<ToolCompletionResponse> {
+                Err(AppError::ai_provider("unused"))
+            }
+        }
+
+        let input = vec![
+            seg(Some("Speaker 1"), "Any chest pain?", 0.0, 1.0),
+            seg(Some("Speaker 2"), "No.", 1.0, 1.5),
+        ];
+
+        // 1. Timeout aborts promptly and sets explicit CompletionRequest::timeout.
+        let slow = SlowProvider {
+            delay: Duration::from_secs(5),
+            seen_timeouts: Mutex::new(Vec::new()),
+        };
+        let mut seam_cfg = SeamRefinementConfig::new("qwen3:8b");
+        seam_cfg.request_timeout = Duration::from_millis(80);
+        let seam_res = refine_turn_seams(&slow, input.clone(), &seam_cfg).await;
+        assert_eq!(seam_res.outcome, SeamRefinementOutcome::ProviderError);
+        assert_eq!(seam_res.segments[0].text, input[0].text);
+
+        let mut role_cfg = RoleTaggingConfig::new("qwen3:8b");
+        role_cfg.request_timeout = Duration::from_millis(80);
+        let role_res = infer_clinical_roles(&slow, input.clone(), &role_cfg).await;
+        assert_eq!(role_res.outcome, RoleTaggingOutcome::ProviderError);
+        assert_eq!(role_res.segments[0].speaker.as_deref(), Some("Speaker 1"));
+
+        let timeouts = slow.seen_timeouts.lock().unwrap().clone();
+        assert_eq!(
+            timeouts,
+            vec![
+                Some(Duration::from_millis(80)),
+                Some(Duration::from_millis(80))
+            ]
+        );
+
+        // 2. CancellationToken aborts immediately mid-flight for both entrypoints.
+        let cancel_seams = CancellationToken::new();
+        let trigger = cancel_seams.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+        let mut long_seam_cfg = SeamRefinementConfig::new("qwen3:8b");
+        long_seam_cfg.request_timeout = Duration::from_secs(30);
+        let cancelled_seam =
+            refine_turn_seams_cancellable(&slow, input.clone(), &long_seam_cfg, &cancel_seams)
+                .await;
+        assert_eq!(cancelled_seam.outcome, SeamRefinementOutcome::Cancelled);
+
+        let cancel_roles = CancellationToken::new();
+        cancel_roles.cancel();
+        let mut long_role_cfg = RoleTaggingConfig::new("qwen3:8b");
+        long_role_cfg.request_timeout = Duration::from_secs(30);
+        let cancelled_role =
+            infer_clinical_roles_cancellable(&slow, input.clone(), &long_role_cfg, &cancel_roles)
+                .await;
+        assert_eq!(cancelled_role.outcome, RoleTaggingOutcome::Cancelled);
     }
 }

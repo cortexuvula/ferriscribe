@@ -543,6 +543,92 @@ fn sha256_file(path: &Path) -> Result<String, TransitionError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// RAII cleanup guard for newly created temporary/staging files: unlinks the
+/// file on error/panic unless disarmed after the file is durably completed or
+/// renamed into place.
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+#[cfg(unix)]
+fn is_sync_unsupported(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == libc::ENOTSUP
+                || code == libc::EOPNOTSUPP
+                || code == libc::EINVAL
+                || code == libc::ENOTTY
+    )
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+#[cfg(unix)]
+fn posix_fsync(f: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    loop {
+        // SAFETY: `f` owns a valid open file descriptor for the duration of this call.
+        let rc = unsafe { libc::fsync(f.as_raw_fd()) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+#[cfg(unix)]
+fn sync_file_with<F1, F2>(try_sync_all: F1, try_posix_fsync: F2) -> std::io::Result<()>
+where
+    F1: FnOnce() -> std::io::Result<()>,
+    F2: FnOnce() -> std::io::Result<()>,
+{
+    match try_sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if is_sync_unsupported(&err) => try_posix_fsync(),
+        Err(err) => Err(err),
+    }
+}
+
+/// Sync a file or directory descriptor to durable storage. On Apple targets,
+/// `File::sync_all` invokes `fcntl(F_FULLFSYNC)`, which returns `ENOTSUP` on
+/// SMB/external mounts even when POSIX `fsync(2)` succeeds; fall back to
+/// `fsync(2)` on unsupported errors while still propagating real I/O failures.
+fn sync_file_durable(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        sync_file_with(|| f.sync_all(), || posix_fsync(f))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        f.sync_all()
+    }
+}
+
 /// Copy `src` → `dst` while hashing, in one streaming pass. `dst` must not
 /// exist (create-new semantics) and is created with owner-only (`0600`)
 /// permissions on Unix without following symlinks.
@@ -561,7 +647,7 @@ fn copy_and_hash(src: &Path, dst: &Path) -> Result<(u64, String), TransitionErro
         std::fs::File::open(src).map_err(|e| TransitionError::Io(src.to_path_buf(), e))?;
 
     #[cfg(unix)]
-    let mut out_f = {
+    let (mut out_f, mut dst_guard) = {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
         let f = std::fs::OpenOptions::new()
@@ -571,20 +657,24 @@ fn copy_and_hash(src: &Path, dst: &Path) -> Result<(u64, String), TransitionErro
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(dst)
             .map_err(|e| TransitionError::Io(dst.to_path_buf(), e))?;
+        let guard = TempFileGuard::new(dst.to_path_buf());
         // Enforce 0600 on the descriptor regardless of process umask.
         // SAFETY: `f` owns a valid open fd.
         if unsafe { libc::fchmod(f.as_raw_fd(), 0o600) } != 0 {
             let err = std::io::Error::last_os_error();
             return Err(TransitionError::Io(dst.to_path_buf(), err));
         }
-        f
+        (f, guard)
     };
     #[cfg(not(unix))]
-    let mut out_f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)
-        .map_err(|e| TransitionError::Io(dst.to_path_buf(), e))?;
+    let (mut out_f, mut dst_guard) = {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .map_err(|e| TransitionError::Io(dst.to_path_buf(), e))?;
+        (f, TempFileGuard::new(dst.to_path_buf()))
+    };
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut len: u64 = 0;
@@ -602,9 +692,8 @@ fn copy_and_hash(src: &Path, dst: &Path) -> Result<(u64, String), TransitionErro
             .map_err(|e| TransitionError::Io(dst.to_path_buf(), e))?;
         len += n as u64;
     }
-    out_f
-        .sync_all()
-        .map_err(|e| TransitionError::Io(dst.to_path_buf(), e))?;
+    sync_file_durable(&out_f).map_err(|e| TransitionError::Io(dst.to_path_buf(), e))?;
+    dst_guard.disarm();
     Ok((len, hex::encode(hasher.finalize())))
 }
 
@@ -615,7 +704,8 @@ fn copy_private_file(src: &Path, dst: &Path) -> Result<(), TransitionError> {
     Ok(())
 }
 
-/// fsync a directory (Unix: `File::sync_all`; Windows: `FlushFileBuffers` on a
+/// fsync a directory (Unix: `sync_file_durable` with Apple `F_FULLFSYNC` ->
+/// `fsync(2)` fallback; Windows: `FlushFileBuffers` on a
 /// `FILE_FLAG_BACKUP_SEMANTICS` directory handle when permitted, honoring NTFS
 /// directory metadata journaling when `FlushFileBuffers` returns
 /// `ERROR_ACCESS_DENIED` / `ERROR_INVALID_FUNCTION` on non-elevated handles).
@@ -625,8 +715,7 @@ fn fsync_dir(path: &Path) -> Result<(), TransitionError> {
     {
         let f =
             std::fs::File::open(path).map_err(|e| TransitionError::Io(path.to_path_buf(), e))?;
-        f.sync_all()
-            .map_err(|e| TransitionError::Io(path.to_path_buf(), e))?;
+        sync_file_durable(&f).map_err(|e| TransitionError::Io(path.to_path_buf(), e))?;
         Ok(())
     }
     #[cfg(windows)]
@@ -1385,8 +1474,7 @@ impl FamilyTransition {
             )?;
             let f =
                 std::fs::File::open(&staged).map_err(|e| TransitionError::Io(staged.clone(), e))?;
-            f.sync_all()
-                .map_err(|e| TransitionError::Io(staged.clone(), e))?;
+            sync_file_durable(&f).map_err(|e| TransitionError::Io(staged.clone(), e))?;
             drop(f);
             faults::trigger(
                 FaultPoint::AfterPlaceMemberFileSync(ordinal),
@@ -1893,8 +1981,7 @@ impl FamilyTransition {
                 "rollback-restore-sync",
             )?;
             let f = std::fs::File::open(&dst).map_err(|e| TransitionError::Io(dst.clone(), e))?;
-            f.sync_all()
-                .map_err(|e| TransitionError::Io(dst.clone(), e))?;
+            sync_file_durable(&f).map_err(|e| TransitionError::Io(dst.clone(), e))?;
             faults::trigger(
                 FaultPoint::AfterRollbackRestoreSync(ordinal),
                 "rollback-restore-sync",
@@ -2166,13 +2253,14 @@ impl FamilyTransition {
         if tmp.exists() {
             std::fs::remove_file(&tmp).map_err(|e| TransitionError::Io(tmp.clone(), e))?;
         }
+        let mut tmp_guard = TempFileGuard::new(tmp.clone());
         std::fs::write(&tmp, &json).map_err(|e| TransitionError::Io(tmp.clone(), e))?;
         let f = std::fs::File::open(&tmp).map_err(|e| TransitionError::Io(tmp.clone(), e))?;
-        f.sync_all()
-            .map_err(|e| TransitionError::Io(tmp.clone(), e))?;
+        sync_file_durable(&f).map_err(|e| TransitionError::Io(tmp.clone(), e))?;
         drop(f);
         std::fs::rename(&tmp, &final_path)
             .map_err(|e| TransitionError::Io(final_path.clone(), e))?;
+        tmp_guard.disarm();
         fsync_dir(&self.op_dir)?;
         Ok(())
     }
@@ -4078,5 +4166,53 @@ mod tests {
             matches!(err2, TransitionError::SymlinkMember(_)),
             "expected SymlinkMember, got: {err2:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_file_durable_falls_back_from_enotsup_and_fails_closed_on_eio() {
+        let mut fsync_called = false;
+        sync_file_with(
+            || Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+            || {
+                fsync_called = true;
+                Ok(())
+            },
+        )
+        .expect("ENOTSUP from F_FULLFSYNC must fall back to POSIX fsync");
+        assert!(fsync_called);
+
+        let err = sync_file_with(
+            || Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            || panic!("real EIO must not fall back"),
+        )
+        .expect_err("EIO must propagate");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+
+        let err2 = sync_file_with(
+            || Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+            || Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        )
+        .expect_err("fsync EIO must propagate");
+        assert_eq!(err2.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn temp_file_guard_unlinks_unless_disarmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaked = dir.path().join("leaked.new");
+        std::fs::write(&leaked, b"partial").unwrap();
+        {
+            let _guard = TempFileGuard::new(leaked.clone());
+        }
+        assert!(!leaked.exists(), "armed guard must unlink temp on drop");
+
+        let kept = dir.path().join("kept.new");
+        std::fs::write(&kept, b"complete").unwrap();
+        {
+            let mut guard = TempFileGuard::new(kept.clone());
+            guard.disarm();
+        }
+        assert!(kept.exists(), "disarmed guard must preserve file");
     }
 }

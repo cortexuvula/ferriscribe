@@ -25,7 +25,11 @@
       select.value = settings.state.language;
       return;
     }
-    await settings.updateField('language', value);
+    try {
+      await settings.updateField('language', value);
+    } catch {
+      select.value = settings.state.language;
+    }
   }
 
 </script>

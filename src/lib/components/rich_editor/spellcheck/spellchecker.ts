@@ -107,6 +107,7 @@ class SpellcheckerImpl implements Spellchecker {
   // Web Worker state (used in browser / Tauri WebView).
   private worker: Worker | null = null;
   private workerReady = false;
+  private workerDisabled = false;
   private workerMedicalTermCount = 0;
   private nextReqId = 1;
   private pendingRpc = new Map<
@@ -127,6 +128,7 @@ class SpellcheckerImpl implements Spellchecker {
   private cacheEpoch = 0;
 
   private loadingPromise: Promise<void> | null = null;
+  private loadingInFlight = false;
   private changeListeners = new Set<() => void>();
 
   get ready(): boolean {
@@ -200,7 +202,12 @@ class SpellcheckerImpl implements Spellchecker {
     const id = this.nextReqId++;
     return new Promise<WorkerResponse>((resolve, reject) => {
       this.pendingRpc.set(id, { resolve, reject });
-      worker.postMessage({ ...payload, id } as WorkerRequest);
+      try {
+        worker.postMessage({ ...payload, id } as WorkerRequest);
+      } catch (err) {
+        this.pendingRpc.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -208,6 +215,9 @@ class SpellcheckerImpl implements Spellchecker {
     const worker = this.worker;
     this.worker = null;
     this.workerReady = false;
+    this.workerMedicalTermCount = 0;
+    this.workerDisabled = true;
+    this.invalidateCaches();
     if (worker) {
       try {
         worker.terminate();
@@ -219,10 +229,18 @@ class SpellcheckerImpl implements Spellchecker {
       pending.reject(new Error(reason));
     }
     this.pendingRpc.clear();
+    // If the worker crashed after load() resolved (and no in-thread nspell
+    // fallback exists yet), clear the resolved loadingPromise so a subsequent
+    // load() can recover into the in-thread fallback instead of returning the
+    // stale resolved promise forever. Keep loadingPromise intact while load()
+    // is still mid-flight and about to fall through to in-thread init.
+    if (!this.nspell && !this.loadingInFlight) {
+      this.loadingPromise = null;
+    }
   }
 
   private tryCreateWorker(): Worker | null {
-    if (typeof Worker === 'undefined') return null;
+    if (this.workerDisabled || typeof Worker === 'undefined') return null;
     try {
       // Same-origin module worker (CSP `script-src 'self'` compliant; never `blob:`).
       const worker = new Worker(new URL('./spellcheck.worker.ts', import.meta.url), {
@@ -241,6 +259,9 @@ class SpellcheckerImpl implements Spellchecker {
       };
       worker.onerror = () => {
         this.disposeWorker('Spellcheck worker crashed');
+      };
+      worker.onmessageerror = () => {
+        this.disposeWorker('Spellcheck worker message error');
       };
       return worker;
     } catch {
@@ -284,6 +305,7 @@ class SpellcheckerImpl implements Spellchecker {
 
   async load(): Promise<void> {
     if (this.loadingPromise) return this.loadingPromise;
+    this.loadingInFlight = true;
     this.loadingPromise = (async () => {
       try {
         const userListPromise = this.userWordsSeeded
@@ -339,6 +361,8 @@ class SpellcheckerImpl implements Spellchecker {
         // permanently bricking spellcheck for the rest of the session.
         this.loadingPromise = null;
         throw err;
+      } finally {
+        this.loadingInFlight = false;
       }
     })();
     return this.loadingPromise;

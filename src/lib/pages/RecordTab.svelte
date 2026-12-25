@@ -34,6 +34,7 @@
   import BackupSetupNudge from '../components/BackupSetupNudge.svelte';
   import { anyOverlayOpen } from '../stores/overlay';
   import { sanitizedErr } from '../utils/sanitizedErr';
+  import { isTauriError } from '../types/errors';
 
   type Props = {
     onopenSettings?: (target: 'models' | 'audio') => void;
@@ -291,6 +292,8 @@
     // microphone capture is already in flight (shared capture slot).
     if (audio.busy || translation.captureActive) return;
     encounterEpoch += 1;
+    processLaunchSeq += 1;
+    processLaunching = false;
     clearAllContextFields();
     importedRecordingId = null;
     importedFilename = null;
@@ -307,6 +310,8 @@
     // wiped context.
     if (audio.busy) return;
     encounterEpoch += 1;
+    processLaunchSeq += 1;
+    processLaunching = false;
     clearAllContextFields();
     importedRecordingId = null;
     importedFilename = null;
@@ -390,29 +395,45 @@
     silenceDialogOpen = true;
   }
 
+  /** Re-entry guard for pipeline launch: maybeLaunchPipeline can park for up
+   *  to 60 s (OCR settle) before pipeline.launch swaps the view — without this,
+   *  auto-SOAP stop or extra Process clicks during that window double-invoke
+   *  process_recording (duplicate transcription + SOAP). */
+  let processLaunching = $state(false);
+  let processLaunchSeq = 0;
+
   async function maybeLaunchPipeline(recordingId: string) {
-    // Snapshot encounter context and epoch BEFORE awaiting OCR settle or
-    // silence checks so switching recordings, starting a new recording, or
-    // unmounting during the wait can never attach another patient's context
-    // or launch a stale encounter.
-    const epochAtStart = encounterEpoch;
-    const snapNotesText = contextText;
-    const snapPatientContext = buildPatientContext(medicationsText, allergiesText, conditionsText);
+    if (processLaunching) return;
+    processLaunching = true;
+    const launchSeq = ++processLaunchSeq;
+    try {
+      // Snapshot encounter context and epoch BEFORE awaiting OCR settle or
+      // silence checks so switching recordings, starting a new recording, or
+      // unmounting during the wait can never attach another patient's context
+      // or launch a stale encounter.
+      const epochAtStart = encounterEpoch;
+      const snapNotesText = contextText;
+      const snapPatientContext = buildPatientContext(medicationsText, allergiesText, conditionsText);
 
-    // Wait for any in-flight OCR to finish so its text is included.
-    await waitForOcrSettled(epochAtStart);
-    if (destroyed || epochAtStart !== encounterEpoch) return;
+      // Wait for any in-flight OCR to finish so its text is included.
+      await waitForOcrSettled(epochAtStart);
+      if (destroyed || epochAtStart !== encounterEpoch) return;
 
-    const info = await resolveSilenceInfo(recordingId);
-    if (destroyed || epochAtStart !== encounterEpoch) return;
+      const info = await resolveSilenceInfo(recordingId);
+      if (destroyed || epochAtStart !== encounterEpoch) return;
 
-    const snapPipelineContext = combinePipelineContext(snapNotesText, ocr.ocrTextDisplay);
-    if (info?.is_silent) {
-      silenceDialogContext = { context: snapPipelineContext, patientContext: snapPatientContext };
-      openSilenceDialog(recordingId, info);
-      return;
+      const snapPipelineContext = combinePipelineContext(snapNotesText, ocr.ocrTextDisplay);
+      if (info?.is_silent) {
+        silenceDialogContext = { context: snapPipelineContext, patientContext: snapPatientContext };
+        openSilenceDialog(recordingId, info);
+        return;
+      }
+      pipeline.launch(recordingId, snapPipelineContext, undefined, snapPatientContext);
+    } finally {
+      if (launchSeq === processLaunchSeq) {
+        processLaunching = false;
+      }
     }
-    pipeline.launch(recordingId, snapPipelineContext, undefined, snapPatientContext);
   }
 
   async function warnIfSilent(recordingId: string) {
@@ -465,18 +486,12 @@
       localPipelineRecordingId = recordingId;
 
       if (settings.state.auto_generate_soap) {
-        maybeLaunchPipeline(recordingId);
+        void maybeLaunchPipeline(recordingId);
       } else {
-        warnIfSilent(recordingId);
+        void warnIfSilent(recordingId);
       }
     });
   }
-
-  /** Re-entry guard for Process Recording: maybeLaunchPipeline can park
-   *  for up to 60 s (OCR settle) before pipeline.launch swaps the view —
-   *  without this, extra clicks during that window double-invoke
-   *  process_recording (duplicate transcription + SOAP). */
-  let processLaunching = $state(false);
 
   function handleProcessRecording() {
     if (processLaunching) return;
@@ -487,10 +502,7 @@
     const recordingId = audio.state.lastRecordingId ?? importedRecordingId;
     if (!recordingId) return;
     localPipelineRecordingId = recordingId;
-    processLaunching = true;
-    void maybeLaunchPipeline(recordingId).finally(() => {
-      processLaunching = false;
-    });
+    void maybeLaunchPipeline(recordingId);
   }
 
   function handleRetry() {
@@ -521,21 +533,33 @@
     const rid = activePipelineRecordingId;
     if (!rid || regenerating || generation.state.generating) return;
     regenerating = true;
-    generation.startGenerating('soap', rid);
+    const runId = generation.startGenerating('soap', rid);
     try {
       const ctx = buildPipelineContext();
       const pc = buildPatientContext(medicationsText, allergiesText, conditionsText);
       const outcome = await generateSoap(rid, undefined, ctx, pc);
-      await recordings.load();
-      generation.finish();
+      generation.finish(runId);
+      try {
+        await recordings.load();
+      } catch (loadErr) {
+        console.error('Failed to reload recordings after SOAP regeneration:', sanitizedErr(loadErr));
+      }
       // W1 (R4): truthful outcome — success toast and chime ONLY for an
       // applied note. A retained draft / preservation failure must never
       // claim success or fire the completion chime.
       if (outcome.outcome === 'applied') {
-        const rec = await getRecording(rid);
-        soapNoteText = rec?.soap_note ?? null;
-        pipelineMetadata = rec?.metadata ?? null;
-        pipelineTokensPerSecond = rec ? latestTokensPerSecond(rec.metadata) : null;
+        try {
+          const rec = await getRecording(rid);
+          if (!destroyed && activePipelineRecordingId === rid) {
+            soapNoteText = rec?.soap_note ?? null;
+            pipelineMetadata = rec?.metadata ?? null;
+            pipelineTokensPerSecond = rec ? latestTokensPerSecond(rec.metadata) : null;
+          }
+        } catch (refreshErr) {
+          // Generation already applied and finished — keep any preview-fetch
+          // error isolated from GenerationStore.
+          console.error('Failed to refresh regenerated SOAP note:', sanitizedErr(refreshErr));
+        }
         toasts.success('SOAP note generated');
         if (settings.state.soap_notification_sound) {
           playSoapCompleteChime();
@@ -551,12 +575,16 @@
       }
     } catch (e) {
       if (e instanceof OfflineCancelled) {
-        generation.finish();
+        generation.finish(runId);
         return;
       }
-      generation.setError(sanitizedErr(e) || 'Failed to regenerate SOAP note');
+      if (isTauriError(e) && e.kind === 'Cancelled') {
+        generation.finish(runId);
+        return;
+      }
+      generation.setError(sanitizedErr(e) || 'Failed to regenerate SOAP note', rid, runId);
     } finally {
-      regenerating = false;
+      if (!destroyed) regenerating = false;
     }
   }
 
@@ -566,8 +594,21 @@
     pipeline.cancel(rid);
   }
 
+  let uploadPicking = false;
+
+  function isLiveRecordingActive(): boolean {
+    return (
+      audio.busy ||
+      audio.state.state === 'recording' ||
+      audio.state.state === 'paused'
+    );
+  }
+
   async function handleUploadAudio() {
+    if (uploadPicking || importing || isLiveRecordingActive()) return;
+    uploadPicking = true;
     importError = null;
+    const epochAtStart = encounterEpoch;
     try {
       // Do NOT clear context here — the user typed these meds/conditions FOR
       // this uploaded encounter. Clearing was a bug (handleUploadAudio ran
@@ -581,7 +622,9 @@
           { name: 'Audio Files', extensions: ['wav', 'mp3', 'ogg', 'flac', 'm4a', 'aac', 'wma', 'webm'] },
         ],
       });
-      if (!selected) return;
+      if (!selected || destroyed || epochAtStart !== encounterEpoch || isLiveRecordingActive()) {
+        return;
+      }
 
       // Clear any context hydrated from a previously-selected historical
       // recording so Patient A's meds/allergies/conditions/notes are never
@@ -592,24 +635,29 @@
       importing = true;
       const filePath = typeof selected === 'string' ? selected : selected;
       const recordingId = await importAudioFile(filePath);
+      if (destroyed || epochAtStart !== encounterEpoch || isLiveRecordingActive()) {
+        void recordings.load().catch(() => {});
+        return;
+      }
       importedRecordingId = recordingId;
       importedFilename = filePath.split('/').pop()?.split('\\').pop() ?? 'audio file';
       await recordings.load();
+      if (destroyed || epochAtStart !== encounterEpoch || isLiveRecordingActive()) {
+        return;
+      }
 
       // Always launch — upload doesn't respect settings.state.auto_generate_soap (live recording still does).
       encounterEpoch += 1;
+      processLaunchSeq += 1;
+      processLaunching = false;
       localPipelineRecordingId = recordingId;
-      // Same re-entry guard as handleProcessRecording: the OCR-settle
-      // preamble can park for up to 60 s while the visible Process button
-      // stays clickable — without the flag, a click there fires a second
-      // process_recording invoke for the same recording.
-      processLaunching = true;
-      void maybeLaunchPipeline(recordingId).finally(() => {
-        processLaunching = false;
-      });
+      void maybeLaunchPipeline(recordingId);
     } catch (e) {
-      importError = sanitizedErr(e) || 'Import failed';
+      if (!destroyed && epochAtStart === encounterEpoch && !isLiveRecordingActive()) {
+        importError = sanitizedErr(e) || 'Import failed';
+      }
     } finally {
+      uploadPicking = false;
       importing = false;
     }
   }

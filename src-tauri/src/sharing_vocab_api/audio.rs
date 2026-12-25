@@ -27,7 +27,7 @@ use uuid::Uuid;
 // (mirrors the pattern in `content_sync.rs`).
 use tauri::Emitter as _;
 
-use super::{ApiState, with_conn};
+use super::ApiState;
 
 /// Typed error for the audio GET path — each variant maps to a specific
 /// HTTP status instead of substring-matching an error message (the old
@@ -110,18 +110,31 @@ pub(super) async fn content_audio_get_handler<R: tauri::Runtime>(
                     AudioGetError::Internal(medical_core::error::AppError::Other(other.to_string()))
                 }
             })?;
-        let conn = db.conn().map_err(|e| AudioGetError::Internal(e.into()))?;
-        // Reject trashed recordings: only active rows may serve audio bytes.
-        let rec = RecordingsRepo::get_by_id_active(&conn, &uuid).map_err(AudioGetError::from)?;
-        let path = &rec.audio_path;
+        // Read all DB state (active row, recordings dir, finalized ciphertext
+        // digest) on a single pooled connection and drop `conn` BEFORE any
+        // disk I/O, SHA-256 hashing, or AES-GCM decryption. Reusing `&conn`
+        // prevents re-entrant pool exhaustion under concurrent downloads.
+        let (path, recordings_dir, artifact_state) = {
+            let conn = db.conn().map_err(|e| AudioGetError::Internal(e.into()))?;
+            // Reject trashed recordings: only active rows may serve audio bytes.
+            let rec =
+                RecordingsRepo::get_by_id_active(&conn, &uuid).map_err(AudioGetError::from)?;
+            let recordings_dir =
+                crate::commands::resolve_recordings_dir_with_conn(&conn, &data_dir)
+                    .map_err(AudioGetError::Internal)?;
+            // Verify persisted ciphertext evidence when the artifact is FINALIZED
+            // and refuse silent plaintext downgrade (#23).
+            let artifact_state =
+                medical_db::audio_artifacts::AudioArtifactsRepo::state(&conn, &uuid)
+                    .map_err(|e| AudioGetError::Internal(e.into()))?;
+            (rec.audio_path, recordings_dir, artifact_state)
+        };
         if path.as_os_str().is_empty() || !path.exists() {
             return Err(AudioGetError::FileNotFound);
         }
         // Containment check: verify the audio path is within the
         // recordings directory. This prevents a malicious DB value
         // from causing the server to decrypt/read arbitrary files.
-        let recordings_dir = crate::commands::resolve_recordings_dir(&db, &data_dir)
-            .map_err(AudioGetError::Internal)?;
         let canonical_path = path
             .canonicalize()
             .map_err(|e| AudioGetError::Internal(medical_core::error::AppError::Io(e)))?;
@@ -135,12 +148,8 @@ pub(super) async fn content_audio_get_handler<R: tauri::Runtime>(
             );
             return Err(AudioGetError::PathNotAllowed);
         }
-        let raw_bytes = medical_security::secure_fs::read_file_nofollow(path)
+        let raw_bytes = medical_security::secure_fs::read_file_nofollow(&path)
             .map_err(|e| AudioGetError::Internal(medical_core::error::AppError::Io(e)))?;
-        // Verify persisted ciphertext evidence when the artifact is FINALIZED
-        // and refuse silent plaintext downgrade (#23).
-        let artifact_state = medical_db::audio_artifacts::AudioArtifactsRepo::state(&conn, &uuid)
-            .map_err(|e| AudioGetError::Internal(e.into()))?;
         let is_finalized = artifact_state
             .as_ref()
             .is_some_and(|s| s.lifecycle == medical_db::audio_artifacts::AudioLifecycle::Finalized);
@@ -219,67 +228,21 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Validate recording exists before writing anything to disk. Tombstoned
-    // rows are rejected too — `get_by_id` doesn't filter `deleted_at`, but a
-    // later guarded update on such a row 500s AFTER the ciphertext has been
-    // renamed into place, orphaning PHI bytes and wedging every retry on the
-    // exists-409 below.
     let db = Arc::clone(&state.db);
     let uuid = Uuid::parse_str(&recording_id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    // Stage02 B1a (ServerPut): durability starts BEFORE any file is
-    // visible. The visibility probe and the durable reservation share one
-    // blocking hop; the reservation (`REQUIRED + REQUIRED_HERE + Pending`,
-    // category `server_put`) is enumerable by a closed-app sidecar before
-    // the placeholder claim below, and every failure path after it
-    // consumes/cancels it.
-    let (exists, reservation) = with_conn(
-        &state,
-        move |_, conn| -> Result<(bool, Option<String>), StatusCode> {
-            // Direct visibility query: `get_by_id` doesn't project
-            // `deleted_at`, and a whole-row fetch of a tombstoned row
-            // would pass here only for the guarded update below to 500
-            // AFTER the ciphertext landed — orphaning PHI bytes and
-            // wedging every retry on the exists-409.
-            let visible: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM recordings WHERE id = ?1 AND deleted_at IS NULL",
-                    [&uuid.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if visible == 0 {
-                return Ok((false, None));
-            }
-            let reservation = AudioArtifactsRepo::reserve(
-                &conn,
-                &uuid,
-                AudioObligation::Required,
-                AudioPlacement::RequiredHere,
-                EvidenceCategory::ServerPut,
-                None,
-            )
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok((true, Some(reservation.generation)))
-        },
-    )
-    .await?;
-    if !exists {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let reservation_generation = reservation.expect("visible row implies a reservation");
 
     // Encrypt in memory first, then write ciphertext directly to a unique temp
-    // file and atomically rename. This avoids ever writing plaintext PHI to
-    // disk — critical for HIPAA at-rest guarantees (H9 fix).
+    // file, fsync it, and atomically rename. This avoids ever writing plaintext
+    // PHI to disk — critical for HIPAA at-rest guarantees (H9 fix).
     //
-    // Directory resolution, 0-byte placeholder reclamation, exclusive
-    // `create_new` claim, atomic rename, DB binding publication, and AEAD
-    // finalization all execute inside `spawn_blocking` while holding the
-    // exclusive `ArtifactAccess::Mutation` guard. This closes the concurrent
-    // PUT race where a second PUT could unlink an in-flight 0-byte placeholder
-    // or delete a finalized `.enc` file, prevents unlinking after
-    // `publish_binding` committed (avoiding dangling DB bindings), and cancels
-    // `reservation_generation` on every pre-publish failure.
+    // Visibility check, durable `ServerPut` reservation, directory resolution,
+    // 0-byte placeholder reclamation, exclusive `create_new` claim, synced
+    // atomic rename, DB binding publication, and AEAD finalization ALL execute
+    // inside a SINGLE `spawn_blocking` closure while holding the exclusive
+    // `ArtifactAccess::Mutation` guard. Running visibility + `reserve` inside
+    // the same blocking closure guarantees that a mid-request client disconnect
+    // cannot cancel the handler between `reserve` and cleanup and leak a
+    // `ServerPut` reservation.
     let db2 = Arc::clone(&db);
     let body_vec = body.to_vec();
     let guard_dir = state.data_dir.clone();
@@ -287,20 +250,71 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
     let put_outcome = tokio::task::spawn_blocking(
         move || -> Result<(), (StatusCode, Option<medical_core::error::AppError>)> {
             let mut claimed_target: Option<std::path::PathBuf> = None;
+            let mut reservation_generation: Option<String> = None;
             let mut published = false;
             let result = (|| -> Result<(), (StatusCode, Option<medical_core::error::AppError>)> {
                 let _guard = try_acquire_artifact_guard(&guard_dir, ArtifactAccess::Mutation)
+                    .map_err(|e| match e {
+                        medical_db::ownership::ArtifactGuardError::Busy => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Some(medical_core::error::AppError::Other(
+                                "artifact mutation guard busy".into(),
+                            )),
+                        ),
+                        other => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Some(medical_core::error::AppError::Other(format!(
+                                "artifact mutation guard unavailable: {other}"
+                            ))),
+                        ),
+                    })?;
+
+                // Stage02 B1a (ServerPut): durability starts BEFORE any file is
+                // visible. Check row visibility, create the durable reservation,
+                // and resolve the recordings dir on ONE connection, then drop
+                // `conn` before disk/crypto work.
+                let recordings_dir = {
+                    let conn = db2.conn().map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Some(medical_core::error::AppError::from(e)),
+                        )
+                    })?;
+                    let visible: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM recordings WHERE id = ?1 AND deleted_at IS NULL",
+                            [&uuid.to_string()],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Some(medical_core::error::AppError::from(
+                                    medical_db::DbError::from(e),
+                                )),
+                            )
+                        })?;
+                    if visible == 0 {
+                        return Err((StatusCode::NOT_FOUND, None));
+                    }
+                    let reservation = AudioArtifactsRepo::reserve(
+                        &conn,
+                        &uuid,
+                        AudioObligation::Required,
+                        AudioPlacement::RequiredHere,
+                        EvidenceCategory::ServerPut,
+                        None,
+                    )
                     .map_err(|e| {
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            Some(medical_core::error::AppError::Other(format!(
-                                "artifact mutation guard unavailable: {e}"
-                            ))),
+                            Some(medical_core::error::AppError::from(e)),
                         )
                     })?;
-
-                let recordings_dir = crate::commands::resolve_recordings_dir(&db2, &guard_dir)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Some(e)))?;
+                    reservation_generation = Some(reservation.generation);
+                    crate::commands::resolve_recordings_dir_with_conn(&conn, &guard_dir)
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Some(e)))?
+                };
                 let target_path = recordings_dir.join(format!("{rec_id_for_blocking}.enc"));
 
                 // First-write-wins: claim the target with an EXCLUSIVE create
@@ -341,11 +355,23 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
                     )
                 })?;
 
-                // Write ciphertext to a unique temp file, then atomic rename
-                // over the placeholder. A mid-write failure removes the tmp.
+                // Write ciphertext to a unique temp file, flush/sync to stable
+                // storage (`sync_file` handles F_FULLFSYNC -> fsync fallback on
+                // macOS SMB/external volumes), then atomically rename over the
+                // placeholder. A mid-write/sync/rename failure removes the tmp.
                 let tmp_path =
                     target_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-                if let Err(e) = std::fs::write(&tmp_path, &ciphertext) {
+                let write_and_sync = (|| -> std::io::Result<()> {
+                    use std::io::Write as _;
+                    let mut tmp_file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_path)?;
+                    tmp_file.write_all(&ciphertext)?;
+                    medical_security::secure_fs::sync_file(&tmp_file)?;
+                    Ok(())
+                })();
+                if let Err(e) = write_and_sync {
                     let _ = std::fs::remove_file(&tmp_path);
                     return Err((
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -374,12 +400,15 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
                         Some(medical_core::error::AppError::from(e)),
                     )
                 })?;
+                let res_gen = reservation_generation
+                    .as_deref()
+                    .expect("reservation created before publish");
                 let generation = AudioArtifactsRepo::publish_binding(
                     &conn,
                     &uuid,
                     &target_path,
                     Some(body_vec.len() as u64),
-                    &reservation_generation,
+                    res_gen,
                     EvidenceCategory::ServerPut,
                     None,
                 )
@@ -458,8 +487,10 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
                 if let Some(path) = claimed_target {
                     let _ = std::fs::remove_file(&path);
                 }
-                if let Ok(conn) = db2.conn() {
-                    let _ = AudioArtifactsRepo::cancel_reservation(&conn, &reservation_generation);
+                if let Some(ref res_gen) = reservation_generation
+                    && let Ok(conn) = db2.conn()
+                {
+                    let _ = AudioArtifactsRepo::cancel_reservation(&conn, res_gen);
                 }
             }
             result

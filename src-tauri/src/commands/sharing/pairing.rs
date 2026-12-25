@@ -11,13 +11,13 @@ use crate::state::AppState;
 
 use super::{ClientDto, PairedConnection, paired_connection_path};
 
-fn format_pairing_qr(
-    svc: &medical_sharing::SharingService,
+fn format_pairing_qr_parts(
+    cfg: &medical_sharing::SharingConfig,
+    tls_fingerprint: Option<&str>,
     lan: Option<String>,
     tailscale: Option<String>,
     code: String,
 ) -> String {
-    let cfg = svc.config();
     let payload = PairPayload {
         host: cfg.friendly_name.clone(),
         lan,
@@ -32,19 +32,44 @@ fn format_pairing_qr(
         },
         code,
     };
-    encode_with_tls(&payload, svc.tls_fingerprint())
+    encode_with_tls(&payload, tls_fingerprint)
+}
+
+#[cfg(test)]
+fn format_pairing_qr(
+    svc: &medical_sharing::SharingService,
+    lan: Option<String>,
+    tailscale: Option<String>,
+    code: String,
+) -> String {
+    format_pairing_qr_parts(svc.config(), svc.tls_fingerprint(), lan, tailscale, code)
 }
 
 #[tauri::command]
 pub async fn pairing_qr(state: State<'_, AppState>) -> AppResult<String> {
-    let svc = state.sharing.read().await;
-    let svc = svc
-        .as_ref()
-        .ok_or_else(|| AppError::Other("sharing not running".into()))?;
-    let code = svc.pairing_state().issue_code().await;
+    let (cfg, tls_fingerprint, code) = {
+        let svc = state.sharing.read().await;
+        let svc = svc
+            .as_ref()
+            .ok_or_else(|| AppError::Other("sharing not running".into()))?;
+        let code = svc.pairing_state().issue_code().await;
+        (
+            svc.config().clone(),
+            svc.tls_fingerprint().map(str::to_string),
+            code,
+        )
+    };
+    // `state.sharing` read lock is dropped before probing network/Tailscale so
+    // `stop_sharing` and lifecycle transitions never wait on the Tailscale CLI.
     let lan = local_lan_address();
     let tailscale = tailscale_address().await;
-    Ok(format_pairing_qr(svc, lan, tailscale, code))
+    Ok(format_pairing_qr_parts(
+        &cfg,
+        tls_fingerprint.as_deref(),
+        lan,
+        tailscale,
+        code,
+    ))
 }
 
 #[tauri::command]

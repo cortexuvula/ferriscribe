@@ -798,8 +798,12 @@ pub(super) async fn job_events_handler<R: tauri::Runtime>(
     let rid = recording_id.clone();
 
     let stream = async_stream::stream! {
+        let mut last_emitted: Option<(String, String)> = None;
         match jobs.get(&rid) {
-            Some(snap) => yield Ok(job_event(&snap)),
+            Some(snap) => {
+                last_emitted = Some((snap.stage.clone(), snap.updated_at.clone()));
+                yield Ok(job_event(&snap));
+            }
             None => yield Ok(Event::default().data(
                 serde_json::json!({ "recording_id": rid, "stage": "unknown" }).to_string(),
             )),
@@ -808,11 +812,27 @@ pub(super) async fn job_events_handler<R: tauri::Runtime>(
             match rx.recv().await {
                 Ok(id) if id == rid => {
                     if let Some(snap) = jobs.get(&rid) {
-                        yield Ok(job_event(&snap));
+                        let key = (snap.stage.clone(), snap.updated_at.clone());
+                        if last_emitted.as_ref() != Some(&key) {
+                            last_emitted = Some(key);
+                            yield Ok(job_event(&snap));
+                        }
                     }
                 }
                 Ok(_) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Broadcast channel overflowed; re-read the current snapshot
+                    // so terminal `completed`/`failed` states for this recording
+                    // are never dropped. Dedup by `(stage, updated_at)` so lag
+                    // caused by other recordings doesn't emit duplicates.
+                    if let Some(snap) = jobs.get(&rid) {
+                        let key = (snap.stage.clone(), snap.updated_at.clone());
+                        if last_emitted.as_ref() != Some(&key) {
+                            last_emitted = Some(key);
+                            yield Ok(job_event(&snap));
+                        }
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }

@@ -1102,8 +1102,10 @@ impl SharingService {
             }
         }
         let _guard = StartingGuard(&self.starting);
-        // A restart of a stopped service re-enables its secondary engine.
+        // A restart of a stopped service re-enables its secondary engine and
+        // clears any previous watcher stop signal.
         self.stt_engines.reopen();
+        self.watcher_stop.send_replace(false);
 
         // 1. Pre-bind all proxy listeners so port conflicts surface as Err now.
         //    We hold them until the gate decides which to keep. The core
@@ -1133,11 +1135,17 @@ impl SharingService {
         }
 
         // 3. GATE: probe each upstream concurrently.
-        let client = reqwest::Client::builder()
+        let client = match reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(3))
             .timeout(std::time::Duration::from_secs(3))
             .build()
-            .map_err(|e| SharingError::AuthProxy(e.to_string()))?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.cleanup_partial_start().await;
+                return Err(SharingError::AuthProxy(e.to_string()));
+            }
+        };
         let deadline = tokio::time::Instant::now() + gate;
 
         let ollama_target = UpstreamTarget::new(UpstreamKind::Ollama, "http://127.0.0.1:11434");
@@ -1214,8 +1222,8 @@ impl SharingService {
         {
             Ok(bound) => bound,
             Err(e) => {
-                // Clean up the whisper child we started in step 2.
-                let _ = self.stop_stt_engines().await;
+                // Clean up whisper and any proxies already spawned in step 4.
+                self.cleanup_partial_start().await;
                 return Err(e);
             }
         };
@@ -1255,18 +1263,22 @@ impl SharingService {
         self.rebuild_info_snapshot().await;
 
         // 7. mDNS — advertise the ready subset.
+        let (mdns_ports, mdns_tailscale) = {
+            let info = self.info.read().await;
+            (info.ports.clone(), info.tailscale.clone())
+        };
         let mdns = match MdnsAdvertiser::start(
             &self.config.friendly_name,
-            &self.info.read().await.ports,
+            &mdns_ports,
             &self.config.version,
             // Best-effort: if Tailscale isn't up yet, the TXT property is
             // omitted and the watcher's update_ports re-advertise will add
             // it once rebuild_info_snapshot resolves the name.
-            self.info.read().await.tailscale.as_deref(),
+            mdns_tailscale.as_deref(),
         ) {
             Ok(m) => m,
             Err(e) => {
-                let _ = self.stop_stt_engines().await;
+                self.cleanup_partial_start().await;
                 return Err(e);
             }
         };
@@ -1293,7 +1305,7 @@ impl SharingService {
         {
             Ok(h) => h,
             Err(e) => {
-                let _ = self.stop_stt_engines().await;
+                self.cleanup_partial_start().await;
                 return Err(e);
             }
         };
@@ -1309,6 +1321,26 @@ impl SharingService {
         // Flip running only at the very end (brief lock).
         *self.running.lock().await = true;
         Ok(())
+    }
+
+    /// Clean up any partially-started subsystems (mDNS, STT engines, spawned
+    /// proxy/pairing tasks, and `proxy_bound` readiness flags) when
+    /// `start_with_gate` fails mid-way so failed starts never leak live tasks
+    /// or advertisements.
+    async fn cleanup_partial_start(&self) {
+        if let Some(m) = self.mdns.lock().await.take() {
+            m.stop();
+        }
+        self.stop_stt_engines().await;
+        for h in self.handles.lock().await.drain(..) {
+            h.abort();
+            let _ = h.await;
+        }
+        let mut r = self.readiness.write().await;
+        for state in r.values_mut() {
+            state.proxy_bound = false;
+        }
+        let _ = self.readiness_tx.send(r.clone());
     }
 
     /// Stop BOTH STT engines — the host's own and a lazily started
@@ -1359,33 +1391,50 @@ impl SharingService {
     /// set changes. LM Studio's and oMLX's ports appear only when their
     /// proxies are bound.
     async fn rebuild_info_snapshot(&self) {
-        let r = self.readiness.read().await;
-        let bound = |kind: UpstreamKind| r.get(&kind).map(|s| s.proxy_bound).unwrap_or(false);
-        let lmstudio_port = if bound(UpstreamKind::LmStudio) {
-            self.config.lmstudio_proxy_port
-        } else {
-            None
+        let (lmstudio_port, omlx_port) = {
+            let r = self.readiness.read().await;
+            let bound = |kind: UpstreamKind| r.get(&kind).map(|s| s.proxy_bound).unwrap_or(false);
+            let lmstudio_port = if bound(UpstreamKind::LmStudio) {
+                self.config.lmstudio_proxy_port
+            } else {
+                None
+            };
+            let omlx_port = if bound(UpstreamKind::Omlx) {
+                self.config.omlx_proxy_port
+            } else {
+                None
+            };
+            (lmstudio_port, omlx_port)
         };
-        let omlx_port = if bound(UpstreamKind::Omlx) {
-            self.config.omlx_proxy_port
-        } else {
-            None
-        };
-        let mut info = self.info.write().await;
-        info.ports.lmstudio = lmstudio_port;
-        info.ports.omlx = omlx_port;
 
-        // One-shot Tailscale DNS discovery: the name doesn't change for the
-        // app's lifetime, so only look it up while it's still unknown. This
-        // runs on the first rebuild (right after start) and retries on
-        // subsequent watcher passes until it resolves (e.g. Tailscale
-        // finishes coming up shortly after the app launches).
-        if info.tailscale.is_none() {
-            let result = crate::tailscale::self_dns_name().await;
+        let needs_tailscale = {
+            let mut info = self.info.write().await;
+            info.ports.lmstudio = lmstudio_port;
+            info.ports.omlx = omlx_port;
+            info.tailscale.is_none()
+        };
+
+        // One-shot Tailscale DNS discovery: run AFTER dropping `readiness` and
+        // `info` locks so `/info`, `status()`, and `stop()` are never blocked
+        // while the Tailscale CLI runs. Also race against `watcher_stop` so a
+        // concurrent `stop()` cancels an in-flight probe immediately.
+        if needs_tailscale {
+            let mut cancel = self.watcher_stop.subscribe();
+            if *cancel.borrow() {
+                return;
+            }
+            let result = tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                res = crate::tailscale::self_dns_name() => res,
+            };
             if let Some(ref name) = result {
                 tracing::info!(tailscale = %name, "sharing: discovered Tailscale DNS name");
+                let mut info = self.info.write().await;
+                if info.tailscale.is_none() {
+                    info.tailscale = result;
+                }
             }
-            info.tailscale = result;
         }
     }
 
@@ -5215,5 +5264,72 @@ mod lifecycle_tests {
 
         handle.abort();
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_partial_start_aborts_handles_stops_mdns_and_clears_proxy_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SharingConfig {
+            friendly_name: "Cleanup Test".into(),
+            token_store_path: dir.path().join("tokens.db"),
+            token_store_key: [9u8; 32],
+            binary_dir: dir.path().join("bin"),
+            whisper_model_path: dir.path().join("model.bin"),
+            whisper_internal_port: 18080,
+            whisper_proxy_port: 18081,
+            ollama_proxy_port: 18435,
+            pairing_port: 18436,
+            vocab_port: 18437,
+            ..Default::default()
+        };
+        let svc = SharingService::new(cfg).expect("service");
+
+        // Seed partial-start artifacts: a live background task, an mDNS
+        // advertiser, and a `proxy_bound = true` readiness entry.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped_clone = Arc::clone(&dropped);
+        let dummy = tokio::spawn(async move {
+            struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _flag = DropFlag(dropped_clone);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+        svc.handles.lock().await.push(dummy);
+
+        let mdns = MdnsAdvertiser::start("partial-cleanup", &ServerPorts::default(), "0.1.0", None)
+            .expect("mdns");
+        *svc.mdns.lock().await = Some(mdns);
+        {
+            let mut r = svc.readiness.write().await;
+            if let Some(e) = r.get_mut(&UpstreamKind::Ollama) {
+                e.proxy_bound = true;
+            }
+        }
+
+        svc.cleanup_partial_start().await;
+
+        assert!(
+            svc.handles.lock().await.is_empty(),
+            "cleanup_partial_start must drain all spawned handles"
+        );
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "cleanup_partial_start must abort and await spawned tasks"
+        );
+        assert!(
+            svc.mdns.lock().await.is_none(),
+            "cleanup_partial_start must take and stop mDNS"
+        );
+        assert!(
+            !svc.readiness.read().await.values().any(|s| s.proxy_bound),
+            "cleanup_partial_start must clear proxy_bound flags"
+        );
     }
 }

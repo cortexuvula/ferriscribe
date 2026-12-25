@@ -36,6 +36,11 @@ $effect(() => {
       if (rsvp.state.reader.open && !playing) play();
     }, 500);
   }
+  return () => {
+    clearTimer();
+    clearAutoStart();
+    playing = false;
+  };
 });
 
 function currentWords(): Token[] {
@@ -123,15 +128,15 @@ function goEnd(): void {
 
 function bumpWpm(delta: number): void {
   const next = Math.max(50, Math.min(2000, (settings.state.rsvp_wpm || 300) + delta));
-  settings.updateField('rsvp_wpm', next);
+  void settings.updateField('rsvp_wpm', next).catch(() => {});
 }
 
 function setChunk(n: number): void {
-  settings.updateField('rsvp_chunk_size', n);
+  void settings.updateField('rsvp_chunk_size', n).catch(() => {});
 }
 
 function toggleTheme(): void {
-  settings.updateField('rsvp_dark_theme', !settings.state.rsvp_dark_theme);
+  void settings.updateField('rsvp_dark_theme', !settings.state.rsvp_dark_theme).catch(() => {});
 }
 
 function close(): void {
@@ -270,7 +275,14 @@ function formatEta(secs: number): string {
             max="2000"
             step="25"
             value={settings.state.rsvp_wpm}
-            onchange={(e) => settings.updateField('rsvp_wpm', Number((e.currentTarget as HTMLInputElement).value))}
+            onchange={async (e) => {
+              const input = e.currentTarget as HTMLInputElement;
+              try {
+                await settings.updateField('rsvp_wpm', Number(input.value));
+              } catch {
+                input.value = String(settings.state.rsvp_wpm);
+              }
+            }}
           />
           <span class="num">{settings.state.rsvp_wpm}</span>
         </label>
@@ -283,7 +295,14 @@ function formatEta(secs: number): string {
             max="96"
             step="2"
             value={settings.state.rsvp_font_size}
-            onchange={(e) => settings.updateField('rsvp_font_size', Number((e.currentTarget as HTMLInputElement).value))}
+            onchange={async (e) => {
+              const input = e.currentTarget as HTMLInputElement;
+              try {
+                await settings.updateField('rsvp_font_size', Number(input.value));
+              } catch {
+                input.value = String(settings.state.rsvp_font_size);
+              }
+            }}
           />
           <span class="num">{settings.state.rsvp_font_size}</span>
         </label>

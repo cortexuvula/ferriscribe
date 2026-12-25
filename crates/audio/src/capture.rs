@@ -80,16 +80,25 @@ fn chunk_qualifies_as_sound(chunk: &[f32]) -> bool {
 /// Live signal-health accumulator for an in-progress capture.
 ///
 /// The drain thread is the single writer (one `note_*` call per ~50 ms
-/// chunk); the capture-stream error callback and readers (event emitter,
-/// stop path) take the Mutex briefly. Updated stats are pure numbers —
-/// levels and timestamps, never audio content — so they are safe to log
-/// and emit under the app's PHI rules.
+/// chunk); the capture-stream error callback records errors non-blockingly
+/// via `try_lock` + atomic fallback flags (never blocking or logging on the
+/// real-time audio thread), and the drain thread flushes any pending stream
+/// error to `tracing::error!`. Updated stats are pure numbers — levels and
+/// timestamps, never audio content — so they are safe to log and emit under
+/// the app's PHI rules.
 pub struct CaptureHealth {
     started_at: Instant,
     actual_rate: u32,
     actual_channels: u16,
     is_paused: Arc<AtomicBool>,
     inner: Mutex<HealthInner>,
+    /// Set atomically by the real-time cpal error callback so a stream error
+    /// is never lost even if `inner` is briefly contended during `try_lock()`.
+    stream_error_seen: AtomicBool,
+    /// Set once `inner.stream_error` has been populated (first-wins fast path).
+    stream_error_recorded: AtomicBool,
+    /// Signals the drain thread to log the stream error off the RT thread.
+    stream_error_unlogged: AtomicBool,
 }
 
 #[derive(Default)]
@@ -142,6 +151,9 @@ impl CaptureHealth {
             actual_channels,
             is_paused,
             inner: Mutex::new(HealthInner::default()),
+            stream_error_seen: AtomicBool::new(false),
+            stream_error_recorded: AtomicBool::new(false),
+            stream_error_unlogged: AtomicBool::new(false),
         }
     }
 
@@ -172,16 +184,42 @@ impl CaptureHealth {
         }
     }
 
-    /// Record an OS-level stream error from the cpal callback. Uses
-    /// try_lock semantics via a plain lock held for microseconds — the
-    /// drain thread locks at most every ~50 ms, so contention is
-    /// practically impossible; on the rare contended error the message is
-    /// simply skipped (a following error will land).
+    /// Record an OS-level stream error from the real-time cpal error callback.
+    ///
+    /// Strictly non-blocking: uses `try_lock()` and atomic flags so the
+    /// real-time audio thread never blocks on a mutex or calls `tracing::*`.
+    /// If `inner` is momentarily contended, `stream_error_seen` ensures a
+    /// fallback message is still surfaced by `snapshot()` and logged by the
+    /// drain thread via [`flush_stream_error_log`](Self::flush_stream_error_log).
     fn note_stream_error(&self, message: String) {
-        if let Ok(mut inner) = self.inner.lock()
-            && inner.stream_error.is_none()
-        {
-            inner.stream_error = Some(message);
+        if self.stream_error_recorded.load(Ordering::Acquire) {
+            return;
+        }
+        self.stream_error_seen.store(true, Ordering::Release);
+        self.stream_error_unlogged.store(true, Ordering::Release);
+        if let Ok(mut inner) = self.inner.try_lock() {
+            if inner.stream_error.is_none() {
+                inner.stream_error = Some(message);
+            }
+            self.stream_error_recorded.store(true, Ordering::Release);
+        }
+    }
+
+    /// Log any pending cpal stream error from the non-real-time drain thread.
+    fn flush_stream_error_log(&self) {
+        if !self.stream_error_unlogged.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let message = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.stream_error.is_none() {
+                inner.stream_error = Some("cpal input stream error".to_string());
+            }
+            self.stream_error_recorded.store(true, Ordering::Release);
+            inner.stream_error.clone()
+        };
+        if let Some(err_msg) = message {
+            tracing::error!("cpal input stream error: {err_msg}");
         }
     }
 
@@ -226,7 +264,11 @@ impl CaptureHealth {
             secs_since_last_sound: inner
                 .last_sound_at
                 .map(|t| now.duration_since(t).as_secs_f64()),
-            stream_error: inner.stream_error.clone(),
+            stream_error: inner.stream_error.clone().or_else(|| {
+                self.stream_error_seen
+                    .load(Ordering::Acquire)
+                    .then(|| "cpal input stream error".to_string())
+            }),
             write_error: inner.write_error.clone(),
         }
     }
@@ -243,8 +285,9 @@ pub struct CaptureHandle {
     is_paused: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     drain_thread: Option<thread::JoinHandle<()>>,
-    // Keep the cpal stream alive as long as the handle lives.
-    _stream: cpal::Stream,
+    // Kept in an Option so `do_stop()` can pause and drop the cpal stream
+    // BEFORE signalling `stop_flag` and joining `drain_thread`.
+    stream: Option<cpal::Stream>,
     /// Shared watchdog stats — keeps accumulating until the drain thread
     /// joins; `health()` clones the Arc so callers can read a final
     /// snapshot after `stop()` consumed the handle.
@@ -321,7 +364,15 @@ impl CaptureHandle {
     }
 
     fn do_stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        // Pause and drop the cpal stream BEFORE setting `stop_flag` and
+        // joining `drain_thread`. Otherwise callbacks can keep filling the
+        // ring buffer faster than the drain thread empties it (livelock), or
+        // push trailing samples after the drain thread exits (silent loss).
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.pause();
+            drop(stream);
+        }
+        self.stop_flag.store(true, Ordering::Release);
         if let Some(handle) = self.drain_thread.take() {
             let _ = handle.join();
         }
@@ -545,10 +596,8 @@ where
                 prod.push_slice(data);
             },
             move |err| {
-                tracing::error!("cpal input stream error: {err}");
-                // Surface the first OS-level stream error to the health
-                // watchdog so the UI can alert instead of silently
-                // producing a truncated/empty recording.
+                // Never block or log inside the real-time audio error callback:
+                // record non-blockingly and let the drain thread log it.
                 health_error_cb.note_stream_error(err.to_string());
             },
             None,
@@ -578,7 +627,6 @@ where
                 push_converted_samples(&mut prod, data);
             },
             move |err| {
-                tracing::error!("cpal input stream error: {err}");
                 health_error_cb.note_stream_error(err.to_string());
             },
             None,
@@ -656,56 +704,75 @@ where
     }
 }
 
-fn build_probe_stream_converted<T>(
+fn build_probe_stream_converted<T, P>(
     device: &cpal::Device,
     stream_config: &cpal::StreamConfig,
-    tx: mpsc::Sender<Vec<f32>>,
+    mut prod: P,
+    probe_error: Arc<AtomicBool>,
 ) -> AudioResult<cpal::Stream>
 where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
+    P: Producer<Item = f32> + Send + 'static,
 {
     device
         .build_input_stream(
             stream_config,
             move |data: &[T], _info: &cpal::InputCallbackInfo| {
-                let converted: Vec<f32> = data.iter().map(|&s| s.to_sample::<f32>()).collect();
-                let _ = tx.send(converted);
+                push_converted_samples(&mut prod, data);
             },
-            |err| {
-                tracing::warn!("cpal probe stream error: {err}");
+            move |_err| {
+                probe_error.store(true, Ordering::Release);
             },
             None,
         )
         .map_err(|e| AudioError::Capture(e.to_string()))
 }
 
-fn build_probe_stream(
+fn build_probe_stream<P>(
     device: &cpal::Device,
     stream_config: &cpal::StreamConfig,
     sample_format: cpal::SampleFormat,
-    tx: mpsc::Sender<Vec<f32>>,
-) -> AudioResult<cpal::Stream> {
+    mut prod: P,
+    probe_error: Arc<AtomicBool>,
+) -> AudioResult<cpal::Stream>
+where
+    P: Producer<Item = f32> + Send + 'static,
+{
     match sample_format {
         cpal::SampleFormat::F32 => device
             .build_input_stream(
                 stream_config,
                 move |data: &[f32], _info: &cpal::InputCallbackInfo| {
-                    let _ = tx.send(data.to_vec());
+                    prod.push_slice(data);
                 },
-                |err| {
-                    tracing::warn!("cpal probe stream error: {err}");
+                move |_err| {
+                    probe_error.store(true, Ordering::Release);
                 },
                 None,
             )
             .map_err(|e| AudioError::Capture(e.to_string())),
-        cpal::SampleFormat::I16 => build_probe_stream_converted::<i16>(device, stream_config, tx),
-        cpal::SampleFormat::U16 => build_probe_stream_converted::<u16>(device, stream_config, tx),
-        cpal::SampleFormat::I32 => build_probe_stream_converted::<i32>(device, stream_config, tx),
-        cpal::SampleFormat::U32 => build_probe_stream_converted::<u32>(device, stream_config, tx),
-        cpal::SampleFormat::I8 => build_probe_stream_converted::<i8>(device, stream_config, tx),
-        cpal::SampleFormat::U8 => build_probe_stream_converted::<u8>(device, stream_config, tx),
-        cpal::SampleFormat::F64 => build_probe_stream_converted::<f64>(device, stream_config, tx),
+        cpal::SampleFormat::I16 => {
+            build_probe_stream_converted::<i16, _>(device, stream_config, prod, probe_error)
+        }
+        cpal::SampleFormat::U16 => {
+            build_probe_stream_converted::<u16, _>(device, stream_config, prod, probe_error)
+        }
+        cpal::SampleFormat::I32 => {
+            build_probe_stream_converted::<i32, _>(device, stream_config, prod, probe_error)
+        }
+        cpal::SampleFormat::U32 => {
+            build_probe_stream_converted::<u32, _>(device, stream_config, prod, probe_error)
+        }
+        cpal::SampleFormat::I8 => {
+            build_probe_stream_converted::<i8, _>(device, stream_config, prod, probe_error)
+        }
+        cpal::SampleFormat::U8 => {
+            build_probe_stream_converted::<u8, _>(device, stream_config, prod, probe_error)
+        }
+        cpal::SampleFormat::F64 => {
+            build_probe_stream_converted::<f64, _>(device, stream_config, prod, probe_error)
+        }
         other => Err(AudioError::Capture(format!(
             "Unsupported input sample format: {other:?}"
         ))),
@@ -947,6 +1014,8 @@ where
         let mut batch: Vec<f32> = Vec::with_capacity(waveform_chunk * 4);
 
         loop {
+            health_drain.flush_stream_error_log();
+
             // Drain available samples from the ring buffer.
             batch.clear();
             batch.extend(cons.pop_iter());
@@ -993,7 +1062,7 @@ where
                     let waveform = downsample_waveform(&chunk, 128);
                     let _ = waveform_tx.try_send(waveform);
                 }
-            } else if stop_flag_drain.load(Ordering::Relaxed) {
+            } else if stop_flag_drain.load(Ordering::Acquire) {
                 // Flush remaining accumulator.
                 if !acc.is_empty() {
                     health_drain.note_chunk(&acc, Instant::now());
@@ -1039,6 +1108,8 @@ where
             }
         }
 
+        health_drain.flush_stream_error_log();
+
         if let Some(w) = writer
             && let Err(e) = w.finalize()
         {
@@ -1051,7 +1122,7 @@ where
         is_paused,
         stop_flag,
         drain_thread: Some(drain_handle),
-        _stream: stream,
+        stream: Some(stream),
         health,
         actual_rate,
         actual_channels,
@@ -1093,37 +1164,79 @@ pub fn probe_device(device: &cpal::Device, duration: Duration) -> AudioResult<De
         },
     )?;
 
-    // Channel (not a shared buffer) keeps the audio callback lock-free;
-    // allocation per callback is fine for a ~1 s probe.
-    let (tx, rx) = mpsc::channel::<Vec<f32>>();
-    let stream = build_probe_stream(device, &stream_config, sample_format, tx)?;
+    // Bounded lock-free ring buffer keeps the real-time probe callback free of
+    // heap allocations and mutex/channel contention.
+    let ring_capacity = (stream_config.sample_rate.0 as usize)
+        .saturating_mul(stream_config.channels as usize)
+        .saturating_mul(2)
+        .clamp(16_384, 1_048_576);
+    let rb = HeapRb::<f32>::new(ring_capacity);
+    let (prod, mut cons) = rb.split();
+    let probe_error = Arc::new(AtomicBool::new(false));
+    let stream = build_probe_stream(
+        device,
+        &stream_config,
+        sample_format,
+        prod,
+        Arc::clone(&probe_error),
+    )?;
 
     stream
         .play()
         .map_err(|e| AudioError::Capture(e.to_string()))?;
 
-    let mut samples: Vec<f32> = Vec::new();
+    let mut total_samples: usize = 0;
+    let mut peak: f32 = 0.0;
+    let mut sum_sq: f64 = 0.0;
+    let mut drain_buf: Vec<f32> = Vec::with_capacity(4_096);
+    let mut fold_consumer = |cons: &mut ringbuf::HeapCons<f32>| {
+        drain_buf.clear();
+        drain_buf.extend(cons.pop_iter());
+        if !drain_buf.is_empty() {
+            let (p, sq) = sample_stats(&drain_buf);
+            if p > peak {
+                peak = p;
+            }
+            sum_sq += sq;
+            total_samples = total_samples.saturating_add(drain_buf.len());
+            true
+        } else {
+            false
+        }
+    };
+
     let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(chunk) => samples.extend_from_slice(&chunk),
-            Err(mpsc::RecvTimeoutError::Timeout) => break,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+    loop {
+        let got_data = fold_consumer(&mut cons);
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if !got_data {
+            let remaining = deadline.saturating_duration_since(now);
+            thread::sleep(remaining.min(Duration::from_millis(10)));
         }
     }
+    // Pause and drop the stream before the final ring-buffer drain so no
+    // callback can push while we tally remaining samples.
+    let _ = stream.pause();
     drop(stream);
+    fold_consumer(&mut cons);
 
-    if samples.len() < 100 {
+    if probe_error.load(Ordering::Acquire) {
+        tracing::warn!("cpal probe stream reported an audio callback error");
+    }
+
+    if total_samples < 100 {
         return Err(AudioError::Capture(
             "the microphone delivered no samples during the probe — check that the device is connected and not exclusively held by another app".to_string(),
         ));
     }
-    let (peak, sum_sq) = sample_stats(&samples);
-    let rms = (sum_sq / samples.len() as f64).sqrt();
+    let rms = (sum_sq / total_samples as f64).sqrt();
     Ok(DeviceProbe {
         sample_rate: stream_config.sample_rate.0,
         channels: stream_config.channels,
-        samples: samples.len(),
+        samples: total_samples,
         peak,
         rms,
     })
@@ -1495,5 +1608,57 @@ mod tests {
             );
             assert!(!missing_target.exists());
         }
+    }
+
+    #[test]
+    fn note_stream_error_never_blocks_when_inner_mutex_is_contended() {
+        let health = CaptureHealth::new(16_000, 1, Arc::new(AtomicBool::new(false)));
+        let t0 = Instant::now();
+
+        // Hold `health.inner` across `note_stream_error`: if it used blocking
+        // `Mutex::lock()`, this single-threaded test would deadlock.
+        {
+            let _guard = health.inner.lock().unwrap();
+            health.note_stream_error("device unplugged".to_string());
+        }
+
+        // Snapshot immediately sees the atomic fallback error.
+        let snap = health.snapshot(t0 + Duration::from_secs(1));
+        assert!(
+            snap.stream_error.is_some(),
+            "contended stream error must still surface via atomic fallback"
+        );
+
+        // Drain-thread flush records the fallback into `inner` and clears the
+        // unlogged flag so it logs once.
+        health.flush_stream_error_log();
+        assert!(!health.stream_error_unlogged.load(Ordering::Acquire));
+        assert!(health.stream_error_recorded.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn do_stop_drops_stream_before_signalling_stop_flag_in_source() {
+        // Pin the teardown ordering invariant (#7): `self.stream.take()` + drop
+        // must precede `self.stop_flag.store(true, Ordering::Release)` and
+        // `self.drain_thread.take()`, preventing permanent livelock and
+        // trailing-audio loss.
+        let src = include_str!("capture.rs");
+        let body = src
+            .split("fn do_stop(&mut self)")
+            .nth(1)
+            .expect("do_stop definition");
+        let stream_take_pos = body
+            .find("self.stream.take()")
+            .expect("do_stop must take stream");
+        let stop_flag_pos = body
+            .find("self.stop_flag.store(true, Ordering::Release)")
+            .expect("do_stop must store stop_flag with Release");
+        let join_pos = body
+            .find("self.drain_thread.take()")
+            .expect("do_stop must join drain_thread");
+        assert!(
+            stream_take_pos < stop_flag_pos && stop_flag_pos < join_pos,
+            "do_stop must drop stream before setting stop_flag and joining drain_thread"
+        );
     }
 }

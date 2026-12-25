@@ -319,6 +319,16 @@ impl OpenAiCompatibleClient {
         req
     }
 
+    /// Like [`Self::get`], but overrides the client-level total timeout for
+    /// this request (e.g. bounded `/models` discovery).
+    pub(super) fn get_with_timeout(
+        &self,
+        url: &str,
+        timeout: std::time::Duration,
+    ) -> reqwest::RequestBuilder {
+        self.get(url).timeout(timeout)
+    }
+
     /// Build an authorized `RequestBuilder` for a POST request with a JSON body.
     pub(super) fn post_json<T: serde::Serialize>(
         &self,

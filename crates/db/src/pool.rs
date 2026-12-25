@@ -25,9 +25,9 @@ pub type PooledConnection = r2d2::PooledConnection<SqliteConnectionManager>;
 
 fn apply_pragmas(conn: &Connection, policy: DurabilityPolicy) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
+        "PRAGMA busy_timeout=5000;
+         PRAGMA journal_mode=WAL;
          PRAGMA foreign_keys=ON;
-         PRAGMA busy_timeout=5000;
          PRAGMA secure_delete=ON;
          PRAGMA temp_store=MEMORY;",
     )?;
@@ -264,5 +264,47 @@ mod tests {
             .query_row("PRAGMA temp_store", [], |r| r.get(0))
             .expect("pragma temp_store");
         assert_eq!(file_ts, 2, "temp_store must be MEMORY for file pools");
+    }
+
+    #[test]
+    fn pool_init_waits_for_active_writer_via_busy_timeout_before_wal() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("contended.db");
+
+        // Seed a non-WAL (default rollback-journal) file so the new pool's
+        // `PRAGMA journal_mode=WAL` actually requires a write lock on init.
+        let holder = Connection::open(&db_path).expect("open holder");
+        holder
+            .execute_batch("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1);")
+            .expect("seed table");
+        holder.execute_batch("BEGIN EXCLUSIVE").expect("lock db");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_bg = Arc::clone(&barrier);
+        let db_path_bg = db_path.clone();
+
+        let init_thread = std::thread::spawn(move || {
+            barrier_bg.wait();
+            let pool = create_pool(&db_path_bg, None)?;
+            let conn = pool.get()?;
+            let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            Ok::<String, DbError>(mode)
+        });
+
+        // Synchronize start, keep the exclusive lock briefly so the pool init
+        // hits SQLITE_BUSY and must rely on busy_timeout running before WAL.
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(120));
+        holder.execute_batch("COMMIT").expect("release lock");
+        drop(holder);
+
+        let mode = init_thread
+            .join()
+            .expect("join init thread")
+            .expect("pool init should wait for busy_timeout instead of failing SQLITE_BUSY");
+        assert_eq!(mode, "wal");
     }
 }

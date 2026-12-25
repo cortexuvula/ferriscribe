@@ -979,7 +979,7 @@ where
     }
 }
 
-fn sync_dir(dir: &Path) -> RetentionResult<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let f = std::fs::File::open(dir)?;

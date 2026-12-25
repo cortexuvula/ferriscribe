@@ -120,6 +120,7 @@
 
   onDestroy(() => {
     disposed = true;
+    chipSeq += 1;
     if (pollHandle) clearInterval(pollHandle);
     if (dirtyTimer) clearTimeout(dirtyTimer);
     if (unlistenSSE) unlistenSSE();
@@ -129,9 +130,14 @@
   // tab switch can unmount it before the async onMount's listen() resolves.
   // A late resolution unregisters itself instead of leaking.
   let disposed = false;
+  // Monotonic sequence token shared across refreshes and local mutations so
+  // an older slow refresh can never overwrite a newer local mutation or fire
+  // a false "updated from another machine" toast.
+  let chipSeq = 0;
 
   onMount(async () => {
     await refreshChips();
+    if (disposed) return;
 
     // Listen for SSE push notifications (realtime sync). When the office
     // server broadcasts a chip change, the backend emits
@@ -139,15 +145,20 @@
     // for the 30s poll.
     try {
       const un = await listen('condition-chips-changed', () => {
-        refreshChips();
+        if (!disposed) void refreshChips();
       });
-      if (disposed) un();
-      else unlistenSSE = un;
+      if (disposed) {
+        un();
+        return;
+      }
+      unlistenSSE = un;
       // Start the SSE subscription on the backend (long-lived task). Safe to
       // call when not paired — the command returns immediately in that case.
       await invoke('subscribe_condition_chips');
     } catch (e) {
-      console.error('Failed to start chip sync subscription:', e);
+      if (!disposed) {
+        console.error('Failed to start chip sync subscription:', e);
+      }
     }
   });
 
@@ -155,14 +166,23 @@
   // who haven't opted into chip sync (the default).
   $effect(() => {
     if (settings.state.sync_condition_chips) {
-      pollHandle = setInterval(refreshChips, 30_000);
-      return () => { if (pollHandle) clearInterval(pollHandle); };
+      const handle = setInterval(() => {
+        void refreshChips();
+      }, 30_000);
+      pollHandle = handle;
+      return () => {
+        clearInterval(handle);
+        if (pollHandle === handle) pollHandle = null;
+      };
     }
   });
 
   async function refreshChips() {
+    if (disposed) return;
+    const seq = ++chipSeq;
     try {
       const result = await listConditionChips();
+      if (disposed || seq !== chipSeq) return;
       // Only update if the list actually changed (avoid unnecessary re-renders).
       // We compare id + use_count (use_count drives ordering, so a count
       // change means the display order may have shifted).
@@ -183,9 +203,12 @@
         chips = result;
       }
     } catch (e) {
+      if (disposed || seq !== chipSeq) return;
       console.error('Failed to load condition chips:', e);
     }
-    loaded = true;
+    if (!disposed && seq === chipSeq) {
+      loaded = true;
+    }
   }
 
   async function addNewCondition() {
@@ -197,22 +220,38 @@
       adding = false;
       return;
     }
+    const seq = ++chipSeq;
     try {
       markDirty();
-      chips = await addConditionChip(trimmed);
+      const updated = await addConditionChip(trimmed);
+      if (!disposed && seq === chipSeq) {
+        chips = updated;
+        loaded = true;
+      }
     } catch (e) {
-      console.error('Failed to add condition chip:', e);
+      if (!disposed) {
+        console.error('Failed to add condition chip:', e);
+      }
     }
-    newCondition = '';
-    adding = false;
+    if (!disposed) {
+      newCondition = '';
+      adding = false;
+    }
   }
 
   async function removeCondition(conditionText: string) {
+    const seq = ++chipSeq;
     try {
       markDirty();
-      chips = await removeConditionChip(conditionText);
+      const updated = await removeConditionChip(conditionText);
+      if (!disposed && seq === chipSeq) {
+        chips = updated;
+        loaded = true;
+      }
     } catch (e) {
-      console.error('Failed to remove condition chip:', e);
+      if (!disposed) {
+        console.error('Failed to remove condition chip:', e);
+      }
     }
   }
 
@@ -229,11 +268,18 @@
   // runs first, synchronously, so the condition always lands in the textarea
   // even if this call fails or undercounts.
   async function recordUse(conditionText: string) {
+    const seq = ++chipSeq;
     try {
       markDirty();
-      chips = await incrementConditionChipUse(conditionText);
+      const updated = await incrementConditionChipUse(conditionText);
+      if (!disposed && seq === chipSeq) {
+        chips = updated;
+        loaded = true;
+      }
     } catch (e) {
-      console.error('Failed to increment condition chip use:', e);
+      if (!disposed) {
+        console.error('Failed to increment condition chip use:', e);
+      }
     }
   }
 

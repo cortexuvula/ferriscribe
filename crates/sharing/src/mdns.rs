@@ -81,6 +81,59 @@ pub struct MdnsAdvertiser {
     /// Cached Tailscale DNS name so `update_ports` can preserve it across
     /// re-registrations without the caller having to pass it each time.
     tailscale: Option<String>,
+    /// Tracks whether `shutdown_inner` has already run so explicit `stop()`
+    /// followed by `Drop` does not double-unregister or double-shutdown.
+    stopped: bool,
+}
+
+fn build_service_info(
+    instance_name: &str,
+    ports: &ServerPorts,
+    version: &str,
+    tailscale: Option<&str>,
+) -> crate::Result<ServiceInfo> {
+    let host = hostname::get()
+        .map(|h| h.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "localhost".to_string());
+    let host_with_dot = if host.ends_with(".local.") {
+        host
+    } else {
+        format!("{host}.local.")
+    };
+    let mut props: HashMap<String, String> = HashMap::new();
+    if let Some(p) = ports.ollama {
+        props.insert("ollama".into(), p.to_string());
+    }
+    if let Some(p) = ports.whisper {
+        props.insert("whisper".into(), p.to_string());
+    }
+    if let Some(p) = ports.lmstudio {
+        props.insert("lmstudio".into(), p.to_string());
+    }
+    if let Some(p) = ports.omlx {
+        props.insert("omlx".into(), p.to_string());
+    }
+    if let Some(p) = ports.pairing {
+        props.insert("pairing".into(), p.to_string());
+    }
+    if let Some(p) = ports.vocab {
+        props.insert("vocab".into(), p.to_string());
+    }
+    if let Some(ts) = tailscale {
+        props.insert("tailscale".into(), ts.to_string());
+    }
+    props.insert("version".into(), version.to_string());
+    let advertise_port = ports.pairing.unwrap_or(11436);
+    ServiceInfo::new(
+        SERVICE_TYPE,
+        instance_name,
+        &host_with_dot,
+        "",
+        advertise_port,
+        Some(props),
+    )
+    .map(|info| info.enable_addr_auto())
+    .map_err(|e| crate::SharingError::Mdns(e.to_string()))
 }
 
 impl MdnsAdvertiser {
@@ -98,130 +151,75 @@ impl MdnsAdvertiser {
         version: &str,
         tailscale: Option<&str>,
     ) -> crate::Result<Self> {
+        // Build ServiceInfo before starting the daemon thread so validation
+        // errors never spawn and leak an mdns-sd background thread.
+        let info = build_service_info(instance_name, ports, version, tailscale)?;
         let daemon = ServiceDaemon::new().map_err(|e| crate::SharingError::Mdns(e.to_string()))?;
-        let host = hostname::get()
-            .map(|h| h.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "localhost".to_string());
-        let host_with_dot = if host.ends_with(".local.") {
-            host.clone()
-        } else {
-            format!("{host}.local.")
-        };
-        let mut props: HashMap<String, String> = HashMap::new();
-        if let Some(p) = ports.ollama {
-            props.insert("ollama".into(), p.to_string());
+        if let Err(e) = daemon.register(info) {
+            let _ = daemon.shutdown();
+            return Err(crate::SharingError::Mdns(e.to_string()));
         }
-        if let Some(p) = ports.whisper {
-            props.insert("whisper".into(), p.to_string());
-        }
-        if let Some(p) = ports.lmstudio {
-            props.insert("lmstudio".into(), p.to_string());
-        }
-        if let Some(p) = ports.omlx {
-            props.insert("omlx".into(), p.to_string());
-        }
-        if let Some(p) = ports.pairing {
-            props.insert("pairing".into(), p.to_string());
-        }
-        if let Some(p) = ports.vocab {
-            props.insert("vocab".into(), p.to_string());
-        }
-        if let Some(ts) = tailscale {
-            props.insert("tailscale".into(), ts.to_string());
-        }
-        props.insert("version".into(), version.to_string());
-        let advertise_port = ports.pairing.unwrap_or(11436);
-        let info = ServiceInfo::new(
-            SERVICE_TYPE,
-            instance_name,
-            &host_with_dot,
-            "",
-            advertise_port,
-            Some(props),
-        )
-        .map_err(|e| crate::SharingError::Mdns(e.to_string()))?
-        .enable_addr_auto();
-        daemon
-            .register(info.clone())
-            .map_err(|e| crate::SharingError::Mdns(e.to_string()))?;
         Ok(Self {
             daemon,
             fullname: format!("{instance_name}.{SERVICE_TYPE}"),
             instance_name: instance_name.to_string(),
             version: version.to_string(),
             tailscale: tailscale.map(|s| s.to_string()),
+            stopped: false,
         })
     }
 
     /// Re-register with a new TXT record. Consumes and returns `self` so the
     /// caller keeps the same advertiser identity without needing to rebind.
     ///
-    /// Calls `unregister` on the old service then `register` on the new one.
+    /// Builds the replacement [`ServiceInfo`] BEFORE calling `unregister` on
+    /// the old service so a build error preserves the existing advertisement.
     /// Used by the ReadinessWatcher when the ready set of upstreams changes.
     /// The cached Tailscale DNS name is preserved across re-registrations;
     /// pass `tailscale_override` to update it (e.g. if it was discovered
     /// after the initial `start`).
     pub fn update_ports(mut self, ports: &ServerPorts, tailscale_override: Option<&str>) -> Self {
-        if let Some(ts) = tailscale_override {
-            self.tailscale = Some(ts.to_string());
-        }
-        let _ = self.daemon.unregister(&self.fullname);
-        let host = hostname::get()
-            .map(|h| h.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "localhost".to_string());
-        let host_with_dot = if host.ends_with(".local.") {
-            host
-        } else {
-            format!("{host}.local.")
-        };
-        let mut props: HashMap<String, String> = HashMap::new();
-        if let Some(p) = ports.ollama {
-            props.insert("ollama".into(), p.to_string());
-        }
-        if let Some(p) = ports.whisper {
-            props.insert("whisper".into(), p.to_string());
-        }
-        if let Some(p) = ports.lmstudio {
-            props.insert("lmstudio".into(), p.to_string());
-        }
-        if let Some(p) = ports.omlx {
-            props.insert("omlx".into(), p.to_string());
-        }
-        if let Some(p) = ports.pairing {
-            props.insert("pairing".into(), p.to_string());
-        }
-        if let Some(p) = ports.vocab {
-            props.insert("vocab".into(), p.to_string());
-        }
-        if let Some(ts) = &self.tailscale {
-            props.insert("tailscale".into(), ts.clone());
-        }
-        props.insert("version".into(), self.version.clone());
-        let advertise_port = ports.pairing.unwrap_or(11436);
-        let info = match ServiceInfo::new(
-            SERVICE_TYPE,
+        let effective_tailscale = tailscale_override.or(self.tailscale.as_deref());
+        let info = match build_service_info(
             &self.instance_name,
-            &host_with_dot,
-            "",
-            advertise_port,
-            Some(props),
+            ports,
+            &self.version,
+            effective_tailscale,
         ) {
-            Ok(i) => i.enable_addr_auto(),
+            Ok(i) => i,
             Err(e) => {
                 tracing::warn!(error = %e, "mdns update_ports: ServiceInfo build failed; keeping old registration");
                 return self;
             }
         };
+        if let Some(ts) = tailscale_override {
+            self.tailscale = Some(ts.to_string());
+        }
+        let _ = self.daemon.unregister(&self.fullname);
         if let Err(e) = self.daemon.register(info) {
-            tracing::warn!(error = %e, "mdns update_ports: register failed; keeping old registration");
+            tracing::warn!(error = %e, "mdns update_ports: register failed; old registration was unregistered");
         }
         self
     }
 
     /// Unregister the service and shut down the mDNS daemon.
-    pub fn stop(self) {
+    pub fn stop(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         let _ = self.daemon.unregister(&self.fullname);
         let _ = self.daemon.shutdown();
+    }
+}
+
+impl Drop for MdnsAdvertiser {
+    fn drop(&mut self) {
+        self.shutdown_inner();
     }
 }
 
@@ -393,5 +391,45 @@ mod tests {
             finished.is_ok(),
             "mdns::browse must close its channel once timeout elapses even on a quiet LAN"
         );
+    }
+
+    #[test]
+    fn mdns_advertiser_drop_shuts_down_cleanly_without_explicit_stop() {
+        let ports = ServerPorts {
+            ollama: Some(11435),
+            whisper: Some(8081),
+            lmstudio: None,
+            omlx: None,
+            pairing: Some(11436),
+            vocab: Some(11437),
+        };
+        let adv = MdnsAdvertiser::start("drop-cleanup-test", &ports, "0.0.0.0", None)
+            .expect("start mdns advertiser");
+        assert!(!adv.stopped);
+        drop(adv);
+    }
+
+    #[test]
+    fn update_ports_builds_service_info_before_unregistering_and_preserves_tailscale() {
+        let ports = ServerPorts {
+            ollama: Some(11435),
+            whisper: Some(8081),
+            lmstudio: None,
+            omlx: None,
+            pairing: Some(11436),
+            vocab: Some(11437),
+        };
+        let adv = MdnsAdvertiser::start(
+            "update-preserve-test",
+            &ports,
+            "0.0.0.0",
+            Some("clinic.ts.net"),
+        )
+        .expect("start mdns advertiser");
+        let adv = adv.update_ports(&ports, None);
+        assert_eq!(adv.tailscale.as_deref(), Some("clinic.ts.net"));
+        let adv = adv.update_ports(&ports, Some("updated.ts.net"));
+        assert_eq!(adv.tailscale.as_deref(), Some("updated.ts.net"));
+        adv.stop();
     }
 }

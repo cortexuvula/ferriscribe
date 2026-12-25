@@ -334,4 +334,96 @@ describe('Spellchecker wrapper', () => {
     expect(await s.suggestAsync('paitent', 5)).toEqual(['patient', 'patent']);
     expect(suggestSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('recovers into in-thread nspell after a post-init worker crash (onerror) (#24)', async () => {
+    const { createWorkerEngine } = await import('./spellcheck.worker');
+
+    const workers: FakeWorker[] = [];
+    let workerConstructions = 0;
+    class FakeWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      onmessageerror: ((ev: MessageEvent) => void) | null = null;
+      private engine = createWorkerEngine();
+      constructor() {
+        workerConstructions += 1;
+        workers.push(this);
+      }
+      postMessage(data: unknown) {
+        void this.engine.handle(data as Parameters<typeof this.engine.handle>[0]).then((res) => {
+          this.onmessage?.({ data: res } as MessageEvent);
+        });
+      }
+      terminate() {}
+    }
+
+    vi.stubGlobal('Worker', FakeWorker as unknown as typeof Worker);
+
+    const { getSpellchecker } = await import('./spellchecker');
+    const s = getSpellchecker();
+    await s.load();
+    expect(s.ready).toBe(true);
+    expect(s.usesWorker).toBe(true);
+    expect(workerConstructions).toBe(1);
+
+    // Simulate post-init worker crash.
+    workers[0].onerror?.(new Event('error'));
+    expect(s.ready).toBe(false);
+    expect(s.usesWorker).toBe(false);
+
+    // Subsequent load() must NOT return a stale resolved promise; it recovers via in-thread nspell.
+    await s.load();
+    expect(s.ready).toBe(true);
+    expect(s.usesWorker).toBe(false);
+    expect(workerConstructions).toBe(1); // did not crash-loop by spawning another worker
+    expect(s.check('cat')).toBe(true);
+    expect(s.check('paitent')).toBe(false);
+    expect(s.suggest('paitent')).toEqual(['patient', 'patent']);
+  });
+
+  it('disposes worker and settles pending RPCs on worker.onmessageerror (#24)', async () => {
+    const { createWorkerEngine } = await import('./spellcheck.worker');
+
+    const workers: FakeWorker[] = [];
+    class FakeWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      onmessageerror: ((ev: MessageEvent) => void) | null = null;
+      private engine = createWorkerEngine();
+      constructor() {
+        workers.push(this);
+      }
+      postMessage(data: { type: string }) {
+        if (data.type === 'suggest') {
+          // Simulate deserialization failure instead of answering.
+          queueMicrotask(() => {
+            this.onmessageerror?.(new MessageEvent('messageerror'));
+          });
+          return;
+        }
+        void this.engine.handle(data as Parameters<typeof this.engine.handle>[0]).then((res) => {
+          this.onmessage?.({ data: res } as MessageEvent);
+        });
+      }
+      terminate() {}
+    }
+
+    vi.stubGlobal('Worker', FakeWorker as unknown as typeof Worker);
+
+    const { getSpellchecker } = await import('./spellchecker');
+    const s = getSpellchecker();
+    await s.load();
+    expect(s.usesWorker).toBe(true);
+
+    // suggestAsync settles cleanly (no hung promise) when onmessageerror fires.
+    expect(await s.suggestAsync('paitent', 5)).toEqual([]);
+    expect(s.ready).toBe(false);
+    expect(workers).toHaveLength(1);
+
+    // Recovery load() falls back to in-thread nspell.
+    await s.load();
+    expect(s.ready).toBe(true);
+    expect(s.usesWorker).toBe(false);
+    expect(await s.suggestAsync('paitent', 5)).toEqual(['patient', 'patent']);
+  });
 });

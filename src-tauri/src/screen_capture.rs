@@ -212,31 +212,29 @@ async fn capture_macos(data_dir: &Path) -> Result<Vec<u8>, RegionCaptureError> {
     file.write_all(&[]).ok();
 
     // Both failure modes below return BEFORE the read+shred task further
-    // down — shred the pre-created file here too, or a hung `screencapture`
-    // (timeout) or a spawn failure strands the 0600 capture file in
-    // `capture-tmp` until the boot sweep gets it. Best-effort and
-    // NotFound-tolerant (the tool may have removed it itself).
-    let run_screencapture = tokio::process::Command::new("screencapture")
+    // down — spawn `Child` explicitly with `.kill_on_drop(true)` and await
+    // `child.kill().await` BEFORE shredding the pre-created file on timeout,
+    // so a timed-out `screencapture` can never remain interactive and write
+    // plaintext PHI PNG bytes back to `&path` after shred.
+    let mut child = match tokio::process::Command::new("screencapture")
         .arg("-i")
         .arg("-x")
         .arg(&path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
-    let status = match tokio::time::timeout(CAPTURE_DEADLINE, run_screencapture).await {
-        Err(_) => {
-            shred_capture_file(&path).await;
-            return Err(RegionCaptureError::Failed("screencapture timed out".into()));
-        }
-        Ok(Err(e)) => {
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
             shred_capture_file(&path).await;
             return Err(RegionCaptureError::Failed(format!(
                 "run screencapture: {e}"
             )));
         }
-        Ok(Ok(status)) => status,
     };
+    let status = wait_for_capture_child(&mut child, CAPTURE_DEADLINE, &path).await?;
 
     // Read + destroy the file before OCR regardless of outcome below. Esc
     // (cancel) exits non-zero and usually leaves an empty/absent file.
@@ -265,6 +263,35 @@ async fn capture_macos(data_dir: &Path) -> Result<Vec<u8>, RegionCaptureError> {
     }
     tracing::debug!(bytes = bytes.len(), "region captured");
     Ok(bytes)
+}
+
+/// Wait for the spawned `screencapture` child up to `deadline`. On timeout or
+/// wait failure, kill AND reap the child BEFORE shredding `path` so the child
+/// cannot subsequently write plaintext PHI PNG bytes back to disk.
+#[cfg(target_os = "macos")]
+async fn wait_for_capture_child(
+    child: &mut tokio::process::Child,
+    deadline: std::time::Duration,
+    path: &Path,
+) -> Result<std::process::ExitStatus, RegionCaptureError> {
+    match tokio::time::timeout(deadline, child.wait()).await {
+        Err(_) => {
+            // Tokio's `Child::kill()` sends SIGKILL and awaits process exit/reap.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            shred_capture_file(path).await;
+            Err(RegionCaptureError::Failed("screencapture timed out".into()))
+        }
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            shred_capture_file(path).await;
+            Err(RegionCaptureError::Failed(format!(
+                "run screencapture: {e}"
+            )))
+        }
+        Ok(Ok(status)) => Ok(status),
+    }
 }
 
 /// Best-effort shred of the pre-created capture file on the error paths
@@ -300,12 +327,15 @@ fn private_capture_dir(data_dir: &Path) -> Result<std::path::PathBuf, RegionCapt
 #[cfg(target_os = "linux")]
 async fn capture_linux_wayland() -> Result<Vec<u8>, RegionCaptureError> {
     // Region selection: slurp prints "x,y WxH"; Esc exits non-zero.
+    // `kill_on_drop(true)` ensures a timeout or cancellation kills `slurp`
+    // immediately so it cannot keep holding the Wayland pointer grab.
     let slurp = tokio::time::timeout(
         CAPTURE_DEADLINE,
         tokio::process::Command::new("slurp")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -328,6 +358,7 @@ async fn capture_linux_wayland() -> Result<Vec<u8>, RegionCaptureError> {
     };
 
     // Capture that region as PNG on stdout — pixels never touch disk.
+    // `kill_on_drop(true)` avoids orphaning `grim` on timeout/cancellation.
     let grim = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::process::Command::new("grim")
@@ -340,6 +371,7 @@ async fn capture_linux_wayland() -> Result<Vec<u8>, RegionCaptureError> {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -423,6 +455,48 @@ const OVERLAY_SELECT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 const OVERLAY_HIDE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// RAII cleanup guard ensuring the fullscreen `always_on_top` selection
+/// overlay window is destroyed on every exit path (normal completion,
+/// cancel, error, future cancellation, or panic unwind).
+#[cfg(any(not(target_os = "macos"), test))]
+struct OverlayWindowGuard<T, F: FnOnce(T)> {
+    inner: Option<(T, F)>,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl<T, F: FnOnce(T)> OverlayWindowGuard<T, F> {
+    fn new(window: T, on_drop: F) -> Self {
+        Self {
+            inner: Some((window, on_drop)),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn get(&self) -> &T {
+        &self.inner.as_ref().expect("overlay guard active").0
+    }
+
+    fn destroy_now(mut self) {
+        if let Some((window, on_drop)) = self.inner.take() {
+            on_drop(window);
+        }
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl<T, F: FnOnce(T)> Drop for OverlayWindowGuard<T, F> {
+    fn drop(&mut self) {
+        if let Some((window, on_drop)) = self.inner.take() {
+            on_drop(window);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn destroy_overlay_window(window: tauri::WebviewWindow) {
+    let _ = window.destroy();
+}
+
 /// Overlay + platform screen API capture (Linux X11, Windows). PNG bytes are
 /// produced entirely in memory.
 #[cfg(not(target_os = "macos"))]
@@ -435,10 +509,19 @@ async fn capture_overlay_x11_windows(
     let (tx, rx) = tokio::sync::oneshot::channel::<Option<OverlayCssRect>>();
     selection.install(tx);
 
-    // Compute the union of all monitors so the selection can happen on any
-    // screen (physical px; x/y may be negative for monitors left of/above
-    // the primary).
-    let union = monitor_union().map_err(RegionCaptureError::Failed)?;
+    // Compute the union of all monitors off the async runtime so blocking
+    // `xcap::Monitor::all()` calls never stall Tokio workers (physical px;
+    // x/y may be negative for monitors left of/above the primary).
+    let union = tokio::task::spawn_blocking(monitor_union)
+        .await
+        .map_err(|e| RegionCaptureError::Failed(format!("monitor enumeration task failed: {e}")))?
+        .map_err(RegionCaptureError::Failed)?;
+
+    // Destroy any stale overlay window left by an earlier abnormal teardown
+    // so `.build()` never fails with a duplicate-label error.
+    if let Some(stale) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
+        let _ = stale.destroy();
+    }
 
     let window = tauri::WebviewWindowBuilder::new(
         app,
@@ -459,17 +542,25 @@ async fn capture_overlay_x11_windows(
     .build()
     .map_err(|e| RegionCaptureError::Failed(format!("open selection overlay: {e}")))?;
 
+    // Guard the overlay window immediately after creation so every early
+    // return, timeout, error, or future drop destroys it cleanly.
+    let window_guard = OverlayWindowGuard::new(window, destroy_overlay_window);
+
     // Frameless window covering the whole virtual desktop.
-    let _ = window.set_position(tauri::PhysicalPosition::new(union.x, union.y));
-    let _ = window.set_size(tauri::PhysicalSize::new(union.width, union.height));
-    let _ = window.show();
-    let _ = window.set_focus();
+    let _ = window_guard
+        .get()
+        .set_position(tauri::PhysicalPosition::new(union.x, union.y));
+    let _ = window_guard
+        .get()
+        .set_size(tauri::PhysicalSize::new(union.width, union.height));
+    let _ = window_guard.get().show();
+    let _ = window_guard.get().set_focus();
 
     // Esc via the overlay page lands in `screen_region_submit(None)`; a
     // force-close of the window itself resolves the channel here too.
     {
         let app = app.clone();
-        window.on_window_event(move |event| {
+        window_guard.get().on_window_event(move |event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 app.state::<OverlaySelection>().submit(None);
             }
@@ -485,9 +576,9 @@ async fn capture_overlay_x11_windows(
 
     // Tear the overlay down (or at least hide it) before grabbing pixels so
     // the selection UI is not in the shot.
-    let _ = window.hide();
+    let _ = window_guard.get().hide();
     if css_rect.is_none() {
-        let _ = window.destroy();
+        window_guard.destroy_now();
         return Err(RegionCaptureError::Cancelled);
     }
     let css_rect = css_rect.expect("checked is_none above");
@@ -495,19 +586,17 @@ async fn capture_overlay_x11_windows(
     tokio::time::sleep(OVERLAY_HIDE_GRACE).await;
 
     // Map CSS px (window-relative) → physical screen px. `scale_factor` and
-    // `inner_position` are fallible window queries; on failure the overlay is
-    // already hidden, so destroy it and bail out.
-    let scale = window
+    // `inner_position` are fallible window queries; on failure `window_guard`
+    // destroys the overlay automatically on drop.
+    let scale = window_guard
+        .get()
         .scale_factor()
-        .map_err(|e| {
-            let _ = window.destroy();
-            RegionCaptureError::Failed(format!("overlay geometry query failed: {e}"))
-        })?
+        .map_err(|e| RegionCaptureError::Failed(format!("overlay geometry query failed: {e}")))?
         .max(0.01);
-    let origin = window.inner_position().map_err(|e| {
-        let _ = window.destroy();
-        RegionCaptureError::Failed(format!("overlay geometry query failed: {e}"))
-    })?;
+    let origin = window_guard
+        .get()
+        .inner_position()
+        .map_err(|e| RegionCaptureError::Failed(format!("overlay geometry query failed: {e}")))?;
     let phys_rect = CaptureRect {
         x: origin.x + (css_rect.x * scale).round() as i32,
         y: origin.y + (css_rect.y * scale).round() as i32,
@@ -519,7 +608,7 @@ async fn capture_overlay_x11_windows(
         .await
         .map_err(|e| RegionCaptureError::Failed(format!("capture task failed: {e}")))
         .and_then(|inner| inner);
-    let _ = window.destroy();
+    window_guard.destroy_now();
     tracing::debug!(
         bytes = png.as_ref().map_or(0, |v| v.len()),
         "region captured (xcap)"
@@ -914,5 +1003,94 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700, "capture dir must be owner-only");
         // Idempotent: second call returns the same dir.
         assert_eq!(private_capture_dir(tmp.path()).unwrap(), dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn timed_out_capture_child_is_killed_before_shred_preventing_late_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("capture-timeout.png");
+        std::fs::write(&path, b"precreated").unwrap();
+
+        // Spawn a child that sleeps longer than our deadline and would write
+        // plaintext PHI bytes to `path` if left alive after timeout.
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 0.25; printf 'LATE_PHI' > \"$1\"")
+            .arg("--")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn test child");
+
+        let err = wait_for_capture_child(&mut child, std::time::Duration::from_millis(50), &path)
+            .await
+            .expect_err("must time out");
+        assert_eq!(
+            err,
+            RegionCaptureError::Failed("screencapture timed out".into())
+        );
+        assert!(!path.exists(), "capture file must be shredded on timeout");
+
+        // Wait past the child's original sleep window: a killed+reaped child
+        // must never recreate the file after shred.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert!(
+            !path.exists(),
+            "killed capture child must not write plaintext PHI back after shred"
+        );
+    }
+
+    #[test]
+    fn overlay_window_guard_destroys_on_drop_and_once_on_explicit_destroy() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let destroys = Arc::new(AtomicUsize::new(0));
+        {
+            let d = Arc::clone(&destroys);
+            let _guard = OverlayWindowGuard::new("overlay", move |_| {
+                d.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(
+            destroys.load(Ordering::SeqCst),
+            1,
+            "dropping guard must destroy overlay window"
+        );
+
+        let d = Arc::clone(&destroys);
+        let guard = OverlayWindowGuard::new("overlay", move |_| {
+            d.fetch_add(1, Ordering::SeqCst);
+        });
+        guard.destroy_now();
+        assert_eq!(
+            destroys.load(Ordering::SeqCst),
+            2,
+            "explicit destroy_now must invoke cleanup exactly once (no double destroy on drop)"
+        );
+    }
+
+    #[test]
+    fn screen_capture_subprocess_and_overlay_hardening_pins() {
+        let src = include_str!("screen_capture.rs");
+        let code = &src[..src.find("#[cfg(test)]").expect("tests mod")];
+        // All three external capture tools must configure kill_on_drop(true).
+        assert!(
+            code.matches(".kill_on_drop(true)").count() >= 3,
+            "screencapture, slurp, and grim must all set .kill_on_drop(true)"
+        );
+        // X11/Windows overlay must offload monitor_union, pre-clean stale
+        // overlays, and guard the window with OverlayWindowGuard.
+        let overlay = code
+            .split("async fn capture_overlay_x11_windows(")
+            .nth(1)
+            .expect("capture_overlay_x11_windows present");
+        assert!(overlay.contains("spawn_blocking(monitor_union)"));
+        assert!(overlay.contains("get_webview_window(OVERLAY_WINDOW_LABEL)"));
+        assert!(overlay.contains("OverlayWindowGuard::new("));
     }
 }

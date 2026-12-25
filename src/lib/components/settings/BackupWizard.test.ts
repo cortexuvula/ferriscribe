@@ -1519,4 +1519,189 @@ describe('BackupWizard (backup pipeline hardening regressions)', () => {
       printSpy.mockRestore();
     }
   });
+
+  it('resets printBusy when navigating off escrow mid-print so returning does not wedge printing (#21)', async () => {
+    let resolvePrintContent!: (text: string) => void;
+    const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+    try {
+      mockOpen
+        .mockResolvedValueOnce('/Volumes/ClinicUSB')
+        .mockResolvedValueOnce('/Users/doc/Desktop');
+      let printFetchCount = 0;
+      mockInvoke.mockImplementation((cmd: string) => {
+        if (cmd === 'backup_status') return Promise.resolve(statusPayload({ wrappingKeyPresent: false }));
+        if (cmd === 'backup_test_destination') {
+          return Promise.resolve({
+            writable: true,
+            freeBytes: 50_000_000_000,
+            problem: null,
+            isInsideAppData: false,
+            isRemovableVolume: true,
+            estimatedBackupBytes: 100_000,
+          });
+        }
+        if (cmd === 'backup_check_same_volume') {
+          return Promise.resolve({ sameVolume: false, overlapsPath: false });
+        }
+        if (cmd === 'backup_escrow_init') {
+          return Promise.resolve({
+            sheetPath: '/Users/doc/Desktop/ferriscribe-recovery-sheet.txt',
+            usbPath: '/Users/doc/Desktop/ferriscribe-recovery-key.escrow',
+            recoveryDomain: 'a'.repeat(64),
+          });
+        }
+        if (cmd === 'backup_escrow_verify') return Promise.resolve('verified');
+        if (cmd === 'backup_escrow_print_content') {
+          printFetchCount += 1;
+          if (printFetchCount === 1) {
+            return new Promise<string>((resolve) => {
+              resolvePrintContent = resolve;
+            });
+          }
+          return Promise.resolve('FerriScribe Backup Recovery Sheet\nSECOND');
+        }
+        return Promise.resolve({});
+      });
+
+      render(BackupWizard);
+      await waitFor(() => screen.getByTestId('card-usb'));
+      await fireEvent.click(screen.getByTestId('card-usb'));
+      await waitFor(() => screen.getByTestId('folder-probe-ok'));
+      await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+
+      await fireEvent.click(screen.getByRole('button', { name: /Choose where to save/i }));
+      await waitFor(() => {
+        const genBtn = screen.getByRole('button', { name: 'Generate recovery files' }) as HTMLButtonElement;
+        expect(genBtn.disabled).toBe(false);
+      });
+      await fireEvent.click(screen.getByRole('button', { name: 'Generate recovery files' }));
+      await waitFor(() => screen.getByTestId('print-recovery-sheet-btn'));
+
+      // Start printing while getEscrowPrintContent is still pending, then leave step.
+      await fireEvent.click(screen.getByTestId('print-recovery-sheet-btn'));
+      expect((screen.getByTestId('print-recovery-sheet-btn') as HTMLButtonElement).disabled).toBe(true);
+      await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+
+      // Stale print content resolves after leaving step.
+      resolvePrintContent('STALE');
+      await Promise.resolve();
+
+      // Return to escrow step: print button must NOT be wedged disabled.
+      await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+      const printBtn = (await screen.findByTestId('print-recovery-sheet-btn')) as HTMLButtonElement;
+      expect(printBtn.disabled).toBe(false);
+      await fireEvent.click(printBtn);
+      await waitFor(() => expect(printSpy).toHaveBeenCalledTimes(1));
+    } finally {
+      printSpy.mockRestore();
+    }
+  });
+
+  it('aborts runFirstBackup before runBackupNow and unregisters listener if unmounted while subscribing (#21)', async () => {
+    let resolveListen!: (unlisten: () => void) => void;
+    const unlistenSpy = vi.fn();
+    mockListen.mockImplementationOnce(
+      () => new Promise<() => void>((resolve) => { resolveListen = resolve; }),
+    );
+    mockOpen.mockResolvedValueOnce('/Volumes/ClinicUSB');
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') {
+        return Promise.resolve(statusPayload({ wrappingKeyPresent: true, scheduleSupported: false }));
+      }
+      if (cmd === 'backup_test_destination') {
+        return Promise.resolve({
+          writable: true,
+          freeBytes: 50_000_000_000,
+          problem: null,
+          isInsideAppData: false,
+          isRemovableVolume: true,
+          estimatedBackupBytes: 100_000,
+        });
+      }
+      if (cmd === 'backup_configure_folder') {
+        return Promise.resolve({ backup_dest_path: '/Volumes/ClinicUSB' });
+      }
+      if (cmd === 'backup_run_now') {
+        return Promise.resolve({ outcome: 'verified', statusWriteFailed: false });
+      }
+      return Promise.resolve({});
+    });
+
+    const view = render(BackupWizard);
+    await waitFor(() => screen.getByTestId('card-usb'));
+    await fireEvent.click(screen.getByTestId('card-usb'));
+    await waitFor(() => screen.getByTestId('folder-probe-ok'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByLabelText(/I still have my printed recovery sheet/));
+    await fireEvent.click(screen.getByLabelText(/I still have my printed recovery sheet/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByRole('button', { name: 'Continue' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    const runBtn = await screen.findByRole('button', { name: 'Back up now' });
+
+    await fireEvent.click(runBtn);
+    // Unmount BEFORE onBackupJobEvent resolves.
+    view.unmount();
+    resolveListen(unlistenSpy);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+    const cmds = mockInvoke.mock.calls.map((c) => c[0]);
+    expect(cmds).not.toContain('backup_run_now');
+  });
+
+  it('detaches onBackupJobEvent listener immediately when unmounted mid-backup (#21)', async () => {
+    const unlistenSpy = vi.fn();
+    let resolveRun!: (res: unknown) => void;
+    mockListen.mockResolvedValueOnce(unlistenSpy);
+    mockOpen.mockResolvedValueOnce('/Volumes/ClinicUSB');
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'backup_status') {
+        return Promise.resolve(statusPayload({ wrappingKeyPresent: true, scheduleSupported: false }));
+      }
+      if (cmd === 'backup_test_destination') {
+        return Promise.resolve({
+          writable: true,
+          freeBytes: 50_000_000_000,
+          problem: null,
+          isInsideAppData: false,
+          isRemovableVolume: true,
+          estimatedBackupBytes: 100_000,
+        });
+      }
+      if (cmd === 'backup_configure_folder') {
+        return Promise.resolve({ backup_dest_path: '/Volumes/ClinicUSB' });
+      }
+      if (cmd === 'backup_run_now') {
+        return new Promise((resolve) => { resolveRun = resolve; });
+      }
+      return Promise.resolve({});
+    });
+
+    const view = render(BackupWizard);
+    await waitFor(() => screen.getByTestId('card-usb'));
+    await fireEvent.click(screen.getByTestId('card-usb'));
+    await waitFor(() => screen.getByTestId('folder-probe-ok'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByLabelText(/I still have my printed recovery sheet/));
+    await fireEvent.click(screen.getByLabelText(/I still have my printed recovery sheet/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => screen.getByRole('button', { name: 'Continue' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    const runBtn = await screen.findByRole('button', { name: 'Back up now' });
+
+    await fireEvent.click(runBtn);
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith('backup_run_now'),
+    );
+
+    // Unmount while backup_run_now is still running: unlisten must fire immediately.
+    view.unmount();
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+
+    // Settling backup_run_now later must not double-call unlisten.
+    resolveRun({ outcome: 'verified', statusWriteFailed: false });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+  });
 });

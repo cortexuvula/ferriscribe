@@ -28,6 +28,18 @@ use super::wire::{
 /// consumer-side idle timeout (no data for N seconds), not this cap.
 const STREAM_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// Maximum time to wait for HTTP response headers (TTFB) when opening a
+/// streamed completion. Bounded separately from [`STREAM_TOTAL_TIMEOUT`] so a
+/// wedged local server that accepts TCP but never sends SSE headers fails
+/// promptly instead of hanging for an hour before the consumer's idle timeout
+/// even begins.
+const STREAM_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Explicit timeout for `GET /models` discovery so an unresponsive local
+/// server cannot stall Settings or pairing flows for the 15-minute completion
+/// budget.
+const LIST_MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// PHI-safe summary of a `serde_json::Error` — avoids `Display` (`%e`), which
 /// can include literal string values on `Unexpected::Str(...)` mismatches
 /// (potentially echoing model output or clinical PHI into logs or errors).
@@ -94,10 +106,19 @@ impl OpenAiCompatibleClient {
     /// - `EndpointOffline` if the server is unreachable.
     /// - `AiProvider(String)` on HTTP errors or JSON parse failures.
     pub async fn list_models(&self) -> AppResult<Vec<String>> {
+        self.list_models_with_timeout(LIST_MODELS_TIMEOUT).await
+    }
+
+    pub(crate) async fn list_models_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> AppResult<Vec<String>> {
         let url = format!("{}/models", self.base_url);
-        let response = crate::http_client::send_with_retry(&self.policy, || self.get(&url))
-            .await
-            .map_err(|e| self.classify_send_error(e))?;
+        let response = crate::http_client::send_with_retry(&self.policy, || {
+            self.get_with_timeout(&url, timeout)
+        })
+        .await
+        .map_err(|e| self.classify_send_error(e))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -105,10 +126,13 @@ impl OpenAiCompatibleClient {
             return Err(AppError::ai_provider(msg));
         }
 
-        let resp: ModelsListResponse = response
-            .json()
-            .await
-            .map_err(|e| AppError::ai_provider_with_source(e.to_string(), e))?;
+        let resp: ModelsListResponse = response.json().await.map_err(|e| {
+            if e.is_timeout() {
+                self.classify_send_error(e)
+            } else {
+                AppError::ai_provider_with_source(e.to_string(), e)
+            }
+        })?;
 
         let mut ids: Vec<String> = resp
             .data
@@ -261,10 +285,24 @@ impl OpenAiCompatibleClient {
             include_usage: true,
         });
 
-        let response = crate::http_client::send_with_retry(&self.policy, || {
-            self.post_json_with_timeout(&url, &body, STREAM_TOTAL_TIMEOUT)
-        })
+        // Bound the header/TTFB wait separately from the 1h total stream
+        // ceiling so a deadlocked local server fails promptly before the
+        // consumer's idle-chunk timer has even started.
+        let header_timeout = request.timeout.unwrap_or(STREAM_HEADER_TIMEOUT);
+        let response = tokio::time::timeout(
+            header_timeout,
+            crate::http_client::send_with_retry(&self.policy, || {
+                self.post_json_with_timeout(&url, &body, STREAM_TOTAL_TIMEOUT)
+            }),
+        )
         .await
+        .map_err(|_| {
+            AppError::ai_provider(
+                "AI streaming request timed out waiting for response headers — the local model \
+                 server accepted the connection but did not start streaming in time. Retry, \
+                 verify the server is responsive, or pick a faster model.",
+            )
+        })?
         .map_err(|e| self.classify_send_error(e))?;
 
         if !response.status().is_success() {
@@ -1301,5 +1339,77 @@ data: [DONE]\n\n";
             .expect("malformed JSON sentinel present");
         assert!(err_msg.contains("Invalid JSON"), "{err_msg}");
         assert!(!err_msg.contains("Jane Doe"), "raw PHI leaked: {err_msg}");
+    }
+
+    #[tokio::test]
+    async fn list_models_with_timeout_bounds_hanging_server() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+
+        // Client timeout is generous (30 s), but list_models_with_timeout must
+        // override it so discovery cannot inherit the 15-minute completion cap.
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let client =
+            OpenAiCompatibleClient::new(http, format!("{}/v1", server.uri()), fast_policy(2));
+
+        let started = std::time::Instant::now();
+        let err = client
+            .list_models_with_timeout(Duration::from_millis(150))
+            .await
+            .expect_err("hanging /models must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "list_models did not honor per-request timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_stream_times_out_when_response_headers_stall() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            // Accept TCP and read request, but never send HTTP response headers.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let client = OpenAiCompatibleClient::new(
+            build_test_client(),
+            format!("http://{addr}/v1"),
+            fast_policy(0),
+        );
+        let mut req = make_retry_request();
+        req.timeout = Some(Duration::from_millis(150));
+
+        let started = std::time::Instant::now();
+        let err = match client.complete_stream(&req).await {
+            Ok(_) => panic!("stalled SSE headers must time out"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "complete_stream header wait was not bounded separately from 1h total timeout: {:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }

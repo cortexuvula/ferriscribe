@@ -74,9 +74,8 @@ pub(super) async fn templates_upsert_handler<R: tauri::Runtime>(
     let entry = with_conn(&state, move |_, conn| {
         let _mutation = mutation;
         let res = (|| -> Result<ContextTemplate, medical_core::error::AppError> {
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| medical_core::error::AppError::from(medical_db::DbError::from(e)))?;
+            let tx = medical_db::unchecked_transaction_immediate(&conn)
+                .map_err(medical_core::error::AppError::from)?;
             let mut cfg = SettingsRepo::load_config(&tx)?;
             cfg.migrate();
             let entry = ContextTemplate {
@@ -129,10 +128,8 @@ pub(super) async fn templates_rename_handler<R: tauri::Runtime>(
     let entry = with_conn(&state, move |_, conn| {
         let _mutation = mutation;
         let res = (|| -> Result<ContextTemplate, TemplateMutationErr> {
-            let tx = conn.unchecked_transaction().map_err(|e| {
-                TemplateMutationErr::Internal(medical_core::error::AppError::from(
-                    medical_db::DbError::from(e),
-                ))
+            let tx = medical_db::unchecked_transaction_immediate(&conn).map_err(|e| {
+                TemplateMutationErr::Internal(medical_core::error::AppError::from(e))
             })?;
             let mut cfg = SettingsRepo::load_config(&tx).map_err(|e| {
                 TemplateMutationErr::Internal(medical_core::error::AppError::from(e))
@@ -199,11 +196,8 @@ pub(super) async fn templates_delete_handler<R: tauri::Runtime>(
     with_conn(&state, move |_, conn| {
         let _mutation = mutation;
         let res = (|| -> Result<(), DeleteErr> {
-            let tx = conn.unchecked_transaction().map_err(|e| {
-                DeleteErr::Internal(medical_core::error::AppError::from(
-                    medical_db::DbError::from(e),
-                ))
-            })?;
+            let tx = medical_db::unchecked_transaction_immediate(&conn)
+                .map_err(|e| DeleteErr::Internal(medical_core::error::AppError::from(e)))?;
             let mut cfg = SettingsRepo::load_config(&tx)
                 .map_err(|e| DeleteErr::Internal(medical_core::error::AppError::from(e)))?;
             cfg.migrate();

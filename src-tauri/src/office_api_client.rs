@@ -40,30 +40,43 @@ pub(crate) const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(15);
 /// notification.
 pub(crate) type SseEventStream = Pin<Box<dyn futures_util::Stream<Item = ()> + Send>>;
 
-/// Process-wide shared `reqwest::Client` for long-lived SSE streams.
-///
-/// Unlike `AppState::http_client` (which carries a 30s total request deadline),
-/// this client has **no total timeout** — only a connect timeout and TCP
-/// keepalive. reqwest's `.timeout()` is a hard total deadline from request
-/// start (it does not reset on stream chunks), so capping SSE streams would
-/// trigger reconnect storms. Reusing one `LazyLock` pool across reconnects and
-/// modules also avoids allocating a fresh connection pool on every drop.
-///
-/// Redirects are unconditionally disabled (`Policy::none()`) so bearer tokens
-/// can never be forwarded to a redirected host.
-static SSE_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+/// Per-read idle timeout for SSE connections. Axum's `KeepAlive::default()`
+/// emits a keep-alive comment every 15s, so a healthy stream resets this timer
+/// well before 45s while a stalled response header or silently blackholed TCP
+/// connection fails cleanly and triggers reconnect.
+const SSE_READ_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn build_sse_http_client(read_timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(read_timeout)
         .tcp_keepalive(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| {
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .read_timeout(read_timeout)
                 .build()
                 .expect("reqwest SSE client with Policy::none must build")
         })
-});
+}
+
+/// Process-wide shared `reqwest::Client` for long-lived SSE streams.
+///
+/// Unlike `AppState::http_client` (which carries a 30s total request deadline),
+/// this client has **no total timeout** — instead it sets a connect timeout,
+/// a 45s per-read timeout (covering stalled headers and silent blackhole drops
+/// across 15s server keep-alives), and TCP keepalive. reqwest's `.timeout()`
+/// is a hard total deadline from request start (it does not reset on stream
+/// chunks), so capping total lifetime would trigger reconnect storms. Reusing
+/// one `LazyLock` pool across reconnects and modules also avoids allocating a
+/// fresh connection pool on every drop.
+///
+/// Redirects are unconditionally disabled (`Policy::none()`) so bearer tokens
+/// can never be forwarded to a redirected host.
+static SSE_HTTP_CLIENT: LazyLock<reqwest::Client> =
+    LazyLock::new(|| build_sse_http_client(SSE_READ_TIMEOUT));
 
 /// Return a reference to the process-wide shared SSE HTTP client.
 pub(crate) fn sse_http_client() -> &'static reqwest::Client {
@@ -818,5 +831,61 @@ pub(crate) mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Regression test (#14): `build_sse_http_client`'s `read_timeout` must
+    /// abort both stalled response headers and silently blackholed SSE streams
+    /// (no keep-alives) instead of hanging indefinitely.
+    #[tokio::test]
+    async fn sse_http_client_read_timeout_bounds_stalled_headers_and_silent_stream() {
+        use tokio::io::AsyncWriteExt;
+
+        let client = build_sse_http_client(Duration::from_millis(150));
+
+        // 1. Peer accepts TCP and never sends response headers.
+        let header_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let header_port = header_listener.local_addr().unwrap().port();
+        let header_task = tokio::spawn(async move {
+            let (_sock, _) = header_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let header_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            client
+                .get(format!("http://127.0.0.1:{header_port}/events"))
+                .send(),
+        )
+        .await
+        .expect("read_timeout must fire well before 2s");
+        assert!(
+            header_res.is_err(),
+            "stalled headers must fail with read timeout"
+        );
+        header_task.abort();
+
+        // 2. Peer sends 200 SSE headers, then goes completely silent (no keep-alives).
+        let stream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream_port = stream_listener.local_addr().unwrap().port();
+        let stream_task = tokio::spawn(async move {
+            let (mut sock, _) = stream_listener.accept().await.unwrap();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let resp = client
+            .get(format!("http://127.0.0.1:{stream_port}/events"))
+            .send()
+            .await
+            .expect("headers arrive");
+        let mut events = Box::pin(sse_changed_stream(Box::pin(resp.bytes_stream())));
+        let next = tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("read_timeout must end silent SSE stream before 2s");
+        assert!(
+            next.is_none(),
+            "silent SSE stream must terminate cleanly on read timeout"
+        );
+        stream_task.abort();
     }
 }

@@ -795,20 +795,22 @@ impl WhisperSupervisor {
         }
     }
 
-    /// Kill any process bound to our port. Best-effort; uses `lsof` on Unix
-    /// and `netstat`+`taskkill` on Windows. Logs the count of killed PIDs
-    /// (PHI-safe — no process details).
+    /// Kill any stale STT server process bound to our port. Best-effort; uses
+    /// `lsof` on Unix and `netstat`+`taskkill` on Windows. Logs the count of
+    /// killed PIDs (PHI-safe — no process details).
     async fn reclaim_port(&self) {
-        // Only kill processes that ARE whisper-server (name-filtered): an
-        // unrelated local service on the port must never be force-killed —
-        // and if one holds the port, the subsequent spawn will fail loudly
-        // instead of silently murdering it.
-        let pids = whisper_pids_on_port(self.port, self.binary_name_for_platform()).await;
+        // Only kill processes matching THIS supervisor's binary (whisper-server
+        // or the configured Cohere server binary, e.g. transcribe-server): an
+        // unrelated local service on the port must never be force-killed — and
+        // if one holds the port, the subsequent spawn will fail loudly instead
+        // of silently murdering it.
+        let name_filter = self.reclaim_process_name();
+        let pids = whisper_pids_on_port(self.port, &name_filter).await;
         if pids.is_empty() {
             if !pids_on_port(self.port).await.is_empty() {
                 warn!(
                     port = self.port,
-                    "port is held by a non-whisper process; refusing to kill it — configure a different whisper port"
+                    "port is held by an unrelated process; refusing to kill it — configure a different STT port"
                 );
             }
             return;
@@ -816,13 +818,43 @@ impl WhisperSupervisor {
         info!(
             port = self.port,
             count = pids.len(),
-            "reclaiming port from stale whisper-server processes"
+            "reclaiming port from stale STT server processes"
         );
         for pid in &pids {
             let _ = kill_pid(*pid).await;
         }
-        // Give the OS a moment to release the port after the kills.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        if wait_for_port_release(self.port, Duration::from_millis(1500)).await {
+            return;
+        }
+
+        // Graceful SIGTERM did not free the port within the grace window.
+        // Re-query matching PIDs (never SIGKILL a recycled PID blind) and
+        // escalate to SIGKILL.
+        let remaining = whisper_pids_on_port(self.port, &name_filter).await;
+        if !remaining.is_empty() {
+            warn!(
+                port = self.port,
+                count = remaining.len(),
+                "stale STT server process survived graceful termination; escalating to SIGKILL"
+            );
+            for pid in &remaining {
+                let _ = force_kill_pid(*pid).await;
+            }
+            let _ = wait_for_port_release(self.port, Duration::from_millis(1500)).await;
+        }
+    }
+
+    /// Process-name filter for [`Self::reclaim_port`]: derives from
+    /// `self.cohere_binary`'s filename when supervising a Cohere server
+    /// (e.g. `transcribe-server`), falling back to `whisper-server` otherwise.
+    fn reclaim_process_name(&self) -> String {
+        if let Some((path, _, _)) = &self.cohere_binary
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && !name.is_empty()
+        {
+            return name.to_string();
+        }
+        self.binary_name_for_platform().to_string()
     }
 
     /// Restart the child whenever it exits, with backoff.
@@ -1202,32 +1234,111 @@ fn extract_tar_gz(bytes: &[u8], out_dir: &Path, binary_name: &str) -> Result<()>
     )))
 }
 
-/// Return PIDs of processes listening on `port` whose command line contains
-/// `name_filter` (a binary-name fragment like "whisper-server"). Uses
-/// `lsof` on Unix, `netstat`+`tasklist` on Windows. Best-effort — returns
-/// empty on any error.
+/// Upper bound on each port-inspection or kill subprocess (`lsof`, `netstat`,
+/// `tasklist`, `kill`, `taskkill`) so a wedged OS utility or stale mount can
+/// never hang server startup indefinitely.
+const RECLAIM_CMD_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Run a short-lived port-reclaim helper subprocess with a timeout and
+/// `kill_on_drop(true)`.
+async fn run_reclaim_cmd(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args).kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(out)) => Some(out),
+        Ok(Err(e)) => {
+            tracing::debug!(program, error = %e, "reclaim helper spawn failed");
+            None
+        }
+        Err(_) => {
+            warn!(
+                program,
+                timeout_ms = timeout.as_millis() as u64,
+                "reclaim helper timed out"
+            );
+            None
+        }
+    }
+}
+
+/// Poll `127.0.0.1:<port>` until it can be bound (indicating the OS released
+/// the listening socket) or `budget` elapses.
+async fn wait_for_port_release(port: u16, budget: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        if tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let sleep_for = (deadline - now).min(Duration::from_millis(50));
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
+/// Normalize a process-name filter for `lsof -c` on Unix.
+///
+/// Linux `/proc/<pid>/comm` truncates command names to 15 bytes
+/// (`TASK_COMM_LEN - 1`), so a 17-character binary like `transcribe-server`
+/// appears in `lsof` as `transcribe-serv`. Passing the 15-char prefix on Linux
+/// matches the kernel-truncated name while keeping the full name on macOS.
+fn lsof_command_filter(name_filter: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        name_filter.chars().take(15).collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        name_filter.to_string()
+    }
+}
+
+/// Return PIDs of processes listening on `port` whose command line matches
+/// `name_filter` (a binary name like `"whisper-server"` or
+/// `"transcribe-server"`). Uses `lsof -n -P` on Unix, `netstat`+`tasklist` on
+/// Windows. Best-effort — returns empty on any error or timeout.
 ///
 /// The filter is load-bearing: an innocent local service can legitimately
 /// occupy the port (8080 is a common dev port), and `reclaim_port` KILLS
 /// whatever it is handed — an unfiltered list would force-kill unrelated
 /// processes.
 async fn whisper_pids_on_port(port: u16, name_filter: &str) -> Vec<u32> {
-    // lsof -t with the `-a` intersection: port+LISTEN+command-name match.
-    // (`-c` matches against the whole command name.)
-    let output = if cfg!(target_os = "windows") {
+    // lsof -n -P -t with the `-a` intersection: port+LISTEN+command-name match.
+    // `-n` skips DNS lookups and `-P` skips port-name resolution so lsof
+    // never stalls on network/resolver hiccups.
+    if cfg!(target_os = "windows") {
         // netstat gives no process names; filter via tasklist per PID.
         let all = pids_on_port(port).await;
         return filter_pids_by_name_windows(&all, name_filter).await;
-    } else {
-        let port_arg = format!(":{port}");
-        tokio::process::Command::new("lsof")
-            .args(["-ti", &port_arg, "-sTCP:LISTEN", "-a", "-c", name_filter])
-            .output()
-            .await
-    };
-    let out = match output {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
+    }
+    let port_arg = format!(":{port}");
+    let cmd_filter = lsof_command_filter(name_filter);
+    let Some(out) = run_reclaim_cmd(
+        "lsof",
+        &[
+            "-n",
+            "-P",
+            "-ti",
+            &port_arg,
+            "-sTCP:LISTEN",
+            "-a",
+            "-c",
+            &cmd_filter,
+        ],
+        RECLAIM_CMD_TIMEOUT,
+    )
+    .await
+    else {
+        return Vec::new();
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let mut pids: Vec<u32> = text
@@ -1245,10 +1356,13 @@ async fn whisper_pids_on_port(port: u16, name_filter: &str) -> Vec<u32> {
 async fn filter_pids_by_name_windows(pids: &[u32], name_filter: &str) -> Vec<u32> {
     let mut kept = Vec::new();
     for pid in pids {
-        let Ok(out) = tokio::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-            .await
+        let filter_arg = format!("PID eq {pid}");
+        let Some(out) = run_reclaim_cmd(
+            "tasklist",
+            &["/FI", &filter_arg, "/FO", "CSV", "/NH"],
+            RECLAIM_CMD_TIMEOUT,
+        )
+        .await
         else {
             continue;
         };
@@ -1264,20 +1378,19 @@ async fn filter_pids_by_name_windows(pids: &[u32], name_filter: &str) -> Vec<u32
 /// re-check logging path; the kill path goes through
 /// [`whisper_pids_on_port`].
 async fn pids_on_port(port: u16) -> Vec<u32> {
-    let output = if cfg!(target_os = "windows") {
-        tokio::process::Command::new("netstat")
-            .args(["-ano", "-p", "TCP"])
-            .output()
-            .await
+    let port_arg = format!(":{port}");
+    let out = if cfg!(target_os = "windows") {
+        run_reclaim_cmd("netstat", &["-ano", "-p", "TCP"], RECLAIM_CMD_TIMEOUT).await
     } else {
-        tokio::process::Command::new("lsof")
-            .args(["-ti", &format!(":{port}"), "-sTCP:LISTEN"])
-            .output()
-            .await
+        run_reclaim_cmd(
+            "lsof",
+            &["-n", "-P", "-ti", &port_arg, "-sTCP:LISTEN"],
+            RECLAIM_CMD_TIMEOUT,
+        )
+        .await
     };
-    let out = match output {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
+    let Some(out) = out else {
+        return Vec::new();
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let mut pids = if cfg!(target_os = "windows") {
@@ -1397,20 +1510,35 @@ fn parse_netstat_listening_pids(text: &str, port: u16) -> Vec<u32> {
     pids
 }
 
-/// Kill a process by PID. Uses `kill` on Unix, `taskkill` on Windows.
+/// Kill a process by PID (`SIGTERM` on Unix, `taskkill /F` on Windows).
 async fn kill_pid(pid: u32) -> std::io::Result<()> {
-    if cfg!(target_os = "windows") {
-        tokio::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .output()
-            .await?;
+    kill_pid_with_signal(pid, false).await
+}
+
+/// Force-kill a process by PID (`SIGKILL` on Unix, `taskkill /F` on Windows).
+async fn force_kill_pid(pid: u32) -> std::io::Result<()> {
+    kill_pid_with_signal(pid, true).await
+}
+
+async fn kill_pid_with_signal(pid: u32, force: bool) -> std::io::Result<()> {
+    let pid_str = pid.to_string();
+    let (program, args): (&str, Vec<&str>) = if cfg!(target_os = "windows") {
+        ("taskkill", vec!["/PID", &pid_str, "/F"])
+    } else if force {
+        ("kill", vec!["-9", &pid_str])
     } else {
-        tokio::process::Command::new("kill")
-            .arg(pid.to_string())
-            .output()
-            .await?;
+        ("kill", vec![&pid_str])
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(&args).kill_on_drop(true);
+    match tokio::time::timeout(RECLAIM_CMD_TIMEOUT, cmd.output()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{program} timed out"),
+        )),
     }
-    Ok(())
 }
 
 impl Drop for WhisperSupervisor {
@@ -2120,6 +2248,129 @@ int main(int argc, char **argv) {
             fx.port,
         ));
         assert!(forged.start().await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cohere_reclaim_port_kills_stale_transcribe_server_and_escalates_sigterm_ignorer() {
+        let Some(fx) = fixture() else { return };
+        let binary = fx.sup.binary_dir.join("transcribe-server");
+        std::fs::copy(
+            fx.sup.binary_dir.join(fx.sup.binary_name_for_platform()),
+            &binary,
+        )
+        .unwrap();
+        let cohere = Arc::new(WhisperSupervisor::cohere(
+            binary.clone(),
+            std::fs::metadata(&binary).unwrap().len(),
+            medical_core::net::file_sha256(&binary).unwrap(),
+            PathBuf::from("/synthetic/model"),
+            fx.port,
+        ));
+        assert_eq!(cohere.reclaim_process_name(), "transcribe-server");
+        assert_eq!(fx.sup.reclaim_process_name(), "whisper-server");
+
+        // 1. Spawn an unowned stale `transcribe-server` holding `fx.port`
+        //    (simulating crash/update relaunch) and confirm `cohere.start()`
+        //    reclaims it instead of failing with EADDRINUSE.
+        let mut stale = tokio::process::Command::new(&binary)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &fx.port.to_string(),
+                "--model-dir",
+                "/synthetic/model",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn stale transcribe-server");
+        wait_status(fx.port, false, "/health", 200).await;
+
+        cohere
+            .start()
+            .await
+            .expect("Cohere supervisor must reclaim stale transcribe-server on port");
+        let stale_status = tokio::time::timeout(Duration::from_secs(3), stale.wait())
+            .await
+            .expect("stale transcribe-server must exit")
+            .expect("wait");
+        assert!(!stale_status.success());
+        wait_status(fx.port, false, "/health", 200).await;
+        cohere.stop().await;
+        wait_down(fx.port, "/health").await;
+
+        // 2. Compile a `transcribe-server` that ignores SIGTERM and verify
+        //    `reclaim_port()` escalates to SIGKILL and frees the port.
+        let stub_dir = tempfile::tempdir().expect("tempdir");
+        let stub_c = stub_dir.path().join("sigterm_ign.c");
+        let stub_bin = stub_dir.path().join("transcribe-server");
+        std::fs::write(
+            &stub_c,
+            r#"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    signal(SIGTERM, SIG_IGN);
+    int port = atoi(argv[1]);
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((unsigned short)port);
+    if (bind(s, (struct sockaddr *)&a, sizeof a)) return 1;
+    if (listen(s, 4)) return 1;
+    for (;;) pause();
+}
+"#,
+        )
+        .expect("write stub c");
+        let cc_ok = std::process::Command::new("cc")
+            .args([stub_c.to_str().unwrap(), "-o", stub_bin.to_str().unwrap()])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !cc_ok {
+            return;
+        }
+        let mut stubborn = tokio::process::Command::new(&stub_bin)
+            .arg(fx.port.to_string())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn stubborn transcribe-server");
+        let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::net::TcpStream::connect(("127.0.0.1", fx.port))
+            .await
+            .is_err()
+        {
+            assert!(
+                tokio::time::Instant::now() < bind_deadline,
+                "stubborn listener never bound"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        cohere.reclaim_port().await;
+        let exit = tokio::time::timeout(Duration::from_secs(3), stubborn.wait())
+            .await
+            .expect("SIGKILL escalation must terminate SIGTERM-ignoring process")
+            .expect("wait");
+        assert!(!exit.success());
+        assert!(
+            tokio::net::TcpListener::bind(("127.0.0.1", fx.port))
+                .await
+                .is_ok(),
+            "port must be bindable after SIGKILL escalation"
+        );
     }
 
     #[cfg(unix)]

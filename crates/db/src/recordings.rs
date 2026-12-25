@@ -526,8 +526,7 @@ impl RecordingsRepo {
             .map_err(|e| DbError::Migration(e.to_string()))?;
         let metadata_json = recording.metadata.to_string();
 
-        conn.execute_batch("SAVEPOINT fs_insert_with_identity")?;
-        let outcome: DbResult<()> = (|| {
+        crate::with_immediate_tx_or_savepoint(conn, "fs_insert_with_identity", |conn| {
             conn.execute(
                 "INSERT INTO recordings (
                     id, filename, transcript, soap_note, referral, letter, peer_discussion, chat,
@@ -571,18 +570,7 @@ impl RecordingsRepo {
                 None,
             )?;
             Ok(())
-        })();
-        match outcome {
-            Ok(()) => {
-                conn.execute_batch("RELEASE fs_insert_with_identity")?;
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK TO fs_insert_with_identity");
-                let _ = conn.execute_batch("RELEASE fs_insert_with_identity");
-                return Err(e);
-            }
-        }
-        Ok(())
+        })
     }
 
     /// Fetch a single recording by its UUID.
@@ -858,8 +846,8 @@ impl RecordingsRepo {
         // publication (server PUT, download, import, relocation).
         let incoming_path = recording.audio_path.to_string_lossy().into_owned();
 
-        conn.execute_batch("SAVEPOINT fs_update_with_identity")?;
-        let outcome: DbResult<()> = (|| {
+        use rusqlite::OptionalExtension;
+        crate::with_immediate_tx_or_savepoint(conn, "fs_update_with_identity", |conn| {
             // Synopsis delta must be observed BEFORE the row write
             // overwrites the metadata column.
             let current_metadata_synopsis: Option<String> = conn
@@ -873,7 +861,8 @@ impl RecordingsRepo {
                             .and_then(|md| synopsis_of_metadata(&md)))
                     },
                 )
-                .unwrap_or(None);
+                .optional()?
+                .flatten();
 
             let rows = conn.execute(
                 "UPDATE recordings SET
@@ -963,18 +952,7 @@ impl RecordingsRepo {
                 ContentIdentityRepo::advance_in_tx(conn, &recording.id, ContentField::Synopsis)?;
             }
             Ok(())
-        })();
-        match outcome {
-            Ok(()) => {
-                conn.execute_batch("RELEASE fs_update_with_identity")?;
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK TO fs_update_with_identity");
-                let _ = conn.execute_batch("RELEASE fs_update_with_identity");
-                return Err(e);
-            }
-        }
-        Ok(())
+        })
     }
 
     // Guard note: the WHERE clause above must keep `AND deleted_at IS NULL`.
@@ -4937,5 +4915,63 @@ mod tests {
             matches!(err_deleted, DbError::NotFound(_)),
             "expected DbError::NotFound for trashed recording, got: {err_deleted:?}"
         );
+    }
+
+    #[test]
+    fn insert_and_update_commit_failure_do_not_poison_connection() {
+        let mut conn = migrated_conn();
+        let rec = new_rec();
+
+        // Fail COMMIT via commit_hook on insert: must roll back cleanly so
+        // conn stays in autocommit mode (never poisoning a pooled connection).
+        conn.commit_hook(Some(|| true)).unwrap();
+        assert!(RecordingsRepo::insert(&conn, &rec).is_err());
+        assert!(
+            conn.is_autocommit(),
+            "failed insert commit must not leave an open transaction"
+        );
+
+        // Clear hook and retry insert on the same connection.
+        conn.commit_hook(None::<fn() -> bool>).unwrap();
+        RecordingsRepo::insert(&conn, &rec).expect("insert after rollback must succeed");
+
+        // Now fail COMMIT on update: must also leave conn in autocommit mode.
+        let mut updated = rec.clone();
+        updated.transcript = Some("updated".to_string());
+        conn.commit_hook(Some(|| true)).unwrap();
+        assert!(RecordingsRepo::update(&conn, &updated).is_err());
+        assert!(
+            conn.is_autocommit(),
+            "failed update commit must not leave an open transaction"
+        );
+
+        // Clear hook and retry update.
+        conn.commit_hook(None::<fn() -> bool>).unwrap();
+        RecordingsRepo::update(&conn, &updated).expect("update after rollback must succeed");
+        let loaded = RecordingsRepo::get_by_id(&conn, &rec.id).unwrap();
+        assert_eq!(loaded.transcript.as_deref(), Some("updated"));
+    }
+
+    #[test]
+    fn insert_and_update_nested_savepoint_rollback_preserves_outer_transaction() {
+        let conn = migrated_conn();
+        let first = new_rec();
+        let missing = new_rec();
+
+        let tx = crate::unchecked_transaction_immediate(&conn).unwrap();
+        RecordingsRepo::insert(&tx, &first).unwrap();
+
+        // Duplicate insert inside the outer tx fails and rolls back only its savepoint.
+        assert!(RecordingsRepo::insert(&tx, &first).is_err());
+        assert!(!tx.is_autocommit(), "outer tx must remain active");
+
+        // Update of a missing recording inside the outer tx rolls back only its savepoint.
+        let err = RecordingsRepo::update(&tx, &missing).expect_err("missing row must fail");
+        assert!(matches!(err, DbError::NotFound(_)));
+        assert!(!tx.is_autocommit(), "outer tx must remain active");
+
+        tx.commit().expect("outer tx must still commit cleanly");
+        assert!(conn.is_autocommit());
+        assert_eq!(RecordingsRepo::count(&conn).unwrap(), 1);
     }
 }

@@ -11,7 +11,7 @@
   import { formatError } from '../types/errors';
   import { confirmDialog } from '../stores/confirm.svelte';
   import { pushOverlay, isTopmostOverlay } from '../stores/overlay';
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import VocabularyForm from './VocabularyForm.svelte';
   import VocabularyTable from './VocabularyTable.svelte';
   import VocabularyTestPanel from './VocabularyTestPanel.svelte';
@@ -69,16 +69,30 @@
     return CATEGORIES.find((c) => c.value === value)?.label ?? value;
   }
 
-  async function loadEntries() {
+  let loadSeq = 0;
+  let disposed = false;
+
+  onDestroy(() => {
+    disposed = true;
+    loadSeq += 1;
+  });
+
+  async function loadEntries(category: string = filterCategory) {
+    const seq = ++loadSeq;
     loading = true;
     try {
-      const cat = filterCategory === 'all' ? undefined : filterCategory;
-      entries = await listVocabularyEntries(cat);
+      const cat = category === 'all' ? undefined : category;
+      const result = await listVocabularyEntries(cat);
+      if (disposed || seq !== loadSeq) return;
+      entries = result;
     } catch (err) {
+      if (disposed || seq !== loadSeq) return;
       console.error('Failed to load vocabulary entries:', err);
       toasts.error(`Failed to load vocabulary entries: ${formatError(err)}`);
     } finally {
-      loading = false;
+      if (!disposed && seq === loadSeq) {
+        loading = false;
+      }
     }
   }
 
@@ -144,20 +158,23 @@
     }
   }
 
+  let wasOpen = false;
   $effect(() => {
-    if (open) {
-      loadEntries();
-      // `resetSignal += 1` is a read+write; without untrack the read would
-      // make this effect depend on resetSignal, and the write would then
-      // re-trigger it — pegging the JS thread and freezing the dialog.
-      untrack(() => { resetSignal += 1; });
+    const isOpen = open;
+    const cat = filterCategory;
+    if (isOpen) {
+      untrack(() => {
+        if (!wasOpen) {
+          resetSignal += 1;
+        }
+        wasOpen = true;
+        void loadEntries(cat);
+      });
+    } else {
+      wasOpen = false;
+      loadSeq += 1;
+      loading = false;
     }
-  });
-
-  $effect(() => {
-    // Reload whenever the dialog is open; reading `filterCategory` here
-    // makes this effect re-run when the category filter changes.
-    if (open && filterCategory !== undefined) loadEntries();
   });
 </script>
 

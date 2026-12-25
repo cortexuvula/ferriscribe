@@ -2,18 +2,27 @@
   import { settings } from '../../../stores/settings.svelte';
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
   async function handleBrowseStoragePath() {
-    const selected = await openDialog({
-      directory: true,
-      multiple: false,
-      title: 'Select Recording Storage Folder',
-    });
-    if (selected) {
-      await settings.updateField('storage_path', selected);
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: 'Select Recording Storage Folder',
+      });
+      if (selected) {
+        await settings.updateField('storage_path', selected);
+      }
+    } catch {
+      // settings.updateField logs and sets settings.saveError on save failure;
+      // dialog or save rejections must not become unhandled promise rejections.
     }
   }
 
   async function handleResetStoragePath() {
-    await settings.updateField('storage_path', null);
+    try {
+      await settings.updateField('storage_path', null);
+    } catch {
+      // settings.updateField logs and sets settings.saveError on save failure.
+    }
   }
 
 </script>

@@ -62,6 +62,7 @@ use medical_db::generated_drafts::{ConflictReason, GeneratedDraftsRepo, NewGener
 use tokio::sync::oneshot;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::commands::recordings_edit::{
     max_chars_for_field, persist_edited_field_in_tx, persist_synopsis_in_tx,
@@ -377,13 +378,17 @@ struct SessionRecord {
     frontier_ready: bool,
 }
 
-/// One keyed immutable registry entry. The value and the outcome live
-/// here for the whole epoch — a flush snapshots this entry; it never
-/// takes the only copy out.
+/// One keyed immutable registry entry. The envelope metadata, value digest,
+/// and terminal outcome live here for the whole epoch; the raw plaintext
+/// `value` is zeroized and cleared once the operation reaches a terminal
+/// state (`Applied`, `Stale`, `Conflict`, `Refused`) so clinical note bodies
+/// do not accumulate indefinitely in RAM. Retryable `Failed` and `Pending`
+/// entries retain their payload until settled.
 #[derive(Debug)]
 struct OpEntry {
     operation: EditOperation,
-    value: String,
+    value: Option<String>,
+    value_sha256: String,
     state: OpState,
     acknowledged: bool,
     /// Sticky: this operation reached a durable `Applied` commit at some
@@ -394,10 +399,19 @@ struct OpEntry {
     /// Completion signal for the current worker (owned by the registry,
     /// never aborted by caller cancellation).
     completion: Option<watch::Sender<bool>>,
-    /// The backend-owned save worker's join handle, retained so flush
-    /// (and diagnostics) can observe it. NEVER aborted — cancellation
-    /// of an awaiting caller must not kill the durable worker.
+    /// The backend-owned save worker's join handle while in flight; dropped
+    /// on `settle()` once the worker finishes so completed handles do not
+    /// accumulate. NEVER aborted — cancellation of an awaiting caller must
+    /// not kill the durable worker.
     worker_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for OpEntry {
+    fn drop(&mut self) {
+        if let Some(mut v) = self.value.take() {
+            v.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -457,6 +471,14 @@ struct Registry {
     frontier_flushes: Vec<tokio::task::JoinHandle<()>>,
     ops: HashMap<Uuid, OpEntry>,
     highwater: HashMap<TargetKey, i64>,
+    /// Per-target registered sequences for O(1) sequence-collision checks.
+    target_sequences: HashMap<TargetKey, HashSet<i64>>,
+    /// Highest durably `Applied` sequence per target for O(1) supersede
+    /// checks in `has_unsettled`.
+    max_applied_seq: HashMap<TargetKey, i64>,
+    /// Operations currently not in `Applied` / `Stale` state so
+    /// `has_unsettled` avoids scanning every settled op in the epoch.
+    non_settled_ops: HashSet<Uuid>,
 }
 
 /// Shared cross-writer admission key: producer publishes, editor saves,
@@ -820,8 +842,11 @@ impl EditCoordinator {
         // the envelope at save time — nothing else is trusted.)
 
         // Same op id: exact duplicate is idempotent; any difference refuses.
+        // Compare against `value_sha256` so duplicate detection still works
+        // accurately after a terminal `settle()` has zeroized `existing.value`.
+        let value_sha256 = EditOperation::value_digest(&value);
         if let Some(existing) = registry.ops.get(&operation.operation_id) {
-            if existing.operation == operation && existing.value == value {
+            if existing.operation == operation && existing.value_sha256 == value_sha256 {
                 return Ok((operation, RegisterOutcome::Duplicate));
             }
             return Err(CoordinatorError::DuplicateMismatch(operation.operation_id));
@@ -843,13 +868,11 @@ impl EditCoordinator {
         // check must run BEFORE the highwater fence or the `==` case is
         // unreachable (the owning registration already raised the
         // highwater to that sequence).
-        if registry.ops.values().any(|entry| {
-            entry.operation.session_id == operation.session_id
-                && entry.operation.recording_id == operation.recording_id
-                && entry.operation.incarnation == operation.incarnation
-                && entry.operation.field == operation.field
-                && entry.operation.sequence == operation.sequence
-        }) {
+        if registry
+            .target_sequences
+            .get(&key)
+            .is_some_and(|seqs| seqs.contains(&operation.sequence))
+        {
             return Err(CoordinatorError::SequenceCollision {
                 sequence: operation.sequence,
             });
@@ -859,11 +882,18 @@ impl EditCoordinator {
             return Ok((operation, RegisterOutcome::Stale { highwater }));
         }
         registry.highwater.insert(key, operation.sequence);
+        registry
+            .target_sequences
+            .entry(key)
+            .or_default()
+            .insert(operation.sequence);
+        registry.non_settled_ops.insert(operation.operation_id);
         registry.ops.insert(
             operation.operation_id,
             OpEntry {
                 operation,
-                value,
+                value: Some(value),
+                value_sha256,
                 state: OpState::Pending,
                 acknowledged: false,
                 committed_in_epoch: false,
@@ -1017,6 +1047,7 @@ impl EditCoordinator {
                     let entry = registry.ops.get_mut(operation_id).expect("just checked");
                     entry.completion = Some(tx);
                     entry.state = OpState::InFlight;
+                    registry.non_settled_ops.insert(*operation_id);
                     (rx, was_applied)
                 }
             }
@@ -1031,11 +1062,15 @@ impl EditCoordinator {
                 coordinator.execute_save(operation_id).await;
             })
         };
-        // Keep the handle in the registry so flush can observe it; the
-        // worker cannot be aborted by anyone (we never call abort).
+        // Keep the handle only while the worker is still in flight; if it
+        // already settled before we re-acquired the lock, drop the handle
+        // immediately so finished JoinHandles never accumulate. NEVER abort.
         {
             let mut registry = self.inner.registry.lock().await;
-            if let Some(entry) = registry.ops.get_mut(operation_id) {
+            if let Some(entry) = registry.ops.get_mut(operation_id)
+                && matches!(entry.state, OpState::InFlight)
+                && !worker.is_finished()
+            {
                 entry.worker_handle = Some(worker);
             }
         }
@@ -1100,7 +1135,7 @@ impl EditCoordinator {
     /// await. DB work: per-target admission → short transaction.
     async fn execute_save(&self, operation_id: Uuid) {
         // Snapshot under a short hold.
-        let (operation, value, committed_in_epoch) = {
+        let (operation, mut value, value_sha256, committed_in_epoch) = {
             let registry = self.inner.registry.lock().await;
             let Some(entry) = registry.ops.get(&operation_id) else {
                 return;
@@ -1108,6 +1143,7 @@ impl EditCoordinator {
             (
                 entry.operation,
                 entry.value.clone(),
+                entry.value_sha256.clone(),
                 entry.committed_in_epoch,
             )
         };
@@ -1204,9 +1240,21 @@ impl EditCoordinator {
         let now_rfc3339 = (self.inner.clock)();
         let db = Arc::clone(&self.inner.db);
         let op = operation;
-        let value_for_db = value.clone();
+        let mut value_for_db = value.take();
+        let sha_for_db = value_sha256;
         let result = tokio::task::spawn_blocking(move || {
-            Self::durable_apply(&db, &op, &value_for_db, committed_in_epoch, &now_rfc3339)
+            let out = Self::durable_apply(
+                &db,
+                &op,
+                value_for_db.as_deref(),
+                &sha_for_db,
+                committed_in_epoch,
+                &now_rfc3339,
+            );
+            if let Some(mut v) = value_for_db.take() {
+                v.zeroize();
+            }
+            out
         })
         .await;
 
@@ -1281,7 +1329,8 @@ impl EditCoordinator {
     fn durable_apply(
         db: &Arc<medical_db::Database>,
         operation: &EditOperation,
-        value: &str,
+        value: Option<&str>,
+        value_sha256: &str,
         committed_in_epoch: bool,
         now_rfc3339: &str,
     ) -> Result<OpState, Box<OpState>> {
@@ -1304,13 +1353,13 @@ impl EditCoordinator {
 
         // 1. Durable receipt reconciliation FIRST (after session auth,
         //    which the caller did). An exact prior commit replays its
-        //    original receipt with NO second write.
+        //    original receipt with NO second write — using the retained
+        //    `value_sha256` even after the plaintext body was zeroized.
         match EditReceiptRepo::find_by_operation_id(&tx, &operation.operation_id) {
             Ok(Some(stored)) => {
-                let digest = EditOperation::value_digest(value);
                 let candidate = EditReceipt {
                     operation: *operation,
-                    value_digest: digest,
+                    value_digest: value_sha256.to_owned(),
                     result_generation: stored.result_generation,
                     outcome: ReceiptOutcome::Applied,
                 };
@@ -1435,6 +1484,14 @@ impl EditCoordinator {
         // 3. The production editor primitive — the SAME in-transaction
         //    core the legacy wrapper uses (six columns + logical
         //    synopsis with original caps/clear/sibling semantics).
+        let Some(value) = value else {
+            return Ok(OpState::Refused {
+                reason: format!(
+                    "operation {} has no retained payload; cannot apply",
+                    operation.operation_id
+                ),
+            });
+        };
         let owned_value = if value.is_empty() {
             None
         } else {
@@ -1465,7 +1522,7 @@ impl EditCoordinator {
         // 4. Receipt INSERT in the SAME transaction.
         let receipt = EditReceipt {
             operation: *operation,
-            value_digest: EditOperation::value_digest(value),
+            value_digest: value_sha256.to_owned(),
             result_generation: operation.expected_generation + 1,
             outcome: ReceiptOutcome::Applied,
         };
@@ -1518,26 +1575,73 @@ impl EditCoordinator {
         Ok(OpState::Applied(receipt))
     }
 
-    /// Record a terminal state and wake every waiter. The value and
-    /// handles stay in the registry — nothing is evicted.
+    /// Record a terminal (or retryable `Failed`) state and wake every waiter.
+    /// Terminal entries (`Applied`, `Stale`, `Conflict`, `Refused`) zeroize
+    /// and clear their plaintext `value` (retaining `value_sha256` for
+    /// duplicate checks and receipt replay), and finished `worker_handle`s
+    /// are dropped so neither PHI nor task handles accumulate over long
+    /// sessions. Retryable `Failed` entries retain `value` for in-process
+    /// retry.
     async fn settle(&self, operation_id: Uuid, state: OpState, _keep: Option<()>) {
         let completion = {
             let mut registry = self.inner.registry.lock().await;
-            let Some(entry) = registry.ops.get_mut(&operation_id) else {
-                return;
+            let (key, sequence, is_applied, is_settled_clean) = {
+                let Some(entry) = registry.ops.get_mut(&operation_id) else {
+                    return;
+                };
+                if matches!(entry.state, OpState::Applied(_))
+                    && !matches!(state, OpState::Applied(_))
+                {
+                    // Never overwrite a durable outcome with a weaker one
+                    // (a duplicate worker raced this entry).
+                } else {
+                    entry.state = state;
+                }
+                let is_applied = matches!(entry.state, OpState::Applied(_));
+                if is_applied {
+                    // Sticky for the whole epoch: later saves of this
+                    // operation are durable-receipt reconciliations.
+                    entry.committed_in_epoch = true;
+                }
+                let is_settled_clean =
+                    matches!(entry.state, OpState::Applied(_) | OpState::Stale { .. });
+                let is_terminal_value = matches!(
+                    entry.state,
+                    OpState::Applied(_)
+                        | OpState::Stale { .. }
+                        | OpState::Conflict { .. }
+                        | OpState::Refused { .. }
+                );
+                if is_terminal_value && let Some(mut v) = entry.value.take() {
+                    v.zeroize();
+                }
+                // Drop the finished worker handle on settle (the task calling
+                // `settle` is about to exit; dropping a JoinHandle never aborts).
+                drop(entry.worker_handle.take());
+                let key = TargetKey {
+                    session_id: entry.operation.session_id,
+                    recording_id: entry.operation.recording_id,
+                    incarnation: entry.operation.incarnation,
+                    field: entry.operation.field,
+                };
+                (key, entry.operation.sequence, is_applied, is_settled_clean)
             };
-            if matches!(entry.state, OpState::Applied(_)) && !matches!(state, OpState::Applied(_)) {
-                // Never overwrite a durable outcome with a weaker one
-                // (a duplicate worker raced this entry).
+            if is_applied {
+                registry
+                    .max_applied_seq
+                    .entry(key)
+                    .and_modify(|max| *max = (*max).max(sequence))
+                    .or_insert(sequence);
+            }
+            if is_settled_clean {
+                registry.non_settled_ops.remove(&operation_id);
             } else {
-                entry.state = state;
+                registry.non_settled_ops.insert(operation_id);
             }
-            if matches!(entry.state, OpState::Applied(_)) {
-                // Sticky for the whole epoch: later saves of this
-                // operation are durable-receipt reconciliations.
-                entry.committed_in_epoch = true;
-            }
-            entry.completion.take()
+            registry
+                .ops
+                .get_mut(&operation_id)
+                .and_then(|entry| entry.completion.take())
         };
         if let Some(tx) = completion {
             let _ = tx.send(true);
@@ -2634,7 +2738,8 @@ mod tests {
                         sequence: 1,
                         expected_generation: 0,
                     },
-                    value: String::new(),
+                    value: Some(String::new()),
+                    value_sha256: EditOperation::value_digest(""),
                     state: OpState::InFlight,
                     acknowledged: false,
                     committed_in_epoch: false,
@@ -2715,5 +2820,204 @@ mod tests {
         drop(pre2);
         assert_eq!(co.outstanding_reservations(), 0);
         assert_eq!(co.outstanding_publish_reservations(), 0);
+    }
+
+    /// Item #36 regression: terminal `settle()` zeroizes/clears `entry.value`
+    /// and drops `worker_handle` while preserving `value_sha256` for duplicate
+    /// checks and durable-receipt replay; retryable `Failed` retains its
+    /// payload; per-target sequence indices power collision and `has_unsettled`.
+    #[tokio::test]
+    async fn terminal_settle_zeroizes_value_drops_worker_handle_and_indexes_sequences() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let mut rec = medical_core::types::recording::Recording::new(
+            "phi-cleanup.wav",
+            std::path::PathBuf::from("/tmp/phi-cleanup.wav"),
+        );
+        rec.soap_note = Some("initial".into());
+        let incarnation = {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+            ContentIdentityRepo::snapshot(&conn, &rec.id)
+                .unwrap()
+                .incarnation
+        };
+
+        let co = EditCoordinator::new(Arc::clone(&db));
+        let ctx = TrustedContext {
+            webview_label: "main".into(),
+        };
+        let session = co.begin_session(&ctx).await.unwrap();
+        let secret_note = "Subjective: confidential PHI clinical note body";
+        let op1_id = Uuid::new_v4();
+        let req1 = RegisterRequest {
+            operation_id: op1_id,
+            app_epoch: session.app_epoch,
+            session_id: session.session_id,
+            recording_id: rec.id,
+            incarnation,
+            field: ContentField::SoapNote,
+            sequence: "1".into(),
+            expected_generation: "0".into(),
+            value: secret_note.into(),
+        };
+        let (_op1, outcome) = co.register_operation(&ctx, req1.clone()).await.unwrap();
+        assert_eq!(outcome, RegisterOutcome::Accepted);
+
+        let save1 = co.save_operation(&ctx, &op1_id).await.unwrap();
+        assert!(matches!(save1, SaveOutcome::Applied(_)));
+
+        // Terminal Applied: plaintext cleared, worker_handle dropped, sha256 retained.
+        {
+            let registry = co.inner.registry.lock().await;
+            let entry = registry.ops.get(&op1_id).expect("op1 present");
+            assert!(
+                entry.value.is_none(),
+                "terminal Applied entry must zeroize and clear plaintext value"
+            );
+            assert!(
+                entry.worker_handle.is_none(),
+                "settled entry must drop finished worker_handle"
+            );
+            assert_eq!(entry.value_sha256, EditOperation::value_digest(secret_note));
+            assert!(!registry.non_settled_ops.contains(&op1_id));
+        }
+
+        // Duplicate registration still matches via `value_sha256` after value clear;
+        // mismatched value is rejected with DuplicateMismatch.
+        let (_, dup) = co.register_operation(&ctx, req1.clone()).await.unwrap();
+        assert_eq!(dup, RegisterOutcome::Duplicate);
+        let mut mismatch = req1.clone();
+        mismatch.value = "tampered note".into();
+        assert!(matches!(
+            co.register_operation(&ctx, mismatch).await,
+            Err(CoordinatorError::DuplicateMismatch(id)) if id == op1_id
+        ));
+
+        // Durable-receipt replay still succeeds after `entry.value` was cleared!
+        let replay = co.save_operation(&ctx, &op1_id).await.unwrap();
+        assert!(
+            matches!(replay, SaveOutcome::Replayed(_)),
+            "re-saving settled op must replay durable receipt via value_sha256, got {replay:?}"
+        );
+
+        // Sequence collision uses the per-target `target_sequences` index.
+        let mut collision = req1.clone();
+        collision.operation_id = Uuid::new_v4();
+        assert!(matches!(
+            co.register_operation(&ctx, collision).await,
+            Err(CoordinatorError::SequenceCollision { sequence: 1 })
+        ));
+
+        // Conflict (terminal) clears value; a newer Applied op on the same
+        // target supersedes the historical conflict in `has_unsettled` via
+        // `max_applied_seq`.
+        let op2_conflict_id = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: op2_conflict_id,
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: rec.id,
+                incarnation,
+                field: ContentField::SoapNote,
+                sequence: "2".into(),
+                expected_generation: "0".into(), // stale gen -> Conflict
+                value: "conflicting PHI".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let save2 = co.save_operation(&ctx, &op2_conflict_id).await.unwrap();
+        assert!(matches!(
+            save2,
+            SaveOutcome::Conflict {
+                current_generation: 1
+            }
+        ));
+        {
+            let registry = co.inner.registry.lock().await;
+            let entry = registry.ops.get(&op2_conflict_id).unwrap();
+            assert!(
+                entry.value.is_none(),
+                "terminal Conflict entry must zeroize and clear plaintext value"
+            );
+            assert!(entry.worker_handle.is_none());
+        }
+
+        // Newer seq 3 applies cleanly and updates `max_applied_seq` -> frontier can commit!
+        let op3_id = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: op3_id,
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: rec.id,
+                incarnation,
+                field: ContentField::SoapNote,
+                sequence: "3".into(),
+                expected_generation: "1".into(),
+                value: "reconciled note".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            co.save_operation(&ctx, &op3_id).await.unwrap(),
+            SaveOutcome::Applied(_)
+        ));
+        co.ready_frontier(&ctx, session.session_id).await.unwrap();
+        let (attempt, owner) = co.begin_frontier().await.unwrap();
+        assert!(owner);
+        co.acknowledge_frontier(&ctx, attempt).await.unwrap();
+        co.commit_frontier(attempt).await.expect(
+            "newer Applied seq 3 must supersede historical Conflict seq 2 via max_applied_seq",
+        );
+
+        // Retryable `Failed` must retain its value so in-process retry still works.
+        let op_fail_id = Uuid::new_v4();
+        {
+            let mut registry = co.inner.registry.lock().await;
+            registry.ops.insert(
+                op_fail_id,
+                OpEntry {
+                    operation: EditOperation {
+                        operation_id: op_fail_id,
+                        session_id: session.session_id,
+                        app_epoch: session.app_epoch,
+                        recording_id: rec.id,
+                        incarnation,
+                        field: ContentField::SoapNote,
+                        sequence: 4,
+                        expected_generation: 2,
+                    },
+                    value: Some("retryable payload".into()),
+                    value_sha256: EditOperation::value_digest("retryable payload"),
+                    state: OpState::InFlight,
+                    acknowledged: false,
+                    committed_in_epoch: false,
+                    completion: None,
+                    worker_handle: None,
+                },
+            );
+        }
+        co.settle(
+            op_fail_id,
+            OpState::Failed {
+                reason: "transient sqlite busy".into(),
+            },
+            None,
+        )
+        .await;
+        {
+            let registry = co.inner.registry.lock().await;
+            let entry = registry.ops.get(&op_fail_id).unwrap();
+            assert_eq!(
+                entry.value.as_deref(),
+                Some("retryable payload"),
+                "retryable Failed entry must retain payload for retry"
+            );
+        }
     }
 }

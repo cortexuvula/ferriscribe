@@ -700,10 +700,18 @@ pub async fn translation_capture_start(
     // feedback cannot contaminate the new utterance.
     stop_tts_if_initialized(&state).await;
 
-    // Atomically claim the shared capture slot (same flag as medical
-    // recordings — the two are mutually exclusive).
+    // Atomically re-check the exit gate and claim the shared capture slot
+    // (same flag as medical recordings — the two are mutually exclusive, and
+    // re-checking under `recording_active` closes the TOCTOU window against
+    // coordinated quit/restart).
     {
         let mut active = state.recording_active.lock().await;
+        if crate::commands::restart::exit_committed() {
+            warn!("Refusing to start translation capture: app exit is in progress");
+            return Err(AppError::audio(
+                "The app is restarting or quitting — try again in a moment".to_string(),
+            ));
+        }
         if *active {
             return Err(AppError::audio(
                 "Audio capture is already in progress".to_string(),
@@ -1619,6 +1627,20 @@ mod tests {
         assert!(
             gate < claim,
             "the exit gate must run BEFORE the capture slot is claimed"
+        );
+        // And re-check `exit_committed()` AGAIN while holding
+        // `recording_active.lock().await` before setting `*active = true` to
+        // close the TOCTOU window against coordinated quit/restart.
+        let after_claim = &start_fn[claim..];
+        let recheck = after_claim
+            .find("crate::commands::restart::exit_committed()")
+            .expect("capture_start must re-check exit_committed() under recording_active lock");
+        let set_active = after_claim
+            .find("*active = true;")
+            .expect("capture_start must set *active = true");
+        assert!(
+            recheck < set_active,
+            "exit_committed() re-check under lock must precede `*active = true`"
         );
     }
 

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -41,8 +41,57 @@ impl Drop for DownloadSlotGuard<'_> {
     }
 }
 
+/// Owned `'static` variant of [`DownloadSlotGuard`] that moves into spawned
+/// download tasks so caller disconnect / future cancellation cannot release
+/// the slot prematurely while the background task is still running.
+pub(crate) struct OwnedDownloadSlotGuard {
+    registry: Arc<ModelDownloadRegistry>,
+    model_id: String,
+    token: CancellationToken,
+}
+
+impl OwnedDownloadSlotGuard {
+    pub(crate) fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+}
+
+impl Drop for OwnedDownloadSlotGuard {
+    fn drop(&mut self) {
+        match self.registry.active.lock() {
+            Ok(mut map) => {
+                map.remove(&self.model_id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(&self.model_id);
+            }
+        }
+    }
+}
+
 impl ModelDownloadRegistry {
     pub(crate) fn try_acquire(&self, model_id: &str) -> AppResult<DownloadSlotGuard<'_>> {
+        let token = self.insert_slot(model_id)?;
+        Ok(DownloadSlotGuard {
+            registry: self,
+            model_id: model_id.to_string(),
+            token,
+        })
+    }
+
+    pub(crate) fn try_acquire_owned(
+        self: &Arc<Self>,
+        model_id: &str,
+    ) -> AppResult<OwnedDownloadSlotGuard> {
+        let token = self.insert_slot(model_id)?;
+        Ok(OwnedDownloadSlotGuard {
+            registry: Arc::clone(self),
+            model_id: model_id.to_string(),
+            token,
+        })
+    }
+
+    fn insert_slot(&self, model_id: &str) -> AppResult<CancellationToken> {
         let mut map = self
             .active
             .lock()
@@ -54,11 +103,7 @@ impl ModelDownloadRegistry {
         }
         let token = CancellationToken::new();
         map.insert(model_id.to_string(), token.clone());
-        Ok(DownloadSlotGuard {
-            registry: self,
-            model_id: model_id.to_string(),
-            token,
-        })
+        Ok(token)
     }
 
     pub(crate) fn cancel(&self, model_id: &str) -> AppResult<bool> {
@@ -73,11 +118,36 @@ impl ModelDownloadRegistry {
             Ok(false)
         }
     }
+
+    /// Cancel every in-flight model download (used by coordinated quit/restart
+    /// so active downloads abort cleanly instead of starving shutdown).
+    pub(crate) fn cancel_all(&self) -> usize {
+        let map = self.active.lock().unwrap_or_else(|e| {
+            tracing::warn!(
+                poisoned = true,
+                "model download cancel registry poisoned; recovering"
+            );
+            e.into_inner()
+        });
+        let mut count = 0;
+        for token in map.values() {
+            if !token.is_cancelled() {
+                token.cancel();
+                count += 1;
+            }
+        }
+        count
+    }
 }
 
-fn model_download_registry() -> &'static ModelDownloadRegistry {
-    static REGISTRY: OnceLock<ModelDownloadRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(ModelDownloadRegistry::default)
+pub(crate) fn model_download_registry() -> &'static Arc<ModelDownloadRegistry> {
+    static REGISTRY: OnceLock<Arc<ModelDownloadRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Arc::new(ModelDownloadRegistry::default()))
+}
+
+/// Cancel every active model download registered in the process-wide registry.
+pub(crate) fn cancel_all_model_downloads() -> usize {
+    model_download_registry().cancel_all()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -254,19 +324,22 @@ pub async fn download_model(
     if stt_models::COHERE_MODEL_IDS.contains(&model_id.as_str())
         || model_id == stt_models::COHERE_RUNTIME_ID
     {
-        let slot = model_download_registry().try_acquire(&model_id)?;
-        let cancel = slot.token();
+        let slot = model_download_registry().try_acquire_owned(&model_id)?;
         let owner = app.clone();
         let id = model_id.clone();
-        // The owning task keeps lifecycle/inference guards through publication
-        // even when the IPC caller disconnects while extraction is blocking.
+        // Move the owned slot guard into the spawned task so caller
+        // disconnect cannot release the slot while download/extraction is
+        // still running. Hold `sharing_lifecycle` ONLY for the brief
+        // pre-check — never across multi-minute HTTP download/extraction
+        // (which previously starved Quit/Close/Restart's `stop_sharing_inner`).
+        // `download_cohere_cancellable` already serializes its final atomic
+        // rename + receipt publish under `COHERE_LOCK.write()`.
         tokio::spawn(async move {
             use tauri::Manager;
+            let _slot = slot;
+            let cancel = _slot.token();
             let state = owner.state::<AppState>();
-            let _lifecycle = state.sharing_lifecycle.lock().await;
-            if let Some(service) = state.sharing.read().await.as_ref() {
-                ensure_sharing_cohere_mutation_allowed(service.config(), &id)?;
-            }
+            check_cohere_download_allowed_under_lifecycle(&state, &id).await?;
             let mid = id.clone();
             let emitter = owner.clone();
             stt_models::download_cohere_cancellable(
@@ -443,6 +516,20 @@ pub(crate) async fn delete_cohere_model(state: &AppState, model_id: &str) -> App
     })
     .await
     .map_err(|e| AppError::stt_provider(e.to_string()))
+}
+
+/// Hold `sharing_lifecycle` ONLY for the brief pre-check ensuring Office
+/// Sharing is not currently serving `id`, then immediately release the lock
+/// before network download/extraction begins.
+pub(crate) async fn check_cohere_download_allowed_under_lifecycle(
+    state: &AppState,
+    id: &str,
+) -> AppResult<()> {
+    let _lifecycle = state.sharing_lifecycle.lock().await;
+    if let Some(service) = state.sharing.read().await.as_ref() {
+        ensure_sharing_cohere_mutation_allowed(service.config(), id)?;
+    }
+    Ok(())
 }
 
 fn ensure_sharing_cohere_mutation_allowed(
@@ -954,5 +1041,75 @@ mod cohere_delete_tests {
                 .expect_err("concurrent community-1 download must be rejected");
         assert!(matches!(dup, AppError::InvalidInput(_)));
         drop(slot);
+    }
+
+    #[tokio::test]
+    async fn model_download_registry_cancel_all_and_owned_slot_guard_survive_caller_drop() {
+        let registry = std::sync::Arc::new(ModelDownloadRegistry::default());
+        assert_eq!(registry.cancel_all(), 0);
+
+        let slot_a = registry.try_acquire("base").expect("acquire base");
+        let token_a = slot_a.token();
+
+        let owned_b = registry
+            .try_acquire_owned("cohere-transcribe-2.0")
+            .expect("acquire owned cohere");
+        let token_b = owned_b.token();
+
+        // Spawn a background task owning `owned_b` and drop its JoinHandle
+        // (simulating an IPC caller disconnect mid-download). The slot must
+        // stay occupied until the spawned task actually exits.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _guard = owned_b;
+            _guard.token().cancelled().await;
+            let _ = done_tx.send(());
+        });
+        drop(handle);
+
+        // Concurrent re-acquire must still be rejected while the detached task runs.
+        assert!(
+            registry.try_acquire("cohere-transcribe-2.0").is_err(),
+            "owned slot guard must remain active after caller drops JoinHandle"
+        );
+
+        // `cancel_all()` signals every active download and returns the count.
+        assert_eq!(registry.cancel_all(), 2);
+        assert!(token_a.is_cancelled());
+        assert!(token_b.is_cancelled());
+        // Second call is idempotent (already-cancelled tokens are not recounted).
+        assert_eq!(registry.cancel_all(), 0);
+
+        // Once the spawned task wakes and exits, its owned guard releases the slot.
+        done_rx
+            .await
+            .expect("detached task must observe cancel_all");
+        tokio::task::yield_now().await;
+        assert!(
+            registry.try_acquire("cohere-transcribe-2.0").is_ok(),
+            "owned slot must release once the spawned task finishes"
+        );
+        drop(slot_a);
+    }
+
+    #[tokio::test]
+    async fn cohere_download_precheck_releases_sharing_lifecycle_lock_immediately() {
+        let (state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                AppConfig::default(),
+                "synthetic",
+            )
+            .await;
+
+        check_cohere_download_allowed_under_lifecycle(&state, stt_models::COHERE_RUNTIME_ID)
+            .await
+            .expect("precheck succeeds when sharing is inactive");
+
+        // `sharing_lifecycle` must NOT remain locked after the pre-check returns
+        // (so downloads/extractions never starve `stop_sharing_inner` during quit).
+        assert!(
+            state.sharing_lifecycle.try_lock().is_ok(),
+            "sharing_lifecycle must be released immediately after pre-check"
+        );
     }
 }
