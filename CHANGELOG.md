@@ -9,6 +9,18 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.96.5] — 2026-12-24 — Linux local OS read-aloud TTS in Translate
+
+### Added
+- **Runtime-probed Linux local OS speech synthesis (`crates/tts-providers/src/linux_tts.rs`, `crates/tts-providers/src/local_tts.rs`, `crates/tts-providers/Cargo.toml`, `src-tauri/Cargo.toml`):**
+  Enabled `local-tts` on Linux builds without pulling in `tts` or `libspeechd` (`speech-dispatcher-sys`) at compile or link time (keeping Linux builds and AppImages portable). Probes installed local speech engines at runtime in order `spd-say` → `espeak-ng` → `espeak` (with bounded 5 s probe timeouts), parses voice tables and normalizes Mandarin (`cmn`/`zh-cmn` → `zh-CN`) for strict matching across all 16 Translate languages, delivers text strictly via `stdin` (never CLI argv) with `stdout`/`stderr` redirected to `/dev/null` and `spd-say -e` inline `!-!` SSIP escapes neutralized, supports non-blocking playback with instant `stop()` / `Drop` cleanup, and returns an actionable install hint (`espeak-ng` or `speech-dispatcher`) when no Linux engine is present without caching initialization failure.
+
+### Fixed
+- **Translate tab Linux read-aloud UI (`src/lib/pages/TranslateTab.svelte`, `src/lib/pages/TranslateTab.test.ts`, `src/lib/stores/translation.test.ts`):**
+  Removed the obsolete Linux suppression of the `" (or hear, with 🔊)"` welcome hint, improved `.error-banner` wrapping for multi-line missing-engine install instructions, and added unit tests covering Linux read-aloud rendering and error/retry recovery.
+- **CI Linux TTS lint coverage (`.github/workflows/ci.yml`):**
+  Removed the obsolete `libspeechd-dev` install from the Linux `lint` job and lint-gated both the default stub and `--features local-tts` builds of `medical-tts-providers`.
+
 ## [0.96.4] — 2026-12-24 — Codebase-wide stability hardening
 
 Addresses all 41 verified findings (plus 2 library-only items) from a full
