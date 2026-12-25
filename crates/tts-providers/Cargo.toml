@@ -5,7 +5,7 @@ edition.workspace = true
 
 [features]
 default = []
-local-tts = ["tts"]
+local-tts = ["dep:tts"]
 
 [dependencies]
 medical-core = { path = "../core" }
@@ -15,6 +15,12 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
+
+# The `tts` crate is only used on non-Linux platforms (macOS AVFoundation,
+# Windows WinRT). On Linux, `tts` unconditionally pulls in `speech-dispatcher-sys`
+# (`libspeechd-dev` build headers + dynamic `libspeechd.so` link), so Linux
+# uses our zero-C-dependency runtime CLI backend (`linux_tts.rs`) instead.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 tts = { version = "0.26", optional = true }
 
 [dev-dependencies]

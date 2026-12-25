@@ -77,7 +77,7 @@ jobs:
       - name: Install Linux deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libssl-dev pkg-config libdbus-1-dev libpipewire-0.3-dev libclang-dev libxcb1-dev libxrandr-dev libwayland-dev libegl-dev libgbm-dev libspeechd-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libssl-dev pkg-config libdbus-1-dev libpipewire-0.3-dev libclang-dev libxcb1-dev libxrandr-dev libwayland-dev libegl-dev libgbm-dev
       - name: Stage backup sidecar (debug)
         # tauri-build validates externalBin existence at COMPILE time;
         # stage a debug build (reuses this job's dev artifacts).
@@ -99,13 +99,13 @@ jobs:
         # aren't relevant to the workspace lint gate. `--all-targets` includes
         # tests/examples so we catch lint regressions in test code too.
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: cargo clippy local-tts feature (-D warnings)
-        # The `local-tts` feature is off by default and pulled in by nothing,
-        # so the workspace-wide clippy pass never compiles it — it rotted
-        # unnoticed before this gate existed. On Linux the tts crate pulls in
-        # speech-dispatcher-sys, whose build script pkg-configs libspeechd —
-        # hence the libspeechd-dev apt above.
-        run: cargo clippy -p medical-tts-providers --all-targets --features local-tts -- -D warnings
+      - name: cargo clippy medical-tts-providers (stub + local-tts, -D warnings)
+        # Workspace-wide clippy unifies `local-tts` ON via `src-tauri`, so lint
+        # both the default (stub) build and the `local-tts` Linux CLI backend
+        # explicitly (zero libspeechd-dev needed).
+        run: |
+          cargo clippy -p medical-tts-providers --all-targets -- -D warnings
+          cargo clippy -p medical-tts-providers --all-targets --features local-tts -- -D warnings
 
   test:
     strategy:

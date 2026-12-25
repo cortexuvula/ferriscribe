@@ -15,9 +15,6 @@
   import { copyToClipboard } from '../utils/clipboard';
   import { formatMinsSecs, formatTimestamp } from '../utils/format';
 
-  const isLinux =
-    typeof navigator !== 'undefined' && /linux/i.test(navigator.userAgent);
-
   let messagesEl: HTMLDivElement | undefined = $state();
   let userNearBottom = $state(true);
   let typedInput = $state('');
@@ -434,7 +431,7 @@
         <p>
           Talk with a patient who speaks another language: tap who is
           speaking, and their words are transcribed and translated for the
-          other person to read{isLinux ? '' : ' (or hear, with 🔊)'}. Nothing is saved — the
+          other person to read (or hear, with 🔊). Nothing is saved — the
           conversation lives only in this session.
         </p>
         {#if !draftPatientLang}
@@ -995,6 +992,7 @@
     margin: 0 12px 4px;
     padding: 8px 12px;
     font-size: 12px;
+    line-height: 1.4;
     color: var(--danger-text);
     background-color: var(--danger-bg);
     border: 1px solid var(--danger);
@@ -1003,6 +1001,7 @@
 
   .error-dismiss {
     margin-left: auto;
+    flex-shrink: 0;
     background: transparent;
     border: none;
     color: inherit;

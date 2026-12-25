@@ -4,8 +4,10 @@
 //! (defined in `medical-core`) for the OS-native speech engine:
 //!
 //! - [`local_tts::LocalTtsProvider`] — uses the OS-native speech engine
-//!   (feature-gated behind `local-tts`). **Does not return audio bytes**;
-//!   audio is played directly through the system speakers.
+//!   (feature-gated behind `local-tts`: AVFoundation on macOS, WinRT on Windows,
+//!   and runtime-probed local CLI engines `spd-say`/`espeak-ng`/`espeak` on
+//!   Linux with zero `libspeechd` build/link dependencies). **Does not return
+//!   audio bytes**; audio is played directly through the system speakers.
 //!
 //! AGENTS.md forbids hosted AI APIs (OpenAI, Anthropic, ElevenLabs, etc.).
 //! A previous cloud TTS provider was removed to comply; only local TTS
@@ -17,6 +19,7 @@
 //!
 //! [`TtsProvider`]: medical_core::traits::TtsProvider
 
+pub(crate) mod linux_tts;
 pub mod local_tts;
 
 use thiserror::Error;
