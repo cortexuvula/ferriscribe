@@ -142,29 +142,45 @@ async fn run_cli(
     if cancel.is_cancelled() {
         return Err(AppError::Cancelled);
     }
-    let mut child = tokio::process::Command::new(executable)
-        .current_dir(
-            executable
-                .parent()
-                .ok_or_else(|| AppError::stt_provider("Invalid Cohere runtime path"))?,
-        )
-        .arg("--model-dir")
-        .arg(model_path)
-        .args([
-            "--transcript-mode",
-            "verbatim",
-            "--word-timestamps",
-            "-l",
-            language,
-            "/dev/stdin",
-        ])
-        .env("RUST_LOG", "off")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| AppError::stt_provider("Cannot launch Cohere runtime"))?;
+    let work_dir = executable
+        .parent()
+        .ok_or_else(|| AppError::stt_provider("Invalid Cohere runtime path"))?;
+    let mut child = {
+        let mut attempts = 0u8;
+        loop {
+            match tokio::process::Command::new(executable)
+                .current_dir(work_dir)
+                .arg("--model-dir")
+                .arg(model_path)
+                .args([
+                    "--transcript-mode",
+                    "verbatim",
+                    "--word-timestamps",
+                    "-l",
+                    language,
+                    "/dev/stdin",
+                ])
+                .env("RUST_LOG", "off")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(child) => break child,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    if cancel.is_cancelled() {
+                        return Err(AppError::Cancelled);
+                    }
+                }
+                Err(_) => return Err(AppError::stt_provider("Cannot launch Cohere runtime")),
+            }
+        }
+    };
     let mut stdin = child
         .stdin
         .take()
@@ -628,7 +644,10 @@ printf 'Synthetic test.\n 0.00 0.25 Synthetic\n 0.25 0.50 test.\n'
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("timed out"));
+        assert!(
+            error.to_string().contains("timed out"),
+            "expected timeout error, got: {error}"
+        );
         assert_child_exited(&_dir.path().join("child.pid")).await;
     }
 
