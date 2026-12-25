@@ -1604,6 +1604,42 @@ async fn spawn_boot_file_sweeps_with_retry_delay<F: std::future::Future<Output =
     info!("boot encryption still busy; deferring to retention tick");
 }
 
+/// Async post-tick cleanup after a retention sweep permanently purges
+/// recordings: evicts unsettled edit operations from the async
+/// `EditCoordinator` registry (#28.1), clears any matching legacy
+/// `pending_edit` (#6-MED-8), and pushes purged refs to the paired server
+/// (#6-HIGH-4).
+async fn post_retention_purge_cleanup(
+    db: &Arc<Database>,
+    edit_coordinator: Option<&Arc<crate::edit_coordinator::EditCoordinator>>,
+    pending_edit: Option<&Arc<tokio::sync::Mutex<Option<crate::state::PendingEdit>>>>,
+    http_client: Option<&Arc<reqwest::Client>>,
+    purged_ids: Vec<Uuid>,
+) {
+    if purged_ids.is_empty() {
+        return;
+    }
+    // #28.1: evict in-memory edit operations in the async registry for
+    // permanently purged recordings so purged PHI is zeroized and exit
+    // barriers cannot permanently deadlock.
+    if let Some(co) = edit_coordinator {
+        co.evict_purged_edit_operations(&purged_ids).await;
+    }
+    // #6-MED-8: clear legacy pending_edit if it matches a purged recording.
+    if let Some(pe) = pending_edit {
+        crate::state::clear_pending_edit_for_purged(pe, &purged_ids).await;
+    }
+    // #6-HIGH-4: best-effort push of purged refs to paired server so
+    // auto-purges propagate promptly.
+    if let Some(http) = http_client {
+        crate::commands::content_sync::spawn_purged_push_if_paired(
+            Arc::clone(db),
+            Arc::clone(http),
+            purged_ids,
+        );
+    }
+}
+
 /// Spawn the periodic sweeper: first tick 5 minutes after boot, then daily.
 /// Machines that are powered off overnight (most clinician laptops) never
 /// accumulate 24h of uptime, so sleeping a full day BEFORE the first tick
@@ -1646,23 +1682,14 @@ pub fn spawn_retention_sweeper(
             .await
             {
                 Ok(outcome) => {
-                    if !outcome.purged_ids.is_empty() {
-                        // #6-MED-8: clear legacy pending_edit if it matches a
-                        // purged recording.
-                        if let Some(ref pe) = pending_edit {
-                            crate::state::clear_pending_edit_for_purged(pe, &outcome.purged_ids)
-                                .await;
-                        }
-                        // #6-HIGH-4: best-effort push of purged refs to paired
-                        // server so auto-purges propagate promptly.
-                        if let Some(ref http) = http_client {
-                            crate::commands::content_sync::spawn_purged_push_if_paired(
-                                Arc::clone(&db),
-                                Arc::clone(http),
-                                outcome.purged_ids,
-                            );
-                        }
-                    }
+                    post_retention_purge_cleanup(
+                        &db,
+                        edit_coordinator.as_ref(),
+                        pending_edit.as_ref(),
+                        http_client.as_ref(),
+                        outcome.purged_ids,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -4720,5 +4747,86 @@ mod tests {
 
         let outcome = refresh_backup_sidecar_with(&data_dir, Some(&plist), Some(&bundled));
         assert_eq!(outcome, BackupSidecarRefreshOutcome::Failed);
+    }
+
+    /// #28.1 regression: the async post-retention-purge cleanup block in
+    /// `sweeps.rs` must evict unsettled edit operations from `EditCoordinator`
+    /// alongside clearing legacy `pending_edit`, unblocking the closing
+    /// frontier after the background retention sweeper purges a recording.
+    #[tokio::test]
+    async fn post_retention_purge_cleanup_evicts_edit_operations_and_unblocks_frontier() {
+        use crate::edit_coordinator::{EditCoordinator, RegisterRequest, TrustedContext};
+        use medical_db::content_identity::{ContentField, ContentIdentityRepo};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let co = Arc::new(EditCoordinator::new(Arc::clone(&db)));
+
+        let rec = Recording::new("aged-trash.wav", tmp.path().join("aged-trash.wav"));
+        let inc = {
+            let conn = db.conn().unwrap();
+            RecordingsRepo::insert(&conn, &rec).unwrap();
+            let inc = ContentIdentityRepo::snapshot(&conn, &rec.id)
+                .unwrap()
+                .incarnation;
+            seed_aged_tombstone(&conn, &rec, 45);
+            inc
+        };
+
+        let ctx = TrustedContext {
+            webview_label: "main".into(),
+        };
+        let session = co.begin_session(&ctx).await.unwrap();
+        co.ready_frontier(&ctx, session.session_id).await.unwrap();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: Uuid::new_v4(),
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: rec.id,
+                incarnation: inc,
+                field: ContentField::SoapNote,
+                sequence: "1".into(),
+                expected_generation: "0".into(),
+                value: "unsettled edit PHI on aged trashed recording".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let pending_edit = Arc::new(tokio::sync::Mutex::new(Some(crate::state::PendingEdit {
+            recording_id: rec.id.to_string(),
+            field: "soap_note".into(),
+            value: "legacy pending PHI".into(),
+        })));
+
+        // Sync retention tick purges the aged tombstone.
+        let outcome =
+            retention_sweep_tick_with_hooks::<tauri::Wry>(&db, tmp.path(), None, Some(co.as_ref()));
+        assert_eq!(outcome.purged_ids, vec![rec.id]);
+
+        // Async post-tick cleanup evicts edit operations + legacy pending_edit.
+        post_retention_purge_cleanup(
+            &db,
+            Some(&co),
+            Some(&pending_edit),
+            None,
+            outcome.purged_ids,
+        )
+        .await;
+
+        assert!(pending_edit.lock().await.is_none());
+
+        // Closing frontier must now flush and commit cleanly.
+        let (attempt, owner) = co.begin_frontier().await.unwrap();
+        assert!(owner);
+        co.acknowledge_frontier(&ctx, attempt).await.unwrap();
+        let mut flush_rx = co.start_frontier_flush(attempt).await.unwrap();
+        let settled = flush_rx.wait_for(|v| v.is_some()).await.unwrap().unwrap();
+        assert!(settled, "frontier flush must report settled after cleanup");
+        co.commit_frontier(attempt)
+            .await
+            .expect("commit_frontier must succeed after retention purge cleanup");
     }
 }

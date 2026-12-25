@@ -643,11 +643,18 @@ async fn capture_training_generation(
             Some(g.id)
         }
         Ok(Err(e)) => {
-            tracing::warn!(error = %e, "training-corpus capture failed; continuing");
+            tracing::warn!(
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
+                "training-corpus capture failed; continuing"
+            );
             None
         }
         Err(e) => {
-            tracing::warn!(error = %e, "training-corpus capture task panicked; continuing");
+            tracing::warn!(
+                error_kind = crate::phi_safe_log::join_error_kind(&e),
+                "training-corpus capture task panicked; continuing"
+            );
             None
         }
     }
@@ -705,10 +712,17 @@ async fn finalize_training_generation(
         }
         Ok(Ok(None)) => {}
         Ok(Err(e)) => {
-            tracing::warn!(error = %e, "training-corpus finalize failed; continuing");
+            tracing::warn!(
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
+                "training-corpus finalize failed; continuing"
+            );
         }
         Err(e) => {
-            tracing::warn!(error = %e, "training-corpus finalize task panicked; continuing");
+            tracing::warn!(
+                error_kind = crate::phi_safe_log::join_error_kind(&e),
+                "training-corpus finalize task panicked; continuing"
+            );
         }
     }
 }
@@ -736,7 +750,8 @@ pub(crate) fn spawn_edit_distance_task(
                     ratio,
                 ) {
                     tracing::warn!(
-                        error = %e,
+                        error_kind = crate::phi_safe_log::db_error_kind(&e),
+                        sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(&e),
                         generation_id = %generation_id,
                         "set_edit_distance failed"
                     );
@@ -744,7 +759,8 @@ pub(crate) fn spawn_edit_distance_task(
             }
             Err(e) => {
                 tracing::warn!(
-                    error = %e,
+                    error_kind = crate::phi_safe_log::db_error_kind(&e),
+                    sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(&e),
                     generation_id = %generation_id,
                     "edit-distance task could not open DB connection"
                 );
@@ -1570,5 +1586,19 @@ mod specialty_flow_tests {
             state.generation_locks.lock().unwrap().is_empty(),
             "generation lock must be released after post-commit completion"
         );
+    }
+
+    /// #28.5 regression: production code in `soap.rs` must never emit raw
+    /// `%e` / `?e` error Display/Debug into tracing logs.
+    #[test]
+    fn soap_production_code_avoids_raw_error_logging() {
+        let src = include_str!("soap.rs");
+        let code_before_tests = &src[..src.find("#[cfg(test)]").expect("tests mod")];
+        for banned in ["error = %", "error = ?", "err = %", "err = ?"] {
+            assert!(
+                !code_before_tests.contains(banned),
+                "soap.rs production code must not contain raw `{banned}` logging"
+            );
+        }
     }
 }

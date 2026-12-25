@@ -209,7 +209,12 @@ pub fn save_recording_field_inner(
                 // the SOAP was generated. Nothing to update.
             }
             Err(e) => {
-                tracing::warn!(error = %e, field = %field, "edit-save finalize failed");
+                tracing::warn!(
+                    error_kind = crate::phi_safe_log::db_error_kind(&e),
+                    sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(&e),
+                    field = %field,
+                    "edit-save finalize failed"
+                );
             }
         }
     }
@@ -1354,5 +1359,19 @@ mod tests {
             rev_count, 1,
             "transcript edit mutating metadata must stamp 'metadata' LWW revision"
         );
+    }
+
+    /// #28.5 regression: production code in `recordings_edit.rs` must never
+    /// emit raw `%e` / `?e` error Display/Debug into tracing logs.
+    #[test]
+    fn recordings_edit_production_code_avoids_raw_error_logging() {
+        let src = include_str!("recordings_edit.rs");
+        let code_before_tests = &src[..src.find("#[cfg(test)]").expect("tests mod")];
+        for banned in ["error = %", "error = ?", "err = %", "err = ?"] {
+            assert!(
+                !code_before_tests.contains(banned),
+                "recordings_edit.rs production code must not contain raw `{banned}` logging"
+            );
+        }
     }
 }

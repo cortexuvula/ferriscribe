@@ -527,12 +527,18 @@ pub async fn purge_trash_now(
     // toast stays sanitized (sanitizedErr).
     .inspect_err(log_purge_failure_diagnostic)?;
 
-    // #6-MED-8: evict in-memory retry drafts and pending_edit for confirmed
-    // purged recordings immediately after commit.
+    // #6-MED-8 & #28.1: evict in-memory retry drafts, async registry edit
+    // operations, and legacy pending_edit for confirmed purged recordings
+    // immediately after commit so purged PHI is zeroized and exit barriers
+    // cannot permanently deadlock.
     if !outcome.purged.is_empty() {
         state
             .edit_coordinator
             .evict_purged_recordings(&outcome.purged);
+        state
+            .edit_coordinator
+            .evict_purged_edit_operations(&outcome.purged)
+            .await;
         crate::state::clear_pending_edit_for_purged(&state.pending_edit, &outcome.purged).await;
 
         // #6-HIGH-4: best-effort push of purged refs to paired server so
@@ -876,7 +882,11 @@ fn shred_partial_import(dest: &std::path::Path) {
     if let Err(e) = medical_security::file_crypto::shred_and_unlink(dest)
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(error = %e, "import: cleaning up partial destination failed");
+        tracing::warn!(
+            io_kind = crate::phi_safe_log::io_error_kind(&e),
+            os_errno = crate::phi_safe_log::io_raw_os_error(&e),
+            "import: cleaning up partial destination failed"
+        );
     }
 }
 
@@ -1427,6 +1437,7 @@ mod tests {
 
         let buf = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
             .with_max_level(tracing::Level::WARN)
             .with_writer(CaptureMaker(buf.clone()))
             .finish();
@@ -1574,5 +1585,66 @@ mod tests {
         let tx = medical_db::unchecked_transaction_immediate(&conn)
             .expect("pool slot must remain usable after rolled-back tx");
         tx.commit().expect("commit succeeds");
+    }
+
+    /// #28.5 regression: production code in `recordings.rs` must never emit
+    /// raw `%e` / `?e` error Display/Debug into tracing logs, and
+    /// `shred_partial_import` must log only static `io_kind` + numeric
+    /// `os_errno` (never filenames or raw OS error strings).
+    #[test]
+    fn recordings_production_code_avoids_raw_error_logging() {
+        let src = include_str!("recordings.rs");
+        let code_before_tests = &src[..src.find("#[cfg(test)]").expect("tests mod")];
+        for banned in ["error = %", "error = ?", "err = %", "err = ?"] {
+            assert!(
+                !code_before_tests.contains(banned),
+                "recordings.rs production code must not contain raw `{banned}` logging"
+            );
+        }
+
+        // Runtime capture: failing shred_partial_import on a directory whose
+        // name carries a PHI-shaped marker must log io_kind without the path.
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct CaptureMaker(Arc<Mutex<Vec<u8>>>);
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureMaker {
+            type Writer = CaptureWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                CaptureWriter(self.0.clone())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let phi_dir = tmp.path().join(PHI_MARKER_MESSAGE);
+        std::fs::create_dir(&phi_dir).unwrap();
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(CaptureMaker(buf.clone()))
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        tracing::dispatcher::with_default(&dispatch, || shred_partial_import(&phi_dir));
+        let captured = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        assert!(
+            !captured.contains(PHI_MARKER_MESSAGE),
+            "shred_partial_import must not leak path/PHI marker, got: {captured}"
+        );
+        assert!(
+            captured.contains("io_kind="),
+            "shred_partial_import must emit static io_kind, got: {captured}"
+        );
     }
 }
