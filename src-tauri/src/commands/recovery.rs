@@ -492,22 +492,52 @@ pub fn get_restore_mode_state(state: tauri::State<'_, Arc<RestoreModeState>>) ->
     state.is_active()
 }
 
+/// Offload `.enter-restore-mode` sentinel creation to the blocking pool and
+/// run `on_err().await` (e.g. `ClosingLease::resume().await`) before returning
+/// any error so `ExitGate` is never dropped ahead of frontier resumption.
+async fn write_restore_mode_sentinel_with_cleanup<F, Fut>(
+    data_dir: PathBuf,
+    on_err: F,
+) -> AppResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let res = tokio::task::spawn_blocking(move || write_restore_mode_sentinel(&data_dir))
+        .await
+        .map_err(super::join_err)
+        .and_then(|r| r);
+    if let Err(err) = res {
+        on_err().await;
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Coordinated transition from normal running mode into DB-free Maintenance
 /// Restore Mode: runs `prepare_restart` (refusing while recording/exporting or
 /// when unsaved edits cannot flush), writes the non-secret `.enter-restore-mode`
-/// sentinel, and restarts cleanly through the exit guard.
+/// sentinel on the blocking pool, and restarts cleanly through the exit guard.
 #[tauri::command]
 pub async fn enter_restore_mode(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> AppResult<()> {
-    let frontier = super::edit_barrier::prepare_restart(&app, &state).await?;
-    write_restore_mode_sentinel(&state.data_dir)?;
+    let mut frontier = Some(super::edit_barrier::prepare_restart(&app, &state).await?);
+    let data_dir = state.data_dir.clone();
+    write_restore_mode_sentinel_with_cleanup(data_dir, || async {
+        if let Some(lease) = frontier.take() {
+            lease.resume().await;
+        }
+    })
+    .await?;
     tracing::info!("entering Maintenance Restore Mode via coordinated restart");
     super::restart::mark_restarting();
     super::restart::flush_log_buffer();
     super::restart::rearm_exit_guard();
-    std::mem::forget(frontier);
+    if let Some(lease) = frontier.take() {
+        lease.commit_and_forget();
+    }
     app.restart()
 }
 
@@ -3192,5 +3222,78 @@ mod tests {
                 "dangling symlink must be rejected"
             );
         }
+    }
+
+    /// #29.7 regression: `write_restore_mode_sentinel_with_cleanup` runs the
+    /// sentinel write on `spawn_blocking` and awaits the async cleanup hook
+    /// (`ClosingLease::resume().await`) BEFORE returning `Err` on failure,
+    /// while skipping cleanup on success.
+    #[tokio::test]
+    async fn enter_restore_mode_sentinel_failure_awaits_resume_and_success_commits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Success path: writes sentinel on blocking pool and does NOT invoke on_err.
+        let resumed_on_ok = Arc::new(AtomicBool::new(false));
+        let flag_ok = Arc::clone(&resumed_on_ok);
+        write_restore_mode_sentinel_with_cleanup(dir.path().to_path_buf(), || async move {
+            flag_ok.store(true, Ordering::SeqCst);
+        })
+        .await
+        .expect("sentinel write succeeds");
+        assert!(
+            !resumed_on_ok.load(Ordering::SeqCst),
+            "cleanup hook must not run on success"
+        );
+        assert!(consume_restore_mode_sentinel(dir.path()));
+
+        // 2. Failure path: force sentinel write failure and verify `on_err().await`
+        //    completes BEFORE returning `Err` (no async fire-and-forget drop race).
+        let fail_dir = tempfile::tempdir().expect("fail tempdir");
+        #[cfg(unix)]
+        {
+            let target = fail_dir.path().join("target.txt");
+            std::fs::write(&target, b"x").expect("seed target");
+            std::os::unix::fs::symlink(&target, fail_dir.path().join(RESTORE_MODE_SENTINEL))
+                .expect("seed symlink sentinel");
+        }
+        #[cfg(not(unix))]
+        {
+            // Placing a directory at the sentinel path causes atomic rename to fail.
+            std::fs::create_dir(fail_dir.path().join(RESTORE_MODE_SENTINEL))
+                .expect("seed blocking dir");
+        }
+
+        let resumed_on_err = Arc::new(AtomicBool::new(false));
+        let flag_err = Arc::clone(&resumed_on_err);
+        let err = write_restore_mode_sentinel_with_cleanup(
+            fail_dir.path().to_path_buf(),
+            || async move {
+                // Yield once to prove the caller genuinely `.await`s the future
+                // before returning `Err`.
+                tokio::task::yield_now().await;
+                flag_err.store(true, Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect_err("sentinel write failure must propagate");
+        let _ = err;
+        assert!(
+            resumed_on_err.load(Ordering::SeqCst),
+            "ClosingLease::resume().await must complete BEFORE returning Err"
+        );
+
+        // 3. Pin `enter_restore_mode` source contract: uses blocking helper,
+        //    calls `lease.resume().await` on error, and `lease.commit_and_forget()`
+        //    on success (never `std::mem::forget(frontier)`).
+        let src = include_str!("recovery.rs");
+        let body = src
+            .split("pub async fn enter_restore_mode(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn get_database_recovery_state(").next())
+            .expect("enter_restore_mode present");
+        assert!(body.contains("write_restore_mode_sentinel_with_cleanup"));
+        assert!(body.contains("lease.resume().await"));
+        assert!(body.contains("lease.commit_and_forget()"));
+        assert!(!body.contains("std::mem::forget(frontier)"));
     }
 }

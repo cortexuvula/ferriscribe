@@ -61,12 +61,66 @@ impl From<CaptureHealthSnapshot> for AudioHealthEvent {
 // 1. list_audio_devices
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Capture WAV filename for `now`: `Recording_%Y-%m-%d_%H-%M-%S_mmm`. The
-/// millisecond suffix disambiguates a stop → restart that lands within the
-/// same second — the old second-granularity name collided and the second
-/// capture's open truncated the first take's WAV.
-fn capture_wav_filename(now: chrono::DateTime<chrono::Local>) -> String {
-    now.format("Recording_%Y-%m-%d_%H-%M-%S_%3f").to_string()
+/// Capture WAV filename for `now` and `recording_id`:
+/// `Recording_%Y-%m-%d_%H-%M-%S_mmm_<8-hex-uuid>`.
+///
+/// Both the millisecond suffix and the 8-char UUID v4 suffix eliminate filename
+/// collisions — including across same-second restarts, autumn DST fall-back,
+/// and system clock step-backs — which is required by `O_CREAT | O_EXCL`.
+fn capture_wav_filename(now: chrono::DateTime<chrono::Local>, recording_id: Uuid) -> String {
+    let short_id = &recording_id.simple().to_string()[..8];
+    format!(
+        "{}_{short_id}",
+        now.format("Recording_%Y-%m-%d_%H-%M-%S_%3f")
+    )
+}
+
+/// RAII safety guard that ensures `AppState::recording_active` is released on
+/// every exit path (normal return, error, panic, or future cancellation).
+///
+/// Prefer [`release`](Self::release) so the flag clears deterministically
+/// before the command returns; [`Drop`] serves as a last-resort safety net for
+/// task cancellation or unwinds.
+struct RecordingSlotGuard {
+    recording_active: Arc<tokio::sync::Mutex<bool>>,
+    released: bool,
+}
+
+impl RecordingSlotGuard {
+    fn new(recording_active: Arc<tokio::sync::Mutex<bool>>) -> Self {
+        Self {
+            recording_active,
+            released: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.released = true;
+    }
+
+    async fn release(mut self) {
+        *self.recording_active.lock().await = false;
+        self.released = true;
+    }
+}
+
+impl Drop for RecordingSlotGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        if let Ok(mut active) = self.recording_active.try_lock() {
+            *active = false;
+            self.released = true;
+        } else {
+            let flag = Arc::clone(&self.recording_active);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    *flag.lock().await = false;
+                });
+            }
+        }
+    }
 }
 
 /// List available audio input devices.
@@ -140,51 +194,97 @@ pub async fn start_recording(
     // `recording_active` so coordinated shutdown and capture start serialize.
     claim_recording_slot(&state, "A recording is already in progress").await?;
 
-    // Helper: reset recording_active on error so the user isn't locked out.
-    macro_rules! try_or_reset {
-        ($state:expr, $expr:expr) => {
-            match $expr {
-                Ok(v) => v,
-                Err(e) => {
-                    let mut active = $state.recording_active.lock().await;
-                    *active = false;
-                    return Err(e);
-                }
-            }
-        };
-    }
+    // Guard releases `recording_active` on every pre-init failure or task
+    // cancellation until ownership transfers to `current_recording` +
+    // `publish_or_abort_started_capture`.
+    let mut slot_guard = RecordingSlotGuard::new(Arc::clone(&state.recording_active));
 
     // Resolve recordings directory from settings off the async worker
     // (loads settings from SQLite + runs filesystem canonicalization/mkdir).
-    let recordings_dir = try_or_reset!(state, {
+    let recordings_dir = {
         let db = Arc::clone(&state.db);
         let data_dir = state.data_dir.clone();
-        tokio::task::spawn_blocking(move || resolve_recordings_dir(&db, &data_dir))
+        match tokio::task::spawn_blocking(move || resolve_recordings_dir(&db, &data_dir))
             .await
-            .map_err(crate::commands::join_err)?
-    });
+            .map_err(crate::commands::join_err)
+            .and_then(|r| r)
+        {
+            Ok(dir) => dir,
+            Err(e) => {
+                slot_guard.release().await;
+                return Err(e);
+            }
+        }
+    };
 
-    // Generate UUID and human-readable filename.
+    // Generate UUID and non-colliding human-readable filename.
     let recording_id = Uuid::new_v4();
+    let recording_id_str = recording_id.to_string();
     let now = chrono::Local::now();
-    let friendly_name = capture_wav_filename(now);
+    let friendly_name = capture_wav_filename(now, recording_id);
     let wav_path = recordings_dir.join(format!("{}.wav", friendly_name));
 
     // Read the configured input device, sample rate, and live-diarization flags
     // from settings.
     let (input_device_name, sample_rate, live_diar_enabled, live_diar_max_speakers) =
-        try_or_reset!(state, {
-            let config = crate::commands::load_app_config(&state.db, "audio").await?;
-            AppResult::Ok((
+        match crate::commands::load_app_config(&state.db, "audio").await {
+            Ok(config) => (
                 config.input_device.filter(|s| !s.is_empty()),
                 config.sample_rate,
                 config.diarize && config.diarization_streaming,
                 config.max_speakers.map(|m| m as usize),
-            ))
-        });
+            ),
+            Err(e) => {
+                slot_guard.release().await;
+                return Err(e);
+            }
+        };
+
+    // Register `current_recording` BEFORE spawning device init so this start
+    // holds a unique ownership token (`recording_id_str`). If slow device init
+    // (>15 s) races `take_capture_handle_for_stop`'s timeout (or a subsequent
+    // start), `publish_or_abort_started_capture` checks this token under
+    // `recording_active` so a stale init can never publish over a cleared or
+    // newer capture slot.
+    {
+        let mut active = state.recording_active.lock().await;
+        if crate::commands::restart::exit_committed() || !*active {
+            *active = false;
+            drop(active);
+            slot_guard.disarm();
+            return Err(AppError::audio(
+                "The app is restarting or quitting — try again in a moment".to_string(),
+            ));
+        }
+        let rec_store_err = match state.current_recording.lock() {
+            Ok(mut rec_lock) => {
+                *rec_lock = Some(CurrentRecording {
+                    id: recording_id_str.clone(),
+                    wav_path: wav_path.clone(),
+                    started_at: Instant::now(),
+                    paused_at: None,
+                    accumulated_pause: std::time::Duration::ZERO,
+                });
+                None
+            }
+            Err(e) => Some(AppError::MutexPoisoned(format!("current_recording: {e}"))),
+        };
+        if let Some(e) = rec_store_err {
+            *active = false;
+            drop(active);
+            slot_guard.disarm();
+            return Err(e);
+        }
+    }
+    // From here on, ownership of `recording_active` is tied to our
+    // `recording_id_str` token in `current_recording` so a timeout + new
+    // recording cannot have its slot clobbered by a stale start aborting.
+    slot_guard.disarm();
 
     let live_diar_mgr = Arc::clone(&state.live_diarization);
     let live_diar_data_dir = state.data_dir.clone();
+    let current_recording_for_tap = Arc::clone(&state.current_recording);
+    let recording_id_for_tap = recording_id_str.clone();
 
     // Capture values for logging before they move into closures.
     let device_name_for_log = input_device_name
@@ -222,13 +322,21 @@ pub async fn start_recording(
             // thread starts (using the actual negotiated sample rate & channel
             // count) so frame 0 aligns 1:1 with the WAV file with zero missed
             // initial chunks or mutex contention. Returns None cleanly when
-            // diarization models are absent.
+            // diarization models are absent or this start was already
+            // superseded/cancelled while device init was in flight.
             let (handle, waveform_rx) = medical_audio::capture::start_capture_with_tap_factory(
                 &device,
                 config,
                 &wav_path_clone,
                 move |actual_rate, actual_channels| {
-                    if live_diar_enabled {
+                    let still_owner = current_recording_for_tap
+                        .lock()
+                        .ok()
+                        .is_some_and(|g| g.as_ref().is_some_and(|r| r.id == recording_id_for_tap));
+                    if live_diar_enabled
+                        && still_owner
+                        && !crate::commands::restart::exit_committed()
+                    {
                         live_diar_mgr.start(
                             actual_rate,
                             actual_channels,
@@ -253,81 +361,22 @@ pub async fn start_recording(
 
     // Receive the capture result on a blocking thread so we don't stall
     // the Tokio async runtime worker while waiting for audio device init.
-    let (send_handle, waveform_rx, capture_health) = try_or_reset!(
-        state,
-        tokio::task::spawn_blocking(move || {
-            rx.recv()
-                .map_err(|_| AppError::audio("Audio capture thread panicked".to_string()))
-                .and_then(|r| r)
-        })
-        .await
-        .map_err(|e| AppError::audio(format!("capture join: {e}")))?
-    );
+    let init_result = tokio::task::spawn_blocking(move || {
+        rx.recv()
+            .map_err(|_| AppError::audio("Audio capture thread panicked".to_string()))
+            .and_then(|r| r)
+    })
+    .await
+    .map_err(|e| AppError::audio(format!("capture join: {e}")))
+    .and_then(|r| r);
 
-    // Store current recording info BEFORE storing the capture handle: the
-    // handle is the "publish" point for stop/cancel (see
-    // take_capture_handle_for_stop below). Once the handle is visible, the
-    // recording info must already be there, or a racing stop would take the
-    // handle and then find no duration/path to finalize.
-    //
-    // Both locks below follow try_or_reset!'s reset-on-error discipline but
-    // spell it out: the lock/assign run in their own statement so the
-    // !Send-on-macOS MutexGuard is dropped at the semicolon — a guard alive
-    // at the reset path's `.await` would make this command's future !Send
-    // and fail tauri's handler bound. Failing here also drops the handle
-    // (stopping the capture we just started), so recording_active must NOT
-    // stay set — a stuck flag wedges every later stop/cancel in
-    // take_capture_handle_for_stop's 15-second startup poll for a capture
-    // that no longer exists.
-    {
-        let rec_store_err = match state.current_recording.lock() {
-            Ok(mut rec_lock) => {
-                *rec_lock = Some(CurrentRecording {
-                    id: recording_id.to_string(),
-                    wav_path,
-                    started_at: Instant::now(),
-                    paused_at: None,
-                    accumulated_pause: std::time::Duration::ZERO,
-                });
-                None
-            }
-            Err(e) => Some(AppError::MutexPoisoned(format!("current_recording: {e}"))),
-        };
-        if let Some(e) = rec_store_err {
-            drop(send_handle);
-            let live_diar = Arc::clone(&state.live_diarization);
-            let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
-            *state.recording_active.lock().await = false;
-            return Err(e);
-        }
-    }
-
-    // Store capture handle in AppState — the last step, publishing the
-    // recording as stoppable/cancelable.
-    //
-    // The lock/assign live in their own statement so the !Send MutexGuard
-    // (it wraps the cpal stream) is dropped at the semicolon — a guard
-    // still alive at the poisoned-path `.await` below would make this
-    // command's future !Send and fail tauri's handler bound.
-    let handle_store_err = match state.capture_handle.lock() {
-        Ok(mut handle_lock) => {
-            *handle_lock = send_handle;
-            None
-        }
-        Err(e) => Some(AppError::MutexPoisoned(format!("capture_handle: {e}"))),
-    };
-    if let Some(e) = handle_store_err {
-        // The slot stored above is now stale (its capture is being dropped
-        // with the handle) — clear it best-effort; the lock is poisoned, so
-        // a second failure is ignored.
-        if let Ok(mut rec_lock) = state.current_recording.lock() {
-            *rec_lock = None;
-        }
-        let live_diar = Arc::clone(&state.live_diarization);
-        let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
-        *state.recording_active.lock().await = false;
-        return Err(e);
-    }
+    // Atomically re-verify `recording_active`, `!exit_committed()`, and our
+    // ownership token under the `recording_active` lock before publishing
+    // `capture_handle`. If device init took >15 s and was timed out, or if
+    // exit committed mid-init, drop the live handle on `spawn_blocking`,
+    // cancel live diarization if owned, and shred/enqueue the WAV.
+    let (waveform_rx, capture_health) =
+        publish_or_abort_started_capture(&state, &recording_id_str, &wav_path, init_result).await?;
 
     info!(
         recording_id = %recording_id,
@@ -369,7 +418,159 @@ pub async fn start_recording(
         }
     });
 
-    Ok(recording_id.to_string())
+    Ok(recording_id_str)
+}
+
+/// Atomically publish a freshly initialized capture handle into `AppState`
+/// under `recording_active`, or tear it down safely if startup was cancelled,
+/// timed out by `take_capture_handle_for_stop`, superseded by a newer capture,
+/// or preempted by app exit (`exit_committed()`).
+///
+/// All `std::sync::MutexGuard`s (which wrap `!Send` cpal handles on macOS) are
+/// scoped strictly inside synchronous blocks and dropped before any `.await`.
+async fn publish_or_abort_started_capture<H>(
+    state: &AppState,
+    recording_id: &str,
+    wav_path: &std::path::Path,
+    init_result: AppResult<(SendCaptureHandle, std::sync::mpsc::Receiver<Vec<f32>>, H)>,
+) -> AppResult<(std::sync::mpsc::Receiver<Vec<f32>>, H)> {
+    match init_result {
+        Err(init_err) => {
+            let owned_by_us = {
+                let active = state.recording_active.lock().await;
+                let owned = match state.current_recording.lock() {
+                    Ok(mut rec_lock) => {
+                        if rec_lock.as_ref().is_some_and(|r| r.id == recording_id) {
+                            *rec_lock = None;
+                            *active
+                        } else {
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                };
+                drop(active);
+                owned
+            };
+            if owned_by_us {
+                let live_diar = Arc::clone(&state.live_diarization);
+                let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+            }
+            let db = Arc::clone(&state.db);
+            let data_dir = state.data_dir.clone();
+            let rec_id = recording_id.to_string();
+            let path = wav_path.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                shred_or_enqueue_discarded_wav(&db, &data_dir, &rec_id, &path);
+            })
+            .await;
+            if owned_by_us {
+                *state.recording_active.lock().await = false;
+            }
+            Err(init_err)
+        }
+        Ok((send_handle, waveform_rx, capture_health)) => {
+            // Lock order: `recording_active` (async) -> `capture_handle` -> `current_recording`.
+            // Both std::sync locks are released before any `.await`.
+            enum PublishDecision {
+                Published,
+                Abort {
+                    owned_by_us: bool,
+                    send_handle: SendCaptureHandle,
+                    err: AppError,
+                },
+            }
+
+            let decision = {
+                let active = state.recording_active.lock().await;
+                let exiting = crate::commands::restart::exit_committed();
+                match (state.capture_handle.lock(), state.current_recording.lock()) {
+                    (Ok(mut handle_lock), Ok(mut rec_lock)) => {
+                        let owned_by_us = rec_lock.as_ref().is_some_and(|r| r.id == recording_id);
+                        if *active && !exiting && owned_by_us && handle_lock.0.is_none() {
+                            if let Some(rec) = rec_lock.as_mut() {
+                                // Duration clock begins once capture is actually live.
+                                rec.started_at = Instant::now();
+                            }
+                            *handle_lock = send_handle;
+                            PublishDecision::Published
+                        } else {
+                            let release_slot = owned_by_us && *active;
+                            if owned_by_us {
+                                *rec_lock = None;
+                            }
+                            let err = if exiting {
+                                AppError::audio(
+                                    "The app is restarting or quitting — try again in a moment"
+                                        .to_string(),
+                                )
+                            } else {
+                                AppError::audio(
+                                    "Recording startup was cancelled before the audio device became ready"
+                                        .to_string(),
+                                )
+                            };
+                            PublishDecision::Abort {
+                                owned_by_us: release_slot,
+                                send_handle,
+                                err,
+                            }
+                        }
+                    }
+                    (Err(e), Ok(mut rec_lock)) => {
+                        let owned_by_us = rec_lock.as_ref().is_some_and(|r| r.id == recording_id);
+                        let release_slot = owned_by_us && *active;
+                        if owned_by_us {
+                            *rec_lock = None;
+                        }
+                        PublishDecision::Abort {
+                            owned_by_us: release_slot,
+                            send_handle,
+                            err: AppError::MutexPoisoned(format!("capture_handle: {e}")),
+                        }
+                    }
+                    (_, Err(e)) => PublishDecision::Abort {
+                        owned_by_us: *active,
+                        send_handle,
+                        err: AppError::MutexPoisoned(format!("current_recording: {e}")),
+                    },
+                }
+            };
+
+            match decision {
+                PublishDecision::Published => Ok((waveform_rx, capture_health)),
+                PublishDecision::Abort {
+                    owned_by_us,
+                    send_handle,
+                    err,
+                } => {
+                    warn!(
+                        recording_id = %recording_id,
+                        owned_by_us,
+                        "Aborting newly initialized capture before publication"
+                    );
+                    // Stop the stream and join the drain thread off the async runtime.
+                    let _ = tokio::task::spawn_blocking(move || drop(send_handle)).await;
+                    if owned_by_us {
+                        let live_diar = Arc::clone(&state.live_diarization);
+                        let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+                    }
+                    let db = Arc::clone(&state.db);
+                    let data_dir = state.data_dir.clone();
+                    let rec_id = recording_id.to_string();
+                    let path = wav_path.to_path_buf();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        shred_or_enqueue_discarded_wav(&db, &data_dir, &rec_id, &path);
+                    })
+                    .await;
+                    if owned_by_us {
+                        *state.recording_active.lock().await = false;
+                    }
+                    Err(err)
+                }
+            }
+        }
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -427,6 +628,32 @@ async fn take_capture_handle_for_stop(state: &AppState) -> AppResult<Option<Send
             warn!(
                 "stop/cancel waited out the startup window with no capture handle; clearing the flag"
             );
+            // Under `recording_active`, re-check `capture_handle` atomically so
+            // a handle published right at the deadline is returned cleanly.
+            // Otherwise clear `current_recording`, cancel any live diarization
+            // worker while `recording_active` is still true, and then clear the
+            // flag so any late `start_recording` aborts on its post-init check.
+            let late_wrapper = {
+                let _active = state.recording_active.lock().await;
+                let wrapper = {
+                    let mut handle_lock = state
+                        .capture_handle
+                        .lock()
+                        .map_err(|e| AppError::MutexPoisoned(format!("capture_handle: {e}")))?;
+                    SendCaptureHandle(handle_lock.0.take(), handle_lock.1.take())
+                };
+                if wrapper.0.is_none()
+                    && let Ok(mut rec_lock) = state.current_recording.lock()
+                {
+                    *rec_lock = None;
+                }
+                wrapper
+            };
+            if late_wrapper.0.is_some() {
+                return Ok(Some(late_wrapper));
+            }
+            let live_diar = Arc::clone(&state.live_diarization);
+            let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
             *state.recording_active.lock().await = false;
             return Err(AppError::audio(
                 "Recording startup is taking unusually long; try stopping again".to_string(),
@@ -476,6 +703,23 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
         Some(wrapper) => wrapper,
         None => return Err(AppError::audio("No active recording to stop".to_string())),
     };
+    stop_recording_with_wrapper(&state, wrapper).await
+}
+
+/// Core stop teardown once the live `SendCaptureHandle` has been taken out of
+/// `AppState`.
+///
+/// Keeps `recording_active = true` through `CaptureHandle::drop`,
+/// `live_diarization.finish_and_store`, the DB insert + `encryption_pending` +
+/// `AudioArtifactsRepo::reserve` transaction, and `publish_binding`, and
+/// unconditionally releases `recording_active` via [`RecordingSlotGuard`] on
+/// every exit path (including `spawn_blocking` `JoinError`, DB failure, or task
+/// cancellation).
+async fn stop_recording_with_wrapper(
+    state: &AppState,
+    wrapper: SendCaptureHandle,
+) -> AppResult<StopRecordingResult> {
+    let slot_guard = RecordingSlotGuard::new(Arc::clone(&state.recording_active));
     // Keep the health accumulator past the drop: the drain thread folds its
     // final samples in as it joins, and this Arc stays readable after.
     let capture_health = wrapper.1.clone();
@@ -485,7 +729,7 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
     // doesn't block the async runtime. Capture tap drop count right before
     // dropping so `LiveDiarizationManager::finish_and_store` knows whether any
     // tap chunks were lost to backpressure.
-    let tap_dropped_chunks = tokio::task::spawn_blocking(move || {
+    let drop_res = tokio::task::spawn_blocking(move || {
         let dropped = wrapper
             .0
             .as_ref()
@@ -495,7 +739,38 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
         dropped
     })
     .await
-    .map_err(|e| AppError::Other(format!("Stop task panicked: {e}")))?;
+    .map_err(|e| AppError::Other(format!("Stop task panicked: {e}")));
+
+    let res = finalize_stopped_recording_after_drop(state, capture_health, drop_res).await;
+    slot_guard.release().await;
+    res
+}
+
+/// Finalize a stopped recording after `CaptureHandle::drop` has completed (or
+/// returned a `JoinError`). Runs entirely while `recording_active` is held by
+/// the caller's [`RecordingSlotGuard`] so quit/restart and a new recording
+/// cannot race `finish_and_store`, DB insert, reservation, or publication.
+async fn finalize_stopped_recording_after_drop(
+    state: &AppState,
+    capture_health: Option<Arc<CaptureHealth>>,
+    drop_res: AppResult<usize>,
+) -> AppResult<StopRecordingResult> {
+    // Always consume `current_recording` even if dropping the capture handle
+    // panicked, so no stale slot ever survives into a later take.
+    let current_res = state
+        .current_recording
+        .lock()
+        .map_err(|e| AppError::MutexPoisoned(format!("current_recording: {e}")))
+        .map(|mut rec_lock| rec_lock.take());
+
+    let tap_dropped_chunks = match drop_res {
+        Ok(dropped) => dropped,
+        Err(e) => {
+            let live_diar = Arc::clone(&state.live_diarization);
+            let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+            return Err(e);
+        }
+    };
 
     // Final watchdog snapshot — post-join, so all drain-thread writes are in.
     let health_snap = capture_health
@@ -503,34 +778,20 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
         .map(|h| h.snapshot(Instant::now()))
         .unwrap_or_default();
 
-    // Atomically consume `current_recording` and clear `recording_active`
-    // in one step. The old order (clear active → take slot) left a window
-    // where a start_recording could store its fresh CurrentRecording into
-    // the slot and this stop's `take()` would steal it — double-inserting
-    // the new recording and background-encrypting a WAV still being
-    // written. Taking the slot FIRST means a start that lands mid-stop
-    // finds an empty slot and cleanly overwrites it with its own info
-    // after we clear the flag; our stop then finalizes only what it took.
-    let current = {
-        // current_recording is a std Mutex — take it without awaiting
-        // inside the guard, then flip the async flag.
-        let taken = {
-            let mut rec_lock = state
-                .current_recording
-                .lock()
-                .map_err(|e| AppError::MutexPoisoned(format!("current_recording: {e}")))?;
-            rec_lock.take()
-        };
-        *state.recording_active.lock().await = false;
-        taken
-    };
-
-    let Some(current) = current else {
-        let live_diar = Arc::clone(&state.live_diarization);
-        let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
-        return Err(AppError::audio(
-            "No current recording info found".to_string(),
-        ));
+    let current = match current_res {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            let live_diar = Arc::clone(&state.live_diarization);
+            let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+            return Err(AppError::audio(
+                "No current recording info found".to_string(),
+            ));
+        }
+        Err(e) => {
+            let live_diar = Arc::clone(&state.live_diarization);
+            let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+            return Err(e);
+        }
     };
 
     // Compute duration excluding paused time.
@@ -539,7 +800,11 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
             .paused_at
             .map(|p| p.elapsed())
             .unwrap_or(std::time::Duration::ZERO);
-    let duration_secs = (current.started_at.elapsed() - total_pause).as_secs_f64();
+    let duration_secs = current
+        .started_at
+        .elapsed()
+        .saturating_sub(total_pause)
+        .as_secs_f64();
 
     // Get file size of the WAV file.
     let file_size = match std::fs::metadata(&current.wav_path) {
@@ -566,6 +831,8 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
     // async runtime) now that CaptureHandle has dropped and closed the PCM tap.
     // Fast (~<50 ms clustering); caches PrecomputedDiarization under
     // `recording_uuid` for immediate consumption by transcription.
+    // Runs BEFORE `recording_active` clears so a new take cannot overwrite
+    // `live_diarization.active` or cause cross-recording speaker mixups.
     {
         let live_diar = Arc::clone(&state.live_diarization);
         let finish_id = recording_uuid;
@@ -951,84 +1218,259 @@ pub async fn cancel_recording(state: tauri::State<'_, AppState>) -> AppResult<()
         }
     };
 
-    // Drop the capture handle on a blocking worker so its drop (which joins
-    // the drain thread) doesn't stall the async runtime.
-    tokio::task::spawn_blocking(move || drop(wrapper))
+    cancel_recording_with_wrapper(&state, wrapper).await
+}
+
+/// Core cancel teardown once the live `SendCaptureHandle` has been taken out
+/// of `AppState`: drops the handle on `spawn_blocking` and ALWAYS runs
+/// [`discard_cancelled_recording`] (even if `drop(wrapper)` panics) so
+/// `current_recording`, `live_diarization`, the discarded WAV, and
+/// `recording_active` are never leaked.
+async fn cancel_recording_with_wrapper(
+    state: &AppState,
+    wrapper: SendCaptureHandle,
+) -> AppResult<()> {
+    let mut slot_guard = RecordingSlotGuard::new(Arc::clone(&state.recording_active));
+    let drop_res = tokio::task::spawn_blocking(move || drop(wrapper))
         .await
-        .map_err(|e| AppError::Other(format!("Cancel task panicked: {e}")))?;
+        .map_err(|e| AppError::Other(format!("Cancel task panicked: {e}")));
 
-    discard_cancelled_recording(&state).await?;
-
+    // Hand off `recording_active` release to `discard_cancelled_recording`,
+    // which holds the slot across `live_diar.cancel()` and WAV shred/enqueue.
+    slot_guard.disarm();
+    let discard_res = discard_cancelled_recording(state).await;
+    drop_res?;
+    discard_res?;
     Ok(())
 }
 
-/// Cancel-side teardown after the capture handle is dropped: consume the
-/// `current_recording` slot BEFORE clearing `recording_active` — the same
-/// slot-before-flag discipline `stop_recording` documents. The old order
-/// (clear flag → take slot) left a window where a `start_recording` landing
-/// mid-cancel stored its fresh `CurrentRecording` into the slot and this
-/// cancel's `take()` stole it, shredding the new take's WAV out from under
-/// it. Taking the slot FIRST means a start that lands mid-teardown finds an
-/// empty slot and cleanly overwrites it after we clear the flag.
+/// Bind a qualified `CleanupTarget::File` intent for a discarded capture WAV
+/// and merge it into `pending_file_removals` so `pending_file_removals_sweep`
+/// deterministically shreds and unlinks it (and `orphaned_wav_sweep` skips it).
 ///
-/// The discarded capture WAV is plaintext PHI by construction (at-rest
-/// encryption only happens on the stop path), so it is shredded before the
-/// unlink — a plain remove_file would leave the audio recoverable on disk.
-async fn discard_cancelled_recording(state: &AppState) -> AppResult<Option<CurrentRecording>> {
-    let taken = {
-        let mut rec_lock = state
-            .current_recording
-            .lock()
-            .map_err(|e| AppError::MutexPoisoned(format!("current_recording: {e}")))?;
-        rec_lock.take()
+/// PHI-safe: logs recording ID and static error/IO kinds only — never paths or
+/// raw error messages.
+fn enqueue_discarded_wav_cleanup(
+    db: &medical_db::Database,
+    rec_id: &str,
+    wav_path: &std::path::Path,
+) {
+    let mut pinned = match medical_db::file_identity::PinnedFile::open(wav_path) {
+        Ok(p) => p,
+        Err(medical_db::file_identity::PinError::NotFound) => return,
+        Err(e) => {
+            tracing::warn!(
+                recording_id = %rec_id,
+                error_kind = crate::phi_safe_log::pin_error_kind(&e),
+                io_kind = crate::phi_safe_log::pin_error_io_kind(&e),
+                "cancel: could not pin discarded capture for deferred cleanup"
+            );
+            return;
+        }
     };
-    *state.recording_active.lock().await = false;
+    let identity = match pinned.identity() {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(
+                recording_id = %rec_id,
+                io_kind = crate::phi_safe_log::io_error_kind(&e),
+                "cancel: could not inspect discarded capture identity for deferred cleanup"
+            );
+            return;
+        }
+    };
+    let (sha, len, class) = match pinned.hash_and_classify() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                recording_id = %rec_id,
+                io_kind = crate::phi_safe_log::io_error_kind(&e),
+                "cancel: could not hash discarded capture for deferred cleanup"
+            );
+            return;
+        }
+    };
+    let crypto_kind = match class {
+        medical_db::file_identity::ByteClass::Plaintext => {
+            medical_db::cleanup_intent::CryptoKind::LegacyPlaintext
+        }
+        medical_db::file_identity::ByteClass::AeadCiphertext => {
+            // Discarded captures are plaintext by construction; never classify
+            // as FinalizedAead without full AEAD authentication.
+            match pinned
+                .read_all()
+                .ok()
+                .and_then(|bytes| medical_security::file_crypto::decrypt_bytes(&bytes).ok())
+            {
+                Some(_) => medical_db::cleanup_intent::CryptoKind::FinalizedAead,
+                None => {
+                    tracing::warn!(
+                        recording_id = %rec_id,
+                        "cancel: discarded capture has unverified FE1 prefix; refusing deferred cleanup intent"
+                    );
+                    return;
+                }
+            }
+        }
+    };
+    let canonical_parent = pinned.canonical_parent().to_string_lossy().into_owned();
+    let entry_name = pinned.entry_name().to_string();
+    drop(pinned);
+
+    let intent = medical_db::cleanup_intent::CleanupIntent {
+        intent_id: medical_db::cleanup_intent::CleanupIntent::mint_intent_id(),
+        recording_id: Uuid::parse_str(rec_id).ok(),
+        path: wav_path.to_string_lossy().into_owned(),
+        generation: None,
+        target: medical_db::cleanup_intent::CleanupTarget::File(
+            medical_db::cleanup_intent::FileTarget {
+                canonical_parent,
+                entry_name,
+                platform: medical_db::cleanup_intent::FilePlatform::current(),
+                volume_id: identity.volume_id,
+                file_id: identity.file_id,
+                content_sha256: sha,
+                content_len: len,
+                crypto_kind,
+            },
+        ),
+        authorized_evidence: None,
+    };
+
+    let conn = match db.conn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                recording_id = %rec_id,
+                error_kind = crate::phi_safe_log::db_error_kind(&e),
+                sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(&e),
+                "cancel: DB unavailable while enqueueing discarded capture cleanup"
+            );
+            return;
+        }
+    };
+    if let Err(e) = medical_db::ContentSyncRepo::update_pending_file_removals(&conn, |queue| {
+        medical_db::cleanup_intent::merge_intents(queue, vec![intent]);
+        Ok(())
+    }) {
+        tracing::warn!(
+            recording_id = %rec_id,
+            error_kind = crate::phi_safe_log::db_error_kind(&e),
+            sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(&e),
+            "cancel: failed to enqueue discarded capture in pending_file_removals"
+        );
+    }
+}
+
+/// Immediately shred and unlink a discarded capture WAV under
+/// `ArtifactAccess::Mutation`, or enqueue a qualified `pending_file_removals`
+/// cleanup intent if the guard is busy or shredding fails with a
+/// non-`NotFound` error. Never abandons cancelled plaintext PHI to
+/// `orphaned_wav_sweep`.
+///
+/// MUST run on a blocking worker (`spawn_blocking`). PHI-safe logging only.
+fn shred_or_enqueue_discarded_wav(
+    db: &medical_db::Database,
+    data_dir: &std::path::Path,
+    rec_id: &str,
+    wav_path: &std::path::Path,
+) {
+    match std::fs::symlink_metadata(wav_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::warn!(
+                recording_id = %rec_id,
+                io_kind = crate::phi_safe_log::io_error_kind(&e),
+                "cancel: could not stat discarded capture"
+            );
+            enqueue_discarded_wav_cleanup(db, rec_id, wav_path);
+            return;
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                tracing::warn!(
+                    recording_id = %rec_id,
+                    "cancel: refusing to shred symlink or non-regular discarded capture"
+                );
+                return;
+            }
+        }
+    }
+
+    match try_acquire_artifact_guard(data_dir, ArtifactAccess::Mutation) {
+        Ok(_guard) => match medical_security::file_crypto::shred_and_unlink(wav_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    recording_id = %rec_id,
+                    io_kind = crate::phi_safe_log::io_error_kind(&e),
+                    "cancel: shred/unlink of discarded capture failed; enqueueing in pending_file_removals"
+                );
+                enqueue_discarded_wav_cleanup(db, rec_id, wav_path);
+            }
+        },
+        Err(e) => {
+            tracing::warn!(
+                recording_id = %rec_id,
+                error_kind = crate::phi_safe_log::artifact_guard_error_kind(&e),
+                io_kind = crate::phi_safe_log::artifact_guard_io_kind(&e),
+                "cancel: artifact guard busy; enqueueing discarded capture in pending_file_removals"
+            );
+            enqueue_discarded_wav_cleanup(db, rec_id, wav_path);
+        }
+    }
+}
+
+/// Cancel-side teardown after the capture handle is dropped: consumes
+/// `current_recording`, cancels any active `live_diarization` worker, shreds
+/// (or enqueues in `pending_file_removals`) the discarded plaintext capture
+/// WAV on the blocking pool, and ONLY THEN releases `recording_active` via
+/// [`RecordingSlotGuard`].
+///
+/// Keeping `recording_active = true` through `live_diar.cancel()` prevents a
+/// newly started take from having its live diarization worker killed by a
+/// cancelling take, and holding it across the shred/enqueue ensures
+/// coordinated quit/restart cannot exit mid-cleanup.
+async fn discard_cancelled_recording(state: &AppState) -> AppResult<Option<CurrentRecording>> {
+    let slot_guard = RecordingSlotGuard::new(Arc::clone(&state.recording_active));
+    let taken_res = state
+        .current_recording
+        .lock()
+        .map_err(|e| AppError::MutexPoisoned(format!("current_recording: {e}")))
+        .map(|mut rec_lock| rec_lock.take());
 
     // Immediately cancel any active live-diarization worker and zeroize its
-    // in-RAM PCM buffers.
+    // in-RAM PCM buffers BEFORE releasing `recording_active`.
     {
         let live_diar = Arc::clone(&state.live_diarization);
         let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
     }
 
+    let taken = match taken_res {
+        Ok(t) => t,
+        Err(e) => {
+            slot_guard.release().await;
+            return Err(e);
+        }
+    };
+
     if let Some(current) = &taken {
-        // Offload the artifact guard + full-file overwrite/fsync shred onto
+        // Offload the artifact guard + full-file overwrite/fsync shred (or
+        // qualified `pending_file_removals` enqueue on Busy/IO error) onto
         // the blocking pool so cancelling a long take never stalls the Tokio
         // async runtime.
+        let db = Arc::clone(&state.db);
         let wav_path = current.wav_path.clone();
         let rec_id = current.id.clone();
         let data_dir = state.data_dir.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            if !wav_path.exists() {
-                return;
-            }
-            // Stage02 B1a: the shred/unlink of a discarded capture is an
-            // artifact mutation — it must not race a backup Capture guard or
-            // another mutation. Busy/failed acquisition leaves the plaintext
-            // WAV in place (the slot is already consumed) and logs; the orphan
-            // sweep cleans it up later.
-            match try_acquire_artifact_guard(&data_dir, ArtifactAccess::Mutation) {
-                Ok(_guard) => {
-                    if let Err(e) = medical_security::file_crypto::shred_and_unlink(&wav_path) {
-                        tracing::debug!(
-                            recording_id = %rec_id,
-                            io_kind = crate::phi_safe_log::io_error_kind(&e),
-                            "cancel: shred/unlink of discarded capture failed"
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        recording_id = %rec_id,
-                        error_kind = crate::phi_safe_log::artifact_guard_error_kind(&e),
-                        io_kind = crate::phi_safe_log::artifact_guard_io_kind(&e),
-                        "cancel: artifact guard busy; deferring discarded-capture cleanup to the orphan sweep"
-                    );
-                }
-            }
+            shred_or_enqueue_discarded_wav(&db, &data_dir, &rec_id, &wav_path);
         })
         .await;
     }
+
+    slot_guard.release().await;
     Ok(taken)
 }
 
@@ -1524,25 +1966,34 @@ mod tests {
         }
     }
 
-    /// Same-second stop → restart used to collide on the second-granularity
-    /// WAV filename (the second capture's open truncated the first take's
-    /// file). The millisecond suffix must disambiguate any two captures
-    /// inside one wall-clock second.
+    /// Same-second stop → restart and DST fall-back / clock step-backs must
+    /// never collide on the WAV filename (which would fail `O_CREAT | O_EXCL`
+    /// or truncate an existing patient's WAV). Both the millisecond suffix and
+    /// the 8-hex UUID suffix disambiguate every take.
     #[test]
     fn wav_filenames_within_the_same_second_differ() {
         use chrono::TimeZone;
         let base = chrono::Local
             .with_ymd_and_hms(2026, 10, 8, 12, 0, 0)
             .unwrap();
-        let a = capture_wav_filename(base);
-        // Same second, next millisecond — a different name.
-        let b = capture_wav_filename(base + chrono::TimeDelta::milliseconds(1));
+        let id_a = Uuid::parse_str("12345678-1111-4111-8111-111111111111").unwrap();
+        let id_b = Uuid::parse_str("abcdef01-2222-4222-8222-222222222222").unwrap();
+
+        let a = capture_wav_filename(base, id_a);
+        // Same second, next millisecond — different name.
+        let b = capture_wav_filename(base + chrono::TimeDelta::milliseconds(1), id_a);
         assert_ne!(a, b, "captures one millisecond apart must not share a name");
-        // Same instant — stable (idempotent) naming.
-        assert_eq!(a, capture_wav_filename(base));
-        // Shape: Recording_%Y-%m-%d_%H-%M-%S_mmm (milliseconds appended).
-        assert_eq!(a, "Recording_2026-10-08_12-00-00_000");
-        assert_eq!(b, "Recording_2026-10-08_12-00-00_001");
+        // Identical local timestamp (e.g. DST fall-back) with different UUID — different name.
+        let dst_dup = capture_wav_filename(base, id_b);
+        assert_ne!(
+            a, dst_dup,
+            "captures at identical local timestamp must be disambiguated by UUID suffix"
+        );
+        // Same instant + same UUID — deterministic naming.
+        assert_eq!(a, capture_wav_filename(base, id_a));
+        assert_eq!(a, "Recording_2026-10-08_12-00-00_000_12345678");
+        assert_eq!(b, "Recording_2026-10-08_12-00-00_001_12345678");
+        assert_eq!(dst_dup, "Recording_2026-10-08_12-00-00_000_abcdef01");
     }
 
     /// Stop-path twin of the boot sweep's already-encrypted guard
@@ -2004,5 +2455,393 @@ mod tests {
             !stop_fn.contains("execute_batch(\"BEGIN\")"),
             "stop_recording must not issue raw BEGIN/COMMIT batches"
         );
+    }
+
+    /// #29.1 regression: `stop_recording` keeps `recording_active = true`
+    /// through `finish_and_store`, DB insert/reserve, and `publish_binding`,
+    /// and unconditionally releases `recording_active` + `current_recording`
+    /// even when `drop(wrapper)` fails (`JoinError`) or DB insert fails.
+    #[test]
+    fn stop_recording_keeps_slot_held_until_persisted_and_cleans_up_on_drop_error() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xCCu8; 32]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            use crate::commands::generation::test_helpers::MockCompletionProvider;
+            use medical_core::types::settings::AppConfig;
+
+            let provider = Arc::new(MockCompletionProvider::new("mock", "x", 1));
+            let (mut state, _) =
+                crate::commands::generation::test_helpers::build_test_state_with_provider(
+                    AppConfig::default(),
+                    "",
+                    provider,
+                )
+                .await;
+
+            let tmp = tempfile::tempdir().expect("tempdir");
+            state.data_dir = tmp.path().to_path_buf();
+
+            // 1. Happy path: `stop_recording_with_wrapper` persists the row +
+            //    publishes the artifact binding and releases `recording_active`.
+            let rec_id = Uuid::new_v4();
+            let wav_path = tmp.path().join("stopped-take.wav");
+            std::fs::write(&wav_path, b"RIFF fake wav payload").expect("write wav");
+            *state.recording_active.lock().await = true;
+            *state.current_recording.lock().unwrap() = Some(CurrentRecording {
+                id: rec_id.to_string(),
+                wav_path: wav_path.clone(),
+                started_at: Instant::now(),
+                paused_at: None,
+                accumulated_pause: Duration::ZERO,
+            });
+
+            let res = stop_recording_with_wrapper(&state, SendCaptureHandle(None, None))
+                .await
+                .expect("stop succeeds");
+            assert_eq!(res.recording_id, rec_id.to_string());
+            assert!(!*state.recording_active.lock().await);
+            assert!(state.current_recording.lock().unwrap().is_none());
+            {
+                let conn = state.db.conn().expect("conn");
+                let row = RecordingsRepo::get_by_id(&conn, &rec_id).expect("row persisted");
+                assert_eq!(row.id, rec_id);
+                let art = AudioArtifactsRepo::state(&conn, &rec_id)
+                    .expect("art state")
+                    .expect("published artifact binding");
+                assert!(!art.generation.is_empty());
+                assert!(matches!(
+                    art.lifecycle,
+                    medical_db::audio_artifacts::AudioLifecycle::Pending
+                        | medical_db::audio_artifacts::AudioLifecycle::Finalized
+                ));
+            }
+
+            // 2. Simulated `spawn_blocking(drop(wrapper))` panic (`Err`):
+            //    `current_recording` and `recording_active` MUST BOTH be cleared.
+            *state.recording_active.lock().await = true;
+            *state.current_recording.lock().unwrap() = Some(CurrentRecording {
+                id: Uuid::new_v4().to_string(),
+                wav_path: tmp.path().join("panicked-take.wav"),
+                started_at: Instant::now(),
+                paused_at: None,
+                accumulated_pause: Duration::ZERO,
+            });
+            let slot_guard = RecordingSlotGuard::new(Arc::clone(&state.recording_active));
+            let err = finalize_stopped_recording_after_drop(
+                &state,
+                None,
+                Err(AppError::Other("Stop task panicked: boom".into())),
+            )
+            .await
+            .expect_err("drop panic must propagate");
+            slot_guard.release().await;
+            assert!(err.to_string().contains("Stop task panicked"));
+            assert!(
+                state.current_recording.lock().unwrap().is_none(),
+                "current_recording must be cleared on drop panic"
+            );
+            assert!(
+                !*state.recording_active.lock().await,
+                "recording_active must be released on drop panic"
+            );
+
+            // 3. Error during persistence (duplicate recording ID triggers DB insert
+            //    error): `recording_active` must STILL be released cleanly.
+            *state.recording_active.lock().await = true;
+            *state.current_recording.lock().unwrap() = Some(CurrentRecording {
+                id: rec_id.to_string(), // duplicate PK already inserted above
+                wav_path: wav_path.clone(),
+                started_at: Instant::now(),
+                paused_at: None,
+                accumulated_pause: Duration::ZERO,
+            });
+            assert!(
+                stop_recording_with_wrapper(&state, SendCaptureHandle(None, None))
+                    .await
+                    .is_err(),
+                "duplicate recording id must fail DB insert"
+            );
+            assert!(
+                !*state.recording_active.lock().await,
+                "recording_active must be released even when DB insert fails"
+            );
+            assert!(state.current_recording.lock().unwrap().is_none());
+
+            // 4. Pin ordering in source: `state.recording_active` is NOT
+            //    cleared inside `finalize_stopped_recording_after_drop` (stays
+            //    held through `finish_and_store`, `RecordingsRepo::insert`, and
+            //    `publish_binding`), and in `discard_cancelled_recording`
+            //    `live_diar.cancel()` precedes `slot_guard.release().await`.
+            let src = include_str!("audio.rs");
+            let after_drop_body = src
+                .split("async fn finalize_stopped_recording_after_drop(")
+                .nth(1)
+                .and_then(|s| s.split("pub(crate) fn verify_and_finalize_local(").next())
+                .expect("finalize_stopped_recording_after_drop present");
+            assert!(
+                !after_drop_body.contains("state.recording_active"),
+                "finalize_stopped_recording_after_drop must not release recording_active early"
+            );
+            let discard_body = src
+                .split("async fn discard_cancelled_recording(")
+                .nth(1)
+                .and_then(|s| s.split("pub fn pause_recording(").next())
+                .expect("discard_cancelled_recording present");
+            let cancel_pos = discard_body
+                .find("live_diar.cancel()")
+                .expect("live_diar.cancel() present");
+            let release_pos = discard_body
+                .find("slot_guard.release().await")
+                .expect("slot_guard.release().await present");
+            assert!(
+                cancel_pos < release_pos,
+                "discard_cancelled_recording must cancel live_diarization BEFORE releasing recording_active"
+            );
+        });
+    }
+
+    /// #29.2 regression: when `ArtifactAccess::Mutation` is `Busy` (e.g., a
+    /// backup snapshot or transcription holds `ArtifactAccess::Capture`),
+    /// `discard_cancelled_recording` MUST bind and enqueue a qualified
+    /// `pending_file_removals` cleanup intent so `orphaned_wav_sweep` skips
+    /// the cancelled WAV and `pending_file_removals_sweep` deterministically
+    /// shreds and unlinks it once the guard clears.
+    #[tokio::test]
+    async fn discard_cancelled_recording_enqueues_pending_removal_when_guard_busy() {
+        use crate::commands::generation::test_helpers::MockCompletionProvider;
+        use medical_core::types::settings::AppConfig;
+        use medical_db::ContentSyncRepo;
+        use medical_db::cleanup_intent::CleanupTarget;
+
+        let provider = Arc::new(MockCompletionProvider::new("mock", "x", 1));
+        let (mut state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_provider(
+                AppConfig::default(),
+                "",
+                provider,
+            )
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rec_dir = tmp.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).expect("create recordings dir");
+        let wav_path = rec_dir.join("cancelled-busy.wav");
+        std::fs::write(&wav_path, b"RIFF cancelled plaintext PHI audio").expect("write wav");
+        state.data_dir = tmp.path().to_path_buf();
+
+        *state.current_recording.lock().unwrap() = Some(CurrentRecording {
+            id: Uuid::new_v4().to_string(),
+            wav_path: wav_path.clone(),
+            started_at: Instant::now(),
+            paused_at: None,
+            accumulated_pause: Duration::ZERO,
+        });
+        *state.recording_active.lock().await = true;
+
+        // Hold `ArtifactAccess::Capture` (like a running backup snapshot or
+        // transcription) so `ArtifactAccess::Mutation` returns `Busy`.
+        let capture_guard =
+            try_acquire_artifact_guard(tmp.path(), ArtifactAccess::Capture).expect("capture guard");
+
+        let taken = discard_cancelled_recording(&state)
+            .await
+            .expect("discard succeeds while guard is busy");
+        assert!(taken.is_some());
+        assert!(!*state.recording_active.lock().await);
+        assert!(
+            wav_path.exists(),
+            "file must not be mutated while Capture guard is held"
+        );
+
+        // Verify a qualified File cleanup intent was persisted in `pending_file_removals`.
+        {
+            let conn = state.db.conn().expect("conn");
+            let queue = ContentSyncRepo::get_pending_file_removals(&conn).expect("queue");
+            assert_eq!(queue.len(), 1, "expected 1 queued removal intent");
+            assert_eq!(queue[0].path, wav_path.to_string_lossy());
+            assert!(
+                matches!(queue[0].target, CleanupTarget::File(_)),
+                "cancelled WAV intent must carry a qualified FileTarget proof, got {:?}",
+                queue[0].target
+            );
+        }
+
+        // Release `Capture` guard, backdate mtime >10m, and verify
+        // `orphaned_wav_sweep` SKIPS the cancelled WAV (never encrypts/preserves it).
+        drop(capture_guard);
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wav_path)
+            .expect("open for mtime");
+        file.set_modified(old).expect("backdate mtime");
+        drop(file);
+
+        crate::sweeps::orphaned_wav_sweep(&state.db, &rec_dir, tmp.path());
+        assert!(
+            !medical_security::file_crypto::is_encrypted(&wav_path),
+            "orphaned_wav_sweep must skip cancelled WAVs queued in pending_file_removals"
+        );
+
+        // Now run `pending_file_removals_sweep`: it must deterministically shred
+        // + unlink the cancelled WAV and ack the queue entry.
+        {
+            let conn = state.db.conn().expect("conn");
+            crate::sweeps::pending_file_removals_sweep(&conn, tmp.path());
+            let remaining = ContentSyncRepo::get_pending_file_removals(&conn).expect("queue");
+            assert!(remaining.is_empty(), "cleanup intent must be acknowledged");
+        }
+        assert!(
+            !wav_path.exists(),
+            "pending_file_removals_sweep must shred and unlink the cancelled WAV"
+        );
+    }
+
+    /// #29.4 regression: if slow device init (>15 s) finishes AFTER
+    /// `take_capture_handle_for_stop` timed out (clearing `recording_active` /
+    /// `current_recording`), AFTER another recording superseded the slot, or
+    /// AFTER `exit_committed()` flipped, `publish_or_abort_started_capture`
+    /// must refuse publication, shred the WAV, and leave any newer take's slot
+    /// untouched.
+    #[test]
+    fn publish_or_abort_started_capture_refuses_stale_or_exiting_init_and_shreds_wav() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                crate::commands::restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        crate::commands::restart::clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            use crate::commands::generation::test_helpers::MockCompletionProvider;
+            use medical_core::types::settings::AppConfig;
+
+            let provider = Arc::new(MockCompletionProvider::new("mock", "x", 1));
+            let (mut state, _) =
+                crate::commands::generation::test_helpers::build_test_state_with_provider(
+                    AppConfig::default(),
+                    "",
+                    provider,
+                )
+                .await;
+            let tmp = tempfile::tempdir().expect("tempdir");
+            state.data_dir = tmp.path().to_path_buf();
+
+            // Case 1: Timed-out start (`recording_active == false`,
+            // `current_recording == None`) -> refuses publish and shreds WAV.
+            let id_a = Uuid::new_v4().to_string();
+            let wav_a = tmp.path().join("stale-start-a.wav");
+            std::fs::write(&wav_a, b"RIFF stale take a").expect("write wav_a");
+            let (_tx1, rx1) = std::sync::mpsc::channel::<Vec<f32>>();
+            let err = publish_or_abort_started_capture(
+                &state,
+                &id_a,
+                &wav_a,
+                Ok((SendCaptureHandle(None, None), rx1, ())),
+            )
+            .await
+            .expect_err("timed-out start must not publish");
+            assert!(matches!(err, AppError::Audio { .. }));
+            assert!(!wav_a.exists(), "aborted slow-init WAV must be shredded");
+            assert!(!*state.recording_active.lock().await);
+            assert!(state.capture_handle.lock().unwrap().0.is_none());
+
+            // Case 2: Start A timed out AND Start B already claimed the slot ->
+            // Start A aborts, shreds ONLY A's WAV, and leaves B untouched.
+            let id_b = Uuid::new_v4().to_string();
+            let wav_b = tmp.path().join("live-start-b.wav");
+            std::fs::write(&wav_b, b"RIFF live take b").expect("write wav_b");
+            *state.recording_active.lock().await = true;
+            *state.current_recording.lock().unwrap() = Some(CurrentRecording {
+                id: id_b.clone(),
+                wav_path: wav_b.clone(),
+                started_at: Instant::now(),
+                paused_at: None,
+                accumulated_pause: Duration::ZERO,
+            });
+            let wav_a2 = tmp.path().join("stale-start-a2.wav");
+            std::fs::write(&wav_a2, b"RIFF stale take a2").expect("write wav_a2");
+            let (_tx2, rx2) = std::sync::mpsc::channel::<Vec<f32>>();
+            assert!(
+                publish_or_abort_started_capture(
+                    &state,
+                    &id_a,
+                    &wav_a2,
+                    Ok((SendCaptureHandle(None, None), rx2, ())),
+                )
+                .await
+                .is_err()
+            );
+            assert!(!wav_a2.exists(), "stale start A WAV must be shredded");
+            assert!(wav_b.exists(), "newer take B WAV must remain intact");
+            assert!(
+                *state.recording_active.lock().await,
+                "newer take B recording_active must remain true"
+            );
+            assert_eq!(
+                state.current_recording.lock().unwrap().as_ref().unwrap().id,
+                id_b
+            );
+
+            // Case 3: `exit_committed()` flipped while Start B still owned the
+            // slot -> refuses publish, clears `current_recording` and
+            // `recording_active`, and shreds B's WAV.
+            crate::commands::restart::mark_quitting();
+            let (_tx3, rx3) = std::sync::mpsc::channel::<Vec<f32>>();
+            assert!(
+                publish_or_abort_started_capture(
+                    &state,
+                    &id_b,
+                    &wav_b,
+                    Ok((SendCaptureHandle(None, None), rx3, ())),
+                )
+                .await
+                .is_err()
+            );
+            assert!(!wav_b.exists(), "exiting start B WAV must be shredded");
+            assert!(!*state.recording_active.lock().await);
+            assert!(state.current_recording.lock().unwrap().is_none());
+
+            // Case 4: Normal active owner with exit not committed -> publishes cleanly.
+            crate::commands::restart::clear_quitting();
+            let id_c = Uuid::new_v4().to_string();
+            let wav_c = tmp.path().join("live-start-c.wav");
+            std::fs::write(&wav_c, b"RIFF live take c").expect("write wav_c");
+            *state.recording_active.lock().await = true;
+            *state.current_recording.lock().unwrap() = Some(CurrentRecording {
+                id: id_c.clone(),
+                wav_path: wav_c.clone(),
+                started_at: Instant::now(),
+                paused_at: None,
+                accumulated_pause: Duration::ZERO,
+            });
+            let (_tx4, rx4) = std::sync::mpsc::channel::<Vec<f32>>();
+            assert!(
+                publish_or_abort_started_capture(
+                    &state,
+                    &id_c,
+                    &wav_c,
+                    Ok((SendCaptureHandle(None, None), rx4, ())),
+                )
+                .await
+                .is_ok()
+            );
+            assert!(wav_c.exists(), "published take C WAV must stay on disk");
+            assert!(*state.recording_active.lock().await);
+            assert_eq!(
+                state.current_recording.lock().unwrap().as_ref().unwrap().id,
+                id_c
+            );
+        });
     }
 }
