@@ -113,8 +113,15 @@ class GeneratedDraftsStore {
     const epoch = ++this.loadEpoch;
     // W1 isolation: switching selections clears the prior recording's drafts
     // IMMEDIATELY (before the new list resolves) so a foreign recording's
-    // output can never surface under the new selection.
-    this.state = { drafts: [], loading: true, recordingId };
+    // output can never surface under the new selection. Reloading the SAME
+    // recording preserves the current list until the refresh settles so the
+    // banner never flashes empty mid-refresh.
+    const switchingRecording = this.state.recordingId !== recordingId;
+    this.state = {
+      drafts: switchingRecording ? [] : this.state.drafts,
+      loading: true,
+      recordingId,
+    };
     try {
       // Older backends without the command resolve undefined — degrade to
       // an empty list instead of crashing the banner.
@@ -160,7 +167,8 @@ class GeneratedDraftsStore {
         };
         this.pendingApplyOps.set(key, request);
       }
-      if (rec.id !== request.expectedRecordingId || editorFrontier.identity(rec.id)?.incarnation !== request.expectedIncarnation) {
+      const targetRecordingId = request.expectedRecordingId;
+      if (rec.id !== targetRecordingId || editorFrontier.identity(rec.id)?.incarnation !== request.expectedIncarnation) {
         toasts.error('Return to the original recording to reconcile the pending Apply.');
         return null;
       }
@@ -170,7 +178,16 @@ class GeneratedDraftsStore {
       if (result.status === 'applied' || result.status === 'replayed') {
         toasts.success('Draft applied');
         // Coherent refresh through the Stage16 identity-sandwiched path.
-        await Promise.all([selectRecording(rec.id), this.load()]);
+        // Only refresh if the clinician is still viewing this recording —
+        // never hijack selection back to another patient, and sequence
+        // selectRecording before load() so drafts reload against the
+        // updated selection rather than racing it.
+        if (recordings.selectedRecording?.id === targetRecordingId) {
+          await selectRecording(targetRecordingId);
+          if (recordings.selectedRecording?.id === targetRecordingId) {
+            await this.load();
+          }
+        }
       } else if (result.status === 'conflict') {
         // The bound identity was stale. After a conflict the user must
         // re-review; a new explicit apply should mint a FRESH operation id.
@@ -178,7 +195,12 @@ class GeneratedDraftsStore {
         toasts.error(
           'Intervening edit detected — the draft was not applied. Review the current text and retry.',
         );
-        await Promise.all([selectRecording(rec.id), this.load()]);
+        if (recordings.selectedRecording?.id === targetRecordingId) {
+          await selectRecording(targetRecordingId);
+          if (recordings.selectedRecording?.id === targetRecordingId) {
+            await this.load();
+          }
+        }
       } else {
         toasts.error(`Apply failed: ${result.message}`);
       }

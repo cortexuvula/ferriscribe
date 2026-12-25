@@ -19,15 +19,22 @@ const h = vi.hoisted(() => ({
   reset: vi.fn(),
   pipelineCurrent: null as null | {
     recordingId: string;
-    stage: 'transcribing' | 'generating_soap' | 'completed' | 'failed' | 'draft_retained' | 'preservation_failed';
+    stage: 'transcribing' | 'generating_soap' | 'completed' | 'cancelled' | 'failed' | 'draft_retained' | 'preservation_failed';
     error?: string;
     startedAt: number;
     finishedAt: number | null;
   },
+  pipelineActive: {} as Record<string, { recordingId: string; stage: string }>,
   pipelineCancel: vi.fn(),
   pipelineRetry: vi.fn(),
   pipelineLaunch: vi.fn(),
   pipelineClearCurrent: vi.fn(),
+  pipelineMarkDraftRetained: vi.fn(),
+  selectRecording: vi.fn(async (_id: string) => {}),
+  toastError: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastAdd: vi.fn(),
+  checkAudioLevels: vi.fn(async () => ({ rms: 0.2, is_silent: false })),
   clearOcr: vi.fn(),
   ocrLoading: false,
   ocrTextDisplay: '',
@@ -79,12 +86,19 @@ vi.mock('../stores/pipeline.svelte', () => ({
       get current() {
         return h.pipelineCurrent;
       },
-      active: {},
+      get active() {
+        return h.pipelineActive;
+      },
+    },
+    isActive: (id: string) => {
+      const stage = h.pipelineActive[id]?.stage ?? (h.pipelineCurrent?.recordingId === id ? h.pipelineCurrent.stage : undefined);
+      return stage === 'transcribing' || stage === 'generating_soap';
     },
     cancel: (...args: unknown[]) => h.pipelineCancel(...args),
     retry: (...args: unknown[]) => h.pipelineRetry(...args),
     launch: (...args: unknown[]) => h.pipelineLaunch(...args),
     clearCurrent: (...args: unknown[]) => h.pipelineClearCurrent(...args),
+    markDraftRetained: (...args: unknown[]) => h.pipelineMarkDraftRetained(...args),
   },
 }));
 
@@ -95,7 +109,7 @@ vi.mock('../stores/recordings.svelte', () => ({
     },
     load: vi.fn(async () => {}),
   },
-  selectRecording: vi.fn(),
+  selectRecording: (id: string) => h.selectRecording(id),
 }));
 
 vi.mock('../stores/generatedDrafts.svelte', () => ({
@@ -110,7 +124,7 @@ vi.mock('../api/recordings', () => ({
 }));
 
 vi.mock('../api/audio', () => ({
-  checkRecordingAudioLevels: vi.fn(async () => ({ rms: 0.2, is_silent: false })),
+  checkRecordingAudioLevels: (...args: unknown[]) => h.checkAudioLevels(...(args as [])),
 }));
 
 vi.mock('../stores/settings.svelte', () => ({
@@ -172,9 +186,9 @@ vi.mock('../stores/recordSidebar.svelte', () => ({
 
 vi.mock('../stores/toasts.svelte', () => ({
   toasts: {
-    add: vi.fn(),
-    error: vi.fn(),
-    success: vi.fn(),
+    add: (...args: unknown[]) => h.toastAdd(...args),
+    error: (...args: unknown[]) => h.toastError(...args),
+    success: (...args: unknown[]) => h.toastSuccess(...args),
   },
 }));
 
@@ -228,6 +242,7 @@ beforeEach(() => {
   h.audioState = { state: 'idle', lastRecordingId: null, lastRecordingHealth: null };
   h.audioBusy = false;
   h.pipelineCurrent = null;
+  h.pipelineActive = {};
   h.selectedRecording = null;
   h.ocrLoading = false;
   h.ocrTextDisplay = '';
@@ -237,6 +252,7 @@ beforeEach(() => {
   h.generateSoap.mockResolvedValue({ outcome: 'applied' });
   h.dialogOpen.mockResolvedValue(null);
   h.importAudioFile.mockResolvedValue('rec-uploaded-99');
+  h.checkAudioLevels.mockResolvedValue({ rms: 0.2, is_silent: false });
 });
 
 afterEach(cleanup);
@@ -422,14 +438,16 @@ describe('RecordTab regressions (P1-34, P1-35)', () => {
     await vi.waitFor(() => expect(h.genFinish).toHaveBeenCalledWith(77));
     expect(h.genSetError).not.toHaveBeenCalled();
 
-    // 2. Real error passes (message, rid, runId).
+    // 2. Real error finishes generation cleanly (does not leak into
+    // generation.setError) and surfaces a visible toast on RecordTab (#27.2).
     h.genFinish.mockClear();
+    h.toastError.mockClear();
     h.genStartGenerating.mockReturnValueOnce(88);
     h.generateSoap.mockRejectedValueOnce(new Error('LLM crashed'));
     await fireEvent.click(screen.getByRole('button', { name: /Regenerate/i }));
-    await vi.waitFor(() =>
-      expect(h.genSetError).toHaveBeenCalledWith(expect.any(String), 'rec-regen-1', 88),
-    );
+    await vi.waitFor(() => expect(h.genFinish).toHaveBeenCalledWith(88));
+    expect(h.genSetError).not.toHaveBeenCalled();
+    expect(h.toastError).toHaveBeenCalledWith(expect.stringContaining('Failed to regenerate SOAP note'));
 
     // 3. getRecording failure after applied SOAP does NOT call generation.setError.
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -493,5 +511,148 @@ describe('RecordTab regressions (P1-34, P1-35)', () => {
 
     expect(h.importAudioFile).not.toHaveBeenCalled();
     expect(h.pipelineLaunch).not.toHaveBeenCalled();
+  });
+
+  it('#27.1: aborts Process Recording, Retry, Regenerate, and silent-stop warning when notes + OCR exceed 50,000 chars', async () => {
+    h.ocrTextDisplay = 'x'.repeat(50_001);
+
+    // 1. Process Recording (maybeLaunchPipeline) aborts cleanly without launching.
+    h.audioState = { state: 'stopped', lastRecordingId: 'rec-big-1', lastRecordingHealth: null };
+    const first = render(RecordTab);
+    await fireEvent.click(screen.getByRole('button', { name: /Process Recording/i }));
+    await vi.waitFor(() => expect(h.toastError).toHaveBeenCalledWith(expect.stringContaining('50,000')));
+    expect(h.pipelineLaunch).not.toHaveBeenCalled();
+    first.unmount();
+
+    // 2. Retry (handleRetry) aborts cleanly without calling pipeline.retry.
+    h.toastError.mockClear();
+    h.pipelineCurrent = {
+      recordingId: 'rec-big-2',
+      stage: 'failed',
+      error: 'prior failure',
+      startedAt: Date.now() - 1000,
+      finishedAt: Date.now(),
+    };
+    const second = render(RecordTab);
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(h.toastError).toHaveBeenCalledWith(expect.stringContaining('50,000'));
+    expect(h.pipelineRetry).not.toHaveBeenCalled();
+    second.unmount();
+
+    // 3. Regenerate (handleRegenerateSoap) aborts BEFORE generation.startGenerating.
+    h.toastError.mockClear();
+    h.pipelineCurrent = {
+      recordingId: 'rec-big-3',
+      stage: 'completed',
+      startedAt: Date.now() - 1000,
+      finishedAt: Date.now(),
+    };
+    const third = render(RecordTab);
+    await fireEvent.click(screen.getByRole('button', { name: /Regenerate/i }));
+    expect(h.toastError).toHaveBeenCalledWith(expect.stringContaining('50,000'));
+    expect(h.genStartGenerating).not.toHaveBeenCalled();
+    expect(h.generateSoap).not.toHaveBeenCalled();
+    third.unmount();
+
+    // 4. Silent stop (warnIfSilent) aborts without opening the silence dialog.
+    h.toastError.mockClear();
+    h.pipelineCurrent = null;
+    h.autoGenerateSoap = false;
+    h.audioState = { state: 'recording', lastRecordingId: null, lastRecordingHealth: null };
+    h.stop.mockResolvedValueOnce('rec-big-silent');
+    h.checkAudioLevels.mockResolvedValueOnce({ rms: 0, is_silent: true });
+    render(RecordTab);
+    await fireEvent.keyDown(window, { code: 'Space' });
+    await vi.waitFor(() => expect(h.toastError).toHaveBeenCalledWith(expect.stringContaining('50,000')));
+    expect(screen.queryByText('Silent recording detected')).toBeNull();
+    expect(h.pipelineLaunch).not.toHaveBeenCalled();
+  });
+
+  it('#27.2: handleRegenerateSoap calls selectRecording when applied on selected recording, and Cmd+Enter is blocked while pipeline is active', async () => {
+    // 1. Applied regeneration refreshes selectedRecording when ids match.
+    h.selectedRecording = { id: 'rec-regen-sync', metadata: null };
+    h.pipelineCurrent = {
+      recordingId: 'rec-regen-sync',
+      stage: 'completed',
+      startedAt: Date.now() - 1000,
+      finishedAt: Date.now(),
+    };
+    h.generateSoap.mockResolvedValueOnce({ outcome: 'applied' });
+    const first = render(RecordTab);
+    await fireEvent.click(screen.getByRole('button', { name: /Regenerate/i }));
+    await vi.waitFor(() => expect(h.selectRecording).toHaveBeenCalledWith('rec-regen-sync'));
+    first.unmount();
+
+    // 2. Does NOT hijack selectedRecording when clinician switched to another patient.
+    h.selectRecording.mockClear();
+    h.selectedRecording = { id: 'rec-other-patient', metadata: null };
+    h.generateSoap.mockResolvedValueOnce({ outcome: 'applied' });
+    const second = render(RecordTab);
+    await fireEvent.click(screen.getByRole('button', { name: /Regenerate/i }));
+    await vi.waitFor(() => expect(h.toastSuccess).toHaveBeenCalledWith('SOAP note generated'));
+    expect(h.selectRecording).not.toHaveBeenCalled();
+    second.unmount();
+
+    // 3. Cmd+Enter while pipeline is actively transcribing / generating_soap is ignored.
+    h.generateSoap.mockClear();
+    h.genStartGenerating.mockClear();
+    h.pipelineCurrent = {
+      recordingId: 'rec-active-cmd',
+      stage: 'transcribing',
+      startedAt: Date.now(),
+      finishedAt: null,
+    };
+    h.pipelineActive = { 'rec-active-cmd': { recordingId: 'rec-active-cmd', stage: 'transcribing' } };
+    render(RecordTab);
+    await fireEvent.keyDown(window, { code: 'Enter', metaKey: true });
+    expect(h.genStartGenerating).not.toHaveBeenCalled();
+    expect(h.generateSoap).not.toHaveBeenCalled();
+  });
+
+  it('#27.7(a): terminal PipelineStatus offers New Encounter to dismiss and reach Upload Audio File again', async () => {
+    for (const stage of ['completed', 'cancelled', 'failed', 'draft_retained', 'preservation_failed'] as const) {
+      h.pipelineClearCurrent.mockClear();
+      h.reset.mockClear();
+      h.pipelineCurrent = {
+        recordingId: `rec-term-${stage}`,
+        stage,
+        error: stage === 'failed' ? 'boom' : undefined,
+        startedAt: Date.now() - 1000,
+        finishedAt: Date.now(),
+      };
+      const view = render(RecordTab);
+      const btn = screen.getByRole('button', { name: 'New Encounter' });
+      await fireEvent.click(btn);
+      expect(h.pipelineClearCurrent).toHaveBeenCalledTimes(1);
+      expect(h.reset).toHaveBeenCalledTimes(1);
+      view.unmount();
+    }
+  });
+
+  it('#27.7(b): RecordingStateCards shows Process Recording even when auto_generate_soap is enabled (after offline/silence cancel)', async () => {
+    h.autoGenerateSoap = true;
+    h.pipelineCurrent = null;
+    h.audioState = { state: 'stopped', lastRecordingId: 'rec-auto-cancelled', lastRecordingHealth: null };
+
+    const view = render(RecordTab);
+    const processBtn = screen.getByRole('button', { name: 'Process Recording' });
+    expect(processBtn).toBeTruthy();
+    await fireEvent.click(processBtn);
+    await vi.waitFor(() =>
+      expect(h.pipelineLaunch).toHaveBeenCalledWith('rec-auto-cancelled', undefined, undefined, undefined),
+    );
+    view.unmount();
+
+    // Also verify imported file card shows both Process Recording and Upload Audio File when auto_generate_soap is true.
+    h.pipelineLaunch.mockClear();
+    h.audioState = { state: 'idle', lastRecordingId: null, lastRecordingHealth: null };
+    h.dialogOpen.mockResolvedValueOnce('/tmp/offline_upload.wav');
+    h.importAudioFile.mockResolvedValueOnce('rec-imported-offline');
+    // Simulate offline cancel: pipelineLaunch is a mock no-op so pipelineCurrent stays null.
+    render(RecordTab);
+    await fireEvent.click(screen.getByRole('button', { name: /Upload Audio File/i }));
+    await vi.waitFor(() => expect(screen.getByText('Audio File Imported')).toBeTruthy());
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Process Recording' })).toBeTruthy());
+    expect(screen.getByRole('button', { name: /Upload Audio File/i })).toBeTruthy();
   });
 });

@@ -301,4 +301,67 @@ describe('generatedDrafts store — R5 Apply binds the DISPLAYED (adopted) ident
     const sent = applyApiMock.mock.calls.map((c) => (c[0] as Record<string, unknown>).expectedGeneration);
     expect(sent[1]).toBe('5');
   });
+
+  it('#27.8: apply() never hijacks selection back to Patient A if user switched to Patient B mid-apply', async () => {
+    for (const status of ['applied', 'conflict'] as const) {
+      vi.clearAllMocks();
+      selected.id = 'rec-A';
+      (editorFrontier as any).identity = () => ({ incarnation: 'inc-1', generations: { soap_note: '4' } });
+      generatedDrafts.resetForTests();
+
+      const d = draft({ recordingId: 'rec-A', draftId: `d-${status}` });
+      listMock.mockResolvedValueOnce([d]);
+      await generatedDrafts.load();
+      expect(generatedDrafts.inspect(generatedDrafts.reviewable[0]!)).not.toBeNull();
+
+      let resolveApply!: (v: unknown) => void;
+      applyApiMock.mockImplementationOnce(() => new Promise((r) => { resolveApply = r; }));
+
+      const applyPromise = generatedDrafts.apply(generatedDrafts.reviewable[0]!);
+      // User switches to Patient B before apply resolves.
+      selected.id = 'rec-B';
+      resolveApply(
+        status === 'applied'
+          ? { status: 'applied', operationId: 'op', resultGeneration: '5' }
+          : { status: 'conflict', message: 'stale', currentGeneration: '5' },
+      );
+      await applyPromise;
+
+      expect(selectRecordingMock).not.toHaveBeenCalled();
+      // Only the initial load() before apply ran — no post-apply load() hijacking B.
+      expect(listMock).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('#27.8: apply() sequences selectRecording before load() when still on the same recording', async () => {
+    const order: string[] = [];
+    const d = draft({ recordingId: 'rec-1' });
+    listMock.mockResolvedValueOnce([d]);
+    await generatedDrafts.load();
+    expect(generatedDrafts.inspect(generatedDrafts.reviewable[0]!)).not.toBeNull();
+
+    let resolveSelect!: () => void;
+    selectRecordingMock.mockImplementationOnce(
+      () => new Promise<void>((r) => {
+        order.push('select-start');
+        resolveSelect = () => {
+          order.push('select-end');
+          r();
+        };
+      }),
+    );
+    listMock.mockImplementationOnce(async () => {
+      order.push('load-start');
+      return [];
+    });
+
+    const applyPromise = generatedDrafts.apply(generatedDrafts.reviewable[0]!);
+    await vi.waitFor(() => expect(order).toEqual(['select-start']));
+    // load() must NOT have started while selectRecording() is still in flight.
+    expect(listMock).toHaveBeenCalledTimes(1);
+    resolveSelect();
+    await applyPromise;
+
+    expect(order).toEqual(['select-start', 'select-end', 'load-start']);
+  });
 });

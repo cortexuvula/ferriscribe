@@ -36,7 +36,7 @@ vi.mock('../types/errors', () => ({
 const { audio } = await import('./audio.svelte');
 
 import { listen } from '@tauri-apps/api/event';
-import { getRecordingState, stopRecording, pauseRecording, resumeRecording } from '../api/audio';
+import { getRecordingState, startRecording, stopRecording, pauseRecording, resumeRecording } from '../api/audio';
 import { log } from '../api/logging';
 
 describe('AudioStore', () => {
@@ -243,5 +243,98 @@ describe('AudioStore', () => {
     await pending;
     expect(lateUnlisten).toHaveBeenCalledTimes(1);
     expect(audio.state.state).toBe('idle');
+  });
+
+  it('#29.6: pause() and resume() set busy, blocking concurrent stop/cancel, and epoch-fence against destroy()', async () => {
+    vi.useFakeTimers();
+    try {
+      await audio.startRecording();
+      vi.mocked(stopRecording).mockClear();
+
+      // 1. pause() holds _busy while awaiting pauseRecording -> stop() is blocked.
+      let resolvePause!: () => void;
+      vi.mocked(pauseRecording).mockImplementationOnce(
+        () => new Promise<void>((r) => { resolvePause = r; }),
+      );
+      const pausePromise = audio.pause();
+      expect(audio.busy).toBe(true);
+      expect(await audio.stop()).toBeNull();
+      expect(stopRecording).not.toHaveBeenCalled();
+
+      resolvePause();
+      await pausePromise;
+      expect(audio.busy).toBe(false);
+      expect(audio.state.state).toBe('paused');
+
+      // 2. resume() holds _busy while awaiting resumeRecording -> stop() is blocked,
+      // and destroy() mid-resume prevents overwriting state or leaking a 1s timer.
+      let resolveResume!: () => void;
+      vi.mocked(resumeRecording).mockImplementationOnce(
+        () => new Promise<void>((r) => { resolveResume = r; }),
+      );
+      const resumePromise = audio.resume();
+      expect(audio.busy).toBe(true);
+      expect(await audio.stop()).toBeNull();
+      expect(stopRecording).not.toHaveBeenCalled();
+
+      const elapsedBeforeDestroy = audio.state.elapsed;
+      audio.destroy();
+      resolveResume();
+      await resumePromise;
+      expect(audio.busy).toBe(false);
+      // Stale resume must NOT flip state back to 'recording' or start a ticking timer.
+      expect(audio.state.state).toBe('paused');
+      vi.advanceTimersByTime(3000);
+      expect(audio.state.elapsed).toBe(elapsedBeforeDestroy);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('#29.6: destroy() mid-startRecording prevents state transition and timer leak', async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveStart: ((id: string) => void) | null = null;
+      vi.mocked(startRecording).mockImplementationOnce(
+        () => new Promise<string>((r) => { resolveStart = r; }),
+      );
+      const pending = audio.startRecording();
+      for (let i = 0; i < 10 && !resolveStart; i++) {
+        await Promise.resolve();
+      }
+      expect(resolveStart).toBeTypeOf('function');
+      // Listeners are subscribed and audioApi.startRecording() is in flight; destroy fires now.
+      audio.destroy();
+      resolveStart!('rec-late');
+      await pending;
+
+      expect(audio.busy).toBe(false);
+      expect(audio.state.state).toBe('idle');
+      vi.advanceTimersByTime(3000);
+      expect(audio.state.elapsed).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('#29.6: rehydrate() aborts cleanly when destroy() or startRecording() races getRecordingState()', async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveSnap!: (v: Awaited<ReturnType<typeof getRecordingState>>) => void;
+      vi.mocked(getRecordingState).mockImplementationOnce(
+        () => new Promise((r) => { resolveSnap = r; }),
+      );
+      const rehydratePromise = audio.rehydrate();
+      audio.destroy();
+      resolveSnap({ active: true, recording_id: 'rec-stale-orphan', elapsed_secs: 40, paused: false });
+      await rehydratePromise;
+
+      expect(audio.state.state).toBe('idle');
+      expect(audio.state.lastRecordingId).toBeNull();
+      vi.advanceTimersByTime(3000);
+      expect(audio.state.elapsed).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

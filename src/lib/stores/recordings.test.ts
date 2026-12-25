@@ -2098,6 +2098,62 @@ describe('RecordingsStore — Purge Now (manual trash purge)', () => {
     expect(mockQueryRecordings).toHaveBeenCalled();
   });
 
+  it('#27.4: handleRetentionUpdated detects auto-trashed recording via editorFrontier.readIdentity even when getRecording resolves soft-deleted rows', async () => {
+    vi.resetModules();
+    const { recordings } = await import('./recordings.svelte');
+    const { editParticipant } = await import('./editParticipant');
+    const { editorFrontier } = await import('./editorFrontier');
+    const { audio } = await import('./audio.svelte');
+
+    const readySpy = vi.spyOn(editParticipant, 'isReady').mockReturnValue(true);
+    const readIdSpy = vi.spyOn(editorFrontier, 'readIdentity');
+
+    mockListTrashed.mockResolvedValue({ items: [], total: 1 });
+    mockQueryRecordings.mockResolvedValue([]);
+    mockCountRecordings.mockResolvedValue(0);
+    mockListCreationTimes.mockResolvedValue([]);
+    // Backend get_recording returns soft-deleted rows without rejecting!
+    mockGetRecording.mockResolvedValue({ id: 'auto-trashed-2' });
+
+    // 1. Auto-trashed recording: readIdentity rejects with "recording missing or in Trash" -> evicted.
+    recordings.selectedRecording = { id: 'auto-trashed-2' } as unknown as Recording;
+    audio.state.state = 'stopped';
+    audio.state.lastRecordingId = 'auto-trashed-2';
+    readIdSpy.mockRejectedValueOnce({
+      kind: 'InvalidInput',
+      message: 'EDIT_FRONTIER_REFUSED: recording missing or in Trash',
+    });
+
+    recordings.handleRetentionUpdated({
+      purgedCount: 0,
+      trashedCount: 1,
+      purgedIds: [],
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(readIdSpy).toHaveBeenCalledWith('auto-trashed-2');
+    expect(recordings.selectedRecording).toBeNull();
+    expect(audio.state.lastRecordingId).toBeNull();
+
+    // 2. Transient DB error during probe must NOT falsely evict an active recording.
+    recordings.selectedRecording = { id: 'still-active-1' } as unknown as Recording;
+    audio.state.lastRecordingId = 'still-active-1';
+    readIdSpy.mockRejectedValueOnce({ kind: 'Database', message: 'database is locked' });
+
+    recordings.handleRetentionUpdated({
+      purgedCount: 0,
+      trashedCount: 1,
+      purgedIds: [],
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(recordings.selectedRecording?.id).toBe('still-active-1');
+    expect(audio.state.lastRecordingId).toBe('still-active-1');
+
+    readySpy.mockRestore();
+    readIdSpy.mockRestore();
+  });
+
   it('remove(), removeAll(), and moveActiveRangeToTrash() clear audio.state.lastRecordingId when matching', async () => {
     vi.resetModules();
     const { recordings } = await import('./recordings.svelte');

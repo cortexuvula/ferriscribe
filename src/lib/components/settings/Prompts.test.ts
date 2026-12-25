@@ -234,6 +234,23 @@ describe('Prompts editor prompt source', () => {
     );
   });
 
+  it('#28.4: saving a whitespace-only prompt clears the custom override to null instead of saving whitespace', async () => {
+    mockState.custom_soap_prompt = 'OLD CUSTOM PROMPT';
+    render(Prompts);
+    await waitFor(() => expect(textarea().value).toBe('OLD CUSTOM PROMPT'));
+
+    mockUpdateField.mockImplementationOnce(async () => {
+      mockState.custom_soap_prompt = null;
+    });
+    await fireEvent.input(textarea(), { target: { value: '   \n\t  ' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save as custom' }));
+
+    await waitFor(() =>
+      expect(mockUpdateField).toHaveBeenCalledWith('custom_soap_prompt', null),
+    );
+    await waitFor(() => expect(textarea().value).toBe('DEFAULT PROMPT (soap)'));
+  });
+
   it('a reset confirmed after switching prompt types clears the custom but never loads the old doc under the new heading', async () => {
     mockState.custom_soap_prompt = 'MY CUSTOM SOAP PROMPT';
 

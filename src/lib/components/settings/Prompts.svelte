@@ -275,12 +275,20 @@
     const info = PROMPT_TYPES.find((p) => p.key === activePromptKey)!;
     const gen = promptLoadGen;
     promptSaveStatus = 'saving';
+    const isWhitespaceOnly = promptEditorText.trim().length === 0;
     try {
-      await settings.updateField(info.configField, promptEditorText);
+      await settings.updateField(
+        info.configField,
+        isWhitespaceOnly ? null : promptEditorText,
+      );
       // The save itself landed for `info` regardless; only the shared
       // editor flags belong to the CURRENTLY selected prompt — skip them
       // if the user switched away mid-save.
       if (gen !== promptLoadGen) return;
+      if (isWhitespaceOnly) {
+        await loadPromptEditor(info.key);
+        return;
+      }
       promptIsCustom = true;
       promptDirty = false;
       promptSaveStatus = 'saved';

@@ -44,6 +44,21 @@ import { sanitizedErr } from '../utils/sanitizedErr';
 /// page means we've reached the end.
 const PAGE_SIZE = 50;
 
+/** True ONLY when an error specifically indicates the recording does not exist
+ *  or has been moved to Trash — never for transient read races (`Content
+ *  changed during read`), lock contention, or generic DB/IPC errors. */
+export function isMissingOrTrashedError(err: unknown): boolean {
+  const msg = formatError(err).toLowerCase();
+  if (!msg) return false;
+  return (
+    msg.includes('recording missing or in trash') ||
+    msg.includes('not found') ||
+    msg.includes('notfound') ||
+    /\brecording\b.*\bis deleted\b/.test(msg) ||
+    msg.includes('content identity missing')
+  );
+}
+
 class RecordingsStore {
   list = $state<RecordingSummary[]>([]);
   loading = $state<boolean>(false);
@@ -945,6 +960,33 @@ class RecordingsStore {
     }
   }
 
+  /** Probe whether `id` is no longer an active recording (soft-deleted into
+   *  Trash or permanently gone). Uses `editorFrontier.readIdentity(id)` when
+   *  the edit participant is ready because backend `get_recording` returns
+   *  soft-deleted rows (`RecordingsRepo::get_by_id` has no `deleted_at IS NULL`
+   *  predicate), whereas `read_content_identities` explicitly checks
+   *  `deleted_at IS NULL` and refuses with `"recording missing or in Trash"`.
+   *  Falls back to `getRecording(id)` (checking `deleted_at` and NotFound)
+   *  only when `editParticipant` is not yet ready. Transient errors return
+   *  `false` so an active recording is never falsely evicted. */
+  private async isRecordingMissingOrTrashed(id: string): Promise<boolean> {
+    if (editParticipant.isReady()) {
+      try {
+        await editorFrontier.readIdentity(id);
+        return false;
+      } catch (err) {
+        return isMissingOrTrashedError(err);
+      }
+    }
+    try {
+      const fresh = await getRecording(id);
+      const deletedAt = (fresh as { deleted_at?: string | null } | null)?.deleted_at;
+      return deletedAt != null;
+    } catch (err) {
+      return isMissingOrTrashedError(err);
+    }
+  }
+
   /// Handle the backend `"recordings-retention-updated"` event emitted by
   /// the background retention sweeper when it permanently purges expired
   /// Trash rows and/or auto-moves aged Active recordings to Trash.
@@ -974,14 +1016,28 @@ class RecordingsStore {
         !editorFrontier.hasDraft(selected.id)
       ) {
         const snapshot = editorFrontier.capture(selected.id);
-        void getRecording(selected.id).catch(() => {
+        void this.isRecordingMissingOrTrashed(selected.id).then((gone) => {
           if (
+            gone &&
             this.selectedRecording === selected &&
             editorFrontier.matches(snapshot) &&
             !editorFrontier.hasDraft(selected.id)
           ) {
             this.selectedRecording = null;
             audio.clearLastRecordingIf([selected.id]);
+          }
+        });
+      }
+      const lastRecId = audio.state.lastRecordingId;
+      if (
+        lastRecId !== null &&
+        lastRecId !== selected?.id &&
+        audio.state.state !== 'recording' &&
+        audio.state.state !== 'paused'
+      ) {
+        void this.isRecordingMissingOrTrashed(lastRecId).then((gone) => {
+          if (gone) {
+            audio.clearLastRecordingIf([lastRecId]);
           }
         });
       }
@@ -1011,9 +1067,16 @@ class RecordingsStore {
     void this.refreshAvailability();
   }
 
+  /// IDs received via `recording-updated` while `syncNow()` is in flight.
+  /// `sync_content_now` emits `recording-updated` for each merged recording
+  /// before returning; we capture them while syncing and refresh
+  /// `selectedRecording` once `sync_content_now` settles.
+  private pendingRemoteUpdatesDuringSync = new Set<string>();
+
   /// Sync with server (manual trigger or `content-changed` event). Sets the
   /// `syncing` flag for the duration, reloads the list afterwards so the UI
-  /// reflects any merged changes, and stamps `lastSyncedAt`.
+  /// reflects any merged changes, refreshes `selectedRecording` if it was
+  /// updated during the sync, and stamps `lastSyncedAt`.
   ///
   /// If called while a sync is already in flight (e.g. an SSE `content-changed`
   /// event arrives mid-sync), the request is queued via `syncPending` and
@@ -1029,7 +1092,9 @@ class RecordingsStore {
     }
     this.syncing = true;
     this.lastSyncError = null;
+    this.pendingRemoteUpdatesDuringSync.clear();
     let summary: SyncSummary | null = null;
+    let updatedDuringSync: string[];
     try {
       summary = await invoke<SyncSummary>('sync_content_now');
       if (!summary?.disabled) {
@@ -1051,6 +1116,8 @@ class RecordingsStore {
       console.error('Content sync failed:', sanitizedErr(err));
       this.lastSyncError = formatError(err);
     } finally {
+      updatedDuringSync = Array.from(this.pendingRemoteUpdatesDuringSync);
+      this.pendingRemoteUpdatesDuringSync.clear();
       this.syncing = false;
       // If another sync was requested while we were busy, run it now. Fire
       // and forget with a short delay to avoid deep recursion and to let the
@@ -1064,7 +1131,42 @@ class RecordingsStore {
         }, 100);
       }
     }
+    const selectedId = this.selectedRecording?.id ?? null;
+    if (selectedId !== null && updatedDuringSync.includes(selectedId)) {
+      await this.refreshSelectedAfterRemoteUpdate(selectedId);
+    }
     return summary;
+  }
+
+  /** Refresh `selectedRecording` after a remote update for `recordingId`
+   *  when it is safe to do so (not edit-protected and no unsaved frontier
+   *  draft). Clears `selectedRecording` ONLY when the error specifically
+   *  proves the recording is missing or in Trash — never on transient
+   *  concurrent-read mismatches (`Content changed during read`) or generic
+   *  DB errors. */
+  private async refreshSelectedAfterRemoteUpdate(recordingId: string): Promise<void> {
+    const selected = this.selectedRecording;
+    if (
+      selected?.id !== recordingId ||
+      this.editProtected.has(recordingId) ||
+      editorFrontier.hasDraft(recordingId)
+    ) {
+      return;
+    }
+    const snapshot = editorFrontier.capture(recordingId);
+    try {
+      await selectRecording(recordingId);
+    } catch (err) {
+      if (
+        isMissingOrTrashedError(err) &&
+        this.selectedRecording === selected &&
+        editorFrontier.matches(snapshot) &&
+        !editorFrontier.hasDraft(recordingId)
+      ) {
+        this.selectedRecording = null;
+        audio.clearLastRecordingIf([recordingId]);
+      }
+    }
   }
 
   /// Debounce timer for batched `recording-updated` events. A sync pull
@@ -1096,25 +1198,17 @@ class RecordingsStore {
 
   /// Handle a `recording-updated` event for a specific recording. If the
   /// affected recording is currently selected, re-fetch it so the open editor
-  /// shows the merged content. The list reload is debounced (500ms) so
-  /// batch sync updates only trigger one `load()` call.
+  /// shows the merged content (or record it during an in-flight `syncNow()` so
+  /// it refreshes as soon as `sync_content_now` settles). The list reload is
+  /// debounced (500ms) so batch sync updates only trigger one `load()` call.
   ///
-  /// Skips the re-select when a generation is in flight (syncing flag —
-  /// the in-flight generation refreshes the data on completion) or when
-  /// the editor holds unsaved state for the recording (edit protection).
+  /// Skips the re-select when the editor holds unsaved state for the
+  /// recording (edit protection or unsaved frontier draft).
   handleRemoteUpdate(recordingId: string): void {
-    const clobberSafe =
-      this.selectedRecording?.id === recordingId && !this.syncing && !this.editProtected.has(recordingId) && !editorFrontier.hasDraft(recordingId);
-    if (clobberSafe) {
-      // If the recording was remotely deleted, selectRecording will fail
-      // (the row is now soft-deleted). Clear it so the editor doesn't
-      // show a stale, now-deleted recording.
-      const selected = this.selectedRecording;
-      const snapshot = editorFrontier.capture(recordingId);
-      selectRecording(recordingId).catch(() => {
-        // A rejected old read must not clear a new selection or accepted draft.
-        if (this.selectedRecording === selected && editorFrontier.matches(snapshot) && !editorFrontier.hasDraft(recordingId)) this.selectedRecording = null;
-      });
+    if (this.syncing) {
+      this.pendingRemoteUpdatesDuringSync.add(recordingId);
+    } else {
+      void this.refreshSelectedAfterRemoteUpdate(recordingId);
     }
     if (this.remoteUpdateTimer) clearTimeout(this.remoteUpdateTimer);
     this.remoteUpdateTimer = setTimeout(() => {
