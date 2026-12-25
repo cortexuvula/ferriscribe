@@ -211,7 +211,7 @@ pub async fn start_recording(
         {
             Ok(dir) => dir,
             Err(e) => {
-                slot_guard.release().await;
+                release_pre_init_slot_if_unclaimed(&state, slot_guard).await;
                 return Err(e);
             }
         }
@@ -235,51 +235,24 @@ pub async fn start_recording(
                 config.max_speakers.map(|m| m as usize),
             ),
             Err(e) => {
-                slot_guard.release().await;
+                release_pre_init_slot_if_unclaimed(&state, slot_guard).await;
                 return Err(e);
             }
         };
 
     // Register `current_recording` BEFORE spawning device init so this start
-    // holds a unique ownership token (`recording_id_str`). If slow device init
-    // (>15 s) races `take_capture_handle_for_stop`'s timeout (or a subsequent
-    // start), `publish_or_abort_started_capture` checks this token under
-    // `recording_active` so a stale init can never publish over a cleared or
-    // newer capture slot.
-    {
-        let mut active = state.recording_active.lock().await;
-        if crate::commands::restart::exit_committed() || !*active {
-            *active = false;
-            drop(active);
-            slot_guard.disarm();
-            return Err(AppError::audio(
-                "The app is restarting or quitting — try again in a moment".to_string(),
-            ));
-        }
-        let rec_store_err = match state.current_recording.lock() {
-            Ok(mut rec_lock) => {
-                *rec_lock = Some(CurrentRecording {
-                    id: recording_id_str.clone(),
-                    wav_path: wav_path.clone(),
-                    started_at: Instant::now(),
-                    paused_at: None,
-                    accumulated_pause: std::time::Duration::ZERO,
-                });
-                None
-            }
-            Err(e) => Some(AppError::MutexPoisoned(format!("current_recording: {e}"))),
-        };
-        if let Some(e) = rec_store_err {
-            *active = false;
-            drop(active);
-            slot_guard.disarm();
-            return Err(e);
-        }
-    }
-    // From here on, ownership of `recording_active` is tied to our
-    // `recording_id_str` token in `current_recording` so a timeout + new
-    // recording cannot have its slot clobbered by a stale start aborting.
-    slot_guard.disarm();
+    // holds a unique ownership token (`recording_id_str`). Refuses to clobber
+    // an already-occupied slot (e.g., if dir/config resolution stalled >15 s,
+    // `take_capture_handle_for_stop` cleared the flag, and a newer capture
+    // claimed the slot). Disarms `slot_guard` on all outcomes because from here
+    // on slot release is gated strictly on owning `recording_id_str`.
+    register_starting_recording(
+        &state,
+        recording_id_str.clone(),
+        wav_path.clone(),
+        &mut slot_guard,
+    )
+    .await?;
 
     let live_diar_mgr = Arc::clone(&state.live_diarization);
     let live_diar_data_dir = state.data_dir.clone();
@@ -419,6 +392,92 @@ pub async fn start_recording(
     });
 
     Ok(recording_id_str)
+}
+
+/// Release `recording_active` on a pre-registration error (`resolve_recordings_dir`
+/// or `load_app_config` failure) ONLY if no newer medical recording or
+/// translation capture has claimed the slot after a >15 s startup timeout.
+async fn release_pre_init_slot_if_unclaimed(state: &AppState, mut slot_guard: RecordingSlotGuard) {
+    let mut active = state.recording_active.lock().await;
+    let translation_idle = state.translation.lock().await.capture.is_idle();
+    let medical_unclaimed = {
+        let handle_empty = state
+            .capture_handle
+            .lock()
+            .map(|h| h.0.is_none())
+            .unwrap_or(true);
+        let rec_empty = state
+            .current_recording
+            .lock()
+            .map(|r| r.is_none())
+            .unwrap_or(true);
+        handle_empty && rec_empty
+    };
+    if translation_idle && medical_unclaimed {
+        *active = false;
+    }
+    slot_guard.disarm();
+}
+
+/// Atomically register `current_recording` as the unique ownership token for an
+/// in-flight `start_recording` under `recording_active`.
+///
+/// Refuses without mutating `*active` or `*current_recording` if the startup
+/// slot was already cleared (`!*active`) or claimed by a newer medical or
+/// translation capture (e.g. after a >15 s timeout during `resolve_recordings_dir`
+/// or `load_app_config`), and distinguishes `exit_committed()` from `!*active`.
+async fn register_starting_recording(
+    state: &AppState,
+    recording_id: String,
+    wav_path: std::path::PathBuf,
+    slot_guard: &mut RecordingSlotGuard,
+) -> AppResult<()> {
+    let mut active = state.recording_active.lock().await;
+    let translation_idle = state.translation.lock().await.capture.is_idle();
+    let exiting = crate::commands::restart::exit_committed();
+
+    // Lock order: `recording_active` -> `translation` -> `capture_handle` -> `current_recording`.
+    // Both std::sync locks are released before returning.
+    let res = match (state.capture_handle.lock(), state.current_recording.lock()) {
+        (Ok(handle_lock), Ok(mut rec_lock)) => {
+            let slot_occupied = !translation_idle || handle_lock.0.is_some() || rec_lock.is_some();
+            if exiting {
+                if !slot_occupied {
+                    *active = false;
+                }
+                Err(AppError::audio(
+                    "The app is restarting or quitting — try again in a moment".to_string(),
+                ))
+            } else if !*active || slot_occupied {
+                // Either timed out (`!*active`) or superseded by a newer capture
+                // (`slot_occupied`) — never clobber `*active` or `*rec_lock`.
+                Err(AppError::audio(
+                    "Recording startup was cancelled before the audio device became ready"
+                        .to_string(),
+                ))
+            } else {
+                *rec_lock = Some(CurrentRecording {
+                    id: recording_id,
+                    wav_path,
+                    started_at: Instant::now(),
+                    paused_at: None,
+                    accumulated_pause: std::time::Duration::ZERO,
+                });
+                Ok(())
+            }
+        }
+        (Err(e), _) => {
+            *active = false;
+            Err(AppError::MutexPoisoned(format!("capture_handle: {e}")))
+        }
+        (_, Err(e)) => {
+            *active = false;
+            Err(AppError::MutexPoisoned(format!("current_recording: {e}")))
+        }
+    };
+
+    slot_guard.disarm();
+    res
 }
 
 /// Atomically publish a freshly initialized capture handle into `AppState`
@@ -1202,23 +1261,42 @@ pub async fn cancel_recording(state: tauri::State<'_, AppState>) -> AppResult<()
     let wrapper = match take_capture_handle_for_stop(&state).await? {
         Some(wrapper) => wrapper,
         None => {
-            // Nothing running. Also clear any stale current_recording slot
-            // (e.g. a start that failed between storing the recording info
-            // and publishing the handle).
-            {
-                let mut rec_lock = state
-                    .current_recording
-                    .lock()
-                    .map_err(|e| AppError::MutexPoisoned(format!("current_recording: {e}")))?;
-                *rec_lock = None;
-            }
-            let live_diar = Arc::clone(&state.live_diarization);
-            let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+            // Nothing running — only clear stale `current_recording` /
+            // `live_diarization` when `recording_active` is STILL `false` under
+            // the lock so a concurrent `start_recording` that just registered
+            // its pre-init token cannot have its token wiped or diarization
+            // worker cancelled.
+            cleanup_stale_slot_if_inactive(&state).await?;
             return Err(AppError::audio("No active recording to cancel".to_string()));
         }
     };
 
     cancel_recording_with_wrapper(&state, wrapper).await
+}
+
+/// Best-effort cleanup of stale `current_recording` and `live_diarization`
+/// state ONLY while holding `recording_active` and observing `*active == false`.
+/// Returns `Ok(true)` if cleanup ran, or `Ok(false)` if a capture is active and
+/// was left untouched.
+async fn cleanup_stale_slot_if_inactive(state: &AppState) -> AppResult<bool> {
+    let active = state.recording_active.lock().await;
+    if *active {
+        return Ok(false);
+    }
+    // Clear `current_recording` in its own synchronous block so the
+    // `std::sync::MutexGuard` drops before `.await` while `recording_active`
+    // remains locked across `live_diar.cancel()`.
+    {
+        let mut rec_lock = state
+            .current_recording
+            .lock()
+            .map_err(|e| AppError::MutexPoisoned(format!("current_recording: {e}")))?;
+        *rec_lock = None;
+    }
+    let live_diar = Arc::clone(&state.live_diarization);
+    let _ = tokio::task::spawn_blocking(move || live_diar.cancel()).await;
+    drop(active);
+    Ok(true)
 }
 
 /// Core cancel teardown once the live `SendCaptureHandle` has been taken out
@@ -2842,6 +2920,145 @@ mod tests {
                 state.current_recording.lock().unwrap().as_ref().unwrap().id,
                 id_c
             );
+        });
+    }
+
+    /// Regression for #29.4 verifier findings:
+    /// 1. `cleanup_stale_slot_if_inactive` (cancel's `None` arm) must NOT wipe
+    ///    `current_recording` when a concurrent `start_recording` has claimed
+    ///    `recording_active = true`, while still clearing stale slots when
+    ///    `recording_active == false`.
+    /// 2. `register_starting_recording` must refuse without clobbering `*active`
+    ///    or `current_recording` if a newer capture already occupies the slot,
+    ///    and must distinguish `!*active` (startup cancelled) from
+    ///    `exit_committed()` (app restarting/quitting).
+    #[test]
+    fn pre_init_registration_and_cancel_none_guard_ownership_token() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                crate::commands::restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        crate::commands::restart::clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            use crate::commands::generation::test_helpers::MockCompletionProvider;
+            use medical_core::types::settings::AppConfig;
+
+            let provider = Arc::new(MockCompletionProvider::new("mock", "x", 1));
+            let (state, _) =
+                crate::commands::generation::test_helpers::build_test_state_with_provider(
+                    AppConfig::default(),
+                    "",
+                    provider,
+                )
+                .await;
+            let tmp = tempfile::tempdir().expect("tempdir");
+
+            // 1. Concurrent start owns `recording_active = true` + `current_recording = Some(B)`:
+            //    `cleanup_stale_slot_if_inactive` MUST leave B intact.
+            let id_b = Uuid::new_v4().to_string();
+            let wav_b = tmp.path().join("b.wav");
+            *state.recording_active.lock().await = true;
+            *state.current_recording.lock().unwrap() = Some(CurrentRecording {
+                id: id_b.clone(),
+                wav_path: wav_b.clone(),
+                started_at: Instant::now(),
+                paused_at: None,
+                accumulated_pause: Duration::ZERO,
+            });
+            assert!(
+                !cleanup_stale_slot_if_inactive(&state)
+                    .await
+                    .expect("cleanup check"),
+                "must not touch active recording slot"
+            );
+            assert_eq!(
+                state.current_recording.lock().unwrap().as_ref().unwrap().id,
+                id_b
+            );
+            assert!(*state.recording_active.lock().await);
+
+            // 2. Stale Start A reaches `register_starting_recording` while Start B
+            //    already occupies `current_recording`: MUST fail with startup-cancelled
+            //    and MUST NOT overwrite B's token or clear `recording_active`.
+            let id_a = Uuid::new_v4().to_string();
+            let mut guard_a = RecordingSlotGuard::new(Arc::clone(&state.recording_active));
+            let err = register_starting_recording(
+                &state,
+                id_a.clone(),
+                tmp.path().join("a.wav"),
+                &mut guard_a,
+            )
+            .await
+            .expect_err("must refuse overwriting occupied current_recording");
+            assert!(
+                err.to_string().contains("cancelled"),
+                "expected startup-cancelled message, got: {err}"
+            );
+            drop(guard_a);
+            assert!(
+                *state.recording_active.lock().await,
+                "stale start A must not clear Start B's recording_active"
+            );
+            assert_eq!(
+                state.current_recording.lock().unwrap().as_ref().unwrap().id,
+                id_b,
+                "stale start A must not overwrite Start B's ownership token"
+            );
+
+            // 3. When `recording_active == false` (timed out), `cleanup_stale_slot_if_inactive`
+            //    clears stale `current_recording`, and `register_starting_recording`
+            //    returns startup-cancelled (NOT restarting/quitting).
+            *state.recording_active.lock().await = false;
+            assert!(
+                cleanup_stale_slot_if_inactive(&state)
+                    .await
+                    .expect("inactive cleanup"),
+                "stale slot must be cleared when recording_active is false"
+            );
+            assert!(state.current_recording.lock().unwrap().is_none());
+
+            let mut guard_timed_out = RecordingSlotGuard::new(Arc::clone(&state.recording_active));
+            let err = register_starting_recording(
+                &state,
+                id_a.clone(),
+                tmp.path().join("a2.wav"),
+                &mut guard_timed_out,
+            )
+            .await
+            .expect_err("must refuse when !*active");
+            assert!(
+                err.to_string().contains("cancelled") && !err.to_string().contains("restarting"),
+                "timed-out start must report cancelled, not restarting/quitting; got: {err}"
+            );
+
+            // 4. When `exit_committed()` is true while slot is unoccupied,
+            //    `register_starting_recording` clears `*active` and reports
+            //    restarting/quitting.
+            *state.recording_active.lock().await = true;
+            crate::commands::restart::mark_quitting();
+            let mut guard_exit = RecordingSlotGuard::new(Arc::clone(&state.recording_active));
+            let err = register_starting_recording(
+                &state,
+                id_a,
+                tmp.path().join("a3.wav"),
+                &mut guard_exit,
+            )
+            .await
+            .expect_err("must refuse when exit_committed");
+            assert!(
+                err.to_string().contains("restarting or quitting"),
+                "expected restarting/quitting error, got: {err}"
+            );
+            assert!(!*state.recording_active.lock().await);
         });
     }
 }
