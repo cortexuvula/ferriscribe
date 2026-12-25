@@ -34,7 +34,10 @@ pub struct IdentityRead {
 }
 
 fn has_unsettled(registry: &Registry) -> bool {
-    registry.ops.values().any(|e| {
+    registry.non_settled_ops.iter().any(|op_id| {
+        let Some(e) = registry.ops.get(op_id) else {
+            return false;
+        };
         if matches!(e.state, OpState::Applied(_) | OpState::Stale { .. }) {
             return false;
         }
@@ -44,14 +47,16 @@ fn has_unsettled(registry: &Registry) -> bool {
         if matches!(e.state, OpState::Pending | OpState::InFlight) {
             return true;
         }
-        !registry.ops.values().any(|newer| {
-            newer.operation.session_id == e.operation.session_id
-                && newer.operation.recording_id == e.operation.recording_id
-                && newer.operation.incarnation == e.operation.incarnation
-                && newer.operation.field == e.operation.field
-                && newer.operation.sequence > e.operation.sequence
-                && matches!(newer.state, OpState::Applied(_))
-        })
+        let key = TargetKey {
+            session_id: e.operation.session_id,
+            recording_id: e.operation.recording_id,
+            incarnation: e.operation.incarnation,
+            field: e.operation.field,
+        };
+        !registry
+            .max_applied_seq
+            .get(&key)
+            .is_some_and(|&max_seq| max_seq > e.operation.sequence)
     })
 }
 
@@ -115,6 +120,7 @@ impl EditCoordinator {
             drop(registry);
             let _ = tx.send(Some(settled));
         });
+        registry.frontier_flushes.retain(|h| !h.is_finished());
         registry.frontier_flushes.push(handle);
         Ok(rx)
     }

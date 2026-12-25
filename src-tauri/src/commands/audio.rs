@@ -88,6 +88,29 @@ pub async fn list_audio_devices() -> AppResult<Vec<AudioDevice>> {
 // 2. start_recording
 // ──────────────────────────────────────────────────────────────────────────────
 
+/// Atomically re-check `exit_committed()` while holding `recording_active`
+/// and claim the capture slot. Serializing the exit-gate check under the
+/// same mutex that coordinated quit/restart checks prevents a TOCTOU race
+/// where a take starts after `try_mark_quitting()` sets `QUITTING`.
+pub(crate) async fn claim_recording_slot(
+    state: &AppState,
+    already_active_msg: &str,
+) -> AppResult<()> {
+    let mut active = state.recording_active.lock().await;
+    if crate::commands::restart::exit_committed() {
+        warn!("Refusing to start recording: app exit is in progress");
+        return Err(AppError::audio(
+            "The app is restarting or quitting — try again in a moment".to_string(),
+        ));
+    }
+    if *active {
+        warn!("Attempted to start recording while another is in progress");
+        return Err(AppError::audio(already_active_msg.to_string()));
+    }
+    *active = true;
+    Ok(())
+}
+
 /// Start an audio recording session.
 ///
 /// Opens the configured audio device, creates a WAV file in the recordings
@@ -102,10 +125,10 @@ pub async fn start_recording(
     info!("Starting audio recording");
 
     // Exit TOCTOU guard (Codie review, 2026-09-09; widened 2026-09-23 to
-    // cover the coordinated-quit path): once a restart OR a quit has been
-    // committed, refuse new takes — otherwise a recording started in the
-    // milliseconds between the coordinated-shutdown checks and process
-    // exit would be destroyed mid-capture.
+    // cover the coordinated-quit path): fail fast before locking, then
+    // re-check inside `claim_recording_slot` while holding
+    // `recording_active` so a concurrent quit/restart cannot race between
+    // the check and `*active = true`.
     if crate::commands::restart::exit_committed() {
         warn!("Refusing to start recording: app exit is in progress");
         return Err(AppError::audio(
@@ -113,17 +136,9 @@ pub async fn start_recording(
         ));
     }
 
-    // Atomically check-and-set recording flag to prevent concurrent recordings.
-    {
-        let mut active = state.recording_active.lock().await;
-        if *active {
-            warn!("Attempted to start recording while another is in progress");
-            return Err(AppError::audio(
-                "A recording is already in progress".to_string(),
-            ));
-        }
-        *active = true;
-    }
+    // Atomically re-check the exit gate and claim the recording slot under
+    // `recording_active` so coordinated shutdown and capture start serialize.
+    claim_recording_slot(&state, "A recording is already in progress").await?;
 
     // Helper: reset recording_active on error so the user isn't locked out.
     macro_rules! try_or_reset {
@@ -139,8 +154,15 @@ pub async fn start_recording(
         };
     }
 
-    // Resolve recordings directory from settings (custom path or default).
-    let recordings_dir = try_or_reset!(state, resolve_recordings_dir(&state.db, &state.data_dir));
+    // Resolve recordings directory from settings off the async worker
+    // (loads settings from SQLite + runs filesystem canonicalization/mkdir).
+    let recordings_dir = try_or_reset!(state, {
+        let db = Arc::clone(&state.db);
+        let data_dir = state.data_dir.clone();
+        tokio::task::spawn_blocking(move || resolve_recordings_dir(&db, &data_dir))
+            .await
+            .map_err(crate::commands::join_err)?
+    });
 
     // Generate UUID and human-readable filename.
     let recording_id = Uuid::new_v4();
@@ -594,36 +616,27 @@ pub async fn stop_recording(state: tauri::State<'_, AppState>) -> AppResult<Stop
         reservation_generation = Some(
             tokio::task::spawn_blocking(move || -> AppResult<String> {
                 let conn = db.conn()?;
-                conn.execute_batch("BEGIN")
-                    .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
-                let result: AppResult<String> = (|| {
-                    RecordingsRepo::insert(&conn, &recording)?;
-                    conn.execute(
-                        "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
-                        [&recording_uuid.to_string()],
-                    )
-                    .map_err(medical_db::DbError::from)?;
-                    let reservation = AudioArtifactsRepo::reserve(
-                        &conn,
-                        &recording_uuid,
-                        AudioObligation::Required,
-                        AudioPlacement::RequiredHere,
-                        EvidenceCategory::LocalCapture,
-                        None,
-                    )?;
-                    Ok(reservation.generation)
-                })();
-                match result {
-                    Ok(generation) => {
-                        conn.execute_batch("COMMIT")
-                            .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
-                        Ok(generation)
-                    }
-                    Err(e) => {
-                        let _ = conn.execute_batch("ROLLBACK");
-                        Err(e)
-                    }
-                }
+                // IMMEDIATE transaction with RAII rollback on drop: prevents
+                // SQLITE_BUSY_SNAPSHOT under WAL concurrency and ensures a
+                // commit failure or panic can never return a pooled r2d2
+                // connection with an open transaction.
+                let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+                RecordingsRepo::insert(&tx, &recording)?;
+                tx.execute(
+                    "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+                    [&recording_uuid.to_string()],
+                )
+                .map_err(medical_db::DbError::from)?;
+                let reservation = AudioArtifactsRepo::reserve(
+                    &tx,
+                    &recording_uuid,
+                    AudioObligation::Required,
+                    AudioPlacement::RequiredHere,
+                    EvidenceCategory::LocalCapture,
+                    None,
+                )?;
+                tx.commit().map_err(medical_db::DbError::from)?;
+                Ok(reservation.generation)
             })
             .await
             .map_err(crate::commands::join_err)??,
@@ -1914,6 +1927,82 @@ mod tests {
         assert!(
             disc_body.contains("spawn_blocking"),
             "discard_cancelled_recording must offload shred_and_unlink onto spawn_blocking"
+        );
+    }
+
+    #[test]
+    fn claim_recording_slot_rechecks_exit_committed_under_lock() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                crate::commands::restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        crate::commands::restart::clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let (state, _) =
+                crate::commands::generation::test_helpers::build_test_state_with_recording(
+                    medical_core::types::settings::AppConfig::default(),
+                    "synthetic",
+                )
+                .await;
+            let state = Arc::new(state);
+
+            // Hold `recording_active` so `claim_recording_slot` blocks on the lock,
+            // then mark quitting before releasing the lock. The re-check under the
+            // lock must refuse and keep `recording_active == false`.
+            let held = state.recording_active.lock().await;
+            let state_for_claim = Arc::clone(&state);
+            let claim = tokio::spawn(async move {
+                claim_recording_slot(&state_for_claim, "A recording is already in progress").await
+            });
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            crate::commands::restart::mark_quitting();
+            drop(held);
+
+            let err = claim
+                .await
+                .expect("claim task joins")
+                .expect_err("must refuse when exit_committed flips before lock acquisition");
+            assert!(matches!(err, AppError::Audio { .. }), "got {err:?}");
+            assert!(
+                !*state.recording_active.lock().await,
+                "refused claim must leave recording_active false"
+            );
+        });
+    }
+
+    #[test]
+    fn stop_recording_uses_immediate_tx_and_start_offloads_recordings_dir() {
+        let src = include_str!("audio.rs");
+        let start_fn = src
+            .split("pub async fn start_recording(")
+            .nth(1)
+            .and_then(|s| s.split("async fn take_capture_handle_for_stop").next())
+            .expect("start_recording present");
+        assert!(
+            start_fn.contains("spawn_blocking(move || resolve_recordings_dir"),
+            "start_recording must offload resolve_recordings_dir to spawn_blocking"
+        );
+        let stop_fn = src
+            .split("pub async fn stop_recording(")
+            .nth(1)
+            .and_then(|s| s.split("pub(crate) fn verify_and_finalize_local(").next())
+            .expect("stop_recording present");
+        assert!(
+            stop_fn.contains("medical_db::unchecked_transaction_immediate(&conn)"),
+            "stop_recording must use unchecked_transaction_immediate"
+        );
+        assert!(
+            !stop_fn.contains("execute_batch(\"BEGIN\")"),
+            "stop_recording must not issue raw BEGIN/COMMIT batches"
         );
     }
 }

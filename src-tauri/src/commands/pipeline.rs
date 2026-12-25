@@ -219,31 +219,24 @@ pub async fn process_recording(
 
     emit_progress(&app, &rid, job_stages::GENERATING_SOAP, None);
 
-    // generate_soap doesn't take a CancellationToken — race it against the
-    // cancel signal so a click during SOAP generation drops the in-flight
-    // reqwest future (which closes the upstream TCP connection at the
-    // socket layer) instead of waiting for the AI to finish. With `biased;`
-    // the cancel branch is checked first on every poll so a fast cancel
-    // doesn't lose to the completion path.
-    let soap_result = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            info!(
-                recording_id = %rid,
-                "Pipeline cancelled by user during SOAP generation"
-            );
-            emit_progress(&app, &rid, super::generation::STATUS_CANCELLED, None);
-            return Err(AppError::Cancelled);
-        }
-        res = super::generation::soap::generate_soap(
-            app.clone(),
-            state.clone(),
-            recording_id.clone(),
-            template,
-            context,
-            patient_context,
-        ) => res,
-    };
+    // Drive Stage 2 through `generate_soap_with_cancel` with the pipeline's
+    // `CancellationToken` linked to the generation lock rather than dropping
+    // `generate_soap` inside `tokio::select!`. That guarantees:
+    // 1. Pre-publish cancellation exits cleanly through `soap.rs` and emits
+    //    the terminal `"cancelled"` `generation-progress` event after `"started"`.
+    // 2. Post-`commit_generation_to_publish` publication completes honestly
+    //    (with training capture and terminal progress events) instead of
+    //    falsely reporting `Cancelled` while SQLite commits the SOAP note.
+    let soap_result = super::generation::soap::generate_soap_with_cancel(
+        Some(&app),
+        &state,
+        &recording_id,
+        template.as_deref(),
+        context.as_deref(),
+        patient_context.as_ref(),
+        Some(&cancel),
+    )
+    .await;
 
     match soap_result {
         Ok(outcome) => {
@@ -636,5 +629,28 @@ mod tests {
             .expect("ordinary error emits failed");
         assert_eq!(stage, crate::job_stages::FAILED);
         assert!(msg.as_deref().unwrap_or_default().contains("boom"));
+    }
+
+    #[test]
+    fn stage2_soap_drives_generate_soap_with_cancel_instead_of_select_drop() {
+        let src = include_str!("pipeline.rs");
+        let stage2_raw = src
+            .split("// --- Stage 2: Generate SOAP ---")
+            .nth(1)
+            .and_then(|s| s.split("fn stage_error_progress(").next())
+            .expect("Stage 2 present");
+        let stage2: String = stage2_raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            stage2.contains("generate_soap_with_cancel("),
+            "Stage 2 must drive SOAP through generate_soap_with_cancel"
+        );
+        assert!(
+            !stage2.contains("tokio::select!"),
+            "Stage 2 must not drop generate_soap inside tokio::select!"
+        );
     }
 }

@@ -485,6 +485,12 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
     };
 
     if let Some(reason) = refusal {
+        // Await frontier resume BEFORE `gate` drops and clears `QUITTING` so
+        // an immediate retry cannot race an async resume task.
+        if let Some(lease) = frontier.take() {
+            lease.resume().await;
+        }
+        drop(recovery_gate);
         tracing::info!(
             reason = ?reason,
             "window close refused — window stays open (flag withdrawn)"
@@ -495,22 +501,28 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
 
     if close_through_guard(window).await {
         if let Some(lease) = frontier {
-            std::mem::forget(lease);
+            lease.commit_and_forget();
         }
         if let Some(rg) = recovery_gate {
             std::mem::forget(rg);
         }
         std::mem::forget(gate);
+    } else if let Some(lease) = frontier {
+        // `window.destroy()` failed — the app stays alive, so explicitly await
+        // frontier resume before `gate` drops and clears `QUITTING`.
+        lease.resume().await;
     }
 }
 
 /// Terminal step of a successful window close: final log line, THEN
-/// log flush, THEN guard re-arm, THEN destroy — the same ordering as
-/// [`exit_through_guard`], because the runtime's last-window exit walks
-/// the same atexit table the re-armed guard must own (a boot-time-only
-/// guard loses the LIFO walk to the lazily-registered ORT/knf
-/// destructors; v0.77.12). `destroy()` (not `close()`) closes without
-/// re-firing CloseRequested, so this cannot re-enter.
+/// guard re-arm, THEN fallible `destroy()`, and ONLY once `destroy()`
+/// succeeds (terminal exit committed) flush/drop `LOG_GUARD`. Dropping
+/// `LOG_GUARD` before a fallible `destroy()` would permanently kill file
+/// logging if `destroy()` failed and the app remained open. `rearm_exit_guard`
+/// stays before `destroy()` so the runtime's last-window exit walks our
+/// newest atexit entry even if teardown runs immediately. `destroy()` (not
+/// `close()`) closes without re-firing CloseRequested, so this cannot
+/// re-enter.
 async fn close_through_guard(window: &tauri::WebviewWindow) -> bool {
     #[cfg(feature = "synthetic-native")]
     rust_medical_assistant_lib::synthetic_native::shutdown::terminal(
@@ -522,9 +534,13 @@ async fn close_through_guard(window: &tauri::WebviewWindow) -> bool {
         exit_kind = ?restart::ExitKind::NormalQuit,
         "FerriScribe exiting (window close)"
     );
-    restart::flush_log_buffer();
     restart::rearm_exit_guard();
-    window.destroy().is_ok()
+    if window.destroy().is_err() {
+        tracing::warn!("window close destroy failed — keeping app running");
+        return false;
+    }
+    restart::flush_log_buffer();
+    true
 }
 
 /// Decide whether a recovery/restore-shell native exit (menu Quit or window
@@ -613,6 +629,9 @@ async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGat
     };
 
     if let Some(reason) = refusal {
+        // Await frontier resume BEFORE `gate` drops and clears `QUITTING` so
+        // post-refusal retries cannot race an async resume task.
+        frontier.resume().await;
         tracing::info!(
             reason = ?reason,
             "quit refused — app keeps running (flag withdrawn)"
@@ -621,7 +640,7 @@ async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGat
         return;
     }
 
-    std::mem::forget(frontier); // Keep admission sealed until terminal exit.
+    frontier.commit_and_forget(); // Keep admission sealed until terminal exit.
     std::mem::forget(gate);
     exit_through_guard(&app).await;
 }
@@ -700,20 +719,38 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
         return Err(QuitRefusal::ExportInFlight);
     }
 
-    // Step 3b — CANCEL pipelines, standalone generations, chat streams, and
-    // active OCR batches (accept-and-recover: fail_stuck_processing_sweep /
-    // encryption_pending_sweep / orphaned_wav_sweep pick the pieces up on next
-    // boot).
+    // Step 3b — CANCEL pipelines, standalone generations, chat streams,
+    // active OCR batches, model downloads, and the standalone letter writer
+    // BEFORE `stop_sharing_inner` (accept-and-recover: boot sweeps pick up
+    // any partial artifacts on next launch, and cancelling model downloads
+    // prevents long transfers from starving shutdown).
     let pipelines = cancel_inflight_pipelines(state);
     let generations = cancel_inflight_generations(state);
     let chat = cancel_active_chat_stream(state);
     let ocr_batches = super::ocr::cancel_active_ocr_batches();
-    if pipelines > 0 || generations > 0 || chat || ocr_batches > 0 {
+    let model_downloads = super::models::cancel_all_model_downloads();
+    let letter_writer = super::generation::letter_writer::cancel_letter_writer_inner(state)
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                error_kind = e.kind_str(),
+                "letter writer cancel failed during quit — continuing"
+            );
+            false
+        });
+    if pipelines > 0
+        || generations > 0
+        || chat
+        || ocr_batches > 0
+        || model_downloads > 0
+        || letter_writer
+    {
         tracing::info!(
             pipelines_cancelled = pipelines,
             generations_cancelled = generations,
             chat_cancelled = chat,
             ocr_batches_cancelled = ocr_batches,
+            model_downloads_cancelled = model_downloads,
+            letter_writer_cancelled = letter_writer,
             "cancelled in-flight work before quit"
         );
     }
@@ -1080,6 +1117,12 @@ mod tests {
         let agent_token = CancellationToken::new();
         let ocr_token = CancellationToken::new();
         let _ocr_guard = super::super::ocr::register_test_ocr_batch(ocr_token.clone());
+        let model_slot = super::super::models::model_download_registry()
+            .try_acquire("test-quit-model-download")
+            .expect("acquire test model download slot");
+        let model_token = model_slot.token();
+        let letter_writer_token = CancellationToken::new();
+        *state.letter_writer_cancel.lock().unwrap() = Some(letter_writer_token.clone());
         state
             .pipeline_cancels
             .lock()
@@ -1102,6 +1145,15 @@ mod tests {
         assert!(chat_token.is_cancelled());
         assert!(agent_token.is_cancelled());
         assert!(ocr_token.is_cancelled());
+        assert!(
+            model_token.is_cancelled(),
+            "settle_recoverable must cancel active model downloads before stopping sharing"
+        );
+        assert!(
+            letter_writer_token.is_cancelled(),
+            "settle_recoverable must cancel active letter writer runs before stopping sharing"
+        );
+        drop(model_slot);
     }
 
     #[tokio::test]
@@ -1262,12 +1314,16 @@ mod tests {
             gate < mark && mark < settle,
             "close must check the gate → mark the flag → settle, in that order"
         );
-        // Refusal keeps the window: dialog + flag withdrawal, no destroy.
+        // Refusal keeps the window: resume frontier + dialog + flag withdrawal, no destroy.
         let refusal = body
             .split("if let Some(reason) = refusal")
             .nth(1)
-            .and_then(|rest| rest.split('}').next())
+            .and_then(|rest| rest.split("if close_through_guard").next())
             .expect("refusal branch must exist");
+        assert!(
+            refusal.contains("lease.resume().await"),
+            "a refused close must await ClosingLease::resume() before dropping ExitGate"
+        );
         assert!(
             refusal.contains("show_refusal_dialog"),
             "a refused close must surface the native dialog"
@@ -1282,24 +1338,26 @@ mod tests {
             !refusal.contains(&destroy_pat),
             "a refused close must NOT destroy the window"
         );
-        // Terminal ordering: flush → re-arm → destroy.
+        // Terminal ordering: re-arm → destroy → flush (flush_log_buffer drops
+        // LOG_GUARD only once `window.destroy()` succeeds and terminal exit is
+        // committed, so a failed destroy never permanently kills file logging).
         let terminal = code
             .split("async fn close_through_guard(")
             .nth(1)
-            .and_then(|rest| rest.split('}').next())
+            .and_then(|rest| rest.split("\npub(crate) fn ").next())
             .expect("close_through_guard must exist");
-        let flush = terminal
-            .find("restart::flush_log_buffer();")
-            .expect("close terminal must flush the log buffer");
         let rearm = terminal
             .find("restart::rearm_exit_guard();")
             .expect("close terminal must re-arm the exit guard");
         let destroy = terminal
             .find(&destroy_pat)
             .expect("close terminal must destroy the window");
+        let flush = terminal
+            .find("restart::flush_log_buffer();")
+            .expect("close terminal must flush the log buffer after destroy succeeds");
         assert!(
-            flush < rearm && rearm < destroy,
-            "close_through_guard must flush → re-arm → destroy, in that order"
+            rearm < destroy && destroy < flush,
+            "close_through_guard must re-arm → destroy → flush (only after destroy succeeds)"
         );
     }
 

@@ -984,40 +984,31 @@ fn import_audio_file_with_hook(
         let conn = db.conn()?;
         let should_encrypt = file_size > 0;
         if should_encrypt {
-            conn.execute_batch("BEGIN")
-                .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
-            let result: medical_db::DbResult<Option<String>> = (|| {
-                RecordingsRepo::insert(&conn, &recording)?;
-                conn.execute(
-                    "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
-                    [&recording_id.to_string()],
-                )
-                .map_err(medical_db::DbError::from)?;
-                // Stage02 B1a (Import): durable reservation INSIDE the
-                // insert transaction — the pending `import` reservation
-                // is committed atomically with the row, so a sidecar can
-                // see the obligation boundary before any sweep runs.
-                let reservation = AudioArtifactsRepo::reserve(
-                    &conn,
-                    &recording_id,
-                    AudioObligation::Required,
-                    AudioPlacement::RequiredHere,
-                    EvidenceCategory::Import,
-                    None,
-                )?;
-                Ok(Some(reservation.generation))
-            })();
-            match result {
-                Ok(reservation) => {
-                    conn.execute_batch("COMMIT")
-                        .map_err(|e| AppError::from(medical_db::DbError::from(e)))?;
-                    Ok(reservation)
-                }
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(AppError::from(e))
-                }
-            }
+            // IMMEDIATE transaction with RAII rollback on drop: prevents
+            // SQLITE_BUSY_SNAPSHOT under WAL concurrency and ensures a commit
+            // failure or panic can never return a pooled r2d2 connection with
+            // an open transaction.
+            let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+            RecordingsRepo::insert(&tx, &recording)?;
+            tx.execute(
+                "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+                [&recording_id.to_string()],
+            )
+            .map_err(medical_db::DbError::from)?;
+            // Stage02 B1a (Import): durable reservation INSIDE the
+            // insert transaction — the pending `import` reservation
+            // is committed atomically with the row, so a sidecar can
+            // see the obligation boundary before any sweep runs.
+            let reservation = AudioArtifactsRepo::reserve(
+                &tx,
+                &recording_id,
+                AudioObligation::Required,
+                AudioPlacement::RequiredHere,
+                EvidenceCategory::Import,
+                None,
+            )?;
+            tx.commit().map_err(medical_db::DbError::from)?;
+            Ok(Some(reservation.generation))
         } else {
             RecordingsRepo::insert(&conn, &recording)?;
             Ok(None)
@@ -1547,5 +1538,41 @@ mod tests {
         assert_eq!(v["cleanupPending"], false);
         assert_eq!(v["cleanupBlocked"], true);
         assert_eq!(v["purgedIds"], serde_json::json!([id]));
+    }
+
+    #[test]
+    fn import_audio_uses_immediate_tx_and_never_poisons_pool_on_error() {
+        let src = include_str!("recordings.rs");
+        let import_fn = src
+            .split("fn import_audio_file_with_hook(")
+            .nth(1)
+            .and_then(|s| s.split("#[cfg(test)]").next())
+            .expect("import_audio_file_with_hook present");
+        assert!(
+            import_fn.contains("medical_db::unchecked_transaction_immediate(&conn)"),
+            "import_audio_file_with_hook must use unchecked_transaction_immediate"
+        );
+        assert!(
+            !import_fn.contains("execute_batch(\"BEGIN\")"),
+            "import_audio_file_with_hook must not issue raw BEGIN/COMMIT batches"
+        );
+
+        // Verify RAII rollback leaves the pooled r2d2 connection in autocommit mode.
+        let db = medical_db::Database::open_in_memory().expect("db");
+        {
+            let conn = db.conn().expect("conn");
+            let tx = medical_db::unchecked_transaction_immediate(&conn).expect("tx");
+            // Drop without commit — must roll back automatically.
+            drop(tx);
+            assert!(
+                conn.is_autocommit(),
+                "dropped unchecked_transaction_immediate must restore autocommit"
+            );
+        }
+        let conn = db.conn().expect("subsequent conn");
+        assert!(conn.is_autocommit());
+        let tx = medical_db::unchecked_transaction_immediate(&conn)
+            .expect("pool slot must remain usable after rolled-back tx");
+        tx.commit().expect("commit succeeds");
     }
 }

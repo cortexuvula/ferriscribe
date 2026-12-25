@@ -57,28 +57,68 @@ pub(crate) struct ClosingLease {
     gate: Option<ExitGate>,
     attempt: Uuid,
     coordinator: Arc<EditCoordinator>,
-    app: tauri::AppHandle,
+    app: Option<tauri::AppHandle>,
+    resumed: bool,
 }
+
+async fn resume_frontier_attempt(
+    coordinator: &EditCoordinator,
+    attempt: Uuid,
+    app: Option<&tauri::AppHandle>,
+) {
+    if coordinator.resume_frontier(attempt).await {
+        #[cfg(feature = "synthetic-native")]
+        rust_medical_assistant_lib::synthetic_native::shutdown::event(
+            None,
+            rust_medical_assistant_lib::synthetic_native::shutdown::Phase::Resume,
+            Some(attempt),
+        );
+        if let Some(app) = app {
+            let _ = app.emit(
+                "edit-frontier-resume",
+                AttemptEvent {
+                    attempt: attempt.to_string(),
+                },
+            );
+        }
+    }
+}
+
+impl ClosingLease {
+    /// Explicitly await `resume_frontier` and emit `edit-frontier-resume`
+    /// BEFORE any caller drops `ExitGate` (which clears `QUITTING`). Prevents
+    /// a post-refusal retry from racing an async resume task and hitting
+    /// `EDIT_FRONTIER_BUSY`.
+    pub(crate) async fn resume(mut self) {
+        self.resumed = true;
+        resume_frontier_attempt(&self.coordinator, self.attempt, self.app.as_ref()).await;
+        // If `self.gate` is attached, it drops here AFTER `resume_frontier`
+        // has completed and `edit-frontier-resume` has been emitted.
+    }
+
+    /// Commit to terminal exit without resuming the frontier or clearing
+    /// `QUITTING`.
+    pub(crate) fn commit_and_forget(mut self) {
+        self.resumed = true;
+        if let Some(gate) = self.gate.take() {
+            std::mem::forget(gate);
+        }
+        std::mem::forget(self);
+    }
+}
+
 impl Drop for ClosingLease {
     fn drop(&mut self) {
+        if self.resumed {
+            return;
+        }
+        // Safety net for external task cancellation / panic unwind where
+        // `resume().await` was not awaited explicitly.
         let coordinator = Arc::clone(&self.coordinator);
         let attempt = self.attempt;
         let app = self.app.clone();
         tauri::async_runtime::spawn(async move {
-            if coordinator.resume_frontier(attempt).await {
-                #[cfg(feature = "synthetic-native")]
-                rust_medical_assistant_lib::synthetic_native::shutdown::event(
-                    None,
-                    rust_medical_assistant_lib::synthetic_native::shutdown::Phase::Resume,
-                    Some(attempt),
-                );
-                let _ = app.emit(
-                    "edit-frontier-resume",
-                    AttemptEvent {
-                        attempt: attempt.to_string(),
-                    },
-                );
-            }
+            resume_frontier_attempt(&coordinator, attempt, app.as_ref()).await;
         });
     }
 }
@@ -106,6 +146,7 @@ pub(crate) async fn prepare_restart(
     )
     .await
     {
+        lease.resume().await;
         return Err(AppError::InvalidInput(
             "EDIT_FRONTIER_REFUSED: recording/export active".into(),
         ));
@@ -117,6 +158,7 @@ pub(crate) async fn prepare_restart(
     // lost.
     let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
     if remaining > 0 {
+        lease.resume().await;
         return Err(AppError::InvalidInput(format!(
             "{} ({remaining} retry draft(s) remain)",
             super::restart::refusal::RETRY_DRAFTS_UNPERSISTED,
@@ -159,7 +201,8 @@ pub(crate) async fn prepare_exit(
         gate: None,
         attempt,
         coordinator: Arc::clone(&coordinator),
-        app: app.clone(),
+        app: Some(app.clone()),
+        resumed: false,
     };
     #[cfg(feature = "synthetic-native")]
     rust_medical_assistant_lib::synthetic_native::shutdown::event(
@@ -167,13 +210,20 @@ pub(crate) async fn prepare_exit(
         rust_medical_assistant_lib::synthetic_native::shutdown::Phase::Freeze,
         Some(attempt),
     );
-    app.emit(
-        "edit-frontier-freeze",
-        AttemptEvent {
-            attempt: attempt.to_string(),
-        },
-    )
-    .map_err(|_| AppError::InvalidInput("EDIT_FRONTIER_REFUSED: freeze delivery failed".into()))?;
+    if app
+        .emit(
+            "edit-frontier-freeze",
+            AttemptEvent {
+                attempt: attempt.to_string(),
+            },
+        )
+        .is_err()
+    {
+        lease.resume().await;
+        return Err(AppError::InvalidInput(
+            "EDIT_FRONTIER_REFUSED: freeze delivery failed".into(),
+        ));
+    }
     let edit_settle = async {
         loop {
             match coordinator.frontier_phase(attempt).await {
@@ -216,7 +266,19 @@ pub(crate) async fn prepare_exit(
             .await
             .map_err(AppError::from)
     };
-    tokio::time::timeout(Duration::from_secs(8), edit_settle).await.map_err(|_| AppError::InvalidInput("EDIT_FRONTIER_REFUSED: editor acknowledgment/durability timed out; work retained, retry after saving".into()))??;
+    let settle_res = tokio::time::timeout(Duration::from_secs(8), edit_settle)
+        .await
+        .map_err(|_| {
+            AppError::InvalidInput(
+                "EDIT_FRONTIER_REFUSED: editor acknowledgment/durability timed out; work retained, retry after saving"
+                    .into(),
+            )
+        })
+        .and_then(|inner| inner);
+    if let Err(err) = settle_res {
+        lease.resume().await;
+        return Err(err);
+    }
     Ok(lease)
 }
 
@@ -233,5 +295,74 @@ mod tests {
             "secondary-editor",
         ]);
         assert_eq!(filtered, vec!["main", "secondary-editor"]);
+    }
+
+    #[test]
+    fn closing_lease_resume_completes_before_exit_gate_clears_quitting() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                super::super::restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        super::super::restart::clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let db = Arc::new(medical_db::Database::open_in_memory().expect("db"));
+            let coordinator = Arc::new(EditCoordinator::new(db));
+            let ctx = crate::edit_coordinator::TrustedContext {
+                webview_label: "main".into(),
+            };
+            let session = coordinator.begin_session(&ctx).await.expect("session");
+            coordinator
+                .ready_frontier(&ctx, session.session_id)
+                .await
+                .expect("ready");
+
+            assert!(super::super::restart::try_mark_quitting());
+            let gate = ExitGate;
+            let (attempt, owner) = coordinator.begin_frontier().await.expect("begin frontier");
+            assert!(owner);
+            coordinator.seal_producer_admission();
+
+            let lease = ClosingLease {
+                gate: Some(gate),
+                attempt,
+                coordinator: Arc::clone(&coordinator),
+                app: None,
+                resumed: false,
+            };
+
+            assert!(super::super::restart::exit_committed());
+            let (_same, second_owner) = coordinator.begin_frontier().await.expect("busy check");
+            assert!(!second_owner, "frontier must stay owned until resume");
+
+            // Explicitly awaiting `resume()` must finish `resume_frontier` AND
+            // unseal producer admission BEFORE `ExitGate` drops and clears `QUITTING`.
+            lease.resume().await;
+            assert!(
+                !super::super::restart::exit_committed(),
+                "QUITTING must be cleared once ClosingLease::resume() returns"
+            );
+            let (_next_attempt, retry_owner) = coordinator
+                .begin_frontier()
+                .await
+                .expect("immediate retry after resume must succeed");
+            assert!(
+                retry_owner,
+                "immediate post-refusal retry must own a fresh frontier without EDIT_FRONTIER_BUSY race"
+            );
+            // Producer admission must also be unsealed immediately.
+            assert!(
+                coordinator.reserve_retry_capacity().is_ok(),
+                "producer admission must be unsealed once resume() finishes"
+            );
+        });
     }
 }

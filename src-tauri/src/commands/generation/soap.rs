@@ -40,20 +40,66 @@ pub async fn generate_soap(
     context: Option<String>,
     patient_context: Option<PatientContext>,
 ) -> AppResult<super::GenerationOutcome> {
+    generate_soap_with_cancel(
+        Some(&app),
+        &state,
+        &recording_id,
+        template.as_deref(),
+        context.as_deref(),
+        patient_context.as_ref(),
+        None,
+    )
+    .await
+}
+
+/// Entry point shared by standalone [`generate_soap`] and Stage 2 of
+/// `process_recording`. Acquires the per-recording generation lock and, when
+/// `external_cancel` (the pipeline's token) is supplied, installs its child
+/// token in `state.generation_locks` so BOTH `cancel_pipeline` and
+/// `cancel_generation` / coordinated quit cancel the same token synchronously
+/// while respecting `commit_generation_to_publish`.
+pub(crate) async fn generate_soap_with_cancel(
+    app: Option<&tauri::AppHandle>,
+    state: &AppState,
+    recording_id: &str,
+    template: Option<&str>,
+    context: Option<&str>,
+    patient_context: Option<&PatientContext>,
+    external_cancel: Option<&CancellationToken>,
+) -> AppResult<super::GenerationOutcome> {
     // One generation per recording at a time — the pipeline and the
     // Generate/Record tabs go through different UI stores, so the backend
     // enforces it. RAII guard releases on every exit path and exposes a
     // CancellationToken so `cancel_generation` can abort an in-flight run.
-    let (_generation_lock, cancel_token) = acquire_generation_lock(&state, &recording_id)?;
+    let (_generation_lock, gen_cancel) = acquire_generation_lock(state, recording_id)?;
+    let cancel_token = if let Some(parent) = external_cancel {
+        let linked = parent.child_token();
+        // Swap the lock-map slot to `linked` while holding `_generation_lock`
+        // so `cancel_pipeline` (cancelling `parent`) and `cancel_generation` /
+        // `quit` (cancelling the lock-map token) both flip `linked`
+        // synchronously, and `commit_generation_to_publish` checks and disarms
+        // that exact slot atomically.
+        let mut guard = state
+            .generation_locks
+            .lock()
+            .map_err(|e| AppError::MutexPoisoned(format!("generation_locks: {e}")))?;
+        if guard.get(recording_id).is_some_and(|t| t.is_cancelled()) || gen_cancel.is_cancelled() {
+            linked.cancel();
+        }
+        guard.insert(recording_id.to_string(), linked.clone());
+        linked
+    } else {
+        gen_cancel
+    };
 
     // Reject a malformed structured context up front.
-    if let Some(ref pc) = patient_context {
+    if let Some(pc) = patient_context {
         validate_patient_context(pc)?;
     }
 
     // Context size check (moved from run_generation_command — the inner
     // function handles all progress events now).
-    if let Some(ref ctx) = context
+    if let Some(ctx) = context
         && ctx.len() > MAX_CONTEXT_CHARS
     {
         return Err(AppError::InvalidInput(format!(
@@ -64,16 +110,16 @@ pub async fn generate_soap(
     }
 
     // Stage17 E2: the inner function emits ALL progress events (started,
-    // completed, draft_retained, preservation_failed, failed) so it can
-    // emit the truthful status for DraftRetained/PreservationFailed without
-    // the outer wrapper emitting a misleading "completed".
+    // completed, draft_retained, preservation_failed, failed, cancelled) so it
+    // can emit the truthful status for DraftRetained/PreservationFailed/
+    // Cancelled without the outer wrapper emitting a misleading "completed".
     generate_soap_inner_cancellable(
-        &state,
-        Some(&app),
-        &recording_id,
-        template.as_deref(),
-        context.as_deref(),
-        patient_context.as_ref(),
+        state,
+        app,
+        recording_id,
+        template,
+        context,
+        patient_context,
         &cancel_token,
     )
     .await
@@ -144,6 +190,10 @@ pub(crate) async fn generate_soap_inner_cancellable(
     // save-time check in `save_settings` (this one also covers configs
     // that arrived via sync).
     ensure_prompt_within_cap(settings.custom_soap_prompt.as_deref(), "SOAP")?;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
 
     // ── Stage17 E2: emit started progress event ────────────────────
     if let Some(handle) = app {
@@ -1448,6 +1498,77 @@ mod specialty_flow_tests {
             rows_after_edit[0].2.as_deref(),
             Some(clinician_edit),
             "clinician edit of v1 must attach to v1's generation row"
+        );
+    }
+
+    /// Item #18 regression: `generate_soap_with_cancel` links an external
+    /// pipeline `CancellationToken` to `state.generation_locks`:
+    /// 1) Pre-publish cancellation via the pipeline token aborts cleanly with
+    ///    `AppError::Cancelled` and releases the generation lock.
+    /// 2) Post-`commit_generation_to_publish` cancellation via the pipeline
+    ///    token does NOT drop the in-flight publish or falsely report
+    ///    `Cancelled` — it finishes durable publication and returns `Ok(Applied)`.
+    #[tokio::test]
+    async fn generate_soap_with_cancel_respects_pre_and_post_commit_pipeline_cancellation() {
+        let config = base_config();
+        let provider = Arc::new(MockCompletionProvider::new(
+            "ollama",
+            "Subjective:\n- Linked cancel note\n\nAssessment:\n- Stable",
+            200,
+        ));
+        let (state, recording_id) =
+            build_test_state_with_provider(config, "Patient reports feeling well today.", provider)
+                .await;
+
+        // 1. Pre-publish cancellation via external pipeline token.
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let err = generate_soap_with_cancel(
+            None,
+            &state,
+            &recording_id,
+            None,
+            None,
+            None,
+            Some(&pre_cancel),
+        )
+        .await
+        .expect_err("pre-cancelled pipeline token must cancel Stage 2 SOAP");
+        assert!(matches!(err, AppError::Cancelled), "got {err:?}");
+        assert!(
+            state.generation_locks.lock().unwrap().is_empty(),
+            "generation lock must be released after pre-publish cancel"
+        );
+
+        // 2. Post-`commit_generation_to_publish` cancellation: pause inside
+        //    `run_producer_publish` (which runs AFTER `commit_generation_to_publish`),
+        //    fire the pipeline cancel token, release the publish, and confirm
+        //    the caller receives `Ok(Applied)` instead of a false `Cancelled`.
+        let post_cancel = CancellationToken::new();
+        let (entered_rx, release_tx, _complete_rx) =
+            state.edit_coordinator.pause_next_publication();
+        let cancel_driver_token = post_cancel.clone();
+        let driver = async move {
+            entered_rx.await.expect("publish entered after commit");
+            cancel_driver_token.cancel();
+            let _ = release_tx.send(());
+        };
+        let soap_fut = generate_soap_with_cancel(
+            None,
+            &state,
+            &recording_id,
+            None,
+            None,
+            None,
+            Some(&post_cancel),
+        );
+        let (res, ()) = tokio::join!(soap_fut, driver);
+        let outcome = res.expect("committed publish must not be falsely reported as cancelled");
+        assert!(outcome.is_applied(), "SOAP publish must report applied");
+        assert!(outcome.text.contains("Linked cancel note"));
+        assert!(
+            state.generation_locks.lock().unwrap().is_empty(),
+            "generation lock must be released after post-commit completion"
         );
     }
 }
