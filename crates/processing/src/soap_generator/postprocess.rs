@@ -28,23 +28,90 @@ static ITALIC_STAR_RE: LazyLock<Regex> =
 static ITALIC_UNDER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b_([^_]+?)_\b").unwrap());
 static CITATION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\[\d+\])+").unwrap());
 
-/// Precomputed per-header regex triples: (mid-line-with-colon, header-at-end,
-/// header-then-bullet). One triple per SECTION_HEADERS entry, same order.
+struct SectionHeaderMatcher {
+    is_icd: bool,
+    mid_colon: Regex,
+    mid_colon_after_punct: Regex,
+    end_anchor: Regex,
+    end_anchor_after_punct: Regex,
+    header_bullet: Regex,
+}
+
+/// Build a case-sensitive regex matching only capitalized / Title Case /
+/// ALL-CAPS header forms of `header` (never all-lowercase prose words such as
+/// `"plan"`, `"follow-up"`, or `"assessment"`).
+fn header_case_pattern(header: &str) -> String {
+    let all_caps = regex::escape(&header.to_ascii_uppercase());
+    if let Some(rest) = header.strip_prefix("icd") {
+        let mut title = String::from("ICD");
+        let mut at_word_start = false;
+        for ch in rest.chars() {
+            if ch.is_ascii_alphabetic() {
+                if at_word_start {
+                    let up = ch.to_ascii_uppercase();
+                    let lo = ch.to_ascii_lowercase();
+                    title.push_str(&format!("[{up}{lo}]"));
+                } else {
+                    title.push(ch);
+                }
+                at_word_start = false;
+            } else {
+                title.push_str(&regex::escape(&ch.to_string()));
+                at_word_start = ch == ' ' || ch == '-';
+            }
+        }
+        format!("(?:{title}|{all_caps})")
+    } else {
+        let mut title = String::new();
+        let mut first_word = true;
+        let mut at_word_start = true;
+        for ch in header.chars() {
+            if ch.is_ascii_alphabetic() {
+                if at_word_start {
+                    if first_word {
+                        title.push(ch.to_ascii_uppercase());
+                    } else {
+                        let up = ch.to_ascii_uppercase();
+                        let lo = ch.to_ascii_lowercase();
+                        title.push_str(&format!("[{up}{lo}]"));
+                    }
+                    first_word = false;
+                    at_word_start = false;
+                } else {
+                    title.push(ch);
+                }
+            } else {
+                title.push_str(&regex::escape(&ch.to_string()));
+                at_word_start = ch == ' ' || ch == '-';
+            }
+        }
+        format!("(?:{title}|{all_caps})")
+    }
+}
+
+/// Precomputed per-header regex matchers. One entry per `SECTION_HEADERS`,
+/// same order.
 ///
-/// The char captured before a promoted header excludes list markers
-/// (`-`, `*`, `+`, `•`): with a bare `(\S)`, the dash of a bullet like
-/// "- Follow up: return in two weeks" matched, and the replacement tore the
-/// bullet into an orphaned `-` line plus the de-bulleted text.
-static SECTION_HEADER_RES: LazyLock<Vec<(Regex, Regex, Regex)>> = LazyLock::new(|| {
+/// Matches ONLY capitalized / ALL-CAPS header forms (not lowercase prose like
+/// `"management plan"`, `"for follow-up"`, `"for assessment"`, `"Treatment plan:"`).
+/// On bulleted lines, non-ICD headers only split mid-line when preceded by
+/// sentence-ending punctuation (`[.!?]`), so sub-labels like
+/// `"- Treatment Plan: continue metformin"` stay intact while mid-line ICD code
+/// lines (`"- Exam ok ICD-9 Code: v70.0"`) are still promoted for extraction.
+static SECTION_HEADER_RES: LazyLock<Vec<SectionHeaderMatcher>> = LazyLock::new(|| {
     SECTION_HEADERS
         .iter()
         .map(|header| {
-            let escaped = regex::escape(header);
-            (
-                Regex::new(&format!(r"(?i)([^\s\-*+•])\s+({escaped}:)")).unwrap(),
-                Regex::new(&format!(r"(?im)([^\s\-*+•])\s+({escaped})\s*$")).unwrap(),
-                Regex::new(&format!(r"(?i)({escaped}:)\s*(- )")).unwrap(),
-            )
+            let pat = header_case_pattern(header);
+            SectionHeaderMatcher {
+                is_icd: header.starts_with("icd"),
+                mid_colon: Regex::new(&format!(r"([^\s\-*+•])[ \t]+({pat}:)")).unwrap(),
+                mid_colon_after_punct: Regex::new(&format!(r"([.!?])[ \t]+({pat}:)")).unwrap(),
+                end_anchor: Regex::new(&format!(r"(?m)([^\s\-*+•])[ \t]+({pat})[ \t]*$")).unwrap(),
+                end_anchor_after_punct: Regex::new(&format!(r"(?m)([.!?])[ \t]+({pat})[ \t]*$"))
+                    .unwrap(),
+                header_bullet: Regex::new(&format!(r"(?m)^[ \t]*({pat}:)[ \t]*(- )")).unwrap(),
+            }
         })
         .collect()
 });
@@ -176,14 +243,45 @@ pub(crate) fn clean_text(text: &str) -> String {
 /// - Ensures a blank line before each major section header
 /// - Splits concatenated bullet points onto separate lines
 fn format_soap_paragraphs(text: &str) -> String {
-    let mut result = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
 
-    // Handle section headers that appear mid-line — split them onto their own line
-    for (mid_colon, end_anchor, header_bullet) in SECTION_HEADER_RES.iter() {
-        result = mid_colon.replace_all(&result, "$1\n$2").into_owned();
-        result = end_anchor.replace_all(&result, "$1\n$2").into_owned();
-        result = header_bullet.replace_all(&result, "$1\n$2").into_owned();
+    // Handle section headers that appear mid-line — split them onto their own
+    // line while preserving bulleted/lowercase clinical prose.
+    let mut split_lines: Vec<String> = Vec::new();
+    for raw_line in normalized.split('\n') {
+        let is_bullet_line = raw_line
+            .trim_start()
+            .starts_with(['-', '*', '+', '\u{2022}']);
+        let mut line_buf = raw_line.to_string();
+        for matcher in SECTION_HEADER_RES.iter() {
+            if !is_bullet_line || matcher.is_icd {
+                line_buf = matcher
+                    .mid_colon
+                    .replace_all(&line_buf, "$1\n$2")
+                    .into_owned();
+                line_buf = matcher
+                    .end_anchor
+                    .replace_all(&line_buf, "$1\n$2")
+                    .into_owned();
+            } else {
+                line_buf = matcher
+                    .mid_colon_after_punct
+                    .replace_all(&line_buf, "$1\n$2")
+                    .into_owned();
+                line_buf = matcher
+                    .end_anchor_after_punct
+                    .replace_all(&line_buf, "$1\n$2")
+                    .into_owned();
+            }
+            line_buf = matcher
+                .header_bullet
+                .replace_all(&line_buf, "$1\n$2")
+                .into_owned();
+        }
+        split_lines.push(line_buf);
     }
+
+    let mut result = split_lines.join("\n");
 
     // Split concatenated bullet points: " - Text" where preceded by content
     result = BULLET_SPLIT_RE.replace_all(&result, "\n$1").into_owned();
@@ -194,20 +292,28 @@ fn format_soap_paragraphs(text: &str) -> String {
 
     for (i, line) in lines.iter().enumerate() {
         let stripped = line.trim();
-        let stripped_no_bullet = stripped
-            .trim_start_matches('-')
-            .trim_start_matches('\u{2022}')
-            .trim_start_matches('*')
-            .trim();
-        let lower = stripped_no_bullet.to_lowercase();
-
-        let is_header = SECTION_HEADERS.iter().any(|h| {
-            if let Some(rest) = lower.strip_prefix(h) {
-                rest.is_empty() || rest.starts_with(':') || rest.starts_with(' ')
-            } else {
-                false
-            }
-        });
+        let is_bullet = stripped.starts_with(['-', '\u{2022}', '*', '+']);
+        let starts_upper = stripped
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_uppercase);
+        let is_header = if !is_bullet && starts_upper {
+            let lower = stripped.to_lowercase();
+            SECTION_HEADERS.iter().any(|h| {
+                if let Some(rest) = lower.strip_prefix(h) {
+                    if h.starts_with("icd") {
+                        rest.is_empty() || rest.starts_with(':') || rest.starts_with(' ')
+                    } else {
+                        let rest_trimmed = rest.trim_start();
+                        rest_trimmed.is_empty() || rest_trimmed.starts_with(':')
+                    }
+                } else {
+                    false
+                }
+            })
+        } else {
+            false
+        };
 
         // Insert blank line before header if previous line isn't blank
         if is_header
@@ -311,19 +417,25 @@ static ICD_LINE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Matches one code item's code token (alphanumeric, `.`, `&`, `/`) followed by
-/// an optional description delimited by a dash (`—`/`–`/`-`), colon (`:`), or
-/// outer parentheses (`(...)`). Version-specific code validity is checked by
-/// [`normalize_and_validate_token`] so stray prose and malformed tokens never match.
+/// an optional description delimited by an em/en-dash (`—`/`–`), whitespace-preceded
+/// ASCII hyphen (` -`), colon (`:` not immediately followed by a digit, so ratios
+/// like `2:1` / `100:1` never match), or outer parentheses (`(...)`). Version-specific
+/// code validity is checked by [`normalize_and_validate_token`] so stray prose and
+/// malformed tokens never match.
 static ICD_SINGLE_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^(?P<code>[A-Z0-9][A-Z0-9.&/]*)(?:[ \t]*(?:[—–-][ \t]*(?P<dash_desc>.*)|:[ \t]*(?P<colon_desc>.*)|\((?P<paren_desc>[^)]*)\)))?$",
+        r"(?i)^(?P<code>[A-Z0-9][A-Z0-9.&/]*)(?:(?:[ \t]*[—–]|[ \t]+-)[ \t]*(?P<dash_desc>.*)|[ \t]*:(?:[ \t]+(?P<colon_desc>.*)|(?P<colon_tight_desc>[^0-9 \t].*))?|[ \t]*\((?P<paren_desc>[^)]*)\))?$",
     )
     .unwrap()
 });
 
-/// ICD-9 bare code token shape (`847.2`, `V70.0`, `01A`, `401`, `E01`).
-static ICD9_CODE_TOKEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Z]?\d{1,3}(?:\.[\dA-Z]{1,4})?[A-Z]?$").unwrap());
+/// ICD-9 bare code token shape matching all 7,122 BC MSP ICD-9 codes:
+/// 3-digit numeric (`401`, `847.2`, `719.43`), `V`/`E` + 2–3 digits (`V70.0`,
+/// `E01`, `E880.9`), or 2-digit + alpha (`01A`–`66B`). Rejects 1- and 2-digit
+/// prose numbers (`1`, `2`, `38.5`).
+static ICD9_CODE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\d{3}(?:\.\d{1,2})?|[VE]\d{2,3}(?:\.\d{1,2})?|\d{2}[A-Z])$").unwrap()
+});
 
 /// Validate and canonicalize a single candidate code token for `kind`.
 fn normalize_and_validate_token(kind: IcdKind, raw: &str) -> Option<String> {
@@ -373,8 +485,26 @@ fn starts_with_next_code_item(kind: IcdKind, after: &str) -> bool {
     if normalize_and_validate_token(kind, token).is_none() {
         return false;
     }
-    let tail = after[token_end..].trim_start_matches([' ', '\t']);
-    tail.is_empty() || tail.starts_with([',', ';', '—', '–', '-', ':', '('])
+    let rest = &after[token_end..];
+    let tail = rest.trim_start_matches([' ', '\t']);
+    let had_ws = tail.len() < rest.len();
+    if tail.is_empty() || tail.starts_with([',', ';', '—', '–', '(']) {
+        return true;
+    }
+    if tail.starts_with('-') {
+        // ASCII hyphen must be preceded by whitespace so numeric ranges and
+        // hyphenated modifiers ("1-2 weeks", "140-150 mmHg", "300-mg") inside
+        // descriptions are never split as separate code items.
+        return had_ws;
+    }
+    if let Some(after_colon) = tail.strip_prefix(':') {
+        // Disallow tight `digit:digit` ratios ("2:1 conduction", "100:1 ratio")
+        // while still accepting `"401.9: Essential hypertension"`.
+        return after_colon.is_empty()
+            || after_colon.starts_with([' ', '\t'])
+            || !after_colon.as_bytes()[0].is_ascii_digit();
+    }
+    false
 }
 
 /// Split a multi-code payload at commas/semicolons that lie outside
@@ -419,6 +549,7 @@ fn parse_icd_line(line: &str) -> Option<Vec<ExtractedIcdCode>> {
         let description = item_caps
             .name("dash_desc")
             .or_else(|| item_caps.name("colon_desc"))
+            .or_else(|| item_caps.name("colon_tight_desc"))
             .or_else(|| item_caps.name("paren_desc"))
             .map(|d| d.as_str().trim().to_string())
             .filter(|d| !d.is_empty());
@@ -1141,5 +1272,138 @@ Objective:
         assert!(note.starts_with("Subjective:\n- Chest tightness on exertion."));
         assert!(note.contains("\n\nObjective:\n- BP 138/84, HR 76"));
         assert!(codes.is_empty());
+    }
+
+    /// Regression (#28.2): everyday lowercase and bulleted clinical prose
+    /// containing or ending in `plan`, `follow-up`, `follow up`, `assessment`,
+    /// `objective`, or `subjective` must NOT be split into broken paragraphs or
+    /// receive spurious blank lines.
+    #[test]
+    fn format_preserves_everyday_clinical_prose_and_bullets() {
+        let raw = "\
+Subjective:
+- Patient reports headache and subjective warmth.
+- Discussed management plan
+- Return in 2 weeks for follow-up
+- Refer to cardiology for assessment
+- Treatment plan: continue metformin 500 mg BID
+- Treatment Plan: continue lisinopril 10 mg daily
+- Discussed Management Plan
+- Follow up in 2 weeks
+- Plan discussed with patient
+
+Objective:
+- Objective findings unremarkable
+
+Plan:
+- Return in 4 weeks for follow up
+- Schedule follow-up";
+        let (note, codes) = postprocess_soap(raw);
+        assert!(codes.is_empty());
+        assert_eq!(
+            note, raw,
+            "routine clinical prose and bullets must survive format_soap_paragraphs intact"
+        );
+    }
+
+    /// Regression (#28.2): non-bullet prose sentences starting with a header
+    /// word followed by prose (no colon, not standalone) must NOT receive a
+    /// spurious blank line, while real capitalized / ALL-CAPS headers still do.
+    #[test]
+    fn format_distinguishes_real_headers_from_prose_sentences() {
+        let input = "\
+Plan:
+Plan to return in 2 weeks.
+Assessment of left knee unremarkable.
+Follow up in 4 weeks.
+OBJECTIVE:
+- Vitals stable";
+        let formatted = format_soap_paragraphs(input);
+        assert!(
+            formatted.contains(
+                "Plan:\nPlan to return in 2 weeks.\nAssessment of left knee unremarkable.\nFollow up in 4 weeks."
+            ),
+            "prose sentences must not be separated as headers:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("Follow up in 4 weeks.\n\nOBJECTIVE:\n- Vitals stable"),
+            "ALL-CAPS header must still receive blank-line separation:\n{formatted}"
+        );
+    }
+
+    /// Regression (#28.3): `ICD9_CODE_TOKEN_RE` must accept every single one of
+    /// the 7,122 bundled BC MSP ICD-9 codes in `crates/core/icd9_codes.json`
+    /// while rejecting 1- and 2-digit prose numbers.
+    #[test]
+    fn icd9_token_regex_matches_all_bundled_bc_msp_codes_and_rejects_short_numbers() {
+        let entries = medical_core::icd9::entries();
+        assert_eq!(
+            entries.len(),
+            7122,
+            "expected all 7,122 bundled BC MSP ICD-9 codes"
+        );
+        let non_matching: Vec<&str> = entries
+            .iter()
+            .filter(|e| !ICD9_CODE_TOKEN_RE.is_match(&e.code.trim().to_ascii_uppercase()))
+            .map(|e| e.code.as_str())
+            .collect();
+        assert!(
+            non_matching.is_empty(),
+            "all bundled ICD-9 codes must match ICD9_CODE_TOKEN_RE, missed: {non_matching:?}"
+        );
+
+        for bogus in [
+            "1", "2", "12", "38.5", "1.2", "99.9", "A12", "1234", "401.123",
+        ] {
+            assert!(
+                !ICD9_CODE_TOKEN_RE.is_match(bogus),
+                "bogus non-ICD-9 token must be rejected: {bogus}"
+            );
+        }
+    }
+
+    /// Regression (#28.3): comma-separated numeric clauses inside valid ICD-9
+    /// descriptions (both 1–2 digit numbers like `1-2 weeks`, `38.5-39.0 C`,
+    /// `1-year history`, `2:1 conduction` and 3-digit ranges/ratios like
+    /// `140-150 mmHg`, `100:1 ratio`, `300-mg dose`) must NEVER fabricate bogus
+    /// codes or truncate descriptions, while legitimate multi-code lines still
+    /// split cleanly.
+    #[test]
+    fn extract_does_not_fabricate_codes_from_numeric_clauses_in_descriptions() {
+        let note = "\
+ICD-9 Code: 250.0 — Diabetes mellitus, 1-2 weeks follow-up
+ICD-9 Code: 780.6 — Fever, 38.5-39.0 C
+ICD-9 Code: 401.9 — Hypertension, 1-year history
+ICD-9 Code: 426.13 — Mobitz block, 2:1 conduction
+ICD-9 Code: 401.1 — Benign hypertension, 140-150 mmHg systolic
+ICD-9 Code: 786.5 — Chest pain, 100:1 ratio
+ICD-9 Code: 724.5 — Backache, 300-mg dose
+ICD-9 Codes: 847.2 - Lumbar sprain, 724.2 - Lumbago
+ICD-9 Codes: 401.0: Malignant hypertension, 250.3: Diabetes with renal manifestations
+
+Subjective:
+- Follow up visit";
+        let (clean, codes) = postprocess_soap(note);
+        assert!(!clean.contains("ICD-9"), "note must be code-free: {clean}");
+        let extracted: Vec<(&str, Option<&str>)> = codes
+            .iter()
+            .map(|c| (c.code.as_str(), c.description.as_deref()))
+            .collect();
+        assert_eq!(
+            extracted,
+            vec![
+                ("250.0", Some("Diabetes mellitus, 1-2 weeks follow-up")),
+                ("780.6", Some("Fever, 38.5-39.0 C")),
+                ("401.9", Some("Hypertension, 1-year history")),
+                ("426.13", Some("Mobitz block, 2:1 conduction")),
+                ("401.1", Some("Benign hypertension, 140-150 mmHg systolic")),
+                ("786.5", Some("Chest pain, 100:1 ratio")),
+                ("724.5", Some("Backache, 300-mg dose")),
+                ("847.2", Some("Lumbar sprain")),
+                ("724.2", Some("Lumbago")),
+                ("401.0", Some("Malignant hypertension")),
+                ("250.3", Some("Diabetes with renal manifestations")),
+            ]
+        );
     }
 }

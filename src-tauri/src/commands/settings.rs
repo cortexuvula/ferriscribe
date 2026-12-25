@@ -270,6 +270,26 @@ pub(crate) async fn set_onboarding_started_inner(db: &Arc<medical_db::Database>)
     .map_err(super::join_err)?
 }
 
+/// Normalize empty or whitespace-only `custom_*_prompt` overrides to `None`.
+///
+/// Clearing Settings → Prompts with stray spaces or newlines must clear the
+/// override so generation falls back to the selected specialty pack / built-in
+/// default + `SAFETY_BLOCK` instead of persisting a blank custom prompt.
+pub(super) fn normalize_custom_prompts(config: &mut AppConfig) {
+    for prompt in [
+        &mut config.custom_soap_prompt,
+        &mut config.custom_referral_prompt,
+        &mut config.custom_letter_prompt,
+        &mut config.custom_letter_writer_prompt,
+        &mut config.custom_synopsis_prompt,
+        &mut config.custom_peer_discussion_prompt,
+    ] {
+        if prompt.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            *prompt = None;
+        }
+    }
+}
+
 /// Validate a config's user-supplied prompt overrides before saving.
 ///
 /// A custom prompt replaces the built-in system prompt wholesale (the SOAP
@@ -447,6 +467,7 @@ pub(crate) async fn save_settings_config_locked(
     // same spawn_blocking as the save. The closure takes its own clone so
     // `config` stays available for the post-save hotkey re-registration.
     let mut config_to_save = config.clone();
+    normalize_custom_prompts(&mut config_to_save);
     let generation = Arc::clone(&state.stt_generation);
     let ai_generation = Arc::clone(&state.ai_generation);
     tokio::task::spawn_blocking(move || -> AppResult<()> {
@@ -1146,6 +1167,53 @@ mod tests {
                 "legacy auto-mark save must not wipe the stored append token"
             );
         }
+    }
+
+    /// Regression (#28.4): whitespace-only `custom_*_prompt` values must be
+    /// normalized to `None` on save so generation falls back to specialty/default
+    /// prompts + `SAFETY_BLOCK`, while non-blank custom prompts are preserved.
+    #[tokio::test]
+    async fn save_settings_normalizes_whitespace_only_custom_prompts_to_none() {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+
+        let (state, _rec_id) = build_test_state_with_recording(AppConfig::default(), "t").await;
+
+        let mut cfg = AppConfig::default();
+        cfg.custom_soap_prompt = Some("   \n\t ".into());
+        cfg.custom_referral_prompt = Some("".into());
+        cfg.custom_letter_prompt = Some("\n".into());
+        cfg.custom_letter_writer_prompt = Some("  ".into());
+        cfg.custom_synopsis_prompt = Some("\r\n".into());
+        cfg.custom_peer_discussion_prompt = Some("\t".into());
+
+        save_settings_config(&state, &cfg, None)
+            .await
+            .expect("save with whitespace custom prompts should succeed");
+
+        let saved = SettingsRepo::load_config(&state.db.conn().unwrap()).unwrap();
+        assert_eq!(saved.custom_soap_prompt, None);
+        assert_eq!(saved.custom_referral_prompt, None);
+        assert_eq!(saved.custom_letter_prompt, None);
+        assert_eq!(saved.custom_letter_writer_prompt, None);
+        assert_eq!(saved.custom_synopsis_prompt, None);
+        assert_eq!(saved.custom_peer_discussion_prompt, None);
+
+        // Verify non-blank custom prompts survive verbatim.
+        let mut with_real = saved.clone();
+        with_real.custom_soap_prompt = Some("Custom SOAP instructions".into());
+        with_real.custom_peer_discussion_prompt = Some("  Keep intentional padding  ".into());
+        save_settings_config(&state, &with_real, None)
+            .await
+            .expect("save with real custom prompts should succeed");
+        let saved_real = SettingsRepo::load_config(&state.db.conn().unwrap()).unwrap();
+        assert_eq!(
+            saved_real.custom_soap_prompt.as_deref(),
+            Some("Custom SOAP instructions")
+        );
+        assert_eq!(
+            saved_real.custom_peer_discussion_prompt.as_deref(),
+            Some("  Keep intentional padding  ")
+        );
     }
 }
 

@@ -1618,6 +1618,30 @@ fn run_community1_seg_window(
     ))
 }
 
+/// Extract raw finite `community-1` x-vectors from the embedding tensor without
+/// L2-normalizing them (mirroring offline `community1::run_embedding_batch`).
+///
+/// `PldaModel::transform_xvec` centers each x-vector by the raw-scale `mean1`
+/// *before* scaling to `sqrt(D_in) * L2_norm`; pre-normalizing to unit norm
+/// causes `emb - mean1` to be dominated by `-mean1` and corrupts VBx clustering.
+fn extract_community1_raw_embeddings(
+    data: &[f32],
+    batch_size: usize,
+    emb_dim: usize,
+) -> AppResult<Vec<Vec<f32>>> {
+    let mut results = Vec::with_capacity(batch_size);
+    for i in 0..batch_size {
+        let slice = &data[i * emb_dim..(i + 1) * emb_dim];
+        if !slice.iter().all(|v| v.is_finite()) {
+            return Err(AppError::stt_provider(
+                "Community-1 embedding model produced non-finite values".to_string(),
+            ));
+        }
+        results.push(slice.to_vec());
+    }
+    Ok(results)
+}
+
 fn run_community1_emb_window(
     session: &mut Session,
     fbank_frames: usize,
@@ -1667,12 +1691,7 @@ fn run_community1_emb_window(
         )));
     }
     let emb_dim = shape[1] as usize;
-    let mut results = Vec::with_capacity(b);
-    for i in 0..b {
-        let slice = &data[i * emb_dim..(i + 1) * emb_dim];
-        results.push(l2_normalize(slice)?);
-    }
-    Ok(results)
+    extract_community1_raw_embeddings(data, b, emb_dim)
 }
 
 fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f64 {
@@ -2273,6 +2292,147 @@ mod tests {
                 exclusive_turns: Some(Vec::new()),
                 engine: ENGINE_COMMUNITY1,
             })
+        );
+    }
+
+    #[test]
+    fn community1_raw_embedding_extraction_preserves_raw_scale_and_rejects_non_finite() {
+        let raw_batch: [f32; 8] = [10.0, 4.0, 0.0, 0.0, 10.0, -4.0, 0.0, 0.0];
+        let extracted = extract_community1_raw_embeddings(&raw_batch, 2, 4).unwrap();
+        assert_eq!(extracted[0], vec![10.0, 4.0, 0.0, 0.0]);
+        assert_eq!(extracted[1], vec![10.0, -4.0, 0.0, 0.0]);
+
+        let with_nan: [f32; 4] = [10.0, f32::NAN, 0.0, 0.0];
+        assert!(extract_community1_raw_embeddings(&with_nan, 1, 4).is_err());
+
+        let with_inf: [f32; 4] = [10.0, f32::INFINITY, 0.0, 0.0];
+        assert!(extract_community1_raw_embeddings(&with_inf, 1, 4).is_err());
+    }
+
+    /// Regression (#26.1): `run_community1_emb_window` must keep raw un-normalized
+    /// x-vectors (matching offline `community1.rs`) so `PldaModel::transform()`
+    /// centers by the raw-scale `mean1` before L2 scaling. Pre-normalizing to unit
+    /// norm makes `emb - mean1` dominated by `-mean1` and collapses distinct speakers.
+    #[test]
+    fn cluster_community1_windows_matches_offline_plda_with_nonzero_mean1() {
+        use ndarray::Array2;
+
+        // 4-dim synthetic PLDA model with a large raw-scale mean1 along axis 0.
+        let plda = PldaModel::from_parts(
+            vec![10.0, 0.0, 0.0, 0.0],
+            Array2::eye(4),
+            vec![0.0; 4],
+            vec![0.0; 4],
+            Array2::eye(4),
+            vec![5.0, 5.0, 5.0, 5.0],
+        )
+        .unwrap();
+
+        // Two speakers displaced symmetrically around mean1 along axis 1.
+        // At raw scale (norm ~10.8), `emb - mean1` is `[0, ±4, 0, 0]` (anti-parallel).
+        // If erroneously L2-normalized first (norm 1.0), `emb - mean1` becomes
+        // `[-9.07, ±0.37, 0, 0]` (cosine > 0.996), collapsing VBx into 1 speaker.
+        let raw_flat: Vec<f32> = vec![
+            10.0, 4.0, 0.0, 0.0, // Speaker A, window 0
+            10.1, 3.9, 0.0, 0.0, // Speaker A, window 1
+            10.0, -4.0, 0.0, 0.0, // Speaker B, window 2
+            9.9, -4.1, 0.0, 0.0, // Speaker B, window 3
+        ];
+        let raw_embs = extract_community1_raw_embeddings(&raw_flat, 4, 4).unwrap();
+
+        // Build 4 sequential windows (hop = C1_SEG_FRAMES so windows don't overlap):
+        // w0 & w1 carry Speaker A in slot 0; w2 & w3 carry Speaker B in slot 1.
+        let make_window = |active_slot: usize, emb: Vec<f32>| -> Community1WindowSummary {
+            let mut probs = vec![[0.0_f32; C1_NUM_LOCAL_SPEAKERS]; C1_SEG_FRAMES];
+            let mut counts = vec![0.0_f32; C1_SEG_FRAMES];
+            for f in 50..500 {
+                probs[f][active_slot] = 1.0;
+                counts[f] = 1.0;
+            }
+            let mut slot_embeddings: [Option<Vec<f32>>; C1_NUM_LOCAL_SPEAKERS] = [None, None, None];
+            let mut slot_is_clean = [false; C1_NUM_LOCAL_SPEAKERS];
+            slot_embeddings[active_slot] = Some(emb);
+            slot_is_clean[active_slot] = true;
+            Community1WindowSummary {
+                soft_probs: probs,
+                counts,
+                slot_embeddings,
+                slot_is_clean,
+            }
+        };
+
+        let streaming_windows = vec![
+            make_window(0, raw_embs[0].clone()),
+            make_window(0, raw_embs[1].clone()),
+            make_window(1, raw_embs[2].clone()),
+            make_window(1, raw_embs[3].clone()),
+        ];
+
+        // 1. Streaming clustering on raw x-vectors separates both speakers cleanly.
+        let (turns, exclusive_turns) =
+            cluster_community1_windows(&plda, &streaming_windows, C1_SEG_FRAMES, 40.0, None)
+                .unwrap();
+        let streaming_speakers: std::collections::BTreeSet<usize> =
+            turns.iter().map(|t| t.speaker_id).collect();
+        let streaming_excl_speakers: std::collections::BTreeSet<usize> =
+            exclusive_turns.iter().map(|t| t.speaker_id).collect();
+        assert_eq!(
+            streaming_speakers.len(),
+            2,
+            "raw x-vectors with non-zero mean1 must yield 2 speakers: {turns:?}"
+        );
+        assert_eq!(streaming_excl_speakers.len(), 2);
+
+        // 2. Verify direct parity with offline `community1.rs` PLDA -> VBx pipeline.
+        let offline_f64: Vec<Vec<f64>> = raw_embs
+            .iter()
+            .map(|e| e.iter().map(|&v| v as f64).collect())
+            .collect();
+        let offline_ahc = ahc_cluster(&offline_f64, DEFAULT_AHC_THRESHOLD).unwrap();
+        let offline_gamma = ahc_labels_to_soft_posteriors(&offline_ahc, COMMUNITY1_INIT_SMOOTHING);
+        let offline_plda = plda.transform(&offline_f64).unwrap();
+        let offline_vbx = vbx_cluster(
+            &offline_plda,
+            plda.psi(),
+            &offline_gamma,
+            &VbxConfig {
+                fa: DEFAULT_VBX_FA,
+                fb: DEFAULT_VBX_FB,
+                loop_p: 0.0,
+                max_iters: 20,
+                ..VbxConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(offline_vbx.num_speakers, 2);
+        assert_eq!(offline_vbx.assignments[0], offline_vbx.assignments[1]);
+        assert_eq!(offline_vbx.assignments[2], offline_vbx.assignments[3]);
+        assert_ne!(offline_vbx.assignments[0], offline_vbx.assignments[2]);
+        assert_eq!(
+            turns.len(),
+            4,
+            "expected 4 turns (2 per speaker): {turns:?}"
+        );
+        assert_eq!(turns[0].speaker_id, turns[1].speaker_id);
+        assert_eq!(turns[2].speaker_id, turns[3].speaker_id);
+        assert_ne!(turns[0].speaker_id, turns[2].speaker_id);
+
+        // 3. Demonstrate the pre-fix regression: pre-L2-normalizing before PLDA
+        //    causes `emb - mean1` to collapse into 1 speaker in VBx.
+        let unit_windows = vec![
+            make_window(0, l2_normalize(&raw_embs[0]).unwrap()),
+            make_window(0, l2_normalize(&raw_embs[1]).unwrap()),
+            make_window(1, l2_normalize(&raw_embs[2]).unwrap()),
+            make_window(1, l2_normalize(&raw_embs[3]).unwrap()),
+        ];
+        let (collapsed_turns, _) =
+            cluster_community1_windows(&plda, &unit_windows, C1_SEG_FRAMES, 40.0, None).unwrap();
+        let collapsed_speakers: std::collections::BTreeSet<usize> =
+            collapsed_turns.iter().map(|t| t.speaker_id).collect();
+        assert_eq!(
+            collapsed_speakers.len(),
+            1,
+            "pre-normalized embeddings collapse under non-zero mean1 (confirming test sensitivity)"
         );
     }
 }

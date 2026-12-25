@@ -190,7 +190,7 @@ pub fn default_soap_prompt() -> &'static str {
 ///
 /// # Template Selection (precedence)
 ///
-/// 1. `config.custom_prompt` (`Some` and non-empty) — the user's free-text
+/// 1. `config.custom_prompt` (`Some` and non-blank) — the user's free-text
 ///    override replaces everything wholesale (verbatim; the safety block is
 ///    NOT appended — the author takes full responsibility, matching the
 ///    historical behaviour of custom prompts).
@@ -217,7 +217,11 @@ pub fn build_soap_prompt(config: &SoapPromptConfig) -> String {
         &config.icd_candidates,
     );
 
-    if let Some(custom) = config.custom_prompt.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(custom) = config
+        .custom_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         return resolve_prompt(custom, &placeholders);
     }
 
@@ -689,6 +693,42 @@ mod tests {
         let prompt = build_soap_prompt(&config);
         // Empty string should not be treated as a real custom prompt
         assert!(prompt.contains("You are a physician creating a SOAP note"));
+    }
+
+    /// Regression (#28.4): whitespace-only custom SOAP prompts must NOT bypass
+    /// the specialty/default prompt and `SAFETY_BLOCK`.
+    #[test]
+    fn whitespace_only_custom_prompt_falls_back_to_specialty_or_default_with_safety_block() {
+        for blank in [" ", "\n", "\t  \r\n"] {
+            let default_cfg = SoapPromptConfig {
+                custom_prompt: Some(blank.into()),
+                ..Default::default()
+            };
+            let default_prompt = build_soap_prompt(&default_cfg);
+            assert!(
+                default_prompt.contains("You are a physician creating a SOAP note"),
+                "blank custom prompt {blank:?} must fall back to default SOAP prompt"
+            );
+            assert!(
+                default_prompt.contains(crate::specialty::SAFETY_BLOCK),
+                "blank custom prompt {blank:?} must preserve compiled-in SAFETY_BLOCK"
+            );
+
+            let specialty_cfg = SoapPromptConfig {
+                custom_prompt: Some(blank.into()),
+                specialty_prompt: Some("Specialty cardiology SOAP body ({icd_label})".into()),
+                ..Default::default()
+            };
+            let specialty_prompt = build_soap_prompt(&specialty_cfg);
+            assert!(
+                specialty_prompt.contains("Specialty cardiology SOAP body"),
+                "blank custom prompt {blank:?} must fall back to specialty pack prompt"
+            );
+            assert!(
+                specialty_prompt.contains(crate::specialty::SAFETY_BLOCK),
+                "specialty fallback for blank custom prompt {blank:?} must append SAFETY_BLOCK"
+            );
+        }
     }
 
     #[test]

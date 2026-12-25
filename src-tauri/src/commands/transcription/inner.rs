@@ -481,29 +481,17 @@ pub async fn transcribe_recording_inner(
     {
         Ok(t) => t,
         Err(e) => {
-            // Preserve EndpointOffline as-is so the frontend dialog can fire.
-            // All other STT errors go through mark_recording_failed. The DB
-            // row still flips to Failed (db-only, no "failed" progress event
-            // — the offline dialog owns the UX) so it isn't stuck spinning
-            // "Processing" until the next boot sweep.
-            if matches!(e, AppError::EndpointOffline { .. }) {
-                mark_recording_failed_db_only(
-                    &state.db,
-                    recording,
-                    "Transcription failed: AI/STT endpoint offline".to_string(),
-                )
-                .await;
-                return Err(e);
-            }
-            let err_msg = format!("Transcription failed: {e}");
-            tracing::error!(
-                recording_id = %uuid,
-                error_kind = crate::phi_safe_log::app_error_kind(&e),
-                "STT transcription failed"
-            );
-            return Err(AppError::processing(
-                mark_recording_failed(&app, &state.db, recording, err_msg).await,
-            ));
+            return Err(handle_stt_transcribe_error(
+                &state.db,
+                recording,
+                uuid,
+                e,
+                false,
+                |stage| {
+                    let _ = app.emit("transcription-progress", stage);
+                },
+            )
+            .await);
         }
     };
 
@@ -613,27 +601,17 @@ pub async fn transcribe_recording_inner(
             ));
         }
         Err(e) => {
-            // Same error routing as the first pass: preserve EndpointOffline
-            // for the frontend dialog; everything else fails through
-            // mark_recording_failed.
-            if matches!(e, AppError::EndpointOffline { .. }) {
-                mark_recording_failed_db_only(
-                    &state.db,
-                    recording,
-                    "Transcription failed: AI/STT endpoint offline".to_string(),
-                )
-                .await;
-                return Err(e);
-            }
-            let err_msg = format!("Transcription retry failed: {e}");
-            tracing::error!(
-                recording_id = %uuid,
-                error_kind = crate::phi_safe_log::app_error_kind(&e),
-                "STT retry (beam search) failed"
-            );
-            return Err(AppError::processing(
-                mark_recording_failed(&app, &state.db, recording, err_msg).await,
-            ));
+            return Err(handle_stt_transcribe_error(
+                &state.db,
+                recording,
+                uuid,
+                e,
+                true,
+                |stage| {
+                    let _ = app.emit("transcription-progress", stage);
+                },
+            )
+            .await);
         }
     }
 
@@ -917,6 +895,63 @@ pub async fn transcribe_recording_inner(
 
 const ARTIFACT_CAPTURE_WAIT_BUDGET: Duration = Duration::from_secs(60);
 const ARTIFACT_CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Route an `stt.transcribe` error (first pass or beam-search retry) with
+/// consistent DB status, progress event, and `AppError` preservation:
+///
+/// - `AppError::Cancelled`: log at `info!`, flip the DB row out of `Processing`
+///   via `mark_recording_failed_db_only`, emit `transcription-progress: "failed"`
+///   to clear the spinner (matching the cancel checkpoints in
+///   `transcribe_recording_inner`), and return `AppError::Cancelled` so
+///   `pipeline.rs` reports `"cancelled"` instead of `"failed"`.
+/// - `AppError::EndpointOffline { .. }`: flip the DB row out of `Processing`
+///   without emitting `"failed"` (the offline dialog owns the UX) and preserve
+///   the `EndpointOffline` variant.
+/// - Any other error: log at `error!` with a PHI-safe `error_kind`, mark the
+///   DB row failed, emit `"failed"`, and wrap in `AppError::Processing`.
+async fn handle_stt_transcribe_error(
+    db: &Arc<medical_db::Database>,
+    recording: medical_core::types::recording::Recording,
+    recording_id: Uuid,
+    err: AppError,
+    is_retry: bool,
+    emit_progress: impl FnOnce(&str),
+) -> AppError {
+    if matches!(err, AppError::Cancelled) {
+        let err_msg = if is_retry {
+            "Transcription cancelled during STT retry".to_string()
+        } else {
+            "Transcription cancelled during STT".to_string()
+        };
+        tracing::info!(recording_id = %recording_id, "{err_msg}");
+        mark_recording_failed_db_only(db, recording, err_msg).await;
+        emit_progress("failed");
+        return AppError::Cancelled;
+    }
+    if matches!(err, AppError::EndpointOffline { .. }) {
+        mark_recording_failed_db_only(
+            db,
+            recording,
+            "Transcription failed: AI/STT endpoint offline".to_string(),
+        )
+        .await;
+        return err;
+    }
+    let err_msg = if is_retry {
+        format!("Transcription retry failed: {err}")
+    } else {
+        format!("Transcription failed: {err}")
+    };
+    tracing::error!(
+        recording_id = %recording_id,
+        error_kind = crate::phi_safe_log::app_error_kind(&err),
+        is_retry,
+        "STT transcription failed"
+    );
+    mark_recording_failed_db_only(db, recording, err_msg.clone()).await;
+    emit_progress("failed");
+    AppError::processing(err_msg)
+}
 
 /// Only contention is retryable. Once Capture succeeds, recheck membership,
 /// read the latest evidence and decode under that same lease. The deadline
@@ -4549,5 +4584,213 @@ mod cohere_persistence_tests {
         let extracted = extract_precomputed_diarization_from_transcript(&transcript)
             .expect("raw diarization metadata must survive empty pass-1 segments");
         assert_eq!(extracted, raw);
+    }
+
+    /// Regression (#26.2): mid-STT `AppError::Cancelled` in both pass-1 and
+    /// beam-search retry arms must propagate `AppError::Cancelled` (never
+    /// convert to `AppError::Processing`), clear DB `Processing` state, and
+    /// emit `"failed"` on `transcription-progress` to clear the UI spinner.
+    #[tokio::test]
+    async fn handle_stt_transcribe_error_preserves_cancelled_offline_and_wraps_failures() {
+        use medical_db::Database;
+        use std::path::PathBuf;
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        let mk_processing_rec = |name: &str| {
+            let mut rec = medical_core::types::recording::Recording::new(
+                name,
+                PathBuf::from(format!("/tmp/{name}")),
+            );
+            rec.status = ProcessingStatus::Processing {
+                started_at: Utc::now(),
+            };
+            let conn = db.conn().unwrap();
+            RecordingsRepo::insert(&conn, &rec).unwrap();
+            rec
+        };
+
+        // 1. Pass-1 mid-STT cancellation.
+        let rec1 = mk_processing_rec("cancel-pass1.wav");
+        let mut events1 = Vec::new();
+        let err1 = handle_stt_transcribe_error(
+            &db,
+            rec1.clone(),
+            rec1.id,
+            AppError::Cancelled,
+            false,
+            |stage| events1.push(stage.to_string()),
+        )
+        .await;
+        assert!(matches!(err1, AppError::Cancelled), "got {err1:?}");
+        assert_eq!(events1, vec!["failed"]);
+        let saved1 = RecordingsRepo::get_by_id(&db.conn().unwrap(), &rec1.id).unwrap();
+        assert!(matches!(
+            saved1.status,
+            ProcessingStatus::Failed { ref error, .. } if error.contains("cancelled during STT")
+        ));
+
+        // 2. Beam-search retry mid-STT cancellation.
+        let rec2 = mk_processing_rec("cancel-retry.wav");
+        let mut events2 = Vec::new();
+        let err2 = handle_stt_transcribe_error(
+            &db,
+            rec2.clone(),
+            rec2.id,
+            AppError::Cancelled,
+            true,
+            |stage| events2.push(stage.to_string()),
+        )
+        .await;
+        assert!(matches!(err2, AppError::Cancelled), "got {err2:?}");
+        assert_eq!(events2, vec!["failed"]);
+        let saved2 = RecordingsRepo::get_by_id(&db.conn().unwrap(), &rec2.id).unwrap();
+        assert!(matches!(
+            saved2.status,
+            ProcessingStatus::Failed { ref error, .. } if error.contains("cancelled during STT retry")
+        ));
+
+        // 3. EndpointOffline preserves variant and does NOT emit `"failed"`.
+        let rec3 = mk_processing_rec("offline.wav");
+        let mut events3 = Vec::new();
+        let err3 = handle_stt_transcribe_error(
+            &db,
+            rec3.clone(),
+            rec3.id,
+            AppError::EndpointOffline {
+                service: medical_core::error::ServiceKind::RemoteStt,
+                endpoint: "http://127.0.0.1:8178".into(),
+                reason: medical_core::error::OfflineReason::ConnectionRefused,
+                provider_name: "remote".into(),
+            },
+            false,
+            |stage| events3.push(stage.to_string()),
+        )
+        .await;
+        assert!(
+            matches!(
+                err3,
+                AppError::EndpointOffline {
+                    service: medical_core::error::ServiceKind::RemoteStt,
+                    ..
+                }
+            ),
+            "got {err3:?}"
+        );
+        assert!(events3.is_empty(), "EndpointOffline must not emit failed");
+        let saved3 = RecordingsRepo::get_by_id(&db.conn().unwrap(), &rec3.id).unwrap();
+        assert!(matches!(saved3.status, ProcessingStatus::Failed { .. }));
+
+        // 4. Generic STT provider failure converts to AppError::Processing and emits `"failed"`.
+        let rec4 = mk_processing_rec("provider-err.wav");
+        let mut events4 = Vec::new();
+        let err4 = handle_stt_transcribe_error(
+            &db,
+            rec4.clone(),
+            rec4.id,
+            AppError::stt_provider("whisper crashed"),
+            true,
+            |stage| events4.push(stage.to_string()),
+        )
+        .await;
+        assert!(
+            matches!(
+                err4,
+                AppError::Processing { ref message, .. } if message.contains("Transcription retry failed:")
+            ),
+            "got {err4:?}"
+        );
+        assert_eq!(events4, vec!["failed"]);
+    }
+
+    /// Regression (#26.2): cancelling mid-retry inside `stt.transcribe` returns
+    /// `Err(AppError::Cancelled)` from `retry_empty_first_pass_with_beam_search`
+    /// and routes cleanly to `AppError::Cancelled` via `handle_stt_transcribe_error`.
+    #[tokio::test]
+    async fn beam_search_retry_mid_stt_cancel_routes_to_cancelled() {
+        use medical_core::types::{AudioStream, TranscriptChunk};
+        use medical_db::Database;
+        use std::path::PathBuf;
+
+        struct CancellingStt;
+
+        #[async_trait::async_trait]
+        impl medical_core::traits::SttProvider for CancellingStt {
+            fn name(&self) -> &str {
+                "local"
+            }
+
+            fn supports_streaming(&self) -> bool {
+                false
+            }
+
+            fn supports_diarization(&self) -> bool {
+                false
+            }
+
+            async fn transcribe(
+                &self,
+                _audio: AudioData,
+                _config: SttConfig,
+                _cancel: CancellationToken,
+            ) -> AppResult<Transcript> {
+                Err(AppError::Cancelled)
+            }
+
+            async fn transcribe_stream(
+                &self,
+                _stream: AudioStream,
+                _config: SttConfig,
+            ) -> AppResult<
+                Box<dyn futures_util::Stream<Item = AppResult<TranscriptChunk>> + Send + Unpin>,
+            > {
+                Err(AppError::stt_provider("unused in test"))
+            }
+        }
+
+        let stt: Arc<dyn medical_core::traits::SttProvider + Send + Sync> = Arc::new(CancellingStt);
+        let audio = AudioData {
+            samples: vec![0.1; 16_000],
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let first_pass = Transcript {
+            text: String::new(),
+            segments: Vec::new(),
+            language: Some("en".into()),
+            duration_seconds: Some(1.0),
+            provider: "local".into(),
+            metadata: serde_json::Value::Null,
+        };
+
+        let retry_err = retry_empty_first_pass_with_beam_search(
+            &stt,
+            &audio,
+            &SttConfig::default(),
+            &CancellationToken::new(),
+            &first_pass,
+            "",
+            0.1,
+        )
+        .await
+        .expect_err("mid-retry cancellation must propagate Err");
+        assert!(matches!(retry_err, AppError::Cancelled));
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let mut rec =
+            medical_core::types::recording::Recording::new("r.wav", PathBuf::from("/tmp/r.wav"));
+        rec.status = ProcessingStatus::Processing {
+            started_at: Utc::now(),
+        };
+        RecordingsRepo::insert(&db.conn().unwrap(), &rec).unwrap();
+
+        let mut events = Vec::new();
+        let routed =
+            handle_stt_transcribe_error(&db, rec.clone(), rec.id, retry_err, true, |stage| {
+                events.push(stage.to_string())
+            })
+            .await;
+        assert!(matches!(routed, AppError::Cancelled));
+        assert_eq!(events, vec!["failed"]);
     }
 }
