@@ -61,7 +61,7 @@ medical-security = { path = "../crates/security" }
 medical-audio = { path = "../crates/audio" }
 medical-ai-providers = { path = "../crates/ai-providers" }
 medical-stt-providers = { path = "../crates/stt-providers" }
-medical-tts-providers = { path = "../crates/tts-providers" }
+medical-tts-providers = { path = "../crates/tts-providers", features = ["local-tts"] }
 medical-agents = { path = "../crates/agents" }
 medical-rag = { path = "../crates/rag" }
 medical-processing = { path = "../crates/processing" }
@@ -79,15 +79,6 @@ urlencoding = { workspace = true }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 stage19-single-instance = { package = "tauri-plugin-single-instance", path = "../vendor/tauri-plugin-single-instance-stage19", optional = true, features = ["synthetic-native"] }
-
-# The `tts` crate's only Linux backend is speech-dispatcher, whose
-# -dev headers (and runtime .so) aren't part of the app's dependency set —
-# enabling `local-tts` there would break every Linux build and force a new
-# system dependency on all Linux users for the Translate tab's read-aloud.
-# macOS/Windows OS speech engines are always present, so the feature is
-# enabled there only. Features union across applicable declarations.
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-medical-tts-providers = { path = "../crates/tts-providers", features = ["local-tts"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # xcap 0.9 requires PipeWire/libspa development headers on Linux even

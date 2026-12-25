@@ -1,19 +1,49 @@
 //! Local platform TTS provider, feature-gated behind `local-tts`.
 //!
 //! When the `local-tts` feature is enabled, this module provides a
-//! [`LocalTtsProvider`] backed by the `tts` crate which uses the platform's
-//! native speech synthesis engine:
+//! [`LocalTtsProvider`] using the platform's local speech synthesis engine:
 //!
-//! - **Linux**: speech-dispatcher
-//! - **macOS**: AVFoundation (AVSpeechSynthesizer)
-//! - **Windows**: WinRT
+//! - **Linux**: runtime-probed local CLI engine (`spd-say` → `espeak-ng` →
+//!   `espeak`) via [`crate::linux_tts::LinuxCliTtsBackend`] — zero
+//!   `libspeechd` compile/link dependencies, utterance text delivered via
+//!   `stdin` only (never CLI argv).
+//! - **macOS**: AVFoundation (`AVSpeechSynthesizer`) via the `tts` crate
+//! - **Windows**: WinRT via the `tts` crate
 //!
-//! The dedicated OS thread is spawned FIRST and initialises `tts::Tts::default()`
-//! on that thread, so no `unsafe impl Send`/`Sync` is needed, COM/ObjC objects
+//! The dedicated OS thread is spawned FIRST and initialises the backend on
+//! that thread, so no `unsafe impl Send`/`Sync` is needed, COM/ObjC objects
 //! keep thread affinity, and OS speech calls never run on a tokio worker thread.
 //!
 //! When the feature is **disabled** (the default), a zero-sized stub is
 //! provided so downstream code can still reference the type.
+
+use medical_core::types::tts::VoiceInfo;
+
+/// Internal backend seam owned exclusively by the dedicated TTS OS thread.
+///
+/// Compiled unconditionally on all platforms so [`crate::linux_tts`] and its
+/// tests build and run on macOS, Linux, and Windows, and so `tts_thread`,
+/// voice caching, strict voice-error non-fallback, thread-affine
+/// initialisation, and `stop()` can be unit-tested without touching the host
+/// OS speech synthesizer (and without triggering macOS's single-registration
+/// `MyNSSpeechSynthesizerDelegate` ObjC class).
+#[cfg_attr(not(feature = "local-tts"), allow(dead_code))]
+pub(crate) trait TtsBackend {
+    fn min_rate(&self) -> f32;
+    fn max_rate(&self) -> f32;
+    fn normal_rate(&self) -> f32;
+    fn set_rate(&mut self, rate: f32) -> Result<(), String>;
+
+    fn min_volume(&self) -> f32;
+    fn max_volume(&self) -> f32;
+    fn normal_volume(&self) -> f32;
+    fn set_volume(&mut self, volume: f32) -> Result<(), String>;
+
+    fn list_voices(&mut self) -> Result<Vec<VoiceInfo>, String>;
+    fn select_voice(&mut self, voice_id: &str) -> Result<(), String>;
+    fn speak(&mut self, text: &str, interrupt: bool) -> Result<(), String>;
+    fn stop(&mut self) -> Result<(), String>;
+}
 
 // ── Feature-gated implementation ────────────────────────────────────────────
 
@@ -30,30 +60,10 @@ mod inner {
     use medical_core::traits::TtsProvider;
     use medical_core::types::tts::{TtsConfig, VoiceInfo};
 
-    /// Internal backend seam owned exclusively by the dedicated TTS OS thread.
-    ///
-    /// Exists so `tts_thread`, voice caching, strict voice-error non-fallback,
-    /// thread-affine initialisation, and `stop()` can be unit-tested without
-    /// touching the host OS speech synthesizer (and without triggering macOS's
-    /// single-registration `MyNSSpeechSynthesizerDelegate` ObjC class).
-    trait TtsBackend {
-        fn min_rate(&self) -> f32;
-        fn max_rate(&self) -> f32;
-        fn normal_rate(&self) -> f32;
-        fn set_rate(&mut self, rate: f32) -> Result<(), String>;
+    use super::TtsBackend;
 
-        fn min_volume(&self) -> f32;
-        fn max_volume(&self) -> f32;
-        fn normal_volume(&self) -> f32;
-        fn set_volume(&mut self, volume: f32) -> Result<(), String>;
-
-        fn list_voices(&mut self) -> Result<Vec<VoiceInfo>, String>;
-        fn select_voice(&mut self, voice_id: &str) -> Result<(), String>;
-        fn speak(&mut self, text: &str, interrupt: bool) -> Result<(), String>;
-        fn stop(&mut self) -> Result<(), String>;
-    }
-
-    struct OsTtsBackend {
+    #[cfg(not(target_os = "linux"))]
+    struct TtsCrateBackend {
         engine: tts::Tts,
         /// Cached OS voice inventory on the dedicated TTS thread. Avoids
         /// re-enumerating `AVSpeechSynthesisVoice.speechVoices` /
@@ -62,15 +72,19 @@ mod inner {
         cached_voices: Option<Vec<tts::Voice>>,
     }
 
-    impl OsTtsBackend {
+    #[cfg(not(target_os = "linux"))]
+    impl TtsCrateBackend {
         fn init_on_thread() -> Result<Self, String> {
             match catch_unwind(AssertUnwindSafe(tts::Tts::default)) {
                 Ok(Ok(engine)) => Ok(Self {
                     engine,
                     cached_voices: None,
                 }),
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err("Local TTS engine panicked during initialisation".to_string()),
+                Ok(Err(e)) => Err(format!("Failed to initialise local TTS engine: {e}")),
+                Err(_) => Err(
+                    "Failed to initialise local TTS engine: Local TTS engine panicked during initialisation"
+                        .to_string(),
+                ),
             }
         }
 
@@ -89,7 +103,8 @@ mod inner {
         }
     }
 
-    impl TtsBackend for OsTtsBackend {
+    #[cfg(not(target_os = "linux"))]
+    impl TtsBackend for TtsCrateBackend {
         fn min_rate(&self) -> f32 {
             self.engine.min_rate()
         }
@@ -225,7 +240,23 @@ mod inner {
         /// `tokio::task::spawn_blocking` so waiting on the thread's init
         /// handshake never blocks a Tokio worker.
         pub fn try_new() -> AppResult<Self> {
-            Self::spawn_with_init(OsTtsBackend::init_on_thread)
+            #[cfg(target_os = "linux")]
+            {
+                Self::spawn_with_init(crate::linux_tts::LinuxCliTtsBackend::init_on_thread)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Self::spawn_with_init(TtsCrateBackend::init_on_thread)
+            }
+        }
+
+        /// Construct a provider backed by an injected [`TtsBackend`] for tests.
+        #[cfg(test)]
+        pub(crate) fn from_backend<B>(backend: B) -> AppResult<Self>
+        where
+            B: TtsBackend + Send + 'static,
+        {
+            Self::spawn_with_init(move || Ok(backend))
         }
 
         /// Create a new local TTS provider.
@@ -274,9 +305,7 @@ mod inner {
                     info!("Local TTS engine initialised successfully");
                     Ok(Self { cmd_tx: Some(tx) })
                 }
-                Ok(Err(e)) => Err(AppError::tts_provider(format!(
-                    "Failed to initialise local TTS engine: {e}"
-                ))),
+                Ok(Err(e)) => Err(AppError::tts_provider(e)),
                 Err(_) => Err(AppError::tts_provider(
                     "Local TTS engine thread exited before completing initialisation",
                 )),
@@ -726,9 +755,8 @@ impl Default for LocalTtsProvider {
 
 /// The stub implements the full trait surface (with errors) so downstream
 /// code — e.g. the Translate tab's `translation_speak` — compiles and gets
-/// a clear runtime message instead of a build failure when the feature is
-/// off (the Linux builds: `tts`'s only backend there is speech-dispatcher,
-/// which the app doesn't ship).
+/// a clear runtime message instead of a build failure when the `local-tts`
+/// feature is disabled.
 #[cfg(not(feature = "local-tts"))]
 #[async_trait::async_trait]
 impl medical_core::traits::TtsProvider for LocalTtsProvider {

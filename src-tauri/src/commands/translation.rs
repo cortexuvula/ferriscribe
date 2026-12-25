@@ -1728,6 +1728,43 @@ mod tests {
         assert!(picked.id.contains(".enhanced."));
     }
 
+    #[test]
+    fn pick_voice_matches_all_16_supported_languages_against_linux_espeak_voices() {
+        let linux_voices: Vec<medical_core::types::tts::VoiceInfo> = [
+            ("sem/ar", "Arabic", "ar"),
+            ("asia/cmn", "Chinese (Mandarin)", "zh-CN"),
+            ("gmw/de", "German", "de"),
+            ("grk/el", "Greek", "el"),
+            ("gmw/en-US", "English (America)", "en-us"),
+            ("roa/es", "Spanish (Spain)", "es"),
+            ("roa/fr", "French (France)", "fr-fr"),
+            ("inc/hi", "Hindi", "hi"),
+            ("roa/it", "Italian", "it"),
+            ("jpx/ja", "Japanese", "ja"),
+            ("ko", "Korean", "ko"),
+            ("gmw/nl", "Dutch", "nl"),
+            ("zlw/pl", "Polish", "pl"),
+            ("roa/pt-BR", "Portuguese (Brazil)", "pt-br"),
+            ("zle/ru", "Russian", "ru"),
+            ("aav/vi", "Vietnamese (Northern)", "vi"),
+        ]
+        .into_iter()
+        .map(|(id, name, lang)| medical_core::types::tts::VoiceInfo {
+            id: id.into(),
+            name: name.into(),
+            language: Some(lang.into()),
+            gender: Some("Male".into()),
+            preview_url: None,
+        })
+        .collect();
+
+        for lang in medical_translation::supported_languages() {
+            let picked = pick_voice_for_language(&linux_voices, &lang.code)
+                .unwrap_or_else(|| panic!("expected Linux voice match for '{}'", lang.code));
+            assert!(!picked.id.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn start_session_normalizes_and_validates_languages() {
         let config = AppConfig::default();
