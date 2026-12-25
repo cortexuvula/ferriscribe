@@ -669,33 +669,27 @@ pub async fn transcribe_recording_inner(
                     let original_segments = std::mem::take(&mut transcript.segments);
                     let run_seams = app_config.diarization_llm_refine;
                     let run_roles = app_config.diarization_role_labels;
-                    let refined_opt = tokio::select! {
-                        biased;
-                        _ = cancel_token.cancelled() => None,
-                        res = apply_opt_in_diarization_refinement(
-                            ai_dispatch.provider.as_ref(),
-                            &refine_model,
-                            original_segments.clone(),
-                            run_seams,
-                            run_roles,
-                        ) => Some(res),
-                    };
-                    match refined_opt {
-                        Some((refined_segments, changed)) => {
-                            transcript.segments = refined_segments;
-                            if changed {
-                                display_text = format_transcript_with_speakers(&transcript);
-                            }
-                        }
-                        None => {
-                            transcript.segments = original_segments;
-                            let err_msg =
-                                "Transcription cancelled during diarization refinement".to_string();
-                            tracing::info!("{err_msg}");
-                            mark_recording_failed_db_only(&state.db, recording, err_msg).await;
-                            let _ = app.emit("transcription-progress", "failed");
-                            return Err(AppError::Cancelled);
-                        }
+                    let (refined_segments, changed) = apply_opt_in_diarization_refinement(
+                        ai_dispatch.provider.as_ref(),
+                        &refine_model,
+                        original_segments.clone(),
+                        run_seams,
+                        run_roles,
+                        &cancel_token,
+                    )
+                    .await;
+                    if cancel_token.is_cancelled() {
+                        transcript.segments = original_segments;
+                        let err_msg =
+                            "Transcription cancelled during diarization refinement".to_string();
+                        tracing::info!("{err_msg}");
+                        mark_recording_failed_db_only(&state.db, recording, err_msg).await;
+                        let _ = app.emit("transcription-progress", "failed");
+                        return Err(AppError::Cancelled);
+                    }
+                    transcript.segments = refined_segments;
+                    if changed {
+                        display_text = format_transcript_with_speakers(&transcript);
                     }
                 }
                 Err(e) => {
@@ -1488,10 +1482,11 @@ async fn apply_opt_in_diarization_refinement(
     segments: Vec<TranscriptSegment>,
     run_seam_refine: bool,
     run_role_labels: bool,
+    cancel: &CancellationToken,
 ) -> (Vec<TranscriptSegment>, bool) {
     use medical_processing::diar_refine::{
         RoleTaggingConfig, RoleTaggingOutcome, SeamRefinementConfig, SeamRefinementOutcome,
-        infer_clinical_roles, refine_turn_seams,
+        infer_clinical_roles_cancellable, refine_turn_seams_cancellable,
     };
 
     let mut current = segments;
@@ -1499,16 +1494,22 @@ async fn apply_opt_in_diarization_refinement(
 
     if run_seam_refine {
         let cfg = SeamRefinementConfig::new(model);
-        let res = refine_turn_seams(provider, current, &cfg).await;
+        let res = refine_turn_seams_cancellable(provider, current, &cfg, cancel).await;
+        if res.outcome == SeamRefinementOutcome::Cancelled || cancel.is_cancelled() {
+            return (res.segments, false);
+        }
         if res.outcome == SeamRefinementOutcome::Applied {
             changed = true;
         }
         current = res.segments;
     }
 
-    if run_role_labels {
+    if run_role_labels && !cancel.is_cancelled() {
         let cfg = RoleTaggingConfig::new(model);
-        let res = infer_clinical_roles(provider, current, &cfg).await;
+        let res = infer_clinical_roles_cancellable(provider, current, &cfg, cancel).await;
+        if res.outcome == RoleTaggingOutcome::Cancelled || cancel.is_cancelled() {
+            return (res.segments, false);
+        }
         if res.outcome == RoleTaggingOutcome::Applied {
             changed = true;
         }
@@ -4440,6 +4441,7 @@ mod cohere_persistence_tests {
             segments.clone(),
             true,
             true,
+            &CancellationToken::new(),
         )
         .await;
         assert!(changed);
@@ -4488,6 +4490,7 @@ mod cohere_persistence_tests {
             segments.clone(),
             true,
             true,
+            &CancellationToken::new(),
         )
         .await;
         assert!(!changed);
