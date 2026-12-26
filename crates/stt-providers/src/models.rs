@@ -876,8 +876,11 @@ fn read_receipt<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 }
 
 fn write_receipt<T: Serialize>(path: &Path, receipt: &T) -> Result<(), SttError> {
-    let staging = path.with_extension("json.part");
-    let digest_staging = path.with_extension("json.sha256.part");
+    // Unique per-write staging names prevent RemoveOnDrop / staging collisions
+    // if two writers ever touch receipts concurrently.
+    let nonce = uuid::Uuid::new_v4();
+    let staging = path.with_extension(format!("json.part.{nonce}"));
+    let digest_staging = path.with_extension(format!("json.sha256.part.{nonce}"));
     let _cleanup = RemoveOnDrop(staging.clone());
     let _digest_cleanup = RemoveOnDrop(digest_staging.clone());
     std::fs::write(
@@ -888,8 +891,8 @@ fn write_receipt<T: Serialize>(path: &Path, receipt: &T) -> Result<(), SttError>
     let digest = medical_core::net::file_sha256(&staging)
         .map_err(|e| SttError::ModelDownload(e.to_string()))?;
     std::fs::write(&digest_staging, digest).map_err(|e| SttError::ModelDownload(e.to_string()))?;
-    std::fs::rename(staging, path).map_err(|e| SttError::ModelDownload(e.to_string()))?;
-    std::fs::rename(digest_staging, path.with_extension("json.sha256"))
+    std::fs::rename(&staging, path).map_err(|e| SttError::ModelDownload(e.to_string()))?;
+    std::fs::rename(&digest_staging, path.with_extension("json.sha256"))
         .map_err(|e| SttError::ModelDownload(e.to_string()))?;
     Ok(())
 }
@@ -1309,14 +1312,19 @@ fn cache_verified_runtime(root: &Path, asset: &str) -> Result<(), SttError> {
     Ok(())
 }
 
-/// Recheck actual CLI bytes immediately before inference, against compiled provenance.
+/// Recheck actual CLI + companion bytes immediately before inference, against
+/// compiled provenance. Strictly read-only (never mutates receipt files while
+/// holding `COHERE_LOCK.read()`), hashes `transcribe` once, and skips the
+/// unused `transcribe-server` binary.
 pub fn verified_cohere_runtime(data_dir: &Path) -> Result<PathBuf, SttError> {
     let (asset, _) = cohere_runtime_asset()?;
     let root = data_dir.join("bin/cohere");
-    verify_full_runtime(&root, asset)?;
-    let verified = verify_executable(&root, asset, "transcribe")?;
-    let _ = cache_verified_runtime(&root, asset);
-    Ok(verified.0)
+    verify_companions(&root, asset)?;
+    let (path, _hash) = verify_executable(&root, asset, "transcribe")?;
+    if !companion_tree_valid(&root, asset) {
+        return Err(unsafe_archive());
+    }
+    Ok(path)
 }
 
 pub fn cohere_runtime_path(data_dir: &Path) -> Result<PathBuf, SttError> {
@@ -1325,12 +1333,16 @@ pub fn cohere_runtime_path(data_dir: &Path) -> Result<PathBuf, SttError> {
 }
 
 /// Existing installations need no server receipt: compiled provenance is authoritative.
+/// Strictly read-only (never mutates receipt files) and verifies only companions
+/// + `transcribe-server` once.
 pub fn verified_cohere_server(data_dir: &Path) -> Result<(PathBuf, u64, String), SttError> {
     let (asset, _) = cohere_runtime_asset()?;
     let root = data_dir.join("bin/cohere");
-    verify_full_runtime(&root, asset)?;
+    verify_companions(&root, asset)?;
     let (path, hash) = verify_executable(&root, asset, "transcribe-server")?;
-    let _ = cache_verified_runtime(&root, asset);
+    if !companion_tree_valid(&root, asset) {
+        return Err(unsafe_archive());
+    }
     Ok((
         path,
         executable_pin(asset, "transcribe-server")
@@ -1617,7 +1629,7 @@ async fn install_runtime_archive_guarded(
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<(), SttError> {
     let staging = private_staging(root)?;
-    extract_runtime(archive, &staging.0, program, timeout).await?;
+    extract_runtime(archive, &staging.0, program, timeout, cancel).await?;
     if cancel.is_some_and(|c| c.is_cancelled()) {
         return Err(SttError::Cancelled);
     }
@@ -1728,7 +1740,11 @@ async fn extract_runtime(
     staging: &Path,
     program: &Path,
     timeout: std::time::Duration,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<(), SttError> {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(SttError::Cancelled);
+    }
     let inspect_path = archive.to_owned();
     tokio::task::spawn_blocking(move || {
         let bytes =
@@ -1737,6 +1753,9 @@ async fn extract_runtime(
     })
     .await
     .map_err(|_| unsafe_archive())??;
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(SttError::Cancelled);
+    }
     let mut command = tokio::process::Command::new(program);
     command
         .arg("-q")
@@ -1747,14 +1766,25 @@ async fn extract_runtime(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let status = tokio::time::timeout(timeout, command.status())
-        .await
-        .map_err(|_| SttError::ModelDownload("Cohere runtime extraction timed out".into()))?
-        .map_err(|_| {
-            SttError::ModelDownload(
-                "Cannot extract Cohere runtime; install system unzip and retry".into(),
-            )
-        })?;
+    let mut child = command.spawn().map_err(|_| {
+        SttError::ModelDownload(
+            "Cannot extract Cohere runtime; install system unzip and retry".into(),
+        )
+    })?;
+    let status = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(SttError::Cancelled),
+            res = tokio::time::timeout(timeout, child.wait()) => res,
+        },
+        None => tokio::time::timeout(timeout, child.wait()).await,
+    }
+    .map_err(|_| SttError::ModelDownload("Cohere runtime extraction timed out".into()))?
+    .map_err(|_| {
+        SttError::ModelDownload(
+            "Cannot extract Cohere runtime; install system unzip and retry".into(),
+        )
+    })?;
     if !status.success() {
         return Err(SttError::ModelDownload(
             "Cohere runtime extraction failed".into(),
@@ -1851,18 +1881,20 @@ where
             .map_err(|e| SttError::ModelDownload(e.to_string()))?;
 
         // Check which bundle files are already valid under a brief shared read
-        // lock, then release the lock before streaming up to 4.3 GB over HTTP.
-        let already_valid = {
+        // lock, carrying forward their verified `FileReceipt` (including mtime)
+        // so final publication detects any mid-download modification before
+        // sealing `verified-bundle.json`. Release the lock before streaming up
+        // to 4.3 GB over HTTP.
+        let already_valid: [Option<FileReceipt>; 4] = {
             let read_guard = acquire_cohere_read(cancel.as_ref()).await?;
             let path_for_check = path.clone();
             let files = bundle.files;
             tokio::task::spawn_blocking(move || {
                 let _guard = read_guard;
-                let mut valid = [false; 4];
-                for (slot, file) in valid.iter_mut().zip(files) {
-                    *slot = verify_file_receipt(&path_for_check.join(file.name), file).is_some();
-                }
-                valid
+                std::array::from_fn(|idx| {
+                    let file = files[idx];
+                    verify_file_receipt(&path_for_check.join(file.name), file)
+                })
             })
             .await
             .map_err(|e| SttError::ModelDownload(e.to_string()))?
@@ -1873,11 +1905,11 @@ where
         // model proceeds unimpeded.
         let progress = std::sync::Arc::new(on_progress);
         let mut staged: Vec<(CohereFile, PathBuf, ModelTmpCleanupGuard)> = Vec::new();
-        for (file, is_valid) in bundle.files.into_iter().zip(already_valid) {
+        for (file, existing_receipt) in bundle.files.into_iter().zip(already_valid.iter()) {
             if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 return Err(SttError::Cancelled);
             }
-            if is_valid {
+            if existing_receipt.is_some() {
                 continue;
             }
             let progress = progress.clone();
@@ -1918,33 +1950,72 @@ where
             return Err(SttError::Cancelled);
         }
 
-        // Acquire exclusive write lock ONLY for the fast local rename + receipt
-        // publication step.
-        let _write_guard = acquire_cohere_write(cancel.as_ref()).await?;
-        let _ = tokio::fs::remove_file(path.join("verified-bundle.json")).await;
-        for (file, staging, mut staging_guard) in staged {
-            let destination = path.join(file.name);
-            tokio::fs::rename(&staging, &destination)
-                .await
-                .map_err(|e| SttError::ModelDownload(e.to_string()))?;
-            staging_guard.defuse();
-        }
-        let mut receipts = Vec::with_capacity(bundle.files.len());
-        for file in bundle.files {
-            let destination = path.join(file.name);
-            receipts.push(file_receipt(&destination, file).ok_or_else(|| {
-                SttError::ModelDownload("Cohere model metadata changed after verification".into())
-            })?);
-        }
-        write_receipt(
-            &path.join("verified-bundle.json"),
-            &BundleReceipt {
-                revision: bundle.revision.into(),
-                files: receipts,
-            },
-        )?;
+        // Acquire exclusive write lock ONLY for the final rename, mtime/hash
+        // re-check of `already_valid` files, and receipt sealing — all offloaded
+        // to `spawn_blocking` so sync filesystem I/O and SHA-256 never run on a
+        // Tokio async worker thread.
+        let write_guard = acquire_cohere_write(cancel.as_ref()).await?;
+        tokio::task::spawn_blocking(move || {
+            let _write_guard = write_guard;
+            publish_cohere_bundle(&path, &bundle, staged, already_valid)
+        })
+        .await
+        .map_err(|e| SttError::ModelDownload(e.to_string()))??;
     }
     Ok(())
+}
+
+/// Atomically publish staged Cohere model bundle files and seal
+/// `verified-bundle.json` (must run inside `spawn_blocking` under
+/// `COHERE_LOCK.write()`). Re-checks any `already_valid` file whose mtime
+/// changed since the initial check via full SHA-256 before sealing.
+fn publish_cohere_bundle(
+    path: &Path,
+    bundle: &CohereBundle,
+    staged: Vec<(CohereFile, PathBuf, ModelTmpCleanupGuard)>,
+    already_valid: [Option<FileReceipt>; 4],
+) -> Result<(), SttError> {
+    let _ = std::fs::remove_file(path.join("verified-bundle.json"));
+    for (file, staging, mut staging_guard) in staged {
+        let destination = path.join(file.name);
+        std::fs::rename(&staging, &destination)
+            .map_err(|e| SttError::ModelDownload(e.to_string()))?;
+        staging_guard.defuse();
+    }
+    let mut receipts = Vec::with_capacity(bundle.files.len());
+    for (file, prior_receipt) in bundle.files.into_iter().zip(already_valid) {
+        let destination = path.join(file.name);
+        let receipt = match prior_receipt {
+            Some(prev) => {
+                // Fast path: untouched since our initial verified check.
+                if file_stamp(&destination, file.size, false)
+                    == Some((prev.mtime_secs, prev.mtime_nanos))
+                {
+                    prev
+                } else {
+                    // File mtime/metadata changed during the download window —
+                    // re-verify full SHA-256 before sealing it into the receipt.
+                    verify_file_receipt(&destination, file).ok_or_else(|| {
+                        SttError::ModelDownload(
+                            "Cohere model file changed and failed verification during download"
+                                .into(),
+                        )
+                    })?
+                }
+            }
+            None => file_receipt(&destination, file).ok_or_else(|| {
+                SttError::ModelDownload("Cohere model metadata changed after verification".into())
+            })?,
+        };
+        receipts.push(receipt);
+    }
+    write_receipt(
+        &path.join("verified-bundle.json"),
+        &BundleReceipt {
+            revision: bundle.revision.into(),
+            files: receipts,
+        },
+    )
 }
 
 pub async fn delete_cohere<F, Fut>(
@@ -2357,7 +2428,7 @@ mod cohere_model_tests {
         }
     }
 
-    fn zip_entry(name: &str, mode: u32) -> Vec<u8> {
+    pub(super) fn zip_entry(name: &str, mode: u32) -> Vec<u8> {
         let mut bytes = vec![0; 30];
         bytes[..4].copy_from_slice(b"PK\x03\x04");
         bytes[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
@@ -3124,5 +3195,189 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SttError::ModelNotFound(_)));
+    }
+
+    #[test]
+    fn write_receipt_uses_unique_staging_and_verified_runtime_is_read_only() {
+        // Concurrent write_receipt calls on the same target path must never
+        // collide on fixed `.json.part` staging paths.
+        let dir = tempfile::tempdir().unwrap();
+        let receipt_path = std::sync::Arc::new(dir.path().join("verified-test.json"));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = std::sync::Arc::clone(&receipt_path);
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        write_receipt(&p, &serde_json::json!({ "worker": i, "iter": j }))
+                            .expect("unique staging write_receipt must not collide");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        // No leftover `.part.*` files after completion.
+        let leftover_parts: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+            .collect();
+        assert!(
+            leftover_parts.is_empty(),
+            "leftover part files: {leftover_parts:?}"
+        );
+
+        // Source-level contract pins for #8.1: verified_cohere_runtime and
+        // verified_cohere_server must stay strictly read-only, hash only their
+        // own executable once, and never call cache_verified_runtime / verify_full_runtime.
+        let src = include_str!("models.rs");
+        let rt_body = src
+            .split("pub fn verified_cohere_runtime(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn cohere_runtime_path(").next())
+            .expect("verified_cohere_runtime present");
+        assert!(!rt_body.contains("cache_verified_runtime"));
+        assert!(!rt_body.contains("verify_full_runtime"));
+        assert!(!rt_body.contains("transcribe-server"));
+        assert_eq!(rt_body.matches("verify_executable").count(), 1);
+
+        let srv_body = src
+            .split("pub fn verified_cohere_server(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn cohere_runtime_info(").next())
+            .expect("verified_cohere_server present");
+        assert!(!srv_body.contains("cache_verified_runtime"));
+        assert!(!srv_body.contains("verify_full_runtime"));
+        assert_eq!(srv_body.matches("verify_executable").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn extract_runtime_respects_cancellation_and_cleans_staging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("fixture.zip");
+        std::fs::write(
+            &archive,
+            super::cohere_model_tests::zip_entry("runtime/transcribe", 0o100755),
+        )
+        .unwrap();
+
+        let extractor = dir.path().join("slow-extract");
+        std::fs::write(&extractor, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&extractor, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            cancel_clone.cancel();
+        });
+
+        let start = std::time::Instant::now();
+        let err = install_runtime_archive_guarded(
+            dir.path(),
+            &archive,
+            "runtime",
+            &extractor,
+            std::time::Duration::from_secs(30),
+            Some(&cancel),
+        )
+        .await
+        .expect_err("cancelled extraction must fail");
+        assert!(matches!(err, SttError::Cancelled), "got: {err:?}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "cancellation must abort extraction promptly, took {:?}",
+            start.elapsed()
+        );
+        assert!(
+            !std::fs::read_dir(dir.path()).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("extracting-")),
+            "cancelled extraction must clean up staging dir"
+        );
+    }
+
+    #[test]
+    fn publish_cohere_bundle_rejects_already_valid_file_tampered_to_same_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload_good = b"good-file-bytes!";
+        let payload_tampered = b"evil-file-bytes!";
+        assert_eq!(payload_good.len(), payload_tampered.len());
+
+        let file_names = ["a.bin", "b.bin", "c.bin", "d.bin"];
+        let mut shas: Vec<String> = Vec::new();
+        for name in file_names {
+            let p = dir.path().join(name);
+            std::fs::write(&p, payload_good).unwrap();
+            shas.push(medical_core::net::file_sha256(&p).unwrap());
+        }
+        // Leak static strs for test-only CohereBundle construction? Better: build
+        // directly with leaked Box::leak only for 4 tiny test strings, or reuse
+        // static lifetimes cleanly.
+        let s0: &'static str = Box::leak(shas[0].clone().into_boxed_str());
+        let s1: &'static str = Box::leak(shas[1].clone().into_boxed_str());
+        let s2: &'static str = Box::leak(shas[2].clone().into_boxed_str());
+        let s3: &'static str = Box::leak(shas[3].clone().into_boxed_str());
+        let sz = payload_good.len() as u64;
+        let bundle = CohereBundle {
+            revision: "test-rev",
+            files: [
+                CohereFile {
+                    name: "a.bin",
+                    size: sz,
+                    sha256: s0,
+                },
+                CohereFile {
+                    name: "b.bin",
+                    size: sz,
+                    sha256: s1,
+                },
+                CohereFile {
+                    name: "c.bin",
+                    size: sz,
+                    sha256: s2,
+                },
+                CohereFile {
+                    name: "d.bin",
+                    size: sz,
+                    sha256: s3,
+                },
+            ],
+        };
+
+        // Initial check marks all 4 files valid and records their mtime receipts.
+        let already_valid: [Option<FileReceipt>; 4] = std::array::from_fn(|i| {
+            verify_file_receipt(&dir.path().join(bundle.files[i].name), bundle.files[i])
+        });
+        assert!(already_valid.iter().all(Option::is_some));
+
+        // Attacker tampers with `a.bin` keeping the EXACT same byte length,
+        // changing its mtime during the download window.
+        let tampered_path = dir.path().join("a.bin");
+        std::fs::write(&tampered_path, payload_tampered).unwrap();
+        let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tampered_path)
+            .unwrap()
+            .set_modified(bumped)
+            .unwrap();
+
+        let err = publish_cohere_bundle(dir.path(), &bundle, Vec::new(), already_valid)
+            .expect_err("same-size tampered file must be rejected before sealing receipt");
+        assert!(
+            err.to_string().contains("failed verification"),
+            "got: {err}"
+        );
+        assert!(
+            !dir.path().join("verified-bundle.json").exists(),
+            "tampered bundle must never be sealed"
+        );
     }
 }

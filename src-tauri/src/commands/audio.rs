@@ -36,6 +36,7 @@ pub struct AudioHealthEvent {
     pub secs_since_last_sound: Option<f64>,
     pub stream_error: Option<String>,
     pub write_error: Option<String>,
+    pub overrun_samples: usize,
 }
 
 impl From<CaptureHealthSnapshot> for AudioHealthEvent {
@@ -53,6 +54,7 @@ impl From<CaptureHealthSnapshot> for AudioHealthEvent {
             secs_since_last_sound: s.secs_since_last_sound,
             stream_error: s.stream_error,
             write_error: s.write_error,
+            overrun_samples: s.overrun_samples,
         }
     }
 }
@@ -142,14 +144,196 @@ pub async fn list_audio_devices() -> AppResult<Vec<AudioDevice>> {
 // 2. start_recording
 // ──────────────────────────────────────────────────────────────────────────────
 
+/// Active microphone-probe ownership tokens keyed by `state.recording_active`'s
+/// `Arc` pointer address (keeping independent test `AppState` instances isolated
+/// while production has a single `AppState`).
+///
+/// Tracks whether `recording_active` is currently held by `run_microphone_probe`
+/// rather than a medical recording or Translate capture, so
+/// `take_capture_handle_for_stop` never times out and resets `recording_active`
+/// under a live probe, and an unblocked probe can never clear `recording_active`
+/// unless it still owns its unique token.
+static ACTIVE_PROBES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static NEXT_PROBE_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn probe_state_key(recording_active: &Arc<tokio::sync::Mutex<bool>>) -> usize {
+    Arc::as_ptr(recording_active) as usize
+}
+
+fn is_probe_active(state: &AppState) -> bool {
+    let key = probe_state_key(&state.recording_active);
+    ACTIVE_PROBES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key)
+}
+
+/// Ownership-checked RAII guard for `run_microphone_probe`.
+///
+/// Releases `recording_active` ONLY while `ACTIVE_PROBES[key] == Some(token)`,
+/// so future cancellation/drop never leaks `recording_active` AND a late probe
+/// can never clear `recording_active` out from under a live recording.
+struct ProbeSlotGuard {
+    recording_active: Arc<tokio::sync::Mutex<bool>>,
+    key: usize,
+    token: u64,
+    released: bool,
+}
+
+impl ProbeSlotGuard {
+    async fn release(mut self) {
+        self.released = true;
+        let mut active = self.recording_active.lock().await;
+        let owned = {
+            let mut map = ACTIVE_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&self.key) == Some(&self.token) {
+                map.remove(&self.key);
+                true
+            } else {
+                false
+            }
+        };
+        if owned {
+            *active = false;
+        }
+    }
+}
+
+impl Drop for ProbeSlotGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let flag = Arc::clone(&self.recording_active);
+        let key = self.key;
+        let token = self.token;
+        if let Ok(mut active) = flag.try_lock() {
+            let owned = {
+                let mut map = ACTIVE_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+                if map.get(&key) == Some(&token) {
+                    map.remove(&key);
+                    true
+                } else {
+                    false
+                }
+            };
+            if owned {
+                *active = false;
+            }
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut active = flag.lock().await;
+                let owned = {
+                    let mut map = ACTIVE_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+                    if map.get(&key) == Some(&token) {
+                        map.remove(&key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if owned {
+                    *active = false;
+                }
+            });
+        } else {
+            let mut map = ACTIVE_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&key) == Some(&token) {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+/// Ownership-aware RAII drop guard armed after `register_starting_recording`
+/// until `publish_or_abort_started_capture` takes over. If `start_recording` is
+/// cancelled/dropped while awaiting device init, cleans up our own
+/// `current_recording`, live diarization worker, partial WAV, and
+/// `recording_active` without touching any newer take that superseded us.
+struct RegisteredStartGuard {
+    recording_active: Arc<tokio::sync::Mutex<bool>>,
+    capture_handle: Arc<std::sync::Mutex<SendCaptureHandle>>,
+    current_recording: Arc<std::sync::Mutex<Option<CurrentRecording>>>,
+    live_diarization: Arc<crate::live_diarization::LiveDiarizationManager>,
+    db: Arc<medical_db::Database>,
+    data_dir: std::path::PathBuf,
+    recording_id: String,
+    wav_path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl RegisteredStartGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RegisteredStartGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let recording_active = Arc::clone(&self.recording_active);
+        let capture_handle = Arc::clone(&self.capture_handle);
+        let current_recording = Arc::clone(&self.current_recording);
+        let live_diarization = Arc::clone(&self.live_diarization);
+        let db = Arc::clone(&self.db);
+        let data_dir = self.data_dir.clone();
+        let recording_id = self.recording_id.clone();
+        let wav_path = self.wav_path.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let owned_by_us = {
+                    let active = recording_active.lock().await;
+                    let has_handle = capture_handle
+                        .lock()
+                        .map(|h| h.0.is_some())
+                        .unwrap_or(false);
+                    let owned = if !has_handle {
+                        match current_recording.lock() {
+                            Ok(mut rec_lock) => {
+                                if rec_lock.as_ref().is_some_and(|r| r.id == recording_id) {
+                                    *rec_lock = None;
+                                    *active
+                                } else {
+                                    false
+                                }
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    drop(active);
+                    owned
+                };
+                if owned_by_us {
+                    let _ = tokio::task::spawn_blocking(move || live_diarization.cancel()).await;
+                }
+                let rec_id = recording_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    shred_or_enqueue_discarded_wav(&db, &data_dir, &rec_id, &wav_path);
+                })
+                .await;
+                if owned_by_us {
+                    *recording_active.lock().await = false;
+                }
+            });
+        }
+    }
+}
+
 /// Atomically re-check `exit_committed()` while holding `recording_active`
-/// and claim the capture slot. Serializing the exit-gate check under the
-/// same mutex that coordinated quit/restart checks prevents a TOCTOU race
-/// where a take starts after `try_mark_quitting()` sets `QUITTING`.
-pub(crate) async fn claim_recording_slot(
+/// and claim the capture slot, running `on_claimed` inside the same lock
+/// critical section.
+async fn claim_recording_slot_with<R>(
     state: &AppState,
     already_active_msg: &str,
-) -> AppResult<()> {
+    on_claimed: impl FnOnce() -> R,
+) -> AppResult<R> {
     let mut active = state.recording_active.lock().await;
     if crate::commands::restart::exit_committed() {
         warn!("Refusing to start recording: app exit is in progress");
@@ -162,7 +346,43 @@ pub(crate) async fn claim_recording_slot(
         return Err(AppError::audio(already_active_msg.to_string()));
     }
     *active = true;
-    Ok(())
+    Ok(on_claimed())
+}
+
+/// Atomically re-check `exit_committed()` while holding `recording_active`
+/// and claim the capture slot. Serializing the exit-gate check under the
+/// same mutex that coordinated quit/restart checks prevents a TOCTOU race
+/// where a take starts after `try_mark_quitting()` sets `QUITTING`.
+pub(crate) async fn claim_recording_slot(
+    state: &AppState,
+    already_active_msg: &str,
+) -> AppResult<()> {
+    claim_recording_slot_with(state, already_active_msg, || {}).await
+}
+
+/// Atomically claim the shared capture slot for a microphone probe (respecting
+/// `exit_committed()`) and register a unique ownership token in `ACTIVE_PROBES`.
+async fn claim_probe_slot(state: &AppState) -> AppResult<ProbeSlotGuard> {
+    let key = probe_state_key(&state.recording_active);
+    let token = claim_recording_slot_with(
+        state,
+        "Stop the recording before testing the microphone",
+        || {
+            let token = NEXT_PROBE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ACTIVE_PROBES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, token);
+            token
+        },
+    )
+    .await?;
+    Ok(ProbeSlotGuard {
+        recording_active: Arc::clone(&state.recording_active),
+        key,
+        token,
+        released: false,
+    })
 }
 
 /// Start an audio recording session.
@@ -254,16 +474,29 @@ pub async fn start_recording(
     )
     .await?;
 
+    let mut registered_guard = RegisteredStartGuard {
+        recording_active: Arc::clone(&state.recording_active),
+        capture_handle: Arc::clone(&state.capture_handle),
+        current_recording: Arc::clone(&state.current_recording),
+        live_diarization: Arc::clone(&state.live_diarization),
+        db: Arc::clone(&state.db),
+        data_dir: state.data_dir.clone(),
+        recording_id: recording_id_str.clone(),
+        wav_path: wav_path.clone(),
+        armed: true,
+    };
+
     let live_diar_mgr = Arc::clone(&state.live_diarization);
     let live_diar_data_dir = state.data_dir.clone();
     let current_recording_for_tap = Arc::clone(&state.current_recording);
     let recording_id_for_tap = recording_id_str.clone();
 
     // Capture values for logging before they move into closures.
+    // Never log full directory paths (custom recordings dirs may carry PHI).
     let device_name_for_log = input_device_name
         .clone()
         .unwrap_or_else(|| "default".to_string());
-    let wav_path_for_log = wav_path.display().to_string();
+    let wav_file_name_for_log = format!("{friendly_name}.wav");
 
     // Start capture on a dedicated std::thread so the !Send CaptureHandle
     // never crosses a thread boundary via tokio::spawn_blocking.  We wrap it
@@ -348,12 +581,13 @@ pub async fn start_recording(
     // `capture_handle`. If device init took >15 s and was timed out, or if
     // exit committed mid-init, drop the live handle on `spawn_blocking`,
     // cancel live diarization if owned, and shred/enqueue the WAV.
+    registered_guard.disarm();
     let (waveform_rx, capture_health) =
         publish_or_abort_started_capture(&state, &recording_id_str, &wav_path, init_result).await?;
 
     info!(
         recording_id = %recording_id,
-        wav_path = %wav_path_for_log,
+        file_name = %wav_file_name_for_log,
         device = %device_name_for_log,
         sample_rate,
         "Audio recording started"
@@ -413,7 +647,7 @@ async fn release_pre_init_slot_if_unclaimed(state: &AppState, mut slot_guard: Re
             .unwrap_or(true);
         handle_empty && rec_empty
     };
-    if translation_idle && medical_unclaimed {
+    if translation_idle && medical_unclaimed && !is_probe_active(state) {
         *active = false;
     }
     slot_guard.disarm();
@@ -440,7 +674,10 @@ async fn register_starting_recording(
     // Both std::sync locks are released before returning.
     let res = match (state.capture_handle.lock(), state.current_recording.lock()) {
         (Ok(handle_lock), Ok(mut rec_lock)) => {
-            let slot_occupied = !translation_idle || handle_lock.0.is_some() || rec_lock.is_some();
+            let slot_occupied = !translation_idle
+                || is_probe_active(state)
+                || handle_lock.0.is_some()
+                || rec_lock.is_some();
             if exiting {
                 if !slot_occupied {
                     *active = false;
@@ -679,6 +916,13 @@ async fn take_capture_handle_for_stop(state: &AppState) -> AppResult<Option<Send
         if !state.translation.lock().await.capture.is_idle() {
             return Ok(None);
         }
+        // A microphone probe also shares `recording_active` without populating
+        // `state.capture_handle`. Return `Ok(None)` immediately so stop/cancel
+        // cannot wait out the 15 s window and reset `recording_active` out from
+        // under an active probe.
+        if is_probe_active(state) {
+            return Ok(None);
+        }
         // No handle: nothing running at all, or a start still in flight?
         if !*state.recording_active.lock().await {
             return Ok(None);
@@ -694,6 +938,9 @@ async fn take_capture_handle_for_stop(state: &AppState) -> AppResult<Option<Send
             // flag so any late `start_recording` aborts on its post-init check.
             let late_wrapper = {
                 let _active = state.recording_active.lock().await;
+                if !state.translation.lock().await.capture.is_idle() || is_probe_active(state) {
+                    return Ok(None);
+                }
                 let wrapper = {
                     let mut handle_lock = state
                         .capture_handle
@@ -865,16 +1112,24 @@ async fn finalize_stopped_recording_after_drop(
         .saturating_sub(total_pause)
         .as_secs_f64();
 
-    // Get file size of the WAV file.
+    // Get file size of the WAV file. Log recording_id and IO kind only
+    // (never full directory paths, which may contain PHI).
     let file_size = match std::fs::metadata(&current.wav_path) {
         Ok(m) => m.len(),
         Err(e) => {
-            tracing::warn!(path = %current.wav_path.display(), error = %e, "Could not read WAV file metadata");
+            tracing::warn!(
+                recording_id = %current.id,
+                io_kind = crate::phi_safe_log::io_error_kind(&e),
+                "Could not read WAV file metadata"
+            );
             0
         }
     };
     if file_size == 0 {
-        tracing::warn!(path = %current.wav_path.display(), "WAV file is empty — audio may not have been captured");
+        tracing::warn!(
+            recording_id = %current.id,
+            "WAV file is empty — audio may not have been captured"
+        );
     }
 
     let recording_uuid = match Uuid::parse_str(&current.id) {
@@ -1042,7 +1297,7 @@ async fn finalize_stopped_recording_after_drop(
         rms = %format!("{:.6}", health_snap.rms),
         signal_secs = ?health_snap.signal_secs,
         stream_error = ?health_snap.stream_error,
-        wav_path = %current.wav_path.display(),
+        overrun_samples = health_snap.overrun_samples,
         "Recording stopped and saved"
     );
 
@@ -1240,7 +1495,7 @@ fn verdict_is_silent(snap: &CaptureHealthSnapshot, duration_secs: f64) -> bool {
     if snap.write_error.is_some() {
         return true;
     }
-    if snap.total_samples == 0 || snap.rms < 0.001 {
+    if snap.total_samples == 0 || !snap.rms.is_finite() || snap.rms < 0.001 {
         return true;
     }
     let Some(signal_secs) = snap.signal_secs else {
@@ -1637,7 +1892,7 @@ pub struct RecordingStateSnapshot {
 pub async fn get_recording_state(
     state: tauri::State<'_, AppState>,
 ) -> AppResult<RecordingStateSnapshot> {
-    let active = *state.recording_active.lock().await;
+    let active = *state.recording_active.lock().await && !is_probe_active(&state);
     let current = {
         let guard = state
             .current_recording
@@ -1762,8 +2017,9 @@ fn compute_audio_levels(path: &std::path::Path) -> AppResult<RecordingAudioLevel
             let mut sum_sq = 0.0f64;
             let mut count: u64 = 0;
             for sample in reader.into_samples::<f32>() {
-                let s =
+                let raw =
                     sample.map_err(|e| AppError::processing(format!("Corrupt WAV sample: {e}")))?;
+                let s = if raw.is_finite() { raw } else { 0.0 };
                 let abs = s.abs();
                 if abs > peak {
                     peak = abs;
@@ -1828,65 +2084,93 @@ pub struct MicrophoneProbeResult {
     pub samples: usize,
 }
 
+/// Maximum overhead beyond the requested probe duration before timing out a
+/// wedged cpal device open/probe thread. Kept strictly below
+/// `take_capture_handle_for_stop`'s 15 s window.
+const PROBE_TIMEOUT_OVERHEAD: Duration = Duration::from_secs(8);
+
+/// Testable core of [`run_microphone_probe`]: claims the shared capture slot
+/// via [`claim_probe_slot`] (which enforces `exit_committed()` and registers a
+/// unique probe token), guards release with an ownership-checked RAII
+/// [`ProbeSlotGuard`], and bounds the wait on the dedicated probe thread with
+/// `probe_timeout`.
+async fn run_microphone_probe_with<F>(
+    state: &AppState,
+    probe_timeout: Duration,
+    probe_fn: F,
+) -> AppResult<MicrophoneProbeResult>
+where
+    F: FnOnce() -> AppResult<medical_audio::capture::DeviceProbe> + Send + 'static,
+{
+    let slot_guard = claim_probe_slot(state).await?;
+
+    // cpal streams are !Send — execute on a dedicated std::thread (same
+    // pattern as start_recording's capture thread).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(probe_fn());
+    });
+
+    // Bound the wait so a wedged audio driver cannot pin `recording_active`
+    // indefinitely. `ProbeSlotGuard` guarantees ownership-checked cleanup on
+    // normal return, error, timeout, panic, or future cancellation/drop.
+    let probe_res = tokio::task::spawn_blocking(move || match rx.recv_timeout(probe_timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(AppError::audio(
+            "Microphone test timed out — the audio device did not respond in time".to_string(),
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(AppError::audio(
+            "Microphone probe thread panicked".to_string(),
+        )),
+    })
+    .await
+    .map_err(super::join_err)
+    .and_then(|r| r);
+
+    slot_guard.release().await;
+
+    let probe = probe_res?;
+    let peak = if probe.peak.is_finite() {
+        probe.peak
+    } else {
+        0.0
+    };
+    let rms = if probe.rms.is_finite() {
+        probe.rms as f32
+    } else {
+        0.0
+    };
+    Ok(MicrophoneProbeResult {
+        is_silent: !rms.is_finite() || rms < 0.001,
+        peak,
+        rms,
+        sample_rate: probe.sample_rate,
+        channels: probe.channels,
+        samples: probe.samples,
+    })
+}
+
 /// Capture ~1.2 s from the given (or default) input device and report its
 /// level stats — the pre-flight "is this mic actually capturing" check so
 /// a dead input can be caught before clinic starts, not at transcription
-/// time. Refuses to run while a recording is in progress.
+/// time. Refuses to run while a recording is in progress or during app exit.
 #[tauri::command]
 pub async fn run_microphone_probe(
     state: tauri::State<'_, AppState>,
     device: Option<String>,
     duration_ms: Option<u64>,
 ) -> AppResult<MicrophoneProbeResult> {
-    // Atomically claim the shared capture slot so neither a medical recording
-    // nor a Translate-tab capture can open a concurrent stream while probing
-    // (which fails on exclusive ALSA/WASAPI hardware).
-    {
-        let mut active = state.recording_active.lock().await;
-        if *active {
-            return Err(AppError::audio(
-                "Stop the recording before testing the microphone".to_string(),
-            ));
-        }
-        *active = true;
-    }
     let duration = Duration::from_millis(duration_ms.unwrap_or(1_200).clamp(300, 3_000));
-
-    // cpal streams are !Send — resolve + probe on a dedicated std::thread
-    // (same pattern as start_recording's capture thread).
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = get_input_device(device.as_deref())
+    let probe_timeout = duration + PROBE_TIMEOUT_OVERHEAD;
+    run_microphone_probe_with(&state, probe_timeout, move || {
+        get_input_device(device.as_deref())
             .map_err(|e| AppError::audio_with_source(e.to_string(), e))
             .and_then(|dev| {
                 medical_audio::capture::probe_device(&dev, duration)
                     .map_err(|e| AppError::audio_with_source(e.to_string(), e))
-            });
-        let _ = tx.send(result);
-    });
-
-    // Never short-circuit before releasing `recording_active` so errors or
-    // thread panics can never leak the shared capture slot.
-    let probe_res = tokio::task::spawn_blocking(move || {
-        rx.recv()
-            .map_err(|_| AppError::audio("Microphone probe thread panicked".to_string()))
-            .and_then(|r| r)
+            })
     })
     .await
-    .map_err(super::join_err)
-    .and_then(|r| r);
-
-    *state.recording_active.lock().await = false;
-
-    let probe = probe_res?;
-    Ok(MicrophoneProbeResult {
-        is_silent: probe.rms < 0.001,
-        peak: probe.peak,
-        rms: probe.rms as f32,
-        sample_rate: probe.sample_rate,
-        channels: probe.channels,
-        samples: probe.samples,
-    })
 }
 
 #[cfg(test)]
@@ -3060,5 +3344,194 @@ mod tests {
             );
             assert!(!*state.recording_active.lock().await);
         });
+    }
+
+    /// #8.2 regression: `run_microphone_probe_with` uses `claim_probe_slot`
+    /// (enforcing `exit_committed()`), bounds probe wait with a timeout,
+    /// releases `recording_active` on future drop via ownership-checked
+    /// `ProbeSlotGuard`, and isolates active probes from
+    /// `take_capture_handle_for_stop`.
+    #[test]
+    fn run_microphone_probe_guards_slot_timeout_drop_exit_and_stop_isolation() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                crate::commands::restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        crate::commands::restart::clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            use crate::commands::generation::test_helpers::MockCompletionProvider;
+            use medical_core::types::settings::AppConfig;
+
+            let provider = Arc::new(MockCompletionProvider::new("mock", "x", 1));
+            let (state, _) =
+                crate::commands::generation::test_helpers::build_test_state_with_provider(
+                    AppConfig::default(),
+                    "",
+                    provider,
+                )
+                .await;
+            let state = Arc::new(state);
+
+            // 1. Refuses while exit_committed() is true without touching recording_active.
+            crate::commands::restart::mark_quitting();
+            let err = run_microphone_probe_with(&state, Duration::from_secs(1), || {
+                unreachable!("must not spawn probe while quitting")
+            })
+            .await
+            .expect_err("probe must refuse during app exit");
+            assert!(err.to_string().contains("restarting or quitting"));
+            assert!(!*state.recording_active.lock().await);
+            assert!(!is_probe_active(&state));
+            crate::commands::restart::clear_quitting();
+
+            // 2. Bounded timeout fires cleanly on a wedged probe thread and
+            //    releases recording_active + probe tracking.
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let err = run_microphone_probe_with(&state, Duration::from_millis(60), move || {
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                Ok(medical_audio::capture::DeviceProbe {
+                    sample_rate: 16_000,
+                    channels: 1,
+                    samples: 1600,
+                    peak: 0.1,
+                    rms: 0.05,
+                })
+            })
+            .await
+            .expect_err("wedged probe must time out");
+            assert!(err.to_string().contains("timed out"), "got: {err}");
+            assert!(!*state.recording_active.lock().await);
+            assert!(!is_probe_active(&state));
+            let _ = release_tx.send(());
+
+            // 3. While a probe is in flight:
+            //    - `is_probe_active` is true and `recording_active` is true;
+            //    - `take_capture_handle_for_stop` returns Ok(None) immediately
+            //      WITHOUT clearing `recording_active`;
+            //    - dropping the probe future mid-flight releases both flags.
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+            let state_for_probe = Arc::clone(&state);
+            let probe_task = tokio::spawn(async move {
+                run_microphone_probe_with(&state_for_probe, Duration::from_secs(5), move || {
+                    let _ = started_tx.send(());
+                    let _ = unblock_rx.recv_timeout(Duration::from_secs(2));
+                    Ok(medical_audio::capture::DeviceProbe {
+                        sample_rate: 16_000,
+                        channels: 1,
+                        samples: 1600,
+                        peak: 0.2,
+                        rms: 0.05,
+                    })
+                })
+                .await
+            });
+            started_rx.await.expect("probe started");
+            assert!(is_probe_active(&state));
+            assert!(*state.recording_active.lock().await);
+
+            let stop_start = Instant::now();
+            let taken = take_capture_handle_for_stop(&state)
+                .await
+                .expect("stop during probe must not error");
+            assert!(taken.is_none());
+            assert!(stop_start.elapsed() < Duration::from_secs(2));
+            assert!(
+                *state.recording_active.lock().await,
+                "stop during active probe must preserve recording_active"
+            );
+
+            // Abort/drop the probe task mid-flight: ProbeSlotGuard::drop must release slot.
+            probe_task.abort();
+            let _ = probe_task.await;
+            tokio::task::yield_now().await;
+            assert!(
+                !*state.recording_active.lock().await,
+                "dropped probe future must not leak recording_active"
+            );
+            assert!(!is_probe_active(&state));
+            let _ = unblock_tx.send(());
+
+            // 4. Ownership check: if a guard's probe token is no longer the active
+            //    entry (e.g. a live recording now holds recording_active), releasing
+            //    the stale guard MUST NOT clear recording_active.
+            let stale_guard = claim_probe_slot(&state).await.expect("claim probe");
+            {
+                let key = probe_state_key(&state.recording_active);
+                ACTIVE_PROBES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            }
+            // Simulate a live recording holding `recording_active == true`.
+            *state.recording_active.lock().await = true;
+            stale_guard.release().await;
+            assert!(
+                *state.recording_active.lock().await,
+                "revoked ProbeSlotGuard must never clear recording_active under a live recording"
+            );
+            *state.recording_active.lock().await = false;
+        });
+    }
+
+    /// #8.9 + #8.10 regressions: NaN/Inf float WAV samples sanitize cleanly in
+    /// `compute_audio_levels` and `verdict_is_silent`, and production code in
+    /// `audio.rs` never logs `wav_path.display()`.
+    #[test]
+    fn compute_audio_levels_and_verdict_sanitize_nan_and_logs_omit_wav_path_display() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("nan_float.wav");
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut w = hound::WavWriter::create(&wav_path, spec).expect("wav");
+            w.write_sample(f32::NAN).unwrap();
+            w.write_sample(f32::INFINITY).unwrap();
+            w.write_sample(f32::NEG_INFINITY).unwrap();
+            w.write_sample(0.0f32).unwrap();
+            w.finalize().unwrap();
+        }
+        let levels = compute_audio_levels(&wav_path).expect("levels");
+        assert!(levels.peak.is_finite() && levels.peak == 0.0);
+        assert!(levels.rms.is_finite() && levels.rms == 0.0);
+        assert!(
+            levels.is_silent,
+            "NaN-only float WAV must be classified as silent, not bypass rms < 0.001"
+        );
+
+        let nan_snap = CaptureHealthSnapshot {
+            total_samples: 16_000,
+            rms: f32::NAN,
+            signal_secs: Some(5.0),
+            ..Default::default()
+        };
+        assert!(
+            verdict_is_silent(&nan_snap, 5.0),
+            "NaN rms in snapshot must evaluate as silent"
+        );
+
+        // Production code (before `#[cfg(test)]`) must never call `wav_path.display()`.
+        let src = include_str!("audio.rs");
+        let prod = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section of audio.rs");
+        assert!(
+            !prod.contains("wav_path.display()"),
+            "HIPAA: audio.rs production code must never log wav_path.display()"
+        );
     }
 }

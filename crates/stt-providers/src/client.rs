@@ -50,6 +50,15 @@ pub struct VerboseSegment {
     pub text: Option<String>,
 }
 
+/// Optional per-request decode overrides forwarded to the remote Whisper
+/// multipart endpoint so hallucination retries (`best_of > 1`, `no_context = false`)
+/// vary remote decode parameters instead of replaying an identical request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteDecodeOptions {
+    pub best_of: Option<u32>,
+    pub no_context: Option<bool>,
+}
+
 /// Post audio to Whisper API and return parsed transcription.
 ///
 /// Handles multipart form upload, authentication, error responses, and cancellation.
@@ -67,9 +76,26 @@ pub async fn post_audio(
     engine: Option<LocalSttEngine>,
     wav_bytes: Vec<u8>,
     language: Option<&str>,
+    decode: RemoteDecodeOptions,
     cancel: &CancellationToken,
 ) -> AppResult<VerboseJson> {
     let url = format!("{}/v1/audio/transcriptions", base_url);
+
+    // Anti-hallucination defaults match the local Whisper path (`temperature=0.0`,
+    // `condition_on_previous_text=false`). When a retry supplies alternate decode
+    // params (`no_context: Some(false)` or `best_of > 1`), forward them so the
+    // remote server runs a genuinely distinct decode pass instead of an identical
+    // deterministic retry.
+    let condition_on_previous_text = match decode.no_context {
+        Some(false) => "true",
+        _ => "false",
+    };
+    let retry_best_of = decode.best_of.filter(|&n| n > 1);
+    let temperature = if retry_best_of.is_some() {
+        "0.2"
+    } else {
+        "0.0"
+    };
 
     // Build multipart form
     let mut form = Form::new()
@@ -83,10 +109,12 @@ pub async fn post_audio(
         .text("model", model.to_string())
         .text("response_format", "verbose_json")
         .text("timestamp_granularities[]", "word")
-        // Anti-hallucination parameters matching the local whisper path.
-        // The whisper.cpp HTTP server supports these as multipart form fields.
-        .text("temperature", "0.0")
-        .text("condition_on_previous_text", "false");
+        .text("temperature", temperature)
+        .text("condition_on_previous_text", condition_on_previous_text);
+
+    if let Some(best_of) = retry_best_of {
+        form = form.text("best_of", best_of.to_string());
+    }
 
     if let Some(normalized) = crate::whisper::normalize_whisper_language(language) {
         // whisper.cpp's HTTP server rejects BCP-47 tags with a region/script
@@ -266,6 +294,7 @@ mod tests {
             None,
             vec![0u8; 100],
             None,
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await;
@@ -303,6 +332,7 @@ mod tests {
             vec![0u8; 100],
             // The buggy code forwarded this verbatim; whisper.cpp then crashed.
             Some("en-US"),
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await;
@@ -333,6 +363,7 @@ mod tests {
             None,
             vec![0u8; 100],
             Some("en-US"),
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await;
@@ -368,6 +399,7 @@ mod tests {
             None,
             vec![0u8; 100],
             None,
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await;
@@ -395,6 +427,7 @@ mod tests {
             None,
             vec![0u8; 100],
             None,
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await;
@@ -423,6 +456,7 @@ mod tests {
             None,
             vec![0u8; 100],
             None,
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await;
@@ -455,6 +489,7 @@ mod tests {
             None,
             vec![0u8; 100],
             None,
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await;
@@ -483,6 +518,7 @@ mod tests {
             None,
             vec![0u8; 100],
             None,
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await;
@@ -515,6 +551,7 @@ mod tests {
             None,
             vec![0u8; 100],
             None,
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await;
@@ -549,6 +586,7 @@ mod tests {
                 Some(engine),
                 vec![0u8; 100],
                 None,
+                RemoteDecodeOptions::default(),
                 &CancellationToken::new(),
             )
             .await;
@@ -583,6 +621,7 @@ mod tests {
             None,
             vec![0u8; 100],
             None,
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await;
@@ -612,6 +651,7 @@ mod tests {
             Some(LocalSttEngine::Cohere),
             vec![0u8; 100],
             None,
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await
@@ -652,6 +692,7 @@ mod tests {
                 Some(requested),
                 vec![0u8; 100],
                 None,
+                RemoteDecodeOptions::default(),
                 &CancellationToken::new(),
             )
             .await
@@ -686,6 +727,7 @@ mod tests {
             None,
             vec![0u8; 100],
             Some(" EN-US "),
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await
@@ -708,6 +750,7 @@ mod tests {
             None,
             vec![0u8; 100],
             Some("yue-HK"),
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await
@@ -733,6 +776,7 @@ mod tests {
                 None,
                 vec![0u8; 100],
                 Some(lang),
+                RemoteDecodeOptions::default(),
                 &CancellationToken::new(),
             )
             .await
@@ -765,6 +809,7 @@ mod tests {
             None,
             vec![0u8; 100],
             None,
+            RemoteDecodeOptions::default(),
             &CancellationToken::new(),
         )
         .await
@@ -776,5 +821,71 @@ mod tests {
         );
         assert!(!msg.contains("evil.example.com"), "must not echo Location");
         assert!(!msg.contains("secret redirect body"), "must not echo body");
+    }
+
+    #[tokio::test]
+    async fn decode_options_forward_no_context_and_best_of_on_hallucination_retry() {
+        use wiremock::matchers::body_string_contains;
+
+        // Default pass: temperature=0.0, condition_on_previous_text=false, no best_of.
+        let default_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(body_string_contains("name=\"temperature\"\r\n\r\n0.0\r\n"))
+            .and(body_string_contains(
+                "name=\"condition_on_previous_text\"\r\n\r\nfalse\r\n",
+            ))
+            .and(|req: &wiremock::Request| {
+                !String::from_utf8_lossy(&req.body).contains("name=\"best_of\"")
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&default_server)
+            .await;
+
+        post_audio(
+            &Client::new(),
+            &default_server.uri(),
+            "whisper-1",
+            None,
+            None,
+            vec![0u8; 100],
+            None,
+            RemoteDecodeOptions::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("default decode options should match");
+
+        // Retry pass (best_of=5, no_context=false): varies decode params.
+        let retry_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(body_string_contains("name=\"temperature\"\r\n\r\n0.2\r\n"))
+            .and(body_string_contains(
+                "name=\"condition_on_previous_text\"\r\n\r\ntrue\r\n",
+            ))
+            .and(body_string_contains("name=\"best_of\"\r\n\r\n5\r\n"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&retry_server)
+            .await;
+
+        post_audio(
+            &Client::new(),
+            &retry_server.uri(),
+            "whisper-1",
+            None,
+            None,
+            vec![0u8; 100],
+            None,
+            RemoteDecodeOptions {
+                best_of: Some(5),
+                no_context: Some(false),
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("retry decode options should forward best_of, temperature=0.2, condition_on_previous_text=true");
     }
 }

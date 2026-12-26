@@ -119,21 +119,27 @@ pub fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
         .collect()
 }
 
-/// RMS gate below which a 200 ms window counts as silence (~-52 dBFS).
+/// RMS gate below which a 200 ms window counts as silence (~-60 dBFS).
 ///
-/// Lower than the legacy 0.01 (-40 dBFS) 1 s gate so quiet or distant patient
-/// closing remarks (typically -48 to -42 dBFS) and brief final words survive
-/// even when an earlier near-mic speaker prevents [`boost_quiet_audio`] from
-/// boosting the recording. Callers should still run [`boost_quiet_audio`]
-/// first so very quiet loopback captures (~-56 dBFS) clear the gate too.
-pub const SILENCE_RMS: f32 = 0.0025;
+/// Aligned with the stop-time / `check_recording_audio_levels` silence floor
+/// (`0.001`) so quiet consults that pass the silence check are never silently
+/// truncated before Whisper sees them. Callers still run [`boost_quiet_audio`]
+/// first so ultra-quiet loopback captures clear the gate too.
+pub const SILENCE_RMS: f32 = 0.001;
 
-/// RMS the loudest one-second window is boosted to when a recording is quiet.
-/// 0.02 ≈ -34 dBFS — well above the gate, so quiet speech survives it.
+/// RMS the high-percentile active one-second window is boosted to when a
+/// recording is quiet. 0.02 ≈ -34 dBFS — well above the gate.
 const NORMALIZE_TARGET_RMS: f32 = 0.02;
 
-/// Ceiling on the boost (20 dB). A recording whose loudest window stays under
-/// `SILENCE_RMS / MAX_BOOST_GAIN` (~-72 dBFS) is treated as genuinely silent.
+/// Minimum 1 s window RMS considered "active" when computing the percentile
+/// reference level for [`boost_quiet_audio`] (~-74 dBFS). Excludes silent
+/// pauses so long silent gaps do not skew the percentile downward, while
+/// falling back to any non-zero window if the entire clip sits below this floor.
+const ACTIVE_WINDOW_MIN_RMS: f32 = 0.0002;
+
+/// Ceiling on the boost (20 dB). A recording whose active reference window stays
+/// under `SILENCE_RMS / MAX_BOOST_GAIN` (~-80 dBFS) stays below [`SILENCE_RMS`]
+/// and is treated as genuinely silent.
 const MAX_BOOST_GAIN: f32 = 10.0;
 
 #[inline]
@@ -141,41 +147,75 @@ fn window_rms(window: &[f32]) -> f32 {
     if window.is_empty() {
         return 0.0;
     }
-    let sum_sq: f32 = window
+    let sum_sq: f64 = window
         .iter()
         .map(|&s| {
-            let s = sanitize_sample(s);
+            let s = sanitize_sample(s) as f64;
             s * s
         })
         .sum();
-    (sum_sq / window.len() as f32).sqrt()
+    (sum_sq / window.len() as f64).sqrt() as f32
 }
 
-/// Peak window RMS over `samples`, scanning in one-second windows.
-fn loudest_window_rms(samples: &[f32]) -> f32 {
+/// High-percentile (95th percentile) RMS across active one-second windows.
+///
+/// Using a high percentile of active windows rather than the absolute maximum
+/// prevents a single brief mic-placement thump, cough, or door slam from
+/// disabling [`boost_quiet_audio`] for an otherwise quiet consult.
+fn reference_active_window_rms(samples: &[f32]) -> f32 {
     const WINDOW: usize = 16_000; // 1 second at 16 kHz
     if samples.is_empty() {
         return 0.0;
     }
-    let mut loudest = 0.0_f32;
+    let mut all_nonzero = Vec::new();
+    let mut active = Vec::new();
     let mut pos = 0;
     while pos < samples.len() {
         let end = (pos + WINDOW).min(samples.len());
+        // Skip tiny trailing stubs (< 250 ms) when full windows exist so they
+        // don't skew percentile ranks.
+        if pos > 0 && end - pos < WINDOW / 4 {
+            break;
+        }
         let rms = window_rms(&samples[pos..end]);
-        loudest = loudest.max(rms);
+        if rms > 0.0 {
+            all_nonzero.push(rms);
+            if rms >= ACTIVE_WINDOW_MIN_RMS {
+                active.push(rms);
+            }
+        }
         pos = end;
     }
-    loudest
+    let mut pool = if !active.is_empty() {
+        active
+    } else {
+        all_nonzero
+    };
+    if pool.is_empty() {
+        return 0.0;
+    }
+    pool.sort_by(f32::total_cmp);
+    // For 1-2 active windows keep the max so short 2 s clips with 1 s of loud
+    // speech aren't over-boosted; for >= 3 active windows take the 95th
+    // percentile index so isolated transient bumps cannot suppress gain.
+    let idx = if pool.len() <= 2 {
+        pool.len() - 1
+    } else {
+        ((pool.len() - 1) * 95) / 100
+    };
+    pool[idx]
 }
 
-/// Boost a quiet recording until its loudest one-second window reaches
-/// [`NORMALIZE_TARGET_RMS`], returning the gain applied (1.0 = untouched).
+/// Boost a quiet recording until its 95th-percentile active one-second window
+/// reaches [`NORMALIZE_TARGET_RMS`], returning the gain applied (1.0 = untouched).
 ///
 /// Microphones and virtual loopback devices can deliver speech around -56 dBFS
 /// RMS. Boosting first gives Whisper/Cohere a healthier input level and keeps
-/// quiet captures above [`SILENCE_RMS`]. Audio already at or above the target
-/// is left alone (except any non-finite samples are zeroed), the gain is capped
-/// at [`MAX_BOOST_GAIN`] so digital near-silence isn't blown up into noise, and
+/// quiet captures above [`SILENCE_RMS`]. Using the 95th percentile of active
+/// windows ensures a single transient mic bump does not disable boost for the
+/// rest of the consult. Audio already at or above the target is left alone
+/// (except any non-finite samples are zeroed), the gain is capped at
+/// [`MAX_BOOST_GAIN`] so digital near-silence isn't blown up into noise, and
 /// boosted samples are clamped to `[-1.0, 1.0]` so transients never clip out of
 /// range.
 pub fn boost_quiet_audio(samples: &mut [f32]) -> f32 {
@@ -188,11 +228,11 @@ pub fn boost_quiet_audio(samples: &mut [f32]) -> f32 {
             *s = 0.0;
         }
     }
-    let loudest = loudest_window_rms(samples);
-    if loudest >= NORMALIZE_TARGET_RMS || loudest <= 0.0 {
+    let reference = reference_active_window_rms(samples);
+    if reference >= NORMALIZE_TARGET_RMS || reference <= 0.0 {
         return 1.0;
     }
-    let gain = (NORMALIZE_TARGET_RMS / loudest).min(MAX_BOOST_GAIN);
+    let gain = (NORMALIZE_TARGET_RMS / reference).min(MAX_BOOST_GAIN);
     for s in samples.iter_mut() {
         *s = (*s * gain).clamp(-1.0, 1.0);
     }
@@ -216,8 +256,8 @@ pub fn boost_quiet_audio(samples: &mut [f32]) -> f32 {
 /// # Parameters
 /// - `samples`: 16 kHz mono f32 PCM
 /// - `threshold`: RMS energy threshold below which a 200 ms window is silent.
-///   [`SILENCE_RMS`] (0.0025 ≈ -52 dBFS) trims dead room tone while preserving
-///   quiet/distant patient closing remarks.
+///   [`SILENCE_RMS`] (0.001 ≈ -60 dBFS) trims dead room tone while staying
+///   aligned with the stop-time silence floor so quiet consults survive.
 pub fn trim_trailing_silence(samples: &[f32], threshold: f32) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
@@ -541,17 +581,17 @@ mod tests {
 
     #[test]
     fn boost_lifts_quiet_speech_past_the_gate() {
-        // Very quiet virtual loopback recording (-56 dBFS RMS ≈ 0.0016):
-        // sits under SILENCE_RMS (0.0025) unboosted, clears it after boost.
-        let mut samples = sine(0.0022, 3.0);
+        // Ultra-quiet virtual loopback recording (-64 dBFS RMS ≈ 0.00064):
+        // sits under SILENCE_RMS (0.001) unboosted, clears it after boost.
+        let mut samples = sine(0.0009, 3.0);
         assert!(
-            loudest_window_rms(&samples) < SILENCE_RMS,
+            reference_active_window_rms(&samples) < SILENCE_RMS,
             "fixture must sit under the gate"
         );
         let gain = boost_quiet_audio(&mut samples);
         assert!(gain > 1.0, "quiet speech must be boosted");
         assert!(
-            loudest_window_rms(&samples) >= SILENCE_RMS,
+            reference_active_window_rms(&samples) >= SILENCE_RMS,
             "boosted audio must clear the gate"
         );
         // No clipping: the whole point is a clean gain, not a limiter.
@@ -561,11 +601,11 @@ mod tests {
     #[test]
     fn quiet_recording_survives_trim_after_boost() {
         // The regression: boost + trim keeps all 3 s instead of stubbing it.
-        let mut quiet = sine(0.0022, 3.0);
+        let mut quiet = sine(0.0009, 3.0);
         let stubbed = trim_trailing_silence(&quiet, SILENCE_RMS);
         assert!(
             stubbed.len() <= 8_000,
-            "unboosted quiet audio collapses to the stub: got {}",
+            "unboosted ultra-quiet audio collapses to the stub: got {}",
             stubbed.len()
         );
 
@@ -712,5 +752,52 @@ mod tests {
             "expected ~{expected} samples, got {} (delta {delta})",
             out.len()
         );
+    }
+
+    #[test]
+    fn boost_quiet_audio_ignores_single_mic_thump_via_percentile() {
+        // 1 s loud mic-placement thump (amp 0.35, RMS ~0.25) followed by 15 s
+        // of quiet speech (amp 0.0028, RMS ~0.002). Previously loudest_window_rms
+        // saw 0.25 and returned gain = 1.0; p95 of active windows ignores the
+        // single transient and boosts the quiet consult.
+        let mut samples = sine(0.35, 1.0);
+        samples.extend(sine(0.0028, 15.0));
+
+        let gain = boost_quiet_audio(&mut samples);
+        assert!(
+            gain > 1.5,
+            "single 1 s thump must not disable boost for quiet consult; got gain={gain}"
+        );
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "clamped finite output"
+        );
+        let trimmed = trim_trailing_silence(&samples, SILENCE_RMS);
+        assert_eq!(trimmed.len(), samples.len());
+    }
+
+    #[test]
+    fn trim_trailing_silence_aligned_with_0_001_floor_preserves_quiet_consult() {
+        assert_eq!(SILENCE_RMS, 0.001);
+        // Sustained loud clinician (3 s) forces gain == 1.0, followed by quiet
+        // patient speech at RMS ~0.0015 (above stop-time 0.001 floor, below old
+        // 0.0025 SILENCE_RMS) + 3 s of trailing digital silence.
+        let mut samples = sine(0.25, 3.0);
+        samples.extend(sine(0.0021, 3.0)); // RMS ≈ 0.00148 > 0.001
+        let speech_end = samples.len();
+        samples.extend(vec![0.0; 48_000]);
+
+        let gain = boost_quiet_audio(&mut samples);
+        assert_eq!(gain, 1.0);
+
+        let trimmed = trim_trailing_silence(&samples, SILENCE_RMS);
+        assert!(
+            trimmed.len() >= speech_end,
+            "quiet speech above 0.001 floor must survive trim: kept {} < {speech_end}",
+            trimmed.len()
+        );
+        assert!(trimmed.len() < samples.len());
     }
 }

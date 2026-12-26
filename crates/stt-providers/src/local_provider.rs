@@ -8,8 +8,8 @@
 //!
 //! Audio preprocessing (resample/trim), Whisper, and diarization all run
 //! inside `tokio::task::spawn_blocking` to avoid blocking the async runtime.
-//! Cancellation is checked before and after each blocking stage — whisper-rs
-//! does not support mid-inference interrupt callbacks.
+//! Cancellation is wired directly into whisper.cpp's ggml abort callback and
+//! checked between blocking stages so long recordings abort promptly.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,8 +32,7 @@ use crate::diarization::{
 };
 use crate::merge;
 use crate::whisper::{
-    TimedWord, WhisperContextCache, WhisperSegment, WhisperTranscriber, WhisperTranscriptWithWords,
-    load_whisper_context,
+    TimedWord, WhisperContextCache, WhisperSegment, WhisperTranscriber, load_whisper_context,
 };
 
 /// Cap CPU diarization workers when running concurrently with Metal Whisper on
@@ -204,9 +203,6 @@ impl SttProvider for LocalSttProvider {
         cancel: CancellationToken,
     ) -> AppResult<Transcript> {
         // Pre-check: bail immediately if the caller already cancelled.
-        // whisper-rs running inside spawn_blocking is not interruptible
-        // mid-pass without callback plumbing (out of scope), so the best we
-        // can do is check before/after the blocking model invocation.
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
@@ -227,6 +223,9 @@ impl SttProvider for LocalSttProvider {
         let audio_16k = Arc::new(
             tokio::task::spawn_blocking(move || {
                 let mut audio_16k_raw = audio_prep::to_16k_mono_f32(&audio);
+                if audio_16k_raw.is_empty() {
+                    return Vec::new();
+                }
                 // Boost quiet input first: the silence gate below is absolute, so
                 // a low-level recording would otherwise be trimmed to a 0.5 s stub.
                 let gain = audio_prep::boost_quiet_audio(&mut audio_16k_raw);
@@ -241,6 +240,28 @@ impl SttProvider for LocalSttProvider {
 
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
+        }
+
+        // Short-circuit empty/corrupt-header audio before touching whisper.cpp FFI.
+        if audio_16k.is_empty() {
+            info!("Skipping local Whisper inference: preprocessed audio buffer is empty");
+            return Ok(Transcript {
+                text: String::new(),
+                segments: Vec::new(),
+                language: crate::whisper::normalize_whisper_language(config.language.as_deref()),
+                duration_seconds: Some(duration),
+                provider: "local".to_owned(),
+                metadata: serde_json::json!({
+                    "whisper_model": self.whisper_model_path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("unknown"),
+                    "diarization": false,
+                    "diarization_engine": Option::<&str>::None,
+                    "diarization_raw": Option::<serde_json::Value>::None,
+                    "diarization_attempted": false,
+                    "diarization_failed": Option::<&str>::None,
+                }),
+            });
         }
 
         // Stage 2+3: Whisper transcription + optional pyannote diarization.
@@ -281,32 +302,21 @@ impl SttProvider for LocalSttProvider {
             {
                 let diar_cancel = cancel.child_token();
                 let diar_cancel_on_whisper_err = diar_cancel.clone();
+                let whisper_cancel = cancel.clone();
                 let audio_for_whisper = Arc::clone(&audio_16k);
                 let want_words = diarization_enabled;
 
                 let whisper_fut = async move {
                     let res = tokio::task::spawn_blocking(move || {
                         let transcriber = WhisperTranscriber::new(whisper_path, whisper_cache);
-                        if want_words {
-                            transcriber.transcribe_with_words(
-                                &audio_for_whisper,
-                                language.as_deref(),
-                                best_of,
-                                no_context,
-                            )
-                        } else {
-                            transcriber
-                                .transcribe(
-                                    &audio_for_whisper,
-                                    language.as_deref(),
-                                    best_of,
-                                    no_context,
-                                )
-                                .map(|segments| WhisperTranscriptWithWords {
-                                    segments,
-                                    words: Vec::new(),
-                                })
-                        }
+                        transcriber.transcribe_cancellable(
+                            &audio_for_whisper,
+                            language.as_deref(),
+                            best_of,
+                            no_context,
+                            want_words,
+                            &whisper_cancel,
+                        )
                     })
                     .await
                     .map_err(|e| AppError::stt_provider(format!("Whisper task panicked: {e}")))
@@ -389,28 +399,17 @@ impl SttProvider for LocalSttProvider {
             {
                 let audio_for_whisper = Arc::clone(&audio_16k);
                 let want_words = diarization_enabled;
+                let whisper_cancel = cancel.clone();
                 let whisper_out = tokio::task::spawn_blocking(move || {
                     let transcriber = WhisperTranscriber::new(whisper_path, whisper_cache);
-                    if want_words {
-                        transcriber.transcribe_with_words(
-                            &audio_for_whisper,
-                            language.as_deref(),
-                            best_of,
-                            no_context,
-                        )
-                    } else {
-                        transcriber
-                            .transcribe(
-                                &audio_for_whisper,
-                                language.as_deref(),
-                                best_of,
-                                no_context,
-                            )
-                            .map(|segments| WhisperTranscriptWithWords {
-                                segments,
-                                words: Vec::new(),
-                            })
-                    }
+                    transcriber.transcribe_cancellable(
+                        &audio_for_whisper,
+                        language.as_deref(),
+                        best_of,
+                        no_context,
+                        want_words,
+                        &whisper_cancel,
+                    )
                 })
                 .await
                 .map_err(|e| AppError::stt_provider(format!("Whisper task panicked: {e}")))??;
@@ -510,7 +509,9 @@ impl SttProvider for LocalSttProvider {
         Ok(Transcript {
             text: full_text,
             segments,
-            language: config.language.clone(),
+            language: whisper_out
+                .language
+                .or_else(|| crate::whisper::normalize_whisper_language(config.language.as_deref())),
             duration_seconds: Some(duration),
             provider: "local".to_owned(),
             metadata: serde_json::json!({
@@ -829,5 +830,40 @@ mod tests {
         );
         assert_eq!(fallback_segs.len(), 1);
         assert_eq!(fallback_segs[0].text, "Any chest pain? No.");
+    }
+
+    #[tokio::test]
+    async fn transcribe_short_circuits_empty_and_corrupt_header_audio_without_whisper_ffi() {
+        let dir = tempfile::tempdir().unwrap();
+        // Dummy non-ggml file passes `.exists()` — if whisper.cpp FFI were
+        // invoked, loading it would fail.
+        let fake_model = dir.path().join("ggml-fake.bin");
+        std::fs::write(&fake_model, b"not a valid ggml model").unwrap();
+        let provider = LocalSttProvider::new(
+            fake_model,
+            dir.path().join("seg.onnx"),
+            dir.path().join("emb.onnx"),
+        );
+
+        for audio in [
+            AudioData {
+                samples: vec![],
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            AudioData {
+                samples: vec![0.5; 1024],
+                sample_rate: 0,
+                channels: 1,
+            },
+        ] {
+            let transcript = provider
+                .transcribe(audio, SttConfig::default(), CancellationToken::new())
+                .await
+                .expect("empty/corrupt-header audio must short-circuit cleanly");
+            assert!(transcript.text.is_empty());
+            assert!(transcript.segments.is_empty());
+            assert_eq!(transcript.provider, "local");
+        }
     }
 }

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio_util::sync::CancellationToken;
 use tracing::{info, instrument};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
@@ -61,6 +62,10 @@ pub struct WhisperTranscriptWithWords {
     pub segments: Vec<WhisperSegment>,
     /// Word-level timestamps stitched from BPE subword tokens.
     pub words: Vec<TimedWord>,
+    /// Effective language code: normalized requested language when explicitly
+    /// provided, or Whisper's detected language (`state.full_lang_id_from_state()`)
+    /// when auto-detecting.
+    pub language: Option<String>,
 }
 
 /// A single raw token emitted by whisper.cpp before BPE subword stitching and
@@ -75,6 +80,144 @@ pub struct RawWhisperToken {
     pub end: f64,
     /// True when whisper.cpp flagged the token ID as special (`id >= token_eot`).
     pub is_special: bool,
+}
+
+/// A raw byte-level token extracted from `WhisperToken::to_bytes()` prior to
+/// cross-token UTF-8 reassembly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawWhisperByteToken {
+    /// Raw bytes for this token (may begin or end mid-UTF-8 codepoint).
+    pub bytes: Vec<u8>,
+    /// Token start time in seconds.
+    pub start: f64,
+    /// Token end time in seconds.
+    pub end: f64,
+    /// True when whisper.cpp flagged the token ID as special (`id >= token_eot`).
+    pub is_special: bool,
+}
+
+/// Reassemble incomplete multi-byte UTF-8 sequences split across consecutive
+/// non-special Whisper BPE tokens before word stitching.
+///
+/// Whisper's byte-level BPE tokenizer routinely splits multi-byte UTF-8
+/// characters (accented Latin, CJK ideographs, smart quotes, em-dashes) across
+/// 2-4 consecutive tokens. Decoding each token independently with
+/// `to_str_lossy()` replaces every split fragment with `U+FFFD`, causing
+/// `word_spans_graceful` to lose alignment against `segment.to_str_lossy()`.
+/// Buffering incomplete tail sequences across consecutive non-special tokens
+/// (and extending the combined `[start, end]` span) preserves valid UTF-8 and
+/// exact word-level timestamps.
+pub fn decode_raw_byte_tokens(tokens: &[RawWhisperByteToken]) -> Vec<RawWhisperToken> {
+    struct PendingUtf8 {
+        bytes: Vec<u8>,
+        start: f64,
+        end: f64,
+    }
+
+    let sanitize_time =
+        |t: f64, fallback: f64| -> f64 { if t.is_finite() { t.max(0.0) } else { fallback } };
+
+    let flush_pending = |pending_opt: &mut Option<PendingUtf8>, out: &mut Vec<RawWhisperToken>| {
+        if let Some(pending) = pending_opt.take()
+            && !pending.bytes.is_empty()
+        {
+            out.push(RawWhisperToken {
+                text: String::from_utf8_lossy(&pending.bytes).into_owned(),
+                start: pending.start,
+                end: pending.end,
+                is_special: false,
+            });
+        }
+    };
+
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut pending_opt: Option<PendingUtf8> = None;
+
+    for tok in tokens {
+        let start = sanitize_time(tok.start, 0.0);
+        let end = sanitize_time(tok.end, start).max(start);
+
+        if tok.is_special {
+            flush_pending(&mut pending_opt, &mut out);
+            out.push(RawWhisperToken {
+                text: String::from_utf8_lossy(&tok.bytes).into_owned(),
+                start,
+                end,
+                is_special: true,
+            });
+            continue;
+        }
+
+        if tok.bytes.is_empty() {
+            continue;
+        }
+
+        let pending = match pending_opt.as_mut() {
+            Some(p) => {
+                p.bytes.extend_from_slice(&tok.bytes);
+                p.end = p.end.max(end);
+                p
+            }
+            None => pending_opt.insert(PendingUtf8 {
+                bytes: tok.bytes.clone(),
+                start,
+                end,
+            }),
+        };
+
+        loop {
+            match std::str::from_utf8(&pending.bytes) {
+                Ok(valid) => {
+                    if !valid.is_empty() {
+                        out.push(RawWhisperToken {
+                            text: valid.to_owned(),
+                            start: pending.start,
+                            end: pending.end,
+                            is_special: false,
+                        });
+                    }
+                    pending_opt = None;
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    match err.error_len() {
+                        // Incomplete multi-byte UTF-8 sequence at the tail:
+                        // keep buffered until the next non-special token supplies
+                        // the remaining continuation bytes.
+                        None => break,
+                        // Permanently invalid byte sequence (cannot become valid
+                        // with more bytes): emit valid prefix + U+FFFD and resume
+                        // scanning any remaining bytes.
+                        Some(bad_len) => {
+                            let mut chunk = String::new();
+                            if valid_up_to > 0 {
+                                chunk.push_str(
+                                    std::str::from_utf8(&pending.bytes[..valid_up_to])
+                                        .expect("valid UTF-8 prefix"),
+                                );
+                            }
+                            chunk.push('\u{FFFD}');
+                            out.push(RawWhisperToken {
+                                text: chunk,
+                                start: pending.start,
+                                end: pending.end,
+                                is_special: false,
+                            });
+                            pending.bytes.drain(..valid_up_to + bad_len);
+                            if pending.bytes.is_empty() {
+                                pending_opt = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    flush_pending(&mut pending_opt, &mut out);
+    out
 }
 
 /// True if `trimmed` is a Whisper special or non-speech control token such as
@@ -461,6 +604,63 @@ fn sampling_strategy(best_of: Option<u32>) -> SamplingStrategy {
     }
 }
 
+/// Resolve the effective Whisper thread count for `available_parallelism`.
+///
+/// On macOS (Metal GPU builds), keep CPU helper threads bounded at `1..=4` so
+/// mel preprocessing does not contend with Metal host threads or concurrent
+/// CPU diarization. On Linux/Windows CPU builds, scale up to `8` threads
+/// (whisper.cpp defaults to 4, underutilizing 8-16 core machines).
+fn whisper_thread_count(available_parallelism: usize, is_macos: bool) -> i32 {
+    let cap = if is_macos { 4 } else { 8 };
+    available_parallelism.clamp(1, cap) as i32
+}
+
+fn whisper_thread_count_for_host() -> i32 {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    whisper_thread_count(cores, cfg!(target_os = "macos"))
+}
+
+/// Resolve the reported language for a local Whisper transcript: prefer the
+/// normalized caller-requested language when explicit, otherwise use Whisper's
+/// detected language from `state.full_lang_id_from_state()`.
+fn resolve_whisper_language(
+    requested_normalized: Option<&str>,
+    detected_from_state: Option<&str>,
+) -> Option<String> {
+    if let Some(req) = requested_normalized {
+        return Some(req.to_owned());
+    }
+    detected_from_state
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// C abort callback invoked by whisper.cpp / ggml before graph computation.
+///
+/// NOTE: We deliberately wire `FullParams::set_abort_callback` +
+/// `set_abort_callback_user_data` instead of `whisper-rs 0.16.0`'s
+/// `set_abort_callback_safe` because `whisper-rs 0.16.0` has an upstream
+/// soundness bug in `set_abort_callback_safe` (`whisper_params.rs:645`: passes
+/// `*mut Box<dyn FnMut() -> bool>` to `trampoline::<F>`, causing type-confusion
+/// UB on any capturing closure and leaking the boxed closure).
+///
+/// # Safety
+/// `user_data` must be either null or a valid pointer to a live
+/// `CancellationToken` that strictly outlives the synchronous `state.full()` call.
+unsafe extern "C" fn cancel_token_abort_callback(user_data: *mut std::ffi::c_void) -> bool {
+    if user_data.is_null() {
+        return false;
+    }
+    // SAFETY: Caller passes `&CancellationToken` as `user_data` and keeps it
+    // live across the entire synchronous `state.full()` invocation.
+    // `CancellationToken::is_cancelled()` is lock-free and never unwinds.
+    let token = unsafe { &*(user_data as *const CancellationToken) };
+    token.is_cancelled()
+}
+
 /// Production context loader: read the ggml file and build the
 /// (GPU-enabled per build features) whisper context.
 pub fn load_whisper_context(model_path: &Path) -> AppResult<Arc<WhisperContext>> {
@@ -515,16 +715,18 @@ impl WhisperTranscriber {
         best_of: Option<u32>,
         no_context: Option<bool>,
     ) -> AppResult<Vec<WhisperSegment>> {
-        self.transcribe_inner(audio_16k_mono, language, best_of, no_context, false)
+        self.transcribe_inner(audio_16k_mono, language, best_of, no_context, false, None)
             .map(|out| out.segments)
     }
 
     /// Transcribe 16 kHz mono f32 audio with both segment-level and word-level
     /// timestamps enabled (`params.set_token_timestamps(true)`).
     ///
-    /// BPE subword tokens are stitched into words via [`stitch_tokens_to_words`]
-    /// with Whisper special tokens (`[...]`, `<|...|>`, `id >= token_eot`)
-    /// filtered out. Must be called inside `tokio::task::spawn_blocking`.
+    /// BPE subword tokens are reassembled across multi-byte UTF-8 boundaries
+    /// via [`decode_raw_byte_tokens`] and stitched into words via
+    /// [`stitch_tokens_to_words`] with Whisper special tokens (`[...]`,
+    /// `<|...|>`, `id >= token_eot`) filtered out. Must be called inside
+    /// `tokio::task::spawn_blocking`.
     #[instrument(skip(self, audio_16k_mono), fields(provider = "whisper_local"))]
     pub fn transcribe_with_words(
         &self,
@@ -533,7 +735,29 @@ impl WhisperTranscriber {
         best_of: Option<u32>,
         no_context: Option<bool>,
     ) -> AppResult<WhisperTranscriptWithWords> {
-        self.transcribe_inner(audio_16k_mono, language, best_of, no_context, true)
+        self.transcribe_inner(audio_16k_mono, language, best_of, no_context, true, None)
+    }
+
+    /// Cancellable transcription entry point wired to whisper.cpp's ggml abort
+    /// callback so cancelling a long recording aborts mid-inference cleanly.
+    #[instrument(skip(self, audio_16k_mono, cancel), fields(provider = "whisper_local"))]
+    pub fn transcribe_cancellable(
+        &self,
+        audio_16k_mono: &[f32],
+        language: Option<&str>,
+        best_of: Option<u32>,
+        no_context: Option<bool>,
+        token_timestamps: bool,
+        cancel: &CancellationToken,
+    ) -> AppResult<WhisperTranscriptWithWords> {
+        self.transcribe_inner(
+            audio_16k_mono,
+            language,
+            best_of,
+            no_context,
+            token_timestamps,
+            Some(cancel),
+        )
     }
 
     fn transcribe_inner(
@@ -543,8 +767,24 @@ impl WhisperTranscriber {
         best_of: Option<u32>,
         no_context: Option<bool>,
         token_timestamps: bool,
+        cancel: Option<&CancellationToken>,
     ) -> AppResult<WhisperTranscriptWithWords> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::Cancelled);
+        }
+        let lang_code = normalize_whisper_language(language);
+        if audio_16k_mono.is_empty() {
+            return Ok(WhisperTranscriptWithWords {
+                segments: Vec::new(),
+                words: Vec::new(),
+                language: lang_code,
+            });
+        }
+
         let ctx = self.cache.get(&self.model_path)?;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::Cancelled);
+        }
         let mut state = ctx
             .create_state()
             .map_err(|e| AppError::stt_provider(format!("Failed to create Whisper state: {e}")))?;
@@ -559,7 +799,8 @@ impl WhisperTranscriber {
         // retry's alternate decode shape for audio greedy couldn't decode.
         let mut params = FullParams::new(sampling_strategy(best_of));
 
-        let lang_code = normalize_whisper_language(language);
+        let n_threads = whisper_thread_count_for_host();
+        params.set_n_threads(n_threads);
         params.set_language(lang_code.as_deref());
         params.set_print_special(false);
         params.set_print_progress(false);
@@ -602,16 +843,37 @@ impl WhisperTranscriber {
         // trim + cross-segment repetition filter handle hallucinations without
         // segment-length restrictions.
 
+        if let Some(cancel_token) = cancel {
+            // SAFETY: `cancel_token` outlives the synchronous `state.full()`
+            // call below, `params` is consumed by `state.full()`, and
+            // `cancel_token_abort_callback` only performs a lock-free
+            // `is_cancelled()` read.
+            unsafe {
+                params.set_abort_callback(Some(cancel_token_abort_callback));
+                params.set_abort_callback_user_data(
+                    cancel_token as *const CancellationToken as *mut std::ffi::c_void,
+                );
+            }
+        }
+
         info!(
             samples = audio_16k_mono.len(),
             duration_s = audio_16k_mono.len() as f64 / 16_000.0,
             token_timestamps,
+            n_threads,
             "Running local Whisper inference"
         );
 
-        state
-            .full(params, audio_16k_mono)
-            .map_err(|e| AppError::stt_provider(format!("Whisper inference failed: {e}")))?;
+        let full_res = state.full(params, audio_16k_mono);
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::Cancelled);
+        }
+        full_res.map_err(|e| AppError::stt_provider(format!("Whisper inference failed: {e}")))?;
+
+        let detected_language = resolve_whisper_language(
+            lang_code.as_deref(),
+            whisper_rs::get_lang_str(state.full_lang_id_from_state()),
+        );
 
         let num_segments = state.full_n_segments();
         let segment_capacity = validate_segment_count(num_segments)?;
@@ -646,16 +908,16 @@ impl WhisperTranscriber {
 
                 if let Some(eot) = eot_id {
                     let n_tokens = segment.n_tokens();
-                    let mut raw_tokens = Vec::with_capacity(n_tokens.max(0) as usize);
+                    let mut raw_byte_tokens = Vec::with_capacity(n_tokens.max(0) as usize);
                     for t in 0..n_tokens {
                         let Some(tok) = segment.get_token(t) else {
                             continue;
                         };
                         let data = tok.token_data();
                         let is_special = data.id >= eot;
-                        let tok_text = tok.to_str_lossy().map_err(|e| {
+                        let tok_bytes = tok.to_bytes().map_err(|e| {
                             AppError::stt_provider(format!(
-                                "Failed to get segment {i} token {t} text: {e}"
+                                "Failed to get segment {i} token {t} bytes: {e}"
                             ))
                         })?;
                         let t_start = if data.t0 >= 0 {
@@ -668,13 +930,14 @@ impl WhisperTranscriber {
                         } else {
                             end.max(t_start)
                         };
-                        raw_tokens.push(RawWhisperToken {
-                            text: tok_text.into_owned(),
+                        raw_byte_tokens.push(RawWhisperByteToken {
+                            bytes: tok_bytes.to_vec(),
                             start: t_start,
                             end: t_end,
                             is_special,
                         });
                     }
+                    let raw_tokens = decode_raw_byte_tokens(&raw_byte_tokens);
                     words.extend(stitch_tokens_to_words(&raw_tokens));
                 }
             }
@@ -683,9 +946,14 @@ impl WhisperTranscriber {
         info!(
             segments = segments.len(),
             words = words.len(),
+            language = detected_language.as_deref().unwrap_or("unknown"),
             "Whisper transcription complete"
         );
-        Ok(WhisperTranscriptWithWords { segments, words })
+        Ok(WhisperTranscriptWithWords {
+            segments,
+            words,
+            language: detected_language,
+        })
     }
 }
 
@@ -1202,5 +1470,136 @@ mod tests {
         let err = validate_segment_count(-1).expect_err("-1 must return Err");
         assert!(err.to_string().contains("negative segment count"));
         assert!(validate_segment_count(std::ffi::c_int::MIN).is_err());
+    }
+
+    fn byte_tok(bytes: &[u8], start: f64, end: f64) -> RawWhisperByteToken {
+        RawWhisperByteToken {
+            bytes: bytes.to_vec(),
+            start,
+            end,
+            is_special: false,
+        }
+    }
+
+    #[test]
+    fn decode_raw_byte_tokens_reassembles_split_multibyte_utf8_and_preserves_word_alignment() {
+        // Split "café" (é = C3 A9), smart apostrophe "don’t" (’ = E2 80 99),
+        // and 3-byte CJK "你好" (你 = E4 BD A0, 好 = E5 A5 BD) across BPE tokens.
+        let byte_tokens = vec![
+            byte_tok(b" caf\xC3", 0.10, 0.30),
+            byte_tok(b"\xA9", 0.30, 0.45),
+            byte_tok(b" don\xE2\x80", 0.50, 0.70),
+            byte_tok(b"\x99t", 0.70, 0.90),
+            byte_tok(&[0xE4], 1.00, 1.10),
+            byte_tok(&[0xBD], 1.10, 1.20),
+            byte_tok(&[0xA0], 1.20, 1.35),
+            byte_tok(&[0xE5, 0xA5], 1.40, 1.55),
+            byte_tok(&[0xBD], 1.55, 1.70),
+        ];
+
+        let decoded = decode_raw_byte_tokens(&byte_tokens);
+        let words = stitch_tokens_to_words(&decoded);
+        assert_eq!(
+            words,
+            vec![
+                TimedWord {
+                    text: "café".into(),
+                    start: 0.10,
+                    end: 0.45,
+                },
+                TimedWord {
+                    text: "don\u{2019}t".into(),
+                    start: 0.50,
+                    end: 0.90,
+                },
+                TimedWord {
+                    text: "你".into(),
+                    start: 1.00,
+                    end: 1.35,
+                },
+                TimedWord {
+                    text: "好".into(),
+                    start: 1.40,
+                    end: 1.70,
+                },
+            ]
+        );
+        assert!(
+            words.iter().all(|w| !w.text.contains('\u{FFFD}')),
+            "reassembled tokens must contain zero U+FFFD replacement chars"
+        );
+
+        // Verify alignment with clean segment text reaches 100% coverage.
+        let full_text = "café don\u{2019}t 你好";
+        let word_segs: Vec<WhisperSegment> = words.into_iter().map(Into::into).collect();
+        let aligned = crate::merge::word_spans_graceful(full_text, &word_segs);
+        assert!(
+            crate::is_word_alignment_usable(
+                full_text,
+                &aligned,
+                crate::merge::DEFAULT_MIN_ALIGNMENT_COVERAGE
+            ),
+            "multilingual split BPE tokens must align cleanly for word-level diarization"
+        );
+    }
+
+    #[test]
+    fn decode_raw_byte_tokens_handles_invalid_bytes_and_special_token_interruptions() {
+        let byte_tokens = vec![
+            // Invalid stray 0xFF followed by split valid "é".
+            byte_tok(b"\xFF\xC3", 0.0, 0.2),
+            byte_tok(b"\xA9", 0.2, 0.4),
+            // Incomplete sequence interrupted by a special token flushes lossily.
+            byte_tok(b" x\xE4", 0.5, 0.6),
+            RawWhisperByteToken {
+                bytes: b"[_TT_60]".to_vec(),
+                start: 0.6,
+                end: 0.6,
+                is_special: true,
+            },
+            byte_tok(b" ok", 0.7, 0.9),
+        ];
+
+        let decoded = decode_raw_byte_tokens(&byte_tokens);
+        assert_eq!(decoded[0].text, "\u{FFFD}");
+        assert_eq!(decoded[1].text, "é");
+        assert!((decoded[1].start - 0.0).abs() < 1e-6);
+        assert!((decoded[1].end - 0.4).abs() < 1e-6);
+        assert_eq!(decoded[2].text, " x\u{FFFD}");
+        assert!(decoded[3].is_special);
+        assert_eq!(decoded[4].text, " ok");
+    }
+
+    #[test]
+    fn whisper_thread_count_language_resolution_and_abort_callback() {
+        // macOS caps CPU helper threads at 4; non-macOS scales up to 8.
+        assert_eq!(whisper_thread_count(0, true), 1);
+        assert_eq!(whisper_thread_count(2, true), 2);
+        assert_eq!(whisper_thread_count(12, true), 4);
+        assert_eq!(whisper_thread_count(1, false), 1);
+        assert_eq!(whisper_thread_count(6, false), 6);
+        assert_eq!(whisper_thread_count(16, false), 8);
+
+        // Explicit normalized request wins; auto-detect uses Whisper's state lang.
+        assert_eq!(
+            resolve_whisper_language(Some("fr"), Some("en")).as_deref(),
+            Some("fr")
+        );
+        assert_eq!(
+            resolve_whisper_language(None, Some("es")).as_deref(),
+            Some("es")
+        );
+        assert_eq!(resolve_whisper_language(None, None), None);
+        assert_eq!(resolve_whisper_language(None, Some("  ")), None);
+
+        // C abort callback observes CancellationToken state and tolerates null.
+        let token = CancellationToken::new();
+        let ptr = &token as *const CancellationToken as *mut std::ffi::c_void;
+        unsafe {
+            assert!(!cancel_token_abort_callback(std::ptr::null_mut()));
+            assert!(!cancel_token_abort_callback(ptr));
+            token.cancel();
+            assert!(cancel_token_abort_callback(ptr));
+        }
     }
 }

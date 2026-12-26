@@ -191,19 +191,23 @@ async fn run_cli(
             stdin.shutdown().await
         };
         let (written, output) = tokio::join!(write, child.wait_with_output());
+        // Inspect child exit status BEFORE checking stdin write errors: an
+        // early crash/OOM on >64 KB audio produces `BrokenPipe` on stdin,
+        // which would otherwise mask the real process failure.
+        let output = output.map_err(|_| AppError::stt_provider("Cohere runtime failed"))?;
+        if !output.status.success() {
+            return Err(AppError::stt_provider(
+                "Cohere transcription failed; check runtime, model and available memory",
+            ));
+        }
         written.map_err(|_| AppError::stt_provider("Cannot send audio to Cohere runtime"))?;
-        output.map_err(|_| AppError::stt_provider("Cohere runtime failed"))
+        Ok(output)
     };
     let output = tokio::select! {
         _ = tokio::time::sleep(timeout) => return Err(AppError::stt_provider("Cohere transcription timed out")),
         _ = cancel.cancelled() => return Err(AppError::Cancelled),
         result = execution => result?,
     };
-    if !output.status.success() {
-        return Err(AppError::stt_provider(
-            "Cohere transcription failed; check runtime, model and available memory",
-        ));
-    }
     Ok(output)
 }
 
@@ -242,6 +246,9 @@ impl SttProvider for CohereLocalSttProvider {
         // buffer for zero-round-trip local diarization.
         let (samples_f32, wav) = tokio::task::spawn_blocking(move || {
             let mut samples = audio_prep::to_16k_mono_f32(&audio);
+            if samples.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
             let gain = audio_prep::boost_quiet_audio(&mut samples);
             if gain > 1.0 {
                 tracing::info!(gain, "boosted quiet recording before Cohere transcription");
@@ -254,6 +261,26 @@ impl SttProvider for CohereLocalSttProvider {
         .map_err(|_| AppError::stt_provider("Cohere audio preparation failed"))?;
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
+        }
+        if samples_f32.is_empty() {
+            tracing::info!("Skipping Cohere CLI inference: preprocessed audio buffer is empty");
+            return Ok(Transcript {
+                text: String::new(),
+                segments: Vec::new(),
+                language: Some(language),
+                duration_seconds: Some(duration),
+                provider: "cohere-local".into(),
+                metadata: serde_json::json!({
+                    "local_stt_engine": "cohere",
+                    "cohere_model": self.model,
+                    "diarization": false,
+                    "diarization_engine": Option::<&str>::None,
+                    "diarization_raw": Option::<serde_json::Value>::None,
+                    "diarization_attempted": false,
+                    "diarization_failed": Option::<&str>::None,
+                    "word_alignment_complete": true,
+                }),
+            });
         }
 
         // Hold a shared READ guard only while checking/executing the Cohere
@@ -826,5 +853,66 @@ printf 'Synthetic test.\n 0.00 0.25 Synthetic\n 0.25 0.50 test.\n'
                 .unwrap();
         }
         assert!(provider.supports_diarization());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn early_exit_on_large_audio_reports_process_failure_not_broken_pipe() {
+        // Exit immediately without draining stdin while parent writes 512 KiB
+        // (well above the ~64 KiB OS pipe buffer, forcing EPIPE on stdin).
+        let (_dir, runtime) = fake_runtime("#!/bin/sh\nexit 137\n");
+        let err = run_cli(
+            &runtime,
+            _dir.path(),
+            "en",
+            vec![0; 512 * 1024],
+            &CancellationToken::new(),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect_err("early crash must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Cohere transcription failed"),
+            "early exit must report process failure, not BrokenPipe; got: {msg}"
+        );
+        assert!(
+            !msg.contains("Cannot send audio"),
+            "must not mask early crash as pipe write error; got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_and_corrupt_header_audio_short_circuit_before_cohere_cli() {
+        let provider = CohereLocalSttProvider::new(
+            PathBuf::from("/nonexistent-cohere-dir"),
+            "cohere-transcribe-2.0".into(),
+            PathBuf::from("/nonexistent/seg.onnx"),
+            PathBuf::from("/nonexistent/emb.onnx"),
+        );
+        let cfg = SttConfig {
+            language: Some("en".into()),
+            ..Default::default()
+        };
+        for audio in [
+            AudioData {
+                samples: vec![],
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            AudioData {
+                samples: vec![0.5; 512],
+                sample_rate: 0,
+                channels: 1,
+            },
+        ] {
+            let t = provider
+                .transcribe(audio, cfg.clone(), CancellationToken::new())
+                .await
+                .expect("empty/corrupt-header audio must short-circuit before runtime check");
+            assert!(t.text.is_empty());
+            assert!(t.segments.is_empty());
+            assert_eq!(t.provider, "cohere-local");
+        }
     }
 }
