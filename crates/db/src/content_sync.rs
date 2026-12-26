@@ -1642,6 +1642,25 @@ impl ContentSyncRepo {
         if purged.is_empty() {
             return Ok(());
         }
+        // Validate batch size, UUIDs, and timestamps BEFORE opening any write
+        // transaction (mirrors `merge_incoming`), so malformed `purged_at` can
+        // never corrupt `updated_at` and break `julianday(updated_at)` /
+        // `changed_since` delta propagation.
+        const MAX_PURGED_REFS_BATCH: usize = 500;
+        if purged.len() > MAX_PURGED_REFS_BATCH {
+            return Err(DbError::Constraint(format!(
+                "purged refs batch exceeds maximum count ({MAX_PURGED_REFS_BATCH})"
+            )));
+        }
+        for p in purged {
+            if let Err(e) = uuid::Uuid::parse_str(&p.id) {
+                return Err(DbError::UuidParse(
+                    e.to_string(),
+                    "PurgedRef.id".to_string(),
+                ));
+            }
+            validate_sync_timestamp(&p.purged_at, "purged_at")?;
+        }
         let tx = crate::unchecked_transaction_immediate(conn)?;
         for p in purged {
             let local_row: Option<(Option<String>, Option<String>)> = tx
@@ -3100,5 +3119,56 @@ mod sync_tombstone_tests {
             ),
             "existing Completed status must be preserved when wire value is null"
         );
+    }
+
+    /// #9.13: `apply_purged_refs` must validate batch size, UUIDs, and
+    /// `purged_at` timestamps BEFORE opening a write transaction, so malformed
+    /// refs can never corrupt `updated_at` and hide rows from `changed_since`.
+    #[test]
+    fn apply_purged_refs_validates_batch_uuid_and_timestamp_before_tx() {
+        let db = Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+        let live = Recording::new("live.wav", std::path::PathBuf::from("/tmp/live.wav"));
+        RecordingsRepo::insert(&conn, &live).unwrap();
+
+        // 1. Oversized batch (>500) rejected before touching DB.
+        let oversized: Vec<PurgedRef> = (0..501)
+            .map(|_| PurgedRef {
+                id: uuid::Uuid::new_v4().to_string(),
+                purged_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .collect();
+        let err = ContentSyncRepo::apply_purged_refs(&conn, &oversized)
+            .expect_err("batch > 500 must fail");
+        assert!(matches!(err, DbError::Constraint(_)));
+
+        // 2. Invalid UUID rejected before touching DB (even if earlier ref is valid).
+        let bad_uuid = vec![
+            PurgedRef {
+                id: live.id.to_string(),
+                purged_at: "2099-01-01T00:00:00Z".into(),
+            },
+            PurgedRef {
+                id: "not-a-uuid".into(),
+                purged_at: "2099-01-01T00:00:00Z".into(),
+            },
+        ];
+        let err = ContentSyncRepo::apply_purged_refs(&conn, &bad_uuid)
+            .expect_err("invalid uuid must fail");
+        assert!(matches!(err, DbError::UuidParse(_, _)));
+
+        // 3. Unparseable `purged_at` rejected before touching DB.
+        let bad_ts = vec![PurgedRef {
+            id: live.id.to_string(),
+            purged_at: "not-a-timestamp".into(),
+        }];
+        let err = ContentSyncRepo::apply_purged_refs(&conn, &bad_ts)
+            .expect_err("malformed purged_at must fail");
+        assert!(matches!(err, DbError::Constraint(_)));
+
+        // The live recording must remain completely untouched.
+        let still_live = RecordingsRepo::get_by_id_active(&conn, &live.id)
+            .expect("live recording must not be tombstoned by rejected batches");
+        assert_eq!(still_live.id, live.id);
     }
 }

@@ -20,7 +20,7 @@ use medical_db::generated_drafts::GeneratedDraftsRepo;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::edit_coordinator::RendezvousAck;
+use crate::edit_coordinator::{RendezvousAck, TrustedContext};
 use crate::state::AppState;
 
 /// Summary of one draft for list views. Generations are canonical decimal
@@ -140,8 +140,13 @@ pub struct RetryDraftRequest {
 /// participant (editParticipant). The participant reports whether its
 /// local frontier for `(recording_id, incarnation, field)` — including
 /// input fields — is clean.
+///
+/// #9.16: authenticates `session_id` against the injected `tauri::Webview`
+/// label (`TrustedContext`) for defense-in-depth parity with
+/// `commands::edit_operations`.
 #[tauri::command]
 pub async fn ack_producer_publish_rendezvous(
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
     nonce: String,
     session_id: String,
@@ -152,14 +157,22 @@ pub async fn ack_producer_publish_rendezvous(
         .map_err(|e| AppError::InvalidInput(format!("Invalid rendezvous nonce: {e}")))?;
     let session_id = Uuid::parse_str(&session_id)
         .map_err(|e| AppError::InvalidInput(format!("Invalid session id: {e}")))?;
-    Ok(state.edit_coordinator.resolve_rendezvous_ack(
-        nonce,
-        RendezvousAck {
-            session_id,
-            clean,
-            has_unresolved_local_work,
-        },
-    ))
+    let ctx = TrustedContext {
+        webview_label: webview.label().to_string(),
+    };
+    state
+        .edit_coordinator
+        .resolve_rendezvous_ack_authenticated(
+            &ctx,
+            nonce,
+            RendezvousAck {
+                session_id,
+                clean,
+                has_unresolved_local_work,
+            },
+        )
+        .await
+        .map_err(AppError::from)
 }
 
 fn body_preview(body: &str) -> String {
@@ -199,75 +212,68 @@ pub async fn list_generated_drafts(
     let include_resolved = include_resolved.unwrap_or(false);
     let db = Arc::clone(&state.db);
 
-    let mut summaries = tokio::task::spawn_blocking(move || -> AppResult<Vec<_>> {
-        let conn = db.conn()?;
-        let drafts = GeneratedDraftsRepo::list_summaries(&conn, &uuid, include_resolved)?;
-        let mut result = Vec::with_capacity(drafts.len());
-        for s in drafts {
-            // body preview requires the full row; fetch the body via detail.
-            let body = GeneratedDraftsRepo::find_by_draft_id(&conn, &s.draft_id)?
-                .map(|d| d.body)
-                .unwrap_or_default();
-            result.push(DraftSummaryResponse {
-                draft_id: s.draft_id.to_string(),
-                job_id: s.job_id.to_string(),
-                recording_id: s.recording_id.to_string(),
-                field: s.field,
-                doc_type: s.doc_type,
-                body_preview: body_preview(&body),
-                conflict_reason: s.conflict_reason,
-                lifecycle_state: s.lifecycle_state,
-                source: "db".into(),
-                created_at: s.created_at,
-                resolved_at: s.resolved_at,
-                captured_target_generation: s.captured_target_generation.to_string(),
-                observed_target_generation: s.observed_target_generation.to_string(),
-                provider_name: s.provider_name,
-                model_name: s.model_name,
-            });
-        }
-        Ok(result)
-    })
-    .await
-    .map_err(crate::commands::join_err)??;
-
-    // Trash check AFTER the DB read: a trashed recording hides Active
-    // review (rows stay retained).
-    {
-        let db = Arc::clone(&state.db);
-        let rid = uuid;
-        let active = tokio::task::spawn_blocking(move || -> AppResult<bool> {
+    let (is_active, mut summaries) =
+        tokio::task::spawn_blocking(move || -> AppResult<(bool, Vec<_>)> {
             let conn = db.conn()?;
-            Ok(recording_is_active(&conn, &rid))
+            // W1-lifecycle: a trashed recording hides Active review (rows stay
+            // retained and reappear on restore).
+            if !recording_is_active(&conn, &uuid) {
+                return Ok((false, Vec::new()));
+            }
+            let drafts = GeneratedDraftsRepo::list_summaries(&conn, &uuid, include_resolved)?;
+            let mut result = Vec::with_capacity(drafts.len());
+            for s in drafts {
+                // body preview requires the full row; fetch the body via detail.
+                let body = GeneratedDraftsRepo::find_by_draft_id(&conn, &s.draft_id)?
+                    .map(|d| d.body)
+                    .unwrap_or_default();
+                result.push(DraftSummaryResponse {
+                    draft_id: s.draft_id.to_string(),
+                    job_id: s.job_id.to_string(),
+                    recording_id: s.recording_id.to_string(),
+                    field: s.field,
+                    doc_type: s.doc_type,
+                    body_preview: body_preview(&body),
+                    conflict_reason: s.conflict_reason,
+                    lifecycle_state: s.lifecycle_state,
+                    source: "db".into(),
+                    created_at: s.created_at,
+                    resolved_at: s.resolved_at,
+                    captured_target_generation: s.captured_target_generation.to_string(),
+                    observed_target_generation: s.observed_target_generation.to_string(),
+                    provider_name: s.provider_name,
+                    model_name: s.model_name,
+                });
+            }
+            Ok((true, result))
         })
         .await
         .map_err(crate::commands::join_err)??;
-        if !active {
-            return Ok(Vec::new());
-        }
+
+    if !is_active {
+        return Ok(Vec::new());
     }
 
-    // Session-memory retry entries for this recording (Retry Save Draft).
-    for entry in state.edit_coordinator.list_retry_drafts() {
-        if entry.recording_id == uuid {
-            summaries.push(DraftSummaryResponse {
-                draft_id: String::new(), // not yet persisted — keyed by job
-                job_id: entry.job_id.to_string(),
-                recording_id: entry.recording_id.to_string(),
-                field: entry.field.as_str().to_string(),
-                doc_type: entry.doc_type,
-                body_preview: body_preview(&entry.body),
-                conflict_reason: entry.conflict_reason,
-                lifecycle_state: "preservation_failed".into(),
-                source: "retry_memory".into(),
-                created_at: entry.created_at,
-                resolved_at: None,
-                captured_target_generation: entry.captured_target_generation.to_string(),
-                observed_target_generation: entry.observed_target_generation.to_string(),
-                provider_name: entry.provider_name,
-                model_name: entry.model_name,
-            });
-        }
+    // Session-memory retry entries for THIS recording only (#9.9 — avoids
+    // cloning every recording's full body/metadata in memory).
+    for entry in state.edit_coordinator.list_retry_drafts_for_recording(uuid) {
+        summaries.push(DraftSummaryResponse {
+            draft_id: String::new(), // not yet persisted — keyed by job
+            job_id: entry.job_id.to_string(),
+            recording_id: entry.recording_id.to_string(),
+            field: entry.field.as_str().to_string(),
+            doc_type: entry.doc_type,
+            body_preview: entry.body_preview,
+            conflict_reason: entry.conflict_reason,
+            lifecycle_state: "preservation_failed".into(),
+            source: "retry_memory".into(),
+            created_at: entry.created_at,
+            resolved_at: None,
+            captured_target_generation: entry.captured_target_generation.to_string(),
+            observed_target_generation: entry.observed_target_generation.to_string(),
+            provider_name: entry.provider_name,
+            model_name: entry.model_name,
+        });
     }
 
     Ok(summaries)
@@ -754,6 +760,19 @@ pub async fn retry_preserve_generated_draft(
     .map_err(crate::commands::join_err)??;
 
     Ok(detail)
+}
+
+/// Explicitly discard an unpersisted in-memory retry draft by `job_id` (#9.1),
+/// zeroizing its PHI on drop so a permanently unpersistable entry can never
+/// deadlock Quit/Close/Restart.
+#[tauri::command]
+pub async fn discard_retry_generated_draft(
+    state: tauri::State<'_, AppState>,
+    request: RetryDraftRequest,
+) -> AppResult<bool> {
+    let job_id = Uuid::parse_str(&request.job_id)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid job ID: {e}")))?;
+    Ok(state.edit_coordinator.discard_retry_draft(job_id))
 }
 
 #[cfg(test)]

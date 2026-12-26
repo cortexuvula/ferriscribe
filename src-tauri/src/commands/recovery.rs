@@ -651,14 +651,15 @@ pub fn get_fatal_error(state: tauri::State<'_, Arc<FatalErrorState>>) -> Option<
 /// migration rewrites the whole DB — none of that belongs on the runtime.
 #[tauri::command]
 pub async fn recover_database_from_path(backup_path: String) -> AppResult<()> {
-    let backup = PathBuf::from(&backup_path);
-    if !backup.exists() {
-        return Err(AppError::Other(format!(
-            "backup file not found: {backup_path}"
-        )));
-    }
-
+    // #9.12: run `backup.exists()` inside `spawn_blocking` so external/network
+    // storage `stat()` never stalls Tokio async worker threads.
     tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let backup = PathBuf::from(&backup_path);
+        if !backup.exists() {
+            return Err(AppError::Other(format!(
+                "backup file not found: {backup_path}"
+            )));
+        }
         let data_dir = data_dir()?;
         recover_database_from_path_at(&backup, &data_dir)
     })
@@ -932,27 +933,26 @@ pub async fn database_encryption_status() -> AppResult<serde_json::Value> {
     let data_dir = crate::state::canonical_data_dir();
     let db_path = data_dir.join("medical.db");
 
-    if !db_path.exists() {
-        return Ok(serde_json::json!({ "state": "no-database" }));
-    }
-
-    // Header read + keychain round trip + retained plaintext scan are blocking.
-    let (plaintext, key_present, retained_plaintext_count) = tokio::task::spawn_blocking({
-        let db_path = db_path.clone();
-        let data_dir = data_dir.clone();
-        move || -> AppResult<(bool, bool, usize)> {
-            let plaintext = medical_db::encryption::is_plaintext_db(&db_path)
-                .map_err(|e| AppError::Other(format!("inspect: {e}")))?;
-            let key_present = medical_security::keychain::get_db_key()
-                .map(|opt| opt.is_some())
-                .unwrap_or(false);
-            let retained =
-                medical_db::encryption::find_retained_plaintext_recovery_copies(&data_dir);
-            Ok((plaintext, key_present, retained.len()))
+    // #9.12: Existence check, header read, keychain round trip, and retained
+    // plaintext scan are all blocking I/O — keep them inside `spawn_blocking`.
+    let status = tokio::task::spawn_blocking(move || -> AppResult<Option<(bool, bool, usize)>> {
+        if !db_path.exists() {
+            return Ok(None);
         }
+        let plaintext = medical_db::encryption::is_plaintext_db(&db_path)
+            .map_err(|e| AppError::Other(format!("inspect: {e}")))?;
+        let key_present = medical_security::keychain::get_db_key()
+            .map(|opt| opt.is_some())
+            .unwrap_or(false);
+        let retained = medical_db::encryption::find_retained_plaintext_recovery_copies(&data_dir);
+        Ok(Some((plaintext, key_present, retained.len())))
     })
     .await
     .map_err(|e| AppError::Other(format!("status task join: {e}")))??;
+
+    let Some((plaintext, key_present, retained_plaintext_count)) = status else {
+        return Ok(serde_json::json!({ "state": "no-database" }));
+    };
 
     Ok(serde_json::json!({
         "state": if plaintext { "plaintext" } else { "encrypted" },

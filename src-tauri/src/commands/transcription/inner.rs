@@ -31,9 +31,10 @@ use crate::commands::unwrap_app_error_message;
 use crate::state::AppState;
 
 use super::helpers::{
-    filter_cross_segment_repetitions, filter_segment_repetitions, format_transcript_with_speakers,
-    is_cohere_transcript, is_repeated_phrase_hallucination, load_wav_to_audio_data_checked,
-    mark_recording_failed, mark_recording_failed_db_only,
+    emit_transcription_stage, emit_transcription_stage_only, filter_cross_segment_repetitions,
+    filter_segment_repetitions, format_transcript_with_speakers, is_cohere_transcript,
+    is_repeated_phrase_hallucination, load_wav_to_audio_data_checked, mark_recording_failed,
+    mark_recording_failed_db_only,
 };
 
 /// Outcome of the transcription persist step.
@@ -105,7 +106,7 @@ pub async fn transcribe_recording_inner(
     );
 
     // --- emit: loading ---
-    let _ = app.emit("transcription-progress", "loading");
+    emit_transcription_stage(&app, &recording_id, "loading");
 
     // Parse the recording ID.
     let uuid = Uuid::parse_str(&recording_id)
@@ -144,18 +145,15 @@ pub async fn transcribe_recording_inner(
     let mut dispatch = capture_dispatch(&state).await;
     transcription_preflight(&state, &mut dispatch, &app_config, language.as_deref()).await?;
 
-    // C2 / P1-27: reserve a bounded retry-capacity slot BEFORE setting the
-    // recording to `Processing`. A full pool refuses the new transcription
-    // cleanly without ever stranding the DB row in `Processing`. Marked
-    // pre-inference while STT is cancellable (Decision #3: coordinated Quit
-    // cancels in-flight pre-inference work instead of refusing with
-    // `RetryDraftsUnpersisted`), then promoted via `enter_publication()` right
-    // before spawning the detached backend publish task.
-    let mut retry_reservation = state
+    // C2 / P1-27 / #9.4: atomically reserve a bounded retry-capacity slot in
+    // pre-inference mode BEFORE setting the recording to `Processing`. A full
+    // pool refuses the new transcription cleanly without stranding the DB row,
+    // and atomic pre-inference mode prevents any transient spike in
+    // `outstanding_publish_reservations()` during concurrent Quit/Close/Restart.
+    let retry_reservation = state
         .edit_coordinator
-        .reserve_retry_capacity()
+        .reserve_retry_capacity_with_mode(true)
         .map_err(AppError::Other)?;
-    retry_reservation.mark_pre_inference();
 
     // Step 3: Load the recording and mark as Processing — on a blocking thread.
     // Pre-flight passed, so it is now safe to advance the recording's status.
@@ -184,117 +182,34 @@ pub async fn transcribe_recording_inner(
     .await
     .map_err(crate::commands::join_err)??;
 
-    if !recording.audio_path.exists() {
-        // The stored path may be stale (user changed storage_path setting or
-        // moved files). Try the current recordings directory by filename
-        // (offloading the settings DB lookup onto `spawn_blocking`).
-        let dir_res = {
-            let db = Arc::clone(&state.db);
-            let data_dir = state.data_dir.clone();
-            tokio::task::spawn_blocking(move || resolve_recordings_dir(&db, &data_dir))
-                .await
-                .ok()
-                .and_then(Result::ok)
-        };
-        if let Some(dir) = dir_res {
-            if let Some(filename) = recording.audio_path.file_name() {
-                let candidate = dir.join(filename);
-                if candidate.exists() {
-                    tracing::info!(
-                        recording_id = %uuid,
-                        "Resolved stale audio_path to current recordings directory"
-                    );
-                    // Persist the corrected path so future retries work
-                    // directly.
-                    recording.audio_path = candidate.clone();
-                    // Stage02 B1a (Relocation): a stale-path repair is a
-                    // binding RELOCATION, not a whole-row update —
-                    // `relocate_binding` moves audio_path AND rebinds the
-                    // evidence state under a fresh generation (back to
-                    // PENDING: a filename coincidence is never promoted to
-                    // proof), under the shared artifact mutation guard.
-                    // Full-AEAD verification of the relocated ciphertext
-                    // then re-finalizes honestly; a verification failure
-                    // leaves the binding PENDING (enumerable), never
-                    // falsely FINALIZED. A busy guard defers the persist
-                    // (this transcription still uses the resolved path;
-                    // the next retry re-attempts the repair).
-                    let rec_id = uuid;
-                    let data_dir = state.data_dir.clone();
-                    let db = Arc::clone(&state.db);
-                    let candidate_for_db = candidate.clone();
-                    let size = std::fs::metadata(&candidate).ok().map(|m| m.len());
-                    let relocate_res = tokio::task::spawn_blocking(move || -> AppResult<()> {
-                        let _guard = match try_acquire_artifact_guard(
-                            &data_dir,
-                            ArtifactAccess::Mutation,
-                        ) {
-                            Ok(guard) => guard,
-                            Err(e) => {
-                                // Busy/failed acquisition defers the
-                                // repair to the next retry — this
-                                // transcription still uses the
-                                // resolved path.
-                                tracing::info!(
-                                    error_kind = crate::phi_safe_log::artifact_guard_error_kind(&e),
-                                    io_kind = crate::phi_safe_log::artifact_guard_io_kind(&e),
-                                    recording_id = %rec_id,
-                                    "transcription: artifact guard busy; stale-path repair deferred"
-                                );
-                                return Ok(());
-                            }
-                        };
-                        let conn = db.conn()?;
-                        let generation = AudioArtifactsRepo::relocate_binding(
-                            &conn,
-                            &rec_id,
-                            &candidate_for_db,
-                            size,
-                            EvidenceCategory::Relocation,
-                        )
-                        .map_err(AppError::from)?;
-                        // Re-verify the relocated bytes and finalize.
-                        // A plaintext/unverifiable file stays PENDING.
-                        let _ = crate::commands::audio::verify_and_finalize_local(
-                            &conn,
-                            rec_id,
-                            &candidate_for_db,
-                            &generation,
-                            EvidenceCategory::Relocation,
-                        );
-                        Ok(())
-                    })
-                    .await;
-                    match relocate_res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            let err_msg = unwrap_app_error_message(e);
-                            return Err(AppError::processing(
-                                mark_recording_failed(&app, &state.db, recording, err_msg).await,
-                            ));
-                        }
-                        Err(e) => {
-                            let err_msg = format!("Task join error: {e}");
-                            return Err(AppError::Other(
-                                mark_recording_failed(&app, &state.db, recording, err_msg).await,
-                            ));
-                        }
-                    }
-                } else {
-                    let err_msg = "WAV file not found for recording".to_string();
-                    return Err(AppError::processing(
-                        mark_recording_failed(&app, &state.db, recording, err_msg).await,
-                    ));
-                }
-            } else {
-                let err_msg = "WAV file not found for recording".to_string();
-                return Err(AppError::processing(
-                    mark_recording_failed(&app, &state.db, recording, err_msg).await,
-                ));
-            }
-        } else {
-            let err_msg = "WAV file not found for recording".to_string();
+    // #9.12 + #9.2: run all filesystem `exists()` / `metadata()` checks and
+    // any stale-path relocation inside `spawn_blocking` (never on Tokio async
+    // workers), failing closed if a previously `FINALIZED` artifact cannot pass
+    // full AEAD verification and re-finalization at the relocated path.
+    let resolved_audio_path = {
+        let db = Arc::clone(&state.db);
+        let data_dir = state.data_dir.clone();
+        let current_path = recording.audio_path.clone();
+        let rec_id = uuid;
+        tokio::task::spawn_blocking(move || {
+            resolve_and_relocate_stale_audio_path(&db, &data_dir, rec_id, &current_path)
+        })
+        .await
+    };
+    match resolved_audio_path {
+        Ok(Ok(Some(relocated))) => {
+            recording.audio_path = relocated;
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => {
+            let err_msg = unwrap_app_error_message(e);
             return Err(AppError::processing(
+                mark_recording_failed(&app, &state.db, recording, err_msg).await,
+            ));
+        }
+        Err(e) => {
+            let err_msg = format!("Task join error: {e}");
+            return Err(AppError::Other(
                 mark_recording_failed(&app, &state.db, recording, err_msg).await,
             ));
         }
@@ -317,7 +232,7 @@ pub async fn transcribe_recording_inner(
         Err(AppError::Cancelled) => {
             let err_msg = "Transcription cancelled before STT start".to_string();
             mark_recording_failed_db_only(&state.db, recording, err_msg).await;
-            let _ = app.emit("transcription-progress", "failed");
+            emit_transcription_stage(&app, &recording_id, "cancelled");
             return Err(AppError::Cancelled);
         }
         Err(AppError::Other(err_msg)) => {
@@ -407,7 +322,7 @@ pub async fn transcribe_recording_inner(
         let err_msg = "Transcription cancelled before STT start".to_string();
         tracing::info!("{err_msg}");
         mark_recording_failed_db_only(&state.db, recording, err_msg).await;
-        let _ = app.emit("transcription-progress", "failed");
+        emit_transcription_stage(&app, &recording_id, "cancelled");
         return Err(AppError::Cancelled);
     }
 
@@ -451,7 +366,7 @@ pub async fn transcribe_recording_inner(
     };
 
     // --- emit: transcribing ---
-    let _ = app.emit("transcription-progress", "transcribing");
+    emit_transcription_stage(&app, &recording_id, "transcribing");
 
     // The provider captured at pre-flight — the one the checks described.
     let stt: Arc<dyn medical_core::traits::SttProvider + Send + Sync> = {
@@ -488,7 +403,7 @@ pub async fn transcribe_recording_inner(
                 e,
                 false,
                 |stage| {
-                    let _ = app.emit("transcription-progress", stage);
+                    emit_transcription_stage(&app, &recording_id, stage);
                 },
             )
             .await);
@@ -572,7 +487,7 @@ pub async fn transcribe_recording_inner(
             let err_msg = "Transcription cancelled before STT retry".to_string();
             tracing::info!("{err_msg}");
             mark_recording_failed_db_only(&state.db, recording, err_msg).await;
-            let _ = app.emit("transcription-progress", "failed");
+            emit_transcription_stage(&app, &recording_id, "cancelled");
             return Err(AppError::Cancelled);
         }
         Ok(BeamSearchRetryOutcome::Rescued {
@@ -608,7 +523,7 @@ pub async fn transcribe_recording_inner(
                 e,
                 true,
                 |stage| {
-                    let _ = app.emit("transcription-progress", stage);
+                    emit_transcription_stage(&app, &recording_id, stage);
                 },
             )
             .await);
@@ -620,7 +535,7 @@ pub async fn transcribe_recording_inner(
         let err_msg = "Transcription cancelled after STT completion".to_string();
         tracing::info!("{err_msg}");
         mark_recording_failed_db_only(&state.db, recording, err_msg).await;
-        let _ = app.emit("transcription-progress", "failed");
+        emit_transcription_stage(&app, &recording_id, "cancelled");
         return Err(AppError::Cancelled);
     }
 
@@ -640,6 +555,7 @@ pub async fn transcribe_recording_inner(
                 "Skipping opt-in diarization LLM refinement: no local AI model configured"
             );
         } else {
+            emit_transcription_stage_only(&app, &recording_id, "refining");
             match crate::commands::providers::capture_ai_dispatch(&state, &app_config.ai_provider)
                 .await
             {
@@ -662,7 +578,7 @@ pub async fn transcribe_recording_inner(
                             "Transcription cancelled during diarization refinement".to_string();
                         tracing::info!("{err_msg}");
                         mark_recording_failed_db_only(&state.db, recording, err_msg).await;
-                        let _ = app.emit("transcription-progress", "failed");
+                        emit_transcription_stage(&app, &recording_id, "cancelled");
                         return Err(AppError::Cancelled);
                     }
                     transcript.segments = refined_segments;
@@ -702,6 +618,7 @@ pub async fn transcribe_recording_inner(
     let mut is_paired = false;
     let remote_entries: Option<Vec<medical_core::types::vocabulary::VocabularyEntry>> =
         if vocab_enabled {
+            emit_transcription_stage_only(&app, &recording_id, "correcting");
             if let Some(conn) = state.pairing_cache.load_paired_connection().await {
                 is_paired = true;
                 if conn.ports.vocab.is_some() {
@@ -711,7 +628,21 @@ pub async fn transcribe_recording_inner(
                         bearer,
                         state.http_client.clone(),
                     ) {
-                        match remote.list_enabled().await {
+                        // #9.8: make remote vocab HTTP fetch cancellable via
+                        // `tokio::select!` so cancellation never hangs waiting
+                        // on a slow/unreachable LAN vocab server.
+                        let fetch_res = tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => {
+                                let err_msg = "Transcription cancelled during vocabulary fetch".to_string();
+                                tracing::info!(recording_id = %uuid, "{err_msg}");
+                                mark_recording_failed_db_only(&state.db, recording, err_msg).await;
+                                emit_transcription_stage(&app, &recording_id, "cancelled");
+                                return Err(AppError::Cancelled);
+                            }
+                            res = remote.list_enabled() => res,
+                        };
+                        match fetch_res {
                             Ok(list) => Some(list),
                             Err(e) => {
                                 tracing::warn!(
@@ -794,12 +725,22 @@ pub async fn transcribe_recording_inner(
         }
     };
 
-    // Persist the transcript and mark as Completed — on a blocking thread.
-    // If persistence fails, route through mark_recording_failed so the frontend
-    // spinner clears and the user sees a real error instead of a stuck
-    // `Processing` state. The transcript text is written to an orphaned-
-    // transcript recovery file (not the log) so operators can recover it
-    // manually; only the path is logged.
+    // #9.8: final cancellation checkpoint immediately BEFORE promoting
+    // `retry_reservation.enter_publication()` in `publish_transcript_output`.
+    // Cancelling during vocabulary fetch/correction must never publish or
+    // create a conflict draft / hold Quit.
+    if cancel_token.is_cancelled() {
+        let err_msg = "Transcription cancelled before saving transcript".to_string();
+        tracing::info!(recording_id = %uuid, "{err_msg}");
+        mark_recording_failed_db_only(&state.db, recording, err_msg).await;
+        emit_transcription_stage(&app, &recording_id, "cancelled");
+        return Err(AppError::Cancelled);
+    }
+
+    // Persist the transcript and mark as Completed via the CAS publish path
+    // (C2: retryable persistence failures are held in bounded process-owned
+    // retry memory rather than plaintext files).
+    emit_transcription_stage_only(&app, &recording_id, "saving");
     recording.transcript = Some(display_text.clone());
     recording.stt_provider = Some(transcript.provider.clone());
     recording.status = ProcessingStatus::Completed {
@@ -822,7 +763,7 @@ pub async fn transcribe_recording_inner(
         ProducerPublishOutcome::Applied { .. } => {
             // The Processing→Completed transition landed ATOMICALLY inside
             // the publish transaction (C5.6) — no split post-tx write.
-            let _ = app.emit("transcription-progress", "complete");
+            emit_transcription_stage(&app, &recording_id, "complete");
             Ok(TranscribeResult {
                 text: display_text,
                 outcome_kind: TranscriptionOutcomeKind::Applied,
@@ -845,7 +786,7 @@ pub async fn transcribe_recording_inner(
                 conflict_reason = %conflict_reason,
                 "Transcription conflict — draft retained"
             );
-            let _ = app.emit("transcription-progress", "draft_retained");
+            emit_transcription_stage(&app, &recording_id, "draft_retained");
             Ok(TranscribeResult {
                 text: display_text,
                 outcome_kind: TranscriptionOutcomeKind::DraftRetained,
@@ -859,13 +800,14 @@ pub async fn transcribe_recording_inner(
             conflict_reason,
             ..
         } => {
-            // The coordinator-owned task already stored the transcript in
-            // bounded retry memory (persist_orphaned_transcript plaintext
-            // fallback REMOVED — C2). A Branch-C transaction rolled back,
-            // so recover the owned `Processing` status via one narrow
-            // best-effort `Processing`-qualified write — skipping mutation
-            // on `zero_row_update` and transitioning to `Failed` when no
-            // transcript persisted on the row (P1-28).
+            // For retryable preservation failures, the coordinator-owned task
+            // stored the transcript in bounded retry memory (terminal
+            // lifecycle refusals "not_active" / "incarnation" are NOT enqueued
+            // per #9.1). A Branch-C transaction rolled back, so recover the
+            // owned `Processing` status via one narrow best-effort
+            // `Processing`-qualified write — skipping mutation on
+            // `zero_row_update` / `not_active` / `incarnation` and
+            // transitioning to `Failed` when no transcript persisted (P1-28).
             {
                 let db = Arc::clone(&state.db);
                 let rid = persist_id;
@@ -879,7 +821,7 @@ pub async fn transcribe_recording_inner(
                 })
                 .await;
             }
-            let _ = app.emit("transcription-progress", "preservation_failed");
+            emit_transcription_stage(&app, &recording_id, "preservation_failed");
             // Return the text and a PreservationFailed outcome so the
             // pipeline stops before Stage 2 and the UI can offer Retry.
             Ok(TranscribeResult {
@@ -891,6 +833,112 @@ pub async fn transcribe_recording_inner(
             })
         }
     }
+}
+
+/// Blocking stale-path check and artifact binding relocation (#9.2 + #9.12).
+///
+/// Returns:
+/// - `Ok(None)` when `current_path` already exists (no relocation needed);
+/// - `Ok(Some(candidate))` when `current_path` was missing and a same-basename
+///   file in the current recordings directory was resolved (and relocated under
+///   the artifact mutation guard);
+/// - `Err(AppError)` when no file exists OR when the prior artifact state was
+///   `Finalized` and the candidate fails full AEAD verification or
+///   re-finalization (fail closed — never downgrades `FINALIZED` to `PENDING`
+///   with plaintext fallback).
+fn resolve_and_relocate_stale_audio_path(
+    db: &medical_db::Database,
+    data_dir: &std::path::Path,
+    rec_id: Uuid,
+    current_path: &std::path::Path,
+) -> AppResult<Option<std::path::PathBuf>> {
+    if current_path.exists() {
+        return Ok(None);
+    }
+    let dir = resolve_recordings_dir(db, data_dir)
+        .map_err(|_| AppError::processing("WAV file not found for recording"))?;
+    let Some(filename) = current_path.file_name() else {
+        return Err(AppError::processing("WAV file not found for recording"));
+    };
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return Err(AppError::processing("WAV file not found for recording"));
+    }
+
+    tracing::info!(
+        recording_id = %rec_id,
+        "Resolved stale audio_path to current recordings directory"
+    );
+    let size = std::fs::metadata(&candidate).ok().map(|m| m.len());
+
+    let _guard = match try_acquire_artifact_guard(data_dir, ArtifactAccess::Mutation) {
+        Ok(guard) => guard,
+        Err(e) => {
+            // Busy/failed acquisition defers the repair to the next retry —
+            // this transcription still uses the resolved path (and any prior
+            // `Finalized` artifact state stays intact for
+            // `load_audio_data_guarded_with_retry` to enforce).
+            tracing::info!(
+                error_kind = crate::phi_safe_log::artifact_guard_error_kind(&e),
+                io_kind = crate::phi_safe_log::artifact_guard_io_kind(&e),
+                recording_id = %rec_id,
+                "transcription: artifact guard busy; stale-path repair deferred"
+            );
+            return Ok(Some(candidate));
+        }
+    };
+
+    let conn = db.conn()?;
+    // #9.2: inspect prior artifact lifecycle BEFORE calling `relocate_binding`
+    // (which resets `lifecycle` to `PENDING` and NULLs `ciphertext_sha256`).
+    let prior_state = AudioArtifactsRepo::state(&conn, &rec_id).map_err(AppError::from)?;
+    let was_finalized = prior_state
+        .as_ref()
+        .is_some_and(|s| s.lifecycle == AudioLifecycle::Finalized);
+
+    if was_finalized {
+        // Fail closed BEFORE mutating `audio_artifact_state`: verify the
+        // relocated file via `read_file_nofollow` + full AEAD decryption so a
+        // plaintext or tampered file can never downgrade a `FINALIZED` row to
+        // `PENDING` and slip through plaintext fallback.
+        let raw_bytes =
+            medical_security::secure_fs::read_file_nofollow(&candidate).map_err(|_| {
+                AppError::processing(
+                    "Refusing stale-path relocation: cannot read finalized audio artifact",
+                )
+            })?;
+        let _plaintext = zeroize::Zeroizing::new(
+            medical_security::file_crypto::decrypt_bytes(&raw_bytes).map_err(|_| {
+                AppError::processing(
+                    "Refusing stale-path relocation of finalized audio artifact: candidate failed AEAD verification",
+                )
+            })?,
+        );
+    }
+
+    let generation = AudioArtifactsRepo::relocate_binding(
+        &conn,
+        &rec_id,
+        &candidate,
+        size,
+        EvidenceCategory::Relocation,
+    )
+    .map_err(AppError::from)?;
+
+    let finalized = crate::commands::audio::verify_and_finalize_local(
+        &conn,
+        rec_id,
+        &candidate,
+        &generation,
+        EvidenceCategory::Relocation,
+    );
+    if was_finalized && !finalized {
+        return Err(AppError::processing(
+            "Refusing stale-path relocation of finalized audio artifact: re-finalization failed",
+        ));
+    }
+
+    Ok(Some(candidate))
 }
 
 const ARTIFACT_CAPTURE_WAIT_BUDGET: Duration = Duration::from_secs(60);
@@ -925,7 +973,7 @@ async fn handle_stt_transcribe_error(
         };
         tracing::info!(recording_id = %recording_id, "{err_msg}");
         mark_recording_failed_db_only(db, recording, err_msg).await;
-        emit_progress("failed");
+        emit_progress("cancelled");
         return AppError::Cancelled;
     }
     if matches!(err, AppError::EndpointOffline { .. }) {
@@ -1048,7 +1096,9 @@ fn recover_processing_status_after_preservation_failure(
     recording_id: &Uuid,
     conflict_reason: &str,
 ) -> medical_db::DbResult<bool> {
-    if conflict_reason == "zero_row_update" {
+    if conflict_reason == "zero_row_update"
+        || ProducerPublishOutcome::is_terminal_lifecycle_reason(conflict_reason)
+    {
         return Ok(false);
     }
 
@@ -1296,8 +1346,9 @@ pub(crate) async fn publish_transcript_output(
                 },
             }
         };
-        // PreservationFailed → bounded process-owned retry memory (result
-        // surfaced, never silently dropped).
+        // PreservationFailed → bounded process-owned retry memory ONLY for
+        // retryable failures (#9.1). Terminal lifecycle refusals ("not_active",
+        // "incarnation") MUST NOT enter retry_drafts.
         if let ProducerPublishOutcome::PreservationFailed {
             job_id,
             recording_id,
@@ -1307,35 +1358,44 @@ pub(crate) async fn publish_transcript_output(
             error,
         } = &outcome
         {
-            match coordinator.store_retry_draft(
-                *job_id,
-                *recording_id,
-                *incarnation,
-                *field,
-                "transcript",
-                &body_for_task,
-                &meta_json_for_task,
-                start_snapshot_for_task.captured_target_generation,
-                &start_snapshot_for_task.captured_inputs_json,
-                &start_snapshot_for_task.provider_name,
-                &start_snapshot_for_task.model_name,
-                conflict_reason,
-                error,
-            ) {
-                Ok(()) => {
-                    tracing::warn!(
-                        recording_id = %recording_id,
-                        job_id = %job_id,
-                        "transcript preserved in process retry memory"
-                    );
-                }
-                Err(capacity_err) => {
-                    tracing::error!(
-                        recording_id = %recording_id,
-                        job_id = %job_id,
-                        error = %capacity_err,
-                        "transcript could not be preserved: retry memory at capacity"
-                    );
+            if ProducerPublishOutcome::is_terminal_lifecycle_reason(conflict_reason) {
+                tracing::info!(
+                    recording_id = %recording_id,
+                    job_id = %job_id,
+                    conflict_reason = %conflict_reason,
+                    "skipping retry memory for terminal transcript lifecycle refusal"
+                );
+            } else {
+                match coordinator.store_retry_draft(
+                    *job_id,
+                    *recording_id,
+                    *incarnation,
+                    *field,
+                    "transcript",
+                    &body_for_task,
+                    &meta_json_for_task,
+                    start_snapshot_for_task.captured_target_generation,
+                    &start_snapshot_for_task.captured_inputs_json,
+                    &start_snapshot_for_task.provider_name,
+                    &start_snapshot_for_task.model_name,
+                    conflict_reason,
+                    error,
+                ) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            recording_id = %recording_id,
+                            job_id = %job_id,
+                            "transcript preserved in process retry memory"
+                        );
+                    }
+                    Err(capacity_err) => {
+                        tracing::error!(
+                            recording_id = %recording_id,
+                            job_id = %job_id,
+                            error = %capacity_err,
+                            "transcript could not be preserved: retry memory at capacity"
+                        );
+                    }
                 }
             }
         }
@@ -4317,7 +4377,7 @@ mod cohere_persistence_tests {
 
         // P1-27: retry capacity must be reserved BEFORE setting Processing.
         let reserve_pos = body
-            .find("reserve_retry_capacity()")
+            .find("reserve_retry_capacity")
             .expect("reserve_retry_capacity present");
         let processing_pos = body
             .find("ProcessingStatus::Processing")
@@ -4623,7 +4683,7 @@ mod cohere_persistence_tests {
         )
         .await;
         assert!(matches!(err1, AppError::Cancelled), "got {err1:?}");
-        assert_eq!(events1, vec!["failed"]);
+        assert_eq!(events1, vec!["cancelled"]);
         let saved1 = RecordingsRepo::get_by_id(&db.conn().unwrap(), &rec1.id).unwrap();
         assert!(matches!(
             saved1.status,
@@ -4643,7 +4703,7 @@ mod cohere_persistence_tests {
         )
         .await;
         assert!(matches!(err2, AppError::Cancelled), "got {err2:?}");
-        assert_eq!(events2, vec!["failed"]);
+        assert_eq!(events2, vec!["cancelled"]);
         let saved2 = RecordingsRepo::get_by_id(&db.conn().unwrap(), &rec2.id).unwrap();
         assert!(matches!(
             saved2.status,
@@ -4791,6 +4851,207 @@ mod cohere_persistence_tests {
             })
             .await;
         assert!(matches!(routed, AppError::Cancelled));
-        assert_eq!(events, vec!["failed"]);
+        assert_eq!(events, vec!["cancelled"]);
+    }
+
+    /// #9.2: stale-path relocation MUST fail closed when the prior artifact
+    /// state was `FINALIZED` and the relocated candidate is plaintext or
+    /// unverifiable (never downgrading `FINALIZED` to `PENDING` and permitting
+    /// plaintext fallback). A genuine FE1 ciphertext relocates and re-finalizes.
+    #[test]
+    fn stale_path_relocation_fails_closed_for_finalized_plaintext_and_accepts_aead() {
+        use medical_db::Database;
+        use medical_db::audio_artifacts::{AudioArtifactsRepo, AudioLifecycle, EvidenceCategory};
+
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0x66u8; 32]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let recordings_dir = data_dir.join("recordings");
+        std::fs::create_dir_all(&recordings_dir).unwrap();
+
+        let db = Database::open_in_memory().expect("db");
+        let stale_path = tmp.path().join("old_dir").join("visit.wav");
+
+        // 1. Seed a recording with a FINALIZED artifact at the stale path.
+        let rec = {
+            use medical_db::audio_artifacts::{AudioObligation, AudioPlacement};
+            let conn = db.conn().unwrap();
+            let rec =
+                medical_core::types::recording::Recording::new("visit.wav", stale_path.clone());
+            RecordingsRepo::insert(&conn, &rec).unwrap();
+            let orig_tmp = tmp.path().join("orig_seed.wav");
+            medical_security::file_crypto::encrypt_file(&orig_tmp, b"RIFForig").unwrap();
+            let original_cipher = std::fs::read(&orig_tmp).unwrap();
+            let reservation = AudioArtifactsRepo::reserve(
+                &conn,
+                &rec.id,
+                AudioObligation::Required,
+                AudioPlacement::RequiredHere,
+                EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            let generation = AudioArtifactsRepo::publish_binding(
+                &conn,
+                &rec.id,
+                &stale_path,
+                Some(original_cipher.len() as u64),
+                &reservation.generation,
+                EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            let evidence =
+                medical_db::audio_artifacts::VerifiedAeadEvidence::from_fully_authenticated_ciphertext(
+                    &original_cipher,
+                );
+            AudioArtifactsRepo::finalize(
+                &conn,
+                &rec.id,
+                &generation,
+                &evidence,
+                EvidenceCategory::LocalCapture,
+            )
+            .unwrap();
+            rec
+        };
+
+        // 2. Place a PLAINTEXT file at the relocated candidate path — must FAIL
+        //    CLOSED and keep `audio_artifact_state` in `FINALIZED`.
+        let candidate = recordings_dir.join("visit.wav");
+        std::fs::write(&candidate, b"RIFFplaintext_tampered_audio").unwrap();
+
+        let err = resolve_and_relocate_stale_audio_path(&db, &data_dir, rec.id, &stale_path)
+            .expect_err("finalized artifact must refuse plaintext relocation");
+        assert!(
+            format!("{err}").contains("AEAD"),
+            "expected AEAD refusal, got: {err}"
+        );
+        {
+            let conn = db.conn().unwrap();
+            let state = AudioArtifactsRepo::state(&conn, &rec.id).unwrap().unwrap();
+            assert_eq!(
+                state.lifecycle,
+                AudioLifecycle::Finalized,
+                "failed relocation must NOT downgrade FINALIZED to PENDING"
+            );
+            assert!(state.ciphertext_sha256.is_some());
+        }
+
+        // 3. Replace candidate with genuine FE1 ciphertext — relocation must
+        //    succeed and leave the artifact FINALIZED with updated evidence.
+        medical_security::file_crypto::encrypt_file(&candidate, b"RIFFrealencrypted").unwrap();
+        let relocated = resolve_and_relocate_stale_audio_path(&db, &data_dir, rec.id, &stale_path)
+            .expect("valid AEAD ciphertext must relocate cleanly")
+            .expect("expected Some(candidate)");
+        assert_eq!(relocated, candidate);
+        {
+            let conn = db.conn().unwrap();
+            let state = AudioArtifactsRepo::state(&conn, &rec.id).unwrap().unwrap();
+            assert_eq!(state.lifecycle, AudioLifecycle::Finalized);
+            assert!(state.ciphertext_sha256.is_some());
+        }
+    }
+
+    /// #9.1: `publish_transcript_output` must NOT enqueue terminal lifecycle
+    /// refusals (`"not_active"` / `"incarnation"`) into `retry_drafts`, so
+    /// `persist_all_retry_drafts()` never deadlocks Quit/Close/Restart.
+    #[tokio::test]
+    async fn publish_transcript_output_does_not_enqueue_not_active_or_incarnation_in_retry_drafts()
+    {
+        let (state, rec_id_str) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                medical_core::types::settings::AppConfig::default(),
+                "",
+            )
+            .await;
+        let rec_id = Uuid::parse_str(&rec_id_str).unwrap();
+        let snap = capture_start_snapshot(
+            &state.db,
+            &rec_id,
+            ContentField::Transcript,
+            &[],
+            "local",
+            "",
+            "transcript",
+        )
+        .unwrap();
+
+        // Soft-delete the recording before publish completes -> "not_active".
+        {
+            let conn = state.db.conn().unwrap();
+            RecordingsRepo::soft_delete(&conn, &rec_id).unwrap();
+        }
+
+        let res = state
+            .edit_coordinator
+            .reserve_retry_capacity_with_mode(true)
+            .unwrap();
+        let transcript = Transcript {
+            text: "Hello world".into(),
+            segments: vec![],
+            language: Some("en".into()),
+            duration_seconds: Some(1.0),
+            provider: "local".into(),
+            metadata: serde_json::Value::Null,
+        };
+        let out = publish_transcript_output(
+            &state,
+            None,
+            snap.clone(),
+            transcript.clone(),
+            "Hello world".into(),
+            DiarizationOutcome::NotRequested,
+            res,
+        )
+        .await;
+        assert!(matches!(
+            out,
+            ProducerPublishOutcome::PreservationFailed { ref conflict_reason, .. }
+                if conflict_reason == "not_active"
+        ));
+        assert_eq!(
+            state.edit_coordinator.retry_draft_count(),
+            0,
+            "not_active must never be enqueued in retry_drafts"
+        );
+        assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 0);
+
+        // Now purge and reinsert under a new incarnation -> "incarnation".
+        {
+            let conn = state.db.conn().unwrap();
+            RecordingsRepo::purge_soft_deleted(&conn, &[rec_id]).unwrap();
+            let mut replacement = medical_core::types::recording::Recording::new(
+                "reinserted.wav",
+                std::path::PathBuf::from("reinserted.wav"),
+            );
+            replacement.id = rec_id;
+            RecordingsRepo::insert(&conn, &replacement).unwrap();
+        }
+        let res2 = state
+            .edit_coordinator
+            .reserve_retry_capacity_with_mode(true)
+            .unwrap();
+        let out2 = publish_transcript_output(
+            &state,
+            None,
+            snap,
+            transcript,
+            "Hello world".into(),
+            DiarizationOutcome::NotRequested,
+            res2,
+        )
+        .await;
+        assert!(matches!(
+            out2,
+            ProducerPublishOutcome::PreservationFailed { ref conflict_reason, .. }
+                if conflict_reason == "incarnation"
+        ));
+        assert_eq!(
+            state.edit_coordinator.retry_draft_count(),
+            0,
+            "incarnation refusal must never be enqueued in retry_drafts"
+        );
+        assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 0);
     }
 }

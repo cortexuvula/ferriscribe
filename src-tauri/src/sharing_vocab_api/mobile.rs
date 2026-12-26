@@ -414,6 +414,41 @@ pub(super) struct EventForwarders {
     generation: tauri::EventId,
 }
 
+/// Defense-in-depth sanitizer for error strings stored in [`JobRegistry`] and
+/// served over the LAN mobile API (`/v1/jobs/{id}`) (#9.7 / IPC-7).
+///
+/// Redacts structured PHI (`PhiRedactor::redact`) and replaces raw messages
+/// that contain filesystem paths, audio/DB file extensions, or raw SQL/SQLite
+/// engine strings with a safe generic failure message so raw backend errors
+/// never cross the LAN boundary.
+fn sanitize_job_error(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_like_path_or_sql = trimmed.contains("/Users/")
+        || trimmed.contains("/home/")
+        || trimmed.contains("/var/")
+        || trimmed.contains("/tmp/")
+        || trimmed.contains("C:\\")
+        || trimmed.contains("\\\\")
+        || lower.contains(".wav")
+        || lower.contains(".db")
+        || lower.contains("sqlite_")
+        || lower.contains("select ")
+        || lower.contains("insert into ")
+        || lower.contains("update recordings ")
+        || lower.contains("delete from ");
+    if looks_like_path_or_sql {
+        return Some("Processing failed on the host device.".to_string());
+    }
+    let redacted = medical_security::phi_redactor::PhiRedactor::redact(trimmed);
+    let capped: String = redacted.chars().take(240).collect();
+    Some(capped)
+}
+
 /// Bridge the desktop's Tauri progress events into the job registry.
 ///
 /// Registered once per vocab-API lifetime (server start) and mirrored in
@@ -435,7 +470,11 @@ pub(super) fn attach_event_forwarders<R: tauri::Runtime>(
         else {
             return;
         };
-        j.mark(&wire.recording_id, &wire.stage, wire.error);
+        j.mark(
+            &wire.recording_id,
+            &wire.stage,
+            sanitize_job_error(wire.error),
+        );
     });
 
     let j = Arc::clone(jobs);
@@ -446,7 +485,7 @@ pub(super) fn attach_event_forwarders<R: tauri::Runtime>(
             return;
         };
         if let Some((stage, error)) = map_generation_event(&wire) {
-            j.mark(&wire.recording_id, &stage, error);
+            j.mark(&wire.recording_id, &stage, sanitize_job_error(error));
         }
     });
 
@@ -1390,5 +1429,33 @@ mod cancel_tests {
             1,
             "stale cancelled job must be evicted by prune_terminal"
         );
+    }
+
+    /// #9.7 / IPC-7: `sanitize_job_error` strips filesystem paths, `.wav`/`.db`
+    /// filenames, SQLite/SQL errors, and structured PHI before storing in
+    /// `JobRegistry` for LAN mobile clients, while preserving safe diagnostic
+    /// labels.
+    #[test]
+    fn sanitize_job_error_scrubs_paths_sql_and_phi() {
+        assert_eq!(sanitize_job_error(None), None);
+        assert_eq!(sanitize_job_error(Some("   ".into())), None);
+        assert_eq!(
+            sanitize_job_error(Some("PHI-ADJACENT diagnostic".into())),
+            Some("PHI-ADJACENT diagnostic".into())
+        );
+        let path_err = sanitize_job_error(Some(
+            "Failed to open /Users/alice/Patient_Jane_Doe.wav".into(),
+        ))
+        .unwrap();
+        assert!(!path_err.contains("Jane_Doe") && !path_err.contains("/Users/"));
+
+        let sql_err = sanitize_job_error(Some(
+            "SQLITE_BUSY: SELECT transcript FROM recordings".into(),
+        ))
+        .unwrap();
+        assert!(!sql_err.contains("SQLITE_BUSY") && !sql_err.contains("SELECT"));
+
+        let ssn_err = sanitize_job_error(Some("Error for SSN: 123-45-6789".into())).unwrap();
+        assert!(!ssn_err.contains("123-45-6789"));
     }
 }
